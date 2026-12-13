@@ -16,6 +16,7 @@ const OPEN: u8 = 1;
 const SCANNING: u8 = 2;
 const DIRTY: u8 = 3;
 const GAP_MERGE_TOLERANCE: u64 = 256;
+const PARALLEL_PAGE_MIN: usize = 2048;
 
 #[derive(Clone)]
 pub struct Mapping {
@@ -583,6 +584,59 @@ fn snapshot_range(
     Some(bytes)
 }
 
+fn scan_page(
+    watch: &Watch,
+    mappings: &[Mapping],
+    page: usize,
+    fast: bool,
+    snapshot: &[u8],
+) -> Option<PageScan> {
+    let start = page as u64 * platform::page_size();
+    let end = (start + platform::page_size()).min(watch.size);
+    let length = usize::try_from(end - start).unwrap_or(0);
+    if length == 0 {
+        return None;
+    }
+    crate::writerproof::account_page(fast, length as u64);
+    let mut segments = Vec::new();
+    if fast {
+        let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (first, last, real) in watch.real_spans(start, end, mappings) {
+            if last <= first {
+                continue;
+            }
+            let lower = usize::try_from(first - start).unwrap_or(0);
+            let upper = usize::try_from(last - start).unwrap_or(0);
+            let reference = unsafe { std::slice::from_raw_parts(real as *const u8, upper - lower) };
+            let slice = &snapshot[lower..upper];
+            let mut spans: Vec<(u64, usize, usize)> = Vec::new();
+            collect_diff(slice, reference, first, 64, &mut spans);
+            for (base, first, last) in spans {
+                pieces.push((base, slice[first..last].to_vec()));
+            }
+        }
+        pieces.sort_unstable_by_key(|(base, _)| *base);
+        pieces.dedup();
+        segments.append(&mut pieces);
+    } else {
+        let baseline = unsafe {
+            std::slice::from_raw_parts(
+                watch
+                    .baseline
+                    .ops()
+                    .add(page * platform::page_size() as usize),
+                length,
+            )
+        };
+        let mut spans: Vec<(u64, usize, usize)> = Vec::new();
+        collect_diff(snapshot, baseline, start, 0, &mut spans);
+        for (base, first, last) in spans {
+            segments.push((base, snapshot[first..last].to_vec()));
+        }
+    }
+    Some(PageScan { page, segments })
+}
+
 fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     let _serial = watch
         .scan
@@ -668,56 +722,44 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         }
         claimed = claimed_pages;
     }
-    let mut scans: Vec<PageScan> = Vec::new();
-    for (page, use_real_reference, snapshot) in &claimed {
-        let page = *page;
-        let use_real_reference = *use_real_reference;
-        let start = page as u64 * platform::page_size();
-        let end = (start + platform::page_size()).min(watch.size);
-        let length = usize::try_from(end - start).unwrap_or(0);
-        if length == 0 {
-            continue;
-        }
-        crate::writerproof::account_page(use_real_reference, length as u64);
-        let mut segments = Vec::new();
-        if use_real_reference {
-            let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
-            for (first, last, real) in watch.real_spans(start, end, &mappings) {
-                if last <= first {
-                    continue;
-                }
-                let lower = usize::try_from(first - start).unwrap_or(0);
-                let upper = usize::try_from(last - start).unwrap_or(0);
-                let reference =
-                    unsafe { std::slice::from_raw_parts(real as *const u8, upper - lower) };
-                let slice = &snapshot[lower..upper];
-                let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-                collect_diff(slice, reference, first, 64, &mut spans);
-                for (base, first, last) in spans {
-                    pieces.push((base, slice[first..last].to_vec()));
-                }
+    let mut scans: Vec<PageScan> = if claimed.len() >= PARALLEL_PAGE_MIN {
+        let workers = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .min(claimed.len());
+        let chunk = claimed.len().div_ceil(workers);
+        let watch = &**watch;
+        let mappings = mappings.as_slice();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in claimed.chunks(chunk) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|(page, fast, snapshot)| {
+                            scan_page(watch, mappings, *page, *fast, snapshot)
+                        })
+                        .collect::<Vec<PageScan>>()
+                }));
             }
-            pieces.sort_unstable_by_key(|(base, _)| *base);
-            pieces.dedup();
-            segments.append(&mut pieces);
-        } else {
-            let baseline = unsafe {
-                std::slice::from_raw_parts(
-                    watch
-                        .baseline
-                        .ops()
-                        .add(page * platform::page_size() as usize),
-                    length,
-                )
-            };
-            let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-            collect_diff(snapshot, baseline, start, 0, &mut spans);
-            for (base, first, last) in spans {
-                segments.push((base, snapshot[first..last].to_vec()));
-            }
-        }
-        scans.push(PageScan { page, segments });
-    }
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle
+                        .join()
+                        .expect("lampas watch page scan worker must not panic")
+                })
+                .collect()
+        })
+    } else {
+        claimed
+            .iter()
+            .filter_map(|(page, fast, snapshot)| {
+                scan_page(watch, &mappings, *page, *fast, snapshot)
+            })
+            .collect()
+    };
+    scans.sort_unstable_by_key(|scan| scan.page);
     let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
     for scan in &scans {
         for (base, bytes) in &scan.segments {
