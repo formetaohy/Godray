@@ -1815,7 +1815,12 @@ impl Layer {
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();
         match crate::state::detach_capture(self, contents) {
-            Ok(Some(payload)) => crate::finalize::submit(payload),
+            Ok(Some(payload)) => {
+                if tables().capture_faulted() {
+                    return;
+                }
+                crate::finalize::submit(payload)
+            }
             Ok(None) => {}
             Err(error) => eprintln!("w capture failed: {error}"),
         }
