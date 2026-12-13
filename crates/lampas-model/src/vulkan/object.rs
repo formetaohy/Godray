@@ -386,7 +386,15 @@ impl Image {
         let extent = [reader.u32()?, reader.u32()?, reader.u32()?];
         let format = reader.u32()?;
         let external_format = get_option_u64(reader)?;
-        let migration_format = get_option_u64(reader)?.map(|value| value as u32);
+        let migration_format = get_option_u64(reader)?
+            .map(|value| {
+                u32::try_from(value).map_err(|_| Error::OutOfRange {
+                    kind: "image migration format",
+                    value,
+                    limit: u64::from(u32::MAX),
+                })
+            })
+            .transpose()?;
         let mip_levels = dimension(reader.u32()?, "mip level count")?;
         let array_layers = dimension(reader.u32()?, "array layer count")?;
         let subresources = u64::from(mip_levels) * u64::from(array_layers);
@@ -2648,5 +2656,41 @@ mod tests {
         let decoded = Image::decode(&mut reader).unwrap();
         assert_eq!(decoded.external_format, Some(0xfeed_1234));
         assert_eq!(decoded.migration_format, Some(37));
+    }
+
+    #[test]
+    fn image_rejects_out_of_range_migration_format() {
+        let image = Image {
+            extent: [16, 16, 1],
+            format: 0,
+            external_format: None,
+            migration_format: Some(37),
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0,
+            flags: 0,
+            tiling: 0,
+            image_type: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+        };
+        let mut writer = Writer::new();
+        image.encode(&mut writer).unwrap();
+        let mut bytes = writer.finish();
+        bytes[18..26].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut reader = Reader::new(&bytes);
+        assert!(matches!(
+            Image::decode(&mut reader),
+            Err(Error::OutOfRange {
+                kind: "image migration format",
+                ..
+            })
+        ));
     }
 }
