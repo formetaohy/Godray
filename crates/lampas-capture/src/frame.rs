@@ -1632,6 +1632,9 @@ impl Layer {
             return;
         }
         self.sparse_seed_done = true;
+        let queue_device = crate::state::queue_data_of(queue)
+            .map(|data| data.device)
+            .expect("lampas capture only seeds sparse binds on registered queues");
         let table = tables()
             .sparse_binds
             .read()
@@ -1644,10 +1647,13 @@ impl Layer {
         let mut opaque_images = Vec::new();
         let mut images = Vec::new();
         for (resource, entries) in table.iter() {
-            if !resources.contains_key(resource) {
+            let Some(entry) = resources.get(resource) else {
+                continue;
+            };
+            if entry.device() != Some(queue_device) {
                 continue;
             }
-            let image = matches!(resources.get(resource), Some(ResourceEntry::Image { .. }));
+            let image = matches!(entry, ResourceEntry::Image { .. });
             let mut memory_binds = Vec::new();
             let mut texel_binds = Vec::new();
             for entry in entries {

@@ -4994,14 +4994,6 @@ impl Replayer {
             .ok_or(Error::MissingObject(layout.raw()))
     }
 
-    fn semaphore_realm(capture: &Capture, semaphore: ObjectId) -> Option<usize> {
-        capture
-            .objects
-            .get(semaphore)
-            .and_then(|entry| entry.device)
-            .map(|device| device as usize)
-    }
-
     fn join_cross_device(&mut self, device: usize) -> Result<(), Error> {
         if device >= self.federation.realms.len() {
             return Ok(());
@@ -5656,8 +5648,8 @@ impl Replayer {
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
         let realm_index = self.federation.queue_device(capture, bind.queue)?;
-        check_semaphore_realms(capture, realm_index, waits, "wait")?;
-        check_semaphore_realms(capture, realm_index, &bind.signals, "signal")?;
+        let (local_waits, local_signals) =
+            self.local_semaphores(capture, realm_index, waits, &bind.signals)?;
         let injected = self.upload_wait(realm_index);
         let context = self.federation.realm(realm_index);
         let queue = context.queue(bind.queue)?;
@@ -5730,15 +5722,14 @@ impl Replayer {
                 )
             })
             .collect::<Result<_, _>>()?;
-        let mut wait_semaphores: Vec<vk::Semaphore> = waits
+        let mut wait_semaphores: Vec<vk::Semaphore> = local_waits
             .iter()
             .map(|wait| self.sparse_semaphore(wait))
             .collect::<Result<_, _>>()?;
         if let Some((semaphore, _)) = injected {
             wait_semaphores.push(semaphore);
         }
-        let signal_semaphores: Vec<vk::Semaphore> = bind
-            .signals
+        let signal_semaphores: Vec<vk::Semaphore> = local_signals
             .iter()
             .map(|signal| self.sparse_semaphore(signal))
             .collect::<Result<_, _>>()?;
@@ -5748,15 +5739,15 @@ impl Replayer {
             .image_opaque_binds(&opaque_infos)
             .image_binds(&image_infos)
             .signal_semaphores(&signal_semaphores);
-        let mut wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+        let mut wait_values: Vec<u64> = local_waits.iter().map(|wait| wait.value).collect();
         if let Some((_, value)) = injected {
             wait_values.push(value);
         }
-        let signal_values: Vec<u64> = bind.signals.iter().map(|signal| signal.value).collect();
+        let signal_values: Vec<u64> = local_signals.iter().map(|signal| signal.value).collect();
         let timeline = injected.is_some()
-            || waits
+            || local_waits
                 .iter()
-                .chain(bind.signals.iter())
+                .chain(local_signals.iter())
                 .any(|signal| self.scene.timeline(signal.semaphore));
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&wait_values)
@@ -6027,6 +6018,31 @@ impl Replayer {
         Some((transfer.semaphore(), transfer.final_value()))
     }
 
+    fn local_semaphores(
+        &mut self,
+        capture: &Capture,
+        realm: usize,
+        waits: &[SemaphoreSignal],
+        signals: &[SemaphoreSignal],
+    ) -> Result<(Vec<SemaphoreSignal>, Vec<SemaphoreSignal>), Error> {
+        let SemaphoreRoute {
+            waits,
+            signals,
+            foreign_signals,
+            producers,
+        } = route_semaphores(capture, realm, waits, signals, &self.cross_signals);
+        for device in producers {
+            self.join_cross_device(device)?;
+        }
+        for semaphore in foreign_signals {
+            self.cross_signals
+                .entry(semaphore)
+                .or_default()
+                .insert(realm);
+        }
+        Ok((waits, signals))
+    }
+
     fn submit(
         &mut self,
         capture: &Capture,
@@ -6034,39 +6050,8 @@ impl Replayer {
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
         let submission = item.submission;
-        let mut local_waits: Vec<SemaphoreSignal> = Vec::new();
-        let mut join_devices: BTreeSet<usize> = BTreeSet::new();
-        for wait in waits {
-            let foreign =
-                Self::semaphore_realm(capture, wait.semaphore).filter(|owner| *owner != item.realm);
-            let cross = self.cross_signals.get(&wait.semaphore);
-            if let Some(owner) = foreign {
-                join_devices.insert(owner);
-            }
-            if let Some(producers) = cross {
-                join_devices.extend(producers.iter().copied());
-            }
-            if foreign.is_some() || cross.is_some() {
-                continue;
-            }
-            local_waits.push(*wait);
-        }
-        for device in join_devices {
-            self.join_cross_device(device)?;
-        }
-        let mut local_signals: Vec<SemaphoreSignal> = Vec::new();
-        for signal in &submission.signals {
-            if Self::semaphore_realm(capture, signal.semaphore)
-                .is_some_and(|owner| owner != item.realm)
-            {
-                self.cross_signals
-                    .entry(signal.semaphore)
-                    .or_default()
-                    .insert(item.realm);
-            } else {
-                local_signals.push(*signal);
-            }
-        }
+        let (local_waits, local_signals) =
+            self.local_semaphores(capture, item.realm, waits, &submission.signals)?;
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
         let injected = self.upload_wait(item.realm);
         let result = match submission.kind {
@@ -7876,25 +7861,56 @@ fn same_attachment(a: &Attachment, b: &Attachment) -> bool {
         && a.store_op == b.store_op
 }
 
-fn check_semaphore_realms(
+fn semaphore_realm(capture: &Capture, semaphore: ObjectId) -> Option<usize> {
+    capture
+        .objects
+        .get(semaphore)
+        .and_then(|entry| entry.device)
+        .map(|device| device as usize)
+}
+
+struct SemaphoreRoute {
+    waits: Vec<SemaphoreSignal>,
+    signals: Vec<SemaphoreSignal>,
+    foreign_signals: Vec<ObjectId>,
+    producers: BTreeSet<usize>,
+}
+
+fn route_semaphores(
     capture: &Capture,
     realm: usize,
+    waits: &[SemaphoreSignal],
     signals: &[SemaphoreSignal],
-    role: &str,
-) -> Result<(), Error> {
-    for signal in signals {
-        let Some(entry) = capture.objects.get(signal.semaphore) else {
+    exported: &BTreeMap<ObjectId, BTreeSet<usize>>,
+) -> SemaphoreRoute {
+    let mut route = SemaphoreRoute {
+        waits: Vec::new(),
+        signals: Vec::new(),
+        foreign_signals: Vec::new(),
+        producers: BTreeSet::new(),
+    };
+    for wait in waits {
+        let foreign = semaphore_realm(capture, wait.semaphore).filter(|owner| *owner != realm);
+        let producers = exported.get(&wait.semaphore);
+        if foreign.is_none() && producers.is_none() {
+            route.waits.push(*wait);
             continue;
-        };
-        if entry.device != Some(realm as u32) {
-            return Err(Error::UnsupportedCapture(format!(
-                "semaphore #{} is used to {role} on {realm}, but it belongs to captured device {:?}; cross-realm semaphores need an external handle and cannot be replayed",
-                signal.semaphore.raw(),
-                entry.device
-            )));
+        }
+        if let Some(owner) = foreign {
+            route.producers.insert(owner);
+        }
+        if let Some(producers) = producers {
+            route.producers.extend(producers.iter().copied());
         }
     }
-    Ok(())
+    for signal in signals {
+        if semaphore_realm(capture, signal.semaphore).is_some_and(|owner| owner != realm) {
+            route.foreign_signals.push(signal.semaphore);
+        } else {
+            route.signals.push(*signal);
+        }
+    }
+    route
 }
 
 #[cfg(test)]
@@ -8023,33 +8039,78 @@ mod tests {
 }
 
 #[cfg(test)]
-mod semaphore_realm_tests {
+mod semaphore_route_tests {
     use super::*;
     use lampas_core::GraphicsApi;
     use lampas_model::vulkan::{Object, Semaphore};
 
-    #[test]
-    fn semaphore_realm_mismatch_fails_fast() {
+    fn capture_with(devices: &[(ObjectId, u32)]) -> Capture {
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
-        let semaphore = ObjectId::from_raw(51);
-        capture.objects.insert(
-            semaphore,
-            Some(1),
-            "semaphore".to_owned(),
-            Object::Semaphore(Semaphore {
-                timeline: false,
-                initial_value: 0,
-            }),
-        );
-        let signals = [SemaphoreSignal {
+        for (id, device) in devices {
+            capture.objects.insert(
+                *id,
+                Some(*device),
+                "semaphore".to_owned(),
+                Object::Semaphore(Semaphore {
+                    timeline: false,
+                    initial_value: 0,
+                }),
+            );
+        }
+        capture
+    }
+
+    fn signal(semaphore: ObjectId) -> SemaphoreSignal {
+        SemaphoreSignal {
             semaphore,
             value: 0,
             stage_mask: 0,
-        }];
-        assert!(check_semaphore_realms(&capture, 1, &signals, "wait").is_ok());
-        assert!(matches!(
-            check_semaphore_realms(&capture, 0, &signals, "wait"),
-            Err(Error::UnsupportedCapture(_))
-        ));
+        }
+    }
+
+    #[test]
+    fn same_realm_semaphores_stay_local() {
+        let local = ObjectId::from_raw(41);
+        let capture = capture_with(&[(local, 0)]);
+        let route = route_semaphores(
+            &capture,
+            0,
+            &[signal(local)],
+            &[signal(local)],
+            &BTreeMap::new(),
+        );
+        assert_eq!(route.waits.len(), 1);
+        assert_eq!(route.waits[0].semaphore, local);
+        assert_eq!(route.signals.len(), 1);
+        assert_eq!(route.signals[0].semaphore, local);
+        assert!(route.foreign_signals.is_empty());
+        assert!(route.producers.is_empty());
+    }
+
+    #[test]
+    fn foreign_semaphores_join_their_owner_realm() {
+        let foreign = ObjectId::from_raw(42);
+        let capture = capture_with(&[(foreign, 1)]);
+        let route = route_semaphores(
+            &capture,
+            0,
+            &[signal(foreign)],
+            &[signal(foreign)],
+            &BTreeMap::new(),
+        );
+        assert!(route.waits.is_empty());
+        assert!(route.signals.is_empty());
+        assert_eq!(route.foreign_signals, vec![foreign]);
+        assert_eq!(route.producers, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn imported_semaphore_joins_exporting_realm() {
+        let imported = ObjectId::from_raw(43);
+        let capture = capture_with(&[(imported, 0)]);
+        let exported = BTreeMap::from([(imported, BTreeSet::from([1]))]);
+        let route = route_semaphores(&capture, 0, &[signal(imported)], &[], &exported);
+        assert!(route.waits.is_empty());
+        assert_eq!(route.producers, BTreeSet::from([1]));
     }
 }
