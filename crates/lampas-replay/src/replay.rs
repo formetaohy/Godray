@@ -5326,7 +5326,7 @@ impl Replayer {
                     if item.host_writes {
                         self.drain_device()?;
                     }
-                    self.submit(item, &plan.waits[*index])?;
+                    self.submit(capture, item, &plan.waits[*index])?;
                 }
                 crate::schedule::Operation::SparseBind(bind) => {
                     self.bind_sparse(capture, bind, &plan.waits[*index])?;
@@ -5513,6 +5513,8 @@ impl Replayer {
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
         let realm_index = self.federation.queue_device(capture, bind.queue)?;
+        check_semaphore_realms(capture, realm_index, waits, "wait")?;
+        check_semaphore_realms(capture, realm_index, &bind.signals, "signal")?;
         let injected = self.upload_wait(realm_index);
         let context = self.federation.realm(realm_index);
         let queue = context.queue(bind.queue)?;
@@ -5882,7 +5884,14 @@ impl Replayer {
         Some((transfer.semaphore(), transfer.final_value()))
     }
 
-    fn submit(&mut self, item: &Recorded<'_>, waits: &[SemaphoreSignal]) -> Result<(), Error> {
+    fn submit(
+        &mut self,
+        capture: &Capture,
+        item: &Recorded<'_>,
+        waits: &[SemaphoreSignal],
+    ) -> Result<(), Error> {
+        check_semaphore_realms(capture, item.realm, waits, "wait")?;
+        check_semaphore_realms(capture, item.realm, &item.submission.signals, "signal")?;
         let submission = item.submission;
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
         let injected = self.upload_wait(item.realm);
@@ -7698,6 +7707,27 @@ fn same_attachment(a: &Attachment, b: &Attachment) -> bool {
         && a.store_op == b.store_op
 }
 
+fn check_semaphore_realms(
+    capture: &Capture,
+    realm: usize,
+    signals: &[SemaphoreSignal],
+    role: &str,
+) -> Result<(), Error> {
+    for signal in signals {
+        let Some(entry) = capture.objects.get(signal.semaphore) else {
+            continue;
+        };
+        if entry.device != Some(realm as u32) {
+            return Err(Error::UnsupportedCapture(format!(
+                "semaphore #{} is used to {role} on {realm}, but it belongs to captured device {:?}; cross-realm semaphores need an external handle and cannot be replayed",
+                signal.semaphore.raw(),
+                entry.device
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7713,5 +7743,37 @@ mod tests {
         assert_eq!(stats.recordings(), 2);
         assert_eq!(stats.repeated(), 1);
         assert_eq!(stats.reused(), 1);
+    }
+}
+
+#[cfg(test)]
+mod semaphore_realm_tests {
+    use super::*;
+    use lampas_core::GraphicsApi;
+    use lampas_model::vulkan::{Object, Semaphore};
+
+    #[test]
+    fn semaphore_realm_mismatch_fails_fast() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(51);
+        capture.objects.insert(
+            semaphore,
+            Some(1),
+            "semaphore".to_owned(),
+            Object::Semaphore(Semaphore {
+                timeline: false,
+                initial_value: 0,
+            }),
+        );
+        let signals = [SemaphoreSignal {
+            semaphore,
+            value: 0,
+            stage_mask: 0,
+        }];
+        assert!(check_semaphore_realms(&capture, 1, &signals, "wait").is_ok());
+        assert!(matches!(
+            check_semaphore_realms(&capture, 0, &signals, "wait"),
+            Err(Error::UnsupportedCapture(_))
+        ));
     }
 }
