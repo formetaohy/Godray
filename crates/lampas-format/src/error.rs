@@ -43,6 +43,8 @@ pub enum Error {
     RecordTooLarge { id: ChunkId, size: u64, limit: u64 },
     #[error("capture exceeds the {limit} byte limit while adding {id}")]
     CaptureTooLarge { id: ChunkId, limit: u64 },
+    #[error("capture spool exceeds the {limit} byte limit")]
+    CaptureBudget { limit: u64 },
     #[error("too many chunks: {0}")]
     TooManyChunks(u32),
     #[error("chunk {id} payload exceeds the stored length")]

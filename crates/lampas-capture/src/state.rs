@@ -1313,6 +1313,7 @@ pub struct ExternalSemaphores {
 
 pub struct Tables {
     pub spool: SpoolTarget,
+    pub request: Option<CaptureRequest>,
     pub capture_phase: std::sync::atomic::AtomicU8,
     pub recording_sequence: std::sync::atomic::AtomicU32,
     pub overhead_record_commands: std::sync::atomic::AtomicU64,
@@ -1381,11 +1382,13 @@ pub struct Registry {
 }
 
 impl Tables {
-    fn new(spool: SpoolTarget, active: bool) -> Self {
+    fn new(spool: SpoolTarget, request: Option<CaptureRequest>) -> Self {
+        let active = request.is_some();
         let object_spools =
             std::array::from_fn(|_| Mutex::new(lampas_format::ChunkSpool::new(&spool)));
         Self {
             spool,
+            request,
             capture_phase: std::sync::atomic::AtomicU8::new(if active {
                 CAPTURE_ACTIVE
             } else {
@@ -1607,12 +1610,24 @@ impl Tables {
         self.push_blocker(format!(
             "{message}, so the capture is aborted and no capture file is written"
         ));
-        let _ = self.capture_phase.compare_exchange(
-            CAPTURE_ACTIVE,
-            CAPTURE_FAULTED,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        );
+        let first = self
+            .capture_phase
+            .compare_exchange(
+                CAPTURE_ACTIVE,
+                CAPTURE_FAULTED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok();
+        if first
+            && let Some(request) = self.request.as_ref()
+            && let Err(error) = crate::host::publish_failure(&request.path, &message)
+        {
+            eprintln!(
+                "w capture failure journal {}: {error}",
+                crate::host::failure_path(&request.path).display()
+            );
+        }
     }
 
     pub fn pending_read(
@@ -1801,12 +1816,11 @@ static TABLES: OnceLock<Tables> = OnceLock::new();
 pub fn tables() -> &'static Tables {
     TABLES.get_or_init(|| {
         let request = CaptureRequest::from_environment().ok().flatten();
-        let active = request.is_some();
         let spool = match request.as_ref() {
-            Some(request) => SpoolTarget::beside(&request.path),
+            Some(request) => SpoolTarget::beside_limited(&request.path, request.max_bytes),
             None => SpoolTarget::temporary(),
         };
-        Tables::new(spool, active)
+        Tables::new(spool, request)
     })
 }
 
@@ -2879,10 +2893,7 @@ impl Layer {
                 None
             }
         };
-        let spool = match request.as_ref() {
-            Some(request) => SpoolTarget::beside(&request.path),
-            None => SpoolTarget::temporary(),
-        };
+        let spool = tables().spool.clone();
         Self {
             request,
             frames: ChunkSpool::new(&spool),
@@ -5012,7 +5023,38 @@ mod capture_fault_tests {
         let missing = std::env::temp_dir()
             .join("lampas-capture-fault-missing-directory")
             .join("capture.lampas");
-        Tables::new(SpoolTarget::beside(&missing), true)
+        let request = CaptureRequest::new(missing.clone(), 1, 1, None).unwrap();
+        Tables::new(SpoolTarget::beside(&missing), Some(request))
+    }
+
+    #[test]
+    fn capture_fault_publishes_the_failure_journal() {
+        let directory = std::env::temp_dir().join(format!(
+            "lampas-capture-fault-journal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("capture.lampas");
+        let request = CaptureRequest::new(output.clone(), 1, 1, Some(1024)).unwrap();
+        let tables = Tables::new(
+            SpoolTarget::beside_limited(&output, request.max_bytes),
+            Some(request),
+        );
+        tables.fault("capture spool exceeds the 1024 byte limit".to_owned());
+        assert!(tables.capture_faulted());
+        assert_eq!(
+            crate::host::read_failure(&output).unwrap().as_deref(),
+            Some("capture spool exceeds the 1024 byte limit")
+        );
+        assert!(
+            tables
+                .blockers_since(0)
+                .iter()
+                .any(|message| message.contains("capture spool exceeds"))
+        );
+        crate::host::clear_failure(&output);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn noisy_text(bytes: usize) -> String {

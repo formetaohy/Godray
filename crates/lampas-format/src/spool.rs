@@ -21,23 +21,78 @@ const PARALLEL_THRESHOLD_BYTES: usize = 4 << 20;
 const STREAM_BATCH_BYTES: usize = 64 << 20;
 const STREAM_FRAGMENT_BYTES: usize = MAX_FRAGMENT_BYTES;
 
+#[derive(Debug)]
+struct SpoolBudget {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl SpoolBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: AtomicU64::new(0),
+        }
+    }
+
+    fn charge(&self, bytes: u64) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = used.saturating_add(bytes);
+            if next > self.limit {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(current) => used = current,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SpoolTarget {
     base: Arc<PathBuf>,
+    budget: Option<Arc<SpoolBudget>>,
 }
 
 impl SpoolTarget {
     pub fn beside(destination: &Path) -> Self {
+        Self::beside_limited(destination, None)
+    }
+
+    pub fn beside_limited(destination: &Path, max_bytes: Option<u64>) -> Self {
         let mut base = destination.as_os_str().to_owned();
         base.push(".spool");
         Self {
             base: Arc::new(PathBuf::from(base)),
+            budget: max_bytes.map(|limit| Arc::new(SpoolBudget::new(limit))),
         }
     }
 
     pub fn temporary() -> Self {
         Self {
             base: Arc::new(std::env::temp_dir().join(format!("lampas-{}", std::process::id()))),
+            budget: None,
+        }
+    }
+
+    fn budget(&self) -> Option<&SpoolBudget> {
+        self.budget.as_deref()
+    }
+
+    fn shares_budget(&self, other: &Self) -> bool {
+        match (&self.budget, &other.budget) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
         }
     }
 
@@ -108,6 +163,7 @@ pub struct ChunkSpool {
     target: SpoolTarget,
     parts: Vec<Part>,
     open: Vec<u8>,
+    charged: u64,
     chunks: u32,
     stats: StreamStats,
     dedup_entries: Vec<([u8; 16], u64)>,
@@ -121,6 +177,7 @@ impl ChunkSpool {
             target: target.clone(),
             parts: Vec::new(),
             open: Vec::new(),
+            charged: 0,
             chunks: 0,
             stats: StreamStats::default(),
             dedup_entries: Vec::new(),
@@ -172,6 +229,42 @@ impl ChunkSpool {
     fn fault(&mut self, error: Error) -> Error {
         self.faulted = true;
         error
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        if let Some(budget) = self.target.budget()
+            && !budget.charge(bytes)
+        {
+            let limit = budget.limit;
+            return Err(self.fault(Error::CaptureBudget { limit }));
+        }
+        self.charged = self.charged.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn refund(&mut self, bytes: u64) {
+        if let Some(budget) = self.target.budget() {
+            budget.release(bytes);
+        }
+        self.charged = self.charged.saturating_sub(bytes);
+    }
+
+    fn release_all(&mut self) {
+        let charged = std::mem::take(&mut self.charged);
+        if let Some(budget) = self.target.budget() {
+            budget.release(charged);
+        }
+    }
+
+    fn transfer_charge(&mut self, other: &mut Self) -> Result<(), Error> {
+        if self.target.shares_budget(&other.target) {
+            self.charged = self.charged.saturating_add(other.charged);
+            other.charged = 0;
+            return Ok(());
+        }
+        self.charge(other.charged)?;
+        other.release_all();
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -362,6 +455,7 @@ impl ChunkSpool {
         if other.chunks == 0 {
             return Ok(());
         }
+        self.transfer_charge(&mut other)?;
         let base = self.len();
         let chunks = self
             .chunks
@@ -420,14 +514,20 @@ impl ChunkSpool {
             return Ok(());
         }
         self.ensure_healthy()?;
+        let len = self.open.len() as u64;
+        self.charge(len)?;
         let path = self.target.reserve();
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
-            Err(error) => return Err(self.fault(error.into())),
+            Err(error) => {
+                self.refund(len);
+                return Err(self.fault(error.into()));
+            }
         };
         if let Err(error) = file.write_all(&self.open) {
             drop(file);
             let _ = std::fs::remove_file(&path);
+            self.refund(len);
             return Err(self.fault(error.into()));
         }
         self.parts.push(Part::File {
@@ -441,14 +541,20 @@ impl ChunkSpool {
     fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.ensure_healthy()?;
         if self.open.is_empty() && bytes.len() >= SPOOL_THRESHOLD_BYTES {
+            let len = bytes.len() as u64;
+            self.charge(len)?;
             let path = self.target.reserve();
             let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => file,
-                Err(error) => return Err(self.fault(error.into())),
+                Err(error) => {
+                    self.refund(len);
+                    return Err(self.fault(error.into()));
+                }
             };
             if let Err(error) = file.write_all(bytes) {
                 drop(file);
                 let _ = std::fs::remove_file(&path);
+                self.refund(len);
                 return Err(self.fault(error.into()));
             }
             self.parts.push(Part::File {
@@ -474,6 +580,7 @@ impl Drop for ChunkSpool {
                 let _ = std::fs::remove_file(path);
             }
         }
+        self.release_all();
     }
 }
 
