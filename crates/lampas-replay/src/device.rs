@@ -747,6 +747,24 @@ mod tests {
     }
 
     #[test]
+    fn two_captured_devices_naming_the_same_gpu_reuse_it_explicitly() {
+        let available = [
+            choice("A", vk::PhysicalDeviceType::DISCRETE_GPU),
+            choice("B", vk::PhysicalDeviceType::INTEGRATED_GPU),
+        ];
+        let mut warnings = Vec::new();
+        let assigned =
+            assign_physical_devices(&[Some("A"), Some("A")], &available, &mut warnings).unwrap();
+        assert_eq!(assigned, vec![0, 0]);
+        assert!(warnings.iter().any(|warning| warning.contains("reuses")));
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.contains("is not available"))
+        );
+    }
+
+    #[test]
     fn unnamed_capture_prefers_the_strongest_unused_device() {
         let available = [
             choice("Integrated", vk::PhysicalDeviceType::INTEGRATED_GPU),
