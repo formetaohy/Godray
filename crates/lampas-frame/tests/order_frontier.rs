@@ -5,8 +5,9 @@ use lampas_frame::capture::FrameOp;
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     Acquire, Buffer, BufferCopy, BufferImageCopy, Command, EventDependency, HostEvent,
-    HostEventKind, HostWrite, Image, MemoryBinding, Object, QueueInfo, Recording, Semaphore,
-    SemaphoreSignal, SparseBind, Submission, SubmissionKind, SubresourceLayers, SubresourceRange,
+    HostEventKind, HostWrite, Image, ImageBarrier, MemoryBinding, Object, QueueInfo, Recording,
+    Semaphore, SemaphoreSignal, SparseBind, Submission, SubmissionKind, SubresourceLayers,
+    SubresourceRange,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -694,4 +695,98 @@ fn frame_ops_for_upgrades_cross_frame_acquire_and_accumulates_sparse_binds() {
     assert_eq!(sequences(&capture, 1), vec![1, 2, 4, 5]);
     capture.frame_ops.push(acquire(6, 1, Some(semaphore())));
     assert_eq!(sequences(&capture, 1), vec![2, 4, 5, 6]);
+}
+
+fn ownership_barrier(source_queue_family: u32, destination_queue_family: u32) -> Command {
+    Command::Barrier {
+        dependency_flags: 0,
+        memory_barriers: Vec::new(),
+        buffer_barriers: Vec::new(),
+        image_barriers: vec![ImageBarrier {
+            image: Some(image()),
+            old_layout: 0,
+            new_layout: 0,
+            range: SubresourceRange {
+                aspect: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            source_stage: 0,
+            source_access: 0,
+            destination_stage: 0,
+            destination_access: 0,
+            source_queue_family,
+            destination_queue_family,
+        }],
+        sync2: false,
+    }
+}
+
+fn clear_image() -> Command {
+    Command::ClearColorImage {
+        image: image(),
+        layout: 0,
+        value: ClearValue::ZERO,
+        ranges: vec![SubresourceRange {
+            aspect: 1,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        }],
+    }
+}
+
+#[test]
+fn cross_frame_release_then_acquire_orders_cross_queue_image_writes() {
+    let mut capture = capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![clear_image(), ownership_barrier(0, 1)],
+        Vec::new(),
+        vec![signal(semaphore())],
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![ownership_barrier(0, 1), clear_image()],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    assert!(!unordered_resources(&capture, 1).contains(&image()));
+}
+
+#[test]
+fn cross_frame_release_without_queue_sync_still_conflicts() {
+    let mut capture = capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![clear_image(), ownership_barrier(0, 1)],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![ownership_barrier(0, 1), clear_image()],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 1).contains(&image()));
 }
