@@ -1450,6 +1450,10 @@ pub type FnCmdSetDescriptorBufferOffsets = unsafe extern "system" fn(
 );
 pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
 pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
+pub type FnWriteResourceDescriptors =
+    unsafe extern "system" fn(vk::Device, u32, *const c_void, *const c_void) -> vk::Result;
+pub type FnWriteSamplerDescriptors =
+    unsafe extern "system" fn(vk::Device, u32, *const c_void, *const c_void) -> vk::Result;
 pub type FnTransitionImageLayout = unsafe extern "system" fn(
     vk::Device,
     u32,
@@ -1780,6 +1784,8 @@ pub struct DeviceNext {
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
+    pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
+    pub write_sampler_descriptors: Option<FnWriteSamplerDescriptors>,
     pub transition_image_layout: Option<FnTransitionImageLayout>,
     pub copy_image_to_memory: Option<FnCopyImageToMemory>,
     pub copy_memory_to_image: Option<FnCopyMemoryToImage>,
@@ -2324,6 +2330,8 @@ impl DeviceNext {
                 cmd_bind_resource_heap: load_optional!(c"vkCmdBindResourceHeapEXT"),
                 cmd_bind_sampler_heap: load_optional!(c"vkCmdBindSamplerHeapEXT"),
                 cmd_push_data: load_optional!(c"vkCmdPushDataEXT"),
+                write_resource_descriptors: load_optional!(c"vkWriteResourceDescriptorsEXT"),
+                write_sampler_descriptors: load_optional!(c"vkWriteSamplerDescriptorsEXT"),
                 transition_image_layout: load_alias!(
                     c"vkTransitionImageLayout",
                     c"vkTransitionImageLayoutEXT"

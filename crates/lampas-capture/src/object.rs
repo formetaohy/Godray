@@ -949,6 +949,50 @@ pub unsafe extern "system" fn get_descriptor(
     state::record_descriptor_write_shared(descriptor as usize, data_size as u64, kind, content);
 }
 
+pub unsafe extern "system" fn write_resource_descriptors(
+    device: vk::Device,
+    count: u32,
+    resources: *const std::ffi::c_void,
+    descriptors: *const std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(write) = state::next_function(
+        next.write_resource_descriptors,
+        "vkWriteResourceDescriptorsEXT",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { write(device, count, resources, descriptors) };
+    if result == vk::Result::SUCCESS {
+        crate::capability::audit_descriptor_heap_command("vkWriteResourceDescriptorsEXT");
+    }
+    result
+}
+
+pub unsafe extern "system" fn write_sampler_descriptors(
+    device: vk::Device,
+    count: u32,
+    samplers: *const std::ffi::c_void,
+    descriptors: *const std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(write) = state::next_function(
+        next.write_sampler_descriptors,
+        "vkWriteSamplerDescriptorsEXT",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { write(device, count, samplers, descriptors) };
+    if result == vk::Result::SUCCESS {
+        crate::capability::audit_descriptor_heap_command("vkWriteSamplerDescriptorsEXT");
+    }
+    result
+}
+
 fn descriptor_buffer_content(
     address: u64,
     range: u64,
