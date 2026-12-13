@@ -2645,6 +2645,10 @@ pub fn push_descriptor_targets(
     ))
 }
 
+fn descriptor_slot_index(relative: u64, stride: u64) -> u32 {
+    u32::try_from(relative / stride.max(1)).unwrap_or(u32::MAX)
+}
+
 fn descriptor_span_stride(
     writes: &[((ObjectId, u64), DescriptorWrite)],
     lower: u64,
@@ -2785,24 +2789,29 @@ pub fn resolve_descriptor_buffer_set_shared(
                 binding.binding
             ));
         }
-        let mut written = 0u32;
+        let mut slot_contents: BTreeMap<u32, &DescriptorWrite> = BTreeMap::new();
         for (key, write) in writes
             .iter()
             .filter(|(key, _)| key.1 >= lower && key.1 < upper)
         {
-            let descriptor_size = write.size.max(1);
-            let relative = key.1.saturating_sub(lower);
-            let array_index = u32::try_from(relative / descriptor_size).unwrap_or(u32::MAX);
-            if array_index >= count || write.kind != declared {
+            if write.kind != declared {
                 continue;
             }
+            let relative = key.1.saturating_sub(lower);
+            let array_index = descriptor_slot_index(relative, stride.max(write.size));
+            if array_index >= count {
+                continue;
+            }
+            slot_contents.entry(array_index).or_insert(write);
+        }
+        let written = u32::try_from(slot_contents.len()).unwrap_or(u32::MAX);
+        for (array_index, write) in slot_contents {
             bindings.push(DescriptorBindingContent {
                 binding: binding.binding,
                 array_index,
                 descriptor_type: declared,
                 content: write.content.clone(),
             });
-            written += 1;
         }
         missing += count.saturating_sub(written) as usize;
     }
@@ -5020,5 +5029,15 @@ mod descriptor_stride_tests {
             descriptor_span_stride(&writes, 0, 16, DescriptorKind::StorageBuffer),
             0
         );
+    }
+
+    #[test]
+    fn slot_index_uses_the_binding_stride() {
+        assert_eq!(descriptor_slot_index(0, 24), 0);
+        assert_eq!(descriptor_slot_index(24, 24), 1);
+        assert_eq!(descriptor_slot_index(47, 24), 1);
+        assert_eq!(descriptor_slot_index(48, 24), 2);
+        assert_eq!(descriptor_slot_index(96, 32), 3);
+        assert_eq!(descriptor_slot_index(5, 0), 5);
     }
 }
