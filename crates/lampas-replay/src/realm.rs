@@ -612,6 +612,9 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_copy_memory_to_image: None,
         cmd_copy_image_to_memory: None,
         cmd_write_marker_to_memory: None,
+        cmd_bind_resource_heap: None,
+        cmd_bind_sampler_heap: None,
+        cmd_push_data: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -738,6 +741,9 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR");
     extended!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR");
     extended!(cmd_write_marker_to_memory, c"vkCmdWriteMarkerToMemoryAMD");
+    extended!(cmd_bind_resource_heap, c"vkCmdBindResourceHeapEXT");
+    extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
+    extended!(cmd_push_data, c"vkCmdPushDataEXT");
     optional.set_viewport_with_count =
         command_pointer(instance, handle, c"vkCmdSetViewportWithCount")
             .or_else(|| command_pointer(instance, handle, c"vkCmdSetViewportWithCountEXT"))

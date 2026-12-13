@@ -105,7 +105,7 @@ pub fn descriptor_heap_extension(info: &vk::DeviceCreateInfo<'_>) -> Option<&'st
 
 pub fn descriptor_heap_command_blocker_detail(function: &str, detail: Option<&str>) -> String {
     format!(
-        "the captured program used {function}{}, whose descriptor heap memory and bindings lampas does not model, so the capture is marked unsupported",
+        "the captured program used {function}{}, whose descriptor heap contents lampas cannot reconstruct, so the capture is marked unsupported",
         detail.unwrap_or("")
     )
 }
@@ -116,7 +116,7 @@ pub fn audit_device_create(info: &vk::DeviceCreateInfo<'_>) {
     }
     if let Some(name) = descriptor_heap_extension(info) {
         state::warning_now(format!(
-            "the captured program enabled {name}; descriptor heap command use will mark the capture unsupported"
+            "the captured program enabled {name}; descriptor heap writes will mark the capture unsupported"
         ));
     }
 }
@@ -366,7 +366,7 @@ mod tests {
         assert!(descriptor_heap_extension(&info).is_none());
         assert!(
             descriptor_heap_command_blocker_detail("vkCmdBindResourceHeapEXT", None)
-                .contains("does not model")
+                .contains("cannot reconstruct")
         );
         assert!(
             descriptor_heap_command_blocker_detail(

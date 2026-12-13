@@ -81,7 +81,43 @@ pub struct OptionalCommands {
     pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
     pub cmd_write_marker_to_memory: Option<crate::address::FnCmdWriteMarkerToMemoryAmd>,
+    pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
+    pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
+    pub cmd_push_data: Option<FnCmdPushData>,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DeviceAddressRange {
+    pub address: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+pub struct BindHeapInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub heap_range: DeviceAddressRange,
+    pub reserved_range_offset: u64,
+    pub reserved_range_size: u64,
+}
+
+#[repr(C)]
+pub struct HostAddressRangeConst {
+    pub address: *const std::ffi::c_void,
+    pub size: usize,
+}
+
+#[repr(C)]
+pub struct PushDataInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub offset: u32,
+    pub data: HostAddressRangeConst,
+}
+
+pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const BindHeapInfo);
+pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const PushDataInfo);
 
 pub type FnCmdTraceRaysIndirect2 = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
 

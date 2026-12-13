@@ -1,4 +1,4 @@
-use ash::vk::{self, Handle};
+﻿use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 
 use crate::address::{
@@ -477,24 +477,6 @@ pub(crate) struct HostAddressRange {
     pub size: usize,
 }
 
-unsafe fn bind_heap_detail(info: *const std::ffi::c_void) -> Option<String> {
-    if info.is_null() {
-        return None;
-    }
-    let info = unsafe { &*(info as *const BindHeapInfo) };
-    if info.s_type != BIND_HEAP_INFO_EXT {
-        return None;
-    }
-    Some(format!(
-        " (heap 0x{:x}+{:#x}, reserved {}..{})",
-        info.heap_range.address,
-        info.heap_range.size,
-        info.reserved_range_offset,
-        info.reserved_range_offset
-            .saturating_add(info.reserved_range_size)
-    ))
-}
-
 unsafe fn payload_hash(address: *const std::ffi::c_void, size: usize) -> Option<u64> {
     if address.is_null() || size == 0 {
         return None;
@@ -518,32 +500,6 @@ unsafe fn payload_preview(address: *const std::ffi::c_void, size: usize) -> Opti
         text.push_str("..");
     }
     Some(text)
-}
-
-unsafe fn push_data_detail(info: *const std::ffi::c_void) -> Option<String> {
-    if info.is_null() {
-        return None;
-    }
-    let info = unsafe { &*(info as *const PushDataInfo) };
-    if info.s_type != PUSH_DATA_INFO_EXT {
-        return None;
-    }
-    let hash = unsafe { payload_hash(info.data.address, info.data.size) };
-    let preview = unsafe { payload_preview(info.data.address, info.data.size) };
-    match (hash, preview) {
-        (Some(hash), Some(preview)) => Some(format!(
-            " (offset {}, {} data bytes, payload 0x{hash:016x}, bytes 0x{preview})",
-            info.offset, info.data.size
-        )),
-        (Some(hash), None) => Some(format!(
-            " (offset {}, {} data bytes, payload 0x{hash:016x})",
-            info.offset, info.data.size
-        )),
-        _ => Some(format!(
-            " (offset {}, {} data bytes)",
-            info.offset, info.data.size
-        )),
-    }
 }
 
 pub(crate) unsafe fn host_ranges_detail(
@@ -588,20 +544,59 @@ pub(crate) unsafe fn host_ranges_detail(
     ))
 }
 
+unsafe fn record_bind_heap(
+    entry: &crate::state::RecordingEntry,
+    sampler: bool,
+    info: *const std::ffi::c_void,
+) {
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*(info as *const BindHeapInfo) };
+    if info.s_type != BIND_HEAP_INFO_EXT {
+        return;
+    }
+    let Some((buffer, offset)) =
+        state::buffer_span_at_address(info.heap_range.address, info.heap_range.size)
+    else {
+        state::blocker_now(format!(
+            "a descriptor heap bind covers device address 0x{:x} with size 0x{:x}, which does not belong to a captured buffer, so the command cannot be replayed",
+            info.heap_range.address, info.heap_range.size
+        ));
+        return;
+    };
+    if sampler {
+        crate::emit::descriptor::bind_sampler_heap(
+            entry,
+            buffer,
+            offset,
+            info.heap_range.size,
+            info.reserved_range_offset,
+            info.reserved_range_size,
+        );
+    } else {
+        crate::emit::descriptor::bind_resource_heap(
+            entry,
+            buffer,
+            offset,
+            info.heap_range.size,
+            info.reserved_range_offset,
+            info.reserved_range_size,
+        );
+    }
+}
+
 pub unsafe extern "system" fn bind_resource_heap(
     command_buffer: vk::CommandBuffer,
     info: *const std::ffi::c_void,
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _| {
+        |next, entry| {
             if let Some(bind) = next.cmd_bind_resource_heap {
                 unsafe { bind(command_buffer, info) };
             }
-            crate::capability::audit_descriptor_heap_command_detail(
-                "vkCmdBindResourceHeapEXT",
-                unsafe { bind_heap_detail(info) },
-            );
+            unsafe { record_bind_heap(entry, false, info) };
         },
         || {},
     );
@@ -613,14 +608,11 @@ pub unsafe extern "system" fn bind_sampler_heap(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _| {
+        |next, entry| {
             if let Some(bind) = next.cmd_bind_sampler_heap {
                 unsafe { bind(command_buffer, info) };
             }
-            crate::capability::audit_descriptor_heap_command_detail(
-                "vkCmdBindSamplerHeapEXT",
-                unsafe { bind_heap_detail(info) },
-            );
+            unsafe { record_bind_heap(entry, true, info) };
         },
         || {},
     );
@@ -632,13 +624,31 @@ pub unsafe extern "system" fn push_data(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _| {
+        |next, entry| {
             if let Some(push) = next.cmd_push_data {
                 unsafe { push(command_buffer, info) };
             }
-            crate::capability::audit_descriptor_heap_command_detail("vkCmdPushDataEXT", unsafe {
-                push_data_detail(info)
-            });
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*(info as *const PushDataInfo) };
+            if info.s_type != PUSH_DATA_INFO_EXT {
+                return;
+            }
+            let data: &[u8] = if info.data.size == 0 {
+                &[]
+            } else if info.data.address.is_null() {
+                state::blocker_now(
+                    "vkCmdPushDataEXT carries a null data address with a non zero size, so the payload cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(info.data.address.cast::<u8>(), info.data.size)
+                }
+            };
+            crate::emit::descriptor::push_data(entry, info.offset, data);
         },
         || {},
     );
@@ -5172,39 +5182,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptor_heap_details_name_ranges_and_payloads() {
-        let bind = BindHeapInfo {
-            s_type: BIND_HEAP_INFO_EXT,
-            p_next: std::ptr::null(),
-            heap_range: HeapAddressRange {
-                address: 0x1000,
-                size: 0x2000,
-            },
-            reserved_range_offset: 0x40,
-            reserved_range_size: 0x80,
-        };
-        assert_eq!(
-            unsafe { bind_heap_detail(&bind as *const _ as *const std::ffi::c_void) },
-            Some(" (heap 0x1000+0x2000, reserved 64..192)".to_owned())
-        );
-        let push_bytes = [0xab; 32];
-        let push = PushDataInfo {
-            s_type: PUSH_DATA_INFO_EXT,
-            p_next: std::ptr::null(),
-            offset: 16,
-            data: HostAddressRangeConst {
-                address: push_bytes.as_ptr().cast(),
-                size: push_bytes.len(),
-            },
-        };
-        let push_hash = xxhash_rust::xxh3::xxh3_64(&push_bytes);
-        let push_preview = format!("{}..", "ab".repeat(16));
-        assert_eq!(
-            unsafe { push_data_detail(&push as *const _ as *const std::ffi::c_void) },
-            Some(format!(
-                " (offset 16, 32 data bytes, payload 0x{push_hash:016x}, bytes 0x{push_preview})"
-            ))
-        );
+    fn descriptor_heap_host_ranges_name_hashes_and_previews() {
         let mut first = [0x11u8; 16];
         let mut second = [0x22u8; 32];
         let first_preview = "11".repeat(16);

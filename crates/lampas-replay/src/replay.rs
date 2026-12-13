@@ -12,7 +12,10 @@ use lampas_model::vulkan::{
     SubresourceRange,
 };
 
-use crate::context::{Context, image_layout, raw_clear};
+use crate::context::{
+    BindHeapInfo, Context, DeviceAddressRange, HostAddressRangeConst, PushDataInfo, image_layout,
+    raw_clear,
+};
 use crate::descriptor;
 use crate::error::{Error, check};
 use crate::object::{Scene, preserved_store};
@@ -1930,6 +1933,73 @@ impl Replayer {
                 }
             }
             Command::BindDescriptorBuffers { .. } => {}
+            Command::BindResourceHeap {
+                buffer: heap,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => {
+                let bind = self
+                    .realm()
+                    .optional
+                    .cmd_bind_resource_heap
+                    .ok_or(Error::UnsupportedCommand("descriptor heap binding"))?;
+                let address = self.scene.buffer_address(*heap)? + offset;
+                let info = BindHeapInfo {
+                    s_type: 1_000_135_003,
+                    p_next: std::ptr::null(),
+                    heap_range: DeviceAddressRange {
+                        address,
+                        size: *size,
+                    },
+                    reserved_range_offset: *reserved_offset,
+                    reserved_range_size: *reserved_size,
+                };
+                unsafe { bind(buffer, &info) };
+            }
+            Command::BindSamplerHeap {
+                buffer: heap,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => {
+                let bind = self
+                    .realm()
+                    .optional
+                    .cmd_bind_sampler_heap
+                    .ok_or(Error::UnsupportedCommand("descriptor sampler heap binding"))?;
+                let address = self.scene.buffer_address(*heap)? + offset;
+                let info = BindHeapInfo {
+                    s_type: 1_000_135_003,
+                    p_next: std::ptr::null(),
+                    heap_range: DeviceAddressRange {
+                        address,
+                        size: *size,
+                    },
+                    reserved_range_offset: *reserved_offset,
+                    reserved_range_size: *reserved_size,
+                };
+                unsafe { bind(buffer, &info) };
+            }
+            Command::PushData { offset, data } => {
+                let push = self
+                    .realm()
+                    .optional
+                    .cmd_push_data
+                    .ok_or(Error::UnsupportedCommand("descriptor heap push data"))?;
+                let info = PushDataInfo {
+                    s_type: 1_000_135_004,
+                    p_next: std::ptr::null(),
+                    offset: *offset,
+                    data: HostAddressRangeConst {
+                        address: data.as_ptr().cast(),
+                        size: data.len(),
+                    },
+                };
+                unsafe { push(buffer, &info) };
+            }
             Command::BindShaders { stages, shaders } => {
                 let bind = self
                     .realm()

@@ -370,3 +370,78 @@ pub fn push_descriptor_set_with_template(
     let bindings = crate::object::template_bindings(&template_data, data);
     emit_push_descriptor_set(entry, template_data.bind_point, layout, set, &bindings);
 }
+
+fn emit_bind_heap(
+    entry: &crate::state::RecordingEntry,
+    tag: u8,
+    buffer: ObjectId,
+    offset: u64,
+    size: u64,
+    reserved_offset: u64,
+    reserved_size: u64,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag);
+        put_object(writer, buffer);
+        writer.u64(offset);
+        writer.u64(size);
+        writer.u64(reserved_offset);
+        writer.u64(reserved_size);
+        state.use_resource(buffer);
+    });
+}
+
+pub fn bind_resource_heap(
+    entry: &crate::state::RecordingEntry,
+    buffer: ObjectId,
+    offset: u64,
+    size: u64,
+    reserved_offset: u64,
+    reserved_size: u64,
+) {
+    emit_bind_heap(
+        entry,
+        tag::BIND_RESOURCE_HEAP,
+        buffer,
+        offset,
+        size,
+        reserved_offset,
+        reserved_size,
+    );
+}
+
+pub fn bind_sampler_heap(
+    entry: &crate::state::RecordingEntry,
+    buffer: ObjectId,
+    offset: u64,
+    size: u64,
+    reserved_offset: u64,
+    reserved_size: u64,
+) {
+    emit_bind_heap(
+        entry,
+        tag::BIND_SAMPLER_HEAP,
+        buffer,
+        offset,
+        size,
+        reserved_offset,
+        reserved_size,
+    );
+}
+
+pub fn push_data(entry: &crate::state::RecordingEntry, offset: u32, data: &[u8]) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |_state, writer| {
+        writer.u8(tag::PUSH_DATA);
+        writer.u32(offset);
+        writer
+            .count(data.len())
+            .expect("lampas push data size fits the capture format");
+        writer.bytes(data);
+    });
+}

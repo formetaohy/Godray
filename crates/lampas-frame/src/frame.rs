@@ -1280,6 +1280,9 @@ const fn mutates_state(command: &Command) -> bool {
             | Command::BindDescriptorSets { .. }
             | Command::SetDescriptorBufferOffsets { .. }
             | Command::PushDescriptorSet { .. }
+            | Command::BindResourceHeap { .. }
+            | Command::BindSamplerHeap { .. }
+            | Command::PushData { .. }
             | Command::BindVertexBuffers { .. }
             | Command::BindIndexBuffer { .. }
             | Command::PushConstants { .. }
@@ -4121,6 +4124,9 @@ impl<'a> Walker<'a> {
             }
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
             Command::BindDescriptorBuffers { .. } => {}
+            Command::BindResourceHeap { .. }
+            | Command::BindSamplerHeap { .. }
+            | Command::PushData { .. } => {}
             Command::BindShaders { stages, shaders } => {
                 for (stage, shader) in stages.iter().zip(shaders.iter()) {
                     if shader.is_none() {

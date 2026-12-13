@@ -239,6 +239,9 @@ pub mod tag {
     pub const UPDATE_MEMORY: u8 = 67;
     pub const COPY_QUERY_POOL_RESULTS_MEMORY: u8 = 68;
     pub const WRITE_MEMORY_MARKER: u8 = 69;
+    pub const BIND_RESOURCE_HEAP: u8 = 70;
+    pub const BIND_SAMPLER_HEAP: u8 = 71;
+    pub const PUSH_DATA: u8 = 72;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -711,6 +714,24 @@ pub enum Command {
         layout: ObjectId,
         set: u32,
         bindings: Vec<crate::vulkan::object::DescriptorBindingContent>,
+    },
+    BindResourceHeap {
+        buffer: ObjectId,
+        offset: u64,
+        size: u64,
+        reserved_offset: u64,
+        reserved_size: u64,
+    },
+    BindSamplerHeap {
+        buffer: ObjectId,
+        offset: u64,
+        size: u64,
+        reserved_offset: u64,
+        reserved_size: u64,
+    },
+    PushData {
+        offset: u32,
+        data: Vec<u8>,
     },
     ResetQueryPool {
         pool: ObjectId,
@@ -1762,6 +1783,7 @@ impl Command {
             } => heap_vec(sets).saturating_add(heap_vec(dynamic_offsets)),
             Self::BindVertexBuffers { buffers, .. } => heap_vec(buffers),
             Self::PushConstants { data, .. } => heap_vec(data),
+            Self::PushData { data, .. } => heap_vec(data),
             Self::SetViewport { viewports, .. } => heap_vec(viewports),
             Self::SetScissor { scissors, .. } => heap_vec(scissors),
             Self::CopyBuffer { regions, .. } => heap_vec(regions),
@@ -1853,7 +1875,9 @@ impl Command {
             | Self::SetRayTracingPipelineStackSize { .. }
             | Self::FillMemory { .. }
             | Self::CopyQueryPoolResultsMemory { .. }
-            | Self::WriteMemoryMarker { .. } => 0,
+            | Self::WriteMemoryMarker { .. }
+            | Self::BindResourceHeap { .. }
+            | Self::BindSamplerHeap { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2172,6 +2196,24 @@ impl Command {
                 pool: get_object(reader)?,
                 first: reader.u32()?,
                 count: reader.u32()?,
+            },
+            tag::BIND_RESOURCE_HEAP => Self::BindResourceHeap {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                size: reader.u64()?,
+                reserved_offset: reader.u64()?,
+                reserved_size: reader.u64()?,
+            },
+            tag::BIND_SAMPLER_HEAP => Self::BindSamplerHeap {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                size: reader.u64()?,
+                reserved_offset: reader.u64()?,
+                reserved_size: reader.u64()?,
+            },
+            tag::PUSH_DATA => Self::PushData {
+                offset: reader.u32()?,
+                data: get_bytes(reader)?,
             },
             tag::BEGIN_QUERY => Self::BeginQuery {
                 pool: get_object(reader)?,
@@ -2741,6 +2783,31 @@ impl std::fmt::Display for Command {
             Self::ResetQueryPool { pool, first, count } => {
                 write!(formatter, "ResetQueryPool(#{pool}, {first}, {count})")
             }
+            Self::BindResourceHeap {
+                buffer,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => write!(
+                formatter,
+                "BindResourceHeap(#{buffer}, {offset}, {size}, reserved {reserved_offset}..{})",
+                reserved_offset.saturating_add(*reserved_size)
+            ),
+            Self::BindSamplerHeap {
+                buffer,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => write!(
+                formatter,
+                "BindSamplerHeap(#{buffer}, {offset}, {size}, reserved {reserved_offset}..{})",
+                reserved_offset.saturating_add(*reserved_size)
+            ),
+            Self::PushData { offset, data } => {
+                write!(formatter, "PushData({offset}, {} bytes)", data.len())
+            }
             Self::BeginQuery {
                 pool,
                 query,
@@ -2934,6 +3001,64 @@ impl std::fmt::Display for Command {
                 "WriteMemoryMarker({stage:#x}, #{}, +{}, {marker:#x})",
                 destination.buffer, destination.offset
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_heap_commands_decode_their_operands() {
+        let mut writer = Writer::new();
+        writer.u8(tag::BIND_RESOURCE_HEAP);
+        put_object(&mut writer, ObjectId::from_raw(7));
+        writer.u64(0x1000);
+        writer.u64(0x2000);
+        writer.u64(0x40);
+        writer.u64(0x80);
+        writer.u8(tag::BIND_SAMPLER_HEAP);
+        put_object(&mut writer, ObjectId::from_raw(8));
+        writer.u64(0x3000);
+        writer.u64(0x4000);
+        writer.u64(0);
+        writer.u64(0x200);
+        writer.u8(tag::PUSH_DATA);
+        writer.u32(16);
+        writer.count(4).unwrap();
+        writer.bytes(&[1, 2, 3, 4]);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        match Command::decode(&mut reader).unwrap() {
+            Command::BindResourceHeap {
+                buffer,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => {
+                assert_eq!(buffer, ObjectId::from_raw(7));
+                assert_eq!(offset, 0x1000);
+                assert_eq!(size, 0x2000);
+                assert_eq!(reserved_offset, 0x40);
+                assert_eq!(reserved_size, 0x80);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::BindSamplerHeap { buffer, size, .. } => {
+                assert_eq!(buffer, ObjectId::from_raw(8));
+                assert_eq!(size, 0x4000);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::PushData { offset, data } => {
+                assert_eq!(offset, 16);
+                assert_eq!(data, [1, 2, 3, 4]);
+            }
+            command => panic!("unexpected command {command:?}"),
         }
     }
 }
