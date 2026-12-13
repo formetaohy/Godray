@@ -128,14 +128,21 @@ impl Block {
         self.set(self.app, self.size as usize, libc::PROT_NONE);
     }
 
-    pub fn seal_page(&self, page: usize) {
-        let (address, length) = self.page_bounds(page);
-        self.set(address, length, libc::PROT_NONE);
+    pub fn seal_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.app) {
+            self.set(address, length, libc::PROT_NONE);
+        }
     }
 
     pub fn open_page(&self, page: usize) {
         let (address, length) = self.page_bounds(page);
         self.set(address, length, libc::PROT_READ | libc::PROT_WRITE);
+    }
+
+    pub fn open_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.app) {
+            self.set(address, length, libc::PROT_READ | libc::PROT_WRITE);
+        }
     }
 
     pub fn discard_pages(&self, pages: &[usize]) {
@@ -194,6 +201,8 @@ impl LazyBlock {
     }
 
     pub fn commit_page(&self, _page: usize) {}
+
+    pub fn commit_pages(&self, _pages: &[usize]) {}
 
     pub fn release_pages(&self, pages: &[usize]) {
         for (address, length) in runs(pages, self.size, self.ops) {

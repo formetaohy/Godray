@@ -98,14 +98,21 @@ impl Block {
         protect(self.app.Value.cast(), self.size as usize, PAGE_NOACCESS);
     }
 
-    pub fn seal_page(&self, page: usize) {
-        let (address, length) = self.page_bounds(page);
-        protect(address, length, PAGE_NOACCESS);
+    pub fn seal_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.app()) {
+            protect(address, length, PAGE_NOACCESS);
+        }
     }
 
     pub fn open_page(&self, page: usize) {
         let (address, length) = self.page_bounds(page);
         protect(address, length, PAGE_READWRITE);
+    }
+
+    pub fn open_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.app()) {
+            protect(address, length, PAGE_READWRITE);
+        }
     }
 
     pub fn discard_pages(&self, pages: &[usize]) {
@@ -175,6 +182,14 @@ impl LazyBlock {
         let (address, length) = self.page_bounds(page);
         unsafe {
             VirtualAlloc(address.cast(), length, MEM_COMMIT, PAGE_READWRITE);
+        }
+    }
+
+    pub fn commit_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.reservation) {
+            unsafe {
+                VirtualAlloc(address.cast(), length, MEM_COMMIT, PAGE_READWRITE);
+            }
         }
     }
 

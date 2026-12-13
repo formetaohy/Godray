@@ -59,6 +59,11 @@ impl Watch {
     }
 
     fn seed_page(&self, page: usize, mappings: &[Mapping]) {
+        self.baseline.commit_page(page);
+        self.seed_page_committed(page, mappings);
+    }
+
+    fn seed_page_committed(&self, page: usize, mappings: &[Mapping]) {
         let start = page as u64 * platform::page_size();
         let end = (start + platform::page_size()).min(self.size);
         let page_offset = page * platform::page_size() as usize;
@@ -66,7 +71,6 @@ impl Watch {
         if length == 0 {
             return;
         }
-        self.baseline.commit_page(page);
         unsafe {
             std::ptr::write_bytes(self.baseline.ops().add(page_offset), 0, length);
         }
@@ -549,12 +553,14 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let seal: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|page| matches!(watch.states[*page].load(Ordering::Acquire), OPEN | DIRTY))
+            .collect();
+        watch.shadow.seal_pages(&seal);
         let mut pages = Vec::new();
-        for page in candidates {
-            if !matches!(watch.states[page].load(Ordering::Acquire), OPEN | DIRTY) {
-                continue;
-            }
-            watch.shadow.seal_page(page);
+        for page in seal {
             if watch.states[page]
                 .compare_exchange(OPEN, SCANNING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -570,6 +576,8 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         }
         crate::writerproof::account_scan();
         let mut claimed_pages = Vec::with_capacity(pages.len());
+        let mut seed_pages = Vec::new();
+        let mut unstable = Vec::new();
         for page in pages {
             let start = page as u64 * platform::page_size();
             let end = (start + platform::page_size()).min(watch.size);
@@ -586,17 +594,24 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 unsafe { std::slice::from_raw_parts(watch.shadow.ops().add(offset), length) };
             if first.as_slice() != current {
                 watch.states[page].store(DIRTY, Ordering::Release);
-                watch.shadow.open_page(page);
-                watch.queue_dirty(page);
+                unstable.push(page);
                 continue;
             }
             let (covered, full) = coverage(start, end, &mappings);
             let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
             let fast = proven && full && covered;
             if !fast && !watch.baseline_seeded(page) {
-                watch.seed_page(page, &mappings);
+                seed_pages.push(page);
             }
             claimed_pages.push((page, fast, first));
+        }
+        watch.baseline.commit_pages(&seed_pages);
+        for page in seed_pages {
+            watch.seed_page_committed(page, &mappings);
+        }
+        watch.shadow.open_pages(&unstable);
+        for page in unstable {
+            watch.queue_dirty(page);
         }
         claimed = claimed_pages;
     }
@@ -757,8 +772,8 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 _ => {}
             }
         }
+        watch.shadow.open_pages(&reopen);
         for page in reopen {
-            watch.shadow.open_page(page);
             watch.queue_dirty(page);
         }
         watch.shadow.discard_pages(&reprotect);
