@@ -208,6 +208,5 @@ impl Layer {
 }
 
 pub fn finish_memory(memory: ObjectId) -> crate::watch::Sweep {
-    let _order = crate::order::submission_order();
     crate::watch::finish(memory)
 }

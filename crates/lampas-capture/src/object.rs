@@ -163,10 +163,7 @@ pub unsafe extern "system" fn destroy_buffer(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    {
-        let _order = crate::order::submission_order();
-        state::settle_handle(ObjectKind::Buffer, handle_of(buffer));
-    }
+    state::settle_handle(ObjectKind::Buffer, handle_of(buffer));
     unsafe { (next.destroy_buffer)(device, buffer, allocator) };
     state::destroy_object_shared(ObjectKind::Buffer, handle_of(buffer));
 }
@@ -293,10 +290,7 @@ pub unsafe extern "system" fn destroy_image(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    {
-        let _order = crate::order::submission_order();
-        state::settle_handle(ObjectKind::Image, handle_of(image));
-    }
+    state::settle_handle(ObjectKind::Image, handle_of(image));
     unsafe { (next.destroy_image)(device, image, allocator) };
     state::destroy_object_shared(ObjectKind::Image, handle_of(image));
 }
@@ -1963,10 +1957,7 @@ pub unsafe extern "system" fn destroy_swapchain(
         return;
     };
     let images = { state::unregister_swapchain_shared(swapchain) };
-    {
-        let _order = crate::order::submission_order();
-        state::settle_resources(images.iter().copied());
-    }
+    state::settle_resources(images.iter().copied());
     unsafe { next_destroy(device, swapchain, allocator) };
     for image in images {
         state::destroy_resource_shared(ObjectKind::Image, image);
@@ -2379,7 +2370,6 @@ fn export_memory(memory: vk::DeviceMemory, export: impl FnOnce() -> vk::Result) 
     if memory.is_null() {
         return export();
     }
-    let _order = crate::order::submission_order();
     poison_exported_memory(memory);
     export()
 }
@@ -2472,10 +2462,7 @@ pub unsafe extern "system" fn free_memory(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    {
-        let _order = crate::order::submission_order();
-        state::settle_memory(handle_of(memory));
-    }
+    state::settle_memory(handle_of(memory));
     let sweep = if let Some(id) = state::tables()
         .handles()
         .id(ObjectKind::Memory, handle_of(memory))

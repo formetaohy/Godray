@@ -185,14 +185,7 @@ pub unsafe extern "system" fn copy_memory_to_image(
     let Some(call) = next.copy_memory_to_image else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let capturing = !info.is_null() && tables().capturing();
-    let result = if capturing {
-        let _order = crate::order::submission_order();
-        note_memory_upload(unsafe { &*info });
-        unsafe { call(device, info) }
-    } else {
-        unsafe { call(device, info) }
-    };
+    let result = unsafe { call(device, info) };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;
     }
@@ -264,6 +257,8 @@ pub unsafe extern "system" fn copy_memory_to_image(
     if writes.is_empty() {
         return result;
     }
+    let _order = crate::order::submission_order();
+    note_memory_upload(copy);
     state::record_host_image(HostImageEvent {
         sequence: 0,
         frame_index: 0,
@@ -332,14 +327,7 @@ pub unsafe extern "system" fn copy_image_to_image(
     let Some(call) = next.copy_image_to_image else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let capturing = !info.is_null() && tables().capturing();
-    let result = if capturing {
-        let _order = crate::order::submission_order();
-        note_image_copy(unsafe { &*info });
-        unsafe { call(device, info) }
-    } else {
-        unsafe { call(device, info) }
-    };
+    let result = unsafe { call(device, info) };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;
     }
@@ -385,6 +373,8 @@ pub unsafe extern "system" fn copy_image_to_image(
     if modelled.is_empty() {
         return result;
     }
+    let _order = crate::order::submission_order();
+    note_image_copy(copy);
     state::record_host_image(HostImageEvent {
         sequence: 0,
         frame_index: 0,

@@ -494,6 +494,32 @@ struct PageScan {
     segments: Vec<(u64, Vec<u8>)>,
 }
 
+fn snapshot_range(
+    claimed: &[(usize, bool, Vec<u8>)],
+    start: u64,
+    length: usize,
+) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(length);
+    let mut position = start;
+    let end = start.checked_add(length as u64)?;
+    while position < end {
+        let page = usize::try_from(position / platform::page_size()).ok()?;
+        let (_, _, snapshot) = claimed
+            .iter()
+            .find(|(candidate, _, _)| *candidate == page)?;
+        let page_start = page as u64 * platform::page_size();
+        let offset = usize::try_from(position - page_start).ok()?;
+        let available = snapshot.len().saturating_sub(offset);
+        if available == 0 {
+            return None;
+        }
+        let take = usize::try_from(end - position).ok()?.min(available);
+        bytes.extend_from_slice(&snapshot[offset..offset + take]);
+        position = position.saturating_add(take as u64);
+    }
+    Some(bytes)
+}
+
 fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     let _serial = watch
         .scan
@@ -510,7 +536,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     );
     candidates.sort_unstable();
     candidates.dedup();
-    let claimed: Vec<(usize, bool)>;
+    let claimed: Vec<(usize, bool, Vec<u8>)>;
     let mappings: Vec<Mapping>;
     {
         let _critical = fault_critical();
@@ -543,18 +569,38 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         for page in pages {
             let start = page as u64 * platform::page_size();
             let end = (start + platform::page_size()).min(watch.size);
+            let length = usize::try_from(end - start).unwrap_or(0);
+            if length == 0 {
+                continue;
+            }
+            let page_size = platform::page_size() as usize;
+            let offset = page * page_size;
+            let first = unsafe {
+                std::slice::from_raw_parts(watch.shadow.ops().add(offset), length).to_vec()
+            };
+            let second = unsafe {
+                std::slice::from_raw_parts(watch.shadow.ops().add(offset), length).to_vec()
+            };
+            if first != second {
+                watch.states[page].store(DIRTY, Ordering::Release);
+                watch.shadow.open_page(page);
+                watch.queue_dirty(page);
+                continue;
+            }
             let (covered, full) = coverage(start, end, &mappings);
             let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
             let fast = proven && full && covered;
             if !fast && !watch.baseline_seeded(page) {
                 watch.seed_page(page, &mappings);
             }
-            claimed_pages.push((page, fast));
+            claimed_pages.push((page, fast, first));
         }
         claimed = claimed_pages;
     }
     let mut scans: Vec<PageScan> = Vec::new();
-    for &(page, use_real_reference) in &claimed {
+    for (page, use_real_reference, snapshot) in &claimed {
+        let page = *page;
+        let use_real_reference = *use_real_reference;
         let start = page as u64 * platform::page_size();
         let end = (start + platform::page_size()).min(watch.size);
         let length = usize::try_from(end - start).unwrap_or(0);
@@ -562,9 +608,6 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             continue;
         }
         crate::writerproof::account_page(use_real_reference, length as u64);
-        let page_size = platform::page_size() as usize;
-        let shadow =
-            unsafe { std::slice::from_raw_parts(watch.shadow.ops().add(page * page_size), length) };
         let mut segments = Vec::new();
         if use_real_reference {
             let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -576,7 +619,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 let upper = usize::try_from(last - start).unwrap_or(0);
                 let reference =
                     unsafe { std::slice::from_raw_parts(real as *const u8, upper - lower) };
-                let slice = &shadow[lower..upper];
+                let slice = &snapshot[lower..upper];
                 let mut spans: Vec<(u64, usize, usize)> = Vec::new();
                 collect_diff(slice, reference, first, 64, &mut spans);
                 for (base, first, last) in spans {
@@ -588,12 +631,18 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             segments.append(&mut pieces);
         } else {
             let baseline = unsafe {
-                std::slice::from_raw_parts(watch.baseline.ops().add(page * page_size), length)
+                std::slice::from_raw_parts(
+                    watch
+                        .baseline
+                        .ops()
+                        .add(page * platform::page_size() as usize),
+                    length,
+                )
             };
             let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-            collect_diff(shadow, baseline, start, 0, &mut spans);
+            collect_diff(snapshot, baseline, start, 0, &mut spans);
             for (base, first, last) in spans {
-                segments.push((base, shadow[first..last].to_vec()));
+                segments.push((base, snapshot[first..last].to_vec()));
             }
         }
         scans.push(PageScan { page, segments });
@@ -617,19 +666,13 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                     continue;
                 }
                 let gap = start - tail_end;
-                if gap <= GAP_MERGE_TOLERANCE {
-                    let fill_start = usize::try_from(tail_end).unwrap_or(0);
-                    let fill_len = usize::try_from(gap).unwrap_or(0);
-                    let base = watch.shadow.ops();
-                    if fill_start.saturating_add(fill_len)
-                        <= usize::try_from(watch.size).unwrap_or(0)
-                    {
-                        let fill =
-                            unsafe { std::slice::from_raw_parts(base.add(fill_start), fill_len) };
-                        tail_bytes.extend_from_slice(fill);
-                        tail_bytes.extend_from_slice(&bytes);
-                        continue;
-                    }
+                if gap <= GAP_MERGE_TOLERANCE
+                    && let Some(fill) =
+                        snapshot_range(&claimed, tail_end, usize::try_from(gap).unwrap_or(0))
+                {
+                    tail_bytes.extend_from_slice(&fill);
+                    tail_bytes.extend_from_slice(&bytes);
+                    continue;
                 }
                 runs.push((start, bytes));
             }
@@ -735,6 +778,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn real_allocation() -> Box<[u8; 4096]> {
         Box::new([0u8; 4096])
@@ -784,5 +828,140 @@ mod tests {
                 .values()
                 .any(|watch| watch.memory == memory)
         );
+    }
+
+    #[test]
+    fn snapshot_range_reads_across_page_boundaries() {
+        let page = platform::page_size() as usize;
+        let claimed = vec![
+            (0usize, false, vec![0x11u8; page]),
+            (1usize, false, vec![0x22u8; page]),
+        ];
+        let bytes = snapshot_range(&claimed, (page - 4) as u64, 8).expect("snapshot range");
+        assert_eq!(&bytes[..4], &[0x11; 4]);
+        assert_eq!(&bytes[4..], &[0x22; 4]);
+        assert!(snapshot_range(&claimed, 0, page * 3).is_none());
+    }
+
+    #[test]
+    fn atomic_host_word_writes_are_never_observed_torn() {
+        const SIZE: usize = 64 * 1024;
+        const LIGHT: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+        const DARK: u64 = 0x5555_5555_5555_5555;
+        let memory = ObjectId::from_raw(0x7f00_1003);
+        let mut real = vec![0u8; SIZE];
+        let shadow = map(
+            memory,
+            SIZE as u64,
+            0,
+            SIZE as u64,
+            real.as_mut_ptr() as usize,
+        )
+        .expect("watch mapping");
+        let pointer = shadow as usize;
+        let running = AtomicBool::new(true);
+        let started = AtomicBool::new(false);
+        let observed = AtomicUsize::new(0);
+        let torn = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut flip = false;
+                while running.load(Ordering::Relaxed) {
+                    let word = if flip { LIGHT } else { DARK };
+                    unsafe { (pointer as *mut u64).write_volatile(word) };
+                    flip = !flip;
+                    started.store(true, Ordering::Release);
+                }
+            });
+            scope.spawn(|| {
+                while !started.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..1_000 {
+                    for (written_memory, start, bytes) in scan().writes() {
+                        if *written_memory != memory || *start != 0 || bytes.len() < 8 {
+                            continue;
+                        }
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        let word = u64::from_le_bytes(bytes[..8].try_into().expect("word"));
+                        if word != LIGHT && word != DARK {
+                            torn.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                running.store(false, Ordering::Release);
+            });
+        });
+        for _ in 0..4 {
+            let _ = scan();
+        }
+        let _ = finish(memory);
+        assert!(observed.load(Ordering::Relaxed) > 0);
+        assert_eq!(torn.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_host_payloads_converge_after_the_writer_stops() {
+        const SIZE: usize = 64 * 1024;
+        const PAYLOAD: usize = 512;
+        let memory = ObjectId::from_raw(0x7f00_1004);
+        let mut real = vec![0u8; SIZE];
+        let shadow = map(
+            memory,
+            SIZE as u64,
+            0,
+            SIZE as u64,
+            real.as_mut_ptr() as usize,
+        )
+        .expect("watch mapping");
+        let pointer = shadow as usize;
+        let running = AtomicBool::new(true);
+        let started = AtomicBool::new(false);
+        let final_light = AtomicBool::new(false);
+        let observed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let light = [0xaau8; PAYLOAD];
+                let dark = [0x55u8; PAYLOAD];
+                let mut flip = false;
+                while running.load(Ordering::Relaxed) {
+                    let source = if flip { &light } else { &dark };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer as *mut u8, PAYLOAD);
+                    }
+                    final_light.store(flip, Ordering::Release);
+                    flip = !flip;
+                    started.store(true, Ordering::Release);
+                }
+            });
+            scope.spawn(|| {
+                while !started.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..1_000 {
+                    for (written_memory, start, bytes) in scan().writes() {
+                        if *written_memory == memory && *start == 0 && bytes.len() >= PAYLOAD {
+                            observed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                running.store(false, Ordering::Release);
+            });
+        });
+        let expected = if final_light.load(Ordering::Acquire) {
+            0xaa
+        } else {
+            0x55
+        };
+        for _ in 0..64 {
+            let _ = scan();
+            if real[..PAYLOAD].iter().all(|byte| *byte == expected) {
+                break;
+            }
+        }
+        let _ = finish(memory);
+        assert!(observed.load(Ordering::Relaxed) > 0);
+        assert!(real[..PAYLOAD].iter().all(|byte| *byte == expected));
+        assert!(find(memory).is_none());
     }
 }
