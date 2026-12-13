@@ -10,28 +10,50 @@ pub struct MemoryPlan {
     pub ranges: Vec<(u64, u64)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlapWriter {
+    Host,
+    Device,
+    Unordered,
+}
+
 #[derive(Default)]
 struct MemoryWrites {
     map: crate::dirty::IntervalMap,
     fresh: crate::dirty::IntervalMap,
+    fresh_queues: BTreeMap<Option<usize>, crate::dirty::IntervalMap>,
 }
 
 impl MemoryWrites {
-    fn insert(&mut self, start: u64, end: u64) {
+    fn insert(&mut self, queue: Option<usize>, start: u64, end: u64) {
         self.map.insert(start, end);
         self.fresh.insert(start, end);
+        self.fresh_queues
+            .entry(queue)
+            .or_default()
+            .insert(start, end);
     }
 
     fn intersects(&self, start: u64, end: u64) -> bool {
         self.map.intersects(start, end)
     }
 
-    fn fresh_intersects(&self, start: u64, end: u64) -> bool {
-        self.fresh.intersects(start, end)
+    fn writer(&self, start: u64, end: u64) -> OverlapWriter {
+        let queues = self
+            .fresh_queues
+            .values()
+            .filter(|map| map.intersects(start, end))
+            .count();
+        match queues {
+            0 => OverlapWriter::Host,
+            1 => OverlapWriter::Device,
+            _ => OverlapWriter::Unordered,
+        }
     }
 
     fn settle(&mut self) {
         self.fresh.clear();
+        self.fresh_queues.clear();
     }
 }
 
@@ -88,7 +110,12 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(test)]
 pub fn note_write(memory: ObjectId, start: u64, end: u64) {
+    note_write_on(None, memory, start, end);
+}
+
+pub fn note_write_on(queue: Option<usize>, memory: ObjectId, start: u64, end: u64) {
     if memory.is_none() || end <= start {
         return;
     }
@@ -96,7 +123,7 @@ pub fn note_write(memory: ObjectId, start: u64, end: u64) {
     {
         let mut journal = journal_write();
         journal.generation = journal.generation.wrapping_add(1);
-        journal.entry(memory).writes.insert(start, end);
+        journal.entry(memory).writes.insert(queue, start, end);
     }
     crate::watch::seed_write_ranges_locked(memory, start, end);
 }
@@ -183,20 +210,28 @@ pub fn poisoned(memory: ObjectId) -> bool {
         .is_some_and(|entry| entry.poisoned)
 }
 
-pub fn fresh_intersects(memory: ObjectId, start: u64, end: u64) -> bool {
-    journal_write()
-        .memories
-        .get(&memory)
-        .is_some_and(|entry| entry.poisoned || entry.writes.fresh_intersects(start, end))
+pub fn fresh_writer(memory: ObjectId, start: u64, end: u64) -> OverlapWriter {
+    let journal = journal_write();
+    let Some(entry) = journal.memories.get(&memory) else {
+        return OverlapWriter::Host;
+    };
+    if entry.poisoned {
+        return OverlapWriter::Unordered;
+    }
+    entry.writes.writer(start, end)
 }
 
-pub fn device_write_overlaps(memory: ObjectId, start: u64, end: u64) -> Vec<(u64, u64, bool)> {
+pub fn device_write_overlaps(
+    memory: ObjectId,
+    start: u64,
+    end: u64,
+) -> Vec<(u64, u64, OverlapWriter)> {
     let mut journal = journal_write();
     let Some(entry) = journal.memories.get_mut(&memory) else {
         return Vec::new();
     };
     if entry.poisoned {
-        return vec![(start, end, true)];
+        return vec![(start, end, OverlapWriter::Unordered)];
     }
     entry
         .writes
@@ -205,7 +240,7 @@ pub fn device_write_overlaps(memory: ObjectId, start: u64, end: u64) -> Vec<(u64
         .into_iter()
         .map(|(offset, size)| {
             let last = offset.saturating_add(size);
-            (offset, last, entry.writes.fresh_intersects(offset, last))
+            (offset, last, entry.writes.writer(offset, last))
         })
         .collect()
 }
@@ -415,12 +450,43 @@ mod tests {
         let memory = ObjectId::from_raw(0x7f00_2002);
         let captured = generation();
         note_write(memory, 0, 16);
-        assert!(device_write_overlaps(memory, 0, 16)[0].2);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Device
+        );
         settle_fresh(captured);
-        assert!(device_write_overlaps(memory, 0, 16)[0].2);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Device
+        );
         let current = generation();
         settle_fresh(current);
-        assert!(!device_write_overlaps(memory, 0, 16)[0].2);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Host
+        );
+        forget(memory);
+    }
+
+    #[test]
+    fn multiple_fresh_queues_mark_writer_unordered() {
+        let memory = ObjectId::from_raw(0x7f00_2003);
+        note_write_on(Some(1), memory, 0, 16);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Device
+        );
+        note_write_on(Some(2), memory, 0, 16);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Unordered
+        );
+        let current = generation();
+        settle_fresh(current);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Host
+        );
         forget(memory);
     }
 

@@ -448,7 +448,7 @@ impl Layer {
         scan: crate::scan::SubmitScan,
         resolved_indirect: Vec<crate::scan::ResolvedIndirect>,
     ) -> SubmitPlan {
-        crate::dirty::note_scan_writes(&scan.scans);
+        crate::dirty::note_scan_writes(&scan.scans, queue.as_raw() as usize);
         self.audit_upcoming_device_overlaps();
         if !self.capturing() || self.boundary_taken || submits.is_empty() {
             self.scan_watches();

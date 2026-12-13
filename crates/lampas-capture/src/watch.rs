@@ -417,7 +417,7 @@ pub fn map(
 pub struct Sweep {
     writes: Vec<(ObjectId, u64, Vec<u8>)>,
     pub uncovered: Vec<(ObjectId, u64, u64)>,
-    pub overlapping: Vec<(ObjectId, u64, u64, bool)>,
+    pub overlapping: Vec<(ObjectId, u64, u64, crate::writerproof::OverlapWriter)>,
 }
 
 impl Sweep {
@@ -968,10 +968,10 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             sweep.uncovered.push((watch.memory, *start, end));
         }
         store_baseline(watch, *start, bytes);
-        for (first, last, fresh) in
+        for (first, last, writer) in
             crate::writerproof::device_write_overlaps(watch.memory, *start, end)
         {
-            sweep.overlapping.push((watch.memory, first, last, fresh));
+            sweep.overlapping.push((watch.memory, first, last, writer));
         }
     }
     {
@@ -1155,8 +1155,11 @@ mod tests {
             sweep
                 .overlapping
                 .iter()
-                .any(|(written, first, last, fresh)| {
-                    *written == memory && *first < 16 && *last > 0 && *fresh
+                .any(|(written, first, last, writer)| {
+                    *written == memory
+                        && *first < 16
+                        && *last > 0
+                        && *writer == crate::writerproof::OverlapWriter::Device
                 }),
             "device write overlap was not reported as fresh"
         );

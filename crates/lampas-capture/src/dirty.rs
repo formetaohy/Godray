@@ -506,8 +506,8 @@ fn collect_shader_targets(
     targets
 }
 
-pub fn note_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>) {
-    let mut sink = MemoryWriteSink::journal_only();
+pub fn note_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>, queue: usize) {
+    let mut sink = MemoryWriteSink::journal_on(queue);
     let mut shader_writes = false;
     for scan in scans.values() {
         shader_writes |= scan.shader_writes;
@@ -677,6 +677,7 @@ fn note_image_cells(
 pub struct MemoryWriteSink<'a> {
     pub tracker: Option<&'a mut DirtyTracker>,
     pub journal: bool,
+    pub queue: Option<usize>,
 }
 
 impl<'a> MemoryWriteSink<'a> {
@@ -684,6 +685,7 @@ impl<'a> MemoryWriteSink<'a> {
         Self {
             tracker: Some(tracker),
             journal: true,
+            queue: None,
         }
     }
 
@@ -691,13 +693,15 @@ impl<'a> MemoryWriteSink<'a> {
         Self {
             tracker: Some(tracker),
             journal: false,
+            queue: None,
         }
     }
 
-    pub fn journal_only() -> Self {
+    pub fn journal_on(queue: usize) -> Self {
         Self {
             tracker: None,
             journal: true,
+            queue: Some(queue),
         }
     }
 
@@ -709,7 +713,7 @@ impl<'a> MemoryWriteSink<'a> {
             tracker.note(memory, start, end);
         }
         if self.journal {
-            crate::writerproof::note_write(memory, start, end);
+            crate::writerproof::note_write_on(self.queue, memory, start, end);
         }
     }
 }
