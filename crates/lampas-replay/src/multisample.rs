@@ -26,15 +26,10 @@ impl ImageRestore {
     }
 }
 
-pub fn restore_multisampled(
-    scene: &mut Scene,
-    federation: &crate::federation::Federation,
-    capture: &lampas_frame::Capture,
-    frame: u32,
+fn image_restores(
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     warnings: &mut Vec<String>,
-    transfers: &mut [Option<crate::transfer::Transfer>],
-) -> Result<(), Error> {
+) -> BTreeMap<ObjectId, ImageRestore> {
     let mut images: BTreeMap<ObjectId, ImageRestore> = BTreeMap::new();
     for (id, snapshot) in contents {
         if !snapshot.is_complete() {
@@ -78,6 +73,19 @@ pub fn restore_multisampled(
             },
         );
     }
+    images
+}
+
+pub fn restore_multisampled(
+    scene: &mut Scene,
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
+    contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    warnings: &mut Vec<String>,
+    transfers: &mut [Option<crate::transfer::Transfer>],
+) -> Result<(), Error> {
+    let images = image_restores(contents, warnings);
     if images.is_empty() {
         return Ok(());
     }
@@ -753,4 +761,99 @@ fn attachment_write_barrier(
             &[barrier],
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_image::{ImageAspect, PixelFormat};
+    use lampas_model::vulkan::{Completeness, Content, ContentGap, ContentLayer, ContentSamples};
+
+    fn snapshot(
+        id: ObjectId,
+        source_samples: u32,
+        samples: ContentSamples,
+        complete: bool,
+    ) -> ContentSnapshot {
+        ContentSnapshot {
+            stage: lampas_model::vulkan::ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Image {
+                image: id,
+                format: PixelFormat::R8G8B8A8Unorm,
+                extent: [8, 8, 1],
+                source_samples,
+                samples,
+                layers: vec![ContentLayer {
+                    mip_level: 0,
+                    array_layer: 0,
+                    sample: 0,
+                    aspect: ImageAspect::Color,
+                    row_pitch: 32,
+                    data: vec![0; 32],
+                }],
+            },
+            completeness: if complete {
+                Completeness::complete()
+            } else {
+                Completeness {
+                    gaps: vec![ContentGap::UnpackableSamples],
+                }
+            },
+        }
+    }
+
+    fn contents(items: Vec<(ObjectId, ContentSnapshot)>) -> BTreeMap<ObjectId, ContentSnapshot> {
+        items.into_iter().collect()
+    }
+
+    #[test]
+    fn complete_multisample_image_is_selected() {
+        let id = ObjectId::from_raw(3);
+        let mut warnings = Vec::new();
+        let images = image_restores(
+            &contents(vec![(
+                id,
+                snapshot(id, 4, ContentSamples::Sampled { samples: 4 }, true),
+            )]),
+            &mut warnings,
+        );
+        assert!(images.contains_key(&id));
+        assert_eq!(images[&id].samples, 4);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn compressed_sample_set_is_selected_with_warning() {
+        let id = ObjectId::from_raw(4);
+        let mut warnings = Vec::new();
+        let images = image_restores(
+            &contents(vec![(
+                id,
+                snapshot(id, 4, ContentSamples::Sampled { samples: 2 }, true),
+            )]),
+            &mut warnings,
+        );
+        assert!(images.contains_key(&id));
+        assert!(warnings.iter().any(|warning| warning.contains("2 of 4")));
+    }
+
+    #[test]
+    fn incomplete_and_single_sample_images_are_skipped() {
+        let incomplete = ObjectId::from_raw(5);
+        let single = ObjectId::from_raw(6);
+        let mut warnings = Vec::new();
+        let images = image_restores(
+            &contents(vec![
+                (
+                    incomplete,
+                    snapshot(incomplete, 4, ContentSamples::Sampled { samples: 4 }, false),
+                ),
+                (single, snapshot(single, 1, ContentSamples::Single, true)),
+            ]),
+            &mut warnings,
+        );
+        assert!(images.is_empty());
+        assert!(warnings.is_empty());
+    }
 }
