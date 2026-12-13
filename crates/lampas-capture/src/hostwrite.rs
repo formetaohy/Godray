@@ -278,7 +278,9 @@ impl Layer {
         if !sweep.overlapping.is_empty() {
             self.warning(overlap_warning(&sweep.overlapping));
         }
-        crate::writerproof::settle_fresh(generation);
+        if !sweep.writes().is_empty() {
+            crate::writerproof::settle_fresh(generation);
+        }
     }
 }
 

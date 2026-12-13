@@ -22,6 +22,7 @@ struct MemoryWrites {
     map: crate::dirty::IntervalMap,
     fresh: crate::dirty::IntervalMap,
     fresh_queues: BTreeMap<Option<usize>, crate::dirty::IntervalMap>,
+    recent_queues: BTreeMap<Option<usize>, crate::dirty::IntervalMap>,
 }
 
 impl MemoryWrites {
@@ -39,21 +40,34 @@ impl MemoryWrites {
     }
 
     fn writer(&self, start: u64, end: u64) -> OverlapWriter {
-        let queues = self
+        if !self
             .fresh_queues
             .values()
-            .filter(|map| map.intersects(start, end))
-            .count();
-        match queues {
-            0 => OverlapWriter::Host,
-            1 => OverlapWriter::Device,
+            .any(|map| map.intersects(start, end))
+        {
+            return OverlapWriter::Host;
+        }
+        let mut queues = std::collections::BTreeSet::new();
+        for (queue, map) in self.fresh_queues.iter().chain(self.recent_queues.iter()) {
+            if map.intersects(start, end) {
+                queues.insert(*queue);
+            }
+        }
+        match queues.len() {
+            0 | 1 => OverlapWriter::Device,
             _ => OverlapWriter::Unordered,
         }
     }
 
     fn settle(&mut self) {
         self.fresh.clear();
+        self.recent_queues = std::mem::take(&mut self.fresh_queues);
+    }
+
+    fn finish_frame(&mut self) {
+        self.fresh.clear();
         self.fresh_queues.clear();
+        self.recent_queues.clear();
     }
 }
 
@@ -152,6 +166,13 @@ pub fn settle_fresh(generation: u64) {
     }
     for entry in journal.memories.values_mut() {
         entry.writes.settle();
+    }
+}
+
+pub fn finish_frame() {
+    let mut journal = journal_write();
+    for entry in journal.memories.values_mut() {
+        entry.writes.finish_frame();
     }
 }
 
@@ -483,6 +504,26 @@ mod tests {
         );
         let current = generation();
         settle_fresh(current);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Host
+        );
+        forget(memory);
+    }
+
+    #[test]
+    fn writer_sees_cross_scan_queue_history() {
+        let memory = ObjectId::from_raw(0x7f00_2004);
+        note_write_on(Some(1), memory, 0, 16);
+        let first = generation();
+        settle_fresh(first);
+        note_write_on(Some(2), memory, 0, 16);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Unordered
+        );
+        let second = generation();
+        settle_fresh(second);
         assert_eq!(
             device_write_overlaps(memory, 0, 16)[0].2,
             OverlapWriter::Host

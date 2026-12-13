@@ -439,6 +439,7 @@ impl Layer {
         } else {
             self.rotate_frame();
         }
+        crate::writerproof::finish_frame();
     }
 
     pub fn plan_submit(
