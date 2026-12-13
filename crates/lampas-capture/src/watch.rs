@@ -676,6 +676,32 @@ fn scan_page(
     Some(PageScan { page, segments })
 }
 
+fn store_baseline(watch: &Watch, start: u64, bytes: &[u8]) {
+    let page_size = platform::page_size();
+    let end = start.saturating_add(bytes.len() as u64);
+    let mut page = start / page_size;
+    while page * page_size < end {
+        if watch.baseline_seeded(page as usize) {
+            let page_start = page * page_size;
+            let copy_start = start.max(page_start);
+            let copy_end = end.min(page_start + page_size);
+            let lower = usize::try_from(copy_start - start).unwrap_or(0);
+            let length = usize::try_from(copy_end - copy_start).unwrap_or(0);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(lower),
+                    watch
+                        .baseline
+                        .ops()
+                        .add(usize::try_from(copy_start).unwrap_or(0)),
+                    length,
+                );
+            }
+        }
+        page += 1;
+    }
+}
+
 fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     let _serial = watch
         .scan
@@ -871,14 +897,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         if covered < end - start {
             sweep.uncovered.push((watch.memory, *start, end));
         }
-        let offset = usize::try_from(*start).unwrap_or(0);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                watch.baseline.ops().add(offset),
-                bytes.len(),
-            );
-        }
+        store_baseline(watch, *start, bytes);
         for (first, last) in crate::writerproof::device_write_overlaps(watch.memory, *start, end) {
             sweep.overlapping.push((watch.memory, first, last));
         }
@@ -996,6 +1015,28 @@ mod tests {
         assert_eq!(&bytes[..4], &[0x11; 4]);
         assert_eq!(&bytes[4..], &[0x22; 4]);
         assert!(snapshot_range(&claimed, 0, page * 3).is_none());
+    }
+
+    #[test]
+    fn baseline_store_skips_unseeded_pages_and_updates_seeded_pages() {
+        let memory = ObjectId::from_raw(0x7f00_1008);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        let watch = find(memory).expect("watch");
+        store_baseline(&watch, 0, &[0xa5; 16]);
+        {
+            let _critical = fault_critical();
+            let mappings = watch
+                .mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            watch.seed_page(0, &mappings);
+        }
+        store_baseline(&watch, 0, &[0x5a; 16]);
+        assert_eq!(unsafe { *watch.baseline.ops().add(0) }, 0x5a);
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x11) };
+        let _ = finish(memory);
     }
 
     #[test]
