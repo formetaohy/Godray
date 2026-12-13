@@ -62,9 +62,29 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
+  posix:
+    name: POSIX Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Check Linux build graph
+        run: cargo check --workspace --all-features --all-targets --locked
+
   check:
     name: Check
-    needs: [quality, build]
+    needs: [quality, build, posix]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -73,3 +93,4 @@ jobs:
         run: |
           test "${{ needs.quality.result }}" = success
           test "${{ needs.build.result }}" = success
+          test "${{ needs.posix.result }}" = success

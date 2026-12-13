@@ -56,10 +56,7 @@ fn backing_fd() -> Option<std::ffi::c_int> {
             return Some(fd);
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    None
 }
 
 impl Block {
@@ -278,14 +275,14 @@ pub fn install() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handler as usize;
+        action.sa_sigaction = handler as *const () as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
         libc::sigemptyset(&mut action.sa_mask);
         let mut previous_action: libc::sigaction = std::mem::zeroed();
         libc::sigaction(libc::SIGSEGV, &action, &mut previous_action);
         if previous_action.sa_sigaction != libc::SIG_DFL
             && previous_action.sa_sigaction != libc::SIG_IGN
-            && previous_action.sa_sigaction != handler as usize
+            && previous_action.sa_sigaction != handler as *const () as usize
         {
             *previous()
                 .lock()
