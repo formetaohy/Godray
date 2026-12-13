@@ -504,6 +504,7 @@ fn host_descriptor_image_round_trips() {
                 base_array_layer: 0,
                 layer_count: 1,
             },
+            usage: 4,
             layout: 1,
         }],
         ranges: vec![HostDescriptorRange {
@@ -522,6 +523,7 @@ fn host_descriptor_image_round_trips() {
                 format,
                 components,
                 subresource,
+                usage,
                 layout,
             } => {
                 assert_eq!(write.sequence, 10);
@@ -534,6 +536,7 @@ fn host_descriptor_image_round_trips() {
                 assert_eq!(*components, [0, 1, 2, 3]);
                 assert_eq!(subresource.aspect, 1);
                 assert_eq!(subresource.level_count, 1);
+                assert_eq!(*usage, 4);
                 assert_eq!(*layout, 1);
             }
             resource => panic!("unexpected resource {resource:?}"),

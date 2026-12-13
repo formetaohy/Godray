@@ -316,6 +316,7 @@ pub enum ResourceDescriptor {
         format: u32,
         components: [i32; 4],
         subresource: SubresourceRange,
+        usage: u32,
         layout: u32,
     },
     AccelerationStructure {
@@ -350,6 +351,7 @@ impl ResourceDescriptor {
                 format,
                 components,
                 subresource,
+                usage,
                 layout,
             } => {
                 writer.u8(1);
@@ -366,6 +368,7 @@ impl ResourceDescriptor {
                 writer.u32(subresource.level_count);
                 writer.u32(subresource.base_array_layer);
                 writer.u32(subresource.layer_count);
+                writer.u32(*usage);
                 writer.u32(*layout);
             }
             Self::AccelerationStructure {
@@ -410,6 +413,7 @@ impl ResourceDescriptor {
                     base_array_layer: reader.u32()?,
                     layer_count: reader.u32()?,
                 },
+                usage: reader.u32()?,
                 layout: reader.u32()?,
             }),
             2 => Ok(Self::AccelerationStructure {

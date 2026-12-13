@@ -987,9 +987,40 @@ struct ImageDescriptorInfoRaw {
     layout: i32,
 }
 
+#[repr(C)]
+struct StructureHeader {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+}
+
+#[repr(C)]
+struct ImageViewUsageCreateInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    usage: u32,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
+const IMAGE_VIEW_USAGE_CREATE_INFO: i32 = 1_000_117_002;
+
+unsafe fn image_view_usage(mut next: *const std::ffi::c_void) -> Option<u32> {
+    let mut usage = 0u32;
+    while !next.is_null() {
+        let header = unsafe { &*(next as *const StructureHeader) };
+        if header.s_type != IMAGE_VIEW_USAGE_CREATE_INFO {
+            return None;
+        }
+        let info = unsafe { &*(next as *const ImageViewUsageCreateInfoRaw) };
+        if usage != 0 {
+            return None;
+        }
+        usage = info.usage;
+        next = header.p_next;
+    }
+    Some(usage)
+}
 
 unsafe fn capture_resource_descriptors(
     count: u32,
@@ -1040,9 +1071,9 @@ unsafe fn capture_resource_descriptors(
                 return false;
             }
             let view = unsafe { &*(info.view as *const vk::ImageViewCreateInfo<'_>) };
-            if !view.p_next.is_null() {
+            let Some(usage) = (unsafe { image_view_usage(view.p_next) }) else {
                 return false;
-            }
+            };
             let image = state::object_id_of(ObjectKind::Image, handle_of(view.image));
             if image == ObjectId::NONE {
                 return false;
@@ -1060,6 +1091,7 @@ unsafe fn capture_resource_descriptors(
                     view.components.a.as_raw(),
                 ],
                 subresource: crate::emit::subresource_range(&view.subresource_range),
+                usage,
                 layout: info.layout as u32,
             });
             continue;
@@ -3664,6 +3696,20 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_view_usage_chain_is_read() {
+        let usage = ImageViewUsageCreateInfoRaw {
+            s_type: IMAGE_VIEW_USAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            usage: 4,
+        };
+        assert_eq!(
+            unsafe { image_view_usage(std::ptr::from_ref(&usage).cast()) },
+            Some(4)
+        );
+        assert_eq!(unsafe { image_view_usage(std::ptr::null()) }, Some(0));
+    }
 
     #[test]
     fn external_memory_chains_are_detected_for_fail_fast() {

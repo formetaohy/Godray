@@ -93,6 +93,7 @@ pub fn apply_one(
         let mut texel_infos = Vec::new();
         let mut views = Vec::new();
         let mut image_layouts = Vec::new();
+        let mut view_usages = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
@@ -148,6 +149,7 @@ pub fn apply_one(
                     format,
                     components,
                     subresource,
+                    usage,
                     layout,
                     ..
                 } => {
@@ -171,9 +173,28 @@ pub fn apply_one(
                                 layer_count: subresource.layer_count,
                             }),
                     );
+                    view_usages.push(*usage);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
                 }
+            }
+        }
+        let mut usage_infos = Vec::new();
+        let mut usage_refs = Vec::with_capacity(views.len());
+        for usage in view_usages {
+            if usage == 0 {
+                usage_refs.push(None);
+            } else {
+                usage_refs.push(Some(usage_infos.len()));
+                usage_infos.push(
+                    vk::ImageViewUsageCreateInfo::default()
+                        .usage(vk::ImageUsageFlags::from_raw(usage)),
+                );
+            }
+        }
+        for (view, reference) in views.iter_mut().zip(usage_refs) {
+            if let Some(index) = reference {
+                view.p_next = &usage_infos[index] as *const _ as *const std::ffi::c_void;
             }
         }
         let image_infos: Vec<ImageDescriptorInfo> = views
