@@ -363,19 +363,34 @@ pub(crate) fn seed_pages_locked(memory: ObjectId, start: u64, end: u64) {
     }
 }
 
-pub fn read_shadow(memory: ObjectId, offset: u64, len: u64) -> Option<Vec<u8>> {
-    let watch = find(memory)?;
+pub fn with_shadow<R>(
+    memory: ObjectId,
+    offset: u64,
+    len: u64,
+    read: impl FnOnce(Option<&[u8]>) -> R,
+) -> R {
+    let Some(watch) = find(memory) else {
+        return read(None);
+    };
     if len == 0 {
-        return Some(Vec::new());
+        return read(Some(&[]));
     }
     if offset.saturating_add(len) > watch.size {
-        return None;
+        return read(None);
     }
-    let start = usize::try_from(offset).ok()?;
-    let length = usize::try_from(len).ok()?;
+    let Ok(start) = usize::try_from(offset) else {
+        return read(None);
+    };
+    let Ok(length) = usize::try_from(len) else {
+        return read(None);
+    };
     let base = watch.shadow.ops();
     let slice = unsafe { std::slice::from_raw_parts(base.add(start), length) };
-    Some(slice.to_vec())
+    read(Some(slice))
+}
+
+pub fn read_shadow(memory: ObjectId, offset: u64, len: u64) -> Option<Vec<u8>> {
+    with_shadow(memory, offset, len, |bytes| bytes.map(<[u8]>::to_vec))
 }
 
 pub fn scan() -> Sweep {
@@ -859,6 +874,19 @@ mod tests {
         assert_eq!(&bytes[..4], &[0x11; 4]);
         assert_eq!(&bytes[4..], &[0x22; 4]);
         assert!(snapshot_range(&claimed, 0, page * 3).is_none());
+    }
+
+    #[test]
+    fn borrowed_shadow_matches_read_shadow() {
+        let memory = ObjectId::from_raw(0x7f00_1006);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x5a) };
+        let borrowed = with_shadow(memory, 0, 1, |bytes| bytes.map(<[u8]>::to_vec));
+        assert_eq!(borrowed, read_shadow(memory, 0, 1));
+        assert_eq!(borrowed.as_deref(), Some(&[0x5a][..]));
+        assert!(!with_shadow(memory, 4095, 2, |bytes| bytes.is_some()));
+        let _ = finish(memory);
     }
 
     #[test]

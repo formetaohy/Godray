@@ -508,8 +508,12 @@ pub fn probe_region(table: &mut DescriptorWriteTable, memory: ObjectId, start: u
     let mut inserted = false;
     while position < end {
         let mut advance = 1u64;
-        if let Some(head) = crate::watch::read_shadow(memory, position, 8) {
-            let prefix = u64::from_le_bytes(head.try_into().expect("probe prefix"));
+        let prefix = crate::watch::with_shadow(memory, position, 8, |bytes| {
+            bytes
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_le_bytes)
+        });
+        if let Some(prefix) = prefix {
             let candidates = catalog.candidates(prefix);
             for entry_index in candidates {
                 let entry = &catalog.entries[entry_index];
@@ -523,11 +527,19 @@ pub fn probe_region(table: &mut DescriptorWriteTable, memory: ObjectId, start: u
                 if overlaps_existing(table, memory, position, entry_end) {
                     continue;
                 }
-                let Some(candidate) = crate::watch::read_shadow(memory, position, entry.size)
+                let Some((verdict, candidate)) =
+                    crate::watch::with_shadow(memory, position, entry.size, |bytes| {
+                        let bytes = bytes?;
+                        let verdict = classify(entry.kind, &entry.content, &entry.bytes, bytes);
+                        let owned = match verdict {
+                            Verdict::Exact | Verdict::Repurposed(_) => Some(bytes.to_vec()),
+                            Verdict::Foreign => None,
+                        };
+                        Some((verdict, owned))
+                    })
                 else {
                     continue;
                 };
-                let verdict = classify(entry.kind, &entry.content, &entry.bytes, &candidate);
                 match verdict {
                     Verdict::Exact => {
                         insert_propagated(
@@ -537,7 +549,7 @@ pub fn probe_region(table: &mut DescriptorWriteTable, memory: ObjectId, start: u
                             entry.size,
                             entry.kind,
                             entry.content.clone(),
-                            candidate,
+                            candidate.unwrap_or_default(),
                         );
                         inserted = true;
                         advance = entry.size.max(1);
@@ -545,7 +557,13 @@ pub fn probe_region(table: &mut DescriptorWriteTable, memory: ObjectId, start: u
                     }
                     Verdict::Repurposed(content) => {
                         insert_propagated(
-                            table, memory, position, entry.size, entry.kind, content, candidate,
+                            table,
+                            memory,
+                            position,
+                            entry.size,
+                            entry.kind,
+                            content,
+                            candidate.unwrap_or_default(),
                         );
                         inserted = true;
                         advance = entry.size.max(1);
