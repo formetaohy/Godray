@@ -320,6 +320,7 @@ pub struct Image {
     pub extent: [u32; 3],
     pub format: u32,
     pub external_format: Option<u64>,
+    pub migration_format: Option<u32>,
     pub mip_levels: u32,
     pub array_layers: u32,
     pub samples: u32,
@@ -351,6 +352,7 @@ impl Image {
         }
         writer.u32(self.format);
         put_option_u64(writer, self.external_format);
+        put_option_u64(writer, self.migration_format.map(u64::from));
         writer.u32(self.mip_levels);
         writer.u32(self.array_layers);
         writer.u32(self.samples);
@@ -384,6 +386,7 @@ impl Image {
         let extent = [reader.u32()?, reader.u32()?, reader.u32()?];
         let format = reader.u32()?;
         let external_format = get_option_u64(reader)?;
+        let migration_format = get_option_u64(reader)?.map(|value| value as u32);
         let mip_levels = dimension(reader.u32()?, "mip level count")?;
         let array_layers = dimension(reader.u32()?, "array layer count")?;
         let subresources = u64::from(mip_levels) * u64::from(array_layers);
@@ -398,6 +401,7 @@ impl Image {
             extent,
             format,
             external_format,
+            migration_format,
             mip_levels,
             array_layers,
             samples: reader.u32()?,
@@ -2621,6 +2625,7 @@ mod tests {
             extent: [16, 16, 1],
             format: 0,
             external_format: Some(0xfeed_1234),
+            migration_format: Some(37),
             mip_levels: 1,
             array_layers: 1,
             samples: 1,
@@ -2642,5 +2647,6 @@ mod tests {
         let mut reader = Reader::new(&bytes);
         let decoded = Image::decode(&mut reader).unwrap();
         assert_eq!(decoded.external_format, Some(0xfeed_1234));
+        assert_eq!(decoded.migration_format, Some(37));
     }
 }

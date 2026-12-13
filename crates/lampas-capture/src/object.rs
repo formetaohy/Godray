@@ -275,11 +275,20 @@ pub unsafe extern "system" fn create_image(
         mutable: used.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
+    let mut image = translate::image(&used);
+    if let Some(external) = image.external_format {
+        image.migration_format =
+            match crate::android::migration_route(external, used.usage.as_raw()) {
+                crate::android::MigrationRoute::Copy { format }
+                | crate::android::MigrationRoute::Sampled { format } => Some(format),
+                crate::android::MigrationRoute::Unavailable => None,
+            };
+    }
     state::register_object_shared(
         device,
         ObjectKind::Image,
         handle_of(created),
-        Object::Image(translate::image(&used)),
+        Object::Image(image),
         entry,
     );
     if sparse && created != vk::Image::null() {
@@ -2219,6 +2228,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             extent: [template.extent[0], template.extent[1], 1],
             format: template.format,
             external_format: None,
+            migration_format: None,
             mip_levels: 1,
             array_layers: template.array_layers,
             samples: 1,

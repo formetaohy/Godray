@@ -2007,6 +2007,7 @@ mod tests {
                 extent,
                 format: 37,
                 external_format: None,
+                migration_format: None,
                 mip_levels: 2,
                 array_layers: 1,
                 samples: 1,

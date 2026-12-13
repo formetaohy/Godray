@@ -77,6 +77,7 @@ fn capture() -> Capture {
             extent: [16, 16, 1],
             format: 37,
             external_format: None,
+            migration_format: None,
             mip_levels: 1,
             array_layers: 1,
             samples: 1,

@@ -1411,9 +1411,13 @@ impl Scene {
         let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
         let flags = vk::ImageCreateFlags::from_raw(image.flags);
         let usage = vk::ImageUsageFlags::from_raw(image.usage);
+        let migrated = image
+            .migration_format
+            .map(|format| vk::Format::from_raw(format as i32));
+        let format = migrated.unwrap_or_else(|| vk::Format::from_raw(image.format as i32));
         let mut create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
-            .format(vk::Format::from_raw(image.format as i32))
+            .format(format)
             .extent(vk::Extent3D {
                 width: image.extent[0],
                 height: image.extent[1],
@@ -1439,7 +1443,10 @@ impl Scene {
             vk::ExternalMemoryHandleTypeFlags::from_raw(image.external_handle_types),
         );
         let mut external = image
-            .external_format
+            .migration_format
+            .is_none()
+            .then_some(image.external_format)
+            .flatten()
             .map(|format| vk::ExternalFormatANDROID::default().external_format(format));
         if !view_formats.is_empty() {
             create = create.push_next(&mut format_list);
@@ -1449,7 +1456,7 @@ impl Scene {
                 stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage));
             create = create.push_next(&mut stencil_usage);
         }
-        if image.external_handle_types != 0 {
+        if image.external_handle_types != 0 && image.migration_format.is_none() {
             create = create.push_next(&mut external_memory);
         }
         if let Some(external) = external.as_mut() {
