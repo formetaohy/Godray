@@ -533,6 +533,24 @@ mod tests {
     }
 
     #[test]
+    fn finish_frame_clears_cross_frame_queue_history() {
+        let memory = ObjectId::from_raw(0x7f00_2005);
+        note_write_on(Some(1), memory, 0, 16);
+        finish_frame();
+        note_write_on(Some(2), memory, 0, 16);
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Device
+        );
+        finish_frame();
+        assert_eq!(
+            device_write_overlaps(memory, 0, 16)[0].2,
+            OverlapWriter::Host
+        );
+        forget(memory);
+    }
+
+    #[test]
     fn totals_track_accounted_pages_and_time() {
         let before = totals();
         account_page(true, 4096);

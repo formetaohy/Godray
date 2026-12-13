@@ -420,6 +420,7 @@ impl Layer {
     }
     pub fn finish_present(&mut self, present: Present) {
         if !self.capturing() {
+            crate::writerproof::finish_frame();
             return;
         }
         for entry in &present.swapchains {
