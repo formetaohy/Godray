@@ -103,9 +103,10 @@ pub fn descriptor_heap_extension(info: &vk::DeviceCreateInfo<'_>) -> Option<&'st
     })
 }
 
-pub fn descriptor_heap_command_blocker(function: &str) -> String {
+pub fn descriptor_heap_command_blocker_detail(function: &str, detail: Option<&str>) -> String {
     format!(
-        "the captured program used {function}, whose descriptor heap memory and bindings lampas does not model, so the capture is marked unsupported"
+        "the captured program used {function}{}, whose descriptor heap memory and bindings lampas does not model, so the capture is marked unsupported",
+        detail.unwrap_or("")
     )
 }
 
@@ -120,8 +121,11 @@ pub fn audit_device_create(info: &vk::DeviceCreateInfo<'_>) {
     }
 }
 
-pub fn audit_descriptor_heap_command(function: &str) {
-    state::blocker_now(descriptor_heap_command_blocker(function));
+pub fn audit_descriptor_heap_command_detail(function: &str, detail: Option<String>) {
+    state::blocker_now(descriptor_heap_command_blocker_detail(
+        function,
+        detail.as_deref(),
+    ));
 }
 
 pub fn submit_reaches_foreign_device(p_next: *const c_void) -> bool {
@@ -361,7 +365,15 @@ mod tests {
         let info = vk::DeviceCreateInfo::default().enabled_extension_names(&other);
         assert!(descriptor_heap_extension(&info).is_none());
         assert!(
-            descriptor_heap_command_blocker("vkCmdBindResourceHeapEXT").contains("does not model")
+            descriptor_heap_command_blocker_detail("vkCmdBindResourceHeapEXT", None)
+                .contains("does not model")
+        );
+        assert!(
+            descriptor_heap_command_blocker_detail(
+                "vkCmdPushDataEXT",
+                Some(" (offset 16, 32 bytes)")
+            )
+            .contains("vkCmdPushDataEXT (offset 16, 32 bytes)")
         );
     }
 

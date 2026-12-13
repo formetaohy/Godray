@@ -966,7 +966,10 @@ pub unsafe extern "system" fn write_resource_descriptors(
     };
     let result = unsafe { write(device, count, resources, descriptors) };
     if result == vk::Result::SUCCESS {
-        crate::capability::audit_descriptor_heap_command("vkWriteResourceDescriptorsEXT");
+        crate::capability::audit_descriptor_heap_command_detail(
+            "vkWriteResourceDescriptorsEXT",
+            unsafe { crate::command::host_ranges_detail(count, descriptors) },
+        );
     }
     result
 }
@@ -988,7 +991,10 @@ pub unsafe extern "system" fn write_sampler_descriptors(
     };
     let result = unsafe { write(device, count, samplers, descriptors) };
     if result == vk::Result::SUCCESS {
-        crate::capability::audit_descriptor_heap_command("vkWriteSamplerDescriptorsEXT");
+        crate::capability::audit_descriptor_heap_command_detail(
+            "vkWriteSamplerDescriptorsEXT",
+            unsafe { crate::command::host_ranges_detail(count, descriptors) },
+        );
     }
     result
 }

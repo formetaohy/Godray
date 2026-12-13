@@ -439,6 +439,91 @@ pub unsafe extern "system" fn bind_descriptor_buffers(
     );
 }
 
+const BIND_HEAP_INFO_EXT: i32 = 1_000_135_003;
+const PUSH_DATA_INFO_EXT: i32 = 1_000_135_004;
+
+#[repr(C)]
+struct HeapAddressRange {
+    address: u64,
+    size: u64,
+}
+
+#[repr(C)]
+struct BindHeapInfo {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    heap_range: HeapAddressRange,
+    reserved_range_offset: u64,
+    reserved_range_size: u64,
+}
+
+#[repr(C)]
+struct PushDataInfo {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    offset: u32,
+    data: HostAddressRangeConst,
+}
+
+#[repr(C)]
+struct HostAddressRangeConst {
+    address: *const std::ffi::c_void,
+    size: usize,
+}
+
+#[repr(C)]
+pub(crate) struct HostAddressRange {
+    pub address: *mut std::ffi::c_void,
+    pub size: usize,
+}
+
+unsafe fn bind_heap_detail(info: *const std::ffi::c_void) -> Option<String> {
+    if info.is_null() {
+        return None;
+    }
+    let info = unsafe { &*(info as *const BindHeapInfo) };
+    if info.s_type != BIND_HEAP_INFO_EXT {
+        return None;
+    }
+    Some(format!(
+        " (heap 0x{:x}+{:#x}, reserved {}..{})",
+        info.heap_range.address,
+        info.heap_range.size,
+        info.reserved_range_offset,
+        info.reserved_range_offset
+            .saturating_add(info.reserved_range_size)
+    ))
+}
+
+unsafe fn push_data_detail(info: *const std::ffi::c_void) -> Option<String> {
+    if info.is_null() {
+        return None;
+    }
+    let info = unsafe { &*(info as *const PushDataInfo) };
+    if info.s_type != PUSH_DATA_INFO_EXT {
+        return None;
+    }
+    Some(format!(
+        " (offset {}, {} data bytes)",
+        info.offset, info.data.size
+    ))
+}
+
+pub(crate) unsafe fn host_ranges_detail(
+    count: u32,
+    ranges: *const std::ffi::c_void,
+) -> Option<String> {
+    if ranges.is_null() || count == 0 {
+        return None;
+    }
+    let ranges =
+        unsafe { std::slice::from_raw_parts(ranges as *const HostAddressRange, count as usize) };
+    let bytes = ranges
+        .iter()
+        .fold(0u64, |total, range| total.saturating_add(range.size as u64));
+    Some(format!(" ({count} host ranges, {bytes} bytes)"))
+}
+
 pub unsafe extern "system" fn bind_resource_heap(
     command_buffer: vk::CommandBuffer,
     info: *const std::ffi::c_void,
@@ -449,7 +534,10 @@ pub unsafe extern "system" fn bind_resource_heap(
             if let Some(bind) = next.cmd_bind_resource_heap {
                 unsafe { bind(command_buffer, info) };
             }
-            crate::capability::audit_descriptor_heap_command("vkCmdBindResourceHeapEXT");
+            crate::capability::audit_descriptor_heap_command_detail(
+                "vkCmdBindResourceHeapEXT",
+                unsafe { bind_heap_detail(info) },
+            );
         },
         || {},
     );
@@ -465,7 +553,10 @@ pub unsafe extern "system" fn bind_sampler_heap(
             if let Some(bind) = next.cmd_bind_sampler_heap {
                 unsafe { bind(command_buffer, info) };
             }
-            crate::capability::audit_descriptor_heap_command("vkCmdBindSamplerHeapEXT");
+            crate::capability::audit_descriptor_heap_command_detail(
+                "vkCmdBindSamplerHeapEXT",
+                unsafe { bind_heap_detail(info) },
+            );
         },
         || {},
     );
@@ -481,7 +572,9 @@ pub unsafe extern "system" fn push_data(
             if let Some(push) = next.cmd_push_data {
                 unsafe { push(command_buffer, info) };
             }
-            crate::capability::audit_descriptor_heap_command("vkCmdPushDataEXT");
+            crate::capability::audit_descriptor_heap_command_detail("vkCmdPushDataEXT", unsafe {
+                push_data_detail(info)
+            });
         },
         || {},
     );
@@ -5008,4 +5101,54 @@ pub unsafe extern "system" fn write_acceleration_structures_properties(
         },
         || {},
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_heap_details_name_ranges_and_payloads() {
+        let bind = BindHeapInfo {
+            s_type: BIND_HEAP_INFO_EXT,
+            p_next: std::ptr::null(),
+            heap_range: HeapAddressRange {
+                address: 0x1000,
+                size: 0x2000,
+            },
+            reserved_range_offset: 0x40,
+            reserved_range_size: 0x80,
+        };
+        assert_eq!(
+            unsafe { bind_heap_detail(&bind as *const _ as *const std::ffi::c_void) },
+            Some(" (heap 0x1000+0x2000, reserved 64..192)".to_owned())
+        );
+        let push = PushDataInfo {
+            s_type: PUSH_DATA_INFO_EXT,
+            p_next: std::ptr::null(),
+            offset: 16,
+            data: HostAddressRangeConst {
+                address: std::ptr::null(),
+                size: 32,
+            },
+        };
+        assert_eq!(
+            unsafe { push_data_detail(&push as *const _ as *const std::ffi::c_void) },
+            Some(" (offset 16, 32 data bytes)".to_owned())
+        );
+        let ranges = [
+            HostAddressRange {
+                address: std::ptr::null_mut(),
+                size: 16,
+            },
+            HostAddressRange {
+                address: std::ptr::null_mut(),
+                size: 32,
+            },
+        ];
+        assert_eq!(
+            unsafe { host_ranges_detail(2, ranges.as_ptr() as *const std::ffi::c_void) },
+            Some(" (2 host ranges, 48 bytes)".to_owned())
+        );
+    }
 }
