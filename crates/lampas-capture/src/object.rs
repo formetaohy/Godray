@@ -236,6 +236,11 @@ pub unsafe extern "system" fn create_image(
         return result;
     }
     let created = unsafe { *image };
+    if let Some(format) = translate::image_external_format(&used) {
+        state::blocker_now(format!(
+            "the captured program created an image with VkExternalFormatANDROID format {format}, whose external buffer content and layout lampas cannot capture or migrate, so the capture is marked unsupported"
+        ));
+    }
     let readable = used.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     let pixel_format = translate::pixel_format(used.format);
     let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {

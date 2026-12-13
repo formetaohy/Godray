@@ -486,17 +486,25 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
     }
 }
 
-pub fn sampler_ycbcr_conversion(
-    info: &vk::SamplerYcbcrConversionCreateInfo<'_>,
-) -> SamplerYcbcrConversion {
-    let external_format = unsafe {
+fn external_format(p_next: *const std::ffi::c_void) -> Option<u64> {
+    unsafe {
         crate::ffi::chain_find::<vk::ExternalFormatANDROID<'_>>(
-            info.p_next,
+            p_next,
             vk::StructureType::EXTERNAL_FORMAT_ANDROID.as_raw(),
         )
     }
     .map(|pointer| unsafe { (*pointer).external_format })
-    .filter(|format| *format != 0);
+    .filter(|format| *format != 0)
+}
+
+pub fn image_external_format(info: &vk::ImageCreateInfo<'_>) -> Option<u64> {
+    external_format(info.p_next)
+}
+
+pub fn sampler_ycbcr_conversion(
+    info: &vk::SamplerYcbcrConversionCreateInfo<'_>,
+) -> SamplerYcbcrConversion {
+    let external_format = external_format(info.p_next);
     SamplerYcbcrConversion {
         format: info.format.as_raw() as u32,
         model: info.ycbcr_model.as_raw() as u32,
@@ -2392,5 +2400,17 @@ mod tests {
         let info = vk::SamplerYcbcrConversionCreateInfo::default();
         let conversion = sampler_ycbcr_conversion(&info);
         assert_eq!(conversion.external_format, None);
+    }
+
+    #[test]
+    fn image_external_format_is_detected_for_fail_fast() {
+        let mut external = vk::ExternalFormatANDROID::default().external_format(7);
+        let info = vk::ImageCreateInfo::default().push_next(&mut external);
+        assert_eq!(image_external_format(&info), Some(7));
+        let plain = vk::ImageCreateInfo::default();
+        assert_eq!(image_external_format(&plain), None);
+        let mut zero = vk::ExternalFormatANDROID::default().external_format(0);
+        let info = vk::ImageCreateInfo::default().push_next(&mut zero);
+        assert_eq!(image_external_format(&info), None);
     }
 }
