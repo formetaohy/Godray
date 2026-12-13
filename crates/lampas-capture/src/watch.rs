@@ -847,6 +847,52 @@ mod tests {
     }
 
     #[test]
+    fn large_mapping_preserves_page_writes_and_alias() {
+        const PAGE: usize = 4096;
+        const PAGES: usize = 16 * 1024;
+        const SIZE: usize = PAGE * PAGES;
+        let memory = ObjectId::from_raw(0x7f00_1005);
+        let mut real = vec![0u8; SIZE];
+        let shadow = map(
+            memory,
+            SIZE as u64,
+            0,
+            SIZE as u64,
+            real.as_mut_ptr() as usize,
+        )
+        .expect("large watch mapping");
+        let base = shadow as *mut u8;
+        let value = |page: usize| ((page % 251) + 1) as u8;
+        for page in 0..PAGES {
+            unsafe { std::ptr::write_volatile(base.add(page * PAGE), value(page)) };
+        }
+        {
+            let watch = find(memory).expect("large watch");
+            let _critical = fault_critical();
+            let ops = watch.shadow.ops();
+            for page in [0, PAGES / 2, PAGES - 1] {
+                assert_eq!(unsafe { *ops.add(page * PAGE) }, value(page));
+            }
+        }
+        let before = crate::writerproof::totals();
+        let sweep = scan();
+        let after = crate::writerproof::totals();
+        eprintln!(
+            "large watch pages={PAGES} writes={} slowPages={} slowBytes={} nanos={}",
+            sweep.writes().len(),
+            after.slow_pages.saturating_sub(before.slow_pages),
+            after.slow_bytes.saturating_sub(before.slow_bytes),
+            after.nanos.saturating_sub(before.nanos)
+        );
+        assert!(sweep.writes().len() >= PAGES);
+        for page in [0, PAGES / 2, PAGES - 1] {
+            assert_eq!(real[page * PAGE], value(page));
+        }
+        let _ = finish(memory);
+        assert!(find(memory).is_none());
+    }
+
+    #[test]
     fn atomic_host_word_writes_are_never_observed_torn() {
         const SIZE: usize = 64 * 1024;
         const LIGHT: u64 = 0xaaaa_aaaa_aaaa_aaaa;
