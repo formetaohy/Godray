@@ -237,9 +237,7 @@ pub unsafe extern "system" fn create_image(
     }
     let created = unsafe { *image };
     if let Some(format) = translate::image_external_format(&used) {
-        state::blocker_now(format!(
-            "the captured program created an image with VkExternalFormatANDROID format {format}, whose external buffer content and layout lampas cannot capture or migrate, so the capture is marked unsupported"
-        ));
+        state::blocker_now(crate::android::external_format_blocker(format));
     }
     let readable = used.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     let pixel_format = translate::pixel_format(used.format);
@@ -507,9 +505,7 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
         handle_of(unsafe { *conversion }),
     );
     if let Some(format) = external_format {
-        state::blocker_now(format!(
-            "sampler YCbCr conversion #{id} uses external format {format}, which replay cannot recreate without the original Android hardware buffer; the capture is marked unsupported"
-        ));
+        state::blocker_now(crate::android::sampler_ycbcr_blocker(id, format));
     }
     result
 }

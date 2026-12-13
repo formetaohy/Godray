@@ -22,6 +22,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateSamplerYcbcrConversion" | b"vkCreateSamplerYcbcrConversionKHR" => {
             entry(crate::object::create_sampler_ycbcr_conversion as *const ())
         }
+        b"vkGetAndroidHardwareBufferPropertiesANDROID" => {
+            entry(crate::android::get_android_hardware_buffer_properties as *const ())
+        }
         b"vkDestroySamplerYcbcrConversion" | b"vkDestroySamplerYcbcrConversionKHR" => {
             entry(crate::object::destroy_sampler_ycbcr_conversion as *const ())
         }
