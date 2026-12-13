@@ -141,6 +141,34 @@ fn shell_oracle_has_no_replay_notes() {
     assert!(oracle.notes().is_empty());
 }
 
+#[cfg(windows)]
+fn sleeping_shell() -> (String, Vec<String>) {
+    (
+        "powershell".to_owned(),
+        vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            "Start-Sleep -Seconds 30".to_owned(),
+        ],
+    )
+}
+
+#[cfg(unix)]
+fn sleeping_shell() -> (String, Vec<String>) {
+    ("sleep".to_owned(), vec!["30".to_owned()])
+}
+
+#[test]
+fn shell_oracle_kills_a_hung_child_and_reports_unknown() {
+    let (program, arguments) = sleeping_shell();
+    let mut oracle = ProcessOracle::new(OracleKind::Shell { program, arguments })
+        .with_timeout(std::time::Duration::from_millis(500));
+    let started = std::time::Instant::now();
+    let verdict = oracle.test(Path::new("ignored"));
+    assert_eq!(verdict, Verdict::Unknown);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
 #[test]
 fn lampas_executable_sits_beside_current_executable() {
     let executable = lampas_minimize::lampas_executable().unwrap();

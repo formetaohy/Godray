@@ -118,8 +118,12 @@ pub enum Error {
     TrailingData,
     #[error("capture destination already exists: {0}")]
     DestinationExists(std::path::PathBuf),
+    #[error("capture stream already failed to store an earlier record and refuses further records")]
+    StreamFaulted,
     #[error("binary encoding failure: {0}")]
     Binary(#[from] lampas_core::binary::Error),
+    #[error("record encoding failed: {0}")]
+    RecordEncoding(String),
 }
 
 impl Error {

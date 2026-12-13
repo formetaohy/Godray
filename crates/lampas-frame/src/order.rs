@@ -1861,9 +1861,10 @@ pub fn analyze(
             lines.push(describe(conflict, *resource, &place));
         }
     }
+    let mut seen: std::collections::HashSet<String> = warnings.iter().cloned().collect();
     for lines in report.into_values() {
         for line in lines {
-            if !warnings.contains(&line) {
+            if seen.insert(line.clone()) {
                 warnings.push(line);
             }
         }

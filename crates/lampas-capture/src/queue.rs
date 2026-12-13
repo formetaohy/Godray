@@ -480,7 +480,9 @@ pub unsafe extern "system" fn submit(
     let Some(ticket) = state::begin_submission() else {
         {
             let _order = crate::order::submission_order();
-            state::layer().scan_watches();
+            let mut layer = state::layer();
+            layer.dispose_faulted();
+            layer.scan_watches();
         }
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     };
@@ -524,7 +526,9 @@ pub unsafe extern "system" fn submit2(
     let Some(ticket) = state::begin_submission() else {
         {
             let _order = crate::order::submission_order();
-            state::layer().scan_watches();
+            let mut layer = state::layer();
+            layer.dispose_faulted();
+            layer.scan_watches();
         }
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     };
@@ -839,8 +843,12 @@ pub unsafe extern "system" fn present(
     }
     let info = unsafe { &*present_info };
     if !tables().capturing() {
-        let _order = crate::order::submission_order();
-        state::layer().scan_watches();
+        {
+            let _order = crate::order::submission_order();
+            let mut layer = state::layer();
+            layer.dispose_faulted();
+            layer.scan_watches();
+        }
         return unsafe { next_present(queue, present_info) };
     }
     let Some(scan) = scan_present(info) else {

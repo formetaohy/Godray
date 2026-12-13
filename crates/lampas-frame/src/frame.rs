@@ -1866,6 +1866,7 @@ struct Walker<'a> {
     capture_frame: u32,
     snapshots_injected: bool,
     warnings: Vec<String>,
+    warning_seen: std::collections::HashSet<String>,
     bda: crate::bda::BdaModel,
 }
 
@@ -1909,6 +1910,7 @@ impl<'a> Walker<'a> {
             capture_frame: 0,
             snapshots_injected: false,
             warnings: Vec::new(),
+            warning_seen: std::collections::HashSet::new(),
             bda: crate::bda::BdaModel::build(capture),
         }
     }
@@ -5491,9 +5493,11 @@ impl<'a> Walker<'a> {
     }
 
     fn warning(&mut self, message: String) {
-        if !self.warnings.contains(&message) {
-            self.warnings.push(message);
+        if self.warning_seen.contains(&message) {
+            return;
         }
+        self.warning_seen.insert(message.clone());
+        self.warnings.push(message);
     }
 }
 

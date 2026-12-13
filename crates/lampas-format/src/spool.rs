@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lampas_core::binary::PayloadSink;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, MAX_CHUNK_BYTES};
@@ -19,7 +18,6 @@ use crate::stream::{
 const SPOOL_THRESHOLD_BYTES: usize = 4 << 20;
 const COPY_BLOCK_BYTES: usize = 1 << 20;
 const PARALLEL_THRESHOLD_BYTES: usize = 4 << 20;
-const STREAM_BUFFER_BYTES: usize = 4 << 20;
 const STREAM_BATCH_BYTES: usize = 64 << 20;
 const STREAM_FRAGMENT_BYTES: usize = MAX_FRAGMENT_BYTES;
 
@@ -114,6 +112,7 @@ pub struct ChunkSpool {
     stats: StreamStats,
     dedup_entries: Vec<([u8; 16], u64)>,
     dedup_seen: HashSet<[u8; 16]>,
+    faulted: bool,
 }
 
 impl ChunkSpool {
@@ -126,6 +125,7 @@ impl ChunkSpool {
             stats: StreamStats::default(),
             dedup_entries: Vec::new(),
             dedup_seen: HashSet::new(),
+            faulted: false,
         }
     }
 
@@ -155,6 +155,23 @@ impl ChunkSpool {
 
     pub fn chunk_count(&self) -> u32 {
         self.chunks
+    }
+
+    pub fn is_faulted(&self) -> bool {
+        self.faulted
+    }
+
+    fn ensure_healthy(&self) -> Result<(), Error> {
+        if self.faulted {
+            Err(Error::StreamFaulted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn fault(&mut self, error: Error) -> Error {
+        self.faulted = true;
+        error
     }
 
     pub fn is_empty(&self) -> bool {
@@ -218,11 +235,11 @@ impl ChunkSpool {
     }
 
     pub fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
-        if let Some(key) = encoded.dedup_key {
-            let offset = self.len();
+        let dedup = encoded.dedup_key.map(|key| (key, self.len()));
+        self.append(&encoded.bytes)?;
+        if let Some((key, offset)) = dedup {
             self.register_dedup(key, offset);
         }
-        self.append(&encoded.bytes)?;
         self.chunks = self
             .chunks
             .checked_add(1)
@@ -255,9 +272,11 @@ impl ChunkSpool {
                 crate::reader::decode_payload(&header, bytes[CHUNK_HEADER_LEN..].to_vec())?;
             let key = dedup_key_of(&payload)?;
             let offset = self.len();
+            self.append(bytes)?;
             self.register_dedup(key, offset);
+        } else {
+            self.append(bytes)?;
         }
-        self.append(bytes)?;
         self.chunks = self
             .chunks
             .checked_add(1)
@@ -269,19 +288,6 @@ impl ChunkSpool {
             chunk.compressed,
         );
         Ok(())
-    }
-
-    pub fn stream(&mut self, id: ChunkId, category: Category) -> RecordStream<'_> {
-        RecordStream {
-            spool: self,
-            id,
-            category,
-            buffer: Vec::new(),
-            output: Vec::new(),
-            fragment: None,
-            part: 0,
-            written: 0,
-        }
     }
 
     pub fn push_batch(&mut self, batch: &[Vec<Record>]) -> Result<(), Error> {
@@ -348,6 +354,11 @@ impl ChunkSpool {
     }
 
     pub fn merge(&mut self, mut other: Self) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if other.faulted {
+            self.faulted = true;
+            return Err(Error::StreamFaulted);
+        }
         if other.chunks == 0 {
             return Ok(());
         }
@@ -380,6 +391,7 @@ impl ChunkSpool {
     }
 
     pub fn write_to<W: Write>(&self, sink: &mut W, hasher: &mut Xxh3) -> Result<(), Error> {
+        self.ensure_healthy()?;
         for part in &self.parts {
             part.write_to(sink, hasher)?;
         }
@@ -397,51 +409,6 @@ impl ChunkSpool {
         Ok(())
     }
 
-    fn push_chunk(
-        &mut self,
-        id: ChunkId,
-        category: Category,
-        part: u16,
-        last: bool,
-        fragmented: bool,
-        raw_len: u32,
-        checksum: u64,
-        stored: &[u8],
-        compressed: bool,
-    ) -> Result<(), Error> {
-        if stored.len() as u64 > MAX_CHUNK_BYTES {
-            return Err(Error::ChunkTooLarge {
-                id,
-                size: stored.len() as u64,
-            });
-        }
-        let stored_len = u32::try_from(stored.len()).map_err(|_| Error::ChunkTooLarge {
-            id,
-            size: stored.len() as u64,
-        })?;
-        if id == crate::chunk::ids::DEDUP_BLOCK {
-            let payload = stored_payload(id, raw_len, checksum, stored, compressed)?;
-            let key = dedup_key_of(&payload)?;
-            let offset = self.len();
-            self.register_dedup(key, offset);
-        }
-        let bytes = chunk_record(
-            id, category, part, last, fragmented, raw_len, checksum, stored_len, stored, compressed,
-        );
-        self.append(&bytes)?;
-        self.chunks = self
-            .chunks
-            .checked_add(1)
-            .ok_or(Error::TooManyChunks(self.chunks))?;
-        self.stats.account(
-            category,
-            u64::from(raw_len),
-            u64::from(stored_len),
-            compressed,
-        );
-        Ok(())
-    }
-
     fn seal_open(&mut self) {
         if !self.open.is_empty() {
             self.parts.push(Part::Bytes(std::mem::take(&mut self.open)));
@@ -452,211 +419,51 @@ impl ChunkSpool {
         if self.open.len() < SPOOL_THRESHOLD_BYTES {
             return Ok(());
         }
+        self.ensure_healthy()?;
         let path = self.target.reserve();
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) => return Err(self.fault(error.into())),
+        };
+        if let Err(error) = file.write_all(&self.open) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(self.fault(error.into()));
+        }
         self.parts.push(Part::File {
             path,
             len: self.open.len() as u64,
         });
-        file.write_all(&self.open)?;
         self.open.clear();
         Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.ensure_healthy()?;
         if self.open.is_empty() && bytes.len() >= SPOOL_THRESHOLD_BYTES {
             let path = self.target.reserve();
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(error) => return Err(self.fault(error.into())),
+            };
+            if let Err(error) = file.write_all(bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(self.fault(error.into()));
+            }
             self.parts.push(Part::File {
                 path,
                 len: bytes.len() as u64,
             });
-            file.write_all(bytes)?;
             return Ok(());
         }
+        let original = self.open.len();
         self.open.extend_from_slice(bytes);
-        self.spill_open()
-    }
-}
-
-pub struct RecordStream<'a> {
-    spool: &'a mut ChunkSpool,
-    id: ChunkId,
-    category: Category,
-    buffer: Vec<u8>,
-    output: Vec<u8>,
-    fragment: Option<Fragment>,
-    part: u16,
-    written: u64,
-}
-
-struct Fragment {
-    encoder: zstd::stream::write::Encoder<'static, Vec<u8>>,
-    hasher: Xxh3,
-    raw: u64,
-}
-
-struct StoredFragment {
-    stored: Vec<u8>,
-    raw: u64,
-    checksum: u64,
-}
-
-impl Fragment {
-    fn new(category: Category, output: Vec<u8>) -> std::io::Result<Self> {
-        let policy = category.policy();
-        let mut encoder = zstd::stream::write::Encoder::new(output, policy.level)?;
-        encoder.include_checksum(false)?;
-        if policy.long_distance {
-            encoder.long_distance_matching(true)?;
-            encoder.window_log(policy::window_log_for(STREAM_FRAGMENT_BYTES))?;
+        if let Err(error) = self.spill_open() {
+            self.open.truncate(original);
+            return Err(error);
         }
-        Ok(Self {
-            encoder,
-            hasher: Xxh3::new(),
-            raw: 0,
-        })
-    }
-
-    fn feed(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.encoder.write_all(bytes)?;
-        self.hasher.update(bytes);
-        self.raw = self.raw.saturating_add(bytes.len() as u64);
         Ok(())
-    }
-
-    fn finish(self) -> std::io::Result<StoredFragment> {
-        Ok(StoredFragment {
-            stored: self.encoder.finish()?,
-            raw: self.raw,
-            checksum: self.hasher.digest(),
-        })
-    }
-}
-
-impl PayloadSink for RecordStream<'_> {
-    fn bytes(&mut self, value: &[u8]) {
-        self.write(value);
-    }
-}
-
-impl RecordStream<'_> {
-    pub fn write(&mut self, mut value: &[u8]) {
-        self.written = self.written.saturating_add(value.len() as u64);
-        assert!(
-            self.written <= MAX_RECORD_BYTES,
-            "lampas capture record {} exceeds the {} byte record limit",
-            self.id,
-            MAX_RECORD_BYTES
-        );
-        while !value.is_empty() {
-            if self.fragment.is_none() {
-                let room = STREAM_BUFFER_BYTES.saturating_sub(self.buffer.len());
-                if value.len() < room {
-                    self.buffer.extend_from_slice(value);
-                    return;
-                }
-                let (head, tail) = value.split_at(room);
-                self.buffer.extend_from_slice(head);
-                value = tail;
-                self.open_fragment();
-            }
-            let fragment = self
-                .fragment
-                .as_mut()
-                .expect("lampas capture stream holds its fragment");
-            let room = STREAM_FRAGMENT_BYTES.saturating_sub(fragment.raw as usize);
-            let take = value.len().min(room);
-            fragment
-                .feed(&value[..take])
-                .expect("lampas capture stream compression must succeed");
-            value = &value[take..];
-            if fragment.raw as usize >= STREAM_FRAGMENT_BYTES {
-                self.seal_fragment(false);
-            }
-        }
-    }
-
-    pub fn finish(mut self) {
-        if self.fragment.is_none() && self.part > 0 && !self.buffer.is_empty() {
-            self.open_fragment();
-        }
-        if self.fragment.is_some() {
-            self.seal_fragment(true);
-            return;
-        }
-        if self.part > 0 {
-            self.spool
-                .push_chunk(
-                    self.id,
-                    self.category,
-                    self.part,
-                    true,
-                    true,
-                    0,
-                    xxhash_rust::xxh3::xxh3_64(&[]),
-                    &[],
-                    false,
-                )
-                .expect("lampas capture stream append must succeed");
-            return;
-        }
-        let pieces = [Piece {
-            id: self.id,
-            category: self.category,
-            part: 0,
-            last: false,
-            fragmented: false,
-            payload: &self.buffer,
-        }];
-        self.spool
-            .push_pieces(&pieces)
-            .expect("lampas capture stream append must succeed");
-    }
-
-    fn open_fragment(&mut self) {
-        let output = std::mem::take(&mut self.output);
-        let mut fragment = Fragment::new(self.category, output)
-            .expect("lampas capture stream compression must start");
-        fragment
-            .feed(&self.buffer)
-            .expect("lampas capture stream compression must succeed");
-        self.buffer = Vec::new();
-        self.fragment = Some(fragment);
-    }
-
-    fn seal_fragment(&mut self, last: bool) {
-        let Some(fragment) = self.fragment.take() else {
-            return;
-        };
-        let stored = fragment
-            .finish()
-            .expect("lampas capture stream compression must finish");
-        let raw_len = u32::try_from(stored.raw)
-            .expect("lampas capture stream fragment fits the capture format");
-        self.spool
-            .push_chunk(
-                self.id,
-                self.category,
-                self.part,
-                last,
-                true,
-                raw_len,
-                stored.checksum,
-                &stored.stored,
-                true,
-            )
-            .expect("lampas capture stream append must succeed");
-        let mut output = stored.stored;
-        output.clear();
-        self.output = output;
-        self.part = self.part.saturating_add(1);
     }
 }
 
@@ -768,27 +575,6 @@ fn dedup_key_of(payload: &[u8]) -> Result<[u8; 16], Error> {
         ));
     }
     Ok(key)
-}
-
-fn stored_payload(
-    id: ChunkId,
-    raw_len: u32,
-    checksum: u64,
-    stored: &[u8],
-    compressed: bool,
-) -> Result<Vec<u8>, Error> {
-    let data = match compressed {
-        true => zstd::bulk::decompress(stored, raw_len as usize)
-            .map_err(|_| Error::Decompress { id })?,
-        false => stored.to_vec(),
-    };
-    if data.len() != raw_len as usize {
-        return Err(Error::PayloadOverflow { id });
-    }
-    if xxhash_rust::xxh3::xxh3_64(&data) != checksum {
-        return Err(Error::Checksum { id });
-    }
-    Ok(data)
 }
 
 fn chunk_record(

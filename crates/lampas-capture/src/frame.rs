@@ -199,11 +199,22 @@ impl Layer {
         crate::state::pipeline_layout_sets(layout)
     }
 
-    fn push_into(stream: &mut ChunkSpool, record: Record, failure: &str) {
-        let payload = record.encode().expect(failure);
-        stream
-            .push(record.chunk_id(), record.category(), &payload)
-            .expect("lampas capture stream append must succeed");
+    fn push_into(stream: &mut ChunkSpool, record: Record, context: &str) {
+        if !crate::state::tables().capturing() {
+            return;
+        }
+        let id = record.chunk_id();
+        let outcome = record
+            .encode()
+            .map_err(|error| format!("{context} record {id} could not be encoded: {error}"))
+            .and_then(|payload| {
+                stream
+                    .push(id, record.category(), &payload)
+                    .map_err(|error| format!("{context} record {id} could not be stored: {error}"))
+            });
+        if let Err(message) = outcome {
+            crate::state::capture_fault(message);
+        }
     }
 
     pub(crate) fn next_sequence(&mut self) -> u64 {
@@ -1511,6 +1522,14 @@ impl Layer {
         self.finish(counters, contents);
     }
 
+    pub fn dispose_faulted(&mut self) {
+        if !tables().capture_faulted() || self.request.is_none() {
+            return;
+        }
+        self.request = None;
+        self.release_capture_state();
+    }
+
     fn record_acceleration_prestate(&mut self) {
         let builds_table: BTreeMap<
             ObjectId,
@@ -1704,32 +1723,39 @@ impl Layer {
         }
     }
     pub(crate) fn extend_frame_stream(&mut self, record: Record) {
-        Self::push_into(
-            &mut self.frames,
-            record,
-            "lampas frame record encoding must succeed",
-        );
+        Self::push_into(&mut self.frames, record, "frame");
     }
 
     pub(crate) fn extend_frame_stream_batch(&mut self, records: Vec<Record>) {
-        if records.is_empty() {
+        if records.is_empty() || !crate::state::tables().capturing() {
             return;
         }
-        let batch: Vec<lampas_format::Record> = records
+        let outcome = records
             .into_iter()
-            .map(|record| {
+            .try_fold(Vec::new(), |mut batch, record| {
+                let id = record.chunk_id();
                 let payload = record
                     .encode()
-                    .expect("lampas frame record encoding must succeed");
-                lampas_format::Record::new(record.chunk_id(), record.category(), payload)
-            })
-            .collect();
-        self.frames
-            .push_batch(&[batch])
-            .expect("lampas capture stream append must succeed");
+                    .map_err(|error| format!("frame record {id} could not be encoded: {error}"))?;
+                batch.push(lampas_format::Record::new(id, record.category(), payload));
+                Ok::<_, String>(batch)
+            });
+        let outcome = outcome.and_then(|batch| {
+            self.frames
+                .push_batch(&[batch])
+                .map_err(|error| format!("frame record batch could not be stored: {error}"))
+        });
+        if let Err(message) = outcome {
+            crate::state::capture_fault(message);
+        }
     }
 
     fn finish(&mut self, counters: (u64, u64, u64), contents: lampas_format::ChunkSpool) {
+        if tables().capture_faulted() {
+            self.request = None;
+            self.release_capture_state();
+            return;
+        }
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
@@ -1791,6 +1817,7 @@ impl Layer {
     pub fn release_capture_state(&mut self) {
         self.frames = self.frames.fork();
         self.last_frames = self.last_frames.fork();
+        tables().reset_object_spools();
         tables().recordings_write().clear();
         crate::state::clear_descriptor_resolve_cache();
         self.frame_recordings.clear();
@@ -1981,12 +2008,19 @@ pub fn begin_recording_shared(
         level,
         begin: begin.clone(),
     };
-    let payload = record
+    let outcome = record
         .encode()
-        .expect("lampas command buffer record encoding must succeed");
-    stream
-        .push(record.chunk_id(), record.category(), &payload)
-        .expect("lampas capture stream append must succeed");
+        .map_err(|error| format!("command buffer record {recording} could not be encoded: {error}"))
+        .and_then(|payload| {
+            stream
+                .push(record.chunk_id(), record.category(), &payload)
+                .map_err(|error| {
+                    format!("command buffer record {recording} could not be stored: {error}")
+                })
+        });
+    if let Err(message) = outcome {
+        crate::state::capture_fault(message);
+    }
     let entry = Arc::new(Mutex::new(RecordingBuffer {
         recording,
         id,

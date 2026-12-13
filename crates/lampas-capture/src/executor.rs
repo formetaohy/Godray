@@ -209,6 +209,7 @@ impl JobState {
                 bytes: self.bytes.load(Ordering::Acquire),
             },
             Err(error) => {
+                crate::dedup::reset();
                 self.warn(format!(
                     "content snapshot {sequence} could not be assembled because its spool merge failed: {error}"
                 ));
@@ -382,15 +383,24 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
         job.finish_item(sequence, lanes);
         return;
     };
-    let segment = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         content_item.encode(prepared.as_ref(), &job.spool, job.stage, job.frame_index)
-    }))
-    .unwrap_or_else(|_| {
-        job.warn(format!(
-            "content item {index} of snapshot {sequence} could not be encoded because the compression worker panicked"
-        ));
-        None
-    });
+    }));
+    let segment = match outcome {
+        Ok(Ok(segment)) => segment,
+        Ok(Err(error)) => {
+            job.warn(format!(
+                "content item {index} of snapshot {sequence} could not be stored: {error}"
+            ));
+            None
+        }
+        Err(_) => {
+            job.warn(format!(
+                "content item {index} of snapshot {sequence} could not be encoded because the compression worker panicked"
+            ));
+            None
+        }
+    };
     if let Some((segment, bytes)) = segment {
         job.bytes.fetch_add(bytes, Ordering::AcqRel);
         let mut encoded = lock(&job.encoded);

@@ -69,7 +69,7 @@ fn encode_recordings(
     let mut spool = ChunkSpool::new(target);
     let mut runs = Vec::with_capacity(recordings.len());
     for recording in recordings.iter_mut() {
-        recording.seal()?;
+        recording.seal();
         recording.flush_blocks();
         let offset = spool.len();
         spool.merge(std::mem::replace(
@@ -84,7 +84,7 @@ fn encode_recordings(
     }
     let payload = CaptureRecord::CommandIndex { runs }
         .encode()
-        .expect("lampas capture record encoding must succeed");
+        .map_err(crate::state::record_error)?;
     spool.push(ids::COMMAND_INDEX, Category::Command, &payload)?;
     Ok(spool)
 }

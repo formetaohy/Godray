@@ -23,6 +23,20 @@ impl DedupTable {
             .insert(*key)
     }
 
+    pub fn contains(&self, key: &[u8; 16]) -> bool {
+        self.shards[key[0] as usize % DEDUP_SHARDS]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(key)
+    }
+
+    pub fn remove(&self, key: &[u8; 16]) {
+        self.shards[key[0] as usize % DEDUP_SHARDS]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
+
     fn clear(&self) {
         for shard in &self.shards {
             shard

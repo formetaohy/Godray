@@ -827,8 +827,7 @@ impl RecordingBuffer {
         if self.block.commands() > 0
             && self.block.bytes() >= lampas_model::COMMAND_BLOCK_TARGET_BYTES
         {
-            self.seal()
-                .expect("lampas capture stream append must succeed");
+            self.seal();
         }
         self.state.commands = self.commands;
         let state = &mut self.state;
@@ -837,10 +836,10 @@ impl RecordingBuffer {
         result
     }
 
-    pub fn seal(&mut self) -> Result<(), lampas_format::Error> {
+    pub fn seal(&mut self) {
         self.sink.drain(&mut self.stream);
         if self.block.commands() == 0 {
-            return Ok(());
+            return;
         }
         let block = std::mem::replace(
             &mut self.block,
@@ -855,7 +854,6 @@ impl RecordingBuffer {
             lampas_format::Category::Command,
             payload,
         );
-        Ok(())
     }
 
     pub fn flush_blocks(&mut self) {
@@ -1356,6 +1354,7 @@ pub const OBJECT_SPOOL_SHARDS: usize = 16;
 pub const CAPTURE_INACTIVE: u8 = 0;
 pub const CAPTURE_ACTIVE: u8 = 1;
 pub const CAPTURE_FINISHED: u8 = 2;
+pub const CAPTURE_FAULTED: u8 = 3;
 
 #[derive(Default)]
 pub struct FormatCaches {
@@ -1446,57 +1445,82 @@ impl Tables {
     }
 
     pub fn push_object_record_for(&self, object: ObjectId, record: Record) {
-        let payload = record
-            .encode()
-            .expect("lampas capture record encoding must succeed");
+        if !self.capturing() {
+            return;
+        }
+        if let Err(error) = self.append_object_record(object, record) {
+            self.fault(format!(
+                "capture object record could not be stored: {error}"
+            ));
+        }
+    }
+
+    fn append_object_record(
+        &self,
+        object: ObjectId,
+        record: Record,
+    ) -> Result<(), lampas_format::Error> {
+        let payload = record.encode().map_err(record_error)?;
         let encoded =
-            lampas_format::ChunkSpool::encode(record.chunk_id(), record.category(), &payload)
-                .expect("lampas object record encoding must succeed");
+            lampas_format::ChunkSpool::encode(record.chunk_id(), record.category(), &payload)?;
         let shard = &self.object_spools[object.raw() as usize % OBJECT_SPOOL_SHARDS];
         let mut spool = shard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for unit in encoded {
-            spool
-                .append_encoded(unit)
-                .expect("lampas object stream append must succeed");
+            spool.append_encoded(unit)?;
         }
+        Ok(())
     }
 
     pub fn push_meta_record(&self, record: Record) {
-        let payload = record
-            .encode()
-            .expect("lampas capture record encoding must succeed");
+        if !self.capturing() {
+            return;
+        }
+        if let Err(error) = self.append_meta_record(record) {
+            self.fault(format!(
+                "capture metadata record could not be stored: {error}"
+            ));
+        }
+    }
+
+    fn append_meta_record(&self, record: Record) -> Result<(), lampas_format::Error> {
+        let payload = record.encode().map_err(record_error)?;
         let encoded =
-            lampas_format::ChunkSpool::encode(record.chunk_id(), record.category(), &payload)
-                .expect("lampas object record encoding must succeed");
+            lampas_format::ChunkSpool::encode(record.chunk_id(), record.category(), &payload)?;
         let mut spool = self.object_spools[0]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for unit in encoded {
-            spool
-                .append_encoded(unit)
-                .expect("lampas object stream append must succeed");
+            spool.append_encoded(unit)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_object_spools(&self) {
+        for shard in &self.object_spools {
+            let mut spool = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *spool = lampas_format::ChunkSpool::new(&self.spool);
         }
     }
 
-    pub fn merge_object_spools(&self) -> lampas_format::ChunkSpool {
+    pub fn merge_object_spools(&self) -> Result<lampas_format::ChunkSpool, lampas_format::Error> {
         let mut merged = lampas_format::ChunkSpool::new(&self.spool);
         for shard in &self.object_spools {
             let mut spool = shard
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if spool.is_empty() {
+            if spool.is_empty() && !spool.is_faulted() {
                 continue;
             }
             let source =
                 std::mem::replace(&mut *spool, lampas_format::ChunkSpool::new(&self.spool));
             drop(spool);
-            merged
-                .merge(source)
-                .expect("lampas object stream merge must succeed");
+            merged.merge(source)?;
         }
-        merged
+        Ok(merged)
     }
 
     pub fn push_warning(&self, message: String) {
@@ -1521,10 +1545,9 @@ impl Tables {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.0.insert(message.clone()) {
                 eprintln!("w {message}");
-                guard.1.push(message.clone());
+                guard.1.push(message);
             }
         }
-        self.push_warning(message);
     }
 
     pub fn warnings_since(&self, mark: usize) -> Vec<String> {
@@ -1550,8 +1573,37 @@ impl Tables {
     }
 
     pub fn finish_capture(&self) {
+        let _ = self.capture_phase.compare_exchange(
+            CAPTURE_ACTIVE,
+            CAPTURE_FINISHED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    pub fn capture_faulted(&self) -> bool {
         self.capture_phase
-            .store(CAPTURE_FINISHED, std::sync::atomic::Ordering::Release);
+            .load(std::sync::atomic::Ordering::Acquire)
+            == CAPTURE_FAULTED
+    }
+
+    pub fn fault(&self, message: String) {
+        if self
+            .capture_phase
+            .load(std::sync::atomic::Ordering::Acquire)
+            != CAPTURE_ACTIVE
+        {
+            return;
+        }
+        self.push_blocker(format!(
+            "{message}, so the capture is aborted and no capture file is written"
+        ));
+        let _ = self.capture_phase.compare_exchange(
+            CAPTURE_ACTIVE,
+            CAPTURE_FAULTED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
     }
 
     pub fn pending_read(
@@ -3610,6 +3662,14 @@ pub fn blocker_now(message: String) {
     tables().push_blocker(message);
 }
 
+pub fn capture_fault(message: String) {
+    tables().fault(message);
+}
+
+pub fn record_error(error: lampas_model::Error) -> lampas_format::Error {
+    lampas_format::Error::RecordEncoding(error.to_string())
+}
+
 pub fn instance_next(instance: vk::Instance) -> Option<InstanceNext> {
     tables()
         .registry_read()
@@ -4725,7 +4785,7 @@ pub fn detach_capture(
             })
             .collect()
     };
-    let objects = tables().merge_object_spools();
+    let objects = tables().merge_object_spools()?;
     let payload = crate::io::CapturePayload {
         path,
         spool: layer.spool.clone(),
@@ -4840,5 +4900,81 @@ mod journal_tests {
             snapshot.iter().copied().collect::<Vec<_>>(),
             (0..200u32).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod capture_fault_tests {
+    use super::*;
+
+    fn unwritable_tables() -> Tables {
+        let missing = std::env::temp_dir()
+            .join("lampas-capture-fault-missing-directory")
+            .join("capture.lampas");
+        Tables::new(SpoolTarget::beside(&missing), true)
+    }
+
+    fn noisy_text(bytes: usize) -> String {
+        let mut state = 0x5eed_u64 | 1;
+        let mut text = String::with_capacity(bytes);
+        while text.len() < bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            for byte in state.to_le_bytes() {
+                text.push(char::from(b'!' + byte % 94));
+                if text.len() == bytes {
+                    break;
+                }
+            }
+        }
+        text
+    }
+
+    fn fill_object_spool_until_fault(tables: &Tables) {
+        let payload = noisy_text(256 << 10);
+        for _ in 0..200 {
+            tables.push_object_record_for(ObjectId::from_raw(1), Record::Warning(payload.clone()));
+            if tables.capture_faulted() {
+                return;
+            }
+        }
+        panic!("the unwritable object spool never faulted the capture");
+    }
+
+    #[test]
+    fn failed_object_record_storage_faults_the_capture_and_keeps_it_faulted() {
+        let tables = unwritable_tables();
+        fill_object_spool_until_fault(&tables);
+        assert!(
+            tables
+                .blockers_since(0)
+                .iter()
+                .any(|message| message.contains("object record could not be stored"))
+        );
+        assert_eq!(tables.blockers_since(0).len(), 1);
+        assert!(tables.warnings_since(0).is_empty());
+        tables.push_object_record_for(ObjectId::from_raw(1), Record::Warning("later".to_owned()));
+        tables.finish_capture();
+        assert!(tables.capture_faulted());
+        assert!(matches!(
+            tables.merge_object_spools(),
+            Err(lampas_format::Error::StreamFaulted)
+        ));
+    }
+
+    #[test]
+    fn failed_metadata_record_storage_does_not_stop_later_capture_calls() {
+        let tables = unwritable_tables();
+        let payload = noisy_text(256 << 10);
+        for _ in 0..200 {
+            tables.push_meta_record(Record::Warning(payload.clone()));
+            if tables.capture_faulted() {
+                break;
+            }
+        }
+        assert!(tables.capture_faulted());
+        tables.push_meta_record(Record::Warning("later".to_owned()));
+        assert!(tables.merge_object_spools().is_err());
     }
 }

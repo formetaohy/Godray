@@ -1151,7 +1151,8 @@ fn dedup_run(
     category: lampas_format::Category,
     keys: &mut Vec<[u8; 16]>,
     writer: &mut lampas_core::binary::Writer,
-) {
+    claimed: &mut Vec<[u8; 16]>,
+) -> Result<(), lampas_format::Error> {
     let total = run.len();
     let mut window: Vec<u8> = Vec::new();
     let mut payload = Vec::with_capacity(
@@ -1162,18 +1163,20 @@ fn dedup_run(
         let take = (total - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
         let bytes = run.read(position, take, &mut window);
         let key = xxhash_rust::xxh3::xxh3_128(bytes).to_le_bytes();
-        if crate::dedup::dedup_table().insert_if_new(&key) {
+        if !crate::dedup::dedup_table().contains(&key) {
             payload.clear();
             payload.extend_from_slice(&key);
             payload.extend_from_slice(bytes);
-            stream
-                .push(ids::DEDUP_BLOCK, category, &payload)
-                .expect("lampas dedup block encoding must succeed");
+            stream.push(ids::DEDUP_BLOCK, category, &payload)?;
+            if crate::dedup::dedup_table().insert_if_new(&key) {
+                claimed.push(key);
+            }
         }
         keys.push(key);
         position += take as u64;
     }
     lampas_model::vulkan::manifest::encode_run_keys(writer, keys);
+    Ok(())
 }
 
 fn encode_manifest(
@@ -1181,7 +1184,8 @@ fn encode_manifest(
     prepared: Option<&PreparedRead>,
     stream: &mut ChunkSpool,
     stage: ContentStage,
-) -> Vec<u8> {
+    claimed: &mut Vec<[u8; 16]>,
+) -> Result<Vec<u8>, lampas_format::Error> {
     let category = item.captured.content.category();
     let mut manifest = lampas_core::binary::Writer::new();
     stage.encode(&mut manifest);
@@ -1189,11 +1193,11 @@ fn encode_manifest(
         layout.encode(writer);
         Ok(())
     })
-    .expect("lampas content encoding must succeed");
+    .map_err(crate::state::record_error)?;
     item.captured
         .completeness
         .encode(&mut manifest)
-        .expect("lampas content encoding must succeed");
+        .map_err(crate::state::record_error)?;
     let mut keys = Vec::new();
     match &item.captured.content {
         Content::Buffer { buffer, .. } => {
@@ -1203,9 +1207,9 @@ fn encode_manifest(
                 pieces: item.buffer_pieces.as_ref(),
                 prepared,
             };
-            let len = u32::try_from(run.len()).expect("lampas content fits the capture format");
+            let len = content_run_len(run.len())?;
             manifest.u32(len);
-            dedup_run(&run, stream, category, &mut keys, &mut manifest);
+            dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
         }
         Content::Image {
             image,
@@ -1221,40 +1225,36 @@ fn encode_manifest(
             lampas_model::codec::put_uints(&mut manifest, extent);
             manifest.u32(*source_samples);
             samples.encode(&mut manifest);
-            manifest
-                .count(layers.len())
-                .expect("lampas content encoding must succeed");
+            manifest.count(layers.len())?;
             for (index, layer) in layers.iter().enumerate() {
                 let run = RunReader {
                     pieces: item.layers.get(index).and_then(Option::as_ref),
                     prepared,
                 };
-                let len = u32::try_from(run.len()).expect("lampas content fits the capture format");
+                let len = content_run_len(run.len())?;
                 layer.encode_header(&mut manifest, len);
                 keys.clear();
-                dedup_run(&run, stream, category, &mut keys, &mut manifest);
+                dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
             }
         }
         Content::Memory { memory, ranges } => {
             manifest.u8(2);
             manifest.u32(memory.raw());
-            manifest
-                .count(ranges.len())
-                .expect("lampas content encoding must succeed");
+            manifest.count(ranges.len())?;
             for (index, range) in ranges.iter().enumerate() {
                 let run = RunReader {
                     pieces: item.layers.get(index).and_then(Option::as_ref),
                     prepared,
                 };
-                let len = u32::try_from(run.len()).expect("lampas content fits the capture format");
+                let len = content_run_len(run.len())?;
                 manifest.u64(range.offset);
                 manifest.u32(len);
                 keys.clear();
-                dedup_run(&run, stream, category, &mut keys, &mut manifest);
+                dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
             }
         }
     }
-    manifest.finish()
+    Ok(manifest.finish())
 }
 
 impl Item {
@@ -1264,8 +1264,26 @@ impl Item {
         spool: &SpoolTarget,
         stage: ContentStage,
         frame: u32,
-    ) -> Option<(ChunkSpool, u64)> {
+    ) -> Result<Option<(ChunkSpool, u64)>, lampas_format::Error> {
         self.captured.completeness = self.completeness();
+        let mut claimed = Vec::new();
+        let outcome = self.encode_stream(prepared, spool, stage, frame, &mut claimed);
+        if outcome.is_err() {
+            for key in claimed {
+                crate::dedup::dedup_table().remove(&key);
+            }
+        }
+        outcome
+    }
+
+    fn encode_stream(
+        &self,
+        prepared: Option<&Arc<PreparedRead>>,
+        spool: &SpoolTarget,
+        stage: ContentStage,
+        frame: u32,
+        claimed: &mut Vec<[u8; 16]>,
+    ) -> Result<Option<(ChunkSpool, u64)>, lampas_format::Error> {
         let bytes = self.byte_len();
         let resource = self.captured.content.resource();
         let mut stream = ChunkSpool::new(spool);
@@ -1276,7 +1294,7 @@ impl Item {
                 stage,
                 frame,
             },
-        );
+        )?;
         push_record(
             &mut stream,
             Record::ContentSummary {
@@ -1287,12 +1305,11 @@ impl Item {
                 source_samples: self.captured.content.source_samples(),
                 samples: self.captured.content.samples(),
             },
-        );
-        let manifest = encode_manifest(self, prepared.map(Arc::as_ref), &mut stream, stage);
-        stream
-            .push(ids::CONTENT, self.captured.content.category(), &manifest)
-            .expect("lampas content encoding must succeed");
-        Some((stream, bytes))
+        )?;
+        let manifest =
+            encode_manifest(self, prepared.map(Arc::as_ref), &mut stream, stage, claimed)?;
+        stream.push(ids::CONTENT, self.captured.content.category(), &manifest)?;
+        Ok(Some((stream, bytes)))
     }
 }
 
@@ -1305,13 +1322,17 @@ pub struct Resolved {
     pub bytes: u64,
 }
 
-fn push_record(stream: &mut ChunkSpool, record: Record) {
-    let payload = record
-        .encode()
-        .expect("lampas content record encoding must succeed");
-    stream
-        .push(record.chunk_id(), record.category(), &payload)
-        .expect("lampas content stream append must succeed");
+fn content_run_len(len: u64) -> Result<u32, lampas_format::Error> {
+    u32::try_from(len).map_err(|_| lampas_format::Error::RecordTooLarge {
+        id: ids::CONTENT,
+        size: len,
+        limit: u64::from(u32::MAX),
+    })
+}
+
+fn push_record(stream: &mut ChunkSpool, record: Record) -> Result<(), lampas_format::Error> {
+    let payload = record.encode().map_err(crate::state::record_error)?;
+    stream.push(record.chunk_id(), record.category(), &payload)
 }
 
 impl DeviceRead {

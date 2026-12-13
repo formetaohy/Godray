@@ -137,10 +137,12 @@ impl Drop for Watch {
             .is_some_and(|existing| std::ptr::eq(Arc::as_ptr(existing), self))
         {
             registry.remove(&base);
-            memory_index()
+            let mut index = memory_index()
                 .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.memory);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if index.get(&self.memory) == Some(&base) {
+                index.remove(&self.memory);
+            }
         }
     }
 }
@@ -167,6 +169,13 @@ pub fn any_open() -> bool {
 fn fault_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn lifecycle_lock() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(crate) fn fault_critical() -> MutexGuard<'static, ()> {
@@ -253,6 +262,7 @@ pub fn map(
     if size == 0 || real == 0 || allocation == 0 {
         return None;
     }
+    let _lifecycle = lifecycle_lock();
     let watch = match find(memory) {
         Some(watch) => watch,
         None => {
@@ -381,46 +391,32 @@ pub fn scan() -> Sweep {
     sweep
 }
 
-pub fn scan_memory(memory: ObjectId) -> Sweep {
+pub fn finish(memory: ObjectId) -> Sweep {
+    let _lifecycle = lifecycle_lock();
     let Some(watch) = find(memory) else {
         return Sweep::empty();
     };
     let mut sweep = Sweep::empty();
     scan_watch(&watch, &mut sweep);
-    sweep
-}
-
-pub fn finish(memory: ObjectId) -> Sweep {
-    let sweep = scan_memory(memory);
-    let Some(watch) = find(memory) else {
-        return sweep;
-    };
-    {
-        let mut mappings = watch
-            .mappings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        mappings.clear();
-    }
-    if watch
+    watch
         .mappings
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .is_empty()
+        .clear();
+    let base = watch.shadow.app() as usize;
+    let mut registry = registry()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry
+        .get(&base)
+        .is_some_and(|existing| Arc::ptr_eq(existing, &watch))
     {
-        let mut registry = registry()
+        registry.remove(&base);
+        let mut index = memory_index()
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let base = watch.shadow.app() as usize;
-        if registry
-            .get(&base)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &watch))
-        {
-            registry.remove(&base);
-            memory_index()
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&memory);
+        if index.get(&memory) == Some(&base) {
+            index.remove(&memory);
         }
     }
     sweep
@@ -733,5 +729,60 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     }
     for (start, bytes) in segments {
         sweep.writes.push((watch.memory, start, bytes));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn real_allocation() -> Box<[u8; 4096]> {
+        Box::new([0u8; 4096])
+    }
+
+    #[test]
+    fn host_writes_reach_the_real_mapping_across_map_and_finish() {
+        let memory = ObjectId::from_raw(0x7f00_1001);
+        let mut real = real_allocation();
+        for round in 0..4u8 {
+            let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+            unsafe { std::ptr::write_volatile(shadow as *mut u8, 0xa0 + round) };
+            let sweep = finish(memory);
+            assert!(!sweep.writes().is_empty());
+            assert_eq!(real[0], 0xa0 + round);
+        }
+        assert!(find(memory).is_none());
+    }
+
+    #[test]
+    fn concurrent_map_and_finish_leave_no_orphan_watch() {
+        let memory = ObjectId::from_raw(0x7f00_1002);
+        let real = real_allocation();
+        let address = real.as_ptr() as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        if map(memory, 4096, 0, 4096, address).is_some() {
+                            finish(memory);
+                        }
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..400 {
+                    let _ = scan();
+                }
+            });
+        });
+        finish(memory);
+        assert!(find(memory).is_none());
+        assert!(
+            !registry()
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values()
+                .any(|watch| watch.memory == memory)
+        );
     }
 }
