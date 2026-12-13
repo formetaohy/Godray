@@ -150,7 +150,7 @@ impl Watch {
                 );
             }
         }
-        let (_, full) = coverage(start, end, mappings);
+        let (_, full) = coverage(start, end, &merged_coverage(mappings));
         let proven = crate::writerproof::verdict(self.memory, start, end).fast();
         if !proven || !full {
             self.seed_page(page, mappings);
@@ -527,25 +527,37 @@ fn collect_diff(
     }
 }
 
-fn coverage(start: u64, end: u64, mappings: &[Mapping]) -> (bool, bool) {
+fn merged_coverage(mappings: &[Mapping]) -> Vec<(u64, u64)> {
     let mut spans: Vec<(u64, u64)> = mappings
         .iter()
-        .filter_map(|mapping| {
-            let first = start.max(mapping.offset);
-            let last = end.min(mapping.end());
-            (last > first).then_some((first, last))
-        })
+        .map(|mapping| (mapping.offset, mapping.end()))
+        .filter(|(first, last)| last > first)
         .collect();
     spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (first, last) in spans {
+        match merged.last_mut() {
+            Some((_, tail)) if first <= *tail => *tail = (*tail).max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
+}
+
+fn coverage(start: u64, end: u64, spans: &[(u64, u64)]) -> (bool, bool) {
+    let first = spans.partition_point(|(_, last)| *last <= start);
     let mut covered = false;
     let mut full = true;
     let mut cursor = start;
-    for (first, last) in spans {
-        if first > cursor {
+    for &(span_start, span_end) in &spans[first..] {
+        if span_start >= end {
+            break;
+        }
+        if span_start > cursor {
             full = false;
         }
         covered = true;
-        cursor = cursor.max(last);
+        cursor = cursor.max(span_end);
     }
     if cursor < end {
         full = false;
@@ -656,6 +668,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     candidates.dedup();
     let mut claimed: Vec<(usize, bool, Vec<u8>)>;
     let mappings: Vec<Mapping>;
+    let mapped: Vec<(u64, u64)>;
     {
         let _critical = fault_critical();
         mappings = watch
@@ -663,6 +676,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        mapped = merged_coverage(&mappings);
         let seal: Vec<usize> = candidates
             .iter()
             .copied()
@@ -707,7 +721,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 unstable.push(page);
                 continue;
             }
-            let (covered, full) = coverage(start, end, &mappings);
+            let (covered, full) = coverage(start, end, &mapped);
             let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
             let fast = proven && full && covered;
             if !fast && !watch.baseline_seeded(page) {
@@ -975,6 +989,32 @@ mod tests {
         );
         let _ = finish(memory);
         crate::writerproof::forget(memory);
+    }
+
+    #[test]
+    fn merged_coverage_handles_overlap_and_gaps() {
+        let mappings = vec![
+            Mapping {
+                offset: 0,
+                size: 10,
+                real: 0,
+            },
+            Mapping {
+                offset: 8,
+                size: 10,
+                real: 0,
+            },
+            Mapping {
+                offset: 30,
+                size: 10,
+                real: 0,
+            },
+        ];
+        let spans = merged_coverage(&mappings);
+        assert_eq!(spans, vec![(0, 18), (30, 40)]);
+        assert_eq!(coverage(0, 18, &spans), (true, true));
+        assert_eq!(coverage(0, 25, &spans), (true, false));
+        assert_eq!(coverage(19, 30, &spans), (false, false));
     }
 
     #[test]
