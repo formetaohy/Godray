@@ -82,6 +82,17 @@ pub fn verify() {
         let _: vk::PFN_vkFlushMappedMemoryRanges = same(crate::object::flush_mapped_memory_ranges);
         let _: vk::PFN_vkCreateSemaphore = same(crate::object::create_semaphore);
         let _: vk::PFN_vkDestroySemaphore = same(crate::object::destroy_semaphore);
+        let _: vk::PFN_vkGetSemaphoreWin32HandleKHR =
+            same(crate::external::get_semaphore_win32_handle);
+        let _: vk::PFN_vkGetSemaphoreFdKHR = same(crate::external::get_semaphore_fd);
+        let _: vk::PFN_vkImportSemaphoreWin32HandleKHR =
+            same(crate::external::import_semaphore_win32_handle);
+        let _: vk::PFN_vkImportSemaphoreFdKHR = same(crate::external::import_semaphore_fd);
+        let _: vk::PFN_vkGetFenceWin32HandleKHR = same(crate::external::get_fence_win32_handle);
+        let _: vk::PFN_vkGetFenceFdKHR = same(crate::external::get_fence_fd);
+        let _: vk::PFN_vkImportFenceWin32HandleKHR =
+            same(crate::external::import_fence_win32_handle);
+        let _: vk::PFN_vkImportFenceFdKHR = same(crate::external::import_fence_fd);
         let _: vk::PFN_vkCreateEvent = same(crate::object::create_event);
         let _: vk::PFN_vkDestroyEvent = same(crate::object::destroy_event);
         let _: vk::PFN_vkCreateQueryPool = same(crate::object::create_query_pool);

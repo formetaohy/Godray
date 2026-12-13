@@ -165,3 +165,92 @@ fn validate_ends_after_categories_without_blocker_or_warning() {
     assert!(!text.contains("blocker"));
     assert!(!text.contains("warning "));
 }
+
+fn device_info() -> lampas_model::vulkan::DeviceInfo {
+    lampas_model::vulkan::DeviceInfo {
+        physical_device: 0,
+        api_version: 0,
+        flags: 0,
+        enabled_extensions: Vec::new(),
+        enabled_features: Vec::new(),
+        unknown_features: Vec::new(),
+        queue_families: Vec::new(),
+    }
+}
+
+fn two_device_capture() -> Capture {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture.devices.push(device_info());
+    capture.devices.push(device_info());
+    capture.queues.insert(
+        7,
+        lampas_model::vulkan::QueueInfo {
+            id: 7,
+            device: 0,
+            family: 0,
+            index: 0,
+        },
+    );
+    capture.queues.insert(
+        9,
+        lampas_model::vulkan::QueueInfo {
+            id: 9,
+            device: 1,
+            family: 0,
+            index: 0,
+        },
+    );
+    for (id, device) in [(11u32, 0u32), (12, 1)] {
+        capture.objects.insert(
+            lampas_core::ObjectId::from_raw(id),
+            Some(device),
+            String::new(),
+            lampas_model::vulkan::Object::Buffer(lampas_model::vulkan::Buffer {
+                size: 16,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                memory: lampas_model::vulkan::MemoryBinding::default(),
+            }),
+        );
+    }
+    capture
+}
+
+#[test]
+fn resources_attribute_objects_to_their_device_in_multi_device_captures() {
+    let capture = two_device_capture();
+    let text = lampas_cli::report::resources(&capture, 0, None, None);
+    assert!(
+        text.contains("11 buffer - size=16B usage=none mem=- device=0\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("12 buffer - size=16B usage=none mem=- device=1\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn submissions_name_the_device_of_each_queue_in_multi_device_captures() {
+    let mut capture = two_device_capture();
+    for (sequence, queue) in [(1u64, 7u32), (2, 9)] {
+        capture.frame_ops.push(lampas_frame::FrameOp::Submit(
+            lampas_model::vulkan::Submission {
+                sequence,
+                queue,
+                frame_index: 0,
+                descriptor_sequence: 0,
+                kind: lampas_model::vulkan::SubmissionKind::Submit,
+                command_buffers: Vec::new(),
+                waits: Vec::new(),
+                signals: Vec::new(),
+                fence: lampas_core::ObjectId::NONE,
+            },
+        ));
+    }
+    let text = lampas_cli::report::submissions(&capture, 0);
+    assert!(text.contains("d0.q7"), "{text}");
+    assert!(text.contains("d1.q9"), "{text}");
+}

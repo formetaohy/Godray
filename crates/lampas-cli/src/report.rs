@@ -727,6 +727,7 @@ fn queue_text(capture: &Capture, queue: u32) -> String {
         return "host".to_owned();
     }
     match capture.queues.get(&queue) {
+        Some(info) if capture.devices.len() > 1 => format!("d{}.q{}", info.device, info.id),
         Some(info) => format!("q{}", info.id),
         None => format!("q{queue}"),
     }
@@ -1208,13 +1209,23 @@ pub fn resources(
             quote(&entry.name)
         };
         let state = if entry.destroyed { " destroyed" } else { "" };
+        let mut text = detail(capture, frame, entry);
+        if capture.devices.len() > 1 {
+            text.push_str(&format!(
+                " device={}",
+                entry
+                    .device
+                    .map(|device| device.to_string())
+                    .unwrap_or_else(|| "-".to_owned())
+            ));
+        }
         out.push_str(&format!(
             "{} {} {}{} {}\n",
             entry.id.raw(),
             entry.object.kind().name().replace(' ', "_"),
             name,
             state,
-            detail(capture, frame, entry)
+            text
         ));
         rows += 1;
     }

@@ -1,6 +1,7 @@
 mod abi;
 mod address;
 mod blockpipe;
+mod capability;
 mod clock;
 mod coherence;
 mod command;
@@ -13,6 +14,7 @@ mod emit;
 mod entry;
 mod event;
 mod executor;
+mod external;
 mod feature;
 mod ffi;
 mod finalize;

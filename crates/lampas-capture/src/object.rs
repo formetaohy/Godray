@@ -2298,6 +2298,7 @@ pub unsafe extern "system" fn acquire_next_image2(
         info.device_mask != 0 && info.device_mask != 1,
         None,
     );
+    crate::capability::audit_acquire(info.device_mask);
     result
 }
 
@@ -2594,6 +2595,7 @@ pub unsafe extern "system" fn bind_buffer_memory2(
         if !state::tables().capturing() {
             continue;
         }
+        crate::capability::audit_bind_memory(bind.p_next);
         let size = buffer_memory_size(&next, device, bind.buffer);
         state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
         state::probe_buffer_address_shared(device, bind.buffer);
@@ -2621,6 +2623,7 @@ pub unsafe extern "system" fn bind_image_memory2(
     }
     let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
     for bind in binds {
+        crate::capability::audit_bind_memory(bind.p_next);
         let size = image_memory_size(&next, device, bind.image);
         let image = state::object_id_of(ObjectKind::Image, handle_of(bind.image));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));

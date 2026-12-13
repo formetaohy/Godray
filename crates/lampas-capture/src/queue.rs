@@ -322,6 +322,21 @@ impl SubmitSlice<'_> {
             SubmitSlice::Extended(submits) => submits.len() as u32,
         }
     }
+
+    fn audit_capability(&self) {
+        match self {
+            SubmitSlice::Legacy(submits) => {
+                for submit in *submits {
+                    crate::capability::audit_submit(submit.p_next);
+                }
+            }
+            SubmitSlice::Extended(submits) => {
+                for submit in *submits {
+                    crate::capability::audit_submit(submit.p_next);
+                }
+            }
+        }
+    }
 }
 
 fn plain_submit(
@@ -417,6 +432,7 @@ unsafe fn submit_impl(
     fence: vk::Fence,
 ) -> vk::Result {
     let submit_count = submits.len();
+    submits.audit_capability();
     let mut scan = crate::scan::scan_submit(&captures);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
@@ -672,6 +688,7 @@ pub unsafe extern "system" fn bind_sparse(
         let infos = unsafe { std::slice::from_raw_parts(bind_info, bind_count as usize) };
         let mut batch_records = Vec::with_capacity(infos.len());
         for info in infos {
+            crate::capability::audit_bind_sparse(info.p_next);
             let timeline = sparse_timeline_values(info);
             let buffers = sparse_batch(
                 ObjectKind::Buffer,
@@ -854,6 +871,7 @@ pub unsafe extern "system" fn present(
     let Some(scan) = scan_present(info) else {
         return unsafe { next_present(queue, present_info) };
     };
+    crate::capability::audit_present(info.p_next);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
     let _order = crate::order::submission_order();

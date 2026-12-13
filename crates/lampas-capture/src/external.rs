@@ -1,0 +1,243 @@
+use ash::vk::{self, Handle};
+use lampas_core::ObjectKind;
+
+use crate::capability::{self, ExternalSync};
+use crate::state;
+
+fn note(effect: ExternalSync, kind: ObjectKind, handle: usize, function: &str) {
+    if !state::tables().capturing() || handle == 0 {
+        return;
+    }
+    let id = state::object_id_of(kind, handle);
+    state::blocker_now(capability::external_sync_blocker(
+        effect,
+        kind,
+        (!id.is_none()).then_some(id),
+        function,
+    ));
+}
+
+pub unsafe extern "system" fn get_semaphore_win32_handle(
+    device: vk::Device,
+    info: *const vk::SemaphoreGetWin32HandleInfoKHR<'_>,
+    handle: *mut vk::HANDLE,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = state::next_function(
+        next.get_semaphore_win32_handle,
+        "vkGetSemaphoreWin32HandleKHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { get(device, info, handle) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let semaphore = unsafe { (*info).semaphore };
+        note(
+            ExternalSync::Export,
+            ObjectKind::Semaphore,
+            semaphore.as_raw() as usize,
+            "vkGetSemaphoreWin32HandleKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_semaphore_fd(
+    device: vk::Device,
+    info: *const vk::SemaphoreGetFdInfoKHR<'_>,
+    fd: *mut std::ffi::c_int,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = state::next_function(next.get_semaphore_fd, "vkGetSemaphoreFdKHR") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { get(device, info, fd) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let semaphore = unsafe { (*info).semaphore };
+        note(
+            ExternalSync::Export,
+            ObjectKind::Semaphore,
+            semaphore.as_raw() as usize,
+            "vkGetSemaphoreFdKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn import_semaphore_win32_handle(
+    device: vk::Device,
+    info: *const vk::ImportSemaphoreWin32HandleInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(import) = state::next_function(
+        next.import_semaphore_win32_handle,
+        "vkImportSemaphoreWin32HandleKHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { import(device, info) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let semaphore = unsafe { (*info).semaphore };
+        note(
+            ExternalSync::Import,
+            ObjectKind::Semaphore,
+            semaphore.as_raw() as usize,
+            "vkImportSemaphoreWin32HandleKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn import_semaphore_fd(
+    device: vk::Device,
+    info: *const vk::ImportSemaphoreFdInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(import) = state::next_function(next.import_semaphore_fd, "vkImportSemaphoreFdKHR")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { import(device, info) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let semaphore = unsafe { (*info).semaphore };
+        note(
+            ExternalSync::Import,
+            ObjectKind::Semaphore,
+            semaphore.as_raw() as usize,
+            "vkImportSemaphoreFdKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_fence_win32_handle(
+    device: vk::Device,
+    info: *const vk::FenceGetWin32HandleInfoKHR<'_>,
+    handle: *mut vk::HANDLE,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = state::next_function(next.get_fence_win32_handle, "vkGetFenceWin32HandleKHR")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { get(device, info, handle) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let fence = unsafe { (*info).fence };
+        note(
+            ExternalSync::Export,
+            ObjectKind::Fence,
+            fence.as_raw() as usize,
+            "vkGetFenceWin32HandleKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_fence_fd(
+    device: vk::Device,
+    info: *const vk::FenceGetFdInfoKHR<'_>,
+    fd: *mut std::ffi::c_int,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = state::next_function(next.get_fence_fd, "vkGetFenceFdKHR") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { get(device, info, fd) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let fence = unsafe { (*info).fence };
+        note(
+            ExternalSync::Export,
+            ObjectKind::Fence,
+            fence.as_raw() as usize,
+            "vkGetFenceFdKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn import_fence_win32_handle(
+    device: vk::Device,
+    info: *const vk::ImportFenceWin32HandleInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(import) = state::next_function(
+        next.import_fence_win32_handle,
+        "vkImportFenceWin32HandleKHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { import(device, info) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let fence = unsafe { (*info).fence };
+        note(
+            ExternalSync::Import,
+            ObjectKind::Fence,
+            fence.as_raw() as usize,
+            "vkImportFenceWin32HandleKHR",
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn import_fence_fd(
+    device: vk::Device,
+    info: *const vk::ImportFenceFdInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(import) = state::next_function(next.import_fence_fd, "vkImportFenceFdKHR") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { import(device, info) };
+    if result == vk::Result::SUCCESS && !info.is_null() {
+        let fence = unsafe { (*info).fence };
+        note(
+            ExternalSync::Import,
+            ObjectKind::Fence,
+            fence.as_raw() as usize,
+            "vkImportFenceFdKHR",
+        );
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dispatch_exposes_every_external_sync_entry_point() {
+        for name in [
+            c"vkGetSemaphoreWin32HandleKHR",
+            c"vkGetSemaphoreFdKHR",
+            c"vkImportSemaphoreWin32HandleKHR",
+            c"vkImportSemaphoreFdKHR",
+            c"vkGetFenceWin32HandleKHR",
+            c"vkGetFenceFdKHR",
+            c"vkImportFenceWin32HandleKHR",
+            c"vkImportFenceFdKHR",
+        ] {
+            let pointer = crate::dispatch::device_entry(name.as_ptr());
+            assert!(
+                pointer.is_some(),
+                "{} is not intercepted by the layer",
+                name.to_string_lossy()
+            );
+        }
+        let unknown = c"vkGetSemaphoreZirconHandleFuchsia";
+        assert!(crate::dispatch::device_entry(unknown.as_ptr()).is_none());
+    }
+}

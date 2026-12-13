@@ -579,6 +579,20 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetSemaphoreCounterValue" | b"vkGetSemaphoreCounterValueKHR" => {
             entry(crate::wait::get_semaphore_counter_value as *const ())
         }
+        b"vkGetSemaphoreWin32HandleKHR" => {
+            entry(crate::external::get_semaphore_win32_handle as *const ())
+        }
+        b"vkGetSemaphoreFdKHR" => entry(crate::external::get_semaphore_fd as *const ()),
+        b"vkImportSemaphoreWin32HandleKHR" => {
+            entry(crate::external::import_semaphore_win32_handle as *const ())
+        }
+        b"vkImportSemaphoreFdKHR" => entry(crate::external::import_semaphore_fd as *const ()),
+        b"vkGetFenceWin32HandleKHR" => entry(crate::external::get_fence_win32_handle as *const ()),
+        b"vkGetFenceFdKHR" => entry(crate::external::get_fence_fd as *const ()),
+        b"vkImportFenceWin32HandleKHR" => {
+            entry(crate::external::import_fence_win32_handle as *const ())
+        }
+        b"vkImportFenceFdKHR" => entry(crate::external::import_fence_fd as *const ()),
         b"vkSignalSemaphore" | b"vkSignalSemaphoreKHR" => {
             entry(crate::wait::signal_semaphore as *const ())
         }
