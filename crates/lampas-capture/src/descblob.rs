@@ -338,6 +338,7 @@ struct Catalog {
     entries: Vec<CatalogEntry>,
     prefixed: HashMap<u64, Vec<usize>>,
     unprefixed: Vec<usize>,
+    shapes: BTreeMap<(u64, u8), Vec<usize>>,
 }
 
 impl Catalog {
@@ -346,9 +347,18 @@ impl Catalog {
             entries: Vec::new(),
             prefixed: HashMap::new(),
             unprefixed: Vec::new(),
+            shapes: BTreeMap::new(),
         };
         for write in table.writes.values() {
             if write.bytes.is_empty() || blob_zero(&write.bytes) {
+                continue;
+            }
+            let shape = (write.size, write.kind.code());
+            if catalog.shapes.get(&shape).is_some_and(|indices| {
+                indices
+                    .iter()
+                    .any(|index| catalog.entries[*index].bytes == write.bytes)
+            }) {
                 continue;
             }
             let position = catalog.entries.len();
@@ -358,6 +368,7 @@ impl Catalog {
                 content: write.content.clone(),
                 bytes: write.bytes.clone(),
             });
+            catalog.shapes.entry(shape).or_default().push(position);
             let prefix = write
                 .bytes
                 .get(..8)
@@ -593,6 +604,32 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn catalog_collapses_identical_blobs() {
+        let memory = ObjectId::from_raw(9);
+        let mut bytes = vec![0u8; 16];
+        bytes[8] = 1;
+        let write = DescriptorWrite {
+            size: 16,
+            kind: DescriptorKind::StorageBuffer,
+            content: DescriptorContent::Unused,
+            bytes,
+        };
+        let mut table = DescriptorWriteTable {
+            writes: BTreeMap::new(),
+            opaque: BTreeMap::new(),
+            molested: BTreeMap::new(),
+            descriptor_memories: BTreeSet::new(),
+            generation: 0,
+        };
+        table.writes.insert((memory, 0), write.clone());
+        table.writes.insert((memory, 64), write);
+        let catalog = Catalog::build(&table);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.unprefixed.len(), 1);
+        assert_eq!(catalog.shapes.len(), 1);
     }
 
     #[test]
