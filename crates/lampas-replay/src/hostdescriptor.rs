@@ -13,31 +13,43 @@ const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 
-pub fn apply(
+pub fn apply_before(
     federation: &Federation,
     capture: &Capture,
     scene: &Scene,
     frame: u32,
 ) -> Result<(), Error> {
-    for write in writes_for_frame(&capture.host_descriptor_writes, frame) {
+    for write in writes_before_frame(&capture.host_descriptor_writes, frame) {
         apply_one(federation, capture, scene, write)?;
     }
     Ok(())
 }
 
-fn writes_for_frame(
+pub fn frame_writes(
     writes: &[lampas_model::vulkan::HostDescriptorWrite],
     frame: u32,
 ) -> Vec<&lampas_model::vulkan::HostDescriptorWrite> {
     let mut selected: Vec<_> = writes
         .iter()
-        .filter(|write| write.frame_index <= frame)
+        .filter(|write| write.frame_index == frame)
+        .collect();
+    selected.sort_by_key(|write| write.sequence);
+    selected
+}
+
+fn writes_before_frame(
+    writes: &[lampas_model::vulkan::HostDescriptorWrite],
+    frame: u32,
+) -> Vec<&lampas_model::vulkan::HostDescriptorWrite> {
+    let mut selected: Vec<_> = writes
+        .iter()
+        .filter(|write| write.frame_index < frame)
         .collect();
     selected.sort_by_key(|write| (write.frame_index, write.sequence));
     selected
 }
 
-fn apply_one(
+pub fn apply_one(
     federation: &Federation,
     capture: &Capture,
     scene: &Scene,
@@ -241,15 +253,23 @@ mod tests {
     }
 
     #[test]
-    fn frame_selection_keeps_prior_and_current_writes_in_order() {
+    fn frame_selection_separates_prior_and_current_writes() {
         let writes = [write(3, 2), write(1, 1), write(2, 2), write(4, 3)];
-        let selected = writes_for_frame(&writes, 2);
+        let before = writes_before_frame(&writes, 2);
         assert_eq!(
-            selected
+            before
                 .iter()
                 .map(|write| (write.frame_index, write.sequence))
                 .collect::<Vec<_>>(),
-            [(1, 1), (2, 2), (2, 3)]
+            [(1, 1)]
+        );
+        let current = frame_writes(&writes, 2);
+        assert_eq!(
+            current
+                .iter()
+                .map(|write| (write.frame_index, write.sequence))
+                .collect::<Vec<_>>(),
+            [(2, 2), (2, 3)]
         );
     }
 }

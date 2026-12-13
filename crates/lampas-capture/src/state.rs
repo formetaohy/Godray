@@ -9,10 +9,10 @@ use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, DescriptorBindingContent, DescriptorContent,
-    DescriptorCounts, DescriptorKind, DeviceInfo, LinearImageMemory, MemoryBinding, MemoryHeap,
-    MemoryType, Object, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
-    QueueFamilyInfo, QueueInfo, RecordingBegin, SubresourceLayouts, SubresourceMemory,
-    SubresourceRange,
+    DescriptorCounts, DescriptorKind, DeviceInfo, HostDescriptorWrite, LinearImageMemory,
+    MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryCalibration,
+    QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo, RecordingBegin,
+    SubresourceLayouts, SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -2490,6 +2490,16 @@ pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
     };
     let id = tables().handles().id(ObjectKind::Memory, resolved.0)?;
     Some((id, resolved.1))
+}
+
+pub fn record_host_descriptor(mut write: HostDescriptorWrite) {
+    let mut layer = layer();
+    if !layer.capturing() {
+        return;
+    }
+    write.sequence = layer.next_sequence();
+    write.frame_index = layer.frame_index;
+    tables().push_meta_record(Record::HostDescriptor(write));
 }
 
 pub fn memory_has_buffer_owner(memory: ObjectId) -> bool {

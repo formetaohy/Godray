@@ -540,7 +540,12 @@ fn execute_core_with(
         write_mesh_patch(&mut scene, &federation, capture, frame, patch)?;
     }
     trace("apply descriptor heap writes");
-    crate::hostdescriptor::apply(&federation, capture, &scene, frame)?;
+    crate::hostdescriptor::apply_before(&federation, capture, &scene, frame)?;
+    let pending_host_descriptors: Vec<lampas_model::vulkan::HostDescriptorWrite> =
+        crate::hostdescriptor::frame_writes(&capture.host_descriptor_writes, frame)
+            .into_iter()
+            .cloned()
+            .collect();
     trace("upload host image copies");
     let pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> = capture
         .frame_ops_for(frame)
@@ -600,6 +605,7 @@ fn execute_core_with(
         builds: collect_builds(capture, &scan)?,
         scratch_mark: 0,
         pending_host_images,
+        pending_host_descriptors,
         host_write_staging: Vec::new(),
         host_write_aliases: Vec::new(),
         ordinal: 0,
@@ -941,6 +947,7 @@ struct Replayer {
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
     scratch_mark: u64,
     pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
+    pending_host_descriptors: Vec<lampas_model::vulkan::HostDescriptorWrite>,
     host_write_staging: Vec<HostWriteStaging>,
     host_write_aliases: Vec<(usize, vk::Buffer)>,
     ordinal: u32,
@@ -5525,6 +5532,13 @@ impl Replayer {
                 self.pending_host_images = rest.to_vec();
                 self.apply_host_image(capture, frame, &event)?;
             }
+            while let Some((event, rest)) = self.pending_host_descriptors.split_first()
+                && event.sequence < sequence
+            {
+                let event = event.clone();
+                self.pending_host_descriptors = rest.to_vec();
+                self.apply_host_descriptor(capture, &event)?;
+            }
             match operations[*index] {
                 crate::schedule::Operation::Submit(_) => {
                     let item = recorded[*index]
@@ -5545,6 +5559,9 @@ impl Replayer {
         }
         for event in std::mem::take(&mut self.pending_host_images) {
             self.apply_host_image(capture, frame, &event)?;
+        }
+        for event in std::mem::take(&mut self.pending_host_descriptors) {
+            self.apply_host_descriptor(capture, &event)?;
         }
         if !pending_writes.is_empty() {
             let batch = std::mem::take(&mut pending_writes);
@@ -5706,6 +5723,16 @@ impl Replayer {
     ) -> Result<(), Error> {
         self.drain_device()?;
         crate::hostimage::apply_one(&mut self.scene, &self.federation, capture, frame, event)?;
+        self.drain_device()
+    }
+
+    fn apply_host_descriptor(
+        &mut self,
+        capture: &Capture,
+        event: &lampas_model::vulkan::HostDescriptorWrite,
+    ) -> Result<(), Error> {
+        self.drain_device()?;
+        crate::hostdescriptor::apply_one(&self.federation, capture, &self.scene, event)?;
         self.drain_device()
     }
 
