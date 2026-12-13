@@ -4,9 +4,9 @@ use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    BufferDescriptor, CommandPool, DedicatedMemory, DescriptorBindingContent,
-    DescriptorBufferLayout, DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout,
-    HostDescriptorRange, HostDescriptorWrite, Memory, Object, QueryKind, Semaphore,
+    CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorBufferLayout,
+    DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout, HostDescriptorRange,
+    HostDescriptorWrite, Memory, Object, QueryKind, ResourceDescriptor, Semaphore,
 };
 
 use crate::state::{self, AttachmentLayouts, ResourceEntry, tables};
@@ -982,8 +982,17 @@ struct TexelBufferDescriptorInfoRaw {
     address_range: DeviceAddressRangeRaw,
 }
 
+#[repr(C)]
+struct ImageDescriptorInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    view: *const std::ffi::c_void,
+    layout: i32,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
+const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 
 unsafe fn capture_resource_descriptors(
     count: u32,
@@ -1013,6 +1022,41 @@ unsafe fn capture_resource_descriptors(
             return false;
         }
         let kind = vk::DescriptorType::from_raw(resource.descriptor_type);
+        if matches!(
+            kind,
+            vk::DescriptorType::SAMPLED_IMAGE
+                | vk::DescriptorType::STORAGE_IMAGE
+                | vk::DescriptorType::INPUT_ATTACHMENT
+        ) {
+            let info = unsafe { &*(resource.data as *const ImageDescriptorInfoRaw) };
+            if info.s_type != IMAGE_DESCRIPTOR_INFO_EXT || info.view.is_null() {
+                return false;
+            }
+            let view = unsafe { &*(info.view as *const vk::ImageViewCreateInfo<'_>) };
+            if !view.p_next.is_null() {
+                return false;
+            }
+            let image = state::object_id_of(ObjectKind::Image, handle_of(view.image));
+            if image == ObjectId::NONE {
+                return false;
+            }
+            targets.push(ResourceDescriptor::Image {
+                image,
+                descriptor_type: resource.descriptor_type as u32,
+                flags: view.flags.as_raw(),
+                view_type: view.view_type.as_raw() as u32,
+                format: view.format.as_raw() as u32,
+                components: [
+                    view.components.r.as_raw(),
+                    view.components.g.as_raw(),
+                    view.components.b.as_raw(),
+                    view.components.a.as_raw(),
+                ],
+                subresource: crate::emit::subresource_range(&view.subresource_range),
+                layout: info.layout as u32,
+            });
+            continue;
+        }
         let (range, format) = match kind {
             vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
                 (unsafe { &*resource.data }, 0)
@@ -1030,7 +1074,7 @@ unsafe fn capture_resource_descriptors(
         else {
             return false;
         };
-        targets.push(BufferDescriptor {
+        targets.push(ResourceDescriptor::Buffer {
             buffer,
             offset,
             size: range.size,

@@ -4,9 +4,9 @@ use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_model::record::CommandRun;
 use lampas_model::vulkan::{
-    BufferDescriptor, CaptureInfo, ContentSamples, ContentStage, HostDescriptorRange,
-    HostDescriptorWrite, InstanceInfo, PhysicalDeviceInfo, QueryPoolReset, QueueInfo,
-    RecordingBegin,
+    CaptureInfo, ContentSamples, ContentStage, HostDescriptorRange, HostDescriptorWrite,
+    InstanceInfo, PhysicalDeviceInfo, QueryPoolReset, QueueInfo, RecordingBegin,
+    ResourceDescriptor, SubresourceRange,
 };
 use lampas_model::{Error, Record};
 
@@ -442,7 +442,7 @@ fn simple_records_carry_metadata_category() {
 fn host_descriptor_write_round_trips() {
     let record = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 9,
-        resources: vec![BufferDescriptor {
+        resources: vec![ResourceDescriptor::Buffer {
             buffer: ObjectId::from_raw(7),
             offset: 16,
             size: 4096,
@@ -459,15 +459,81 @@ fn host_descriptor_write_round_trips() {
         Record::HostDescriptor(write) => {
             assert_eq!(write.sequence, 9);
             assert_eq!(write.resources.len(), 1);
-            assert_eq!(write.resources[0].buffer, ObjectId::from_raw(7));
-            assert_eq!(write.resources[0].offset, 16);
-            assert_eq!(write.resources[0].size, 4096);
-            assert_eq!(write.resources[0].descriptor_type, 7);
-            assert_eq!(write.resources[0].format, 0);
+            match &write.resources[0] {
+                ResourceDescriptor::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                    descriptor_type,
+                    format,
+                } => {
+                    assert_eq!(*buffer, ObjectId::from_raw(7));
+                    assert_eq!(*offset, 16);
+                    assert_eq!(*size, 4096);
+                    assert_eq!(*descriptor_type, 7);
+                    assert_eq!(*format, 0);
+                }
+                resource => panic!("unexpected resource {resource:?}"),
+            }
             assert_eq!(write.ranges[0].memory, ObjectId::from_raw(8));
             assert_eq!(write.ranges[0].offset, 128);
             assert_eq!(write.ranges[0].size, 16);
         }
+        record => panic!("unexpected record {record:?}"),
+    }
+}
+
+#[test]
+fn host_descriptor_image_round_trips() {
+    let record = Record::HostDescriptor(HostDescriptorWrite {
+        sequence: 10,
+        resources: vec![ResourceDescriptor::Image {
+            image: ObjectId::from_raw(11),
+            descriptor_type: 2,
+            flags: 1,
+            view_type: 0,
+            format: 37,
+            components: [0, 1, 2, 3],
+            subresource: SubresourceRange {
+                aspect: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            layout: 1,
+        }],
+        ranges: vec![HostDescriptorRange {
+            memory: ObjectId::from_raw(12),
+            offset: 64,
+            size: 24,
+        }],
+    });
+    match round_trip(&record) {
+        Record::HostDescriptor(write) => match &write.resources[0] {
+            ResourceDescriptor::Image {
+                image,
+                descriptor_type,
+                flags,
+                view_type,
+                format,
+                components,
+                subresource,
+                layout,
+            } => {
+                assert_eq!(write.sequence, 10);
+                assert_eq!(*image, ObjectId::from_raw(11));
+                assert_eq!(*descriptor_type, 2);
+                assert_eq!(*flags, 1);
+                assert_eq!(*view_type, 0);
+                assert_eq!(*format, 37);
+                assert_eq!(*components, [0, 1, 2, 3]);
+                assert_eq!(subresource.aspect, 1);
+                assert_eq!(subresource.level_count, 1);
+                assert_eq!(*layout, 1);
+            }
+            resource => panic!("unexpected resource {resource:?}"),
+        },
         record => panic!("unexpected record {record:?}"),
     }
 }

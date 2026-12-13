@@ -300,32 +300,108 @@ impl HostWrite {
 }
 
 #[derive(Clone, Debug)]
-pub struct BufferDescriptor {
-    pub buffer: ObjectId,
-    pub offset: u64,
-    pub size: u64,
-    pub descriptor_type: u32,
-    pub format: u32,
+pub enum ResourceDescriptor {
+    Buffer {
+        buffer: ObjectId,
+        offset: u64,
+        size: u64,
+        descriptor_type: u32,
+        format: u32,
+    },
+    Image {
+        image: ObjectId,
+        descriptor_type: u32,
+        flags: u32,
+        view_type: u32,
+        format: u32,
+        components: [i32; 4],
+        subresource: SubresourceRange,
+        layout: u32,
+    },
 }
 
-impl BufferDescriptor {
+impl ResourceDescriptor {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
-        writer.u32(self.buffer.raw());
-        writer.u64(self.offset);
-        writer.u64(self.size);
-        writer.u32(self.descriptor_type);
-        writer.u32(self.format);
+        match self {
+            Self::Buffer {
+                buffer,
+                offset,
+                size,
+                descriptor_type,
+                format,
+            } => {
+                writer.u8(0);
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+                writer.u64(*size);
+                writer.u32(*descriptor_type);
+                writer.u32(*format);
+            }
+            Self::Image {
+                image,
+                descriptor_type,
+                flags,
+                view_type,
+                format,
+                components,
+                subresource,
+                layout,
+            } => {
+                writer.u8(1);
+                writer.u32(image.raw());
+                writer.u32(*descriptor_type);
+                writer.u32(*flags);
+                writer.u32(*view_type);
+                writer.u32(*format);
+                for component in components {
+                    writer.u32(*component as u32);
+                }
+                writer.u32(subresource.aspect);
+                writer.u32(subresource.base_mip_level);
+                writer.u32(subresource.level_count);
+                writer.u32(subresource.base_array_layer);
+                writer.u32(subresource.layer_count);
+                writer.u32(*layout);
+            }
+        }
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            buffer: ObjectId::from_raw(reader.u32()?),
-            offset: reader.u64()?,
-            size: reader.u64()?,
-            descriptor_type: reader.u32()?,
-            format: reader.u32()?,
-        })
+        match reader.u8()? {
+            0 => Ok(Self::Buffer {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                size: reader.u64()?,
+                descriptor_type: reader.u32()?,
+                format: reader.u32()?,
+            }),
+            1 => Ok(Self::Image {
+                image: ObjectId::from_raw(reader.u32()?),
+                descriptor_type: reader.u32()?,
+                flags: reader.u32()?,
+                view_type: reader.u32()?,
+                format: reader.u32()?,
+                components: [
+                    reader.u32()? as i32,
+                    reader.u32()? as i32,
+                    reader.u32()? as i32,
+                    reader.u32()? as i32,
+                ],
+                subresource: SubresourceRange {
+                    aspect: reader.u32()?,
+                    base_mip_level: reader.u32()?,
+                    level_count: reader.u32()?,
+                    base_array_layer: reader.u32()?,
+                    layer_count: reader.u32()?,
+                },
+                layout: reader.u32()?,
+            }),
+            value => Err(crate::error::Error::UnknownTag {
+                kind: "resource descriptor",
+                value: u32::from(value),
+            }),
+        }
     }
 }
 
@@ -356,7 +432,7 @@ impl HostDescriptorRange {
 #[derive(Clone, Debug)]
 pub struct HostDescriptorWrite {
     pub sequence: u64,
-    pub resources: Vec<BufferDescriptor>,
+    pub resources: Vec<ResourceDescriptor>,
     pub ranges: Vec<HostDescriptorRange>,
 }
 
@@ -373,7 +449,7 @@ impl HostDescriptorWrite {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             sequence: reader.u64()?,
-            resources: get_vec(reader, BufferDescriptor::decode)?,
+            resources: get_vec(reader, ResourceDescriptor::decode)?,
             ranges: get_vec(reader, HostDescriptorRange::decode)?,
         })
     }

@@ -2,7 +2,8 @@ use ash::vk;
 use lampas_frame::Capture;
 
 use crate::context::{
-    DeviceAddressRange, HostAddressRangeMut, ResourceDescriptorInfo, TexelBufferDescriptorInfo,
+    DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ResourceDescriptorInfo,
+    TexelBufferDescriptorInfo,
 };
 use crate::error::Error;
 use crate::federation::Federation;
@@ -10,6 +11,7 @@ use crate::object::Scene;
 
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
+const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 
 pub fn apply(federation: &Federation, capture: &Capture, scene: &Scene) -> Result<(), Error> {
     let mut writes = capture.host_descriptor_writes.clone();
@@ -62,33 +64,90 @@ fn apply_one(
         }
         let mut device_ranges = Vec::with_capacity(write.resources.len());
         let mut texel_infos = Vec::new();
+        let mut views = Vec::new();
+        let mut image_layouts = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
+            Image(usize),
         }
         let mut references = Vec::with_capacity(write.resources.len());
         for resource in &write.resources {
-            let range = DeviceAddressRange {
-                address: scene.buffer_address(resource.buffer)? + resource.offset,
-                size: resource.size,
-            };
-            let kind = vk::DescriptorType::from_raw(resource.descriptor_type as i32);
-            if matches!(
-                kind,
-                vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER
-            ) {
-                references.push(ResourceRef::Texel(texel_infos.len()));
-                texel_infos.push(TexelBufferDescriptorInfo {
-                    s_type: TEXEL_BUFFER_DESCRIPTOR_INFO_EXT,
-                    p_next: std::ptr::null(),
-                    format: resource.format as i32,
-                    address_range: range,
-                });
-            } else {
-                references.push(ResourceRef::Range(device_ranges.len()));
-                device_ranges.push(range);
+            match resource {
+                lampas_model::vulkan::ResourceDescriptor::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                    descriptor_type,
+                    format,
+                } => {
+                    let range = DeviceAddressRange {
+                        address: scene.buffer_address(*buffer)? + offset,
+                        size: *size,
+                    };
+                    let kind = vk::DescriptorType::from_raw(*descriptor_type as i32);
+                    if matches!(
+                        kind,
+                        vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                            | vk::DescriptorType::STORAGE_TEXEL_BUFFER
+                    ) {
+                        references.push(ResourceRef::Texel(texel_infos.len()));
+                        texel_infos.push(TexelBufferDescriptorInfo {
+                            s_type: TEXEL_BUFFER_DESCRIPTOR_INFO_EXT,
+                            p_next: std::ptr::null(),
+                            format: *format as i32,
+                            address_range: range,
+                        });
+                    } else {
+                        references.push(ResourceRef::Range(device_ranges.len()));
+                        device_ranges.push(range);
+                    }
+                }
+                lampas_model::vulkan::ResourceDescriptor::Image {
+                    image,
+                    flags,
+                    view_type,
+                    format,
+                    components,
+                    subresource,
+                    layout,
+                    ..
+                } => {
+                    views.push(
+                        vk::ImageViewCreateInfo::default()
+                            .flags(vk::ImageViewCreateFlags::from_raw(*flags))
+                            .image(scene.image(*image)?)
+                            .view_type(vk::ImageViewType::from_raw(*view_type as i32))
+                            .format(vk::Format::from_raw(*format as i32))
+                            .components(vk::ComponentMapping {
+                                r: vk::ComponentSwizzle::from_raw(components[0]),
+                                g: vk::ComponentSwizzle::from_raw(components[1]),
+                                b: vk::ComponentSwizzle::from_raw(components[2]),
+                                a: vk::ComponentSwizzle::from_raw(components[3]),
+                            })
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::from_raw(subresource.aspect),
+                                base_mip_level: subresource.base_mip_level,
+                                level_count: subresource.level_count,
+                                base_array_layer: subresource.base_array_layer,
+                                layer_count: subresource.layer_count,
+                            }),
+                    );
+                    image_layouts.push(*layout as i32);
+                    references.push(ResourceRef::Image(views.len() - 1));
+                }
             }
         }
+        let image_infos: Vec<ImageDescriptorInfo> = views
+            .iter()
+            .zip(&image_layouts)
+            .map(|(view, layout)| ImageDescriptorInfo {
+                s_type: IMAGE_DESCRIPTOR_INFO_EXT,
+                p_next: std::ptr::null(),
+                view: (view as *const vk::ImageViewCreateInfo<'_>).cast(),
+                layout: *layout,
+            })
+            .collect();
         let infos: Vec<ResourceDescriptorInfo> = write
             .resources
             .iter()
@@ -96,11 +155,21 @@ fn apply_one(
             .map(|(resource, reference)| ResourceDescriptorInfo {
                 s_type: RESOURCE_DESCRIPTOR_INFO_EXT,
                 p_next: std::ptr::null(),
-                descriptor_type: resource.descriptor_type as i32,
+                descriptor_type: match resource {
+                    lampas_model::vulkan::ResourceDescriptor::Buffer {
+                        descriptor_type, ..
+                    }
+                    | lampas_model::vulkan::ResourceDescriptor::Image {
+                        descriptor_type, ..
+                    } => *descriptor_type as i32,
+                },
                 data: match reference {
                     ResourceRef::Range(index) => &device_ranges[index],
                     ResourceRef::Texel(index) => {
                         (&texel_infos[index] as *const TexelBufferDescriptorInfo).cast()
+                    }
+                    ResourceRef::Image(index) => {
+                        (&image_infos[index] as *const ImageDescriptorInfo).cast()
                     }
                 },
             })

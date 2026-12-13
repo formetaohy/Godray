@@ -104,6 +104,14 @@ pub struct TexelBufferDescriptorInfo {
 }
 
 #[repr(C)]
+pub struct ImageDescriptorInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub view: *const std::ffi::c_void,
+    pub layout: i32,
+}
+
+#[repr(C)]
 pub struct HostAddressRangeMut {
     pub address: *mut std::ffi::c_void,
     pub size: usize,
