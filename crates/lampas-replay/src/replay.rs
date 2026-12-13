@@ -174,6 +174,7 @@ pub struct Report {
     pub command_buffers: usize,
     pub secondary: SecondaryStats,
     pub multisample: crate::multisample::MultisampleStats,
+    pub content: crate::content::ContentStats,
     pub boundary: Option<u32>,
     pub validation: Option<ValidationReport>,
     pub profile: Option<Profile>,
@@ -288,6 +289,7 @@ fn finish_replay(
         command_buffers: replayer.command_buffer_count,
         secondary: replayer.secondary,
         multisample: replayer.multisample,
+        content: replayer.content,
         boundary: options.boundary.map(|boundary| boundary.event),
         validation,
         profile,
@@ -507,7 +509,7 @@ fn execute_core_with(
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &federation, capture)?;
     trace("upload contents");
-    let (transfers, multisample) = crate::content::upload(
+    let (transfers, multisample, content) = crate::content::upload(
         &mut scene,
         &federation,
         capture,
@@ -560,6 +562,7 @@ fn execute_core_with(
         secondaries: Vec::new(),
         secondary: SecondaryStats::default(),
         multisample,
+        content,
         secondary_cache: HashMap::new(),
         secondary_generation: 0,
         command_buffer_count: 0,
@@ -897,6 +900,7 @@ struct Replayer {
     secondaries: Vec<(u32, usize, vk::CommandBuffer)>,
     secondary: SecondaryStats,
     multisample: crate::multisample::MultisampleStats,
+    content: crate::content::ContentStats,
     secondary_cache: HashMap<SecondaryKey, vk::CommandBuffer>,
     secondary_generation: u64,
     command_buffer_count: usize,

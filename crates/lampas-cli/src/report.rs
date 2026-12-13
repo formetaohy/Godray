@@ -2543,6 +2543,20 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
             report.multisample.images, report.multisample.sample_layers
         ));
     }
+    if report.content.realms() > 0 {
+        let per_realm = report
+            .content
+            .bytes
+            .iter()
+            .map(|(realm, bytes)| format!("realm{realm}={bytes}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!(
+            "transfers realms={} bytes={} {per_realm}\n",
+            report.content.realms(),
+            report.content.total()
+        ));
+    }
     match &report.comparison {
         Some(comparison) => {
             if comparison.differing_bytes > 0 {

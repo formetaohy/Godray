@@ -76,6 +76,28 @@ struct Plan {
     layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ContentStats {
+    pub bytes: BTreeMap<usize, u64>,
+}
+
+impl ContentStats {
+    pub fn account(&mut self, realm: usize, bytes: u64) {
+        self.bytes
+            .entry(realm)
+            .and_modify(|total| *total = total.saturating_add(bytes))
+            .or_insert(bytes);
+    }
+
+    pub fn total(&self) -> u64 {
+        self.bytes.values().copied().sum()
+    }
+
+    pub fn realms(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 pub fn upload(
     scene: &mut Scene,
     federation: &crate::federation::Federation,
@@ -87,12 +109,14 @@ pub fn upload(
     (
         Vec<Option<crate::transfer::Transfer>>,
         crate::multisample::MultisampleStats,
+        ContentStats,
     ),
     Error,
 > {
     let contents = std::mem::take(&mut scene.start_contents);
     let mut transfers: Vec<Option<crate::transfer::Transfer>> =
         (0..federation.realms.len()).map(|_| None).collect();
+    let mut stats = ContentStats::default();
     let multisample = crate::multisample::restore_multisampled(
         scene,
         federation,
@@ -105,11 +129,12 @@ pub fn upload(
     let mut plan = Plan::build(scene, &contents, warnings)?;
     if plan.chunks.is_empty() {
         scene.start_contents = contents;
-        return Ok((transfers, multisample));
+        return Ok((transfers, multisample, stats));
     }
     let mut patched = Patched::default();
     for mut chunk in std::mem::take(&mut plan.chunks) {
         let realm = chunk.realm;
+        stats.account(realm, chunk.bytes);
         let transfer = transfer_for(&mut transfers, federation, capture, frame, realm)?;
         let mut lease = transfer.acquire()?;
         write_chunk(
@@ -134,7 +159,7 @@ pub fn upload(
         lease.submit()?;
     }
     scene.start_contents = contents;
-    Ok((transfers, multisample))
+    Ok((transfers, multisample, stats))
 }
 
 #[derive(Default)]
@@ -764,5 +789,21 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Plane0 => vk::ImageAspectFlags::PLANE_0,
         ImageAspect::Plane1 => vk::ImageAspectFlags::PLANE_1,
         ImageAspect::Plane2 => vk::ImageAspectFlags::PLANE_2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentStats;
+
+    #[test]
+    fn content_stats_sum_transfers_per_realm() {
+        let mut stats = ContentStats::default();
+        stats.account(0, 1024);
+        stats.account(1, 2048);
+        stats.account(1, 4096);
+        assert_eq!(stats.realms(), 2);
+        assert_eq!(stats.total(), 7168);
+        assert_eq!(stats.bytes.get(&1), Some(&6144));
     }
 }
