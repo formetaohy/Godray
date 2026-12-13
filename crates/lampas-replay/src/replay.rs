@@ -4994,14 +4994,24 @@ impl Replayer {
         capture: &Capture,
         event: &lampas_model::vulkan::HostEvent,
     ) -> Option<usize> {
+        let object_device = |id: ObjectId| {
+            capture
+                .objects
+                .get(id)
+                .and_then(|entry| entry.device)
+                .map(|device| device as usize)
+        };
         match &event.kind {
-            lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => fences
-                .iter()
-                .find_map(|fence| capture.objects.get(*fence).and_then(|entry| entry.device))
-                .map(|device| device as usize),
+            lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => {
+                fences.iter().find_map(|fence| object_device(*fence))
+            }
             lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
                 capture.queues.get(queue).map(|info| info.device as usize)
             }
+            lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => semaphores
+                .iter()
+                .find_map(|(semaphore, _)| object_device(*semaphore)),
+            lampas_model::vulkan::HostEventKind::EventWait { event } => object_device(*event),
             _ => None,
         }
     }
@@ -5012,8 +5022,7 @@ impl Replayer {
         event: &lampas_model::vulkan::HostEvent,
     ) -> Result<(), Error> {
         match &event.kind {
-            lampas_model::vulkan::HostEventKind::Event { .. }
-            | lampas_model::vulkan::HostEventKind::EventWait { .. } => Ok(()),
+            lampas_model::vulkan::HostEventKind::Event { .. } => Ok(()),
             lampas_model::vulkan::HostEventKind::SemaphoreSignal { semaphore, value } => {
                 let Some(handle) = self.scene.semaphores.get(semaphore).copied() else {
                     return Ok(());
@@ -5040,7 +5049,13 @@ impl Replayer {
                 Ok(())
             }
             lampas_model::vulkan::HostEventKind::SemaphoreWait { .. }
-            | lampas_model::vulkan::HostEventKind::FenceReset { .. } => Ok(()),
+            | lampas_model::vulkan::HostEventKind::EventWait { .. } => {
+                if let Some(device) = Self::host_wait_device(capture, event) {
+                    self.join_host_device(device)?;
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::FenceReset { .. } => Ok(()),
         }
     }
 
@@ -5249,6 +5264,8 @@ impl Replayer {
                         event.kind,
                         lampas_model::vulkan::HostEventKind::FenceWait { .. }
                             | lampas_model::vulkan::HostEventKind::QueueIdle { .. }
+                            | lampas_model::vulkan::HostEventKind::SemaphoreWait { .. }
+                            | lampas_model::vulkan::HostEventKind::EventWait { .. }
                     )
             )
         });
@@ -7832,7 +7849,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_wait_device_resolves_fences_and_queues() {
+    fn host_wait_device_resolves_all_wait_kinds() {
         use lampas_core::GraphicsApi;
         use lampas_model::vulkan::{FenceObject, HostEvent, HostEventKind, QueueInfo};
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
@@ -7875,6 +7892,39 @@ mod tests {
             },
         };
         assert_eq!(Replayer::host_wait_device(&capture, &event), None);
+        let semaphore = ObjectId::from_raw(72);
+        capture.objects.insert(
+            semaphore,
+            Some(1),
+            "semaphore".to_owned(),
+            Object::Semaphore(lampas_model::vulkan::Semaphore {
+                timeline: true,
+                initial_value: 0,
+            }),
+        );
+        let event = HostEvent {
+            sequence: 0,
+            frame_index: 0,
+            kind: HostEventKind::SemaphoreWait {
+                semaphores: vec![(semaphore, 1)],
+            },
+        };
+        assert_eq!(Replayer::host_wait_device(&capture, &event), Some(1));
+        let event_object = ObjectId::from_raw(73);
+        capture.objects.insert(
+            event_object,
+            Some(2),
+            "event".to_owned(),
+            Object::Event(lampas_model::vulkan::EventObject { flags: 0 }),
+        );
+        let event = HostEvent {
+            sequence: 0,
+            frame_index: 0,
+            kind: HostEventKind::EventWait {
+                event: event_object,
+            },
+        };
+        assert_eq!(Replayer::host_wait_device(&capture, &event), Some(2));
     }
 
     #[test]
