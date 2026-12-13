@@ -242,6 +242,7 @@ pub fn fresh_writer(memory: ObjectId, start: u64, end: u64) -> OverlapWriter {
     entry.writes.writer(start, end)
 }
 
+#[cfg(test)]
 pub fn device_write_overlaps(
     memory: ObjectId,
     start: u64,

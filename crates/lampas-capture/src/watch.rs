@@ -417,7 +417,6 @@ pub fn map(
 pub struct Sweep {
     writes: Vec<(ObjectId, u64, Vec<u8>)>,
     pub uncovered: Vec<(ObjectId, u64, u64)>,
-    pub overlapping: Vec<(ObjectId, u64, u64, crate::writerproof::OverlapWriter)>,
 }
 
 impl Sweep {
@@ -433,7 +432,6 @@ impl Sweep {
         Self {
             writes: Vec::new(),
             uncovered: Vec::new(),
-            overlapping: Vec::new(),
         }
     }
 }
@@ -968,11 +966,6 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             sweep.uncovered.push((watch.memory, *start, end));
         }
         store_baseline(watch, *start, bytes);
-        for (first, last, writer) in
-            crate::writerproof::device_write_overlaps(watch.memory, *start, end)
-        {
-            sweep.overlapping.push((watch.memory, first, last, writer));
-        }
     }
     {
         let _critical = fault_critical();
@@ -1139,30 +1132,6 @@ mod tests {
             cursor = base.saturating_add(bytes.len() as u64);
         }
         assert_eq!(cursor, 4096);
-        let _ = finish(memory);
-        crate::writerproof::forget(memory);
-    }
-
-    #[test]
-    fn device_writes_overlapping_host_pages_are_reported() {
-        let memory = ObjectId::from_raw(0x7f00_1007);
-        let mut real = real_allocation();
-        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
-        crate::writerproof::note_write(memory, 0, 16);
-        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x77) };
-        let sweep = scan();
-        assert!(
-            sweep
-                .overlapping
-                .iter()
-                .any(|(written, first, last, writer)| {
-                    *written == memory
-                        && *first < 16
-                        && *last > 0
-                        && *writer == crate::writerproof::OverlapWriter::Device
-                }),
-            "device write overlap was not reported as fresh"
-        );
         let _ = finish(memory);
         crate::writerproof::forget(memory);
     }

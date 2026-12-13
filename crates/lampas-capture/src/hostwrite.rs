@@ -125,7 +125,8 @@ fn push_uncovered(
     });
 }
 
-fn overlap_warning(
+fn overlap_message(
+    prefix: &str,
     overlapping: &[(ObjectId, u64, u64, crate::writerproof::OverlapWriter)],
 ) -> String {
     let mut unique: std::collections::BTreeMap<
@@ -138,7 +139,7 @@ fn overlap_warning(
             *entry = *writer;
         }
     }
-    let mut message = String::from("host writes overlapped device-written ranges");
+    let mut message = String::from(prefix);
     for (index, ((memory, first, last), writer)) in unique.iter().take(8).enumerate() {
         message.push_str(if index == 0 { ": " } else { ", " });
         let writer = match writer {
@@ -160,7 +161,7 @@ fn overlap_warning(
 }
 
 impl Layer {
-    pub fn audit_upcoming_device_overlaps(&mut self) {
+    pub fn report_final_overlaps(&mut self) {
         let host = tables().host_write_ranges_read();
         let mut ranges = Vec::new();
         for memory in crate::writerproof::memories() {
@@ -175,26 +176,10 @@ impl Layer {
         if ranges.is_empty() {
             return;
         }
-        let mut message =
-            String::from("host writes will be overwritten by device writes in this submission");
-        for (index, (memory, start, end, writer)) in ranges.iter().take(8).enumerate() {
-            message.push_str(if index == 0 { ": " } else { ", " });
-            let writer = match writer {
-                crate::writerproof::OverlapWriter::Device => "device",
-                crate::writerproof::OverlapWriter::Unordered => "unordered",
-                crate::writerproof::OverlapWriter::Host => "host",
-            };
-            message.push_str(&format!(
-                "#{}@{}..{} (final writer {writer})",
-                memory.raw(),
-                start,
-                end
-            ));
-        }
-        if ranges.len() > 8 {
-            message.push_str(&format!(" (+{} more)", ranges.len() - 8));
-        }
-        self.warning(message);
+        self.warning(overlap_message(
+            "host writes overlap device writes by frame end",
+            &ranges,
+        ));
     }
 
     pub fn scan_watches(&mut self) {
@@ -275,9 +260,6 @@ impl Layer {
                     .to_owned(),
             );
         }
-        if !sweep.overlapping.is_empty() {
-            self.warning(overlap_warning(&sweep.overlapping));
-        }
         if !sweep.writes().is_empty() {
             crate::writerproof::settle_fresh(generation);
         }
@@ -290,28 +272,34 @@ pub fn finish_memory(memory: ObjectId) -> crate::watch::Sweep {
 
 #[cfg(test)]
 mod tests {
-    use super::overlap_warning;
+    use super::overlap_message;
     use crate::writerproof::OverlapWriter;
     use lampas_core::ObjectId;
 
     #[test]
     fn overlap_warning_lists_exact_ranges_and_caps() {
         let memory = ObjectId::from_raw(7);
-        let message = overlap_warning(&[
-            (memory, 16, 32, OverlapWriter::Device),
-            (memory, 64, 96, OverlapWriter::Host),
-        ]);
-        assert_eq!(
-            message,
-            "host writes overlapped device-written ranges: #7@16..32 (final writer device), #7@64..96 (final writer host)"
+        let message = overlap_message(
+            "host writes overlap device writes by frame end",
+            &[
+                (memory, 16, 32, OverlapWriter::Device),
+                (memory, 64, 96, OverlapWriter::Host),
+            ],
         );
-        let message = overlap_warning(&[
-            (memory, 0, 8, OverlapWriter::Host),
-            (memory, 0, 8, OverlapWriter::Unordered),
-        ]);
         assert_eq!(
             message,
-            "host writes overlapped device-written ranges: #7@0..8 (final writer unordered)"
+            "host writes overlap device writes by frame end: #7@16..32 (final writer device), #7@64..96 (final writer host)"
+        );
+        let message = overlap_message(
+            "host writes overlap device writes by frame end",
+            &[
+                (memory, 0, 8, OverlapWriter::Host),
+                (memory, 0, 8, OverlapWriter::Unordered),
+            ],
+        );
+        assert_eq!(
+            message,
+            "host writes overlap device writes by frame end: #7@0..8 (final writer unordered)"
         );
         let many: Vec<(ObjectId, u64, u64, OverlapWriter)> = (0..10)
             .map(|index| {
@@ -327,7 +315,7 @@ mod tests {
                 )
             })
             .collect();
-        let message = overlap_warning(&many);
+        let message = overlap_message("host writes overlap device writes by frame end", &many);
         assert!(message.ends_with("(+2 more)"));
         assert_eq!(message.matches("#7@").count(), 8);
     }
