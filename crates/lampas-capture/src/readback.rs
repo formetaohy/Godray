@@ -480,6 +480,12 @@ impl Domain {
         std::mem::replace(&mut self.contents, ChunkSpool::new(&tables().spool))
     }
 
+    pub fn detach(&mut self) {
+        if let Some(executor) = self.executor.as_mut() {
+            executor.detach();
+        }
+    }
+
     pub fn release(&mut self) {
         let registry = tables().registry_read();
         for ((device, _), pool) in std::mem::take(&mut self.pools) {
@@ -493,11 +499,25 @@ impl Domain {
 }
 
 pub fn readback() -> std::sync::MutexGuard<'static, Domain> {
-    static DOMAIN: std::sync::OnceLock<std::sync::Mutex<Domain>> = std::sync::OnceLock::new();
-    DOMAIN
+    domain()
         .get_or_init(|| std::sync::Mutex::new(Domain::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn domain() -> &'static std::sync::OnceLock<std::sync::Mutex<Domain>> {
+    static DOMAIN: std::sync::OnceLock<std::sync::Mutex<Domain>> = std::sync::OnceLock::new();
+    &DOMAIN
+}
+
+pub fn shutdown() {
+    let Some(domain) = domain().get() else {
+        return;
+    };
+    let mut domain = domain
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    domain.detach();
 }
 
 #[derive(Default)]

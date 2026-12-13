@@ -232,7 +232,6 @@ pub unsafe extern "system" fn destroy_instance(
     instance: vk::Instance,
     allocator: *const vk::AllocationCallbacks<'_>,
 ) {
-    crate::finalize::join();
     let next = state::instance_next(instance);
     if let Some(next) = next {
         unsafe { (next.destroy_instance)(instance, allocator) };
@@ -894,7 +893,6 @@ pub unsafe extern "system" fn destroy_device(
     if flushed {
         state::complete_capture();
     }
-    crate::finalize::join();
     unsafe { (next.destroy_device)(device, allocator) };
     state::detach_device(device);
     state::unregister_device_shared(device);

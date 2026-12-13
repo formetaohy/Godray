@@ -531,6 +531,24 @@ impl Executor {
         }
     }
 
+    pub fn detach(&mut self) {
+        self.lanes.prepare.close();
+        self.lanes.encode.close();
+        self.prepare_workers.clear();
+        self.encode_workers.clear();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.lanes.prepare.close();
+        self.lanes.encode.close();
+        for worker in std::mem::take(&mut self.prepare_workers) {
+            let _ = worker.join();
+        }
+        for worker in std::mem::take(&mut self.encode_workers) {
+            let _ = worker.join();
+        }
+    }
+
     pub fn submit(&mut self, mut pending: Pending) -> u64 {
         let sequence = self.sequence;
         self.sequence = self.sequence.saturating_add(1);
@@ -688,14 +706,7 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        self.lanes.prepare.close();
-        self.lanes.encode.close();
-        for worker in std::mem::take(&mut self.prepare_workers) {
-            let _ = worker.join();
-        }
-        for worker in std::mem::take(&mut self.encode_workers) {
-            let _ = worker.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -756,6 +767,25 @@ mod tests {
             Some(Progress::Finished(resolved)) => Some(*resolved),
             _ => None,
         }
+    }
+
+    #[test]
+    fn executor_detach_releases_worker_handles_without_joining() {
+        let mut executor = Executor::new();
+        executor.detach();
+        assert!(executor.prepare_workers.is_empty());
+        assert!(executor.encode_workers.is_empty());
+    }
+
+    #[test]
+    fn executor_shutdown_joins_workers_and_is_idempotent() {
+        let mut executor = Executor::new();
+        let started = std::time::Instant::now();
+        executor.shutdown();
+        executor.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(executor.prepare_workers.is_empty());
+        assert!(executor.encode_workers.is_empty());
     }
 
     #[test]
