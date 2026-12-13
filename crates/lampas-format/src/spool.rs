@@ -110,6 +110,14 @@ enum Part {
     File { path: PathBuf, len: u64 },
 }
 
+impl Drop for Part {
+    fn drop(&mut self) {
+        if let Self::File { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl Part {
     fn len(&self) -> u64 {
         match self {
@@ -496,6 +504,30 @@ impl ChunkSpool {
         Ok(())
     }
 
+    pub fn write_to_releasing<W: Write>(
+        mut self,
+        sink: &mut W,
+        hasher: &mut Xxh3,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        for part in std::mem::take(&mut self.parts) {
+            let len = match &part {
+                Part::File { len, .. } => Some(*len),
+                Part::Bytes(_) => None,
+            };
+            part.write_to(sink, hasher)?;
+            drop(part);
+            if let Some(len) = len {
+                self.refund(len);
+            }
+        }
+        if !self.open.is_empty() {
+            sink.write_all(&self.open)?;
+            hasher.update(&self.open);
+        }
+        Ok(())
+    }
+
     fn push_pieces(&mut self, pieces: &[Piece<'_>]) -> Result<(), Error> {
         for encoded in encode_pieces(pieces)? {
             self.append_encoded(encoded)?;
@@ -575,11 +607,7 @@ impl ChunkSpool {
 
 impl Drop for ChunkSpool {
     fn drop(&mut self) {
-        for part in &self.parts {
-            if let Part::File { path, .. } = part {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        self.parts.clear();
         self.release_all();
     }
 }

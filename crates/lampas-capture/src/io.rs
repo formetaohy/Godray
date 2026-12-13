@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use lampas_core::GraphicsApi;
-use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
+use lampas_format::{Category, ChunkSpool, SectionKind, SpoolTarget, ids};
 use lampas_model::CommandRun;
 use lampas_model::Record as CaptureRecord;
 
@@ -17,30 +17,38 @@ pub struct CapturePayload {
 }
 
 impl CapturePayload {
-    pub fn write(mut self) -> Result<PathBuf, lampas_format::Error> {
+    pub fn write(self) -> Result<PathBuf, lampas_format::Error> {
         let started = std::time::Instant::now();
-        let recordings = encode_recordings(&mut self.recordings, &self.spool)?;
+        let Self {
+            path,
+            spool,
+            objects,
+            contents,
+            mut recordings,
+            frames,
+        } = self;
+        let recordings = encode_recordings(&mut recordings, &spool)?;
         crate::state::account_finalize(started.elapsed());
         let written_started = std::time::Instant::now();
-        let sections = [
-            Section {
+        let sections = vec![
+            lampas_format::OwnedSection {
                 kind: SectionKind::Objects,
-                spool: &self.objects,
+                spool: objects,
             },
-            Section {
+            lampas_format::OwnedSection {
                 kind: SectionKind::Contents,
-                spool: &self.contents,
+                spool: contents,
             },
-            Section {
+            lampas_format::OwnedSection {
                 kind: SectionKind::Recordings,
-                spool: &recordings,
+                spool: recordings,
             },
-            Section {
+            lampas_format::OwnedSection {
                 kind: SectionKind::Frames,
-                spool: &self.frames,
+                spool: frames,
             },
         ];
-        let written = lampas_format::write(&self.path, GraphicsApi::Vulkan, &sections)
+        let written = lampas_format::write_owned(&path, GraphicsApi::Vulkan, sections)
             .map(|written| written.path);
         crate::state::account_finalize(written_started.elapsed());
         if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {

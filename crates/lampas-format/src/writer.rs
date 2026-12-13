@@ -26,6 +26,46 @@ pub struct Section<'a> {
     pub spool: &'a ChunkSpool,
 }
 
+pub struct OwnedSection {
+    pub kind: SectionKind,
+    pub spool: ChunkSpool,
+}
+
+enum SectionRef<'a> {
+    Borrowed(SectionKind, &'a ChunkSpool),
+    Owned(Box<OwnedSection>),
+}
+
+impl SectionRef<'_> {
+    fn kind(&self) -> SectionKind {
+        match self {
+            Self::Borrowed(kind, _) => *kind,
+            Self::Owned(section) => section.kind,
+        }
+    }
+
+    fn spool(&self) -> &ChunkSpool {
+        match self {
+            Self::Borrowed(_, spool) => spool,
+            Self::Owned(section) => &section.spool,
+        }
+    }
+
+    fn write_to<W: Write>(self, sink: &mut W, hasher: &mut Xxh3) -> Result<(), Error> {
+        match self {
+            Self::Borrowed(_, spool) => spool.write_to(sink, hasher),
+            Self::Owned(section) => section.spool.write_to_releasing(sink, hasher),
+        }
+    }
+}
+
+fn borrowed_sections<'a>(sections: &[Section<'a>]) -> Vec<SectionRef<'a>> {
+    sections
+        .iter()
+        .map(|section| SectionRef::Borrowed(section.kind, section.spool))
+        .collect()
+}
+
 pub struct Written {
     pub path: PathBuf,
     pub stats: StreamStats,
@@ -130,10 +170,35 @@ pub fn write(
     write_with_limits(destination, api, sections, Limits::from_environment()?)
 }
 
+pub fn write_owned(
+    destination: &Path,
+    api: GraphicsApi,
+    sections: Vec<OwnedSection>,
+) -> Result<Written, Error> {
+    write_refs(
+        destination,
+        api,
+        sections
+            .into_iter()
+            .map(|section| SectionRef::Owned(Box::new(section)))
+            .collect(),
+        Limits::from_environment()?,
+    )
+}
+
 fn write_with_limits(
     destination: &Path,
     api: GraphicsApi,
     sections: &[Section<'_>],
+    limits: Limits,
+) -> Result<Written, Error> {
+    write_refs(destination, api, borrowed_sections(sections), limits)
+}
+
+fn write_refs(
+    destination: &Path,
+    api: GraphicsApi,
+    sections: Vec<SectionRef<'_>>,
     limits: Limits,
 ) -> Result<Written, Error> {
     if destination.exists() {
@@ -149,7 +214,7 @@ fn write_with_limits(
         path: temporary,
         committed: false,
     };
-    let stats = encode(&mut guard.file, api, sections)?;
+    let stats = encode_refs(&mut guard.file, api, sections)?;
     guard.file.flush()?;
     guard.file.get_ref().sync_all()?;
     publish(&guard.path, destination)?;
@@ -229,18 +294,18 @@ fn dedup_index_payload(entries: &[([u8; 16], u64)]) -> Vec<u8> {
     writer.finish()
 }
 
-fn encode<W: Write>(
+fn encode_refs<W: Write>(
     file: &mut W,
     api: GraphicsApi,
-    sections: &[Section<'_>],
+    sections: Vec<SectionRef<'_>>,
 ) -> Result<StreamStats, Error> {
     if sections.is_empty() {
         return Err(Error::EmptyDirectory);
     }
     let mut dedup_entries: Vec<Vec<([u8; 16], u64)>> = Vec::with_capacity(sections.len());
-    for section in sections {
-        dedup_entries.push(match section.kind == SectionKind::Contents {
-            true => section.spool.dedup_index(),
+    for section in &sections {
+        dedup_entries.push(match section.kind() == SectionKind::Contents {
+            true => section.spool().dedup_index(),
             false => Vec::new(),
         });
     }
@@ -248,15 +313,15 @@ fn encode<W: Write>(
     let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;
     let mut entries = Vec::with_capacity(sections.len());
     for (section, dedup) in sections.iter().zip(&dedup_entries) {
-        let length = section.spool.len()
+        let length = section.spool().len()
             + if dedup.is_empty() {
                 0
             } else {
                 dedup_index_len(dedup.len())
             };
-        let chunks = u64::from(section.spool.chunk_count()) + u64::from(!dedup.is_empty());
+        let chunks = u64::from(section.spool().chunk_count()) + u64::from(!dedup.is_empty());
         entries.push(SectionEntry {
-            kind: section.kind,
+            kind: section.kind(),
             offset: cursor,
             length,
             chunks,
@@ -294,17 +359,20 @@ fn encode<W: Write>(
         stored_bytes: (CHUNK_HEADER_LEN + directory_len) as u64,
         ..StreamStats::default()
     };
-    for (section, dedup) in sections.iter().zip(&dedup_entries) {
-        section.spool.write_to(file, &mut hasher)?;
-        chunks = chunks.saturating_add(u64::from(section.spool.chunk_count()));
-        stats.merge(section.spool.stats());
+    for (section, dedup) in sections.into_iter().zip(dedup_entries) {
+        let kind = section.kind();
+        let chunk_count = section.spool().chunk_count();
+        let section_stats = *section.spool().stats();
+        section.write_to(file, &mut hasher)?;
+        chunks = chunks.saturating_add(u64::from(chunk_count));
+        stats.merge(&section_stats);
         if dedup.is_empty() {
             continue;
         }
         let section_entry = directory
             .entries()
             .iter()
-            .find(|entry| entry.kind == section.kind)
+            .find(|entry| entry.kind == kind)
             .expect("lampas directory carries every written section");
         let located: Vec<([u8; 16], u64)> = dedup
             .iter()
@@ -416,7 +484,7 @@ mod tests {
         let mut sink = FullWriter {
             remaining: HEADER_LEN + 8,
         };
-        match encode(&mut sink, GraphicsApi::Vulkan, &sections) {
+        match encode_refs(&mut sink, GraphicsApi::Vulkan, borrowed_sections(&sections)) {
             Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::StorageFull),
             _ => panic!("disk full must surface as an io error"),
         }

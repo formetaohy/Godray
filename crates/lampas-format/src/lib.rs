@@ -24,4 +24,7 @@ pub use stream::{
 };
 pub use tail::{TailCursor, TailStatus};
 pub use validate::CaptureStats;
-pub use writer::{CAPTURE_MAX_BYTES_ENV, FORMAT_VERSION, MAGIC, Section, Written, write};
+pub use writer::{
+    CAPTURE_MAX_BYTES_ENV, FORMAT_VERSION, MAGIC, OwnedSection, Section, Written, write,
+    write_owned,
+};

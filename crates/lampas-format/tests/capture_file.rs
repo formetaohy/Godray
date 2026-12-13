@@ -7,7 +7,10 @@ use lampas_format::policy::Category;
 use lampas_format::reader::Verification;
 use lampas_format::section::SectionKind;
 use lampas_format::spool::{ChunkSpool, SpoolTarget};
-use lampas_format::{CaptureReader, Error, FORMAT_VERSION, RawFile, RecordCursor, Section, write};
+use lampas_format::{
+    CaptureReader, Error, FORMAT_VERSION, OwnedSection, RawFile, RecordCursor, Section, write,
+    write_owned,
+};
 
 fn unique_path(name: &str) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -99,6 +102,45 @@ fn write_then_read_complete_round_trip_preserves_every_chunk() {
     assert_eq!(stats.category(Category::Texture), 1);
 
     std::fs::remove_file(&fixture.path).unwrap();
+}
+
+#[test]
+fn owned_write_matches_the_borrowed_bytes_and_consumes_spools() {
+    let borrowed = build_fixture("owned-borrowed");
+    let owned = build_fixture("owned-owned");
+    write_fixture(&borrowed);
+    let written = write_owned(
+        &owned.path,
+        GraphicsApi::Vulkan,
+        vec![
+            OwnedSection {
+                kind: SectionKind::Objects,
+                spool: owned.objects,
+            },
+            OwnedSection {
+                kind: SectionKind::Contents,
+                spool: owned.contents,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(written.stats.chunks, 5);
+    assert_eq!(
+        std::fs::read(&owned.path).unwrap(),
+        std::fs::read(&borrowed.path).unwrap()
+    );
+    let prefix = format!(
+        "{}.spool.",
+        owned.path.file_name().unwrap().to_string_lossy()
+    );
+    let leftovers = std::fs::read_dir(owned.path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .count();
+    assert_eq!(leftovers, 0);
+    std::fs::remove_file(&borrowed.path).unwrap();
+    std::fs::remove_file(&owned.path).unwrap();
 }
 
 #[test]
