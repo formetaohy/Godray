@@ -1765,6 +1765,12 @@ pub fn run(
     };
     let mut works: Vec<ResourceWork> = Vec::new();
     for id in ids {
+        if matches!(
+            capture.objects.get(id).map(|entry| &entry.object),
+            Some(lampas_model::vulkan::Object::AccelerationStructure(_))
+        ) {
+            continue;
+        }
         let content = capture.resource_content(frame, id);
         let Some(content) = content else {
             if let Some(sparse) = residency.get(&id) {

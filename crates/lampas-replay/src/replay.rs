@@ -217,7 +217,23 @@ fn finish_replay(
     model: lampas_frame::Frame,
 ) -> Result<Report, Error> {
     let frame = model.frame;
-    let unordered = model.unordered.clone();
+    let mut unordered = model.unordered.clone();
+    let unordered_before = unordered.len();
+    unordered.retain(|span| {
+        !matches!(
+            capture
+                .objects
+                .get(span.resource)
+                .map(|entry| &entry.object),
+            Some(lampas_model::vulkan::Object::AccelerationStructure(_))
+        )
+    });
+    if unordered.len() != unordered_before {
+        replayer.warnings.push(format!(
+            "{} unordered acceleration structure span(s) were left out of the comparison because their contents are implementation-defined and were never compared",
+            unordered_before - unordered.len()
+        ));
+    }
     trace("queries");
     let mut queries = replayer.verify_queries(capture, frame)?;
     queries.skipped_commands = replayer.skipped_query_commands;
