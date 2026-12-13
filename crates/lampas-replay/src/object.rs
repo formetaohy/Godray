@@ -274,6 +274,7 @@ pub struct Scene {
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
     pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
     scratch: Vec<Option<ScratchBuffer>>,
+    scratch_generation: u64,
     temporary: Vec<Vec<AccelerationStructureResources>>,
     arenas: Vec<Arena>,
     pub dummies: Vec<DummyResources>,
@@ -374,6 +375,7 @@ impl Scene {
                 .collect(),
             descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
             scratch: (0..realm_count).map(|_| None).collect(),
+            scratch_generation: 0,
             temporary: (0..realm_count).map(|_| Vec::new()).collect(),
             arenas: (0..realm_count).map(|_| Arena::default()).collect(),
             dummies: (0..realm_count)
@@ -1008,12 +1010,14 @@ impl Scene {
             });
         }
         scratch.used = needed;
+        self.scratch_generation = self.scratch_generation.wrapping_add(1);
         Ok(scratch.address + offset)
     }
 
     pub fn scratch_release(&mut self, realm: usize) {
         if let Some(scratch) = self.scratch[realm].as_mut() {
             scratch.used = 0;
+            self.scratch_generation = self.scratch_generation.wrapping_add(1);
         }
     }
 
@@ -1027,7 +1031,12 @@ impl Scene {
     pub fn scratch_rewind(&mut self, realm: usize, mark: u64) {
         if let Some(scratch) = self.scratch[realm].as_mut() {
             scratch.used = scratch.used.min(mark);
+            self.scratch_generation = self.scratch_generation.wrapping_add(1);
         }
+    }
+
+    pub fn scratch_generation(&self) -> u64 {
+        self.scratch_generation
     }
 
     pub fn barrier_builds(

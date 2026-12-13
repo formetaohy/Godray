@@ -150,12 +150,12 @@ impl SecondaryStats {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SecondaryKey {
-    parent: u32,
     recording: u32,
     realm: usize,
     family: u32,
+    descriptor_sequence: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -561,6 +561,7 @@ fn execute_core_with(
         secondary: SecondaryStats::default(),
         multisample,
         secondary_cache: HashMap::new(),
+        secondary_generation: 0,
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
@@ -897,6 +898,7 @@ struct Replayer {
     secondary: SecondaryStats,
     multisample: crate::multisample::MultisampleStats,
     secondary_cache: HashMap<SecondaryKey, vk::CommandBuffer>,
+    secondary_generation: u64,
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
@@ -1430,16 +1432,20 @@ impl Replayer {
     fn record_secondary(
         &mut self,
         capture: &Capture,
-        parent: u32,
         recording: u32,
         visited: &mut BTreeSet<u32>,
         passes: &[PassState],
         family: u32,
     ) -> Result<vk::CommandBuffer, Error> {
         self.secondary.record(recording);
-        let recorded = capture
-            .recording_begin(recording)
-            .and_then(|begin| begin.inheritance);
+        let generation = self.scene.scratch_generation();
+        if generation != self.secondary_generation {
+            self.secondary_cache.clear();
+            self.secondary_generation = generation;
+        }
+        let begin = capture.recording_begin(recording);
+        let recorded = begin.as_ref().and_then(|begin| begin.inheritance.clone());
+        let usage = begin.as_ref().map(|begin| begin.usage).unwrap_or(0);
         let key = recorded
             .as_ref()
             .filter(|_| {
@@ -1448,10 +1454,10 @@ impl Replayer {
                     && self.remaining.is_none()
             })
             .map(|_| SecondaryKey {
-                parent,
                 recording,
                 realm: self.recording_realm,
                 family,
+                descriptor_sequence: self.descriptor_sequence,
             });
         if let Some(key) = key
             && let Some(buffer) = self.secondary_cache.get(&key).copied()
@@ -1475,7 +1481,8 @@ impl Replayer {
         let mut colors = Vec::new();
         let mut rendering = vk::CommandBufferInheritanceRenderingInfo::default();
         let mut inheritance = vk::CommandBufferInheritanceInfo::default();
-        let mut flags = vk::CommandBufferUsageFlags::empty();
+        let mut flags = vk::CommandBufferUsageFlags::from_raw(usage)
+            & vk::CommandBufferUsageFlags::SIMULTANEOUS_USE;
         match recorded {
             Some(recorded) => {
                 if recorded.render_pass.raw() != 0 {
@@ -1592,8 +1599,14 @@ impl Replayer {
             self.realm().device.end_command_buffer(buffer)
         })?;
         self.scratch_mark = outer_mark;
-        if let Some(key) = key {
-            self.secondary_cache.insert(key, buffer);
+        let current = self.scene.scratch_generation();
+        if current == self.secondary_generation {
+            if let Some(key) = key {
+                self.secondary_cache.insert(key, buffer);
+            }
+        } else {
+            self.secondary_cache.clear();
+            self.secondary_generation = current;
         }
         Ok(buffer)
     }
@@ -2760,7 +2773,6 @@ impl Replayer {
                     }
                     children.push(self.record_secondary(
                         capture,
-                        recording,
                         child.recording,
                         visited,
                         passes,
@@ -7748,6 +7760,34 @@ mod tests {
         assert_eq!(stats.recordings(), 2);
         assert_eq!(stats.repeated(), 1);
         assert_eq!(stats.reused(), 1);
+    }
+
+    #[test]
+    fn secondary_keys_ignore_the_parent_but_keep_the_descriptor_sequence() {
+        let key = SecondaryKey {
+            recording: 3,
+            realm: 1,
+            family: 0,
+            descriptor_sequence: 7,
+        };
+        assert_eq!(
+            key,
+            SecondaryKey {
+                recording: 3,
+                realm: 1,
+                family: 0,
+                descriptor_sequence: 7,
+            }
+        );
+        assert_ne!(
+            key,
+            SecondaryKey {
+                descriptor_sequence: 8,
+                ..key
+            }
+        );
+        assert_ne!(key, SecondaryKey { family: 1, ..key });
+        assert_ne!(key, SecondaryKey { realm: 0, ..key });
     }
 }
 
