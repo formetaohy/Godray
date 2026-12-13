@@ -150,7 +150,7 @@ impl Watch {
                 );
             }
         }
-        let (_, full) = coverage(start, end, &merged_coverage(mappings));
+        let (_, full) = coverage_mappings(start, end, mappings);
         let proven = crate::writerproof::verdict(self.memory, start, end).fast();
         if !proven || !full {
             self.seed_page(page, mappings);
@@ -527,6 +527,32 @@ fn collect_diff(
     }
 }
 
+fn coverage_mappings(start: u64, end: u64, mappings: &[Mapping]) -> (bool, bool) {
+    let mut spans: Vec<(u64, u64)> = mappings
+        .iter()
+        .filter_map(|mapping| {
+            let first = start.max(mapping.offset);
+            let last = end.min(mapping.end());
+            (last > first).then_some((first, last))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut covered = false;
+    let mut full = true;
+    let mut cursor = start;
+    for (first, last) in spans {
+        if first > cursor {
+            full = false;
+        }
+        covered = true;
+        cursor = cursor.max(last);
+    }
+    if cursor < end {
+        full = false;
+    }
+    (covered, full && covered)
+}
+
 fn merged_coverage(mappings: &[Mapping]) -> Vec<(u64, u64)> {
     let mut spans: Vec<(u64, u64)> = mappings
         .iter()
@@ -544,7 +570,7 @@ fn merged_coverage(mappings: &[Mapping]) -> Vec<(u64, u64)> {
     merged
 }
 
-fn coverage(start: u64, end: u64, spans: &[(u64, u64)]) -> (bool, bool) {
+fn coverage_spans(start: u64, end: u64, spans: &[(u64, u64)]) -> (bool, bool) {
     let first = spans.partition_point(|(_, last)| *last <= start);
     let mut covered = false;
     let mut full = true;
@@ -721,7 +747,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 unstable.push(page);
                 continue;
             }
-            let (covered, full) = coverage(start, end, &mapped);
+            let (covered, full) = coverage_spans(start, end, &mapped);
             let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
             let fast = proven && full && covered;
             if !fast && !watch.baseline_seeded(page) {
@@ -1012,9 +1038,12 @@ mod tests {
         ];
         let spans = merged_coverage(&mappings);
         assert_eq!(spans, vec![(0, 18), (30, 40)]);
-        assert_eq!(coverage(0, 18, &spans), (true, true));
-        assert_eq!(coverage(0, 25, &spans), (true, false));
-        assert_eq!(coverage(19, 30, &spans), (false, false));
+        assert_eq!(coverage_spans(0, 18, &spans), (true, true));
+        assert_eq!(coverage_spans(0, 25, &spans), (true, false));
+        assert_eq!(coverage_spans(19, 30, &spans), (false, false));
+        assert_eq!(coverage_mappings(0, 18, &mappings), (true, true));
+        assert_eq!(coverage_mappings(0, 25, &mappings), (true, false));
+        assert_eq!(coverage_mappings(19, 30, &mappings), (false, false));
     }
 
     #[test]
