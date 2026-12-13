@@ -206,6 +206,9 @@ feature_structs! {
 const VULKAN_1_4_FEATURES_TYPE: i32 = 55;
 const VULKAN_1_4_FEATURES_BYTES: usize = 100;
 const VULKAN_1_4_FEATURES_NAME: &str = "PHYSICAL_DEVICE_VULKAN_1_4_FEATURES";
+const DESCRIPTOR_HEAP_FEATURES_TYPE: i32 = 1_000_135_009;
+const DESCRIPTOR_HEAP_FEATURES_BYTES: usize = 24;
+const DESCRIPTOR_HEAP_FEATURES_NAME: &str = "PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT";
 
 pub struct FeatureChain {
     pub blocks: Vec<FeatureBlock>,
@@ -281,6 +284,12 @@ fn feature_size(structure_type: i32) -> Option<(&'static str, usize)> {
     if structure_type == VULKAN_1_4_FEATURES_TYPE {
         return Some((VULKAN_1_4_FEATURES_NAME, VULKAN_1_4_FEATURES_BYTES));
     }
+    if structure_type == DESCRIPTOR_HEAP_FEATURES_TYPE {
+        return Some((
+            DESCRIPTOR_HEAP_FEATURES_NAME,
+            DESCRIPTOR_HEAP_FEATURES_BYTES,
+        ));
+    }
     FEATURE_STRUCTS
         .iter()
         .find(|(candidate, _, _)| *candidate == structure_type)
@@ -299,4 +308,61 @@ fn read_core_values(features: &vk::PhysicalDeviceFeatures) -> Vec<u32> {
     let base = features as *const vk::PhysicalDeviceFeatures as *const u32;
     let count = size_of::<vk::PhysicalDeviceFeatures>() / 4;
     unsafe { std::slice::from_raw_parts(base, count) }.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct DescriptorHeapFeatures {
+        s_type: i32,
+        p_next: *const c_void,
+        descriptor_heap: u32,
+        descriptor_heap_capture_replay: u32,
+    }
+
+    fn block() -> DescriptorHeapFeatures {
+        DescriptorHeapFeatures {
+            s_type: DESCRIPTOR_HEAP_FEATURES_TYPE,
+            p_next: std::ptr::null(),
+            descriptor_heap: 1,
+            descriptor_heap_capture_replay: 0,
+        }
+    }
+
+    #[test]
+    fn descriptor_heap_features_are_recognized() {
+        assert_eq!(
+            feature_size(DESCRIPTOR_HEAP_FEATURES_TYPE),
+            Some((
+                DESCRIPTOR_HEAP_FEATURES_NAME,
+                DESCRIPTOR_HEAP_FEATURES_BYTES
+            ))
+        );
+        let block = block();
+        let header = unsafe { &*std::ptr::from_ref(&block).cast::<Header>() };
+        assert_eq!(read_values(header, DESCRIPTOR_HEAP_FEATURES_BYTES), [1, 0]);
+    }
+
+    #[test]
+    fn device_chain_captures_descriptor_heap_features() {
+        let block = block();
+        let info = vk::DeviceCreateInfo {
+            p_next: std::ptr::from_ref(&block).cast(),
+            ..Default::default()
+        };
+        let chain = FeatureChain::read(&info);
+        assert!(chain.unknown.is_empty());
+        let captured = chain
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == DESCRIPTOR_HEAP_FEATURES_TYPE as u32)
+            .expect("descriptor heap features");
+        assert_eq!(
+            captured.name,
+            format!("VK_STRUCTURE_TYPE_{DESCRIPTOR_HEAP_FEATURES_NAME}")
+        );
+        assert_eq!(captured.values, [1, 0]);
+    }
 }
