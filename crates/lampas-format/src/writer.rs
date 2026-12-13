@@ -269,3 +269,73 @@ impl Drop for TemporaryFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::ids;
+    use crate::policy::Category;
+    use crate::spool::{ChunkSpool, SpoolTarget};
+    use std::io::ErrorKind;
+
+    struct FullWriter {
+        remaining: usize,
+    }
+
+    impl Write for FullWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::new(
+                    ErrorKind::StorageFull,
+                    "injected disk full",
+                ));
+            }
+            let take = bytes.len().min(self.remaining);
+            self.remaining -= take;
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encode_reports_storage_full_mid_stream() {
+        let target = SpoolTarget::temporary();
+        let mut spool = ChunkSpool::new(&target);
+        spool
+            .push(ids::COMMAND, Category::Command, b"payload")
+            .unwrap();
+        let sections = [Section {
+            kind: SectionKind::Objects,
+            spool: &spool,
+        }];
+        let mut sink = FullWriter {
+            remaining: HEADER_LEN + 8,
+        };
+        match encode(&mut sink, GraphicsApi::Vulkan, &sections) {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::StorageFull),
+            _ => panic!("disk full must surface as an io error"),
+        }
+    }
+
+    #[test]
+    fn uncommitted_temporary_file_is_removed() {
+        let destination = std::env::temp_dir().join("lampas-writer-drop");
+        let path = temporary_path(&destination);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        {
+            let _guard = TemporaryFile {
+                file: BufWriter::new(file),
+                path: path.clone(),
+                committed: false,
+            };
+        }
+        assert!(!path.exists());
+    }
+}

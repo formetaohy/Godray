@@ -125,6 +125,21 @@ fn push_uncovered(
     });
 }
 
+fn overlap_warning(overlapping: &[(ObjectId, u64, u64)]) -> String {
+    let unique: std::collections::BTreeSet<(ObjectId, u64, u64)> =
+        overlapping.iter().copied().collect();
+    let mut message = String::from("host writes overlapped device-written ranges");
+    for (index, (memory, first, last)) in unique.iter().take(8).enumerate() {
+        message.push_str(if index == 0 { ": " } else { ", " });
+        message.push_str(&format!("#{}@{}..{}", memory.raw(), first, last));
+    }
+    if unique.len() > 8 {
+        message.push_str(&format!(" (+{} more)", unique.len() - 8));
+    }
+    message.push_str("; replay ordering decides those bytes");
+    message
+}
+
 impl Layer {
     pub fn scan_watches(&mut self) {
         let sweep = crate::watch::scan();
@@ -199,14 +214,38 @@ impl Layer {
             );
         }
         if !sweep.overlapping.is_empty() {
-            self.warning(
-                "host writes overlapped ranges the device also wrote and were written back to the shadow, so replay attributes those bytes to the host"
-                    .to_owned(),
-            );
+            self.warning(overlap_warning(&sweep.overlapping));
         }
     }
 }
 
 pub fn finish_memory(memory: ObjectId) -> crate::watch::Sweep {
     crate::watch::finish(memory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlap_warning;
+    use lampas_core::ObjectId;
+
+    #[test]
+    fn overlap_warning_lists_exact_ranges_and_caps() {
+        let memory = ObjectId::from_raw(7);
+        let message = overlap_warning(&[(memory, 16, 32), (memory, 64, 96)]);
+        assert_eq!(
+            message,
+            "host writes overlapped device-written ranges: #7@16..32, #7@64..96; replay ordering decides those bytes"
+        );
+        let message = overlap_warning(&[(memory, 0, 8), (memory, 0, 8)]);
+        assert_eq!(
+            message,
+            "host writes overlapped device-written ranges: #7@0..8; replay ordering decides those bytes"
+        );
+        let many: Vec<(ObjectId, u64, u64)> = (0..10)
+            .map(|index| (memory, index * 16, index * 16 + 8))
+            .collect();
+        let message = overlap_warning(&many);
+        assert!(message.ends_with("(+2 more); replay ordering decides those bytes"));
+        assert_eq!(message.matches("#7@").count(), 8);
+    }
 }
