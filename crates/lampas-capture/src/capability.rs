@@ -1,9 +1,12 @@
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 
 use ash::vk;
 use lampas_core::{ObjectId, ObjectKind};
 
 use crate::state;
+
+const DESCRIPTOR_HEAP_EXTENSIONS: [&[u8]; 2] =
+    [b"VK_EXT_descriptor_heap", b"VK_KHR_descriptor_heap"];
 
 const DEVICE_GROUP_SUBMIT: &str = "the captured program submitted work with vk device-group masks or semaphore device indices that reach a device other than the captured one; replay cannot route that submission, so the capture is marked unsupported";
 
@@ -77,9 +80,41 @@ pub fn device_group_blocker(count: u32) -> Option<String> {
     })
 }
 
+pub fn descriptor_heap_extension(info: &vk::DeviceCreateInfo<'_>) -> Option<&'static str> {
+    if info.pp_enabled_extension_names.is_null() {
+        return None;
+    }
+    let names = unsafe {
+        std::slice::from_raw_parts(
+            info.pp_enabled_extension_names,
+            info.enabled_extension_count as usize,
+        )
+    };
+    names.iter().find_map(|name| {
+        if name.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(*name) }.to_bytes();
+        DESCRIPTOR_HEAP_EXTENSIONS
+            .iter()
+            .copied()
+            .find(|known| *known == name)
+            .map(|known| std::str::from_utf8(known).expect("extension names are ascii"))
+    })
+}
+
+pub fn descriptor_heap_blocker(name: &str) -> String {
+    format!(
+        "the captured program enabled {name}, whose descriptor heaps replace descriptor sets with raw heap memory that lampas does not model, so the capture is marked unsupported"
+    )
+}
+
 pub fn audit_device_create(info: &vk::DeviceCreateInfo<'_>) {
     if let Some(message) = device_group_blocker(device_group_count(info.p_next)) {
         state::blocker_now(message);
+    }
+    if let Some(name) = descriptor_heap_extension(info) {
+        state::blocker_now(descriptor_heap_blocker(name));
     }
 }
 
@@ -300,6 +335,26 @@ mod tests {
         ));
         assert!(!acquire_reaches_foreign_device(1));
         assert!(acquire_reaches_foreign_device(2));
+    }
+
+    #[test]
+    fn descriptor_heap_extension_names_block_capture() {
+        let ext = [c"VK_EXT_descriptor_heap".as_ptr()];
+        let info = vk::DeviceCreateInfo::default().enabled_extension_names(&ext);
+        assert_eq!(
+            descriptor_heap_extension(&info),
+            Some("VK_EXT_descriptor_heap")
+        );
+        let khr = [c"VK_KHR_descriptor_heap".as_ptr()];
+        let info = vk::DeviceCreateInfo::default().enabled_extension_names(&khr);
+        assert_eq!(
+            descriptor_heap_extension(&info),
+            Some("VK_KHR_descriptor_heap")
+        );
+        let other = [c"VK_KHR_swapchain".as_ptr()];
+        let info = vk::DeviceCreateInfo::default().enabled_extension_names(&other);
+        assert!(descriptor_heap_extension(&info).is_none());
+        assert!(descriptor_heap_blocker("VK_EXT_descriptor_heap").contains("does not model"));
     }
 
     #[test]
