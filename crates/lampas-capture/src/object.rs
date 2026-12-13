@@ -3083,6 +3083,9 @@ pub unsafe extern "system" fn create_acceleration_structure(
         object,
         ResourceEntry::Other,
     );
+    let info =
+        vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(created);
+    unsafe { get_acceleration_structure_device_address(device, &info) };
     result
 }
 
@@ -3134,6 +3137,9 @@ pub unsafe extern "system" fn create_acceleration_structure2(
         object,
         ResourceEntry::Other,
     );
+    let info =
+        vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(created);
+    unsafe { get_acceleration_structure_device_address(device, &info) };
     result
 }
 

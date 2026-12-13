@@ -57,6 +57,7 @@ struct CapturedRange {
 struct AddressSpace {
     captured: BTreeMap<usize, Vec<CapturedRange>>,
     replay: BTreeMap<ObjectId, u64>,
+    replay_ranges: Vec<(u64, u64)>,
     devices: BTreeMap<ObjectId, usize>,
 }
 
@@ -83,12 +84,25 @@ impl AddressSpace {
                 });
             if let Ok(replay) = scene.buffer_address(*buffer) {
                 space.replay.insert(*buffer, replay);
+                space
+                    .replay_ranges
+                    .push((replay, replay.saturating_add(object.size)));
             }
         }
         for ranges in space.captured.values_mut() {
             ranges.sort_unstable_by_key(|range| range.base);
         }
+        space.replay_ranges.sort_unstable();
         space
+    }
+
+    fn is_replay_address(&self, address: u64) -> bool {
+        let index = self
+            .replay_ranges
+            .partition_point(|(base, _)| *base <= address);
+        self.replay_ranges
+            .get(index.saturating_sub(1))
+            .is_some_and(|(base, end)| *base <= address && address < *end)
     }
 
     fn device_of(&self, buffer: ObjectId) -> Option<usize> {
@@ -134,6 +148,34 @@ impl Translated {
             PatchKind::Address => DEVICE_ADDRESS_BYTES,
         }
     }
+}
+
+fn buffer_memory_spans(
+    positions: &BTreeMap<ObjectId, Vec<PatchPosition>>,
+    bindings: &BTreeMap<ObjectId, (ObjectId, u64)>,
+    handle_size: usize,
+) -> BTreeMap<ObjectId, Vec<Span>> {
+    let mut spans: BTreeMap<ObjectId, Vec<Span>> = BTreeMap::new();
+    for (buffer, entries) in positions {
+        let Some((memory, base)) = bindings.get(buffer).copied() else {
+            continue;
+        };
+        for position in entries {
+            let width = position.width(handle_size);
+            if width == 0 {
+                continue;
+            }
+            spans.entry(memory).or_default().push(Span {
+                offset: base.saturating_add(position.offset),
+                width,
+            });
+        }
+    }
+    for widths in spans.values_mut() {
+        widths.sort_unstable_by_key(|span| span.offset);
+        widths.dedup();
+    }
+    spans
 }
 
 impl Patcher {
@@ -242,6 +284,12 @@ impl Patcher {
             widths.sort_unstable_by_key(|span| span.offset);
             widths.dedup();
             spans.insert(*buffer, widths);
+        }
+        for (memory, widths) in buffer_memory_spans(&positions, &bindings, handle_size) {
+            let combined = spans.entry(memory).or_default();
+            combined.extend(widths);
+            combined.sort_unstable_by_key(|span| span.offset);
+            combined.dedup();
         }
         Ok(Self {
             tokens,
@@ -413,7 +461,11 @@ impl Patcher {
                     u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
                 match references.get(&reference) {
                     Some(replacement) => Some(replacement.to_le_bytes().to_vec()),
-                    None if reference == 0 => None,
+                    None if reference == 0
+                        || references.values().any(|value| *value == reference) =>
+                    {
+                        None
+                    }
                     None => {
                         return Err(Error::UnsupportedCapture(format!(
                             "buffer #{} holds an acceleration structure reference {reference:#x} at memory offset {}, which no captured acceleration structure owns, so replay cannot relocate it",
@@ -439,6 +491,7 @@ impl Patcher {
                                 .to_le_bytes()
                                 .to_vec(),
                         ),
+                        None if addresses.is_replay_address(captured) => None,
                         None => {
                             return Err(Error::UnsupportedCapture(format!(
                                 "buffer #{} holds a device address {captured:#x} at memory offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
@@ -872,7 +925,7 @@ fn apply(
         PatchKind::Reference => {
             let reference = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
             let Some(replacement) = references.get(&reference) else {
-                if reference == 0 {
+                if reference == 0 || references.values().any(|value| *value == reference) {
                     return Ok(());
                 }
                 return Err(Error::UnsupportedCapture(format!(
@@ -891,6 +944,9 @@ fn apply(
                 .device_of(object)
                 .and_then(|device| addresses.locate(captured, device))
             else {
+                if addresses.is_replay_address(captured) {
+                    return Ok(());
+                }
                 return Err(Error::UnsupportedCapture(format!(
                     "buffer #{object} holds a device address {captured:#x} at offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
                     position.offset
@@ -1095,7 +1151,8 @@ fn propagate_positions(
 #[cfg(test)]
 mod tests {
     use super::{
-        AddressSpace, CapturedRange, CopyEdge, PatchKind, PatchPosition, apply, propagate_positions,
+        AddressSpace, CapturedRange, CopyEdge, PatchKind, PatchPosition, Span, apply,
+        buffer_memory_spans, propagate_positions,
     };
     use crate::error::Error;
     use lampas_core::ObjectId;
@@ -1103,6 +1160,27 @@ mod tests {
 
     fn buffer() -> ObjectId {
         ObjectId::from_raw(7)
+    }
+
+    #[test]
+    fn buffer_positions_translate_to_memory_spans() {
+        let memory = ObjectId::from_raw(9);
+        let positions = BTreeMap::from([(
+            buffer(),
+            vec![PatchPosition {
+                offset: 0x10,
+                kind: PatchKind::Address,
+            }],
+        )]);
+        let bindings = BTreeMap::from([(buffer(), (memory, 0x100))]);
+        let spans = buffer_memory_spans(&positions, &bindings, 8);
+        assert_eq!(
+            spans.get(&memory),
+            Some(&vec![Span {
+                offset: 0x110,
+                width: 8,
+            }])
+        );
     }
 
     #[test]
@@ -1181,6 +1259,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit, 0x9000u64.to_le_bytes().to_vec());
+        apply(
+            PatchPosition {
+                offset: 0,
+                kind: PatchKind::Reference,
+            },
+            8,
+            &BTreeMap::new(),
+            &references,
+            &AddressSpace::default(),
+            0,
+            &mut hit,
+            buffer(),
+        )
+        .unwrap();
+        assert_eq!(hit, 0x9000u64.to_le_bytes().to_vec());
         let mut empty = vec![0u8; 8];
         apply(
             PatchPosition {
@@ -1225,9 +1318,25 @@ mod tests {
                 }],
             )]),
             replay: BTreeMap::from([(buffer(), 0x9000u64)]),
+            replay_ranges: vec![(0x9000, 0xa000)],
             devices: BTreeMap::from([(buffer(), 0)]),
         };
         let mut hit = 0x1010u64.to_le_bytes().to_vec();
+        apply(
+            PatchPosition {
+                offset: 0,
+                kind: PatchKind::Address,
+            },
+            8,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &spaces,
+            0,
+            &mut hit,
+            buffer(),
+        )
+        .unwrap();
+        assert_eq!(hit, 0x9010u64.to_le_bytes().to_vec());
         apply(
             PatchPosition {
                 offset: 0,
@@ -1299,6 +1408,7 @@ mod tests {
                 ),
             ]),
             replay: BTreeMap::from([(first, 0x9000u64), (second, 0xa000u64)]),
+            replay_ranges: vec![(0x9000, 0x9100), (0xa000, 0xa100)],
             devices: BTreeMap::from([(first, 0), (second, 1)]),
         };
         assert_eq!(spaces.locate(0x1010, 0), Some((first, 0x10)));
