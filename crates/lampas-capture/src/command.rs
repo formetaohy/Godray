@@ -439,6 +439,54 @@ pub unsafe extern "system" fn bind_descriptor_buffers(
     );
 }
 
+pub unsafe extern "system" fn bind_resource_heap(
+    command_buffer: vk::CommandBuffer,
+    info: *const std::ffi::c_void,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, _| {
+            if let Some(bind) = next.cmd_bind_resource_heap {
+                unsafe { bind(command_buffer, info) };
+            }
+            crate::capability::audit_descriptor_heap_command("vkCmdBindResourceHeapEXT");
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn bind_sampler_heap(
+    command_buffer: vk::CommandBuffer,
+    info: *const std::ffi::c_void,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, _| {
+            if let Some(bind) = next.cmd_bind_sampler_heap {
+                unsafe { bind(command_buffer, info) };
+            }
+            crate::capability::audit_descriptor_heap_command("vkCmdBindSamplerHeapEXT");
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn push_data(
+    command_buffer: vk::CommandBuffer,
+    info: *const std::ffi::c_void,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, _| {
+            if let Some(push) = next.cmd_push_data {
+                unsafe { push(command_buffer, info) };
+            }
+            crate::capability::audit_descriptor_heap_command("vkCmdPushDataEXT");
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn set_descriptor_buffer_offsets(
     command_buffer: vk::CommandBuffer,
     bind_point: vk::PipelineBindPoint,
