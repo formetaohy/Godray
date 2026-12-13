@@ -98,6 +98,7 @@ pub fn apply_one(
         let mut view_usages = Vec::new();
         let mut view_min_lods = Vec::new();
         let mut view_slices = Vec::new();
+        let mut view_ycbcr = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
@@ -156,6 +157,7 @@ pub fn apply_one(
                     usage,
                     min_lod,
                     slice,
+                    ycbcr_conversion,
                     layout,
                     ..
                 } => {
@@ -182,6 +184,7 @@ pub fn apply_one(
                     view_usages.push(*usage);
                     view_min_lods.push(*min_lod);
                     view_slices.push(*slice);
+                    view_ycbcr.push(*ycbcr_conversion);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
                 }
@@ -229,10 +232,30 @@ pub fn apply_one(
                 slice_refs.push(None);
             }
         }
+        let mut ycbcr_infos = Vec::new();
+        let mut ycbcr_refs = Vec::with_capacity(views.len());
+        for id in view_ycbcr {
+            if let Some(id) = id {
+                let handle = *scene
+                    .ycbcr_conversions
+                    .get(&id)
+                    .ok_or(Error::MissingObject(id.raw()))?;
+                ycbcr_refs.push(Some(ycbcr_infos.len()));
+                ycbcr_infos.push(vk::SamplerYcbcrConversionInfo::default().conversion(handle));
+            } else {
+                ycbcr_refs.push(None);
+            }
+        }
         for (index, view) in views.iter_mut().enumerate() {
+            let ycbcr = ycbcr_refs[index]
+                .map(|index| &ycbcr_infos[index] as *const vk::SamplerYcbcrConversionInfo)
+                .map_or(std::ptr::null(), |pointer| pointer.cast());
+            if let Some(slice) = slice_refs[index] {
+                slice_infos[slice].p_next = ycbcr;
+            }
             let slice = slice_refs[index]
                 .map(|index| &slice_infos[index] as *const ImageViewSlicedCreateInfo)
-                .map_or(std::ptr::null(), |pointer| pointer.cast());
+                .map_or(ycbcr, |pointer| pointer.cast());
             if let Some(min_lod) = min_lod_refs[index] {
                 min_lod_infos[min_lod].p_next = slice;
                 let min_lod = &min_lod_infos[min_lod] as *const _ as *const std::ffi::c_void;

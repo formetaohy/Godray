@@ -1015,24 +1015,34 @@ struct ImageViewSlicedCreateInfoRaw {
     slice_count: u32,
 }
 
+#[repr(C)]
+struct SamplerYcbcrConversionInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    conversion: vk::SamplerYcbcrConversion,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_USAGE_CREATE_INFO: i32 = 1_000_117_002;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
+const SAMPLER_YCBCR_CONVERSION_INFO: i32 = 1_000_156_001;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ImageViewChain {
     usage: u32,
     min_lod: Option<u32>,
     slice: Option<(u32, u32)>,
+    ycbcr: Option<usize>,
 }
 
 unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageViewChain> {
     let mut usage = 0u32;
     let mut min_lod = None;
     let mut slice = None;
+    let mut ycbcr = None;
     while !next.is_null() {
         let header = unsafe { &*(next as *const StructureHeader) };
         match header.s_type {
@@ -1057,6 +1067,13 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
                 }
                 slice = Some((info.slice_offset, info.slice_count));
             }
+            SAMPLER_YCBCR_CONVERSION_INFO => {
+                let info = unsafe { &*(next as *const SamplerYcbcrConversionInfoRaw) };
+                if ycbcr.is_some() {
+                    return None;
+                }
+                ycbcr = Some(info.conversion.as_raw() as usize);
+            }
             _ => return None,
         }
         next = header.p_next;
@@ -1065,6 +1082,7 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
         usage,
         min_lod,
         slice,
+        ycbcr,
     })
 }
 
@@ -1121,6 +1139,17 @@ unsafe fn capture_resource_descriptors(
                 return false;
             };
             let (usage, min_lod, slice) = (chain.usage, chain.min_lod, chain.slice);
+            let ycbcr_conversion = match chain.ycbcr {
+                Some(handle) => {
+                    let conversion =
+                        state::object_id_of(ObjectKind::SamplerYcbcrConversion, handle);
+                    if conversion == ObjectId::NONE {
+                        return false;
+                    }
+                    Some(conversion)
+                }
+                None => None,
+            };
             let image = state::object_id_of(ObjectKind::Image, handle_of(view.image));
             if image == ObjectId::NONE {
                 return false;
@@ -1141,6 +1170,7 @@ unsafe fn capture_resource_descriptors(
                 usage,
                 min_lod,
                 slice,
+                ycbcr_conversion,
                 layout: info.layout as u32,
             });
             continue;
@@ -3748,9 +3778,14 @@ mod tests {
 
     #[test]
     fn image_view_usage_chain_is_read() {
+        let ycbcr = SamplerYcbcrConversionInfoRaw {
+            s_type: SAMPLER_YCBCR_CONVERSION_INFO,
+            p_next: std::ptr::null(),
+            conversion: vk::SamplerYcbcrConversion::from_raw(0x1234),
+        };
         let sliced = ImageViewSlicedCreateInfoRaw {
             s_type: IMAGE_VIEW_SLICED_CREATE_INFO,
-            p_next: std::ptr::null(),
+            p_next: std::ptr::from_ref(&ycbcr).cast(),
             slice_offset: 1,
             slice_count: 2,
         };
@@ -3770,6 +3805,7 @@ mod tests {
                 usage: 4,
                 min_lod: Some(0.5f32.to_bits()),
                 slice: Some((1, 2)),
+                ycbcr: Some(0x1234),
             })
         );
         assert_eq!(
@@ -3778,6 +3814,7 @@ mod tests {
                 usage: 0,
                 min_lod: None,
                 slice: None,
+                ycbcr: None,
             })
         );
     }

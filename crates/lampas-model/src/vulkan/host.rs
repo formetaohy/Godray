@@ -319,6 +319,7 @@ pub enum ResourceDescriptor {
         usage: u32,
         min_lod: Option<u32>,
         slice: Option<(u32, u32)>,
+        ycbcr_conversion: Option<ObjectId>,
         layout: u32,
     },
     AccelerationStructure {
@@ -356,6 +357,7 @@ impl ResourceDescriptor {
                 usage,
                 min_lod,
                 slice,
+                ycbcr_conversion,
                 layout,
             } => {
                 writer.u8(1);
@@ -381,6 +383,10 @@ impl ResourceDescriptor {
                 if let Some((offset, count)) = slice {
                     writer.u32(*offset);
                     writer.u32(*count);
+                }
+                writer.bool(ycbcr_conversion.is_some());
+                if let Some(conversion) = ycbcr_conversion {
+                    writer.u32(conversion.raw());
                 }
                 writer.u32(*layout);
             }
@@ -434,6 +440,11 @@ impl ResourceDescriptor {
                     } else {
                         None
                     }
+                },
+                ycbcr_conversion: if reader.bool()? {
+                    Some(ObjectId::from_raw(reader.u32()?))
+                } else {
+                    None
                 },
                 layout: reader.u32()?,
             }),
