@@ -8,6 +8,8 @@ use crate::state::{self, DescriptorWrite, DescriptorWriteTable};
 
 const MAX_FIELD_SCAN: u64 = 64;
 const MAX_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+const FINGERPRINT_WORDS: usize = 3;
+type FingerprintKey = [u64; FINGERPRINT_WORDS * 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FieldRole {
@@ -86,6 +88,42 @@ fn read_u32(bytes: &[u8], offset: u64) -> Option<u32> {
     let end = start.checked_add(4)?;
     let slice = bytes.get(start..end)?;
     Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn fingerprint(bytes: &[u8]) -> Option<([u64; FINGERPRINT_WORDS], FingerprintKey)> {
+    let mut words: Vec<(u64, u64)> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= bytes.len() {
+        let value = u64::from_le_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .expect("an eight byte word is present"),
+        );
+        if value != 0 {
+            words.push((offset as u64, value));
+        }
+        offset += 8;
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let picks: [usize; FINGERPRINT_WORDS] = match words.len() {
+        1 => [0, usize::MAX, usize::MAX],
+        2 => [0, 1, usize::MAX],
+        count => [0, count / 2, count - 1],
+    };
+    let mut offsets = [0u64; FINGERPRINT_WORDS];
+    let mut key = [0u64; FINGERPRINT_WORDS * 2];
+    for (slot, pick) in picks.into_iter().enumerate() {
+        if pick == usize::MAX {
+            break;
+        }
+        let (word_offset, value) = words[pick];
+        offsets[slot] = word_offset;
+        key[slot * 2] = word_offset;
+        key[slot * 2 + 1] = value;
+    }
+    Some((offsets, key))
 }
 
 fn read_field(bytes: &[u8], field: Field) -> Option<u64> {
@@ -337,7 +375,9 @@ struct CatalogEntry {
 struct Catalog {
     entries: Vec<CatalogEntry>,
     prefixed: HashMap<u64, Vec<usize>>,
-    unprefixed: Vec<usize>,
+    fingerprints: HashMap<FingerprintKey, Vec<usize>>,
+    patterns: Vec<[u64; FINGERPRINT_WORDS]>,
+    fallback: Vec<usize>,
     shapes: BTreeMap<(u64, u8), Vec<usize>>,
 }
 
@@ -346,7 +386,9 @@ impl Catalog {
         let mut catalog = Catalog {
             entries: Vec::new(),
             prefixed: HashMap::new(),
-            unprefixed: Vec::new(),
+            fingerprints: HashMap::new(),
+            patterns: Vec::new(),
+            fallback: Vec::new(),
             shapes: BTreeMap::new(),
         };
         for write in table.writes.values() {
@@ -362,13 +404,6 @@ impl Catalog {
                 continue;
             }
             let position = catalog.entries.len();
-            catalog.entries.push(CatalogEntry {
-                size: write.size,
-                kind: write.kind,
-                content: write.content.clone(),
-                bytes: write.bytes.clone(),
-            });
-            catalog.shapes.entry(shape).or_default().push(position);
             let prefix = write
                 .bytes
                 .get(..8)
@@ -377,15 +412,49 @@ impl Catalog {
                 .filter(|value| *value != 0);
             match prefix {
                 Some(value) => catalog.prefixed.entry(value).or_default().push(position),
-                None => catalog.unprefixed.push(position),
+                None => match fingerprint(&write.bytes) {
+                    Some((offsets, key)) => {
+                        catalog.fingerprints.entry(key).or_default().push(position);
+                        if !catalog.patterns.contains(&offsets) {
+                            catalog.patterns.push(offsets);
+                        }
+                    }
+                    None => catalog.fallback.push(position),
+                },
             }
+            catalog.entries.push(CatalogEntry {
+                size: write.size,
+                kind: write.kind,
+                content: write.content.clone(),
+                bytes: write.bytes.clone(),
+            });
+            catalog.shapes.entry(shape).or_default().push(position);
         }
+        catalog.patterns.sort_unstable();
         catalog
     }
 
-    fn candidates(&self, prefix: u64) -> Vec<usize> {
+    fn candidates(&self, prefix: u64, mut word: impl FnMut(u64) -> Option<u64>) -> Vec<usize> {
         let mut found: Vec<usize> = self.prefixed.get(&prefix).cloned().unwrap_or_default();
-        found.extend(self.unprefixed.iter().copied());
+        for pattern in &self.patterns {
+            let mut key = [0u64; FINGERPRINT_WORDS * 2];
+            let mut complete = true;
+            for (slot, offset) in pattern.iter().enumerate() {
+                if *offset == 0 {
+                    break;
+                }
+                let Some(value) = word(*offset) else {
+                    complete = false;
+                    break;
+                };
+                key[slot * 2] = *offset;
+                key[slot * 2 + 1] = value;
+            }
+            if complete && let Some(indices) = self.fingerprints.get(&key) {
+                found.extend(indices.iter().copied());
+            }
+        }
+        found.extend(self.fallback.iter().copied());
         found
     }
 }
@@ -514,7 +583,13 @@ pub fn probe_region(table: &mut DescriptorWriteTable, memory: ObjectId, start: u
                 .map(u64::from_le_bytes)
         });
         if let Some(prefix) = prefix {
-            let candidates = catalog.candidates(prefix);
+            let candidates = catalog.candidates(prefix, |offset| {
+                crate::watch::with_shadow(memory, position.saturating_add(offset), 8, |bytes| {
+                    bytes
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(u64::from_le_bytes)
+                })
+            });
             for entry_index in candidates {
                 let entry = &catalog.entries[entry_index];
                 if entry.size == 0 {
@@ -624,6 +699,36 @@ mod tests {
             .collect()
     }
 
+    fn word_reader(bytes: &[u8]) -> impl FnMut(u64) -> Option<u64> + '_ {
+        move |offset| {
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(8)?;
+            Some(u64::from_le_bytes(bytes.get(start..end)?.try_into().ok()?))
+        }
+    }
+
+    fn write_table(memory: ObjectId, writes: &[(u64, Vec<u8>)]) -> DescriptorWriteTable {
+        let mut table = DescriptorWriteTable {
+            writes: BTreeMap::new(),
+            opaque: BTreeMap::new(),
+            molested: BTreeMap::new(),
+            descriptor_memories: BTreeSet::new(),
+            generation: 0,
+        };
+        for (offset, bytes) in writes {
+            table.writes.insert(
+                (memory, *offset),
+                DescriptorWrite {
+                    size: bytes.len() as u64,
+                    kind: DescriptorKind::StorageBuffer,
+                    content: DescriptorContent::Unused,
+                    bytes: bytes.clone(),
+                },
+            );
+        }
+        table
+    }
+
     #[test]
     fn catalog_collapses_identical_blobs() {
         let memory = ObjectId::from_raw(9);
@@ -646,8 +751,64 @@ mod tests {
         table.writes.insert((memory, 64), write);
         let catalog = Catalog::build(&table);
         assert_eq!(catalog.entries.len(), 1);
-        assert_eq!(catalog.unprefixed.len(), 1);
+        assert_eq!(catalog.fingerprints.len(), 1);
+        assert_eq!(catalog.patterns, vec![[8, 0, 0]]);
+        assert!(catalog.fallback.is_empty());
         assert_eq!(catalog.shapes.len(), 1);
+    }
+
+    #[test]
+    fn fingerprint_prunes_unrelated_unprefixed_blobs() {
+        let memory = ObjectId::from_raw(10);
+        let mut writes = Vec::new();
+        for value in 1..=3u8 {
+            let mut bytes = vec![0u8; 32];
+            bytes[8] = 5;
+            bytes[16] = value;
+            bytes[24] = value;
+            writes.push((u64::from(value) * 32, bytes));
+        }
+        let table = write_table(memory, &writes);
+        let catalog = Catalog::build(&table);
+        assert_eq!(catalog.entries.len(), 3);
+        assert_eq!(catalog.fingerprints.len(), 3);
+        assert_eq!(catalog.patterns, vec![[8, 16, 24]]);
+        for (index, (_, bytes)) in writes.iter().enumerate() {
+            assert_eq!(
+                catalog.candidates(0, word_reader(bytes)),
+                vec![index],
+                "fingerprint must select only the matching blob"
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_middle_words_keep_entries_separate() {
+        let memory = ObjectId::from_raw(11);
+        let mut first = vec![0u8; 32];
+        first[8] = 7;
+        first[16] = 1;
+        first[24] = 9;
+        let mut second = vec![0u8; 32];
+        second[8] = 7;
+        second[16] = 2;
+        second[24] = 9;
+        let table = write_table(memory, &[(0, first.clone()), (32, second.clone())]);
+        let catalog = Catalog::build(&table);
+        assert_eq!(catalog.entries.len(), 2);
+        assert_eq!(catalog.candidates(0, word_reader(&first)), vec![0]);
+        assert_eq!(catalog.candidates(0, word_reader(&second)), vec![1]);
+    }
+
+    #[test]
+    fn blob_without_a_full_aligned_word_stays_in_the_fallback() {
+        let memory = ObjectId::from_raw(12);
+        let bytes = vec![0u8, 0, 1, 0];
+        let table = write_table(memory, &[(0, bytes)]);
+        let catalog = Catalog::build(&table);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.fallback, vec![0]);
+        assert_eq!(catalog.candidates(0, |_| None), vec![0]);
     }
 
     #[test]
