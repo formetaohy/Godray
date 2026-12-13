@@ -1326,3 +1326,92 @@ mod tests {
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
 }
+
+#[cfg(test)]
+mod ray_indirect_tests {
+    use super::*;
+    use lampas_core::GraphicsApi;
+    use lampas_model::vulkan::{Buffer, BufferSlice, Indirect2Dispatch, MemoryBinding};
+
+    fn capture_with_layout(layout: Option<(u32, u32, Indirect2Dispatch)>) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let buffer = ObjectId::from_raw(7);
+        capture.objects.insert(
+            buffer,
+            Some(0),
+            "sbt".to_owned(),
+            Object::Buffer(Buffer {
+                size: 256,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                memory: MemoryBinding::default(),
+            }),
+        );
+        if let Some((recording, ordinal, layout)) = layout {
+            capture
+                .indirect2_layouts
+                .insert((recording, ordinal), layout);
+        }
+        capture
+    }
+
+    fn empty_region() -> SbtRegion {
+        SbtRegion {
+            buffer: ObjectId::NONE,
+            offset: 0,
+            stride: 0,
+            size: 0,
+        }
+    }
+
+    fn layout() -> Indirect2Dispatch {
+        Indirect2Dispatch {
+            raygen: empty_region(),
+            miss: empty_region(),
+            hit: empty_region(),
+            callable: empty_region(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn trace_rays_indirect2_declares_all_four_region_addresses() {
+        let capture = capture_with_layout(Some((1, 0, layout())));
+        let command = Command::TraceRaysIndirect2 {
+            dispatch: BufferSlice {
+                buffer: ObjectId::from_raw(7),
+                offset: 100,
+            },
+        };
+        let mut memory = VirtualMemory::new(&capture, 0);
+        let mut positions = BTreeMap::new();
+        declare_positions(&capture, 1, 0, &command, &mut memory, &mut positions).unwrap();
+        let entries = positions
+            .get(&ObjectId::from_raw(7))
+            .expect("indirect2 addresses");
+        let offsets: Vec<u64> = entries.iter().map(|position| position.offset).collect();
+        assert_eq!(offsets, vec![100, 116, 140, 164]);
+        assert!(
+            entries
+                .iter()
+                .all(|position| matches!(position.kind, PatchKind::Address))
+        );
+    }
+
+    #[test]
+    fn trace_rays_indirect2_without_layout_fails_fast() {
+        let capture = capture_with_layout(None);
+        let command = Command::TraceRaysIndirect2 {
+            dispatch: BufferSlice {
+                buffer: ObjectId::from_raw(7),
+                offset: 0,
+            },
+        };
+        let mut memory = VirtualMemory::new(&capture, 0);
+        let mut positions = BTreeMap::new();
+        let result = declare_positions(&capture, 1, 0, &command, &mut memory, &mut positions);
+        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+    }
+}
