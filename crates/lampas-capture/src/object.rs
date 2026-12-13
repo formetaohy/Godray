@@ -237,7 +237,10 @@ pub unsafe extern "system" fn create_image(
     }
     let created = unsafe { *image };
     if let Some(format) = translate::image_external_format(&used) {
-        state::blocker_now(crate::android::external_format_blocker(format));
+        state::blocker_now(crate::android::external_format_blocker(
+            format,
+            used.usage.as_raw(),
+        ));
     }
     let readable = used.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     let pixel_format = translate::pixel_format(used.format);

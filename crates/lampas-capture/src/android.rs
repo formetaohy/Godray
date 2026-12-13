@@ -61,12 +61,51 @@ fn record(properties: &vk::AndroidHardwareBufferPropertiesANDROID<'_>) {
         .insert(format.external_format, entry);
 }
 
-pub fn external_format_blocker(external_format: u64) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationRoute {
+    Copy { format: u32 },
+    Sampled { format: u32 },
+    Unavailable,
+}
+
+pub fn migration_route(external_format: u64, usage: u32) -> MigrationRoute {
+    let Some(format) = resolve(external_format) else {
+        return MigrationRoute::Unavailable;
+    };
+    if format.format == 0 {
+        return MigrationRoute::Unavailable;
+    }
+    let usage = vk::ImageUsageFlags::from_raw(usage);
+    if usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        MigrationRoute::Copy {
+            format: format.format,
+        }
+    } else if usage.contains(vk::ImageUsageFlags::SAMPLED) {
+        MigrationRoute::Sampled {
+            format: format.format,
+        }
+    } else {
+        MigrationRoute::Unavailable
+    }
+}
+
+pub fn external_format_blocker(external_format: u64, usage: u32) -> String {
     match resolve(external_format) {
-        Some(format) => format!(
-            "the captured program created an image with VkExternalFormatANDROID format {external_format}, which resolves to VkFormat {} (features 0x{:x}); lampas cannot migrate its external buffer content and layout, so the capture is marked unsupported",
-            format.format, format.format_features
-        ),
+        Some(format) => {
+            let route = match migration_route(external_format, usage) {
+                MigrationRoute::Copy { format } => {
+                    format!("direct transfer to VkFormat {format}")
+                }
+                MigrationRoute::Sampled { format } => {
+                    format!("sampled readback to VkFormat {format}")
+                }
+                MigrationRoute::Unavailable => "no migration route".to_owned(),
+            };
+            format!(
+                "the captured program created an image with VkExternalFormatANDROID format {external_format}, which resolves to VkFormat {} (features 0x{:x}); migration route: {route}, but content migration is not implemented, so the capture is marked unsupported",
+                format.format, format.format_features
+            )
+        }
         None => format!(
             "the captured program created an image with VkExternalFormatANDROID format {external_format}, whose external buffer content and layout lampas cannot capture or migrate, so the capture is marked unsupported"
         ),
@@ -137,13 +176,30 @@ mod tests {
             resolved.format,
             vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32
         );
-        assert!(external_format_blocker(external_format).contains("VkFormat"));
+        assert!(
+            external_format_blocker(external_format, vk::ImageUsageFlags::TRANSFER_SRC.as_raw())
+                .contains("direct transfer")
+        );
+        assert_eq!(
+            migration_route(external_format, vk::ImageUsageFlags::SAMPLED.as_raw()),
+            MigrationRoute::Sampled {
+                format: vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32
+            }
+        );
+        assert_eq!(
+            migration_route(0x1234_5678, vk::ImageUsageFlags::TRANSFER_SRC.as_raw()),
+            MigrationRoute::Unavailable
+        );
+        assert_eq!(
+            migration_route(external_format, 0),
+            MigrationRoute::Unavailable
+        );
         assert!(sampler_ycbcr_blocker(ObjectId::from_raw(3), external_format).contains("model"));
     }
 
     #[test]
     fn unknown_android_format_keeps_generic_blocker() {
-        let message = external_format_blocker(0x1234_5678);
+        let message = external_format_blocker(0x1234_5678, 0);
         assert!(message.contains("cannot capture or migrate"));
         assert!(!message.contains("resolves to"));
     }
