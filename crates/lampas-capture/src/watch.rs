@@ -91,6 +91,46 @@ impl Watch {
         self.baselined[page].store(1, Ordering::Release);
     }
 
+    fn seed_pages(&self, pages: &[usize], mappings: &[Mapping]) {
+        let page_size = platform::page_size();
+        let mut index = 0;
+        while index < pages.len() {
+            let first = pages[index];
+            let mut last = first;
+            while index + 1 < pages.len() && pages[index + 1] == last + 1 {
+                index += 1;
+                last = pages[index];
+            }
+            let start = first as u64 * page_size;
+            let end = ((last as u64 + 1) * page_size).min(self.size);
+            let length = usize::try_from(end - start).unwrap_or(0);
+            if length > 0 {
+                let base = first * page_size as usize;
+                unsafe {
+                    std::ptr::write_bytes(self.baseline.ops().add(base), 0, length);
+                }
+                for (span_start, span_end, real) in self.real_spans(start, end, mappings) {
+                    let delta = usize::try_from(span_start - start).unwrap_or(0);
+                    let span = usize::try_from(span_end - span_start).unwrap_or(0);
+                    if span == 0 {
+                        continue;
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            real as *const u8,
+                            self.baseline.ops().add(base + delta),
+                            span,
+                        );
+                    }
+                }
+                for baselined in &self.baselined[first..=last] {
+                    baselined.store(1, Ordering::Release);
+                }
+            }
+            index += 1;
+        }
+    }
+
     fn refresh_page(&self, page: usize, mappings: &[Mapping]) {
         let start = page as u64 * platform::page_size();
         let end = (start + platform::page_size()).min(self.size);
@@ -621,9 +661,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             claimed_pages.push((page, fast, first));
         }
         watch.baseline.commit_pages(&seed_pages);
-        for page in seed_pages {
-            watch.seed_page_committed(page, &mappings);
-        }
+        watch.seed_pages(&seed_pages, &mappings);
         watch.shadow.open_pages(&unstable);
         for page in unstable {
             watch.queue_dirty(page);
