@@ -305,6 +305,7 @@ pub struct BufferDescriptor {
     pub offset: u64,
     pub size: u64,
     pub descriptor_type: u32,
+    pub format: u32,
 }
 
 impl BufferDescriptor {
@@ -313,6 +314,7 @@ impl BufferDescriptor {
         writer.u64(self.offset);
         writer.u64(self.size);
         writer.u32(self.descriptor_type);
+        writer.u32(self.format);
         Ok(())
     }
 
@@ -322,6 +324,7 @@ impl BufferDescriptor {
             offset: reader.u64()?,
             size: reader.u64()?,
             descriptor_type: reader.u32()?,
+            format: reader.u32()?,
         })
     }
 }

@@ -1,12 +1,15 @@
 use ash::vk;
 use lampas_frame::Capture;
 
-use crate::context::{DeviceAddressRange, HostAddressRangeMut, ResourceDescriptorInfo};
+use crate::context::{
+    DeviceAddressRange, HostAddressRangeMut, ResourceDescriptorInfo, TexelBufferDescriptorInfo,
+};
 use crate::error::Error;
 use crate::federation::Federation;
 use crate::object::Scene;
 
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
+const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 
 pub fn apply(federation: &Federation, capture: &Capture, scene: &Scene) -> Result<(), Error> {
     let mut writes = capture.host_descriptor_writes.clone();
@@ -58,21 +61,48 @@ fn apply_one(
             });
         }
         let mut device_ranges = Vec::with_capacity(write.resources.len());
+        let mut texel_infos = Vec::new();
+        enum ResourceRef {
+            Range(usize),
+            Texel(usize),
+        }
+        let mut references = Vec::with_capacity(write.resources.len());
         for resource in &write.resources {
-            device_ranges.push(DeviceAddressRange {
+            let range = DeviceAddressRange {
                 address: scene.buffer_address(resource.buffer)? + resource.offset,
                 size: resource.size,
-            });
+            };
+            let kind = vk::DescriptorType::from_raw(resource.descriptor_type as i32);
+            if matches!(
+                kind,
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER
+            ) {
+                references.push(ResourceRef::Texel(texel_infos.len()));
+                texel_infos.push(TexelBufferDescriptorInfo {
+                    s_type: TEXEL_BUFFER_DESCRIPTOR_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    format: resource.format as i32,
+                    address_range: range,
+                });
+            } else {
+                references.push(ResourceRef::Range(device_ranges.len()));
+                device_ranges.push(range);
+            }
         }
         let infos: Vec<ResourceDescriptorInfo> = write
             .resources
             .iter()
-            .enumerate()
-            .map(|(index, resource)| ResourceDescriptorInfo {
+            .zip(references)
+            .map(|(resource, reference)| ResourceDescriptorInfo {
                 s_type: RESOURCE_DESCRIPTOR_INFO_EXT,
                 p_next: std::ptr::null(),
                 descriptor_type: resource.descriptor_type as i32,
-                data: &device_ranges[index],
+                data: match reference {
+                    ResourceRef::Range(index) => &device_ranges[index],
+                    ResourceRef::Texel(index) => {
+                        (&texel_infos[index] as *const TexelBufferDescriptorInfo).cast()
+                    }
+                },
             })
             .collect();
         let status = unsafe {

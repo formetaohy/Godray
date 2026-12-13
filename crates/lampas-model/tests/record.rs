@@ -447,6 +447,7 @@ fn host_descriptor_write_round_trips() {
             offset: 16,
             size: 4096,
             descriptor_type: 7,
+            format: 0,
         }],
         ranges: vec![HostDescriptorRange {
             memory: ObjectId::from_raw(8),
@@ -462,6 +463,7 @@ fn host_descriptor_write_round_trips() {
             assert_eq!(write.resources[0].offset, 16);
             assert_eq!(write.resources[0].size, 4096);
             assert_eq!(write.resources[0].descriptor_type, 7);
+            assert_eq!(write.resources[0].format, 0);
             assert_eq!(write.ranges[0].memory, ObjectId::from_raw(8));
             assert_eq!(write.ranges[0].offset, 128);
             assert_eq!(write.ranges[0].size, 16);

@@ -96,6 +96,14 @@ pub struct ResourceDescriptorInfo {
 }
 
 #[repr(C)]
+pub struct TexelBufferDescriptorInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub format: i32,
+    pub address_range: DeviceAddressRange,
+}
+
+#[repr(C)]
 pub struct HostAddressRangeMut {
     pub address: *mut std::ffi::c_void,
     pub size: usize,

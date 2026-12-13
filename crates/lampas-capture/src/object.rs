@@ -974,7 +974,16 @@ struct ResourceDescriptorInfoRaw {
     data: *const DeviceAddressRangeRaw,
 }
 
+#[repr(C)]
+struct TexelBufferDescriptorInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    format: i32,
+    address_range: DeviceAddressRangeRaw,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
+const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 
 unsafe fn capture_resource_descriptors(
     count: u32,
@@ -1004,13 +1013,19 @@ unsafe fn capture_resource_descriptors(
             return false;
         }
         let kind = vk::DescriptorType::from_raw(resource.descriptor_type);
-        if !matches!(
-            kind,
-            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
-        ) {
-            return false;
-        }
-        let range = unsafe { &*resource.data };
+        let (range, format) = match kind {
+            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
+                (unsafe { &*resource.data }, 0)
+            }
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                let info = unsafe { &*(resource.data as *const TexelBufferDescriptorInfoRaw) };
+                if info.s_type != TEXEL_BUFFER_DESCRIPTOR_INFO_EXT {
+                    return false;
+                }
+                (&info.address_range, info.format as u32)
+            }
+            _ => return false,
+        };
         let Some((buffer, offset)) = state::buffer_span_at_address(range.address, range.size)
         else {
             return false;
@@ -1020,6 +1035,7 @@ unsafe fn capture_resource_descriptors(
             offset,
             size: range.size,
             descriptor_type: resource.descriptor_type as u32,
+            format,
         });
     }
     let mut ranges = Vec::with_capacity(descriptors.len());
