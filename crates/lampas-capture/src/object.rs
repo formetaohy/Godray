@@ -2218,6 +2218,7 @@ pub unsafe extern "system" fn get_swapchain_images(
         let object = Object::Image(lampas_model::vulkan::Image {
             extent: [template.extent[0], template.extent[1], 1],
             format: template.format,
+            external_format: None,
             mip_levels: 1,
             array_layers: template.array_layers,
             samples: 1,

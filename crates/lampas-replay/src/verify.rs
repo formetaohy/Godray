@@ -2006,6 +2006,7 @@ mod tests {
             Object::Image(Image {
                 extent,
                 format: 37,
+                external_format: None,
                 mip_levels: 2,
                 array_layers: 1,
                 samples: 1,

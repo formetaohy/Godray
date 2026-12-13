@@ -323,6 +323,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
+        external_format: external_format(info.p_next),
         mip_levels: info.mip_levels,
         array_layers: info.array_layers,
         samples: info.samples.as_raw(),
@@ -2407,6 +2408,7 @@ mod tests {
         let mut external = vk::ExternalFormatANDROID::default().external_format(7);
         let info = vk::ImageCreateInfo::default().push_next(&mut external);
         assert_eq!(image_external_format(&info), Some(7));
+        assert_eq!(super::image(&info).external_format, Some(7));
         let plain = vk::ImageCreateInfo::default();
         assert_eq!(image_external_format(&plain), None);
         let mut zero = vk::ExternalFormatANDROID::default().external_format(0);

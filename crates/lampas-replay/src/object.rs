@@ -1435,6 +1435,12 @@ impl Scene {
             .collect();
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let mut stencil_usage = vk::ImageStencilUsageCreateInfo::default();
+        let mut external_memory = vk::ExternalMemoryImageCreateInfo::default().handle_types(
+            vk::ExternalMemoryHandleTypeFlags::from_raw(image.external_handle_types),
+        );
+        let mut external = image
+            .external_format
+            .map(|format| vk::ExternalFormatANDROID::default().external_format(format));
         if !view_formats.is_empty() {
             create = create.push_next(&mut format_list);
         }
@@ -1442,6 +1448,12 @@ impl Scene {
             stencil_usage =
                 stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage));
             create = create.push_next(&mut stencil_usage);
+        }
+        if image.external_handle_types != 0 {
+            create = create.push_next(&mut external_memory);
+        }
+        if let Some(external) = external.as_mut() {
+            create = create.push_next(external);
         }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)

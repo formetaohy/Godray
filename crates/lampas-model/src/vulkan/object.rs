@@ -319,6 +319,7 @@ impl Buffer {
 pub struct Image {
     pub extent: [u32; 3],
     pub format: u32,
+    pub external_format: Option<u64>,
     pub mip_levels: u32,
     pub array_layers: u32,
     pub samples: u32,
@@ -349,6 +350,7 @@ impl Image {
             writer.u32(value);
         }
         writer.u32(self.format);
+        put_option_u64(writer, self.external_format);
         writer.u32(self.mip_levels);
         writer.u32(self.array_layers);
         writer.u32(self.samples);
@@ -381,6 +383,7 @@ impl Image {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let extent = [reader.u32()?, reader.u32()?, reader.u32()?];
         let format = reader.u32()?;
+        let external_format = get_option_u64(reader)?;
         let mip_levels = dimension(reader.u32()?, "mip level count")?;
         let array_layers = dimension(reader.u32()?, "array layer count")?;
         let subresources = u64::from(mip_levels) * u64::from(array_layers);
@@ -394,6 +397,7 @@ impl Image {
         Ok(Self {
             extent,
             format,
+            external_format,
             mip_levels,
             array_layers,
             samples: reader.u32()?,
@@ -2604,5 +2608,39 @@ impl CommandPool {
             flags: reader.u32()?,
             queue_family: reader.u32()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_external_format_round_trips() {
+        let image = Image {
+            extent: [16, 16, 1],
+            format: 0,
+            external_format: Some(0xfeed_1234),
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0,
+            flags: 0,
+            tiling: 0,
+            image_type: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+        };
+        let mut writer = Writer::new();
+        image.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        let decoded = Image::decode(&mut reader).unwrap();
+        assert_eq!(decoded.external_format, Some(0xfeed_1234));
     }
 }
