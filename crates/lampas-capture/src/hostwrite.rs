@@ -160,18 +160,25 @@ fn overlap_message(
     message
 }
 
+fn final_overlaps(
+    host: &state::HostWriteRanges,
+) -> Vec<(ObjectId, u64, u64, crate::writerproof::OverlapWriter)> {
+    let mut ranges = Vec::new();
+    for memory in crate::writerproof::memories() {
+        for (start, end) in host.of(memory) {
+            let writer = crate::writerproof::fresh_writer(memory, start, end);
+            if writer != crate::writerproof::OverlapWriter::Host {
+                ranges.push((memory, start, end, writer));
+            }
+        }
+    }
+    ranges
+}
+
 impl Layer {
     pub fn report_final_overlaps(&mut self) {
         let host = tables().host_write_ranges_read();
-        let mut ranges = Vec::new();
-        for memory in crate::writerproof::memories() {
-            for (start, end) in host.of(memory) {
-                let writer = crate::writerproof::fresh_writer(memory, start, end);
-                if writer != crate::writerproof::OverlapWriter::Host {
-                    ranges.push((memory, start, end, writer));
-                }
-            }
-        }
+        let ranges = final_overlaps(&host);
         drop(host);
         if ranges.is_empty() {
             return;
@@ -272,9 +279,24 @@ pub fn finish_memory(memory: ObjectId) -> crate::watch::Sweep {
 
 #[cfg(test)]
 mod tests {
-    use super::overlap_message;
-    use crate::writerproof::OverlapWriter;
+    use super::{final_overlaps, overlap_message};
+    use crate::state::HostWriteRanges;
+    use crate::writerproof::{self, OverlapWriter};
     use lampas_core::ObjectId;
+
+    #[test]
+    fn final_overlap_aggregation_uses_current_queue_history() {
+        let memory = ObjectId::from_raw(0x7f00_3001);
+        let mut host = HostWriteRanges::default();
+        host.insert(memory, 0, 16);
+        writerproof::note_write_on(Some(1), memory, 0, 16);
+        assert_eq!(final_overlaps(&host)[0].3, OverlapWriter::Device);
+        writerproof::note_write_on(Some(2), memory, 0, 16);
+        assert_eq!(final_overlaps(&host)[0].3, OverlapWriter::Unordered);
+        writerproof::finish_frame();
+        assert!(final_overlaps(&host).is_empty());
+        writerproof::forget(memory);
+    }
 
     #[test]
     fn overlap_warning_lists_exact_ranges_and_caps() {
