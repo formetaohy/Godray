@@ -1000,26 +1000,44 @@ struct ImageViewUsageCreateInfoRaw {
     usage: u32,
 }
 
+#[repr(C)]
+struct ImageViewMinLodCreateInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    min_lod: f32,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_USAGE_CREATE_INFO: i32 = 1_000_117_002;
+const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 
-unsafe fn image_view_usage(mut next: *const std::ffi::c_void) -> Option<u32> {
+unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<(u32, Option<u32>)> {
     let mut usage = 0u32;
+    let mut min_lod = None;
     while !next.is_null() {
         let header = unsafe { &*(next as *const StructureHeader) };
-        if header.s_type != IMAGE_VIEW_USAGE_CREATE_INFO {
-            return None;
+        match header.s_type {
+            IMAGE_VIEW_USAGE_CREATE_INFO => {
+                let info = unsafe { &*(next as *const ImageViewUsageCreateInfoRaw) };
+                if usage != 0 {
+                    return None;
+                }
+                usage = info.usage;
+            }
+            IMAGE_VIEW_MIN_LOD_CREATE_INFO => {
+                let info = unsafe { &*(next as *const ImageViewMinLodCreateInfoRaw) };
+                if min_lod.is_some() {
+                    return None;
+                }
+                min_lod = Some(info.min_lod.to_bits());
+            }
+            _ => return None,
         }
-        let info = unsafe { &*(next as *const ImageViewUsageCreateInfoRaw) };
-        if usage != 0 {
-            return None;
-        }
-        usage = info.usage;
         next = header.p_next;
     }
-    Some(usage)
+    Some((usage, min_lod))
 }
 
 unsafe fn capture_resource_descriptors(
@@ -1071,7 +1089,7 @@ unsafe fn capture_resource_descriptors(
                 return false;
             }
             let view = unsafe { &*(info.view as *const vk::ImageViewCreateInfo<'_>) };
-            let Some(usage) = (unsafe { image_view_usage(view.p_next) }) else {
+            let Some((usage, min_lod)) = (unsafe { image_view_chain(view.p_next) }) else {
                 return false;
             };
             let image = state::object_id_of(ObjectKind::Image, handle_of(view.image));
@@ -1092,6 +1110,7 @@ unsafe fn capture_resource_descriptors(
                 ],
                 subresource: crate::emit::subresource_range(&view.subresource_range),
                 usage,
+                min_lod,
                 layout: info.layout as u32,
             });
             continue;
@@ -3699,16 +3718,24 @@ mod tests {
 
     #[test]
     fn image_view_usage_chain_is_read() {
+        let min_lod = ImageViewMinLodCreateInfoRaw {
+            s_type: IMAGE_VIEW_MIN_LOD_CREATE_INFO,
+            p_next: std::ptr::null(),
+            min_lod: 0.5,
+        };
         let usage = ImageViewUsageCreateInfoRaw {
             s_type: IMAGE_VIEW_USAGE_CREATE_INFO,
-            p_next: std::ptr::null(),
+            p_next: std::ptr::from_ref(&min_lod).cast(),
             usage: 4,
         };
         assert_eq!(
-            unsafe { image_view_usage(std::ptr::from_ref(&usage).cast()) },
-            Some(4)
+            unsafe { image_view_chain(std::ptr::from_ref(&usage).cast()) },
+            Some((4, Some(0.5f32.to_bits())))
         );
-        assert_eq!(unsafe { image_view_usage(std::ptr::null()) }, Some(0));
+        assert_eq!(
+            unsafe { image_view_chain(std::ptr::null()) },
+            Some((0, None))
+        );
     }
 
     #[test]

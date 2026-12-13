@@ -112,6 +112,13 @@ pub struct ImageDescriptorInfo {
 }
 
 #[repr(C)]
+pub struct ImageViewMinLodCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub min_lod: f32,
+}
+
+#[repr(C)]
 pub struct HostAddressRangeMut {
     pub address: *mut std::ffi::c_void,
     pub size: usize,

@@ -317,6 +317,7 @@ pub enum ResourceDescriptor {
         components: [i32; 4],
         subresource: SubresourceRange,
         usage: u32,
+        min_lod: Option<u32>,
         layout: u32,
     },
     AccelerationStructure {
@@ -352,6 +353,7 @@ impl ResourceDescriptor {
                 components,
                 subresource,
                 usage,
+                min_lod,
                 layout,
             } => {
                 writer.u8(1);
@@ -369,6 +371,10 @@ impl ResourceDescriptor {
                 writer.u32(subresource.base_array_layer);
                 writer.u32(subresource.layer_count);
                 writer.u32(*usage);
+                writer.bool(min_lod.is_some());
+                if let Some(min_lod) = min_lod {
+                    writer.u32(*min_lod);
+                }
                 writer.u32(*layout);
             }
             Self::AccelerationStructure {
@@ -414,6 +420,7 @@ impl ResourceDescriptor {
                     layer_count: reader.u32()?,
                 },
                 usage: reader.u32()?,
+                min_lod: reader.bool()?.then(|| reader.u32()).transpose()?,
                 layout: reader.u32()?,
             }),
             2 => Ok(Self::AccelerationStructure {

@@ -2,8 +2,8 @@ use ash::vk;
 use lampas_frame::Capture;
 
 use crate::context::{
-    DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ResourceDescriptorInfo,
-    TexelBufferDescriptorInfo,
+    DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ImageViewMinLodCreateInfo,
+    ResourceDescriptorInfo, TexelBufferDescriptorInfo,
 };
 use crate::error::Error;
 use crate::federation::Federation;
@@ -12,6 +12,7 @@ use crate::object::Scene;
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
+const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 
 pub fn apply_before(
     federation: &Federation,
@@ -94,6 +95,7 @@ pub fn apply_one(
         let mut views = Vec::new();
         let mut image_layouts = Vec::new();
         let mut view_usages = Vec::new();
+        let mut view_min_lods = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
@@ -150,6 +152,7 @@ pub fn apply_one(
                     components,
                     subresource,
                     usage,
+                    min_lod,
                     layout,
                     ..
                 } => {
@@ -174,6 +177,7 @@ pub fn apply_one(
                             }),
                     );
                     view_usages.push(*usage);
+                    view_min_lods.push(*min_lod);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
                 }
@@ -192,9 +196,29 @@ pub fn apply_one(
                 );
             }
         }
-        for (view, reference) in views.iter_mut().zip(usage_refs) {
-            if let Some(index) = reference {
-                view.p_next = &usage_infos[index] as *const _ as *const std::ffi::c_void;
+        let mut min_lod_infos = Vec::new();
+        let mut min_lod_refs = Vec::with_capacity(views.len());
+        for min_lod in view_min_lods {
+            if let Some(bits) = min_lod {
+                min_lod_refs.push(Some(min_lod_infos.len()));
+                min_lod_infos.push(ImageViewMinLodCreateInfo {
+                    s_type: IMAGE_VIEW_MIN_LOD_CREATE_INFO,
+                    p_next: std::ptr::null(),
+                    min_lod: f32::from_bits(bits),
+                });
+            } else {
+                min_lod_refs.push(None);
+            }
+        }
+        for (index, view) in views.iter_mut().enumerate() {
+            let min_lod = min_lod_refs[index]
+                .map(|index| &min_lod_infos[index] as *const ImageViewMinLodCreateInfo)
+                .map_or(std::ptr::null(), |pointer| pointer.cast());
+            if let Some(usage) = usage_refs[index] {
+                usage_infos[usage].p_next = min_lod;
+                view.p_next = &usage_infos[usage] as *const _ as *const std::ffi::c_void;
+            } else {
+                view.p_next = min_lod;
             }
         }
         let image_infos: Vec<ImageDescriptorInfo> = views
