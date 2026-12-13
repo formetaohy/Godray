@@ -495,6 +495,14 @@ unsafe fn bind_heap_detail(info: *const std::ffi::c_void) -> Option<String> {
     ))
 }
 
+unsafe fn payload_hash(address: *const std::ffi::c_void, size: usize) -> Option<u64> {
+    if address.is_null() || size == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, size) };
+    Some(xxhash_rust::xxh3::xxh3_64(bytes))
+}
+
 unsafe fn push_data_detail(info: *const std::ffi::c_void) -> Option<String> {
     if info.is_null() {
         return None;
@@ -503,10 +511,16 @@ unsafe fn push_data_detail(info: *const std::ffi::c_void) -> Option<String> {
     if info.s_type != PUSH_DATA_INFO_EXT {
         return None;
     }
-    Some(format!(
-        " (offset {}, {} data bytes)",
-        info.offset, info.data.size
-    ))
+    match unsafe { payload_hash(info.data.address, info.data.size) } {
+        Some(hash) => Some(format!(
+            " (offset {}, {} data bytes, payload 0x{hash:016x})",
+            info.offset, info.data.size
+        )),
+        None => Some(format!(
+            " (offset {}, {} data bytes)",
+            info.offset, info.data.size
+        )),
+    }
 }
 
 pub(crate) unsafe fn host_ranges_detail(
@@ -521,7 +535,25 @@ pub(crate) unsafe fn host_ranges_detail(
     let bytes = ranges
         .iter()
         .fold(0u64, |total, range| total.saturating_add(range.size as u64));
-    Some(format!(" ({count} host ranges, {bytes} bytes)"))
+    let hashes: Vec<String> = ranges
+        .iter()
+        .take(4)
+        .map(
+            |range| match unsafe { payload_hash(range.address.cast_const(), range.size) } {
+                Some(hash) => format!("0x{hash:016x}"),
+                None => "-".to_owned(),
+            },
+        )
+        .collect();
+    let suffix = if ranges.len() > 4 {
+        format!(", +{} ranges", ranges.len() - 4)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        " ({count} host ranges, {bytes} bytes, hashes {}{suffix})",
+        hashes.join(", ")
+    ))
 }
 
 pub unsafe extern "system" fn bind_resource_heap(
@@ -5123,32 +5155,42 @@ mod tests {
             unsafe { bind_heap_detail(&bind as *const _ as *const std::ffi::c_void) },
             Some(" (heap 0x1000+0x2000, reserved 64..192)".to_owned())
         );
+        let push_bytes = [0xab; 32];
         let push = PushDataInfo {
             s_type: PUSH_DATA_INFO_EXT,
             p_next: std::ptr::null(),
             offset: 16,
             data: HostAddressRangeConst {
-                address: std::ptr::null(),
-                size: 32,
+                address: push_bytes.as_ptr().cast(),
+                size: push_bytes.len(),
             },
         };
+        let push_hash = xxhash_rust::xxh3::xxh3_64(&push_bytes);
         assert_eq!(
             unsafe { push_data_detail(&push as *const _ as *const std::ffi::c_void) },
-            Some(" (offset 16, 32 data bytes)".to_owned())
+            Some(format!(
+                " (offset 16, 32 data bytes, payload 0x{push_hash:016x})"
+            ))
         );
+        let mut first = [0x11u8; 16];
+        let mut second = [0x22u8; 32];
         let ranges = [
             HostAddressRange {
-                address: std::ptr::null_mut(),
-                size: 16,
+                address: first.as_mut_ptr().cast(),
+                size: first.len(),
             },
             HostAddressRange {
-                address: std::ptr::null_mut(),
-                size: 32,
+                address: second.as_mut_ptr().cast(),
+                size: second.len(),
             },
         ];
         assert_eq!(
             unsafe { host_ranges_detail(2, ranges.as_ptr() as *const std::ffi::c_void) },
-            Some(" (2 host ranges, 48 bytes)".to_owned())
+            Some(format!(
+                " (2 host ranges, 48 bytes, hashes 0x{:016x}, 0x{:016x})",
+                xxhash_rust::xxh3::xxh3_64(&first),
+                xxhash_rust::xxh3::xxh3_64(&second)
+            ))
         );
     }
 }
