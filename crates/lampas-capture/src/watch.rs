@@ -877,6 +877,25 @@ mod tests {
     }
 
     #[test]
+    fn device_writes_overlapping_host_pages_are_reported() {
+        let memory = ObjectId::from_raw(0x7f00_1007);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        crate::writerproof::note_write(memory, 0, 16);
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x77) };
+        let sweep = scan();
+        assert!(
+            sweep
+                .overlapping
+                .iter()
+                .any(|(written, first, last)| *written == memory && *first < 16 && *last > 0),
+            "device write overlap was not reported"
+        );
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
+    }
+
+    #[test]
     fn borrowed_shadow_matches_read_shadow() {
         let memory = ObjectId::from_raw(0x7f00_1006);
         let mut real = real_allocation();
