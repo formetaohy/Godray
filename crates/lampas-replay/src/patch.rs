@@ -55,35 +55,50 @@ struct CapturedRange {
 
 #[derive(Default)]
 struct AddressSpace {
-    captured: Vec<CapturedRange>,
+    captured: BTreeMap<usize, Vec<CapturedRange>>,
     replay: BTreeMap<ObjectId, u64>,
+    devices: BTreeMap<ObjectId, usize>,
 }
 
 impl AddressSpace {
     fn of(capture: &Capture, scene: &Scene) -> Self {
         let mut space = Self::default();
         for (buffer, address) in &capture.buffer_addresses {
-            let Some(Object::Buffer(object)) =
-                capture.objects.get(*buffer).map(|entry| &entry.object)
-            else {
+            let Some(entry) = capture.objects.get(*buffer) else {
                 continue;
             };
-            space.captured.push(CapturedRange {
-                base: *address,
-                end: address.saturating_add(object.size),
-                buffer: *buffer,
-            });
+            let Object::Buffer(object) = &entry.object else {
+                continue;
+            };
+            let device = entry.device.unwrap_or(0) as usize;
+            space.devices.insert(*buffer, device);
+            space
+                .captured
+                .entry(device)
+                .or_default()
+                .push(CapturedRange {
+                    base: *address,
+                    end: address.saturating_add(object.size),
+                    buffer: *buffer,
+                });
             if let Ok(replay) = scene.buffer_address(*buffer) {
                 space.replay.insert(*buffer, replay);
             }
         }
-        space.captured.sort_unstable_by_key(|range| range.base);
+        for ranges in space.captured.values_mut() {
+            ranges.sort_unstable_by_key(|range| range.base);
+        }
         space
     }
 
-    fn locate(&self, address: u64) -> Option<(ObjectId, u64)> {
-        let index = self.captured.partition_point(|range| range.base <= address);
-        let range = self.captured.get(index.checked_sub(1)?)?;
+    fn device_of(&self, buffer: ObjectId) -> Option<usize> {
+        self.devices.get(&buffer).copied()
+    }
+
+    fn locate(&self, address: u64, device: usize) -> Option<(ObjectId, u64)> {
+        let ranges = self.captured.get(&device)?;
+        let index = ranges.partition_point(|range| range.base <= address);
+        let range = ranges.get(index.checked_sub(1)?)?;
         (address < range.end).then_some((range.buffer, address - range.base))
     }
 
@@ -413,7 +428,10 @@ impl Patcher {
                     u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
                 match captured {
                     0 => None,
-                    _ => match addresses.locate(captured) {
+                    _ => match addresses
+                        .device_of(buffer)
+                        .and_then(|device| addresses.locate(captured, device))
+                    {
                         Some((target, offset)) => Some(
                             addresses
                                 .replay_address(target)?
@@ -423,7 +441,7 @@ impl Patcher {
                         ),
                         None => {
                             return Err(Error::UnsupportedCapture(format!(
-                                "buffer #{} holds a device address {captured:#x} at memory offset {}, which no captured buffer owns, so replay cannot relocate it",
+                                "buffer #{} holds a device address {captured:#x} at memory offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
                                 buffer.raw(),
                                 position.offset
                             )));
@@ -447,7 +465,7 @@ impl Patcher {
         Ok(())
     }
 
-    pub fn relocate_addresses(&self, data: &mut [u8]) -> Result<(), Error> {
+    pub fn relocate_addresses(&self, data: &mut [u8], device: usize) -> Result<(), Error> {
         if self.addresses.captured.is_empty() || data.len() < DEVICE_ADDRESS_BYTES as usize {
             return Ok(());
         }
@@ -460,7 +478,7 @@ impl Patcher {
             if captured == 0 {
                 continue;
             }
-            let Some((target, offset)) = self.addresses.locate(captured) else {
+            let Some((target, offset)) = self.addresses.locate(captured, device) else {
                 continue;
             };
             let address = self
@@ -869,9 +887,12 @@ fn apply(
             if captured == 0 {
                 return Ok(());
             }
-            let Some((target, offset)) = addresses.locate(captured) else {
+            let Some((target, offset)) = addresses
+                .device_of(object)
+                .and_then(|device| addresses.locate(captured, device))
+            else {
                 return Err(Error::UnsupportedCapture(format!(
-                    "buffer #{object} holds a device address {captured:#x} at offset {}, which no captured buffer owns, so replay cannot relocate it",
+                    "buffer #{object} holds a device address {captured:#x} at offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
                     position.offset
                 )));
             };
@@ -1195,12 +1216,16 @@ mod tests {
     #[test]
     fn address_located_rewrites_zero_stays_unlocated_fails() {
         let spaces = AddressSpace {
-            captured: vec![CapturedRange {
-                base: 0x1000,
-                end: 0x2000,
-                buffer: buffer(),
-            }],
+            captured: BTreeMap::from([(
+                0,
+                vec![CapturedRange {
+                    base: 0x1000,
+                    end: 0x2000,
+                    buffer: buffer(),
+                }],
+            )]),
             replay: BTreeMap::from([(buffer(), 0x9000u64)]),
+            devices: BTreeMap::from([(buffer(), 0)]),
         };
         let mut hit = 0x1010u64.to_le_bytes().to_vec();
         apply(
@@ -1248,6 +1273,70 @@ mod tests {
             buffer(),
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+    }
+
+    #[test]
+    fn identical_captured_addresses_on_two_devices_rebind_per_device() {
+        let first = ObjectId::from_raw(7);
+        let second = ObjectId::from_raw(8);
+        let spaces = AddressSpace {
+            captured: BTreeMap::from([
+                (
+                    0,
+                    vec![CapturedRange {
+                        base: 0x1000,
+                        end: 0x2000,
+                        buffer: first,
+                    }],
+                ),
+                (
+                    1,
+                    vec![CapturedRange {
+                        base: 0x1000,
+                        end: 0x2000,
+                        buffer: second,
+                    }],
+                ),
+            ]),
+            replay: BTreeMap::from([(first, 0x9000u64), (second, 0xa000u64)]),
+            devices: BTreeMap::from([(first, 0), (second, 1)]),
+        };
+        assert_eq!(spaces.locate(0x1010, 0), Some((first, 0x10)));
+        assert_eq!(spaces.locate(0x1010, 1), Some((second, 0x10)));
+        assert!(spaces.locate(0x1010, 2).is_none());
+        assert!(spaces.locate(0x2000, 0).is_none());
+        let mut on_first = 0x1010u64.to_le_bytes().to_vec();
+        apply(
+            PatchPosition {
+                offset: 0,
+                kind: PatchKind::Address,
+            },
+            8,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &spaces,
+            0,
+            &mut on_first,
+            first,
+        )
+        .unwrap();
+        assert_eq!(on_first, 0x9010u64.to_le_bytes().to_vec());
+        let mut on_second = 0x1010u64.to_le_bytes().to_vec();
+        apply(
+            PatchPosition {
+                offset: 0,
+                kind: PatchKind::Address,
+            },
+            8,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &spaces,
+            0,
+            &mut on_second,
+            second,
+        )
+        .unwrap();
+        assert_eq!(on_second, 0xa010u64.to_le_bytes().to_vec());
     }
 
     fn edge(

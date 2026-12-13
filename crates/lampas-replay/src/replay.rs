@@ -2030,7 +2030,8 @@ impl Replayer {
                     return Err(Error::MissingObject(layout.raw()));
                 };
                 let mut patched = data.clone();
-                self.patcher.relocate_addresses(&mut patched)?;
+                self.patcher
+                    .relocate_addresses(&mut patched, self.recording_realm)?;
                 unsafe {
                     self.realm().device.cmd_push_constants(
                         buffer,
