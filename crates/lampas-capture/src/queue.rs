@@ -436,11 +436,11 @@ unsafe fn submit_impl(
     let mut scan = crate::scan::scan_submit(&captures);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
-    let order = crate::order::submission_order();
     let indirect = crate::scan::scans_of(&mut scan);
     drain_indirect_devices(&indirect, queue);
     let reads = crate::indirect::read_structs(indirect, queue);
     let resolved = crate::scan::resolve_indirect(reads);
+    let order = crate::order::submission_order();
     let mut plan = {
         let mut layer = state::layer();
         layer.plan_submit(queue, &captures, scan, resolved)
@@ -448,7 +448,6 @@ unsafe fn submit_impl(
     let job = plan.take_job();
     drop(order);
     let staged = ordered_stage(job);
-    let _order = crate::order::submission_order();
     let sync = state::queue_timeline_sync(queue);
     let result = match sync {
         Some((device, sync)) => {
@@ -475,6 +474,7 @@ unsafe fn submit_impl(
         ));
         return result;
     }
+    let _order = crate::order::submission_order();
     let fence_id = crate::state::object_id_of(ObjectKind::Fence, fence.as_raw() as usize);
     {
         let mut layer = state::layer();
@@ -723,7 +723,6 @@ pub unsafe extern "system" fn bind_sparse(
         None
     };
     gate_readbacks(queue);
-    let _order = crate::order::submission_order();
     state::layer().scan_watches();
     let result = unsafe {
         let _call = crate::gate::driver().enter(queue);
@@ -735,6 +734,7 @@ pub unsafe extern "system" fn bind_sparse(
     let Some(records) = records else {
         return result;
     };
+    let _order = crate::order::submission_order();
     let fence_id = crate::state::object_id_of(ObjectKind::Fence, fence.as_raw() as usize);
     let mut layer = state::layer();
     for (buffers, opaque_images, images, waits, signals) in records {
