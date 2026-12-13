@@ -298,3 +298,80 @@ impl HostWrite {
         })
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct BufferDescriptor {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+    pub descriptor_type: u32,
+}
+
+impl BufferDescriptor {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.buffer.raw());
+        writer.u64(self.offset);
+        writer.u64(self.size);
+        writer.u32(self.descriptor_type);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            size: reader.u64()?,
+            descriptor_type: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostDescriptorRange {
+    pub memory: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl HostDescriptorRange {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.memory.raw());
+        writer.u64(self.offset);
+        writer.u64(self.size);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            memory: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            size: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostDescriptorWrite {
+    pub sequence: u64,
+    pub resources: Vec<BufferDescriptor>,
+    pub ranges: Vec<HostDescriptorRange>,
+}
+
+impl HostDescriptorWrite {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.sequence);
+        put_vec(writer, &self.resources, |writer, resource| {
+            resource.encode(writer)
+        })?;
+        put_vec(writer, &self.ranges, |writer, range| range.encode(writer))?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            resources: get_vec(reader, BufferDescriptor::decode)?,
+            ranges: get_vec(reader, HostDescriptorRange::decode)?,
+        })
+    }
+}

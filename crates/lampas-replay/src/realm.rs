@@ -615,6 +615,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_resource_heap: None,
         cmd_bind_sampler_heap: None,
         cmd_push_data: None,
+        write_resource_descriptors: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -744,6 +745,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_bind_resource_heap, c"vkCmdBindResourceHeapEXT");
     extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
     extended!(cmd_push_data, c"vkCmdPushDataEXT");
+    extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");
     optional.set_viewport_with_count =
         command_pointer(instance, handle, c"vkCmdSetViewportWithCount")
             .or_else(|| command_pointer(instance, handle, c"vkCmdSetViewportWithCountEXT"))

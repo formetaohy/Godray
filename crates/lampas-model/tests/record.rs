@@ -4,8 +4,9 @@ use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_model::record::CommandRun;
 use lampas_model::vulkan::{
-    CaptureInfo, ContentSamples, ContentStage, InstanceInfo, PhysicalDeviceInfo, QueryPoolReset,
-    QueueInfo, RecordingBegin,
+    BufferDescriptor, CaptureInfo, ContentSamples, ContentStage, HostDescriptorRange,
+    HostDescriptorWrite, InstanceInfo, PhysicalDeviceInfo, QueryPoolReset, QueueInfo,
+    RecordingBegin,
 };
 use lampas_model::{Error, Record};
 
@@ -435,4 +436,36 @@ fn simple_records_carry_metadata_category() {
         Record::ObjectDestroyed(ObjectId::NONE).category(),
         Category::Metadata
     );
+}
+
+#[test]
+fn host_descriptor_write_round_trips() {
+    let record = Record::HostDescriptor(HostDescriptorWrite {
+        sequence: 9,
+        resources: vec![BufferDescriptor {
+            buffer: ObjectId::from_raw(7),
+            offset: 16,
+            size: 4096,
+            descriptor_type: 7,
+        }],
+        ranges: vec![HostDescriptorRange {
+            memory: ObjectId::from_raw(8),
+            offset: 128,
+            size: 16,
+        }],
+    });
+    match round_trip(&record) {
+        Record::HostDescriptor(write) => {
+            assert_eq!(write.sequence, 9);
+            assert_eq!(write.resources.len(), 1);
+            assert_eq!(write.resources[0].buffer, ObjectId::from_raw(7));
+            assert_eq!(write.resources[0].offset, 16);
+            assert_eq!(write.resources[0].size, 4096);
+            assert_eq!(write.resources[0].descriptor_type, 7);
+            assert_eq!(write.ranges[0].memory, ObjectId::from_raw(8));
+            assert_eq!(write.ranges[0].offset, 128);
+            assert_eq!(write.ranges[0].size, 16);
+        }
+        record => panic!("unexpected record {record:?}"),
+    }
 }

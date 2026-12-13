@@ -84,7 +84,29 @@ pub struct OptionalCommands {
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
+    pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
 }
+
+#[repr(C)]
+pub struct ResourceDescriptorInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub descriptor_type: i32,
+    pub data: *const DeviceAddressRange,
+}
+
+#[repr(C)]
+pub struct HostAddressRangeMut {
+    pub address: *mut std::ffi::c_void,
+    pub size: usize,
+}
+
+pub type FnWriteResourceDescriptors = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const ResourceDescriptorInfo,
+    *const HostAddressRangeMut,
+) -> vk::Result;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

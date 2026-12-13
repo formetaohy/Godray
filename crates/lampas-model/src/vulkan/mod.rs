@@ -26,8 +26,8 @@ pub use content::{
     ContentVerifier, LayerData, MemoryContentRange,
 };
 pub use host::{
-    HostImageEvent, HostImageOp, HostWrite, ImageCopyRegion, ImageWrite,
-    LayoutTransition as HostLayoutTransition,
+    BufferDescriptor, HostDescriptorRange, HostDescriptorWrite, HostImageEvent, HostImageOp,
+    HostWrite, ImageCopyRegion, ImageWrite, LayoutTransition as HostLayoutTransition,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,

@@ -6,6 +6,7 @@ pub mod device;
 pub mod error;
 pub mod federation;
 pub mod history;
+pub mod hostdescriptor;
 pub mod hostimage;
 pub mod mesh;
 pub mod multisample;

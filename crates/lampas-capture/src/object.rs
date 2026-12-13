@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
+use lampas_model::Record;
 use lampas_model::vulkan::{
-    CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorBufferLayout,
-    DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout, Memory, Object,
-    QueryKind, Semaphore,
+    BufferDescriptor, CommandPool, DedicatedMemory, DescriptorBindingContent,
+    DescriptorBufferLayout, DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout,
+    HostDescriptorRange, HostDescriptorWrite, Memory, Object, QueryKind, Semaphore,
 };
 
 use crate::state::{self, AttachmentLayouts, ResourceEntry, tables};
@@ -957,6 +960,95 @@ pub unsafe extern "system" fn get_descriptor(
     state::record_descriptor_write_shared(descriptor as usize, data_size as u64, kind, content);
 }
 
+#[repr(C)]
+struct DeviceAddressRangeRaw {
+    address: u64,
+    size: u64,
+}
+
+#[repr(C)]
+struct ResourceDescriptorInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    descriptor_type: i32,
+    data: *const DeviceAddressRangeRaw,
+}
+
+const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
+
+unsafe fn capture_resource_descriptors(
+    count: u32,
+    resources: *const std::ffi::c_void,
+    descriptors: *const std::ffi::c_void,
+) -> bool {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    if !state::capture_before_range() || resources.is_null() || descriptors.is_null() || count == 0
+    {
+        return false;
+    }
+    let resources = unsafe {
+        std::slice::from_raw_parts(
+            resources as *const ResourceDescriptorInfoRaw,
+            count as usize,
+        )
+    };
+    let descriptors = unsafe {
+        std::slice::from_raw_parts(
+            descriptors as *const crate::command::HostAddressRange,
+            count as usize,
+        )
+    };
+    let mut targets = Vec::with_capacity(count as usize);
+    for resource in resources {
+        if resource.s_type != RESOURCE_DESCRIPTOR_INFO_EXT || resource.data.is_null() {
+            return false;
+        }
+        let kind = vk::DescriptorType::from_raw(resource.descriptor_type);
+        if !matches!(
+            kind,
+            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
+        ) {
+            return false;
+        }
+        let range = unsafe { &*resource.data };
+        let Some((buffer, offset)) = state::buffer_span_at_address(range.address, range.size)
+        else {
+            return false;
+        };
+        targets.push(BufferDescriptor {
+            buffer,
+            offset,
+            size: range.size,
+            descriptor_type: resource.descriptor_type as u32,
+        });
+    }
+    let mut ranges = Vec::with_capacity(descriptors.len());
+    for range in descriptors {
+        if range.address.is_null() || range.size == 0 {
+            return false;
+        }
+        let Some((memory, offset)) =
+            state::memory_at_pointer(range.address as usize, range.size as u64)
+        else {
+            return false;
+        };
+        if !state::memory_has_buffer_owner(memory) {
+            return false;
+        }
+        ranges.push(HostDescriptorRange {
+            memory,
+            offset,
+            size: range.size as u64,
+        });
+    }
+    tables().push_meta_record(Record::HostDescriptor(HostDescriptorWrite {
+        sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        resources: targets,
+        ranges,
+    }));
+    true
+}
+
 pub unsafe extern "system" fn write_resource_descriptors(
     device: vk::Device,
     count: u32,
@@ -973,7 +1065,9 @@ pub unsafe extern "system" fn write_resource_descriptors(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { write(device, count, resources, descriptors) };
-    if result == vk::Result::SUCCESS {
+    if result == vk::Result::SUCCESS
+        && !unsafe { capture_resource_descriptors(count, resources, descriptors) }
+    {
         crate::capability::audit_descriptor_heap_command_detail(
             "vkWriteResourceDescriptorsEXT",
             unsafe { crate::command::host_ranges_detail(count, descriptors) },
