@@ -2530,10 +2530,11 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
     ));
     if report.secondary.total() > 0 {
         out.push_str(&format!(
-            "secondary executions={} recordings={} repeated={}\n",
+            "secondary executions={} recordings={} repeated={} reused={}\n",
             report.secondary.total(),
             report.secondary.recordings(),
-            report.secondary.repeated()
+            report.secondary.repeated(),
+            report.secondary.reused()
         ));
     }
     match &report.comparison {

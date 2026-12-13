@@ -121,11 +121,16 @@ pub struct BufferRead {
 #[derive(Clone, Debug, Default)]
 pub struct SecondaryStats {
     executions: BTreeMap<u32, usize>,
+    reused: usize,
 }
 
 impl SecondaryStats {
     pub fn record(&mut self, recording: u32) {
         *self.executions.entry(recording).or_default() += 1;
+    }
+
+    pub fn record_reuse(&mut self) {
+        self.reused = self.reused.saturating_add(1);
     }
 
     pub fn total(&self) -> usize {
@@ -139,6 +144,18 @@ impl SecondaryStats {
     pub fn repeated(&self) -> usize {
         self.total().saturating_sub(self.recordings())
     }
+
+    pub fn reused(&self) -> usize {
+        self.reused
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SecondaryKey {
+    parent: u32,
+    recording: u32,
+    realm: usize,
+    family: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -540,6 +557,7 @@ fn execute_core_with(
         bound_pipelines: HashMap::new(),
         secondaries: Vec::new(),
         secondary: SecondaryStats::default(),
+        secondary_cache: HashMap::new(),
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
@@ -874,6 +892,7 @@ struct Replayer {
     bound_pipelines: HashMap<(vk::CommandBuffer, u32), ObjectId>,
     secondaries: Vec<(u32, usize, vk::CommandBuffer)>,
     secondary: SecondaryStats,
+    secondary_cache: HashMap<SecondaryKey, vk::CommandBuffer>,
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
@@ -1407,12 +1426,35 @@ impl Replayer {
     fn record_secondary(
         &mut self,
         capture: &Capture,
+        parent: u32,
         recording: u32,
         visited: &mut BTreeSet<u32>,
         passes: &[PassState],
         family: u32,
     ) -> Result<vk::CommandBuffer, Error> {
         self.secondary.record(recording);
+        let recorded = capture
+            .recording_begin(recording)
+            .and_then(|begin| begin.inheritance);
+        let key = recorded
+            .as_ref()
+            .filter(|_| {
+                self.profilers.iter().all(|profiler| profiler.is_none())
+                    && self.variant.is_none()
+                    && self.remaining.is_none()
+            })
+            .map(|_| SecondaryKey {
+                parent,
+                recording,
+                realm: self.recording_realm,
+                family,
+            });
+        if let Some(key) = key
+            && let Some(buffer) = self.secondary_cache.get(&key).copied()
+        {
+            self.secondary.record_reuse();
+            return Ok(buffer);
+        }
         let outer_mark = self.scratch_mark;
         let pool = self.realm().pool(family)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
@@ -1430,9 +1472,6 @@ impl Replayer {
         let mut rendering = vk::CommandBufferInheritanceRenderingInfo::default();
         let mut inheritance = vk::CommandBufferInheritanceInfo::default();
         let mut flags = vk::CommandBufferUsageFlags::empty();
-        let recorded = capture
-            .recording_begin(recording)
-            .and_then(|begin| begin.inheritance);
         match recorded {
             Some(recorded) => {
                 if recorded.render_pass.raw() != 0 {
@@ -1549,6 +1588,9 @@ impl Replayer {
             self.realm().device.end_command_buffer(buffer)
         })?;
         self.scratch_mark = outer_mark;
+        if let Some(key) = key {
+            self.secondary_cache.insert(key, buffer);
+        }
         Ok(buffer)
     }
 
@@ -2713,6 +2755,7 @@ impl Replayer {
                     }
                     children.push(self.record_secondary(
                         capture,
+                        recording,
                         child.recording,
                         visited,
                         passes,
@@ -7665,8 +7708,10 @@ mod tests {
         stats.record(4);
         stats.record(4);
         stats.record(9);
+        stats.record_reuse();
         assert_eq!(stats.total(), 3);
         assert_eq!(stats.recordings(), 2);
         assert_eq!(stats.repeated(), 1);
+        assert_eq!(stats.reused(), 1);
     }
 }
