@@ -29,6 +29,46 @@ struct KindLayout {
     conflicts: BTreeSet<(u64, FieldRole)>,
 }
 
+impl KindLayout {
+    fn observe(&mut self, observations: &[(u64, FieldRole, u64)]) {
+        for &(offset, role, width) in observations {
+            if self.conflicts.iter().any(|(known, _)| *known == offset) {
+                continue;
+            }
+            let key = (offset, role);
+            if let Some(existing) = self.fields.get(&key).copied() {
+                if existing != width {
+                    self.fields.remove(&key);
+                    self.conflicts.insert(key);
+                }
+                continue;
+            }
+            if let Some(other_role) = self.fields.keys().find_map(|(other, other_role)| {
+                (*other == offset && *other_role != role).then_some(*other_role)
+            }) {
+                let other_key = (offset, other_role);
+                self.fields.remove(&other_key);
+                self.conflicts.insert(other_key);
+                self.conflicts.insert(key);
+                continue;
+            }
+            self.fields.insert(key, width);
+        }
+    }
+
+    fn fields(&self) -> Vec<Field> {
+        self.fields
+            .iter()
+            .filter(|((offset, _), _)| !self.conflicts.iter().any(|(known, _)| known == offset))
+            .map(|((offset, role), width)| Field {
+                offset: *offset,
+                role: *role,
+                width: *width,
+            })
+            .collect()
+    }
+}
+
 fn layouts() -> &'static RwLock<BTreeMap<u8, KindLayout>> {
     static LAYOUTS: OnceLock<RwLock<BTreeMap<u8, KindLayout>>> = OnceLock::new();
     LAYOUTS.get_or_init(|| RwLock::new(BTreeMap::new()))
@@ -155,29 +195,7 @@ fn learn(kind: DescriptorKind, content: &DescriptorContent, bytes: &[u8]) {
     let mut table = layouts()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let layout = table.entry(kind.code()).or_default();
-    for (offset, role, width) in observations {
-        let key = (offset, role);
-        if layout.conflicts.contains(&key) {
-            continue;
-        }
-        if let Some(existing) = layout.fields.get(&key) {
-            if *existing != width {
-                layout.fields.remove(&key);
-                layout.conflicts.insert(key);
-            }
-            continue;
-        }
-        let occupied = layout
-            .fields
-            .keys()
-            .any(|(other, other_role)| *other == offset && *other_role != role);
-        if occupied {
-            layout.conflicts.insert(key);
-            continue;
-        }
-        layout.fields.insert(key, width);
-    }
+    table.entry(kind.code()).or_default().observe(&observations);
 }
 
 pub fn observe_write(kind: DescriptorKind, content: &DescriptorContent, bytes: &[u8]) {
@@ -190,17 +208,7 @@ fn fields_of(kind: DescriptorKind) -> Vec<Field> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     table
         .get(&kind.code())
-        .map(|layout| {
-            layout
-                .fields
-                .iter()
-                .map(|((offset, role), width)| Field {
-                    offset: *offset,
-                    role: *role,
-                    width: *width,
-                })
-                .collect()
-        })
+        .map(KindLayout::fields)
         .unwrap_or_default()
 }
 
@@ -208,6 +216,31 @@ enum Verdict {
     Exact,
     Repurposed(DescriptorContent),
     Foreign,
+}
+
+fn partial_field(blob: &[u8], candidate: &[u8], fields: &[Field]) -> bool {
+    fields.iter().any(|field| {
+        let Ok(start) = usize::try_from(field.offset) else {
+            return true;
+        };
+        let Some(end) = start.checked_add(usize::try_from(field.width).unwrap_or(usize::MAX))
+        else {
+            return true;
+        };
+        if end > blob.len() || end > candidate.len() {
+            return true;
+        }
+        let mut changed = false;
+        let mut unchanged = false;
+        for position in start..end {
+            if blob[position] == candidate[position] {
+                unchanged = true;
+            } else {
+                changed = true;
+            }
+        }
+        changed && unchanged
+    })
 }
 
 fn classify(
@@ -235,6 +268,9 @@ fn classify(
         if blob[position] != candidate[position] && !covered(position as u64) {
             return Verdict::Foreign;
         }
+    }
+    if partial_field(blob, candidate, &fields) {
+        return Verdict::Foreign;
     }
     match re_resolve(content, candidate, &fields) {
         Some(content) => Verdict::Repurposed(content),
@@ -539,4 +575,79 @@ fn insert_propagated(
             bytes,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field_set(offsets: &[(u64, FieldRole)]) -> Vec<Field> {
+        offsets
+            .iter()
+            .map(|(offset, role)| Field {
+                offset: *offset,
+                role: *role,
+                width: match role {
+                    FieldRole::Format => 4,
+                    _ => 8,
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn conflicting_roles_drop_every_field_at_the_offset() {
+        let mut layout = KindLayout::default();
+        layout.observe(&[(8, FieldRole::Address, 8)]);
+        layout.observe(&[(8, FieldRole::Range, 8)]);
+        assert!(layout.fields().is_empty());
+        layout.observe(&[(8, FieldRole::Format, 4)]);
+        assert!(layout.fields().is_empty());
+    }
+
+    #[test]
+    fn distinct_offsets_and_roles_survive() {
+        let mut layout = KindLayout::default();
+        layout.observe(&[(0, FieldRole::Address, 8), (8, FieldRole::Range, 8)]);
+        let fields = layout.fields();
+        assert_eq!(fields.len(), 2);
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.offset == 0 && field.role == FieldRole::Address)
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.offset == 8 && field.role == FieldRole::Range)
+        );
+    }
+
+    #[test]
+    fn width_conflict_removes_the_field_and_blocks_the_offset() {
+        let mut layout = KindLayout::default();
+        layout.observe(&[(4, FieldRole::Format, 4)]);
+        layout.observe(&[(4, FieldRole::Format, 8)]);
+        assert!(layout.fields().is_empty());
+        layout.observe(&[(4, FieldRole::Range, 8)]);
+        assert!(layout.fields().is_empty());
+    }
+
+    #[test]
+    fn partial_field_changes_are_rejected_whole_field_changes_are_not() {
+        let fields = field_set(&[(0, FieldRole::Address), (8, FieldRole::Range)]);
+        let blob = [0x11u8; 16];
+        let mut candidate = blob;
+        candidate[..4].copy_from_slice(&[0x22; 4]);
+        assert!(partial_field(&blob, &candidate, &fields));
+        candidate[..8].copy_from_slice(&[0x22; 8]);
+        candidate[8..].copy_from_slice(&[0x33; 8]);
+        assert!(!partial_field(&blob, &candidate, &fields));
+        assert!(!partial_field(&blob, &blob, &fields));
+        assert!(partial_field(
+            &blob,
+            &candidate,
+            &field_set(&[(14, FieldRole::Address)])
+        ));
+    }
 }

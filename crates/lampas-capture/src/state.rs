@@ -2645,6 +2645,20 @@ pub fn push_descriptor_targets(
     ))
 }
 
+fn descriptor_span_stride(
+    writes: &[((ObjectId, u64), DescriptorWrite)],
+    lower: u64,
+    upper: u64,
+    kind: DescriptorKind,
+) -> u64 {
+    writes
+        .iter()
+        .filter(|(key, write)| key.1 >= lower && key.1 < upper && write.kind == kind)
+        .map(|(_, write)| write.size)
+        .max()
+        .unwrap_or(0)
+}
+
 pub fn resolve_descriptor_buffer_set_shared(
     buffer: ObjectId,
     offset: u64,
@@ -2705,13 +2719,8 @@ pub fn resolve_descriptor_buffer_set_shared(
         let molested = table.molested.get(&memory).cloned().unwrap_or_default();
         (writes, molested)
     };
-    let span_stride = |lower: u64, upper: u64| {
-        writes
-            .iter()
-            .filter(|(key, _)| key.1 >= lower && key.1 < upper)
-            .map(|(_, write)| write.size)
-            .max()
-            .unwrap_or(0)
+    let span_stride = |lower: u64, upper: u64, kind: DescriptorKind| {
+        descriptor_span_stride(&writes, lower, upper, kind)
     };
     let mut slots: Vec<(u64, usize)> = descriptor_buffer
         .binding_offsets
@@ -2740,7 +2749,7 @@ pub fn resolve_descriptor_buffer_set_shared(
         }
         let lower = base.saturating_add(*start);
         let upper = base.saturating_add(end).max(lower);
-        let stride = span_stride(lower, upper);
+        let stride = span_stride(lower, upper, declared);
         let variable =
             binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
         let count = if variable {
@@ -4976,5 +4985,40 @@ mod capture_fault_tests {
         assert!(tables.capture_faulted());
         tables.push_meta_record(Record::Warning("later".to_owned()));
         assert!(tables.merge_object_spools().is_err());
+    }
+}
+
+#[cfg(test)]
+mod descriptor_stride_tests {
+    use super::*;
+
+    fn write(size: u64, kind: DescriptorKind) -> DescriptorWrite {
+        DescriptorWrite {
+            size,
+            kind,
+            content: DescriptorContent::Unused,
+            bytes: vec![0; usize::try_from(size).unwrap_or(0)],
+        }
+    }
+
+    #[test]
+    fn stride_uses_only_writes_of_the_declared_kind() {
+        let memory = ObjectId::from_raw(1);
+        let writes = vec![
+            ((memory, 16), write(24, DescriptorKind::StorageBuffer)),
+            ((memory, 64), write(64, DescriptorKind::UniformBuffer)),
+        ];
+        assert_eq!(
+            descriptor_span_stride(&writes, 0, 128, DescriptorKind::StorageBuffer),
+            24
+        );
+        assert_eq!(
+            descriptor_span_stride(&writes, 0, 128, DescriptorKind::UniformBuffer),
+            64
+        );
+        assert_eq!(
+            descriptor_span_stride(&writes, 0, 16, DescriptorKind::StorageBuffer),
+            0
+        );
     }
 }
