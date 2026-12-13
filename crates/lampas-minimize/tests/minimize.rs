@@ -425,6 +425,7 @@ fn minimized_result_is_one_minimal_under_the_same_oracle() {
             actions: BTreeSet::new(),
         },
         true,
+        None,
     )
     .unwrap();
     assert_eq!(oracle.test(&without_command), Verdict::Fails);
@@ -438,6 +439,7 @@ fn minimized_result_is_one_minimal_under_the_same_oracle() {
             actions: BTreeSet::from([(2, 1)]),
         },
         true,
+        None,
     )
     .unwrap();
     assert_eq!(oracle.test(&without_recording), Verdict::Fails);
@@ -451,6 +453,7 @@ fn minimized_result_is_one_minimal_under_the_same_oracle() {
             actions: BTreeSet::from([(2, 1)]),
         },
         true,
+        None,
     )
     .unwrap();
     assert_eq!(oracle.test(&kept), Verdict::Holds);
@@ -484,7 +487,7 @@ fn rewrite_rejects_command_run_offset_beyond_the_recordings_section() {
     let output = unique_path("bogus-run-offset-output");
     build_input_with(&input, 1 << 40, true);
     let plan = build_plan();
-    let result = rewrite(&input, &output, &plan, &plan.full(), false);
+    let result = rewrite(&input, &output, &plan, &plan.full(), false, None);
     assert!(matches!(
         result,
         Err(lampas_minimize::oracle::Error::Format(
@@ -515,7 +518,7 @@ fn rewrite_rejects_recordings_without_command_index() {
     let output = unique_path("missing-index-output");
     build_input_with(&input, 0, false);
     let plan = build_plan();
-    let result = rewrite(&input, &output, &plan, &plan.full(), false);
+    let result = rewrite(&input, &output, &plan, &plan.full(), false, None);
     assert!(matches!(
         result,
         Err(lampas_minimize::oracle::Error::MissingCommandIndex)
@@ -541,11 +544,28 @@ fn plan_load_rejects_corrupted_command_stream() {
 }
 
 #[test]
+fn rewrite_budget_never_publishes_a_capture() {
+    let input = unique_path("rewrite-budget");
+    let output = unique_path("rewrite-budget-output");
+    build_input(&input);
+    let plan = build_plan();
+    let result = rewrite(&input, &output, &plan, &plan.full(), false, Some(1));
+    assert!(matches!(
+        result,
+        Err(lampas_minimize::Error::Format(
+            lampas_format::Error::Io(ref error)
+        )) if error.kind() == std::io::ErrorKind::FileTooLarge
+    ));
+    assert!(!output.exists());
+    let _ = std::fs::remove_file(&input);
+}
+
+#[test]
 fn rewrite_of_missing_input_is_an_error() {
     let missing = unique_path("rewrite-missing");
     let output = unique_path("rewrite-missing-output");
     let plan = build_plan();
-    let result = rewrite(&missing, &output, &plan, &plan.full(), false);
+    let result = rewrite(&missing, &output, &plan, &plan.full(), false, None);
     assert!(result.is_err());
     assert!(!output.exists());
 }

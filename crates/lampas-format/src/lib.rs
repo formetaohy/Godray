@@ -26,5 +26,5 @@ pub use tail::{TailCursor, TailStatus};
 pub use validate::CaptureStats;
 pub use writer::{
     CAPTURE_MAX_BYTES_ENV, FORMAT_VERSION, MAGIC, OwnedSection, Section, Written, write,
-    write_owned,
+    write_owned, write_owned_limited,
 };

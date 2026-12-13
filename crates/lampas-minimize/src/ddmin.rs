@@ -27,6 +27,16 @@ pub fn minimize(
     output: &std::path::Path,
     oracle: &mut dyn Oracle,
 ) -> Result<Outcome, Error> {
+    minimize_limited(plan, input, output, oracle, None)
+}
+
+pub fn minimize_limited(
+    plan: &CapturePlan,
+    input: &std::path::Path,
+    output: &std::path::Path,
+    oracle: &mut dyn Oracle,
+    max_bytes: Option<u64>,
+) -> Result<Outcome, Error> {
     if plan.roots.is_empty() {
         return Err(Error::EmptyUniverse);
     }
@@ -38,7 +48,7 @@ pub fn minimize(
     }
     let scratch = scratch_dir(output);
     std::fs::create_dir_all(&scratch)?;
-    let result = run(plan, input, output, oracle, &scratch);
+    let result = run(plan, input, output, oracle, &scratch, max_bytes);
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -51,6 +61,7 @@ fn run(
     output: &std::path::Path,
     oracle: &mut dyn Oracle,
     scratch: &std::path::Path,
+    max_bytes: Option<u64>,
 ) -> Result<Outcome, Error> {
     let original_bytes = std::fs::metadata(input).map(|meta| meta.len()).unwrap_or(0);
     let mut log = vec!["oracle holds on the full capture".to_owned()];
@@ -58,7 +69,7 @@ fn run(
 
     let full_selection = plan.full();
     let pruned_input = scratch.join("frame-pruned.lcap");
-    rewrite(input, &pruned_input, plan, &full_selection, false)?;
+    rewrite(input, &pruned_input, plan, &full_selection, false, None)?;
     iterations += 1;
     if oracle.test(&pruned_input) != Verdict::Holds {
         return Err(Error::PruneUnsound);
@@ -67,7 +78,7 @@ fn run(
 
     let mut probe = |selection: &Selection, probe_index: usize| -> Result<Verdict, Error> {
         let path = scratch.join(format!("candidate-{probe_index}.lcap"));
-        rewrite(&pruned_input, &path, plan, selection, true)?;
+        rewrite(&pruned_input, &path, plan, selection, true, None)?;
         let verdict = oracle.test(&path);
         let _ = std::fs::remove_file(&path);
         Ok(verdict)
@@ -140,7 +151,14 @@ fn run(
         actions: kept_actions.clone(),
     };
     let final_path = scratch.join("final.lcap");
-    let result = rewrite(&pruned_input, &final_path, plan, &final_selection, true)?;
+    let result = rewrite(
+        &pruned_input,
+        &final_path,
+        plan,
+        &final_selection,
+        true,
+        max_bytes,
+    )?;
     iterations += 1;
     if oracle.test(&final_path) != Verdict::Holds {
         return Err(Error::FinalOracle);

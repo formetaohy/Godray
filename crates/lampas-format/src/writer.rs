@@ -175,6 +175,19 @@ pub fn write_owned(
     api: GraphicsApi,
     sections: Vec<OwnedSection>,
 ) -> Result<Written, Error> {
+    write_owned_limited(destination, api, sections, None)
+}
+
+pub fn write_owned_limited(
+    destination: &Path,
+    api: GraphicsApi,
+    sections: Vec<OwnedSection>,
+    budget_bytes: Option<u64>,
+) -> Result<Written, Error> {
+    let mut limits = Limits::from_environment()?;
+    if let Some(budget) = budget_bytes {
+        limits.budget_bytes = Some(budget);
+    }
     write_refs(
         destination,
         api,
@@ -182,7 +195,7 @@ pub fn write_owned(
             .into_iter()
             .map(|section| SectionRef::Owned(Box::new(section)))
             .collect(),
-        Limits::from_environment()?,
+        limits,
     )
 }
 

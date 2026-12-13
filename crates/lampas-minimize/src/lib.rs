@@ -5,7 +5,7 @@ pub mod scan;
 pub mod splice;
 pub mod transform;
 
-pub use ddmin::{Outcome, Progress, minimize};
+pub use ddmin::{Outcome, Progress, minimize, minimize_limited};
 pub use oracle::{Error, Oracle, Verdict};
 pub use run::{OracleKind, ProcessOracle, Property, lampas_executable};
 pub use scan::{CapturePlan, Selection};

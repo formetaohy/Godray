@@ -3,7 +3,8 @@ use std::path::Path;
 
 use lampas_core::ObjectId;
 use lampas_format::{
-    Category, ChunkSpool, RawChunk, RawFile, Section, SectionKind, SpoolTarget, ids,
+    Category, ChunkSpool, OwnedSection, RawChunk, RawFile, SectionKind, SpoolTarget, ids,
+    write_owned_limited,
 };
 use lampas_model::Record;
 
@@ -24,6 +25,7 @@ pub fn rewrite(
     plan: &CapturePlan,
     selection: &Selection,
     prune_dead: bool,
+    max_bytes: Option<u64>,
 ) -> Result<Rewrite, Error> {
     let recordings_kept = plan.kept_recordings(&selection.roots);
     let live = prune_dead.then(|| plan.live_resources(selection));
@@ -47,26 +49,26 @@ pub fn rewrite(
         &recordings_kept,
     )?;
 
-    let sections = [
-        Section {
+    let sections = vec![
+        OwnedSection {
             kind: SectionKind::Objects,
-            spool: &objects,
+            spool: objects,
         },
-        Section {
+        OwnedSection {
             kind: SectionKind::Contents,
-            spool: &contents,
+            spool: contents,
         },
-        Section {
+        OwnedSection {
             kind: SectionKind::Recordings,
-            spool: &recordings,
+            spool: recordings,
         },
-        Section {
+        OwnedSection {
             kind: SectionKind::Frames,
-            spool: &frames,
+            spool: frames,
         },
     ];
-    let written =
-        lampas_format::write(output, api, &sections).map(|written| written.stats.stored_bytes)?;
+    let written = write_owned_limited(output, api, sections, max_bytes)
+        .map(|written| written.stats.stored_bytes)?;
     Ok(Rewrite {
         written,
         original,

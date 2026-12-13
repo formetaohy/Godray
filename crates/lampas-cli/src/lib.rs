@@ -549,6 +549,11 @@ enum Command {
         out: PathBuf,
         #[arg(
             long,
+            help = "Fail the minimized capture if its output would exceed this many bytes"
+        )]
+        max_output_bytes: Option<u64>,
+        #[arg(
+            long,
             value_enum,
             default_value_t = PropertyArg::Fails,
             help = "Property the minimized capture must preserve"
@@ -1249,6 +1254,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Minimize {
             capture,
             out,
+            max_output_bytes,
             property,
             oracle,
             frame,
@@ -1270,8 +1276,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 lampas_minimize::OracleKind::Shell { program, arguments }
             };
             let mut tester = lampas_minimize::ProcessOracle::new(kind);
-            let outcome = lampas_minimize::minimize(&plan, &capture, &out, &mut tester)
-                .map_err(Error::Minimize)?;
+            let outcome = lampas_minimize::minimize_limited(
+                &plan,
+                &capture,
+                &out,
+                &mut tester,
+                max_output_bytes,
+            )
+            .map_err(Error::Minimize)?;
             report::minimize(&outcome, tester.notes())
         }
         Command::Diff {
