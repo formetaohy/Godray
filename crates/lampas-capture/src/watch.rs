@@ -1137,6 +1137,21 @@ mod tests {
     }
 
     #[test]
+    fn adding_alias_invalidates_page_baseline() {
+        let memory = ObjectId::from_raw(0x7f00_100a);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x77) };
+        crate::writerproof::note_write(memory, 0, 16);
+        let watch = find(memory).expect("watch");
+        assert!(watch.baseline_seeded(0));
+        let _alias = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).expect("alias");
+        assert!(!watch.baseline_seeded(0));
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
+    }
+
+    #[test]
     fn borrowed_shadow_matches_read_shadow() {
         let memory = ObjectId::from_raw(0x7f00_1006);
         let mut real = real_allocation();
