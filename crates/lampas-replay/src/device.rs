@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 
 use ash::vk;
 use lampas_frame::Capture;
@@ -12,6 +12,111 @@ const GUARD_WORDS: usize = 8;
 pub(crate) const CORE_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_FEATURES_2.as_raw() as u32;
 const CORE_WORDS: usize = size_of::<vk::PhysicalDeviceFeatures>() / 4;
 const PROPERTIES_2_EXTENSION: &str = "VK_KHR_get_physical_device_properties2";
+
+#[derive(Clone)]
+pub struct PhysicalDeviceChoice {
+    pub name: String,
+    pub kind: vk::PhysicalDeviceType,
+}
+
+fn device_rank(kind: vk::PhysicalDeviceType) -> u8 {
+    match kind {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::CPU => 1,
+        _ => 0,
+    }
+}
+
+pub fn enumerate_physical_choices(
+    instance: &ash::Instance,
+) -> Result<(Vec<vk::PhysicalDevice>, Vec<PhysicalDeviceChoice>), Error> {
+    let devices =
+        unsafe { instance.enumerate_physical_devices() }.map_err(|source| Error::Vulkan {
+            call: "vkEnumeratePhysicalDevices",
+            source,
+        })?;
+    let choices = devices
+        .iter()
+        .map(|device| {
+            let properties = unsafe { instance.get_physical_device_properties(*device) };
+            PhysicalDeviceChoice {
+                name: unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned(),
+                kind: properties.device_type,
+            }
+        })
+        .collect();
+    Ok((devices, choices))
+}
+
+pub fn assign_physical_devices(
+    targets: &[Option<&str>],
+    available: &[PhysicalDeviceChoice],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<usize>, Error> {
+    if available.is_empty() {
+        return Err(Error::NoPhysicalDevice);
+    }
+    let mut used = vec![false; available.len()];
+    let mut assigned = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        let match_index = target.and_then(|target| {
+            available
+                .iter()
+                .enumerate()
+                .find(|(position, choice)| choice.name == target && !used[*position])
+                .or_else(|| {
+                    available
+                        .iter()
+                        .enumerate()
+                        .find(|(_, choice)| choice.name == target)
+                })
+                .map(|(position, _)| position)
+        });
+        let physical = match match_index {
+            Some(physical) => physical,
+            None => {
+                let unused = available
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| !used[*position])
+                    .max_by_key(|(_, choice)| device_rank(choice.kind))
+                    .map(|(position, _)| position);
+                unused
+                    .or_else(|| {
+                        available
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, choice)| device_rank(choice.kind))
+                            .map(|(position, _)| position)
+                    })
+                    .expect("lampas physical device choices are not empty")
+            }
+        };
+        let reused = used[physical];
+        let name = available[physical].name.as_str();
+        match target {
+            Some(target) if available[physical].name != *target => warnings.push(format!(
+                "the captured device {target} is not available, so replay runs on {name}; rendering may differ"
+            )),
+            None => warnings.push(format!(
+                "capture device {index} does not name a physical device, so replay runs on {name}"
+            )),
+            Some(_) => {}
+        }
+        if reused {
+            warnings.push(format!(
+                "capture device {index} reuses physical device {name}, which another captured device already uses; both realms share one GPU"
+            ));
+        }
+        used[physical] = true;
+        assigned.push(physical);
+    }
+    Ok(assigned)
+}
 
 #[derive(Clone)]
 pub struct DevicePlan {
@@ -599,5 +704,67 @@ impl FeatureChain {
                 .cast::<u32>()
         };
         unsafe { std::slice::from_raw_parts(base, self.counts[index]) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice(name: &str, kind: vk::PhysicalDeviceType) -> PhysicalDeviceChoice {
+        PhysicalDeviceChoice {
+            name: name.to_owned(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn exact_names_map_without_reuse() {
+        let available = [
+            choice("A", vk::PhysicalDeviceType::DISCRETE_GPU),
+            choice("B", vk::PhysicalDeviceType::INTEGRATED_GPU),
+        ];
+        let mut warnings = Vec::new();
+        let assigned =
+            assign_physical_devices(&[Some("B"), Some("A")], &available, &mut warnings).unwrap();
+        assert_eq!(assigned, vec![1, 0]);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn fewer_host_devices_reuse_one_gpu_explicitly() {
+        let available = [choice("A", vk::PhysicalDeviceType::DISCRETE_GPU)];
+        let mut warnings = Vec::new();
+        let assigned =
+            assign_physical_devices(&[Some("A"), Some("B")], &available, &mut warnings).unwrap();
+        assert_eq!(assigned, vec![0, 0]);
+        assert!(warnings.iter().any(|warning| warning.contains("reuses")));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("B is not available"))
+        );
+    }
+
+    #[test]
+    fn unnamed_capture_prefers_the_strongest_unused_device() {
+        let available = [
+            choice("Integrated", vk::PhysicalDeviceType::INTEGRATED_GPU),
+            choice("Discrete", vk::PhysicalDeviceType::DISCRETE_GPU),
+        ];
+        let mut warnings = Vec::new();
+        let assigned =
+            assign_physical_devices(&[None, Some("Missing")], &available, &mut warnings).unwrap();
+        assert_eq!(assigned, vec![1, 0]);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("does not name"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Missing is not available"))
+        );
     }
 }

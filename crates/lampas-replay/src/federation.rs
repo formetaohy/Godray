@@ -235,21 +235,28 @@ impl Federation {
             None
         };
         let mut warnings: Vec<String> = Vec::new();
+        let (physical_devices, choices) = crate::device::enumerate_physical_choices(&instance)?;
+        let targets: Vec<Option<&str>> = plans
+            .iter()
+            .map(|plan| plan.target_physical_name.as_deref())
+            .collect();
+        let assigned = crate::device::assign_physical_devices(&targets, &choices, &mut warnings)?;
         let mut realms = Vec::with_capacity(plans.len());
         let mut first_error: Option<Error> = None;
-        let results: Vec<Result<(Vec<String>, Realm), Error>> = std::thread::scope(|scope| {
+        let results: Vec<Result<Realm, Error>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(plans.len());
-            for plan in plans {
-                handles.push(scope.spawn(|| {
-                    let mut local_warnings = Vec::new();
-                    let result = Realm::create_planned(
-                        &entry,
-                        &instance,
+            let entry_ref = &entry;
+            let instance_ref = &instance;
+            for (index, plan) in plans.iter().enumerate() {
+                let physical = physical_devices[assigned[index]];
+                handles.push(scope.spawn(move || {
+                    Realm::create_planned(
+                        entry_ref,
+                        instance_ref,
                         plan,
+                        physical,
                         buffer_device_address,
-                        &mut local_warnings,
-                    );
-                    result.map(|realm| (local_warnings, realm))
+                    )
                 }));
             }
             handles
@@ -263,10 +270,7 @@ impl Federation {
         });
         for result in results {
             match result {
-                Ok((mut local_warnings, realm)) => {
-                    warnings.append(&mut local_warnings);
-                    realms.push(realm);
-                }
+                Ok(realm) => realms.push(realm),
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);

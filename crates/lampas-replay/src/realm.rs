@@ -40,15 +40,24 @@ impl Realm {
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
         let plan = DevicePlan::of(capture, device_index)?;
-        Self::create_planned(entry, instance, &plan, buffer_device_address, warnings)
+        let (devices, choices) = crate::device::enumerate_physical_choices(instance)?;
+        let target = plan.target_physical_name.as_deref();
+        let assigned = crate::device::assign_physical_devices(&[target], &choices, warnings)?;
+        Self::create_planned(
+            entry,
+            instance,
+            &plan,
+            devices[assigned[0]],
+            buffer_device_address,
+        )
     }
 
     pub fn create_planned(
         entry: &ash::Entry,
         instance: &ash::Instance,
         plan: &DevicePlan,
+        physical: vk::PhysicalDevice,
         buffer_device_address: bool,
-        warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
         let device_index = plan.device_index;
         let mut profile = plan.profile.clone();
@@ -56,7 +65,6 @@ impl Realm {
             profile.require_buffer_device_address();
         }
         profile.require_timeline_semaphore();
-        let physical = select_physical_device(instance, plan, warnings)?;
         trace(&format!("device {device_index} physical selected"));
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
@@ -522,51 +530,6 @@ fn version_text(version: u32) -> String {
         vk::api_version_minor(version),
         vk::api_version_patch(version)
     )
-}
-
-fn select_physical_device(
-    instance: &ash::Instance,
-    plan: &DevicePlan,
-    warnings: &mut Vec<String>,
-) -> Result<vk::PhysicalDevice, Error> {
-    let devices =
-        unsafe { instance.enumerate_physical_devices() }.map_err(|source| Error::Vulkan {
-            call: "vkEnumeratePhysicalDevices",
-            source,
-        })?;
-    let target = plan.target_physical_name.as_deref();
-    if let Some(target) = target
-        && let Some(device) = devices.iter().copied().find(|device| {
-            let properties = unsafe { instance.get_physical_device_properties(*device) };
-            unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }.to_string_lossy() == target
-        })
-    {
-        return Ok(device);
-    }
-    let device = devices
-        .into_iter()
-        .max_by_key(|device| {
-            let properties = unsafe { instance.get_physical_device_properties(*device) };
-            match properties.device_type {
-                vk::PhysicalDeviceType::DISCRETE_GPU => 4,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
-                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
-                vk::PhysicalDeviceType::CPU => 1,
-                _ => 0,
-            }
-        })
-        .ok_or(Error::NoPhysicalDevice)?;
-    let properties = unsafe { instance.get_physical_device_properties(device) };
-    let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }.to_string_lossy();
-    match target {
-        Some(target) => warnings.push(format!(
-            "the captured device {target} is not available, so replay runs on {name}; rendering may differ"
-        )),
-        None => warnings.push(format!(
-            "the capture does not name a physical device, so replay runs on {name}"
-        )),
-    }
-    Ok(device)
 }
 
 fn trace(message: &str) {
