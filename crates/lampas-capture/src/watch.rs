@@ -15,6 +15,8 @@ const PROTECTED: u8 = 0;
 const OPEN: u8 = 1;
 const SCANNING: u8 = 2;
 const DIRTY: u8 = 3;
+const PARTIAL: u8 = 1;
+const FULL: u8 = 2;
 const GAP_MERGE_TOLERANCE: u64 = 256;
 const PARALLEL_PAGE_MIN: usize = 2048;
 
@@ -75,6 +77,7 @@ impl Watch {
         unsafe {
             std::ptr::write_bytes(self.baseline.ops().add(page_offset), 0, length);
         }
+        crate::writerproof::account_baseline(0, length as u64);
         for (first, last, real) in self.real_spans(start, end, mappings) {
             let delta = usize::try_from(first - start).unwrap_or(0);
             let span = usize::try_from(last - first).unwrap_or(0);
@@ -88,8 +91,9 @@ impl Watch {
                     span,
                 );
             }
+            crate::writerproof::account_baseline(span as u64, 0);
         }
-        self.baselined[page].store(1, Ordering::Release);
+        self.baselined[page].store(FULL, Ordering::Release);
     }
 
     fn seed_pages(&self, pages: &[usize], mappings: &[Mapping]) {
@@ -110,6 +114,7 @@ impl Watch {
                 unsafe {
                     std::ptr::write_bytes(self.baseline.ops().add(base), 0, length);
                 }
+                crate::writerproof::account_baseline(0, length as u64);
                 for (span_start, span_end, real) in self.real_spans(start, end, mappings) {
                     let delta = usize::try_from(span_start - start).unwrap_or(0);
                     let span = usize::try_from(span_end - span_start).unwrap_or(0);
@@ -123,12 +128,47 @@ impl Watch {
                             span,
                         );
                     }
+                    crate::writerproof::account_baseline(span as u64, 0);
                 }
                 for baselined in &self.baselined[first..=last] {
-                    baselined.store(1, Ordering::Release);
+                    baselined.store(FULL, Ordering::Release);
                 }
             }
             index += 1;
+        }
+    }
+
+    fn seed_ranges(&self, page: usize, ranges: &[(u64, u64)], mappings: &[Mapping]) {
+        self.baseline.commit_page(page);
+        let page_size = platform::page_size();
+        let page_start = page as u64 * page_size;
+        let page_end = (page_start + page_size).min(self.size);
+        let mut copied = false;
+        for &(start, end) in ranges {
+            let start = start.max(page_start);
+            let end = end.min(page_end);
+            if end <= start {
+                continue;
+            }
+            for (first, last, real) in self.real_spans(start, end, mappings) {
+                let length = usize::try_from(last - first).unwrap_or(0);
+                let offset = usize::try_from(first).unwrap_or(0);
+                if length == 0 {
+                    continue;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        real as *const u8,
+                        self.baseline.ops().add(offset),
+                        length,
+                    );
+                }
+                crate::writerproof::account_baseline(length as u64, 0);
+                copied = true;
+            }
+        }
+        if copied {
+            self.baselined[page].store(PARTIAL, Ordering::Release);
         }
     }
 
@@ -150,17 +190,25 @@ impl Watch {
                 );
             }
         }
-        let (_, full) = coverage_mappings(start, end, mappings);
-        let proven = crate::writerproof::verdict(self.memory, start, end).fast();
-        if !proven || !full {
-            self.seed_page(page, mappings);
-        } else {
+        let plan = crate::writerproof::plan(self.memory, start, end);
+        if plan.proven && plan.ranges.is_empty() {
+            if self.baseline_seeded(page) {
+                self.baseline.release_pages(&[page]);
+            }
             self.baselined[page].store(0, Ordering::Release);
+        } else if plan.cached && !plan.ranges.is_empty() {
+            self.seed_ranges(page, &plan.ranges, mappings);
+        } else {
+            self.seed_page(page, mappings);
         }
     }
 
     fn baseline_seeded(&self, page: usize) -> bool {
         self.baselined[page].load(Ordering::Acquire) != 0
+    }
+
+    fn baseline_full(&self, page: usize) -> bool {
+        self.baselined[page].load(Ordering::Acquire) == FULL
     }
 
     fn queue_dirty(&self, page: usize) {
@@ -353,6 +401,15 @@ pub fn map(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(Mapping { offset, size, real });
+    let page_size = platform::page_size();
+    let first_page = offset / page_size;
+    let last_page = (offset.saturating_add(size).saturating_sub(1) / page_size)
+        .min(watch.states.len().saturating_sub(1) as u64);
+    for page in first_page..=last_page {
+        if let Some(baselined) = watch.baselined.get(page as usize) {
+            baselined.store(0, Ordering::Release);
+        }
+    }
     let base = watch.shadow.app() as usize;
     Some(base.wrapping_add(usize::try_from(offset).ok()?))
 }
@@ -397,10 +454,47 @@ pub(crate) fn seed_pages_locked(memory: ObjectId, start: u64, end: u64) {
     let first_page = usize::try_from(start / page_size).unwrap_or(0);
     let last_page = usize::try_from(end.saturating_sub(1) / page_size).unwrap_or(usize::MAX);
     for page in first_page..=last_page.min(watch.states.len().saturating_sub(1)) {
-        if watch.baseline_seeded(page) {
+        if watch.baseline_full(page) {
             continue;
         }
         watch.seed_page(page, &mappings);
+    }
+}
+
+pub(crate) fn seed_write_ranges_locked(memory: ObjectId, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let Some(watch) = find(memory) else {
+        return;
+    };
+    if !crate::writerproof::cached(memory) {
+        seed_pages_locked(memory, start, end);
+        return;
+    }
+    let mappings = watch
+        .mappings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let page_size = platform::page_size();
+    let first_page = usize::try_from(start / page_size).unwrap_or(0);
+    let last_page = usize::try_from(end.saturating_sub(1) / page_size).unwrap_or(usize::MAX);
+    for page in first_page..=last_page.min(watch.states.len().saturating_sub(1)) {
+        let page_start = page as u64 * page_size;
+        let page_end = (page_start + page_size).min(watch.size);
+        let clip_start = start.max(page_start);
+        let clip_end = end.min(page_end);
+        if clip_end <= clip_start {
+            continue;
+        }
+        match watch.states[page].load(Ordering::Acquire) {
+            OPEN => watch.seed_ranges(page, &[(clip_start, clip_end)], &mappings),
+            SCANNING | DIRTY => {
+                watch.baselined[page].store(0, Ordering::Release);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -527,80 +621,14 @@ fn collect_diff(
     }
 }
 
-fn coverage_mappings(start: u64, end: u64, mappings: &[Mapping]) -> (bool, bool) {
-    let mut spans: Vec<(u64, u64)> = mappings
-        .iter()
-        .filter_map(|mapping| {
-            let first = start.max(mapping.offset);
-            let last = end.min(mapping.end());
-            (last > first).then_some((first, last))
-        })
-        .collect();
-    spans.sort_unstable();
-    let mut covered = false;
-    let mut full = true;
-    let mut cursor = start;
-    for (first, last) in spans {
-        if first > cursor {
-            full = false;
-        }
-        covered = true;
-        cursor = cursor.max(last);
-    }
-    if cursor < end {
-        full = false;
-    }
-    (covered, full && covered)
-}
-
-fn merged_coverage(mappings: &[Mapping]) -> Vec<(u64, u64)> {
-    let mut spans: Vec<(u64, u64)> = mappings
-        .iter()
-        .map(|mapping| (mapping.offset, mapping.end()))
-        .filter(|(first, last)| last > first)
-        .collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-    for (first, last) in spans {
-        match merged.last_mut() {
-            Some((_, tail)) if first <= *tail => *tail = (*tail).max(last),
-            _ => merged.push((first, last)),
-        }
-    }
-    merged
-}
-
-fn coverage_spans(start: u64, end: u64, spans: &[(u64, u64)]) -> (bool, bool) {
-    let first = spans.partition_point(|(_, last)| *last <= start);
-    let mut covered = false;
-    let mut full = true;
-    let mut cursor = start;
-    for &(span_start, span_end) in &spans[first..] {
-        if span_start >= end {
-            break;
-        }
-        if span_start > cursor {
-            full = false;
-        }
-        covered = true;
-        cursor = cursor.max(span_end);
-    }
-    if cursor < end {
-        full = false;
-    }
-    (covered, full && covered)
-}
+type ClaimedPage = (usize, Vec<(u64, u64)>, Vec<u8>);
 
 struct PageScan {
     page: usize,
     segments: Vec<(u64, Vec<u8>)>,
 }
 
-fn snapshot_range(
-    claimed: &[(usize, bool, Vec<u8>)],
-    start: u64,
-    length: usize,
-) -> Option<Vec<u8>> {
+fn snapshot_range(claimed: &[ClaimedPage], start: u64, length: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(length);
     let mut position = start;
     let end = start.checked_add(length as u64)?;
@@ -627,7 +655,7 @@ fn scan_page(
     watch: &Watch,
     mappings: &[Mapping],
     page: usize,
-    fast: bool,
+    slow: &[(u64, u64)],
     snapshot: &[u8],
 ) -> Option<PageScan> {
     let start = page as u64 * platform::page_size();
@@ -636,29 +664,11 @@ fn scan_page(
     if length == 0 {
         return None;
     }
-    crate::writerproof::account_page(fast, length as u64);
-    let mut segments = Vec::new();
-    if fast {
-        let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
-        for (first, last, real) in watch.real_spans(start, end, mappings) {
-            if last <= first {
-                continue;
-            }
-            let lower = usize::try_from(first - start).unwrap_or(0);
-            let upper = usize::try_from(last - start).unwrap_or(0);
-            let reference = unsafe { std::slice::from_raw_parts(real as *const u8, upper - lower) };
-            let slice = &snapshot[lower..upper];
-            let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-            collect_diff(slice, reference, first, 64, &mut spans);
-            for (base, first, last) in spans {
-                pieces.push((base, slice[first..last].to_vec()));
-            }
-        }
-        pieces.sort_unstable_by_key(|(base, _)| *base);
-        pieces.dedup();
-        segments.append(&mut pieces);
+    crate::writerproof::account_page(slow.is_empty(), length as u64);
+    let baseline = if slow.is_empty() {
+        None
     } else {
-        let baseline = unsafe {
+        Some(unsafe {
             std::slice::from_raw_parts(
                 watch
                     .baseline
@@ -666,14 +676,71 @@ fn scan_page(
                     .add(page * platform::page_size() as usize),
                 length,
             )
-        };
-        let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-        collect_diff(snapshot, baseline, start, 0, &mut spans);
-        for (base, first, last) in spans {
-            segments.push((base, snapshot[first..last].to_vec()));
+        })
+    };
+    let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (first, last, real) in watch.real_spans(start, end, mappings) {
+        if last <= first {
+            continue;
+        }
+        let lower = usize::try_from(first - start).unwrap_or(0);
+        let upper = usize::try_from(last - start).unwrap_or(0);
+        let slice = &snapshot[lower..upper];
+        let reference = unsafe { std::slice::from_raw_parts(real as *const u8, upper - lower) };
+        let mut cursor = first;
+        let mut index = slow.partition_point(|(_, range_end)| *range_end <= first);
+        while index < slow.len() && slow[index].0 < last {
+            let (range_start, range_end) = slow[index];
+            let fast_end = range_start.max(cursor).min(last);
+            if cursor < fast_end {
+                collect_fast(slice, reference, first, cursor, fast_end, &mut pieces);
+            }
+            let slow_first = range_start.max(cursor);
+            let slow_last = range_end.min(last);
+            if slow_first < slow_last {
+                let baseline = baseline.expect("slow watch page carries a baseline");
+                let baseline_first = usize::try_from(slow_first - start).unwrap_or(0);
+                let baseline_last = usize::try_from(slow_last - start).unwrap_or(0);
+                let shadow = &snapshot[baseline_first..baseline_last];
+                let reference = &baseline[baseline_first..baseline_last];
+                let mut spans = Vec::new();
+                collect_diff(shadow, reference, slow_first, 0, &mut spans);
+                for (base, first, last) in spans {
+                    pieces.push((base, shadow[first..last].to_vec()));
+                }
+            }
+            cursor = cursor.max(slow_last);
+            index += 1;
+        }
+        if cursor < last {
+            collect_fast(slice, reference, first, cursor, last, &mut pieces);
         }
     }
-    Some(PageScan { page, segments })
+    pieces.sort_unstable_by_key(|(base, _)| *base);
+    pieces.dedup();
+    Some(PageScan {
+        page,
+        segments: pieces,
+    })
+}
+
+fn collect_fast(
+    slice: &[u8],
+    reference: &[u8],
+    first: u64,
+    from: u64,
+    to: u64,
+    pieces: &mut Vec<(u64, Vec<u8>)>,
+) {
+    let lower = usize::try_from(from - first).unwrap_or(0);
+    let upper = usize::try_from(to - first).unwrap_or(0);
+    let shadow = &slice[lower..upper];
+    let reference = &reference[lower..upper];
+    let mut spans = Vec::new();
+    collect_diff(shadow, reference, from, 64, &mut spans);
+    for (base, start, end) in spans {
+        pieces.push((base, shadow[start..end].to_vec()));
+    }
 }
 
 fn store_baseline(watch: &Watch, start: u64, bytes: &[u8]) {
@@ -718,9 +785,8 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     );
     candidates.sort_unstable();
     candidates.dedup();
-    let mut claimed: Vec<(usize, bool, Vec<u8>)>;
+    let mut claimed: Vec<ClaimedPage>;
     let mappings: Vec<Mapping>;
-    let mapped: Vec<(u64, u64)>;
     {
         let _critical = fault_critical();
         mappings = watch
@@ -728,7 +794,6 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        mapped = merged_coverage(&mappings);
         let seal: Vec<usize> = candidates
             .iter()
             .copied()
@@ -773,13 +838,20 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 unstable.push(page);
                 continue;
             }
-            let (covered, full) = coverage_spans(start, end, &mapped);
-            let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
-            let fast = proven && full && covered;
-            if !fast && !watch.baseline_seeded(page) {
-                seed_pages.push(page);
+            let plan = crate::writerproof::plan(watch.memory, start, end);
+            let slow = if !plan.cached || (plan.ranges.is_empty() && !plan.proven) {
+                vec![(start, end)]
+            } else {
+                plan.ranges
+            };
+            if !slow.is_empty() && !watch.baseline_seeded(page) {
+                if slow.len() == 1 && slow[0] == (start, end) {
+                    seed_pages.push(page);
+                } else {
+                    watch.seed_ranges(page, &slow, &mappings);
+                }
             }
-            claimed_pages.push((page, fast, first));
+            claimed_pages.push((page, slow, first));
         }
         watch.baseline.commit_pages(&seed_pages);
         watch.seed_pages(&seed_pages, &mappings);
@@ -804,8 +876,8 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 handles.push(scope.spawn(move || {
                     chunk
                         .iter()
-                        .filter_map(|(page, fast, snapshot)| {
-                            scan_page(watch, mappings, *page, *fast, snapshot)
+                        .filter_map(|(page, slow, snapshot)| {
+                            scan_page(watch, mappings, *page, slow, snapshot)
                         })
                         .collect::<Vec<PageScan>>()
                 }));
@@ -822,9 +894,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     } else {
         claimed
             .iter()
-            .filter_map(|(page, fast, snapshot)| {
-                scan_page(watch, &mappings, *page, *fast, snapshot)
-            })
+            .filter_map(|(page, slow, snapshot)| scan_page(watch, &mappings, *page, slow, snapshot))
             .collect()
     };
     scans.sort_unstable_by_key(|scan| scan.page);
@@ -934,6 +1004,9 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         }
         watch.shadow.discard_pages(&reprotect);
         watch.baseline.release_pages(&release);
+        for page in release {
+            watch.baselined[page].store(0, Ordering::Release);
+        }
     }
     if !written.is_empty()
         && let Some(domain) = crate::coherence::memory_domain(watch.memory)
@@ -1008,8 +1081,8 @@ mod tests {
     fn snapshot_range_reads_across_page_boundaries() {
         let page = platform::page_size() as usize;
         let claimed = vec![
-            (0usize, false, vec![0x11u8; page]),
-            (1usize, false, vec![0x22u8; page]),
+            (0usize, Vec::new(), vec![0x11u8; page]),
+            (1usize, Vec::new(), vec![0x22u8; page]),
         ];
         let bytes = snapshot_range(&claimed, (page - 4) as u64, 8).expect("snapshot range");
         assert_eq!(&bytes[..4], &[0x11; 4]);
@@ -1040,6 +1113,35 @@ mod tests {
     }
 
     #[test]
+    fn mixed_page_scan_uses_baseline_only_for_device_ranges() {
+        let memory = ObjectId::from_raw(0x7f00_1009);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        unsafe { std::ptr::write_bytes(shadow as *mut u8, 0xaa, 4096) };
+        let watch = find(memory).expect("watch");
+        let mappings = watch
+            .mappings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        {
+            let _critical = fault_critical();
+            watch.seed_ranges(0, &[(1000, 1016)], &mappings);
+        }
+        let snapshot = read_shadow(memory, 0, 4096).expect("snapshot");
+        let scan = scan_page(&watch, &mappings, 0, &[(1000, 1016)], &snapshot).expect("page scan");
+        let mut cursor = 0u64;
+        for (base, bytes) in &scan.segments {
+            assert_eq!(*base, cursor);
+            assert!(bytes.iter().all(|byte| *byte == 0xaa));
+            cursor = base.saturating_add(bytes.len() as u64);
+        }
+        assert_eq!(cursor, 4096);
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
+    }
+
+    #[test]
     fn device_writes_overlapping_host_pages_are_reported() {
         let memory = ObjectId::from_raw(0x7f00_1007);
         let mut real = real_allocation();
@@ -1056,35 +1158,6 @@ mod tests {
         );
         let _ = finish(memory);
         crate::writerproof::forget(memory);
-    }
-
-    #[test]
-    fn merged_coverage_handles_overlap_and_gaps() {
-        let mappings = vec![
-            Mapping {
-                offset: 0,
-                size: 10,
-                real: 0,
-            },
-            Mapping {
-                offset: 8,
-                size: 10,
-                real: 0,
-            },
-            Mapping {
-                offset: 30,
-                size: 10,
-                real: 0,
-            },
-        ];
-        let spans = merged_coverage(&mappings);
-        assert_eq!(spans, vec![(0, 18), (30, 40)]);
-        assert_eq!(coverage_spans(0, 18, &spans), (true, true));
-        assert_eq!(coverage_spans(0, 25, &spans), (true, false));
-        assert_eq!(coverage_spans(19, 30, &spans), (false, false));
-        assert_eq!(coverage_mappings(0, 18, &mappings), (true, true));
-        assert_eq!(coverage_mappings(0, 25, &mappings), (true, false));
-        assert_eq!(coverage_mappings(19, 30, &mappings), (false, false));
     }
 
     #[test]

@@ -4,16 +4,10 @@ use std::sync::{OnceLock, RwLock};
 
 use lampas_core::ObjectId;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Proven,
-    Unproven,
-}
-
-impl Verdict {
-    pub fn fast(self) -> bool {
-        self == Self::Proven
-    }
+pub struct MemoryPlan {
+    pub cached: bool,
+    pub proven: bool,
+    pub ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -70,13 +64,6 @@ impl Journal {
         entry.class.queried = true;
         cached.unwrap_or(false)
     }
-
-    fn unproven(&mut self, memory: ObjectId, start: u64, end: u64) -> bool {
-        let Some(entry) = self.memories.get_mut(&memory) else {
-            return false;
-        };
-        entry.poisoned || entry.writes.intersects(start, end)
-    }
 }
 
 fn journal() -> &'static RwLock<Journal> {
@@ -96,7 +83,7 @@ pub fn note_write(memory: ObjectId, start: u64, end: u64) {
     }
     let _critical = crate::watch::fault_critical();
     journal_write().entry(memory).writes.insert(start, end);
-    crate::watch::seed_pages_locked(memory, start, end);
+    crate::watch::seed_write_ranges_locked(memory, start, end);
 }
 
 pub fn poison(memory: ObjectId) {
@@ -176,18 +163,38 @@ pub fn device_write_overlaps(memory: ObjectId, start: u64, end: u64) -> Vec<(u64
         .collect()
 }
 
-pub fn verdict(memory: ObjectId, start: u64, end: u64) -> Verdict {
-    if disabled() {
-        return Verdict::Unproven;
-    }
+pub fn cached(memory: ObjectId) -> bool {
+    journal_write().class_is_cached(memory)
+}
+
+pub fn plan(memory: ObjectId, start: u64, end: u64) -> MemoryPlan {
     let mut journal = journal_write();
-    if journal.unproven(memory, start, end) {
-        return Verdict::Unproven;
+    let cached = journal.class_is_cached(memory);
+    let Some(entry) = journal.memories.get_mut(&memory) else {
+        return MemoryPlan {
+            cached,
+            proven: cached && !disabled(),
+            ranges: Vec::new(),
+        };
+    };
+    let poisoned = entry.poisoned;
+    let intersects = entry.writes.intersects(start, end);
+    let ranges = if poisoned {
+        vec![(start, end)]
+    } else {
+        entry
+            .writes
+            .map
+            .clipped(start, end.saturating_sub(start))
+            .into_iter()
+            .map(|(offset, size)| (offset, offset.saturating_add(size)))
+            .collect()
+    };
+    MemoryPlan {
+        cached,
+        proven: !disabled() && cached && !poisoned && !intersects,
+        ranges,
     }
-    if !journal.class_is_cached(memory) {
-        return Verdict::Unproven;
-    }
-    Verdict::Proven
 }
 
 pub fn forget(memory: ObjectId) {
@@ -207,6 +214,8 @@ pub struct ScanStats {
     pub slow_pages: AtomicU64,
     pub fast_bytes: AtomicU64,
     pub slow_bytes: AtomicU64,
+    pub baseline_copy: AtomicU64,
+    pub baseline_zero: AtomicU64,
     pub scans: AtomicU64,
     pub nanos: AtomicU64,
 }
@@ -232,6 +241,8 @@ fn stats_reset() {
     stats.slow_pages.store(0, Ordering::Relaxed);
     stats.fast_bytes.store(0, Ordering::Relaxed);
     stats.slow_bytes.store(0, Ordering::Relaxed);
+    stats.baseline_copy.store(0, Ordering::Relaxed);
+    stats.baseline_zero.store(0, Ordering::Relaxed);
     stats.scans.store(0, Ordering::Relaxed);
     stats.nanos.store(0, Ordering::Relaxed);
 }
@@ -258,6 +269,12 @@ pub fn account_scan_nanos(elapsed: std::time::Duration) {
     );
 }
 
+pub fn account_baseline(copy: u64, zero: u64) {
+    let stats = stats();
+    stats.baseline_copy.fetch_add(copy, Ordering::Relaxed);
+    stats.baseline_zero.fetch_add(zero, Ordering::Relaxed);
+}
+
 pub fn totals() -> ScanTotals {
     let stats = stats();
     ScanTotals {
@@ -277,6 +294,8 @@ pub fn report() -> String {
     let slow_pages = stats.slow_pages.load(Ordering::Relaxed);
     let fast_bytes = stats.fast_bytes.load(Ordering::Relaxed);
     let slow_bytes = stats.slow_bytes.load(Ordering::Relaxed);
+    let baseline_copy = stats.baseline_copy.load(Ordering::Relaxed);
+    let baseline_zero = stats.baseline_zero.load(Ordering::Relaxed);
     let nanos = stats.nanos.load(Ordering::Relaxed);
     let total = fast_pages + slow_pages;
     let rate = if total == 0 {
@@ -285,7 +304,7 @@ pub fn report() -> String {
         fast_pages as f64 * 100.0 / total as f64
     };
     format!(
-        "writer proof: {scans} scans, {fast_pages} fast pages ({rate:.1}%) vs {slow_pages} slow pages, fast bytes {fast_bytes}, slow bytes {slow_bytes}, scan nanos {nanos}"
+        "writer proof: {scans} scans, {fast_pages} fast pages ({rate:.1}%) vs {slow_pages} slow pages, fast bytes {fast_bytes}, slow bytes {slow_bytes}, baseline copy {baseline_copy}, baseline zero {baseline_zero}, scan nanos {nanos}"
     )
 }
 
@@ -331,12 +350,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_reports_written_ranges_and_poisoning() {
+        let memory = ObjectId::from_raw(0x7f00_2001);
+        note_write(memory, 16, 32);
+        let report = plan(memory, 0, 4096);
+        assert_eq!(report.ranges, vec![(16, 32)]);
+        assert!(!report.proven);
+        poison(memory);
+        let report = plan(memory, 0, 4096);
+        assert_eq!(report.ranges, vec![(0, 4096)]);
+        assert!(!report.proven);
+        forget(memory);
+    }
+
+    #[test]
     fn totals_track_accounted_pages_and_time() {
         let before = totals();
         account_page(true, 4096);
         account_page(false, 8192);
         account_scan();
         account_scan_nanos(std::time::Duration::from_nanos(7));
+        account_baseline(16, 32);
         let after = totals();
         assert!(after.fast_pages > before.fast_pages);
         assert!(after.slow_pages > before.slow_pages);
