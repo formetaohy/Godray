@@ -97,15 +97,21 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
                         })
                         .min_by_key(|candidate| (candidate.value, candidate.operation))
                 } else {
-                    candidates
-                        .iter()
-                        .filter(|candidate| candidate.operation < index)
-                        .filter(|candidate| {
-                            !consumed
+                    let available = candidates.iter().filter(|candidate| {
+                        candidate.operation != index
+                            && !consumed
                                 .get(&wait.semaphore)
                                 .is_some_and(|used| used.contains(&candidate.operation))
-                        })
+                    });
+                    available
+                        .clone()
+                        .filter(|candidate| candidate.operation < index)
                         .min_by_key(|candidate| candidate.operation)
+                        .or_else(|| {
+                            available
+                                .filter(|candidate| candidate.operation > index)
+                                .min_by_key(|candidate| candidate.operation)
+                        })
                 }
             });
             match producer {
@@ -175,4 +181,83 @@ fn topological(dependencies: &[Vec<usize>]) -> Result<Vec<usize>, Error> {
         return Err(Error::SubmissionCycle);
     }
     Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_core::GraphicsApi;
+    use lampas_model::vulkan::{Object, Semaphore, SubmissionKind};
+
+    fn semaphore_object(capture: &mut Capture, id: ObjectId, timeline: bool) {
+        capture.objects.insert(
+            id,
+            Some(0),
+            "semaphore".to_owned(),
+            Object::Semaphore(Semaphore {
+                timeline,
+                initial_value: 0,
+            }),
+        );
+    }
+
+    fn signal(semaphore: ObjectId, value: u64) -> SemaphoreSignal {
+        SemaphoreSignal {
+            semaphore,
+            value,
+            stage_mask: 0,
+        }
+    }
+
+    fn submission(
+        sequence: u64,
+        queue: u32,
+        waits: Vec<SemaphoreSignal>,
+        signals: Vec<SemaphoreSignal>,
+    ) -> Submission {
+        Submission {
+            sequence,
+            queue,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: Vec::new(),
+            waits,
+            signals,
+            fence: ObjectId::NONE,
+        }
+    }
+
+    #[test]
+    fn cross_queue_wait_orders_the_earlier_sequence() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(31);
+        semaphore_object(&mut capture, semaphore, false);
+        let consumer = submission(1, 1, vec![signal(semaphore, 0)], Vec::new());
+        let producer = submission(2, 0, Vec::new(), vec![signal(semaphore, 0)]);
+        let operations = [Operation::Submit(&consumer), Operation::Submit(&producer)];
+        let plan = plan(&capture, 0, &operations).unwrap();
+        assert_eq!(plan.order, vec![1, 0]);
+        assert_eq!(plan.waits[0].len(), 1);
+    }
+
+    #[test]
+    fn binary_semaphore_is_consumed_once_and_the_rest_is_external() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(32);
+        semaphore_object(&mut capture, semaphore, false);
+        let producer = submission(1, 0, Vec::new(), vec![signal(semaphore, 0)]);
+        let first = submission(2, 1, vec![signal(semaphore, 0)], Vec::new());
+        let second = submission(3, 2, vec![signal(semaphore, 0)], Vec::new());
+        let operations = [
+            Operation::Submit(&producer),
+            Operation::Submit(&first),
+            Operation::Submit(&second),
+        ];
+        let plan = plan(&capture, 0, &operations).unwrap();
+        assert_eq!(plan.waits[1].len(), 1);
+        assert!(plan.waits[2].is_empty());
+        assert_eq!(plan.external[2].len(), 1);
+        assert_eq!(plan.external[2][0].1, ExternalSource::SignaledBeforeFrame);
+    }
 }
