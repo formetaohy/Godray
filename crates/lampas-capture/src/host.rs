@@ -17,6 +17,64 @@ pub const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
 pub const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
 pub use lampas_format::CAPTURE_MAX_BYTES_ENV;
 
+pub const CAPTURE_FAILURE_SUFFIX: &str = ".failure";
+
+pub fn failure_path(destination: &Path) -> PathBuf {
+    let mut path = destination.as_os_str().to_owned();
+    path.push(CAPTURE_FAILURE_SUFFIX);
+    PathBuf::from(path)
+}
+
+fn failure_temporary(destination: &Path) -> PathBuf {
+    let mut path = failure_path(destination).into_os_string();
+    path.push(".part");
+    PathBuf::from(path)
+}
+
+pub fn publish_failure(destination: &Path, message: &str) -> Result<(), Error> {
+    let path = failure_path(destination);
+    let temporary = failure_temporary(destination);
+    std::fs::write(&temporary, message)?;
+    match std::fs::rename(&temporary, &path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&path);
+            match std::fs::rename(&temporary, &path) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Err(error.into())
+                }
+            }
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error.into())
+        }
+    }
+}
+
+pub fn read_failure(destination: &Path) -> Result<Option<String>, Error> {
+    let path = failure_path(destination);
+    match std::fs::read_to_string(&path) {
+        Ok(message) => {
+            let message = message.trim_end();
+            if message.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(message.to_owned()))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn clear_failure(destination: &Path) {
+    let _ = std::fs::remove_file(failure_path(destination));
+    let _ = std::fs::remove_file(failure_temporary(destination));
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("io failure: {0}")]

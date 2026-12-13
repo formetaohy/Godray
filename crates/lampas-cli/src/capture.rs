@@ -43,6 +43,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         last_frame,
         args.max_output_bytes,
     )?;
+    lampas_capture::clear_failure(&output);
 
     let mut command = Command::new(&executable);
     command.args(program.1);
@@ -61,6 +62,17 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     let mut timed_out = false;
     let mut tail: Option<TailCursor> = None;
     let status = loop {
+        if let Some(message) = lampas_capture::read_failure(&output)? {
+            let _ = child.kill();
+            child.wait()?;
+            drop(layer_directory);
+            lampas_capture::clear_failure(&output);
+            remove_spool_files(&output);
+            return Err(Error::CaptureFailed {
+                path: output,
+                message,
+            });
+        }
         if args.exit_after_capture {
             if tail.is_none() {
                 tail = TailCursor::open(&output).ok();
@@ -88,7 +100,15 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(layer_directory);
+    let failure = lampas_capture::read_failure(&output)?;
+    lampas_capture::clear_failure(&output);
     remove_spool_files(&output);
+    if let Some(message) = failure {
+        return Err(Error::CaptureFailed {
+            path: output,
+            message,
+        });
+    }
     if killed && timed_out {
         eprintln!("w timeout");
     }

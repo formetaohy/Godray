@@ -52,6 +52,8 @@ pub enum Error {
         exit_code: Option<i32>,
         frames: String,
     },
+    #[error("capture {path} failed: {message}")]
+    CaptureFailed { path: PathBuf, message: String },
     #[error("resource {0} has no {1} content")]
     MissingContent(u32, lampas_model::vulkan::ContentStage),
     #[error("resource {0} content is incomplete")]
