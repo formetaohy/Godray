@@ -15,7 +15,8 @@ use crate::stream::{
     MAX_RECORD_BYTES, Record, StreamStats,
 };
 
-const SPOOL_THRESHOLD_BYTES: usize = 4 << 20;
+const SPOOL_PART_BYTES: usize = 4 << 20;
+const SPOOL_THRESHOLD_BYTES: usize = SPOOL_PART_BYTES;
 const COPY_BLOCK_BYTES: usize = 1 << 20;
 const PARALLEL_THRESHOLD_BYTES: usize = 4 << 20;
 const STREAM_BATCH_BYTES: usize = 64 << 20;
@@ -546,34 +547,19 @@ impl ChunkSpool {
             return Ok(());
         }
         self.ensure_healthy()?;
-        let len = self.open.len() as u64;
-        self.charge(len)?;
-        let path = self.target.reserve();
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
+        let open = std::mem::take(&mut self.open);
+        match self.spill_bytes(&open) {
+            Ok(()) => Ok(()),
             Err(error) => {
-                self.refund(len);
-                return Err(self.fault(error.into()));
+                self.open = open;
+                Err(error)
             }
-        };
-        if let Err(error) = file.write_all(&self.open) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            self.refund(len);
-            return Err(self.fault(error.into()));
         }
-        self.parts.push(Part::File {
-            path,
-            len: self.open.len() as u64,
-        });
-        self.open.clear();
-        Ok(())
     }
 
-    fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.ensure_healthy()?;
-        if self.open.is_empty() && bytes.len() >= SPOOL_THRESHOLD_BYTES {
-            let len = bytes.len() as u64;
+    fn spill_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        for block in bytes.chunks(SPOOL_PART_BYTES) {
+            let len = block.len() as u64;
             self.charge(len)?;
             let path = self.target.reserve();
             let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -583,17 +569,21 @@ impl ChunkSpool {
                     return Err(self.fault(error.into()));
                 }
             };
-            if let Err(error) = file.write_all(bytes) {
+            if let Err(error) = file.write_all(block) {
                 drop(file);
                 let _ = std::fs::remove_file(&path);
                 self.refund(len);
                 return Err(self.fault(error.into()));
             }
-            self.parts.push(Part::File {
-                path,
-                len: bytes.len() as u64,
-            });
-            return Ok(());
+            self.parts.push(Part::File { path, len });
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if self.open.is_empty() && bytes.len() >= SPOOL_THRESHOLD_BYTES {
+            return self.spill_bytes(bytes);
         }
         let original = self.open.len();
         self.open.extend_from_slice(bytes);
