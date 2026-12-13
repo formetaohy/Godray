@@ -125,28 +125,69 @@ fn push_uncovered(
     });
 }
 
-fn overlap_warning(overlapping: &[(ObjectId, u64, u64)]) -> String {
-    let unique: std::collections::BTreeSet<(ObjectId, u64, u64)> =
-        overlapping.iter().copied().collect();
+fn overlap_warning(overlapping: &[(ObjectId, u64, u64, bool)]) -> String {
+    let mut unique: std::collections::BTreeMap<(ObjectId, u64, u64), bool> =
+        std::collections::BTreeMap::new();
+    for (memory, first, last, fresh) in overlapping {
+        *unique.entry((*memory, *first, *last)).or_insert(false) |= *fresh;
+    }
     let mut message = String::from("host writes overlapped device-written ranges");
-    for (index, (memory, first, last)) in unique.iter().take(8).enumerate() {
+    for (index, ((memory, first, last), fresh)) in unique.iter().take(8).enumerate() {
         message.push_str(if index == 0 { ": " } else { ", " });
-        message.push_str(&format!("#{}@{}..{}", memory.raw(), first, last));
+        message.push_str(&format!(
+            "#{}@{}..{} (final writer {})",
+            memory.raw(),
+            first,
+            last,
+            if *fresh { "device" } else { "host" }
+        ));
     }
     if unique.len() > 8 {
         message.push_str(&format!(" (+{} more)", unique.len() - 8));
     }
-    message.push_str("; replay ordering decides those bytes");
     message
 }
 
 impl Layer {
+    pub fn audit_upcoming_device_overlaps(&mut self) {
+        let host = tables().host_write_ranges_read();
+        let mut ranges = Vec::new();
+        for memory in crate::writerproof::memories() {
+            for (start, end) in host.of(memory) {
+                if crate::writerproof::fresh_intersects(memory, start, end) {
+                    ranges.push((memory, start, end));
+                }
+            }
+        }
+        drop(host);
+        if ranges.is_empty() {
+            return;
+        }
+        let mut message = String::from(
+            "host writes will be overwritten by device writes in this submission (final writer device)",
+        );
+        for (index, (memory, start, end)) in ranges.iter().take(8).enumerate() {
+            message.push_str(if index == 0 { ": " } else { ", " });
+            message.push_str(&format!("#{}@{}..{}", memory.raw(), start, end));
+        }
+        if ranges.len() > 8 {
+            message.push_str(&format!(" (+{} more)", ranges.len() - 8));
+        }
+        self.warning(message);
+    }
+
     pub fn scan_watches(&mut self) {
+        let generation = crate::writerproof::generation();
         let sweep = crate::watch::scan();
-        self.commit_sweep(sweep);
+        self.commit_sweep_at(sweep, generation);
     }
 
     pub fn commit_sweep(&mut self, sweep: crate::watch::Sweep) {
+        let generation = crate::writerproof::generation();
+        self.commit_sweep_at(sweep, generation);
+    }
+
+    fn commit_sweep_at(&mut self, sweep: crate::watch::Sweep, generation: u64) {
         let mut hits: std::collections::BTreeMap<ObjectId, Vec<(u64, u64)>> =
             std::collections::BTreeMap::new();
         for (memory, start, bytes) in sweep.writes() {
@@ -216,6 +257,7 @@ impl Layer {
         if !sweep.overlapping.is_empty() {
             self.warning(overlap_warning(&sweep.overlapping));
         }
+        crate::writerproof::settle_fresh(generation);
     }
 }
 
@@ -231,21 +273,21 @@ mod tests {
     #[test]
     fn overlap_warning_lists_exact_ranges_and_caps() {
         let memory = ObjectId::from_raw(7);
-        let message = overlap_warning(&[(memory, 16, 32), (memory, 64, 96)]);
+        let message = overlap_warning(&[(memory, 16, 32, true), (memory, 64, 96, false)]);
         assert_eq!(
             message,
-            "host writes overlapped device-written ranges: #7@16..32, #7@64..96; replay ordering decides those bytes"
+            "host writes overlapped device-written ranges: #7@16..32 (final writer device), #7@64..96 (final writer host)"
         );
-        let message = overlap_warning(&[(memory, 0, 8), (memory, 0, 8)]);
+        let message = overlap_warning(&[(memory, 0, 8, false), (memory, 0, 8, true)]);
         assert_eq!(
             message,
-            "host writes overlapped device-written ranges: #7@0..8; replay ordering decides those bytes"
+            "host writes overlapped device-written ranges: #7@0..8 (final writer device)"
         );
-        let many: Vec<(ObjectId, u64, u64)> = (0..10)
-            .map(|index| (memory, index * 16, index * 16 + 8))
+        let many: Vec<(ObjectId, u64, u64, bool)> = (0..10)
+            .map(|index| (memory, index * 16, index * 16 + 8, index % 2 == 0))
             .collect();
         let message = overlap_warning(&many);
-        assert!(message.ends_with("(+2 more); replay ordering decides those bytes"));
+        assert!(message.ends_with("(+2 more)"));
         assert_eq!(message.matches("#7@").count(), 8);
     }
 }

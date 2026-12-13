@@ -13,15 +13,25 @@ pub struct MemoryPlan {
 #[derive(Default)]
 struct MemoryWrites {
     map: crate::dirty::IntervalMap,
+    fresh: crate::dirty::IntervalMap,
 }
 
 impl MemoryWrites {
     fn insert(&mut self, start: u64, end: u64) {
         self.map.insert(start, end);
+        self.fresh.insert(start, end);
     }
 
     fn intersects(&self, start: u64, end: u64) -> bool {
         self.map.intersects(start, end)
+    }
+
+    fn fresh_intersects(&self, start: u64, end: u64) -> bool {
+        self.fresh.intersects(start, end)
+    }
+
+    fn settle(&mut self) {
+        self.fresh.clear();
     }
 }
 
@@ -43,6 +53,7 @@ struct Journal {
     memories: BTreeMap<ObjectId, MemoryEntry>,
     suspects: BTreeSet<ObjectId>,
     shader_writes_seen: bool,
+    generation: u64,
 }
 
 impl Journal {
@@ -82,7 +93,11 @@ pub fn note_write(memory: ObjectId, start: u64, end: u64) {
         return;
     }
     let _critical = crate::watch::fault_critical();
-    journal_write().entry(memory).writes.insert(start, end);
+    {
+        let mut journal = journal_write();
+        journal.generation = journal.generation.wrapping_add(1);
+        journal.entry(memory).writes.insert(start, end);
+    }
     crate::watch::seed_write_ranges_locked(memory, start, end);
 }
 
@@ -91,8 +106,26 @@ pub fn poison(memory: ObjectId) {
         return;
     }
     let _critical = crate::watch::fault_critical();
-    journal_write().entry(memory).poisoned = true;
+    {
+        let mut journal = journal_write();
+        journal.generation = journal.generation.wrapping_add(1);
+        journal.entry(memory).poisoned = true;
+    }
     crate::watch::seed_pages_locked(memory, 0, u64::MAX);
+}
+
+pub fn generation() -> u64 {
+    journal_write().generation
+}
+
+pub fn settle_fresh(generation: u64) {
+    let mut journal = journal_write();
+    if journal.generation != generation {
+        return;
+    }
+    for entry in journal.memories.values_mut() {
+        entry.writes.settle();
+    }
 }
 
 pub fn note_bda_binding(memory: ObjectId) {
@@ -103,6 +136,7 @@ pub fn note_bda_binding(memory: ObjectId) {
     let poisoned = {
         let mut journal = journal_write();
         if journal.shader_writes_seen {
+            journal.generation = journal.generation.wrapping_add(1);
             journal.entry(memory).poisoned = true;
             true
         } else {
@@ -124,6 +158,9 @@ pub fn note_shader_writes() {
         }
         journal.shader_writes_seen = true;
         let suspects = std::mem::take(&mut journal.suspects);
+        if !suspects.is_empty() {
+            journal.generation = journal.generation.wrapping_add(1);
+        }
         for memory in &suspects {
             journal.entry(*memory).poisoned = true;
         }
@@ -146,20 +183,30 @@ pub fn poisoned(memory: ObjectId) -> bool {
         .is_some_and(|entry| entry.poisoned)
 }
 
-pub fn device_write_overlaps(memory: ObjectId, start: u64, end: u64) -> Vec<(u64, u64)> {
+pub fn fresh_intersects(memory: ObjectId, start: u64, end: u64) -> bool {
+    journal_write()
+        .memories
+        .get(&memory)
+        .is_some_and(|entry| entry.poisoned || entry.writes.fresh_intersects(start, end))
+}
+
+pub fn device_write_overlaps(memory: ObjectId, start: u64, end: u64) -> Vec<(u64, u64, bool)> {
     let mut journal = journal_write();
     let Some(entry) = journal.memories.get_mut(&memory) else {
         return Vec::new();
     };
     if entry.poisoned {
-        return vec![(start, end)];
+        return vec![(start, end, true)];
     }
     entry
         .writes
         .map
         .clipped(start, end.saturating_sub(start))
         .into_iter()
-        .map(|(offset, size)| (offset, offset.saturating_add(size)))
+        .map(|(offset, size)| {
+            let last = offset.saturating_add(size);
+            (offset, last, entry.writes.fresh_intersects(offset, last))
+        })
         .collect()
 }
 
@@ -360,6 +407,20 @@ mod tests {
         let report = plan(memory, 0, 4096);
         assert_eq!(report.ranges, vec![(0, 4096)]);
         assert!(!report.proven);
+        forget(memory);
+    }
+
+    #[test]
+    fn fresh_ranges_settle_only_for_their_scan_generation() {
+        let memory = ObjectId::from_raw(0x7f00_2002);
+        let captured = generation();
+        note_write(memory, 0, 16);
+        assert!(device_write_overlaps(memory, 0, 16)[0].2);
+        settle_fresh(captured);
+        assert!(device_write_overlaps(memory, 0, 16)[0].2);
+        let current = generation();
+        settle_fresh(current);
+        assert!(!device_write_overlaps(memory, 0, 16)[0].2);
         forget(memory);
     }
 

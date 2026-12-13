@@ -17,6 +17,11 @@ pub struct IntervalMap {
 }
 
 impl IntervalMap {
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+        self.whole = false;
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.whole && self.ranges.is_empty()
     }
