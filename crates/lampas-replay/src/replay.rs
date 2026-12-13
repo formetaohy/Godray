@@ -540,7 +540,7 @@ fn execute_core_with(
         write_mesh_patch(&mut scene, &federation, capture, frame, patch)?;
     }
     trace("apply descriptor heap writes");
-    crate::hostdescriptor::apply(&federation, capture, &scene)?;
+    crate::hostdescriptor::apply(&federation, capture, &scene, frame)?;
     trace("upload host image copies");
     let pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> = capture
         .frame_ops_for(frame)

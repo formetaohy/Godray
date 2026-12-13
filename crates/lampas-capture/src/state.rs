@@ -2492,13 +2492,6 @@ pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
     Some((id, resolved.1))
 }
 
-pub fn capture_before_range() -> bool {
-    let Some(request) = tables().request.as_ref() else {
-        return false;
-    };
-    layer().present_count < request.first_frame
-}
-
 pub fn memory_has_buffer_owner(memory: ObjectId) -> bool {
     let owners = tables()
         .memory_owners_read()

@@ -1000,10 +1000,16 @@ unsafe fn capture_resource_descriptors(
     descriptors: *const std::ffi::c_void,
 ) -> bool {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    if !state::capture_before_range() || resources.is_null() || descriptors.is_null() || count == 0
-    {
+    if !tables().capturing() || resources.is_null() || descriptors.is_null() || count == 0 {
         return false;
     }
+    let frame_index = {
+        let layer = crate::state::layer();
+        if layer.frame_open {
+            return false;
+        }
+        layer.frame_index
+    };
     let resources = unsafe {
         std::slice::from_raw_parts(
             resources as *const ResourceDescriptorInfoRaw,
@@ -1115,6 +1121,7 @@ unsafe fn capture_resource_descriptors(
     }
     tables().push_meta_record(Record::HostDescriptor(HostDescriptorWrite {
         sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        frame_index,
         resources: targets,
         ranges,
     }));

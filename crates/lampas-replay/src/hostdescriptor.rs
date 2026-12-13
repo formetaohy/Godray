@@ -13,13 +13,28 @@ const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 
-pub fn apply(federation: &Federation, capture: &Capture, scene: &Scene) -> Result<(), Error> {
-    let mut writes = capture.host_descriptor_writes.clone();
-    writes.sort_by_key(|write| write.sequence);
-    for write in writes {
-        apply_one(federation, capture, scene, &write)?;
+pub fn apply(
+    federation: &Federation,
+    capture: &Capture,
+    scene: &Scene,
+    frame: u32,
+) -> Result<(), Error> {
+    for write in writes_for_frame(&capture.host_descriptor_writes, frame) {
+        apply_one(federation, capture, scene, write)?;
     }
     Ok(())
+}
+
+fn writes_for_frame(
+    writes: &[lampas_model::vulkan::HostDescriptorWrite],
+    frame: u32,
+) -> Vec<&lampas_model::vulkan::HostDescriptorWrite> {
+    let mut selected: Vec<_> = writes
+        .iter()
+        .filter(|write| write.frame_index <= frame)
+        .collect();
+    selected.sort_by_key(|write| (write.frame_index, write.sequence));
+    selected
 }
 
 fn apply_one(
@@ -209,4 +224,32 @@ fn apply_one(
         unsafe { context.device.unmap_memory(memory) };
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_model::vulkan::HostDescriptorWrite;
+
+    fn write(sequence: u64, frame_index: u32) -> HostDescriptorWrite {
+        HostDescriptorWrite {
+            sequence,
+            frame_index,
+            resources: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn frame_selection_keeps_prior_and_current_writes_in_order() {
+        let writes = [write(3, 2), write(1, 1), write(2, 2), write(4, 3)];
+        let selected = writes_for_frame(&writes, 2);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|write| (write.frame_index, write.sequence))
+                .collect::<Vec<_>>(),
+            [(1, 1), (2, 2), (2, 3)]
+        );
+    }
 }

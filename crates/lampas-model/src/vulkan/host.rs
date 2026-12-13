@@ -452,6 +452,7 @@ impl HostDescriptorRange {
 #[derive(Clone, Debug)]
 pub struct HostDescriptorWrite {
     pub sequence: u64,
+    pub frame_index: u32,
     pub resources: Vec<ResourceDescriptor>,
     pub ranges: Vec<HostDescriptorRange>,
 }
@@ -459,6 +460,7 @@ pub struct HostDescriptorWrite {
 impl HostDescriptorWrite {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
+        writer.u32(self.frame_index);
         put_vec(writer, &self.resources, |writer, resource| {
             resource.encode(writer)
         })?;
@@ -469,6 +471,7 @@ impl HostDescriptorWrite {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             sequence: reader.u64()?,
+            frame_index: reader.u32()?,
             resources: get_vec(reader, ResourceDescriptor::decode)?,
             ranges: get_vec(reader, HostDescriptorRange::decode)?,
         })

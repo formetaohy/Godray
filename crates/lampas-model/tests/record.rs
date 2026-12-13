@@ -442,6 +442,7 @@ fn simple_records_carry_metadata_category() {
 fn host_descriptor_write_round_trips() {
     let record = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 9,
+        frame_index: 0,
         resources: vec![ResourceDescriptor::Buffer {
             buffer: ObjectId::from_raw(7),
             offset: 16,
@@ -458,6 +459,7 @@ fn host_descriptor_write_round_trips() {
     match round_trip(&record) {
         Record::HostDescriptor(write) => {
             assert_eq!(write.sequence, 9);
+            assert_eq!(write.frame_index, 0);
             assert_eq!(write.resources.len(), 1);
             match &write.resources[0] {
                 ResourceDescriptor::Buffer {
@@ -487,6 +489,7 @@ fn host_descriptor_write_round_trips() {
 fn host_descriptor_image_round_trips() {
     let record = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 10,
+        frame_index: 2,
         resources: vec![ResourceDescriptor::Image {
             image: ObjectId::from_raw(11),
             descriptor_type: 2,
@@ -522,6 +525,7 @@ fn host_descriptor_image_round_trips() {
                 layout,
             } => {
                 assert_eq!(write.sequence, 10);
+                assert_eq!(write.frame_index, 2);
                 assert_eq!(*image, ObjectId::from_raw(11));
                 assert_eq!(*descriptor_type, 2);
                 assert_eq!(*flags, 1);
