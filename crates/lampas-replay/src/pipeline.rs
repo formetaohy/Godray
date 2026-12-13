@@ -4,8 +4,8 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
-    DescriptorSetLayout, GraphicsPipeline, Object, PipelineLayout, PipelineStage, StencilOpState,
-    pipeline_state,
+    Command, DescriptorSetLayout, GraphicsPipeline, Object, PipelineLayout, PipelineStage,
+    StencilOpState, pipeline_state,
 };
 
 use crate::context::{Context, c_string, raw_stage_flags};
@@ -136,12 +136,42 @@ pub struct PipelineInputs {
     pub ray_tracing: Vec<(ObjectId, lampas_model::vulkan::RayTracingPipeline)>,
 }
 
+fn include_libraries(capture: &Capture, used: &mut std::collections::BTreeSet<ObjectId>) {
+    let mut queue: Vec<ObjectId> = used.iter().copied().collect();
+    while let Some(id) = queue.pop() {
+        let libraries = match capture.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::GraphicsPipeline(pipeline)) => &pipeline.libraries,
+            Some(Object::RayTracingPipeline(pipeline)) => &pipeline.libraries,
+            _ => continue,
+        };
+        for library in libraries {
+            if used.insert(*library) {
+                queue.push(*library);
+            }
+        }
+    }
+}
+
 impl PipelineInputs {
-    pub fn collect(scene: &Scene, capture: &Capture) -> Option<Self> {
+    pub fn collect(scene: &Scene, capture: &Capture) -> Result<Option<Self>, Error> {
+        let mut bound = std::collections::BTreeSet::new();
+        for recording in capture.recordings.keys() {
+            let mut stream = capture.command_stream(*recording)?;
+            while let Some(command) = stream.next_command() {
+                let command = command?;
+                if let Command::BindPipeline { pipeline, .. } = &*command {
+                    bound.insert(*pipeline);
+                }
+            }
+        }
+        include_libraries(capture, &mut bound);
         let mut graphics = Vec::new();
         let mut compute = Vec::new();
         let mut ray_tracing = Vec::new();
         for entry in capture.objects.iter() {
+            if !bound.contains(&entry.id) {
+                continue;
+            }
             match &entry.object {
                 Object::GraphicsPipeline(pipeline) => {
                     graphics.push((entry.id, pipeline.as_ref().clone()))
@@ -154,9 +184,9 @@ impl PipelineInputs {
             }
         }
         if graphics.is_empty() && compute.is_empty() && ray_tracing.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
+        Ok(Some(Self {
             tables: PipelineTables {
                 shaders: scene
                     .shaders
@@ -177,7 +207,7 @@ impl PipelineInputs {
             graphics,
             compute,
             ray_tracing,
-        })
+        }))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1586,4 +1616,56 @@ fn stencil_state(state: &StencilOpState) -> vk::StencilOpState {
         .compare_mask(state.compare_mask)
         .write_mask(state.write_mask)
         .reference(state.reference)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_core::GraphicsApi;
+    use lampas_frame::Capture;
+    use lampas_model::vulkan::RayTracingPipeline;
+
+    fn ray_pipeline(libraries: Vec<ObjectId>) -> RayTracingPipeline {
+        RayTracingPipeline {
+            layout: ObjectId::NONE,
+            stages: Vec::new(),
+            groups: Vec::new(),
+            flags: 0,
+            max_recursion_depth: 1,
+            dynamic_states: Vec::new(),
+            libraries,
+        }
+    }
+
+    #[test]
+    fn bound_pipeline_libraries_are_included_transitively() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let root = ObjectId::from_raw(11);
+        let library = ObjectId::from_raw(12);
+        let nested = ObjectId::from_raw(13);
+        capture.objects.insert(
+            root,
+            Some(0),
+            "root".to_owned(),
+            Object::RayTracingPipeline(ray_pipeline(vec![library])),
+        );
+        capture.objects.insert(
+            library,
+            Some(0),
+            "library".to_owned(),
+            Object::RayTracingPipeline(ray_pipeline(vec![nested])),
+        );
+        capture.objects.insert(
+            nested,
+            Some(0),
+            "nested".to_owned(),
+            Object::RayTracingPipeline(ray_pipeline(Vec::new())),
+        );
+        let mut used = std::collections::BTreeSet::from([root]);
+        include_libraries(&capture, &mut used);
+        assert_eq!(
+            used,
+            std::collections::BTreeSet::from([root, library, nested])
+        );
+    }
 }

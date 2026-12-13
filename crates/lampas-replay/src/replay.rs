@@ -470,7 +470,7 @@ fn execute_core_with(
     let mut warnings = capture.warnings.clone();
     warnings.extend(federation.warnings.iter().cloned());
     let mut scene = Scene::create(&federation, capture, frame, &mut warnings)?;
-    let pipeline_inputs = crate::pipeline::PipelineInputs::collect(&scene, capture);
+    let pipeline_inputs = crate::pipeline::PipelineInputs::collect(&scene, capture)?;
     let mut compiling: Vec<(
         usize,
         std::thread::JoinHandle<Result<crate::pipeline::CompiledPipelines, Error>>,
