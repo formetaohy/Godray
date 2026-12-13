@@ -261,3 +261,102 @@ mod tests {
         assert_eq!(plan.external[2][0].1, ExternalSource::SignaledBeforeFrame);
     }
 }
+
+#[cfg(test)]
+mod extended_tests {
+    use super::*;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_frame::capture::FrameOp;
+    use lampas_model::vulkan::{Acquire, Object, Semaphore, SubmissionKind};
+
+    fn semaphore_object(capture: &mut Capture, id: ObjectId, timeline: bool) {
+        capture.objects.insert(
+            id,
+            Some(0),
+            "semaphore".to_owned(),
+            Object::Semaphore(Semaphore {
+                timeline,
+                initial_value: 0,
+            }),
+        );
+    }
+
+    fn signal(semaphore: ObjectId, value: u64) -> SemaphoreSignal {
+        SemaphoreSignal {
+            semaphore,
+            value,
+            stage_mask: 0,
+        }
+    }
+
+    fn submission(
+        sequence: u64,
+        queue: u32,
+        waits: Vec<SemaphoreSignal>,
+        signals: Vec<SemaphoreSignal>,
+    ) -> Submission {
+        Submission {
+            sequence,
+            queue,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: Vec::new(),
+            waits,
+            signals,
+            fence: ObjectId::NONE,
+        }
+    }
+
+    #[test]
+    fn timeline_wait_accepts_a_later_producer() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(41);
+        semaphore_object(&mut capture, semaphore, true);
+        let consumer = submission(1, 0, vec![signal(semaphore, 3)], Vec::new());
+        let producer = submission(2, 1, Vec::new(), vec![signal(semaphore, 5)]);
+        let operations = [Operation::Submit(&consumer), Operation::Submit(&producer)];
+        let plan = plan(&capture, 0, &operations).unwrap();
+        assert_eq!(plan.order, vec![1, 0]);
+        assert_eq!(plan.waits[0].len(), 1);
+        assert!(plan.external[0].is_empty());
+    }
+
+    #[test]
+    fn acquired_semaphore_wait_is_classified_as_acquired() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(42);
+        semaphore_object(&mut capture, semaphore, false);
+        capture.frame_ops.push(FrameOp::Acquire(Acquire {
+            sequence: 0,
+            queue: 0,
+            swapchain: ObjectId::NONE,
+            image: ObjectId::NONE,
+            image_index: 0,
+            semaphore: Some(semaphore),
+            device_group: false,
+            frame_index: 0,
+        }));
+        let consumer = submission(1, 0, vec![signal(semaphore, 0)], Vec::new());
+        let operations = [Operation::Submit(&consumer)];
+        let plan = plan(&capture, 0, &operations).unwrap();
+        assert_eq!(plan.external[0].len(), 1);
+        assert_eq!(plan.external[0][0].1, ExternalSource::Acquired);
+    }
+
+    #[test]
+    fn mutual_waits_form_a_submission_cycle() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let first = ObjectId::from_raw(43);
+        let second = ObjectId::from_raw(44);
+        semaphore_object(&mut capture, first, false);
+        semaphore_object(&mut capture, second, false);
+        let a = submission(1, 0, vec![signal(second, 0)], vec![signal(first, 0)]);
+        let b = submission(2, 1, vec![signal(first, 0)], vec![signal(second, 0)]);
+        let operations = [Operation::Submit(&a), Operation::Submit(&b)];
+        assert!(matches!(
+            plan(&capture, 0, &operations),
+            Err(Error::SubmissionCycle)
+        ));
+    }
+}
