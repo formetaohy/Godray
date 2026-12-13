@@ -167,7 +167,7 @@ impl JobState {
             }))
             .is_err()
         {
-            self.warn(format!(
+            crate::state::capture_fault(format!(
                 "content snapshot {sequence} assembly panicked and its content was dropped"
             ));
             lanes.shared.deposit(self.failure_resolved(sequence));
@@ -210,8 +210,8 @@ impl JobState {
             },
             Err(error) => {
                 crate::dedup::reset();
-                self.warn(format!(
-                    "content snapshot {sequence} could not be assembled because its spool merge failed: {error}"
+                crate::state::capture_fault(format!(
+                    "content snapshot {sequence} could not be assembled because its spool merge failed: {error}, so the captured content would be incomplete"
                 ));
                 self.failure_resolved(sequence)
             }
@@ -389,13 +389,13 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
     let segment = match outcome {
         Ok(Ok(segment)) => segment,
         Ok(Err(error)) => {
-            job.warn(format!(
-                "content item {index} of snapshot {sequence} could not be stored: {error}"
+            crate::state::capture_fault(format!(
+                "content item {index} of snapshot {sequence} could not be stored: {error}, so the captured content would be incomplete"
             ));
             None
         }
         Err(_) => {
-            job.warn(format!(
+            crate::state::capture_fault(format!(
                 "content item {index} of snapshot {sequence} could not be encoded because the compression worker panicked"
             ));
             None

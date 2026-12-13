@@ -878,9 +878,11 @@ pub unsafe extern "system" fn destroy_device(
             .queue_for_device(device.as_raw() as usize, None)
             .map(|entry| entry.0)
     };
+    let _stage = crate::order::stage_gate();
     let flushed = {
-        let _order = crate::order::submission_order();
+        let order = crate::order::submission_order();
         let job = state::layer().prepare_flush(queue);
+        drop(order);
         match job {
             Some(job) => {
                 crate::queue::ordered_stage(Some(job));

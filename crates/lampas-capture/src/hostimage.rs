@@ -113,6 +113,7 @@ pub unsafe extern "system" fn transition_image_layout(
     let Some(call) = next.transition_image_layout else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
+    let _stage = crate::order::stage_gate();
     let result = unsafe { call(device, count, transitions) };
     if result != vk::Result::SUCCESS || transitions.is_null() || count == 0 {
         return result;
@@ -185,6 +186,7 @@ pub unsafe extern "system" fn copy_memory_to_image(
     let Some(call) = next.copy_memory_to_image else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
+    let _stage = crate::order::stage_gate();
     let result = unsafe { call(device, info) };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;
@@ -276,6 +278,7 @@ pub unsafe extern "system" fn copy_image_to_memory(
     let Some(call) = next.copy_image_to_memory else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
+    let _stage = crate::order::stage_gate();
     let result = unsafe { call(device, info) };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;
@@ -327,6 +330,7 @@ pub unsafe extern "system" fn copy_image_to_image(
     let Some(call) = next.copy_image_to_image else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
+    let _stage = crate::order::stage_gate();
     let result = unsafe { call(device, info) };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;

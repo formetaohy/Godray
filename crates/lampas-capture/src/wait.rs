@@ -155,6 +155,7 @@ pub unsafe extern "system" fn reset_fences(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    let _stage = crate::order::stage_gate();
     let result = unsafe { (next.reset_fences)(device, fence_count, fences) };
     if result != vk::Result::SUCCESS {
         return result;

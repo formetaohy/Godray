@@ -130,6 +130,7 @@ pub unsafe extern "system" fn reset_query_pool(
     let Some(reset) = state::next_function(next.reset_query_pool, "vkResetQueryPool") else {
         return;
     };
+    let _stage = crate::order::stage_gate();
     unsafe { reset(device, query_pool, first, count) };
     let _order = crate::order::submission_order();
     let mut layer = state::layer();

@@ -436,7 +436,7 @@ unsafe fn submit_impl(
     let mut scan = crate::scan::scan_submit(&captures);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
-    let _order = crate::order::submission_order();
+    let order = crate::order::submission_order();
     let indirect = crate::scan::scans_of(&mut scan);
     drain_indirect_devices(&indirect, queue);
     let reads = crate::indirect::read_structs(indirect, queue);
@@ -445,7 +445,10 @@ unsafe fn submit_impl(
         let mut layer = state::layer();
         layer.plan_submit(queue, &captures, scan, resolved)
     };
-    let staged = ordered_stage(plan.take_job());
+    let job = plan.take_job();
+    drop(order);
+    let staged = ordered_stage(job);
+    let _order = crate::order::submission_order();
     let sync = state::queue_timeline_sync(queue);
     let result = match sync {
         Some((device, sync)) => {
@@ -493,6 +496,7 @@ pub unsafe extern "system" fn submit(
     if submits.is_null() || submit_count == 0 {
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     }
+    let _stage = crate::order::stage_gate();
     let Some(ticket) = state::begin_submission() else {
         {
             let _order = crate::order::submission_order();
@@ -539,6 +543,7 @@ pub unsafe extern "system" fn submit2(
     if submits.is_null() || submit_count == 0 {
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     }
+    let _stage = crate::order::stage_gate();
     let Some(ticket) = state::begin_submission() else {
         {
             let _order = crate::order::submission_order();
@@ -683,6 +688,7 @@ pub unsafe extern "system" fn bind_sparse(
     let Some(next) = state::queue_next(queue) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    let _stage = crate::order::stage_gate();
     let capturing = state::tables().capturing() && !bind_info.is_null() && bind_count != 0;
     let records = if capturing {
         let infos = unsafe { std::slice::from_raw_parts(bind_info, bind_count as usize) };
@@ -871,10 +877,11 @@ pub unsafe extern "system" fn present(
     let Some(scan) = scan_present(info) else {
         return unsafe { next_present(queue, present_info) };
     };
+    let _stage = crate::order::stage_gate();
     crate::capability::audit_present(info.p_next);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
-    let _order = crate::order::submission_order();
+    let order = crate::order::submission_order();
     let (present, outcome) = {
         let mut layer = state::layer();
         let frame_index = layer.present_count + 1;
@@ -907,11 +914,13 @@ pub unsafe extern "system" fn present(
         crate::frame::PresentOutcome::Ignored => {}
     }
     let final_frame = boundary.is_some();
+    drop(order);
     let staged = ordered_stage(job);
     let result = unsafe {
         let _call = crate::gate::driver().enter(queue);
         next_present(queue, present_info)
     };
+    let _order = crate::order::submission_order();
     let aggregate_success = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
     let results: Option<Vec<vk::Result>> = if info.p_results.is_null() || !aggregate_success {
         None

@@ -468,7 +468,7 @@ impl Domain {
                 self.readback_bytes = self.readback_bytes.saturating_add(bytes);
             }
             Err(error) => {
-                crate::state::warning_now(format!(
+                crate::state::capture_fault(format!(
                     "content snapshot {sequence} could not be appended to the capture stream: {error}; the content captured so far was discarded with it, so the capture holds no partial content stream"
                 ));
                 self.contents = ChunkSpool::new(&tables().spool);

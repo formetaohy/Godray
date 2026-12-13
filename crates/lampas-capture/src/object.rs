@@ -2243,6 +2243,7 @@ pub unsafe extern "system" fn acquire_next_image(
             handle_of(semaphore),
         ))
     };
+    let _stage = crate::order::stage_gate();
     let _order = crate::order::submission_order();
     let mut layer = state::layer();
     layer.record_acquire(swapchain, index, semaphore, false, None);
@@ -2280,6 +2281,7 @@ pub unsafe extern "system" fn acquire_next_image2(
             handle_of(info.semaphore),
         ))
     };
+    let _stage = crate::order::stage_gate();
     let _order = crate::order::submission_order();
     let mut layer = state::layer();
     layer.record_acquire(
