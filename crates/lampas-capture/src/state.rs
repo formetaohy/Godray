@@ -4725,13 +4725,6 @@ pub fn object_id_or_none(kind: ObjectKind, handle: usize) -> ObjectId {
     object_id_of(kind, handle)
 }
 
-pub fn object_device(id: ObjectId) -> Option<u32> {
-    tables()
-        .pending_read()
-        .get(&id)
-        .and_then(|entry| entry.device)
-}
-
 pub fn note_semaphore_export(kind: u8, handle: usize, id: ObjectId) -> bool {
     if id.is_none() || handle == 0 {
         return false;
@@ -4757,9 +4750,6 @@ pub fn note_semaphore_import(kind: u8, handle: usize, imported: ObjectId) -> boo
         return false;
     };
     let exported = external.aliases.get(&exported).copied().unwrap_or(exported);
-    if object_device(exported) != object_device(imported) {
-        return false;
-    }
     external.aliases.insert(imported, exported);
     external.unpaired.remove(&exported);
     true

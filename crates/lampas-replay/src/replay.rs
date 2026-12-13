@@ -606,6 +606,8 @@ fn execute_core_with(
         frame_resources: frame_resources(&model),
         neutralized_events: BTreeSet::new(),
         host_joined: BTreeSet::new(),
+        cross_joined: BTreeSet::new(),
+        cross_signals: BTreeMap::new(),
     };
     let instrumentation_realm = match &instrumentation {
         Some((instrumentation, _)) => match instrumentation.modules.first() {
@@ -945,6 +947,8 @@ struct Replayer {
     frame_resources: BTreeSet<ObjectId>,
     neutralized_events: BTreeSet<ObjectId>,
     host_joined: BTreeSet<usize>,
+    cross_joined: BTreeSet<usize>,
+    cross_signals: BTreeMap<ObjectId, BTreeSet<usize>>,
 }
 
 impl Replayer {
@@ -4990,6 +4994,29 @@ impl Replayer {
             .ok_or(Error::MissingObject(layout.raw()))
     }
 
+    fn semaphore_realm(capture: &Capture, semaphore: ObjectId) -> Option<usize> {
+        capture
+            .objects
+            .get(semaphore)
+            .and_then(|entry| entry.device)
+            .map(|device| device as usize)
+    }
+
+    fn join_cross_device(&mut self, device: usize) -> Result<(), Error> {
+        if device >= self.federation.realms.len() {
+            return Ok(());
+        }
+        if self.cross_joined.insert(device) {
+            self.warnings.push(format!(
+                "a cross-device semaphore wait joined device {device} before continuing"
+            ));
+        }
+        check("vkDeviceWaitIdle", unsafe {
+            self.federation.realm(device).device.device_wait_idle()
+        })?;
+        Ok(())
+    }
+
     fn host_wait_device(
         capture: &Capture,
         event: &lampas_model::vulkan::HostEvent,
@@ -6006,14 +6033,45 @@ impl Replayer {
         item: &Recorded<'_>,
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
-        check_semaphore_realms(capture, item.realm, waits, "wait")?;
-        check_semaphore_realms(capture, item.realm, &item.submission.signals, "signal")?;
         let submission = item.submission;
+        let mut local_waits: Vec<SemaphoreSignal> = Vec::new();
+        let mut join_devices: BTreeSet<usize> = BTreeSet::new();
+        for wait in waits {
+            let foreign =
+                Self::semaphore_realm(capture, wait.semaphore).filter(|owner| *owner != item.realm);
+            let cross = self.cross_signals.get(&wait.semaphore);
+            if let Some(owner) = foreign {
+                join_devices.insert(owner);
+            }
+            if let Some(producers) = cross {
+                join_devices.extend(producers.iter().copied());
+            }
+            if foreign.is_some() || cross.is_some() {
+                continue;
+            }
+            local_waits.push(*wait);
+        }
+        for device in join_devices {
+            self.join_cross_device(device)?;
+        }
+        let mut local_signals: Vec<SemaphoreSignal> = Vec::new();
+        for signal in &submission.signals {
+            if Self::semaphore_realm(capture, signal.semaphore)
+                .is_some_and(|owner| owner != item.realm)
+            {
+                self.cross_signals
+                    .entry(signal.semaphore)
+                    .or_default()
+                    .insert(item.realm);
+            } else {
+                local_signals.push(*signal);
+            }
+        }
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
         let injected = self.upload_wait(item.realm);
         let result = match submission.kind {
             SubmissionKind::Submit2 => {
-                let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
+                let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = local_waits
                     .iter()
                     .map(|wait| self.semaphore_submit(wait))
                     .collect::<Result<_, _>>()?;
@@ -6025,8 +6083,7 @@ impl Replayer {
                             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                     );
                 }
-                let signal_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = submission
-                    .signals
+                let signal_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = local_signals
                     .iter()
                     .map(|signal| self.semaphore_submit(signal))
                     .collect::<Result<_, _>>()?;
@@ -6048,16 +6105,15 @@ impl Replayer {
                 }
             }
             SubmissionKind::Submit => {
-                let mut wait_semaphores: Vec<vk::Semaphore> = waits
+                let mut wait_semaphores: Vec<vk::Semaphore> = local_waits
                     .iter()
                     .map(|wait| self.semaphore_handle(wait))
                     .collect::<Result<_, _>>()?;
-                let signal_semaphores: Vec<vk::Semaphore> = submission
-                    .signals
+                let signal_semaphores: Vec<vk::Semaphore> = local_signals
                     .iter()
                     .map(|signal| self.semaphore_handle(signal))
                     .collect::<Result<_, _>>()?;
-                let mut stages: Vec<vk::PipelineStageFlags> = waits
+                let mut stages: Vec<vk::PipelineStageFlags> = local_waits
                     .iter()
                     .map(|wait| vk::PipelineStageFlags::from_raw(wait.stage_mask as u32))
                     .collect();
@@ -6065,15 +6121,12 @@ impl Replayer {
                     wait_semaphores.push(semaphore);
                     stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
                 }
-                let mut wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+                let mut wait_values: Vec<u64> = local_waits.iter().map(|wait| wait.value).collect();
                 if let Some((_, value)) = injected {
                     wait_values.push(value);
                 }
-                let signal_values: Vec<u64> = submission
-                    .signals
-                    .iter()
-                    .map(|signal| signal.value)
-                    .collect();
+                let signal_values: Vec<u64> =
+                    local_signals.iter().map(|signal| signal.value).collect();
                 let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
                     .wait_semaphore_values(&wait_values)
                     .signal_semaphore_values(&signal_values);
@@ -6083,9 +6136,9 @@ impl Replayer {
                     .wait_dst_stage_mask(&stages)
                     .signal_semaphores(&signal_semaphores);
                 let timeline = injected.is_some()
-                    || waits
+                    || local_waits
                         .iter()
-                        .chain(submission.signals.iter())
+                        .chain(local_signals.iter())
                         .any(|signal| self.scene.timeline(signal.semaphore));
                 if timeline {
                     info = info.push_next(&mut timeline_info);
