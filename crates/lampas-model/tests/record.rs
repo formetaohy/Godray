@@ -506,6 +506,7 @@ fn host_descriptor_image_round_trips() {
             },
             usage: 4,
             min_lod: Some(0.5f32.to_bits()),
+            slice: Some((1, 2)),
             layout: 1,
         }],
         ranges: vec![HostDescriptorRange {
@@ -526,6 +527,7 @@ fn host_descriptor_image_round_trips() {
                 subresource,
                 usage,
                 min_lod,
+                slice,
                 layout,
             } => {
                 assert_eq!(write.sequence, 10);
@@ -540,6 +542,7 @@ fn host_descriptor_image_round_trips() {
                 assert_eq!(subresource.level_count, 1);
                 assert_eq!(*usage, 4);
                 assert_eq!(*min_lod, Some(0.5f32.to_bits()));
+                assert_eq!(*slice, Some((1, 2)));
                 assert_eq!(*layout, 1);
             }
             resource => panic!("unexpected resource {resource:?}"),

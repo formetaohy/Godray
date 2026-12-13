@@ -318,6 +318,7 @@ pub enum ResourceDescriptor {
         subresource: SubresourceRange,
         usage: u32,
         min_lod: Option<u32>,
+        slice: Option<(u32, u32)>,
         layout: u32,
     },
     AccelerationStructure {
@@ -354,6 +355,7 @@ impl ResourceDescriptor {
                 subresource,
                 usage,
                 min_lod,
+                slice,
                 layout,
             } => {
                 writer.u8(1);
@@ -374,6 +376,11 @@ impl ResourceDescriptor {
                 writer.bool(min_lod.is_some());
                 if let Some(min_lod) = min_lod {
                     writer.u32(*min_lod);
+                }
+                writer.bool(slice.is_some());
+                if let Some((offset, count)) = slice {
+                    writer.u32(*offset);
+                    writer.u32(*count);
                 }
                 writer.u32(*layout);
             }
@@ -421,6 +428,13 @@ impl ResourceDescriptor {
                 },
                 usage: reader.u32()?,
                 min_lod: reader.bool()?.then(|| reader.u32()).transpose()?,
+                slice: {
+                    if reader.bool()? {
+                        Some((reader.u32()?, reader.u32()?))
+                    } else {
+                        None
+                    }
+                },
                 layout: reader.u32()?,
             }),
             2 => Ok(Self::AccelerationStructure {

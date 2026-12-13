@@ -3,7 +3,7 @@ use lampas_frame::Capture;
 
 use crate::context::{
     DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ImageViewMinLodCreateInfo,
-    ResourceDescriptorInfo, TexelBufferDescriptorInfo,
+    ImageViewSlicedCreateInfo, ResourceDescriptorInfo, TexelBufferDescriptorInfo,
 };
 use crate::error::Error;
 use crate::federation::Federation;
@@ -13,6 +13,7 @@ const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
+const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
 
 pub fn apply_before(
     federation: &Federation,
@@ -96,6 +97,7 @@ pub fn apply_one(
         let mut image_layouts = Vec::new();
         let mut view_usages = Vec::new();
         let mut view_min_lods = Vec::new();
+        let mut view_slices = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
@@ -153,6 +155,7 @@ pub fn apply_one(
                     subresource,
                     usage,
                     min_lod,
+                    slice,
                     layout,
                     ..
                 } => {
@@ -178,6 +181,7 @@ pub fn apply_one(
                     );
                     view_usages.push(*usage);
                     view_min_lods.push(*min_lod);
+                    view_slices.push(*slice);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
                 }
@@ -210,15 +214,39 @@ pub fn apply_one(
                 min_lod_refs.push(None);
             }
         }
+        let mut slice_infos = Vec::new();
+        let mut slice_refs = Vec::with_capacity(views.len());
+        for slice in view_slices {
+            if let Some((offset, count)) = slice {
+                slice_refs.push(Some(slice_infos.len()));
+                slice_infos.push(ImageViewSlicedCreateInfo {
+                    s_type: IMAGE_VIEW_SLICED_CREATE_INFO,
+                    p_next: std::ptr::null(),
+                    slice_offset: offset,
+                    slice_count: count,
+                });
+            } else {
+                slice_refs.push(None);
+            }
+        }
         for (index, view) in views.iter_mut().enumerate() {
-            let min_lod = min_lod_refs[index]
-                .map(|index| &min_lod_infos[index] as *const ImageViewMinLodCreateInfo)
+            let slice = slice_refs[index]
+                .map(|index| &slice_infos[index] as *const ImageViewSlicedCreateInfo)
                 .map_or(std::ptr::null(), |pointer| pointer.cast());
-            if let Some(usage) = usage_refs[index] {
-                usage_infos[usage].p_next = min_lod;
+            if let Some(min_lod) = min_lod_refs[index] {
+                min_lod_infos[min_lod].p_next = slice;
+                let min_lod = &min_lod_infos[min_lod] as *const _ as *const std::ffi::c_void;
+                if let Some(usage) = usage_refs[index] {
+                    usage_infos[usage].p_next = min_lod;
+                    view.p_next = &usage_infos[usage] as *const _ as *const std::ffi::c_void;
+                } else {
+                    view.p_next = min_lod;
+                }
+            } else if let Some(usage) = usage_refs[index] {
+                usage_infos[usage].p_next = slice;
                 view.p_next = &usage_infos[usage] as *const _ as *const std::ffi::c_void;
             } else {
-                view.p_next = min_lod;
+                view.p_next = slice;
             }
         }
         let image_infos: Vec<ImageDescriptorInfo> = views

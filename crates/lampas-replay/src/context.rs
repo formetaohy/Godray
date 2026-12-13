@@ -119,6 +119,14 @@ pub struct ImageViewMinLodCreateInfo {
 }
 
 #[repr(C)]
+pub struct ImageViewSlicedCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub slice_offset: u32,
+    pub slice_count: u32,
+}
+
+#[repr(C)]
 pub struct HostAddressRangeMut {
     pub address: *mut std::ffi::c_void,
     pub size: usize,

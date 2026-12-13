@@ -1007,15 +1007,32 @@ struct ImageViewMinLodCreateInfoRaw {
     min_lod: f32,
 }
 
+#[repr(C)]
+struct ImageViewSlicedCreateInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    slice_offset: u32,
+    slice_count: u32,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_USAGE_CREATE_INFO: i32 = 1_000_117_002;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
+const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
 
-unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<(u32, Option<u32>)> {
+#[derive(Debug, PartialEq, Eq)]
+struct ImageViewChain {
+    usage: u32,
+    min_lod: Option<u32>,
+    slice: Option<(u32, u32)>,
+}
+
+unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageViewChain> {
     let mut usage = 0u32;
     let mut min_lod = None;
+    let mut slice = None;
     while !next.is_null() {
         let header = unsafe { &*(next as *const StructureHeader) };
         match header.s_type {
@@ -1033,11 +1050,22 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<(u32, Op
                 }
                 min_lod = Some(info.min_lod.to_bits());
             }
+            IMAGE_VIEW_SLICED_CREATE_INFO => {
+                let info = unsafe { &*(next as *const ImageViewSlicedCreateInfoRaw) };
+                if slice.is_some() {
+                    return None;
+                }
+                slice = Some((info.slice_offset, info.slice_count));
+            }
             _ => return None,
         }
         next = header.p_next;
     }
-    Some((usage, min_lod))
+    Some(ImageViewChain {
+        usage,
+        min_lod,
+        slice,
+    })
 }
 
 unsafe fn capture_resource_descriptors(
@@ -1089,9 +1117,10 @@ unsafe fn capture_resource_descriptors(
                 return false;
             }
             let view = unsafe { &*(info.view as *const vk::ImageViewCreateInfo<'_>) };
-            let Some((usage, min_lod)) = (unsafe { image_view_chain(view.p_next) }) else {
+            let Some(chain) = (unsafe { image_view_chain(view.p_next) }) else {
                 return false;
             };
+            let (usage, min_lod, slice) = (chain.usage, chain.min_lod, chain.slice);
             let image = state::object_id_of(ObjectKind::Image, handle_of(view.image));
             if image == ObjectId::NONE {
                 return false;
@@ -1111,6 +1140,7 @@ unsafe fn capture_resource_descriptors(
                 subresource: crate::emit::subresource_range(&view.subresource_range),
                 usage,
                 min_lod,
+                slice,
                 layout: info.layout as u32,
             });
             continue;
@@ -3718,9 +3748,15 @@ mod tests {
 
     #[test]
     fn image_view_usage_chain_is_read() {
+        let sliced = ImageViewSlicedCreateInfoRaw {
+            s_type: IMAGE_VIEW_SLICED_CREATE_INFO,
+            p_next: std::ptr::null(),
+            slice_offset: 1,
+            slice_count: 2,
+        };
         let min_lod = ImageViewMinLodCreateInfoRaw {
             s_type: IMAGE_VIEW_MIN_LOD_CREATE_INFO,
-            p_next: std::ptr::null(),
+            p_next: std::ptr::from_ref(&sliced).cast(),
             min_lod: 0.5,
         };
         let usage = ImageViewUsageCreateInfoRaw {
@@ -3730,11 +3766,19 @@ mod tests {
         };
         assert_eq!(
             unsafe { image_view_chain(std::ptr::from_ref(&usage).cast()) },
-            Some((4, Some(0.5f32.to_bits())))
+            Some(ImageViewChain {
+                usage: 4,
+                min_lod: Some(0.5f32.to_bits()),
+                slice: Some((1, 2)),
+            })
         );
         assert_eq!(
             unsafe { image_view_chain(std::ptr::null()) },
-            Some((0, None))
+            Some(ImageViewChain {
+                usage: 0,
+                min_lod: None,
+                slice: None,
+            })
         );
     }
 
