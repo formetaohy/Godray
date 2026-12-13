@@ -118,6 +118,8 @@ pub enum Error {
     TrailingData,
     #[error("capture destination already exists: {0}")]
     DestinationExists(std::path::PathBuf),
+    #[error("capture limit {name} must be a byte count, got {value:?}")]
+    InvalidLimit { name: &'static str, value: String },
     #[error("capture stream already failed to store an earlier record and refuses further records")]
     StreamFaulted,
     #[error("binary encoding failure: {0}")]

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use lampas_capture::{CaptureRequest, Error, host::parse_frame_range};
 
 fn request(first_frame: u32, last_frame: u32) -> Result<CaptureRequest, Error> {
-    CaptureRequest::new(PathBuf::from("capture.lcap"), first_frame, last_frame)
+    CaptureRequest::new(PathBuf::from("capture.lcap"), first_frame, last_frame, None)
 }
 
 #[test]
@@ -55,14 +55,26 @@ fn new_rejects_reversed_frame_range() {
 
 #[test]
 fn new_rejects_an_empty_path() {
-    let result = CaptureRequest::new(PathBuf::new(), 1, 1);
+    let result = CaptureRequest::new(PathBuf::new(), 1, 1, None);
     assert!(matches!(result, Err(Error::EmptyPath)));
     assert_eq!(
-        CaptureRequest::new(PathBuf::new(), 1, 1)
+        CaptureRequest::new(PathBuf::new(), 1, 1, None)
             .unwrap_err()
             .to_string(),
         "capture path must not be empty"
     );
+}
+
+#[test]
+fn new_rejects_a_zero_size_limit() {
+    let result = CaptureRequest::new(PathBuf::from("capture.lcap"), 1, 1, Some(0));
+    assert!(matches!(result, Err(Error::InvalidMaxBytes(value)) if value == "0"));
+}
+
+#[test]
+fn new_carries_the_size_limit() {
+    let captured = CaptureRequest::new(PathBuf::from("capture.lcap"), 1, 1, Some(4096)).unwrap();
+    assert_eq!(captured.max_bytes, Some(4096));
 }
 
 #[test]

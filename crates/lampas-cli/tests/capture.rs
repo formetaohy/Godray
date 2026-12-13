@@ -7,6 +7,7 @@ fn empty_program_args(frames: &str) -> CaptureArgs {
         frames: frames.to_owned(),
         timeout: None,
         exit_after_capture: false,
+        max_output_bytes: None,
         program: Vec::new(),
     }
 }

@@ -254,6 +254,11 @@ enum Command {
         #[arg(long, help = "Terminate the program once the capture is written")]
         exit_after_capture: bool,
         #[arg(
+            long,
+            help = "Fail the capture if its output would exceed this many bytes"
+        )]
+        max_output_bytes: Option<u64>,
+        #[arg(
             required = true,
             num_args = 1..,
             trailing_var_arg = true,
@@ -643,6 +648,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             frames,
             timeout,
             exit_after_capture,
+            max_output_bytes,
             program,
         } => {
             let outcome = capture::run(capture::CaptureArgs {
@@ -650,6 +656,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 frames,
                 timeout,
                 exit_after_capture,
+                max_output_bytes,
                 program,
             })?;
             format!("capture {}\n", outcome.path.display())

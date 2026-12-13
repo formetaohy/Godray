@@ -15,6 +15,7 @@ pub const LAYER_LIBRARY_ENV: &str = "LAMPAS_LAYER_LIBRARY";
 pub const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
 pub const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
 pub const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
+pub use lampas_format::CAPTURE_MAX_BYTES_ENV;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -26,6 +27,8 @@ pub enum Error {
     NoLibrary(String, &'static str),
     #[error("capture frame must be a positive integer, got {0:?}")]
     InvalidFrame(String),
+    #[error("capture size limit must be a positive byte count, got {0:?}")]
+    InvalidMaxBytes(String),
     #[error("capture path must not be empty")]
     EmptyPath,
 }
@@ -119,20 +122,30 @@ pub struct CaptureRequest {
     pub path: PathBuf,
     pub first_frame: u32,
     pub last_frame: u32,
+    pub max_bytes: Option<u64>,
 }
 
 impl CaptureRequest {
-    pub fn new(path: PathBuf, first_frame: u32, last_frame: u32) -> Result<Self, Error> {
+    pub fn new(
+        path: PathBuf,
+        first_frame: u32,
+        last_frame: u32,
+        max_bytes: Option<u64>,
+    ) -> Result<Self, Error> {
         if path.as_os_str().is_empty() {
             return Err(Error::EmptyPath);
         }
         if first_frame == 0 || last_frame < first_frame {
             return Err(Error::InvalidFrame(format!("{first_frame}..{last_frame}")));
         }
+        if max_bytes == Some(0) {
+            return Err(Error::InvalidMaxBytes("0".to_owned()));
+        }
         Ok(Self {
             path,
             first_frame,
             last_frame,
+            max_bytes,
         })
     }
 
@@ -157,7 +170,19 @@ impl CaptureRequest {
                 parse_frame_range(text).ok_or_else(|| Error::InvalidFrame(text.to_owned()))?
             }
         };
-        Self::new(path, first_frame, last_frame).map(Some)
+        let max_bytes = match std::env::var_os(CAPTURE_MAX_BYTES_ENV) {
+            None => None,
+            Some(value) => {
+                let text = value
+                    .to_str()
+                    .ok_or_else(|| Error::InvalidMaxBytes(format!("{value:?}")))?;
+                Some(
+                    text.parse()
+                        .map_err(|_| Error::InvalidMaxBytes(text.to_owned()))?,
+                )
+            }
+        };
+        Self::new(path, first_frame, last_frame, max_bytes).map(Some)
     }
 
     pub fn environment(&self, layer_directory: &Path) -> Vec<(OsString, OsString)> {
@@ -194,6 +219,12 @@ impl CaptureRequest {
             OsString::from(CAPTURE_FRAME_ENV),
             OsString::from(format!("{}..{}", self.first_frame, self.last_frame)),
         ));
+        if let Some(max_bytes) = self.max_bytes {
+            environment.push((
+                OsString::from(CAPTURE_MAX_BYTES_ENV),
+                OsString::from(max_bytes.to_string()),
+            ));
+        }
         environment
     }
 }

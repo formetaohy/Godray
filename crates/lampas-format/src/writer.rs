@@ -18,6 +18,8 @@ use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
 pub const FORMAT_VERSION: u8 = 37;
 pub const HEADER_LEN: usize = 28;
+pub const CAPTURE_MAX_BYTES_ENV: &str = "LAMPAS_CAPTURE_MAX_BYTES";
+const FAULT_WRITE_BYTES_ENV: &str = "LAMPAS_FAULT_WRITE_BYTES";
 
 pub struct Section<'a> {
     pub kind: SectionKind,
@@ -29,18 +31,52 @@ pub struct Written {
     pub stats: StreamStats,
 }
 
+struct Limits {
+    fault_bytes: Option<u64>,
+    budget_bytes: Option<u64>,
+}
+
+impl Limits {
+    fn from_environment() -> Result<Self, Error> {
+        Ok(Self {
+            fault_bytes: limit_from_environment(FAULT_WRITE_BYTES_ENV)?,
+            budget_bytes: limit_from_environment(CAPTURE_MAX_BYTES_ENV)?,
+        })
+    }
+}
+
+fn limit_from_environment(name: &'static str) -> Result<Option<u64>, Error> {
+    parse_limit(name, std::env::var_os(name))
+}
+
+fn parse_limit(name: &'static str, value: Option<OsString>) -> Result<Option<u64>, Error> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value.to_str().ok_or_else(|| Error::InvalidLimit {
+        name,
+        value: value.to_string_lossy().into_owned(),
+    })?;
+    text.parse().map(Some).map_err(|_| Error::InvalidLimit {
+        name,
+        value: text.to_owned(),
+    })
+}
+
 struct Sink {
     file: BufWriter<File>,
-    limit: Option<u64>,
+    fault_bytes: Option<u64>,
+    budget_bytes: Option<u64>,
+    written: u64,
 }
 
 impl Sink {
-    fn new(file: File) -> Self {
-        let limit = std::env::var_os("LAMPAS_FAULT_WRITE_BYTES")
-            .and_then(|value| value.to_str()?.parse().ok());
+    fn new(file: File, limits: Limits) -> Self {
         Self {
             file: BufWriter::new(file),
-            limit,
+            fault_bytes: limits.fault_bytes,
+            budget_bytes: limits.budget_bytes,
+            written: 0,
         }
     }
 
@@ -51,20 +87,33 @@ impl Sink {
 
 impl Write for Sink {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let Some(limit) = self.limit.as_mut() else {
-            return self.file.write(bytes);
-        };
-        if *limit == 0 {
+        let projected = self.written.saturating_add(bytes.len() as u64);
+        if let Some(budget) = self.budget_bytes
+            && projected > budget
+        {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                "injected capture disk full",
+                std::io::ErrorKind::FileTooLarge,
+                format!("capture output exceeds the {budget} byte limit"),
             ));
         }
-        let take = bytes
-            .len()
-            .min(usize::try_from(*limit).unwrap_or(usize::MAX));
-        let written = self.file.write(&bytes[..take])?;
-        *limit = limit.saturating_sub(written as u64);
+        let written = match self.fault_bytes.as_mut() {
+            Some(limit) => {
+                if *limit == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "injected capture disk full",
+                    ));
+                }
+                let take = bytes
+                    .len()
+                    .min(usize::try_from(*limit).unwrap_or(usize::MAX));
+                let written = self.file.write(&bytes[..take])?;
+                *limit = limit.saturating_sub(written as u64);
+                written
+            }
+            None => self.file.write(bytes)?,
+        };
+        self.written = self.written.saturating_add(written as u64);
         Ok(written)
     }
 
@@ -78,6 +127,15 @@ pub fn write(
     api: GraphicsApi,
     sections: &[Section<'_>],
 ) -> Result<Written, Error> {
+    write_with_limits(destination, api, sections, Limits::from_environment()?)
+}
+
+fn write_with_limits(
+    destination: &Path,
+    api: GraphicsApi,
+    sections: &[Section<'_>],
+    limits: Limits,
+) -> Result<Written, Error> {
     if destination.exists() {
         return Err(Error::DestinationExists(destination.to_owned()));
     }
@@ -87,7 +145,7 @@ pub fn write(
         .create_new(true)
         .open(&temporary)?;
     let mut guard = TemporaryFile {
-        file: Sink::new(file),
+        file: Sink::new(file, limits),
         path: temporary,
         committed: false,
     };
@@ -373,14 +431,90 @@ mod tests {
             .create_new(true)
             .open(&path)
             .unwrap();
-        let mut sink = Sink {
-            file: BufWriter::new(file),
-            limit: Some(4),
-        };
+        let mut sink = Sink::new(
+            file,
+            Limits {
+                fault_bytes: Some(4),
+                budget_bytes: None,
+            },
+        );
         let error = sink.write_all(b"12345").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::StorageFull);
         drop(sink);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sink_budget_rejects_bytes_past_the_capture_limit() {
+        let destination = std::env::temp_dir().join("lampas-writer-sink-budget");
+        let path = temporary_path(&destination);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut sink = Sink::new(
+            file,
+            Limits {
+                fault_bytes: None,
+                budget_bytes: Some(4),
+            },
+        );
+        sink.write_all(b"1234").unwrap();
+        let error = sink.write_all(b"5").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(sink.written, 4);
+        drop(sink);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn budget_failure_never_publishes_the_capture() {
+        let directory =
+            std::env::temp_dir().join(format!("lampas-writer-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("capture.lcap");
+        let target = SpoolTarget::temporary();
+        let mut spool = ChunkSpool::new(&target);
+        spool
+            .push(ids::COMMAND, Category::Command, b"payload")
+            .unwrap();
+        let sections = [Section {
+            kind: SectionKind::Objects,
+            spool: &spool,
+        }];
+        let result = write_with_limits(
+            &destination,
+            GraphicsApi::Vulkan,
+            &sections,
+            Limits {
+                fault_bytes: None,
+                budget_bytes: Some(4),
+            },
+        );
+        match result {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::FileTooLarge),
+            _ => panic!("budget failure must surface as an io error"),
+        }
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn capture_limits_reject_text_that_is_not_a_byte_count() {
+        assert!(matches!(
+            parse_limit(CAPTURE_MAX_BYTES_ENV, Some(OsString::from("many"))),
+            Err(Error::InvalidLimit {
+                name: CAPTURE_MAX_BYTES_ENV,
+                ..
+            })
+        ));
+        assert_eq!(
+            parse_limit(CAPTURE_MAX_BYTES_ENV, Some(OsString::from("4096"))).unwrap(),
+            Some(4096)
+        );
+        assert_eq!(parse_limit(CAPTURE_MAX_BYTES_ENV, None).unwrap(), None);
     }
 
     #[test]
@@ -394,10 +528,13 @@ mod tests {
             .unwrap();
         {
             let _guard = TemporaryFile {
-                file: Sink {
-                    file: BufWriter::new(file),
-                    limit: None,
-                },
+                file: Sink::new(
+                    file,
+                    Limits {
+                        fault_bytes: None,
+                        budget_bytes: None,
+                    },
+                ),
                 path: path.clone(),
                 committed: false,
             };

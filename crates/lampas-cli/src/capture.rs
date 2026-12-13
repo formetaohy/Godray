@@ -13,6 +13,7 @@ pub struct CaptureArgs {
     pub frames: String,
     pub timeout: Option<u64>,
     pub exit_after_capture: bool,
+    pub max_output_bytes: Option<u64>,
     pub program: Vec<OsString>,
 }
 
@@ -36,7 +37,12 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     }
     let (first_frame, last_frame) = lampas_capture::host::parse_frame_range(&args.frames)
         .ok_or_else(|| lampas_capture::Error::InvalidFrame(args.frames.clone()))?;
-    let request = CaptureRequest::new(output.clone(), first_frame, last_frame)?;
+    let request = CaptureRequest::new(
+        output.clone(),
+        first_frame,
+        last_frame,
+        args.max_output_bytes,
+    )?;
 
     let mut command = Command::new(&executable);
     command.args(program.1);

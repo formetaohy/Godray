@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use lampas_capture::{
-    CAPTURE_ACTIVE_ENV, CAPTURE_FRAME_ENV, CAPTURE_PATH_ENV, CaptureRequest, Error, LAYER_NAME,
+    CAPTURE_ACTIVE_ENV, CAPTURE_FRAME_ENV, CAPTURE_MAX_BYTES_ENV, CAPTURE_PATH_ENV, CaptureRequest,
+    Error, LAYER_NAME,
 };
 
 fn set(key: &str, value: &str) {
@@ -18,6 +19,15 @@ fn remove(key: &str) {
 }
 
 fn capture_environment(active: Option<&str>, path: Option<&str>, frame: Option<&str>) {
+    capture_environment_with_limit(active, path, frame, None);
+}
+
+fn capture_environment_with_limit(
+    active: Option<&str>,
+    path: Option<&str>,
+    frame: Option<&str>,
+    max_bytes: Option<&str>,
+) {
     match active {
         Some(value) => set(CAPTURE_ACTIVE_ENV, value),
         None => remove(CAPTURE_ACTIVE_ENV),
@@ -29,6 +39,10 @@ fn capture_environment(active: Option<&str>, path: Option<&str>, frame: Option<&
     match frame {
         Some(value) => set(CAPTURE_FRAME_ENV, value),
         None => remove(CAPTURE_FRAME_ENV),
+    }
+    match max_bytes {
+        Some(value) => set(CAPTURE_MAX_BYTES_ENV, value),
+        None => remove(CAPTURE_MAX_BYTES_ENV),
     }
 }
 
@@ -77,7 +91,11 @@ fn prepended(directory: &Path, existing: &str) -> OsString {
 }
 
 fn request() -> CaptureRequest {
-    CaptureRequest::new(PathBuf::from("capture.lcap"), 2, 4).unwrap()
+    CaptureRequest::new(PathBuf::from("capture.lcap"), 2, 4, None).unwrap()
+}
+
+fn limited_request() -> CaptureRequest {
+    CaptureRequest::new(PathBuf::from("capture.lcap"), 2, 4, Some(1 << 20)).unwrap()
 }
 
 #[test]
@@ -133,6 +151,37 @@ fn from_environment_reads_a_frame_range() {
 }
 
 #[test]
+fn from_environment_reads_the_size_limit() {
+    capture_environment_with_limit(
+        Some("1"),
+        Some("capture.lcap"),
+        Some("2..4"),
+        Some("67108864"),
+    );
+    let captured = CaptureRequest::from_environment().unwrap().unwrap();
+    assert_eq!(captured.max_bytes, Some(67_108_864));
+}
+
+#[test]
+fn from_environment_rejects_a_malformed_size_limit() {
+    for limit in ["many", "", "1.5", "-4"] {
+        capture_environment_with_limit(Some("1"), Some("capture.lcap"), None, Some(limit));
+        let result = CaptureRequest::from_environment();
+        assert!(
+            matches!(result, Err(Error::InvalidMaxBytes(value)) if value == limit),
+            "limit {limit:?} must be reported verbatim"
+        );
+    }
+}
+
+#[test]
+fn from_environment_rejects_a_zero_size_limit() {
+    capture_environment_with_limit(Some("1"), Some("capture.lcap"), None, Some("0"));
+    let result = CaptureRequest::from_environment();
+    assert!(matches!(result, Err(Error::InvalidMaxBytes(value)) if value == "0"));
+}
+
+#[test]
 fn from_environment_rejects_invalid_frame_text() {
     for frame in ["abc", "3..x", "", "3..5..7"] {
         capture_environment(Some("1"), Some("capture.lcap"), Some(frame));
@@ -184,6 +233,23 @@ fn environment_prepends_layer_path_and_carries_request() {
 }
 
 #[test]
+fn environment_carries_only_a_configured_size_limit() {
+    layer_environment(None, None, None);
+    let directory = Path::new("layer_dir");
+    assert!(!has_entry(
+        &request().environment(directory),
+        CAPTURE_MAX_BYTES_ENV
+    ));
+    assert_eq!(
+        entry(
+            &limited_request().environment(directory),
+            CAPTURE_MAX_BYTES_ENV
+        ),
+        OsString::from((1 << 20).to_string())
+    );
+}
+
+#[test]
 fn environment_falls_back_to_add_layer_path() {
     layer_environment(None, Some("addbase"), None);
     let directory = Path::new("layer_dir");
@@ -230,7 +296,7 @@ fn environment_with_empty_layer_path_keeps_layer_path_key() {
 fn environment_frame_entry_is_always_a_range() {
     layer_environment(None, None, None);
     let directory = Path::new("layer_dir");
-    let single = CaptureRequest::new(PathBuf::from("capture.lcap"), 3, 3).unwrap();
+    let single = CaptureRequest::new(PathBuf::from("capture.lcap"), 3, 3, None).unwrap();
     assert_eq!(
         entry(&single.environment(directory), CAPTURE_FRAME_ENV),
         OsString::from("3..3")
@@ -245,19 +311,22 @@ fn environment_frame_entry_is_always_a_range() {
 fn environment_output_round_trips_through_from_environment() {
     layer_environment(None, None, None);
     let directory = Path::new("layer_dir");
-    let environment = request().environment(directory);
+    let environment = limited_request().environment(directory);
     let active = entry(&environment, CAPTURE_ACTIVE_ENV);
     let path = entry(&environment, CAPTURE_PATH_ENV);
     let frame = entry(&environment, CAPTURE_FRAME_ENV);
-    capture_environment(
+    let max_bytes = entry(&environment, CAPTURE_MAX_BYTES_ENV);
+    capture_environment_with_limit(
         Some(active.to_str().unwrap()),
         Some(path.to_str().unwrap()),
         Some(frame.to_str().unwrap()),
+        Some(max_bytes.to_str().unwrap()),
     );
     let captured = CaptureRequest::from_environment().unwrap().unwrap();
     assert_eq!(captured.path, PathBuf::from("capture.lcap"));
     assert_eq!(captured.first_frame, 2);
     assert_eq!(captured.last_frame, 4);
+    assert_eq!(captured.max_bytes, Some(1 << 20));
 }
 
 #[test]
