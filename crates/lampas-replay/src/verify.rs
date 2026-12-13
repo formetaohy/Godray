@@ -244,8 +244,64 @@ impl Coverage {
     }
 }
 
+fn resolve_covers(
+    capture: &Capture,
+    image: ObjectId,
+    subresource: SubresourceRange,
+    render_area: [u32; 4],
+) -> bool {
+    if image.is_none() || render_area[0] != 0 || render_area[1] != 0 {
+        return false;
+    }
+    let Some(entry) = capture.objects.get(image) else {
+        return false;
+    };
+    let lampas_model::vulkan::Object::Image(target) = &entry.object else {
+        return false;
+    };
+    let extent = mip_extent(target.extent, subresource.base_mip_level);
+    render_area[2] >= extent[0].max(1) && render_area[3] >= extent[1].max(1)
+}
+
+fn cover_resolve(
+    capture: &Capture,
+    attachment: &lampas_frame::EventAttachment,
+    render_area: [u32; 4],
+    coverage: &mut Coverage,
+) {
+    let (Some(image), Some(subresource), Some(mode)) = (
+        attachment.resolve,
+        attachment.resolve_subresource,
+        attachment.resolve_mode,
+    ) else {
+        return;
+    };
+    if mode == 0 || !resolve_covers(capture, image, subresource, render_area) {
+        return;
+    }
+    let mut aspects = subresource.aspect;
+    while aspects != 0 {
+        let flag = aspects.isolate_lowest_one();
+        aspects &= aspects - 1;
+        for mip in subresource.base_mip_level
+            ..subresource
+                .base_mip_level
+                .saturating_add(subresource.level_count.max(1))
+        {
+            for layer in subresource.base_array_layer
+                ..subresource
+                    .base_array_layer
+                    .saturating_add(subresource.layer_count.max(1))
+            {
+                coverage.subresources.push((flag, mip, layer));
+            }
+        }
+    }
+}
+
 pub fn write_coverage(
     frame: &lampas_frame::Frame,
+    capture: &Capture,
 ) -> std::collections::BTreeMap<ObjectId, Coverage> {
     let mut coverage: std::collections::BTreeMap<ObjectId, Coverage> =
         std::collections::BTreeMap::new();
@@ -269,6 +325,10 @@ pub fn write_coverage(
                 for attachment in &event.attachments {
                     if attachment.image.is_none() {
                         continue;
+                    }
+                    if let Some(resolve) = attachment.resolve.filter(|id| !id.is_none()) {
+                        let entry = coverage.entry(resolve).or_default();
+                        cover_resolve(capture, attachment, event.render_area, entry);
                     }
                     let Some(subresource) = attachment.subresource else {
                         continue;
@@ -1686,7 +1746,7 @@ pub fn run(
         }
     }
     let nondeterministic = &opaque;
-    let coverages = write_coverage(model);
+    let coverages = write_coverage(model, capture);
     let residency = lampas_frame::residency(capture, frame);
     let mut ids: std::collections::BTreeSet<ObjectId> = capture
         .contents
@@ -1921,5 +1981,126 @@ fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
             })
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_core::GraphicsApi;
+    use lampas_frame::EventAttachment;
+    use lampas_model::vulkan::{Image, MemoryBinding, Object};
+
+    fn capture_with_image(id: ObjectId, extent: [u32; 3]) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.objects.insert(
+            id,
+            Some(0),
+            "target".to_owned(),
+            Object::Image(Image {
+                extent,
+                format: 37,
+                mip_levels: 2,
+                array_layers: 1,
+                samples: 1,
+                usage: 0,
+                flags: 0,
+                tiling: 0,
+                image_type: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                view_formats: Vec::new(),
+                stencil_usage: None,
+                external_handle_types: 0,
+                initial_layout: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        capture
+    }
+
+    fn resolve_attachment(image: ObjectId, subresource: SubresourceRange) -> EventAttachment {
+        EventAttachment {
+            index: 0,
+            color_index: None,
+            view: ObjectId::NONE,
+            image: ObjectId::NONE,
+            subresource: None,
+            resolve: Some(image),
+            resolve_subresource: Some(subresource),
+            resolve_mode: Some(1),
+            format: None,
+            usage: Default::default(),
+            layout: 0,
+            initial_layout: 0,
+            final_layout: 0,
+            load_op: 2,
+            store_op: 1,
+            stencil_load_op: 2,
+            stencil_store_op: 1,
+            clear: Default::default(),
+            first_use: 0,
+            last_use: 0,
+            resolve_use: None,
+        }
+    }
+
+    #[test]
+    fn full_render_area_covers_the_resolve_subresource() {
+        let image = ObjectId::from_raw(61);
+        let capture = capture_with_image(image, [64, 32, 1]);
+        let attachment = resolve_attachment(
+            image,
+            SubresourceRange {
+                aspect: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        );
+        let mut coverage = Coverage::default();
+        cover_resolve(&capture, &attachment, [0, 0, 64, 32], &mut coverage);
+        assert_eq!(coverage.subresources, vec![(1, 0, 0)]);
+    }
+
+    #[test]
+    fn smaller_or_offset_render_area_leaves_the_resolve_unproven() {
+        let image = ObjectId::from_raw(62);
+        let capture = capture_with_image(image, [64, 32, 1]);
+        let attachment = resolve_attachment(
+            image,
+            SubresourceRange {
+                aspect: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        );
+        let mut coverage = Coverage::default();
+        cover_resolve(&capture, &attachment, [0, 0, 63, 32], &mut coverage);
+        assert!(coverage.subresources.is_empty());
+        cover_resolve(&capture, &attachment, [1, 0, 64, 32], &mut coverage);
+        assert!(coverage.subresources.is_empty());
+    }
+
+    #[test]
+    fn resolve_coverage_uses_the_mip_extent() {
+        let image = ObjectId::from_raw(63);
+        let capture = capture_with_image(image, [64, 32, 1]);
+        let attachment = resolve_attachment(
+            image,
+            SubresourceRange {
+                aspect: 1,
+                base_mip_level: 1,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        );
+        let mut coverage = Coverage::default();
+        cover_resolve(&capture, &attachment, [0, 0, 32, 16], &mut coverage);
+        assert_eq!(coverage.subresources, vec![(1, 1, 0)]);
     }
 }

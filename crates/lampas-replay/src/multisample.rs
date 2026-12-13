@@ -76,6 +76,12 @@ fn image_restores(
     images
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MultisampleStats {
+    pub images: usize,
+    pub sample_layers: usize,
+}
+
 pub fn restore_multisampled(
     scene: &mut Scene,
     federation: &crate::federation::Federation,
@@ -84,11 +90,15 @@ pub fn restore_multisampled(
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     warnings: &mut Vec<String>,
     transfers: &mut [Option<crate::transfer::Transfer>],
-) -> Result<(), Error> {
+) -> Result<MultisampleStats, Error> {
     let images = image_restores(contents, warnings);
     if images.is_empty() {
-        return Ok(());
+        return Ok(MultisampleStats::default());
     }
+    let stats = MultisampleStats {
+        images: images.len(),
+        sample_layers: images.values().map(|image| image.layers.len()).sum(),
+    };
     let mut grouped: BTreeMap<usize, Vec<ImageRestore>> = BTreeMap::new();
     for (id, image) in images {
         grouped.entry(scene.owner(id)?).or_default().push(image);
@@ -122,7 +132,7 @@ pub fn restore_multisampled(
         transfer.retain(crate::transfer::Garbage::DescriptorPool(pool));
         transfer.retain(crate::transfer::Garbage::Restorer(Box::new(restorer)));
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn restore_image(

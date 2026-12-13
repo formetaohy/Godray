@@ -83,11 +83,17 @@ pub fn upload(
     frame: u32,
     warnings: &mut Vec<String>,
     patcher: &mut Patcher,
-) -> Result<Vec<Option<crate::transfer::Transfer>>, Error> {
+) -> Result<
+    (
+        Vec<Option<crate::transfer::Transfer>>,
+        crate::multisample::MultisampleStats,
+    ),
+    Error,
+> {
     let contents = std::mem::take(&mut scene.start_contents);
     let mut transfers: Vec<Option<crate::transfer::Transfer>> =
         (0..federation.realms.len()).map(|_| None).collect();
-    crate::multisample::restore_multisampled(
+    let multisample = crate::multisample::restore_multisampled(
         scene,
         federation,
         capture,
@@ -99,7 +105,7 @@ pub fn upload(
     let mut plan = Plan::build(scene, &contents, warnings)?;
     if plan.chunks.is_empty() {
         scene.start_contents = contents;
-        return Ok(transfers);
+        return Ok((transfers, multisample));
     }
     let mut patched = Patched::default();
     for mut chunk in std::mem::take(&mut plan.chunks) {
@@ -128,7 +134,7 @@ pub fn upload(
         lease.submit()?;
     }
     scene.start_contents = contents;
-    Ok(transfers)
+    Ok((transfers, multisample))
 }
 
 #[derive(Default)]

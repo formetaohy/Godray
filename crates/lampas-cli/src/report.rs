@@ -2537,6 +2537,12 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
             report.secondary.reused()
         ));
     }
+    if report.multisample.images > 0 {
+        out.push_str(&format!(
+            "multisample images={} sampleLayers={}\n",
+            report.multisample.images, report.multisample.sample_layers
+        ));
+    }
     match &report.comparison {
         Some(comparison) => {
             if comparison.differing_bytes > 0 {
