@@ -123,6 +123,32 @@ fn write_rejects_existing_destination_and_empty_section_list() {
 }
 
 #[test]
+fn write_reports_blocked_temporary_without_publishing() {
+    let fixture = build_fixture("temp-blocked");
+    let mut blockers = Vec::new();
+    for sequence in 0..256u64 {
+        let mut name = fixture.path.as_os_str().to_owned();
+        name.push(format!(".{}.{sequence}.part", std::process::id()));
+        let path = PathBuf::from(name);
+        std::fs::create_dir_all(&path).unwrap();
+        blockers.push(path);
+    }
+    let result = write(
+        &fixture.path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &fixture.objects,
+        }],
+    );
+    assert!(result.is_err());
+    assert!(!fixture.path.exists());
+    for path in blockers {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+#[test]
 fn reader_rejects_bad_magic_version_and_truncation() {
     let fixture = build_fixture("corrupt-header");
     write_fixture(&fixture);
