@@ -503,6 +503,23 @@ unsafe fn payload_hash(address: *const std::ffi::c_void, size: usize) -> Option<
     Some(xxhash_rust::xxh3::xxh3_64(bytes))
 }
 
+unsafe fn payload_preview(address: *const std::ffi::c_void, size: usize) -> Option<String> {
+    if address.is_null() || size == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, size) };
+    let take = size.min(16);
+    let mut text = String::with_capacity(take * 2 + 2);
+    for byte in &bytes[..take] {
+        use std::fmt::Write as _;
+        write!(&mut text, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    if size > take {
+        text.push_str("..");
+    }
+    Some(text)
+}
+
 unsafe fn push_data_detail(info: *const std::ffi::c_void) -> Option<String> {
     if info.is_null() {
         return None;
@@ -511,12 +528,18 @@ unsafe fn push_data_detail(info: *const std::ffi::c_void) -> Option<String> {
     if info.s_type != PUSH_DATA_INFO_EXT {
         return None;
     }
-    match unsafe { payload_hash(info.data.address, info.data.size) } {
-        Some(hash) => Some(format!(
+    let hash = unsafe { payload_hash(info.data.address, info.data.size) };
+    let preview = unsafe { payload_preview(info.data.address, info.data.size) };
+    match (hash, preview) {
+        (Some(hash), Some(preview)) => Some(format!(
+            " (offset {}, {} data bytes, payload 0x{hash:016x}, bytes 0x{preview})",
+            info.offset, info.data.size
+        )),
+        (Some(hash), None) => Some(format!(
             " (offset {}, {} data bytes, payload 0x{hash:016x})",
             info.offset, info.data.size
         )),
-        None => Some(format!(
+        _ => Some(format!(
             " (offset {}, {} data bytes)",
             info.offset, info.data.size
         )),
@@ -545,14 +568,23 @@ pub(crate) unsafe fn host_ranges_detail(
             },
         )
         .collect();
+    let previews: Vec<String> = ranges
+        .iter()
+        .take(4)
+        .map(|range| {
+            unsafe { payload_preview(range.address.cast_const(), range.size) }
+                .unwrap_or_else(|| "-".to_owned())
+        })
+        .collect();
     let suffix = if ranges.len() > 4 {
         format!(", +{} ranges", ranges.len() - 4)
     } else {
         String::new()
     };
     Some(format!(
-        " ({count} host ranges, {bytes} bytes, hashes {}{suffix})",
-        hashes.join(", ")
+        " ({count} host ranges, {bytes} bytes, hashes {}, previews {}{suffix})",
+        hashes.join(", "),
+        previews.join(", ")
     ))
 }
 
@@ -5166,14 +5198,17 @@ mod tests {
             },
         };
         let push_hash = xxhash_rust::xxh3::xxh3_64(&push_bytes);
+        let push_preview = format!("{}..", "ab".repeat(16));
         assert_eq!(
             unsafe { push_data_detail(&push as *const _ as *const std::ffi::c_void) },
             Some(format!(
-                " (offset 16, 32 data bytes, payload 0x{push_hash:016x})"
+                " (offset 16, 32 data bytes, payload 0x{push_hash:016x}, bytes 0x{push_preview})"
             ))
         );
         let mut first = [0x11u8; 16];
         let mut second = [0x22u8; 32];
+        let first_preview = "11".repeat(16);
+        let second_preview = format!("{}..", "22".repeat(16));
         let ranges = [
             HostAddressRange {
                 address: first.as_mut_ptr().cast(),
@@ -5187,7 +5222,7 @@ mod tests {
         assert_eq!(
             unsafe { host_ranges_detail(2, ranges.as_ptr() as *const std::ffi::c_void) },
             Some(format!(
-                " (2 host ranges, 48 bytes, hashes 0x{:016x}, 0x{:016x})",
+                " (2 host ranges, 48 bytes, hashes 0x{:016x}, 0x{:016x}, previews {first_preview}, {second_preview})",
                 xxhash_rust::xxh3::xxh3_64(&first),
                 xxhash_rust::xxh3::xxh3_64(&second)
             ))
