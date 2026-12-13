@@ -605,6 +605,7 @@ fn execute_core_with(
         nondeterministic: BTreeMap::new(),
         frame_resources: frame_resources(&model),
         neutralized_events: BTreeSet::new(),
+        host_joined: BTreeSet::new(),
     };
     let instrumentation_realm = match &instrumentation {
         Some((instrumentation, _)) => match instrumentation.modules.first() {
@@ -943,6 +944,7 @@ struct Replayer {
     nondeterministic: BTreeMap<ObjectId, Vec<crate::patch::Span>>,
     frame_resources: BTreeSet<ObjectId>,
     neutralized_events: BTreeSet<ObjectId>,
+    host_joined: BTreeSet<usize>,
 }
 
 impl Replayer {
@@ -4988,7 +4990,27 @@ impl Replayer {
             .ok_or(Error::MissingObject(layout.raw()))
     }
 
-    fn apply_host_event(&self, event: &lampas_model::vulkan::HostEvent) -> Result<(), Error> {
+    fn host_wait_device(
+        capture: &Capture,
+        event: &lampas_model::vulkan::HostEvent,
+    ) -> Option<usize> {
+        match &event.kind {
+            lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => fences
+                .iter()
+                .find_map(|fence| capture.objects.get(*fence).and_then(|entry| entry.device))
+                .map(|device| device as usize),
+            lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
+                capture.queues.get(queue).map(|info| info.device as usize)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_host_event(
+        &mut self,
+        capture: &Capture,
+        event: &lampas_model::vulkan::HostEvent,
+    ) -> Result<(), Error> {
         match &event.kind {
             lampas_model::vulkan::HostEventKind::Event { .. }
             | lampas_model::vulkan::HostEventKind::EventWait { .. } => Ok(()),
@@ -5005,11 +5027,36 @@ impl Replayer {
                 })?;
                 Ok(())
             }
-            lampas_model::vulkan::HostEventKind::FenceWait { .. }
-            | lampas_model::vulkan::HostEventKind::SemaphoreWait { .. }
-            | lampas_model::vulkan::HostEventKind::QueueIdle { .. }
+            lampas_model::vulkan::HostEventKind::FenceWait { .. } => {
+                if let Some(device) = Self::host_wait_device(capture, event) {
+                    self.join_host_device(device)?;
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::QueueIdle { .. } => {
+                if let Some(device) = Self::host_wait_device(capture, event) {
+                    self.join_host_device(device)?;
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::SemaphoreWait { .. }
             | lampas_model::vulkan::HostEventKind::FenceReset { .. } => Ok(()),
         }
+    }
+
+    fn join_host_device(&mut self, device: usize) -> Result<(), Error> {
+        if device >= self.federation.realms.len() {
+            return Ok(());
+        }
+        if self.host_joined.insert(device) {
+            self.warnings.push(format!(
+                "the host waited for device {device} during the captured frame, so replay joined that device's submitted work before continuing"
+            ));
+        }
+        check("vkDeviceWaitIdle", unsafe {
+            self.federation.realm(device).device.device_wait_idle()
+        })?;
+        Ok(())
     }
 
     fn seed_event_states(&mut self, capture: &Capture, frame: u32) {
@@ -5056,9 +5103,9 @@ impl Replayer {
         }
     }
 
-    fn apply_host_op(&self, operation: &HostOp) -> Result<(), Error> {
+    fn apply_host_op(&mut self, capture: &Capture, operation: &HostOp) -> Result<(), Error> {
         match operation {
-            HostOp::Event(event) => self.apply_host_event(event),
+            HostOp::Event(event) => self.apply_host_event(capture, event),
             HostOp::QueryReset(reset) => self.apply_query_pool_reset(reset),
         }
     }
@@ -5194,14 +5241,29 @@ impl Replayer {
             })
             .collect();
         pending_writes.sort_by_key(|write| write.sequence);
-        let ordered = if pending_writes.is_empty() {
+        let host_wait = capture.frame_ops_for(frame).any(|operation| {
+            matches!(
+                operation,
+                lampas_frame::FrameOp::HostEvent(event)
+                    if matches!(
+                        event.kind,
+                        lampas_model::vulkan::HostEventKind::FenceWait { .. }
+                            | lampas_model::vulkan::HostEventKind::QueueIdle { .. }
+                    )
+            )
+        });
+        let ordered = if pending_writes.is_empty() && !host_wait {
             plan.order.clone()
         } else {
             if plan.order != (0..operations.len()).collect::<Vec<usize>>() {
-                self.warnings.push(
-                    "the frame holds host writes to mapped memory, so replay executed its submissions in the order the capture recorded them"
-                        .to_owned(),
-                );
+                let reason = match (pending_writes.is_empty(), host_wait) {
+                    (false, false) => "host writes to mapped memory",
+                    (true, true) => "host waits for device completion",
+                    _ => "host writes and host waits",
+                };
+                self.warnings.push(format!(
+                    "the frame holds {reason}, so replay executed its submissions in the order the capture recorded them"
+                ));
             }
             (0..operations.len()).collect()
         };
@@ -5345,7 +5407,7 @@ impl Replayer {
             while let Some((operation, rest)) = pending_host_ops.split_first()
                 && operation.sequence() < sequence
             {
-                self.apply_host_op(operation)?;
+                self.apply_host_op(capture, operation)?;
                 pending_host_ops = rest;
             }
             while let Some((event, rest)) = self.pending_host_images.split_first()
@@ -5371,7 +5433,7 @@ impl Replayer {
             }
         }
         for operation in pending_host_ops {
-            self.apply_host_op(operation)?;
+            self.apply_host_op(capture, operation)?;
         }
         for event in std::mem::take(&mut self.pending_host_images) {
             self.apply_host_image(capture, frame, &event)?;
@@ -7768,6 +7830,52 @@ fn check_semaphore_realms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_wait_device_resolves_fences_and_queues() {
+        use lampas_core::GraphicsApi;
+        use lampas_model::vulkan::{FenceObject, HostEvent, HostEventKind, QueueInfo};
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let fence = ObjectId::from_raw(71);
+        capture.objects.insert(
+            fence,
+            Some(2),
+            "fence".to_owned(),
+            Object::Fence(FenceObject { signaled: false }),
+        );
+        let event = HostEvent {
+            sequence: 0,
+            frame_index: 0,
+            kind: HostEventKind::FenceWait {
+                fences: vec![fence],
+                all: true,
+            },
+        };
+        assert_eq!(Replayer::host_wait_device(&capture, &event), Some(2));
+        capture.queues.insert(
+            5,
+            QueueInfo {
+                id: 5,
+                device: 1,
+                family: 0,
+                index: 0,
+            },
+        );
+        let event = HostEvent {
+            sequence: 0,
+            frame_index: 0,
+            kind: HostEventKind::QueueIdle { queue: 5 },
+        };
+        assert_eq!(Replayer::host_wait_device(&capture, &event), Some(1));
+        let event = HostEvent {
+            sequence: 0,
+            frame_index: 0,
+            kind: HostEventKind::SemaphoreWait {
+                semaphores: Vec::new(),
+            },
+        };
+        assert_eq!(Replayer::host_wait_device(&capture, &event), None);
+    }
 
     #[test]
     fn secondary_stats_count_repeated_executions() {
