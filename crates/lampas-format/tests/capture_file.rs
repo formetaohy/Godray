@@ -7,7 +7,7 @@ use lampas_format::policy::Category;
 use lampas_format::reader::Verification;
 use lampas_format::section::SectionKind;
 use lampas_format::spool::{ChunkSpool, SpoolTarget};
-use lampas_format::{CaptureReader, Error, RawFile, RecordCursor, Section, write};
+use lampas_format::{CaptureReader, Error, FORMAT_VERSION, RawFile, RecordCursor, Section, write};
 
 fn unique_path(name: &str) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -252,7 +252,7 @@ fn raw_file_open_rejects_section_directory_length_claim_beyond_format_limit() {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"LAMPACAP");
     bytes.push(0);
-    bytes.push(34);
+    bytes.push(FORMAT_VERSION);
     bytes.extend_from_slice(&[0, 0]);
     bytes.extend_from_slice(&28u64.to_le_bytes());
     bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());

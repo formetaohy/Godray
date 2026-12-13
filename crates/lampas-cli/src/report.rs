@@ -605,6 +605,20 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 bytes(overhead.stitch_bytes)
             ),
         );
+        if overhead.watch_scans > 0 {
+            fact(
+                "overheadWatch",
+                format!(
+                    "scans={} fastPages={} slowPages={} fastBytes={} slowBytes={} ns={}",
+                    overhead.watch_scans,
+                    overhead.watch_fast_pages,
+                    overhead.watch_slow_pages,
+                    bytes(overhead.watch_fast_bytes),
+                    bytes(overhead.watch_slow_bytes),
+                    duration(overhead.watch_nanos)
+                ),
+            );
+        }
     }
     let submissions = capture
         .frame_ops_for(frame.frame)

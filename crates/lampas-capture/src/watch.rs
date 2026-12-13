@@ -378,6 +378,7 @@ pub fn scan() -> Sweep {
     if !any_open() {
         return Sweep::empty();
     }
+    let started = std::time::Instant::now();
     let watches: Vec<Arc<Watch>> = {
         let registry = registry()
             .read()
@@ -388,6 +389,7 @@ pub fn scan() -> Sweep {
     for watch in watches {
         scan_watch(&watch, &mut sweep);
     }
+    crate::writerproof::account_scan_nanos(started.elapsed());
     sweep
 }
 
@@ -396,8 +398,10 @@ pub fn finish(memory: ObjectId) -> Sweep {
     let Some(watch) = find(memory) else {
         return Sweep::empty();
     };
+    let started = std::time::Instant::now();
     let mut sweep = Sweep::empty();
     scan_watch(&watch, &mut sweep);
+    crate::writerproof::account_scan_nanos(started.elapsed());
     watch
         .mappings
         .lock()
@@ -578,10 +582,9 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             let first = unsafe {
                 std::slice::from_raw_parts(watch.shadow.ops().add(offset), length).to_vec()
             };
-            let second = unsafe {
-                std::slice::from_raw_parts(watch.shadow.ops().add(offset), length).to_vec()
-            };
-            if first != second {
+            let current =
+                unsafe { std::slice::from_raw_parts(watch.shadow.ops().add(offset), length) };
+            if first.as_slice() != current {
                 watch.states[page].store(DIRTY, Ordering::Release);
                 watch.shadow.open_page(page);
                 watch.queue_dirty(page);

@@ -1778,6 +1778,7 @@ impl Layer {
         }
         let (content_snapshots, readback_bytes, content_nanos) = counters;
         let (copied_bytes, copy_full_bytes) = crate::state::copy_metering();
+        let watch = crate::writerproof::totals();
         let overhead = lampas_model::vulkan::CaptureOverhead {
             session_nanos: self.session_nanos(),
             record_commands: tables()
@@ -1804,6 +1805,12 @@ impl Layer {
             finalize_nanos: tables()
                 .overhead_finalize_nanos
                 .load(std::sync::atomic::Ordering::Relaxed),
+            watch_scans: watch.scans,
+            watch_fast_pages: watch.fast_pages,
+            watch_slow_pages: watch.slow_pages,
+            watch_fast_bytes: watch.fast_bytes,
+            watch_slow_bytes: watch.slow_bytes,
+            watch_nanos: watch.nanos,
         };
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();

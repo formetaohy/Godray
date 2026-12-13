@@ -383,6 +383,12 @@ fn capture_overhead_round_trip_preserves_fields() {
         gate_nanos: 60,
         join_nanos: 70,
         finalize_nanos: 80,
+        watch_scans: 9,
+        watch_fast_pages: 10,
+        watch_slow_pages: 11,
+        watch_fast_bytes: 12,
+        watch_slow_bytes: 13,
+        watch_nanos: 14,
     });
     let decoded = round_trip(&record);
     assert!(matches!(
@@ -393,6 +399,8 @@ fn capture_overhead_round_trip_preserves_fields() {
                 && overhead.readback_bytes == 4096
                 && overhead.record_commands == 40
                 && overhead.finalize_nanos == 80
+                && overhead.watch_slow_pages == 11
+                && overhead.watch_nanos == 14
     ));
     assert_eq!(record.chunk_id(), ids::CAPTURE_OVERHEAD);
 }

@@ -17,6 +17,12 @@ pub struct CaptureOverhead {
     pub gate_nanos: u64,
     pub join_nanos: u64,
     pub finalize_nanos: u64,
+    pub watch_scans: u64,
+    pub watch_fast_pages: u64,
+    pub watch_slow_pages: u64,
+    pub watch_fast_bytes: u64,
+    pub watch_slow_bytes: u64,
+    pub watch_nanos: u64,
 }
 
 impl CaptureOverhead {
@@ -34,6 +40,12 @@ impl CaptureOverhead {
         writer.u64(self.gate_nanos);
         writer.u64(self.join_nanos);
         writer.u64(self.finalize_nanos);
+        writer.u64(self.watch_scans);
+        writer.u64(self.watch_fast_pages);
+        writer.u64(self.watch_slow_pages);
+        writer.u64(self.watch_fast_bytes);
+        writer.u64(self.watch_slow_bytes);
+        writer.u64(self.watch_nanos);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -51,6 +63,12 @@ impl CaptureOverhead {
             gate_nanos: reader.u64()?,
             join_nanos: reader.u64()?,
             finalize_nanos: reader.u64()?,
+            watch_scans: reader.u64()?,
+            watch_fast_pages: reader.u64()?,
+            watch_slow_pages: reader.u64()?,
+            watch_fast_bytes: reader.u64()?,
+            watch_slow_bytes: reader.u64()?,
+            watch_nanos: reader.u64()?,
         })
     }
 }

@@ -208,6 +208,17 @@ pub struct ScanStats {
     pub fast_bytes: AtomicU64,
     pub slow_bytes: AtomicU64,
     pub scans: AtomicU64,
+    pub nanos: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanTotals {
+    pub fast_pages: u64,
+    pub slow_pages: u64,
+    pub fast_bytes: u64,
+    pub slow_bytes: u64,
+    pub scans: u64,
+    pub nanos: u64,
 }
 
 fn stats() -> &'static ScanStats {
@@ -222,6 +233,7 @@ fn stats_reset() {
     stats.fast_bytes.store(0, Ordering::Relaxed);
     stats.slow_bytes.store(0, Ordering::Relaxed);
     stats.scans.store(0, Ordering::Relaxed);
+    stats.nanos.store(0, Ordering::Relaxed);
 }
 
 pub fn account_page(fast: bool, bytes: u64) {
@@ -239,6 +251,25 @@ pub fn account_scan() {
     stats().scans.fetch_add(1, Ordering::Relaxed);
 }
 
+pub fn account_scan_nanos(elapsed: std::time::Duration) {
+    stats().nanos.fetch_add(
+        elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+        Ordering::Relaxed,
+    );
+}
+
+pub fn totals() -> ScanTotals {
+    let stats = stats();
+    ScanTotals {
+        fast_pages: stats.fast_pages.load(Ordering::Relaxed),
+        slow_pages: stats.slow_pages.load(Ordering::Relaxed),
+        fast_bytes: stats.fast_bytes.load(Ordering::Relaxed),
+        slow_bytes: stats.slow_bytes.load(Ordering::Relaxed),
+        scans: stats.scans.load(Ordering::Relaxed),
+        nanos: stats.nanos.load(Ordering::Relaxed),
+    }
+}
+
 pub fn report() -> String {
     let stats = stats();
     let scans = stats.scans.load(Ordering::Relaxed);
@@ -246,6 +277,7 @@ pub fn report() -> String {
     let slow_pages = stats.slow_pages.load(Ordering::Relaxed);
     let fast_bytes = stats.fast_bytes.load(Ordering::Relaxed);
     let slow_bytes = stats.slow_bytes.load(Ordering::Relaxed);
+    let nanos = stats.nanos.load(Ordering::Relaxed);
     let total = fast_pages + slow_pages;
     let rate = if total == 0 {
         0.0
@@ -253,7 +285,7 @@ pub fn report() -> String {
         fast_pages as f64 * 100.0 / total as f64
     };
     format!(
-        "writer proof: {scans} scans, {fast_pages} fast pages ({rate:.1}%) vs {slow_pages} slow pages, fast bytes {fast_bytes}, slow bytes {slow_bytes}"
+        "writer proof: {scans} scans, {fast_pages} fast pages ({rate:.1}%) vs {slow_pages} slow pages, fast bytes {fast_bytes}, slow bytes {slow_bytes}, scan nanos {nanos}"
     )
 }
 
@@ -292,4 +324,25 @@ pub fn poisoned_memories() -> Vec<ObjectId> {
         .iter()
         .filter_map(|(&memory, entry)| entry.poisoned.then_some(memory))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_track_accounted_pages_and_time() {
+        let before = totals();
+        account_page(true, 4096);
+        account_page(false, 8192);
+        account_scan();
+        account_scan_nanos(std::time::Duration::from_nanos(7));
+        let after = totals();
+        assert!(after.fast_pages > before.fast_pages);
+        assert!(after.slow_pages > before.slow_pages);
+        assert!(after.fast_bytes > before.fast_bytes);
+        assert!(after.slow_bytes > before.slow_bytes);
+        assert!(after.scans > before.scans);
+        assert!(after.nanos > before.nanos);
+    }
 }
