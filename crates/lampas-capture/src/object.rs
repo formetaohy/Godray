@@ -2357,13 +2357,14 @@ pub unsafe extern "system" fn allocate_memory(
                 memory_type_index: info.memory_type_index,
             },
         );
-    if memory_imported(info.p_next) {
+    if memory_external(info.p_next) {
         crate::writerproof::poison(id);
+        state::blocker_now(external_memory_blocker("created or imported"));
     }
     result
 }
 
-fn memory_imported(p_next: *const std::ffi::c_void) -> bool {
+fn memory_external(p_next: *const std::ffi::c_void) -> bool {
     [
         vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR.as_raw(),
         vk::StructureType::IMPORT_MEMORY_FD_INFO_KHR.as_raw(),
@@ -2371,11 +2372,19 @@ fn memory_imported(p_next: *const std::ffi::c_void) -> bool {
         vk::StructureType::IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID.as_raw(),
         vk::StructureType::IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA.as_raw(),
         vk::StructureType::IMPORT_MEMORY_HOST_POINTER_INFO_EXT.as_raw(),
+        vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO.as_raw(),
+        vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO_NV.as_raw(),
     ]
     .into_iter()
     .any(|structure_type| {
         unsafe { crate::ffi::chain_find::<std::ffi::c_void>(p_next, structure_type) }.is_some()
     })
+}
+
+fn external_memory_blocker(lineage: &str) -> String {
+    format!(
+        "the captured program {lineage} device memory that is shared outside the capture, so replay cannot recreate its contents or handle lineage and the capture is marked unsupported"
+    )
 }
 
 fn poison_exported_memory(memory: vk::DeviceMemory) {
@@ -2384,6 +2393,9 @@ fn poison_exported_memory(memory: vk::DeviceMemory) {
     }
     let id = state::object_id_or_none(ObjectKind::Memory, handle_of(memory));
     crate::writerproof::poison(id);
+    if !id.is_none() {
+        state::blocker_now(external_memory_blocker("exported"));
+    }
 }
 
 fn export_memory(memory: vk::DeviceMemory, export: impl FnOnce() -> vk::Result) -> vk::Result {
@@ -3417,4 +3429,23 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_memory_chains_are_detected_for_fail_fast() {
+        let import = vk::ImportMemoryWin32HandleInfoKHR::default();
+        assert!(memory_external(
+            (&import as *const vk::ImportMemoryWin32HandleInfoKHR).cast()
+        ));
+        let export = vk::ExportMemoryAllocateInfo::default();
+        assert!(memory_external(
+            (&export as *const vk::ExportMemoryAllocateInfo).cast()
+        ));
+        assert!(!memory_external(std::ptr::null()));
+        assert!(external_memory_blocker("imported").contains("shared outside the capture"));
+    }
 }
