@@ -29,6 +29,50 @@ pub struct Written {
     pub stats: StreamStats,
 }
 
+struct Sink {
+    file: BufWriter<File>,
+    limit: Option<u64>,
+}
+
+impl Sink {
+    fn new(file: File) -> Self {
+        let limit = std::env::var_os("LAMPAS_FAULT_WRITE_BYTES")
+            .and_then(|value| value.to_str()?.parse().ok());
+        Self {
+            file: BufWriter::new(file),
+            limit,
+        }
+    }
+
+    fn get_ref(&self) -> &File {
+        self.file.get_ref()
+    }
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Some(limit) = self.limit.as_mut() else {
+            return self.file.write(bytes);
+        };
+        if *limit == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected capture disk full",
+            ));
+        }
+        let take = bytes
+            .len()
+            .min(usize::try_from(*limit).unwrap_or(usize::MAX));
+        let written = self.file.write(&bytes[..take])?;
+        *limit = limit.saturating_sub(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub fn write(
     destination: &Path,
     api: GraphicsApi,
@@ -43,7 +87,7 @@ pub fn write(
         .create_new(true)
         .open(&temporary)?;
     let mut guard = TemporaryFile {
-        file: BufWriter::new(file),
+        file: Sink::new(file),
         path: temporary,
         committed: false,
     };
@@ -257,7 +301,7 @@ fn temporary_path(destination: &Path) -> PathBuf {
 }
 
 struct TemporaryFile {
-    file: BufWriter<File>,
+    file: Sink,
     path: PathBuf,
     committed: bool,
 }
@@ -321,6 +365,25 @@ mod tests {
     }
 
     #[test]
+    fn sink_limit_faults_with_storage_full() {
+        let destination = std::env::temp_dir().join("lampas-writer-sink-limit");
+        let path = temporary_path(&destination);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut sink = Sink {
+            file: BufWriter::new(file),
+            limit: Some(4),
+        };
+        let error = sink.write_all(b"12345").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        drop(sink);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn uncommitted_temporary_file_is_removed() {
         let destination = std::env::temp_dir().join("lampas-writer-drop");
         let path = temporary_path(&destination);
@@ -331,7 +394,10 @@ mod tests {
             .unwrap();
         {
             let _guard = TemporaryFile {
-                file: BufWriter::new(file),
+                file: Sink {
+                    file: BufWriter::new(file),
+                    limit: None,
+                },
                 path: path.clone(),
                 committed: false,
             };
