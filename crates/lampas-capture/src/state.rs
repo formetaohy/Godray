@@ -2492,6 +2492,20 @@ pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
     Some((id, resolved.1))
 }
 
+pub fn memory_has_buffer_owner(memory: ObjectId) -> bool {
+    let owners = tables()
+        .memory_owners_read()
+        .get(&memory)
+        .cloned()
+        .unwrap_or_default();
+    owners.into_iter().any(|owner| {
+        matches!(
+            tables().resources_read().get(&owner.resource),
+            Some(ResourceEntry::Buffer { .. })
+        )
+    })
+}
+
 fn allocation_size(memory: vk::DeviceMemory) -> Option<u64> {
     let id = tables()
         .handles()

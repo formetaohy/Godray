@@ -998,10 +998,12 @@ pub unsafe extern "system" fn write_sampler_descriptors(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { write(device, count, samplers, descriptors) };
-    if result == vk::Result::SUCCESS {
-        crate::capability::audit_descriptor_heap_command_detail(
-            "vkWriteSamplerDescriptorsEXT",
-            unsafe { crate::command::host_ranges_detail(count, descriptors) },
+    if result == vk::Result::SUCCESS
+        && !unsafe { crate::command::host_ranges_captured(count, descriptors) }
+    {
+        state::blocker_now(
+            "vkWriteSamplerDescriptorsEXT writes sampler descriptors into host memory that does not belong to a captured buffer, so replay cannot reconstruct the sampler heap"
+                .to_owned(),
         );
     }
     result

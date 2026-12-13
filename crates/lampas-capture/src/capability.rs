@@ -116,7 +116,7 @@ pub fn audit_device_create(info: &vk::DeviceCreateInfo<'_>) {
     }
     if let Some(name) = descriptor_heap_extension(info) {
         state::warning_now(format!(
-            "the captured program enabled {name}; descriptor heap writes will mark the capture unsupported"
+            "the captured program enabled {name}; resource descriptor writes will mark the capture unsupported"
         ));
     }
 }

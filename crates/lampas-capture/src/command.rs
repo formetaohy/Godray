@@ -1,4 +1,4 @@
-﻿use ash::vk::{self, Handle};
+use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 
 use crate::address::{
@@ -542,6 +542,30 @@ pub(crate) unsafe fn host_ranges_detail(
         hashes.join(", "),
         previews.join(", ")
     ))
+}
+
+pub(crate) unsafe fn host_ranges_captured(count: u32, ranges: *const std::ffi::c_void) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if ranges.is_null() {
+        return false;
+    }
+    let ranges =
+        unsafe { std::slice::from_raw_parts(ranges as *const HostAddressRange, count as usize) };
+    ranges.iter().all(|range| {
+        if range.size == 0 {
+            return true;
+        }
+        if range.address.is_null() {
+            return false;
+        }
+        let Some((memory, _)) = state::memory_at_pointer(range.address as usize, range.size as u64)
+        else {
+            return false;
+        };
+        state::memory_has_buffer_owner(memory)
+    })
 }
 
 unsafe fn record_bind_heap(
@@ -5205,5 +5229,11 @@ mod tests {
                 xxhash_rust::xxh3::xxh3_64(&second)
             ))
         );
+    }
+
+    #[test]
+    fn empty_host_ranges_are_captured_but_a_missing_list_is_not() {
+        assert!(unsafe { host_ranges_captured(0, std::ptr::null()) });
+        assert!(!unsafe { host_ranges_captured(1, std::ptr::null()) });
     }
 }
