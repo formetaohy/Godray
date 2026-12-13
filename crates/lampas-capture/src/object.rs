@@ -1022,6 +1022,18 @@ unsafe fn capture_resource_descriptors(
             return false;
         }
         let kind = vk::DescriptorType::from_raw(resource.descriptor_type);
+        if kind == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR {
+            let range = unsafe { &*resource.data };
+            let Some(structure) = state::acceleration_structure_at_address(range.address) else {
+                return false;
+            };
+            targets.push(ResourceDescriptor::AccelerationStructure {
+                structure,
+                descriptor_type: resource.descriptor_type as u32,
+                size: range.size,
+            });
+            continue;
+        }
         if matches!(
             kind,
             vk::DescriptorType::SAMPLED_IMAGE

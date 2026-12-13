@@ -103,6 +103,17 @@ fn apply_one(
                         device_ranges.push(range);
                     }
                 }
+                lampas_model::vulkan::ResourceDescriptor::AccelerationStructure {
+                    structure,
+                    size,
+                    ..
+                } => {
+                    references.push(ResourceRef::Range(device_ranges.len()));
+                    device_ranges.push(DeviceAddressRange {
+                        address: scene.acceleration_structure(*structure)?.address,
+                        size: *size,
+                    });
+                }
                 lampas_model::vulkan::ResourceDescriptor::Image {
                     image,
                     flags,
@@ -161,6 +172,10 @@ fn apply_one(
                     }
                     | lampas_model::vulkan::ResourceDescriptor::Image {
                         descriptor_type, ..
+                    }
+                    | lampas_model::vulkan::ResourceDescriptor::AccelerationStructure {
+                        descriptor_type,
+                        ..
                     } => *descriptor_type as i32,
                 },
                 data: match reference {

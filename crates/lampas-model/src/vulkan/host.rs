@@ -318,6 +318,11 @@ pub enum ResourceDescriptor {
         subresource: SubresourceRange,
         layout: u32,
     },
+    AccelerationStructure {
+        structure: ObjectId,
+        descriptor_type: u32,
+        size: u64,
+    },
 }
 
 impl ResourceDescriptor {
@@ -363,6 +368,16 @@ impl ResourceDescriptor {
                 writer.u32(subresource.layer_count);
                 writer.u32(*layout);
             }
+            Self::AccelerationStructure {
+                structure,
+                descriptor_type,
+                size,
+            } => {
+                writer.u8(2);
+                writer.u32(structure.raw());
+                writer.u32(*descriptor_type);
+                writer.u64(*size);
+            }
         }
         Ok(())
     }
@@ -396,6 +411,11 @@ impl ResourceDescriptor {
                     layer_count: reader.u32()?,
                 },
                 layout: reader.u32()?,
+            }),
+            2 => Ok(Self::AccelerationStructure {
+                structure: ObjectId::from_raw(reader.u32()?),
+                descriptor_type: reader.u32()?,
+                size: reader.u64()?,
             }),
             value => Err(crate::error::Error::UnknownTag {
                 kind: "resource descriptor",
