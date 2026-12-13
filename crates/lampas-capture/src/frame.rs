@@ -1751,6 +1751,7 @@ impl Layer {
     }
 
     fn finish(&mut self, counters: (u64, u64, u64), contents: lampas_format::ChunkSpool) {
+        crate::state::audit_external_semaphores();
         if tables().capture_faulted() {
             self.request = None;
             self.release_capture_state();
@@ -1880,6 +1881,7 @@ impl Layer {
         *tables().memory_maps_write() = crate::state::MemoryMapTable::default();
         self.indirect2_declared.clear();
         self.indirect_blocked.clear();
+        crate::state::reset_external_semaphores();
     }
 }
 

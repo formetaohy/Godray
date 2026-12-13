@@ -9,7 +9,10 @@ use crate::state::{self, tables};
 
 fn semaphore_signal(semaphore: vk::Semaphore, value: u64, stage_mask: u64) -> SemaphoreSignal {
     SemaphoreSignal {
-        semaphore: state::object_id_or_none(ObjectKind::Semaphore, semaphore.as_raw() as usize),
+        semaphore: state::resolve_semaphore_alias(state::object_id_or_none(
+            ObjectKind::Semaphore,
+            semaphore.as_raw() as usize,
+        )),
         value,
         stage_mask,
     }

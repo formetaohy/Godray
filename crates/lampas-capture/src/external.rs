@@ -34,12 +34,20 @@ pub unsafe extern "system" fn get_semaphore_win32_handle(
     let result = unsafe { get(device, info, handle) };
     if result == vk::Result::SUCCESS && !info.is_null() {
         let semaphore = unsafe { (*info).semaphore };
-        note(
-            ExternalSync::Export,
-            ObjectKind::Semaphore,
-            semaphore.as_raw() as usize,
-            "vkGetSemaphoreWin32HandleKHR",
-        );
+        let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
+        let exported = if handle.is_null() {
+            false
+        } else {
+            state::note_semaphore_export(0, unsafe { *handle } as usize, id)
+        };
+        if !exported {
+            note(
+                ExternalSync::Export,
+                ObjectKind::Semaphore,
+                semaphore.as_raw() as usize,
+                "vkGetSemaphoreWin32HandleKHR",
+            );
+        }
     }
     result
 }
@@ -58,12 +66,21 @@ pub unsafe extern "system" fn get_semaphore_fd(
     let result = unsafe { get(device, info, fd) };
     if result == vk::Result::SUCCESS && !info.is_null() {
         let semaphore = unsafe { (*info).semaphore };
-        note(
-            ExternalSync::Export,
-            ObjectKind::Semaphore,
-            semaphore.as_raw() as usize,
-            "vkGetSemaphoreFdKHR",
-        );
+        let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
+        let exported = if fd.is_null() {
+            false
+        } else {
+            let value = unsafe { *fd };
+            value >= 0 && state::note_semaphore_export(1, value as usize, id)
+        };
+        if !exported {
+            note(
+                ExternalSync::Export,
+                ObjectKind::Semaphore,
+                semaphore.as_raw() as usize,
+                "vkGetSemaphoreFdKHR",
+            );
+        }
     }
     result
 }
@@ -84,12 +101,16 @@ pub unsafe extern "system" fn import_semaphore_win32_handle(
     let result = unsafe { import(device, info) };
     if result == vk::Result::SUCCESS && !info.is_null() {
         let semaphore = unsafe { (*info).semaphore };
-        note(
-            ExternalSync::Import,
-            ObjectKind::Semaphore,
-            semaphore.as_raw() as usize,
-            "vkImportSemaphoreWin32HandleKHR",
-        );
+        let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
+        let handle = unsafe { (*info).handle } as usize;
+        if !state::note_semaphore_import(0, handle, id) {
+            note(
+                ExternalSync::Import,
+                ObjectKind::Semaphore,
+                semaphore.as_raw() as usize,
+                "vkImportSemaphoreWin32HandleKHR",
+            );
+        }
     }
     result
 }
@@ -108,12 +129,16 @@ pub unsafe extern "system" fn import_semaphore_fd(
     let result = unsafe { import(device, info) };
     if result == vk::Result::SUCCESS && !info.is_null() {
         let semaphore = unsafe { (*info).semaphore };
-        note(
-            ExternalSync::Import,
-            ObjectKind::Semaphore,
-            semaphore.as_raw() as usize,
-            "vkImportSemaphoreFdKHR",
-        );
+        let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
+        let fd = unsafe { (*info).fd };
+        if fd < 0 || !state::note_semaphore_import(1, fd as usize, id) {
+            note(
+                ExternalSync::Import,
+                ObjectKind::Semaphore,
+                semaphore.as_raw() as usize,
+                "vkImportSemaphoreFdKHR",
+            );
+        }
     }
     result
 }

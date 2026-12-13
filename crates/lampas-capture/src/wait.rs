@@ -194,7 +194,10 @@ pub unsafe extern "system" fn signal_semaphore(
     let _order = crate::order::submission_order();
     state::layer().scan_watches();
     let info = unsafe { &*info };
-    let id = state::object_id_of(ObjectKind::Semaphore, info.semaphore.as_raw() as usize);
+    let id = state::resolve_semaphore_alias(state::object_id_of(
+        ObjectKind::Semaphore,
+        info.semaphore.as_raw() as usize,
+    ));
     if id.is_none() {
         return result;
     }
@@ -280,7 +283,10 @@ pub unsafe extern "system" fn wait_semaphores(
         .iter()
         .zip(values.iter())
         .filter_map(|(semaphore, value)| {
-            let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
+            let id = state::resolve_semaphore_alias(state::object_id_of(
+                ObjectKind::Semaphore,
+                semaphore.as_raw() as usize,
+            ));
             (!id.is_none()).then_some((id, *value, *semaphore))
         })
         .collect();

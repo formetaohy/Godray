@@ -1304,6 +1304,13 @@ pub struct MemoryMapTable {
     pub mapping_starts: BTreeMap<usize, usize>,
 }
 
+#[derive(Default)]
+pub struct ExternalSemaphores {
+    handles: BTreeMap<(u8, usize), ObjectId>,
+    aliases: BTreeMap<ObjectId, ObjectId>,
+    unpaired: BTreeSet<ObjectId>,
+}
+
 pub struct Tables {
     pub spool: SpoolTarget,
     pub capture_phase: std::sync::atomic::AtomicU8,
@@ -1335,6 +1342,7 @@ pub struct Tables {
     pub sparse_buffers: RwLock<HashMap<ObjectId, lampas_model::vulkan::SparseBufferMemory>>,
     pub memory_objects: RwLock<HashMap<ObjectId, MemoryObject>>,
     pub memory_owners: RwLock<HashMap<ObjectId, Vec<MemoryOwner>>>,
+    pub external_semaphores: Mutex<ExternalSemaphores>,
     pub host_write_ranges: RwLock<HostWriteRanges>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
@@ -1416,6 +1424,7 @@ impl Tables {
             sparse_images: RwLock::new(HashMap::new()),
             sparse_buffers: RwLock::new(HashMap::new()),
             memory_objects: RwLock::new(HashMap::new()),
+            external_semaphores: Mutex::new(ExternalSemaphores::default()),
             memory_owners: RwLock::new(HashMap::new()),
             host_write_ranges: RwLock::new(HostWriteRanges::default()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
@@ -4714,6 +4723,90 @@ pub fn settle_memory(handle: usize) {
 
 pub fn object_id_or_none(kind: ObjectKind, handle: usize) -> ObjectId {
     object_id_of(kind, handle)
+}
+
+pub fn object_device(id: ObjectId) -> Option<u32> {
+    tables()
+        .pending_read()
+        .get(&id)
+        .and_then(|entry| entry.device)
+}
+
+pub fn note_semaphore_export(kind: u8, handle: usize, id: ObjectId) -> bool {
+    if id.is_none() || handle == 0 {
+        return false;
+    }
+    let mut external = tables()
+        .external_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    external.handles.insert((kind, handle), id);
+    external.unpaired.insert(id);
+    true
+}
+
+pub fn note_semaphore_import(kind: u8, handle: usize, imported: ObjectId) -> bool {
+    if imported.is_none() || handle == 0 {
+        return false;
+    }
+    let mut external = tables()
+        .external_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(exported) = external.handles.get(&(kind, handle)).copied() else {
+        return false;
+    };
+    let exported = external.aliases.get(&exported).copied().unwrap_or(exported);
+    if object_device(exported) != object_device(imported) {
+        return false;
+    }
+    external.aliases.insert(imported, exported);
+    external.unpaired.remove(&exported);
+    true
+}
+
+pub fn resolve_semaphore_alias(id: ObjectId) -> ObjectId {
+    let external = tables()
+        .external_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut resolved = id;
+    let mut visited = BTreeSet::new();
+    while let Some(next) = external.aliases.get(&resolved).copied() {
+        if !visited.insert(resolved) {
+            break;
+        }
+        resolved = next;
+    }
+    resolved
+}
+
+pub fn audit_external_semaphores() {
+    let unpaired = {
+        let external = tables()
+            .external_semaphores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        external.unpaired.clone()
+    };
+    if unpaired.is_empty() {
+        return;
+    }
+    blocker_now(format!(
+        "the captured program exported semaphore(s) {} without importing them back inside the capture, so replay cannot reproduce the external signal and the capture is marked unsupported",
+        unpaired
+            .iter()
+            .map(|id| format!("#{}", id.raw()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+}
+
+pub fn reset_external_semaphores() {
+    *tables()
+        .external_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = ExternalSemaphores::default();
 }
 
 pub fn swapchain_image_of(swapchain: vk::SwapchainKHR, image_index: u32) -> Option<ObjectId> {
