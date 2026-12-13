@@ -2528,6 +2528,14 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
         "replayed submits={} cbs={}\n",
         report.submissions, report.command_buffers
     ));
+    if report.secondary.total() > 0 {
+        out.push_str(&format!(
+            "secondary executions={} recordings={} repeated={}\n",
+            report.secondary.total(),
+            report.secondary.recordings(),
+            report.secondary.repeated()
+        ));
+    }
     match &report.comparison {
         Some(comparison) => {
             if comparison.differing_bytes > 0 {

@@ -118,6 +118,29 @@ pub struct BufferRead {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SecondaryStats {
+    executions: BTreeMap<u32, usize>,
+}
+
+impl SecondaryStats {
+    pub fn record(&mut self, recording: u32) {
+        *self.executions.entry(recording).or_default() += 1;
+    }
+
+    pub fn total(&self) -> usize {
+        self.executions.values().copied().sum()
+    }
+
+    pub fn recordings(&self) -> usize {
+        self.executions.len()
+    }
+
+    pub fn repeated(&self) -> usize {
+        self.total().saturating_sub(self.recordings())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Report {
     pub device: String,
@@ -132,6 +155,7 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub submissions: usize,
     pub command_buffers: usize,
+    pub secondary: SecondaryStats,
     pub boundary: Option<u32>,
     pub validation: Option<ValidationReport>,
     pub profile: Option<Profile>,
@@ -244,6 +268,7 @@ fn finish_replay(
             .filter(|operation| matches!(operation, lampas_frame::FrameOp::Submit(_)))
             .count(),
         command_buffers: replayer.command_buffer_count,
+        secondary: replayer.secondary,
         boundary: options.boundary.map(|boundary| boundary.event),
         validation,
         profile,
@@ -514,6 +539,7 @@ fn execute_core_with(
         bound_layouts: HashMap::new(),
         bound_pipelines: HashMap::new(),
         secondaries: Vec::new(),
+        secondary: SecondaryStats::default(),
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
@@ -847,6 +873,7 @@ struct Replayer {
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
     bound_pipelines: HashMap<(vk::CommandBuffer, u32), ObjectId>,
     secondaries: Vec<(u32, usize, vk::CommandBuffer)>,
+    secondary: SecondaryStats,
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
@@ -1385,6 +1412,7 @@ impl Replayer {
         passes: &[PassState],
         family: u32,
     ) -> Result<vk::CommandBuffer, Error> {
+        self.secondary.record(recording);
         let outer_mark = self.scratch_mark;
         let pool = self.realm().pool(family)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
@@ -7625,4 +7653,20 @@ fn same_attachment(a: &Attachment, b: &Attachment) -> bool {
         && a.layout == b.layout
         && a.load_op == b.load_op
         && a.store_op == b.store_op
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_stats_count_repeated_executions() {
+        let mut stats = SecondaryStats::default();
+        stats.record(4);
+        stats.record(4);
+        stats.record(9);
+        assert_eq!(stats.total(), 3);
+        assert_eq!(stats.recordings(), 2);
+        assert_eq!(stats.repeated(), 1);
+    }
 }
