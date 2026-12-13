@@ -2374,3 +2374,23 @@ pub fn variable_descriptor_counts(info: &vk::DescriptorSetAllocateInfo<'_>) -> V
     }
     .to_vec()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_ycbcr_conversion_records_external_format() {
+        let mut external = vk::ExternalFormatANDROID::default().external_format(42);
+        let info = vk::SamplerYcbcrConversionCreateInfo::default().push_next(&mut external);
+        let conversion = sampler_ycbcr_conversion(&info);
+        assert_eq!(conversion.external_format, Some(42));
+    }
+
+    #[test]
+    fn sampler_ycbcr_conversion_without_external_format_stays_explicit() {
+        let info = vk::SamplerYcbcrConversionCreateInfo::default();
+        let conversion = sampler_ycbcr_conversion(&info);
+        assert_eq!(conversion.external_format, None);
+    }
+}

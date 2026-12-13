@@ -486,6 +486,10 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
     let object = Object::SamplerYcbcrConversion(translate::sampler_ycbcr_conversion(unsafe {
         &*create_info
     }));
+    let external_format = match &object {
+        Object::SamplerYcbcrConversion(conversion) => conversion.external_format,
+        _ => None,
+    };
     state::register_object_shared(
         device,
         ObjectKind::SamplerYcbcrConversion,
@@ -493,6 +497,15 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
         object,
         ResourceEntry::Other,
     );
+    let id = state::object_id_of(
+        ObjectKind::SamplerYcbcrConversion,
+        handle_of(unsafe { *conversion }),
+    );
+    if let Some(format) = external_format {
+        state::blocker_now(format!(
+            "sampler YCbCr conversion #{id} uses external format {format}, which replay cannot recreate without the original Android hardware buffer; the capture is marked unsupported"
+        ));
+    }
     result
 }
 
