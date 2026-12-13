@@ -568,9 +568,10 @@ fn snapshot_range(
     let end = start.checked_add(length as u64)?;
     while position < end {
         let page = usize::try_from(position / platform::page_size()).ok()?;
-        let (_, _, snapshot) = claimed
-            .iter()
-            .find(|(candidate, _, _)| *candidate == page)?;
+        let index = claimed
+            .binary_search_by_key(&page, |(candidate, _, _)| *candidate)
+            .ok()?;
+        let (_, _, snapshot) = &claimed[index];
         let page_start = page as u64 * platform::page_size();
         let offset = usize::try_from(position - page_start).ok()?;
         let available = snapshot.len().saturating_sub(offset);
@@ -653,7 +654,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     );
     candidates.sort_unstable();
     candidates.dedup();
-    let claimed: Vec<(usize, bool, Vec<u8>)>;
+    let mut claimed: Vec<(usize, bool, Vec<u8>)>;
     let mappings: Vec<Mapping>;
     {
         let _critical = fault_critical();
@@ -722,6 +723,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         }
         claimed = claimed_pages;
     }
+    claimed.sort_unstable_by_key(|(page, _, _)| *page);
     let mut scans: Vec<PageScan> = if claimed.len() >= PARALLEL_PAGE_MIN {
         let workers = std::thread::available_parallelism()
             .map(|value| value.get())
