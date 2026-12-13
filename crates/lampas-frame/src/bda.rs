@@ -320,3 +320,118 @@ pub fn end_snapshot_resources(capture: &Capture, frame: u32) -> Vec<(ObjectId, S
         .map(|(key, _)| (key.1, snapshot_route(capture, frame, key.1, &intervals)))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_model::vulkan::{ComputePipeline, Object, PipelineStage, Shader};
+
+    use super::*;
+
+    const OP_CAPABILITY: u32 = 17;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_STORE: u32 = 62;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const CAPABILITY_SHADER: u32 = 1;
+    const CAPABILITY_PHYSICAL_STORAGE: u32 = 5347;
+    const STORAGE_PHYSICAL: u32 = 5349;
+
+    fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+        words.extend_from_slice(operands);
+        words
+    }
+
+    fn pack_name(name: &str) -> Vec<u32> {
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect()
+    }
+
+    fn module(write: bool) -> Vec<u32> {
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+        for capability in [CAPABILITY_SHADER, CAPABILITY_PHYSICAL_STORAGE] {
+            words.extend(inst(OP_CAPABILITY, &[capability]));
+        }
+        words.extend(inst(OP_MEMORY_MODEL, &[0, 1]));
+        let mut entry = vec![5, 1];
+        entry.extend(pack_name("main"));
+        words.extend(inst(OP_ENTRY_POINT, &entry));
+        words.extend(inst(OP_TYPE_VOID, &[2]));
+        words.extend(inst(OP_TYPE_INT, &[3, 32, 0]));
+        words.extend(inst(OP_TYPE_FUNCTION, &[4, 2]));
+        words.extend(inst(OP_TYPE_POINTER, &[5, STORAGE_PHYSICAL, 3]));
+        if write {
+            words.extend(inst(OP_CONSTANT, &[3, 6, 7]));
+            words.extend(inst(OP_VARIABLE, &[5, 7, STORAGE_PHYSICAL]));
+        }
+        words.extend(inst(OP_FUNCTION, &[2, 1, 0, 4]));
+        words.extend(inst(OP_LABEL, &[8]));
+        if write {
+            words.extend(inst(OP_STORE, &[7, 6]));
+        }
+        words.extend(inst(OP_RETURN, &[]));
+        words.extend(inst(OP_FUNCTION_END, &[]));
+        words
+    }
+
+    fn capture(code: Vec<u32>) -> (Capture, ObjectId) {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let shader = ObjectId::from_raw(1);
+        let pipeline = ObjectId::from_raw(2);
+        capture.objects.insert(
+            shader,
+            Some(0),
+            "shader".to_owned(),
+            Object::Shader(Shader { code }),
+        );
+        capture.objects.insert(
+            pipeline,
+            Some(0),
+            "pipeline".to_owned(),
+            Object::ComputePipeline(ComputePipeline {
+                layout: ObjectId::NONE,
+                stage: PipelineStage {
+                    stage: 0x20,
+                    module: shader,
+                    entry_point: "main".to_owned(),
+                    specialization: Default::default(),
+                },
+                flags: 0,
+            }),
+        );
+        (capture, pipeline)
+    }
+
+    #[test]
+    fn bda_write_shader_marks_its_compute_stage() {
+        let (capture, pipeline) = capture(module(true));
+        let model = BdaModel::build(&capture);
+        assert_ne!(model.writes(Some(pipeline), &BTreeMap::new()), 0);
+    }
+
+    #[test]
+    fn bda_read_only_shader_leaves_the_stage_unmarked() {
+        let (capture, pipeline) = capture(module(false));
+        let model = BdaModel::build(&capture);
+        assert_eq!(model.writes(Some(pipeline), &BTreeMap::new()), 0);
+    }
+}
