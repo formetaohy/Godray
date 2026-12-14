@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_format::chunk::ids;
-use lampas_format::policy::Category;
+use lampas_format::policy::{Category, compress};
+use lampas_format::reader::{RawHeader, decode_payload};
 use lampas_format::spool::ChunkSpool;
+use lampas_format::stream::FLAG_COMPRESSED;
 use lampas_format::{DedupBlock, SpoolTarget};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -65,6 +67,32 @@ fn streaming_dedup_block_matches_payload_push() {
         assert_eq!(legacy.stats(), streaming.stats());
     }
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn compressed_dedup_block_decodes_key_and_data() {
+    let data = vec![0u8; 64 << 10];
+    let key = xxhash_rust::xxh3::xxh3_128(&data).to_le_bytes();
+    let compressed = compress(Category::Geometry, &data)
+        .unwrap()
+        .expect("zeros must compress");
+    let mut stored = key.to_vec();
+    stored.extend_from_slice(&compressed);
+    let mut payload = key.to_vec();
+    payload.extend_from_slice(&data);
+    let header = RawHeader {
+        id: ids::DEDUP_BLOCK,
+        flags: FLAG_COMPRESSED,
+        category: Category::Geometry,
+        part: 0,
+        last: false,
+        stored_len: stored.len() as u32,
+        raw_len: payload.len() as u32,
+        checksum: xxhash_rust::xxh3::xxh3_64(&payload),
+    };
+    let decoded = decode_payload(&header, stored).unwrap();
+    assert_eq!(&decoded[..16], &key);
+    assert_eq!(&decoded[16..], data);
 }
 
 #[test]

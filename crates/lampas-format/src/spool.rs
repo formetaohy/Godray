@@ -374,21 +374,19 @@ impl ChunkSpool {
             id: crate::chunk::ids::DEDUP_BLOCK,
             size: raw as u64,
         })?;
-        let payload = if raw >= category.policy().threshold {
-            let mut payload = Vec::with_capacity(raw);
-            payload.extend_from_slice(&key);
-            payload.extend_from_slice(data);
-            policy::compress(category, &payload)?
+        let payload = if data.len() >= category.policy().threshold {
+            policy::compress(category, data)?
         } else {
             None
         };
-        let stored_len = match &payload {
-            Some(bytes) => u32::try_from(bytes.len()).map_err(|_| Error::ChunkTooLarge {
+        let stored_data_len = payload.as_ref().map_or(data.len(), Vec::len);
+        let stored_len = DEDUP_KEY_BYTES
+            .checked_add(stored_data_len)
+            .and_then(|stored| u32::try_from(stored).ok())
+            .ok_or(Error::ChunkTooLarge {
                 id: crate::chunk::ids::DEDUP_BLOCK,
-                size: bytes.len() as u64,
-            })?,
-            None => raw_len,
-        };
+                size: stored_data_len as u64,
+            })?;
         if u64::from(stored_len) > MAX_CHUNK_BYTES {
             return Err(Error::ChunkTooLarge {
                 id: crate::chunk::ids::DEDUP_BLOCK,
@@ -411,12 +409,10 @@ impl ChunkSpool {
         );
         let offset = self.len();
         self.append(&header)?;
+        self.append(&key)?;
         match &payload {
             Some(bytes) => self.append(bytes)?,
-            None => {
-                self.append(&key)?;
-                self.append(data)?;
-            }
+            None => self.append(data)?,
         }
         self.register_dedup(key, offset);
         self.chunks = self
@@ -738,6 +734,9 @@ fn encode_pieces(pieces: &[Piece<'_>]) -> Result<Vec<Encoded>, Error> {
 }
 
 fn encode_piece(piece: &Piece<'_>) -> Result<Encoded, Error> {
+    if piece.id == crate::chunk::ids::DEDUP_BLOCK {
+        return encode_dedup_piece(piece);
+    }
     let raw_len = u32::try_from(piece.payload.len()).map_err(|_| Error::ChunkTooLarge {
         id: piece.id,
         size: piece.payload.len() as u64,
@@ -779,6 +778,52 @@ fn encode_piece(piece: &Piece<'_>) -> Result<Encoded, Error> {
             true => Some(dedup_key_of(piece.payload)?),
             false => None,
         },
+    })
+}
+
+fn encode_dedup_piece(piece: &Piece<'_>) -> Result<Encoded, Error> {
+    if piece.fragmented {
+        return Err(Error::DedupIndex("a dedup block cannot be fragmented"));
+    }
+    let key = dedup_key_of(piece.payload)?;
+    let data = &piece.payload[16..];
+    let raw_len = u32::try_from(piece.payload.len()).map_err(|_| Error::ChunkTooLarge {
+        id: piece.id,
+        size: piece.payload.len() as u64,
+    })?;
+    let compressed = policy::compress(piece.category, data)?;
+    let stored = compressed.as_ref().map_or(data, Vec::as_slice);
+    let stored_len = u32::try_from(16 + stored.len()).map_err(|_| Error::ChunkTooLarge {
+        id: piece.id,
+        size: stored.len() as u64,
+    })?;
+    if u64::from(stored_len) > MAX_CHUNK_BYTES {
+        return Err(Error::ChunkTooLarge {
+            id: piece.id,
+            size: u64::from(stored_len),
+        });
+    }
+    let mut bytes = Vec::with_capacity(CHUNK_HEADER_LEN + 16 + stored.len());
+    bytes.extend_from_slice(&chunk_header(
+        piece.id,
+        piece.category,
+        piece.part,
+        piece.last,
+        piece.fragmented,
+        raw_len,
+        xxhash_rust::xxh3::xxh3_64(piece.payload),
+        stored_len,
+        compressed.is_some(),
+    ));
+    bytes.extend_from_slice(&key);
+    bytes.extend_from_slice(stored);
+    Ok(Encoded {
+        bytes,
+        category: piece.category,
+        raw: u64::from(raw_len),
+        stored: u64::from(stored_len),
+        compressed: compressed.is_some(),
+        dedup_key: Some(key),
     })
 }
 

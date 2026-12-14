@@ -150,7 +150,31 @@ pub fn decode_payload(header: &RawHeader, stored: Vec<u8>) -> Result<Vec<u8>, Er
     if stored.len() as u64 != u64::from(header.stored_len) {
         return Err(Error::PayloadOverflow { id: header.id });
     }
-    let data = if header.flags & FLAG_COMPRESSED != 0 {
+    let data = if header.id == ids::DEDUP_BLOCK {
+        if stored.len() < 16 || header.raw_len < 16 {
+            return Err(Error::DedupIndex(
+                "a dedup block payload is shorter than its key",
+            ));
+        }
+        let (key, body) = stored.split_at(16);
+        let raw_len = header.raw_len as usize;
+        let data_len = raw_len - 16;
+        let mut payload = vec![0u8; raw_len];
+        payload[..16].copy_from_slice(key);
+        if header.flags & FLAG_COMPRESSED != 0 {
+            let written = zstd::bulk::decompress_to_buffer(body, &mut payload[16..])
+                .map_err(|_| Error::Decompress { id: header.id })?;
+            if written != data_len {
+                return Err(Error::PayloadOverflow { id: header.id });
+            }
+        } else {
+            if body.len() != data_len {
+                return Err(Error::PayloadOverflow { id: header.id });
+            }
+            payload[16..].copy_from_slice(body);
+        }
+        payload
+    } else if header.flags & FLAG_COMPRESSED != 0 {
         zstd::bulk::decompress(&stored, header.raw_len as usize)
             .map_err(|_| Error::Decompress { id: header.id })?
     } else {
