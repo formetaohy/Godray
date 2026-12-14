@@ -311,7 +311,8 @@ fn faulted(address: usize) -> bool {
     let Some(state) = watch.states.get(page) else {
         return false;
     };
-    match state.load(Ordering::Acquire) {
+    let current = state.load(Ordering::Acquire);
+    match current {
         PROTECTED => {
             let mappings = watch
                 .mappings
@@ -325,19 +326,22 @@ fn faulted(address: usize) -> bool {
                 open_watches().fetch_add(1, Ordering::AcqRel);
             }
             watch.queue_dirty(page);
-            true
         }
         SCANNING => {
             state.store(DIRTY, Ordering::Release);
             watch.shadow.open_page(page);
-            true
+            watch.queue_dirty(page);
+        }
+        DIRTY => {
+            watch.shadow.open_page(page);
+            watch.queue_dirty(page);
         }
         OPEN => {
             watch.shadow.open_page(page);
-            true
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }
 
 fn install() {
@@ -799,7 +803,8 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             .collect();
         watch.shadow.seal_pages(&seal);
         let mut pages = Vec::new();
-        for page in seal {
+        for page in &seal {
+            let page = *page;
             if watch.states[page]
                 .compare_exchange(OPEN, SCANNING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -811,6 +816,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             }
         }
         if pages.is_empty() {
+            watch.shadow.open_pages(&seal);
             return;
         }
         crate::writerproof::account_scan();
@@ -1265,6 +1271,30 @@ mod tests {
         let _ = finish(memory);
         assert!(observed.load(Ordering::Relaxed) > 0);
         assert_eq!(torn.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn repeated_fault_on_a_scanned_page_stays_handled() {
+        let memory = ObjectId::from_raw(0x7f00_100c);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        let watch = find(memory).expect("watch");
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0) };
+        {
+            let _critical = fault_critical();
+            watch.states[0].store(SCANNING, Ordering::Release);
+            watch.shadow.seal_all();
+        }
+        assert!(faulted(shadow));
+        assert_eq!(watch.states[0].load(Ordering::Acquire), DIRTY);
+        assert!(faulted(shadow));
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x5a) };
+        let sweep = finish(memory);
+        assert_eq!(real[0], 0x5a);
+        assert!(sweep.writes().iter().any(|(written, start, bytes)| {
+            *written == memory && *start == 0 && bytes.first() == Some(&0x5a)
+        }));
+        crate::writerproof::forget(memory);
     }
 
     #[test]

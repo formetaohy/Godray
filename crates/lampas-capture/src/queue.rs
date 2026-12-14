@@ -378,6 +378,49 @@ fn sibling_copy_waits(device: usize, queue: vk::Queue) -> Vec<(vk::Semaphore, u6
     waits
 }
 
+fn sibling_work_waits(device: usize, queue: vk::Queue) -> Vec<(vk::Semaphore, u64)> {
+    let mut waits = Vec::new();
+    for (handle, sync) in state::device_queue_syncs(device) {
+        if handle == queue.as_raw() as usize {
+            continue;
+        }
+        let water = sync.work.high_water();
+        if water > 0 {
+            waits.push((sync.work.semaphore, water));
+        }
+    }
+    waits
+}
+
+pub fn submit_copy_command_buffers(
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_buffers: &[vk::CommandBuffer],
+    fence: vk::Fence,
+) -> Result<(), vk::Result> {
+    let _serial = crate::timelines::serialize_submission();
+    let timeline = state::queue_timeline_sync(queue)
+        .map(|(owner, sync)| (sync, sibling_work_waits(owner, queue)));
+    match &timeline {
+        Some((sync, waits)) => {
+            let _call = crate::gate::driver().enter(queue);
+            let value = _serial.allocate(&sync.copies);
+            let built = crate::timelines::InjectedSubmits::build(
+                &[vk::SubmitInfo::default().command_buffers(command_buffers)],
+                waits,
+                Some((sync.copies.semaphore, value)),
+            )
+            .expect("lampas copy submissions carry no chained structures");
+            unsafe { device.queue_submit(queue, built.infos(), fence) }
+        }
+        None => {
+            let submits = [vk::SubmitInfo::default().command_buffers(command_buffers)];
+            let _call = crate::gate::driver().enter(queue);
+            unsafe { device.queue_submit(queue, &submits, fence) }
+        }
+    }
+}
+
 fn injected_submit(
     entry: &SubmitEntry,
     queue: vk::Queue,
@@ -386,6 +429,7 @@ fn injected_submit(
     submits: &SubmitSlice<'_>,
     fence: vk::Fence,
 ) -> Option<vk::Result> {
+    let _serial = crate::timelines::serialize_submission();
     let waits = sibling_copy_waits(device, queue);
     let _call = crate::gate::driver().enter(queue);
     match submits {
@@ -393,7 +437,7 @@ fn injected_submit(
             if !crate::timelines::InjectedSubmits::valid(slice) {
                 return None;
             }
-            let value = sync.work.allocate();
+            let value = _serial.allocate(&sync.work);
             let built = crate::timelines::InjectedSubmits::build(
                 slice,
                 &waits,
@@ -411,7 +455,7 @@ fn injected_submit(
         }
         SubmitSlice::Extended(slice) => {
             let extended = entry.extended?;
-            let value = sync.work.allocate();
+            let value = _serial.allocate(&sync.work);
             let built = crate::timelines::InjectedSubmits2::build(
                 slice,
                 &waits,

@@ -2769,45 +2769,12 @@ impl Snapshot {
             return None;
         }
         let command_buffers = [command_buffer];
-        let timeline = crate::state::queue_timeline_sync(self.queue).map(|(owner, sync)| {
-            let mut waits: Vec<(vk::Semaphore, u64)> = Vec::new();
-            for (handle, sibling) in crate::state::device_queue_syncs(owner) {
-                if handle == self.queue.as_raw() as usize {
-                    continue;
-                }
-                let water = sibling.work.high_water();
-                if water > 0 {
-                    waits.push((sibling.work.semaphore, water));
-                }
-            }
-            (sync, waits)
-        });
         if unsafe { device.reset_fences(&[fence]) }.is_err() {
             warnings.push("content snapshot fence could not be reset".to_owned());
             return None;
         }
-        let submitted = match &timeline {
-            Some((sync, waits)) => {
-                let value = sync.copies.allocate();
-                let built = crate::timelines::InjectedSubmits::build(
-                    &[vk::SubmitInfo::default().command_buffers(&command_buffers)],
-                    waits,
-                    Some((sync.copies.semaphore, value)),
-                )
-                .expect("lampas copy submissions carry no chained structures");
-                unsafe {
-                    let _call = crate::gate::driver().enter(self.queue);
-                    device.queue_submit(self.queue, built.infos(), fence)
-                }
-            }
-            None => {
-                let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-                unsafe {
-                    let _call = crate::gate::driver().enter(self.queue);
-                    device.queue_submit(self.queue, &submits, fence)
-                }
-            }
-        };
+        let submitted =
+            crate::queue::submit_copy_command_buffers(device, self.queue, &command_buffers, fence);
         if submitted.is_err() {
             warnings.push("content snapshot could not be submitted".to_owned());
             return None;
@@ -4076,41 +4043,12 @@ impl Snapshot {
         }
         if !failed {
             let command_buffers = [command_buffer];
-            let timeline = crate::state::queue_timeline_sync(self.queue).map(|(owner, sync)| {
-                let mut waits: Vec<(vk::Semaphore, u64)> = Vec::new();
-                for (handle, sibling) in crate::state::device_queue_syncs(owner) {
-                    if handle == self.queue.as_raw() as usize {
-                        continue;
-                    }
-                    let water = sibling.work.high_water();
-                    if water > 0 {
-                        waits.push((sibling.work.semaphore, water));
-                    }
-                }
-                (sync, waits)
-            });
-            let outcome = match &timeline {
-                Some((sync, waits)) => {
-                    let value = sync.copies.allocate();
-                    let built = crate::timelines::InjectedSubmits::build(
-                        &[vk::SubmitInfo::default().command_buffers(&command_buffers)],
-                        waits,
-                        Some((sync.copies.semaphore, value)),
-                    )
-                    .expect("lampas copy submissions carry no chained structures");
-                    unsafe {
-                        let _call = crate::gate::driver().enter(self.queue);
-                        device.queue_submit(self.queue, built.infos(), fence)
-                    }
-                }
-                None => {
-                    let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-                    unsafe {
-                        let _call = crate::gate::driver().enter(self.queue);
-                        device.queue_submit(self.queue, &submits, fence)
-                    }
-                }
-            };
+            let outcome = crate::queue::submit_copy_command_buffers(
+                device,
+                self.queue,
+                &command_buffers,
+                fence,
+            );
             if outcome.is_err() {
                 warnings.push("indirect readback could not be submitted".to_owned());
                 failed = true;

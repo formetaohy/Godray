@@ -1,7 +1,28 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ash::vk::{self, Handle};
+
+pub struct SubmissionGuard {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl SubmissionGuard {
+    pub fn allocate(&self, timeline: &Timeline) -> u64 {
+        timeline.allocate()
+    }
+}
+
+pub fn serialize_submission() -> SubmissionGuard {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    SubmissionGuard {
+        _guard: LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    }
+}
 
 pub struct Timeline {
     pub semaphore: vk::Semaphore,
@@ -9,7 +30,7 @@ pub struct Timeline {
 }
 
 impl Timeline {
-    pub fn allocate(&self) -> u64 {
+    fn allocate(&self) -> u64 {
         self.high_water.fetch_add(1, Ordering::AcqRel) + 1
     }
 
