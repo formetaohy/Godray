@@ -1941,6 +1941,44 @@ impl Replayer {
                     };
                 }
             }
+            Command::BindDescriptorBufferEmbeddedSamplers {
+                bind_point,
+                layout,
+                set,
+            } => {
+                let pipeline_layout = *self
+                    .scene
+                    .pipeline_layouts
+                    .get(layout)
+                    .ok_or(Error::MissingObject(layout.raw()))?;
+                let Some(Object::PipelineLayout(description)) =
+                    capture.objects.get(*layout).map(|entry| &entry.object)
+                else {
+                    return Err(Error::MissingObject(layout.raw()));
+                };
+                let set_layout = description.set_layouts.get(*set as usize).copied().ok_or(
+                    Error::MissingPipelineLayoutSet {
+                        layout: layout.raw(),
+                        set: *set,
+                    },
+                )?;
+                let handle = *self
+                    .scene
+                    .embedded_sampler_sets
+                    .get(&set_layout)
+                    .ok_or(Error::MissingObject(set_layout.raw()))?;
+                let point = vk::PipelineBindPoint::from_raw(*bind_point as i32);
+                unsafe {
+                    self.realm().device.cmd_bind_descriptor_sets(
+                        buffer,
+                        point,
+                        pipeline_layout,
+                        *set,
+                        std::slice::from_ref(&handle),
+                        &[],
+                    )
+                };
+            }
             Command::BindDescriptorBuffers { .. } => {}
             Command::BindResourceHeap {
                 buffer: heap,
@@ -2260,6 +2298,110 @@ impl Replayer {
                         )
                     };
                 }
+            }
+            Command::BindTransformFeedbackBuffers {
+                first_binding,
+                buffers,
+            } => {
+                let Some(bind) = self.realm().optional.cmd_bind_transform_feedback_buffers else {
+                    return Err(Error::UnsupportedCommand("transform feedback binding"));
+                };
+                let mut handles = Vec::with_capacity(buffers.len());
+                let mut offsets = Vec::with_capacity(buffers.len());
+                let mut sizes = Vec::with_capacity(buffers.len());
+                for binding in buffers {
+                    handles.push(self.scene.buffer(binding.buffer)?);
+                    offsets.push(binding.offset);
+                    sizes.push(binding.size.unwrap_or(u64::MAX));
+                }
+                unsafe {
+                    bind(
+                        buffer,
+                        *first_binding,
+                        buffers.len() as u32,
+                        handles.as_ptr(),
+                        offsets.as_ptr(),
+                        sizes.as_ptr(),
+                    )
+                };
+            }
+            Command::BeginTransformFeedback {
+                first_counter,
+                counters,
+            } => {
+                let Some(begin) = self.realm().optional.cmd_begin_transform_feedback else {
+                    return Err(Error::UnsupportedCommand("transform feedback begin"));
+                };
+                let (handles, offsets) = self.transform_feedback_counters(counters)?;
+                let handles_ptr = match counters.is_empty() {
+                    true => std::ptr::null(),
+                    false => handles.as_ptr(),
+                };
+                let offsets_ptr = match counters.is_empty() {
+                    true => std::ptr::null(),
+                    false => offsets.as_ptr(),
+                };
+                unsafe {
+                    begin(
+                        buffer,
+                        *first_counter,
+                        counters.len() as u32,
+                        handles_ptr,
+                        offsets_ptr,
+                    )
+                };
+            }
+            Command::EndTransformFeedback {
+                first_counter,
+                counters,
+            } => {
+                let Some(end) = self.realm().optional.cmd_end_transform_feedback else {
+                    return Err(Error::UnsupportedCommand("transform feedback end"));
+                };
+                let (handles, offsets) = self.transform_feedback_counters(counters)?;
+                let handles_ptr = match counters.is_empty() {
+                    true => std::ptr::null(),
+                    false => handles.as_ptr(),
+                };
+                let offsets_ptr = match counters.is_empty() {
+                    true => std::ptr::null(),
+                    false => offsets.as_ptr(),
+                };
+                unsafe {
+                    end(
+                        buffer,
+                        *first_counter,
+                        counters.len() as u32,
+                        handles_ptr,
+                        offsets_ptr,
+                    )
+                };
+            }
+            Command::DrawIndirectByteCount {
+                instance_count,
+                first_instance,
+                counter,
+                counter_offset,
+                counter_value_offset,
+                vertex_stride,
+            } => {
+                let Some(draw) = self.realm().optional.cmd_draw_indirect_byte_count else {
+                    return Err(Error::UnsupportedCommand(
+                        "transform feedback byte count draw",
+                    ));
+                };
+                let handle = self.scene.buffer(*counter)?;
+                unsafe {
+                    draw(
+                        buffer,
+                        *instance_count,
+                        *first_instance,
+                        handle,
+                        *counter_offset,
+                        *counter_value_offset,
+                        *vertex_stride,
+                    )
+                };
             }
             Command::DrawMulti {
                 draws,
@@ -4557,6 +4699,22 @@ impl Replayer {
             self.ensure_image_layout(buffer, image, &range, layout)?;
         }
         Ok(())
+    }
+
+    fn transform_feedback_counters(
+        &self,
+        counters: &[lampas_model::vulkan::TransformFeedbackCounter],
+    ) -> Result<(Vec<vk::Buffer>, Vec<vk::DeviceSize>), Error> {
+        let mut handles = Vec::with_capacity(counters.len());
+        let mut offsets = Vec::with_capacity(counters.len());
+        for counter in counters {
+            handles.push(match counter.buffer.is_none() {
+                true => vk::Buffer::null(),
+                false => self.scene.buffer(counter.buffer)?,
+            });
+            offsets.push(counter.offset);
+        }
+        Ok((handles, offsets))
     }
 
     fn ensure_binding_layouts(

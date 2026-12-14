@@ -1267,6 +1267,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
                 vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT.as_raw(),
                 vk::StructureType::PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT
                     .as_raw(),
+                vk::StructureType::PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT.as_raw(),
             ],
         );
     }
@@ -1604,6 +1605,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         viewport_w_scaling,
         coarse_sample_order,
         coverage,
+        rasterization_stream: rasterization.rasterization_stream,
     }
 }
 
@@ -1843,6 +1845,7 @@ struct RasterizationState {
     line_stipple_pattern: u32,
     depth_clip_enable: Option<bool>,
     conservative: Option<ConservativeRasterization>,
+    rasterization_stream: Option<u32>,
 }
 
 fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> RasterizationState {
@@ -1863,6 +1866,7 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
             line_stipple_pattern: 0,
             depth_clip_enable: None,
             conservative: None,
+            rasterization_stream: None,
         };
     };
     let provoking_vertex_mode = unsafe {
@@ -1901,6 +1905,13 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
             overestimation: conservative.extra_primitive_overestimation_size,
         }
     });
+    let rasterization_stream = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRasterizationStateStreamCreateInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { *pointer }.rasterization_stream);
     RasterizationState {
         polygon_mode: state.polygon_mode.as_raw() as u32,
         cull_mode: state.cull_mode.as_raw(),
@@ -1917,6 +1928,7 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         provoking_vertex_mode,
         depth_clip_enable,
         conservative,
+        rasterization_stream,
         line_rasterization_mode: line
             .map(|line| line.line_rasterization_mode.as_raw() as u32)
             .unwrap_or(0),

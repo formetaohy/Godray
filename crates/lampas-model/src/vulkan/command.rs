@@ -242,6 +242,11 @@ pub mod tag {
     pub const BIND_RESOURCE_HEAP: u8 = 70;
     pub const BIND_SAMPLER_HEAP: u8 = 71;
     pub const PUSH_DATA: u8 = 72;
+    pub const BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS: u8 = 73;
+    pub const BIND_TRANSFORM_FEEDBACK_BUFFERS: u8 = 74;
+    pub const BEGIN_TRANSFORM_FEEDBACK: u8 = 75;
+    pub const END_TRANSFORM_FEEDBACK: u8 = 76;
+    pub const DRAW_INDIRECT_BYTE_COUNT: u8 = 77;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +297,19 @@ pub struct VertexBufferBinding {
 
 #[derive(Clone, Copy, Debug)]
 pub struct BufferSlice {
+    pub buffer: ObjectId,
+    pub offset: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TransformFeedbackBuffer {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TransformFeedbackCounter {
     pub buffer: ObjectId,
     pub offset: u64,
 }
@@ -561,6 +579,26 @@ pub enum Command {
         stride: u32,
         indexed: bool,
     },
+    DrawIndirectByteCount {
+        instance_count: u32,
+        first_instance: u32,
+        counter: ObjectId,
+        counter_offset: u64,
+        counter_value_offset: u32,
+        vertex_stride: u32,
+    },
+    BindTransformFeedbackBuffers {
+        first_binding: u32,
+        buffers: Vec<TransformFeedbackBuffer>,
+    },
+    BeginTransformFeedback {
+        first_counter: u32,
+        counters: Vec<TransformFeedbackCounter>,
+    },
+    EndTransformFeedback {
+        first_counter: u32,
+        counters: Vec<TransformFeedbackCounter>,
+    },
     Dispatch {
         x: u32,
         y: u32,
@@ -809,6 +847,11 @@ pub enum Command {
         bind_point: u32,
         layout: ObjectId,
         sets: Vec<DescriptorBufferSet>,
+    },
+    BindDescriptorBufferEmbeddedSamplers {
+        bind_point: u32,
+        layout: ObjectId,
+        set: u32,
     },
     SetDeviceMask {
         mask: u32,
@@ -1391,6 +1434,31 @@ fn get_vertex_binding(reader: &mut Reader<'_>) -> Result<VertexBufferBinding> {
     })
 }
 
+fn get_transform_feedback_counters(
+    reader: &mut Reader<'_>,
+) -> Result<Vec<TransformFeedbackCounter>> {
+    get_vec(reader, |reader| {
+        Ok(TransformFeedbackCounter {
+            buffer: get_object(reader)?,
+            offset: reader.u64()?,
+        })
+    })
+}
+
+fn transform_feedback_counters(counters: &[TransformFeedbackCounter]) -> String {
+    if counters.is_empty() {
+        return "-".to_owned();
+    }
+    counters
+        .iter()
+        .map(|counter| match counter.buffer.is_none() {
+            true => "-".to_owned(),
+            false => format!("#{}@{}", counter.buffer, counter.offset),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn put_buffer_slice(writer: &mut Writer, slice: &BufferSlice) {
     put_object(writer, slice.buffer);
     writer.u64(slice.offset);
@@ -1782,6 +1850,9 @@ impl Command {
                 ..
             } => heap_vec(sets).saturating_add(heap_vec(dynamic_offsets)),
             Self::BindVertexBuffers { buffers, .. } => heap_vec(buffers),
+            Self::BindTransformFeedbackBuffers { buffers, .. } => heap_vec(buffers),
+            Self::BeginTransformFeedback { counters, .. }
+            | Self::EndTransformFeedback { counters, .. } => heap_vec(counters),
             Self::PushConstants { data, .. } => heap_vec(data),
             Self::PushData { data, .. } => heap_vec(data),
             Self::SetViewport { viewports, .. } => heap_vec(viewports),
@@ -1877,7 +1948,9 @@ impl Command {
             | Self::CopyQueryPoolResultsMemory { .. }
             | Self::WriteMemoryMarker { .. }
             | Self::BindResourceHeap { .. }
-            | Self::BindSamplerHeap { .. } => 0,
+            | Self::BindSamplerHeap { .. }
+            | Self::BindDescriptorBufferEmbeddedSamplers { .. }
+            | Self::DrawIndirectByteCount { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -1889,6 +1962,7 @@ impl Command {
                 | Self::DrawIndexed { .. }
                 | Self::DrawIndirect { .. }
                 | Self::DrawIndirectCount { .. }
+                | Self::DrawIndirectByteCount { .. }
                 | Self::DrawMulti { .. }
                 | Self::DrawMultiIndexed { .. }
                 | Self::DrawMeshTasks { .. }
@@ -2156,6 +2230,32 @@ impl Command {
                 max_draw_count: reader.u32()?,
                 stride: reader.u32()?,
             },
+            tag::DRAW_INDIRECT_BYTE_COUNT => Self::DrawIndirectByteCount {
+                instance_count: reader.u32()?,
+                first_instance: reader.u32()?,
+                counter: get_object(reader)?,
+                counter_offset: reader.u64()?,
+                counter_value_offset: reader.u32()?,
+                vertex_stride: reader.u32()?,
+            },
+            tag::BIND_TRANSFORM_FEEDBACK_BUFFERS => Self::BindTransformFeedbackBuffers {
+                first_binding: reader.u32()?,
+                buffers: get_vec(reader, |reader| {
+                    Ok(TransformFeedbackBuffer {
+                        buffer: get_object(reader)?,
+                        offset: reader.u64()?,
+                        size: get_option_u64(reader)?,
+                    })
+                })?,
+            },
+            tag::BEGIN_TRANSFORM_FEEDBACK => Self::BeginTransformFeedback {
+                first_counter: reader.u32()?,
+                counters: get_transform_feedback_counters(reader)?,
+            },
+            tag::END_TRANSFORM_FEEDBACK => Self::EndTransformFeedback {
+                first_counter: reader.u32()?,
+                counters: get_transform_feedback_counters(reader)?,
+            },
             tag::DISPATCH_BASE => Self::DispatchBase {
                 base_x: reader.u32()?,
                 base_y: reader.u32()?,
@@ -2338,6 +2438,13 @@ impl Command {
                     })
                 })?,
             },
+            tag::BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS => {
+                Self::BindDescriptorBufferEmbeddedSamplers {
+                    bind_point: reader.u32()?,
+                    layout: get_object(reader)?,
+                    set: reader.u32()?,
+                }
+            }
             tag::SET_DEVICE_MASK => Self::SetDeviceMask {
                 mask: reader.u32()?,
             },
@@ -2575,6 +2682,55 @@ impl std::fmt::Display for Command {
             } => write!(
                 formatter,
                 "DispatchBase({base_x}, {base_y}, {base_z}, {group_count_x}, {group_count_y}, {group_count_z})"
+            ),
+            Self::DrawIndirectByteCount {
+                instance_count,
+                first_instance,
+                counter,
+                counter_offset,
+                counter_value_offset,
+                vertex_stride,
+            } => write!(
+                formatter,
+                "DrawIndirectByteCount({instance_count} instances from {first_instance}, #{counter} + {counter_offset} - {counter_value_offset}, stride {vertex_stride})"
+            ),
+            Self::BindTransformFeedbackBuffers {
+                first_binding,
+                buffers,
+            } => write!(
+                formatter,
+                "BindTransformFeedbackBuffers({first_binding}, {})",
+                buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, binding)| format!(
+                        "{}:#{}@{}{}",
+                        first_binding.saturating_add(index as u32),
+                        binding.buffer,
+                        binding.offset,
+                        match binding.size {
+                            Some(size) => format!("+{size}"),
+                            None => String::new(),
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::BeginTransformFeedback {
+                first_counter,
+                counters,
+            } => write!(
+                formatter,
+                "BeginTransformFeedback({first_counter}, {})",
+                transform_feedback_counters(counters)
+            ),
+            Self::EndTransformFeedback {
+                first_counter,
+                counters,
+            } => write!(
+                formatter,
+                "EndTransformFeedback({first_counter}, {})",
+                transform_feedback_counters(counters)
             ),
             Self::CopyBuffer {
                 source,
@@ -2920,6 +3076,14 @@ impl std::fmt::Display for Command {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Self::BindDescriptorBufferEmbeddedSamplers {
+                bind_point,
+                layout,
+                set,
+            } => write!(
+                formatter,
+                "BindDescriptorBufferEmbeddedSamplers({bind_point}, #{layout}, set {set})"
+            ),
             Self::SetDeviceMask { mask } => write!(formatter, "SetDeviceMask({mask:#x})"),
             Self::BindShaders { stages, shaders } => write!(
                 formatter,
@@ -3057,6 +3221,109 @@ mod tests {
             Command::PushData { offset, data } => {
                 assert_eq!(offset, 16);
                 assert_eq!(data, [1, 2, 3, 4]);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+    }
+
+    #[test]
+    fn transform_feedback_commands_decode_their_operands() {
+        let mut writer = Writer::new();
+        writer.u8(tag::BIND_TRANSFORM_FEEDBACK_BUFFERS);
+        writer.u32(1);
+        writer.count(2).unwrap();
+        put_object(&mut writer, ObjectId::from_raw(4));
+        writer.u64(16);
+        writer.bool(true);
+        writer.u64(64);
+        put_object(&mut writer, ObjectId::from_raw(5));
+        writer.u64(0);
+        writer.bool(false);
+        writer.u8(tag::BEGIN_TRANSFORM_FEEDBACK);
+        writer.u32(0);
+        writer.count(1).unwrap();
+        put_object(&mut writer, ObjectId::from_raw(6));
+        writer.u64(32);
+        writer.u8(tag::END_TRANSFORM_FEEDBACK);
+        writer.u32(0);
+        writer.count(0).unwrap();
+        writer.u8(tag::DRAW_INDIRECT_BYTE_COUNT);
+        writer.u32(2);
+        writer.u32(3);
+        put_object(&mut writer, ObjectId::from_raw(7));
+        writer.u64(8);
+        writer.u32(16);
+        writer.u32(12);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        match Command::decode(&mut reader).unwrap() {
+            Command::BindTransformFeedbackBuffers {
+                first_binding,
+                buffers,
+            } => {
+                assert_eq!(first_binding, 1);
+                assert_eq!(buffers.len(), 2);
+                assert_eq!(buffers[0].buffer, ObjectId::from_raw(4));
+                assert_eq!(buffers[0].offset, 16);
+                assert_eq!(buffers[0].size, Some(64));
+                assert_eq!(buffers[1].size, None);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::BeginTransformFeedback {
+                first_counter,
+                counters,
+            } => {
+                assert_eq!(first_counter, 0);
+                assert_eq!(counters.len(), 1);
+                assert_eq!(counters[0].buffer, ObjectId::from_raw(6));
+                assert_eq!(counters[0].offset, 32);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::EndTransformFeedback { counters, .. } => assert!(counters.is_empty()),
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::DrawIndirectByteCount {
+                instance_count,
+                first_instance,
+                counter,
+                counter_offset,
+                counter_value_offset,
+                vertex_stride,
+            } => {
+                assert_eq!(instance_count, 2);
+                assert_eq!(first_instance, 3);
+                assert_eq!(counter, ObjectId::from_raw(7));
+                assert_eq!(counter_offset, 8);
+                assert_eq!(counter_value_offset, 16);
+                assert_eq!(vertex_stride, 12);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+    }
+
+    #[test]
+    fn embedded_sampler_bind_decodes_its_operands() {
+        let mut writer = Writer::new();
+        writer.u8(tag::BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS);
+        writer.u32(1_000_165_000);
+        put_object(&mut writer, ObjectId::from_raw(9));
+        writer.u32(3);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        match Command::decode(&mut reader).unwrap() {
+            Command::BindDescriptorBufferEmbeddedSamplers {
+                bind_point,
+                layout,
+                set,
+            } => {
+                assert_eq!(bind_point, 1_000_165_000);
+                assert_eq!(layout, ObjectId::from_raw(9));
+                assert_eq!(set, 3);
             }
             command => panic!("unexpected command {command:?}"),
         }

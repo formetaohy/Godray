@@ -497,6 +497,9 @@ impl Plan {
             DrawCall::MeshTasksIndirect { .. } | DrawCall::MeshTasksIndirectCount { .. } => {
                 return Err(Error::UnsupportedDraw("mesh task indirection"));
             }
+            DrawCall::Bytes { .. } => {
+                return Err(Error::UnsupportedDraw("transform feedback byte counts"));
+            }
         };
         if indexed && index.is_none() {
             return Err(Error::UnsupportedDraw(

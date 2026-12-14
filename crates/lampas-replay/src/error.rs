@@ -85,6 +85,10 @@ pub enum Error {
     #[error("capture object {0} is missing for replay")]
     MissingObject(u32),
     #[error(
+        "capture pipeline layout {layout} declares no descriptor set {set}, so the embedded sampler bind it records cannot be replayed"
+    )]
+    MissingPipelineLayoutSet { layout: u32, set: u32 },
+    #[error(
         "buffer {id} holds {limit} bytes, but a captured texel descriptor reads {size} bytes from offset {offset}"
     )]
     DescriptorRange {

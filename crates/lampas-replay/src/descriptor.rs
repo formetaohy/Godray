@@ -80,6 +80,7 @@ pub fn create_descriptors(
     federation: &crate::federation::Federation,
     capture: &Capture,
 ) -> Result<(), Error> {
+    create_embedded_sampler_sets(scene, federation, capture)?;
     let mut snapshots = Vec::new();
     for ((set, sequence), bindings) in &capture.descriptor_snapshots {
         let Some(Object::DescriptorSet(descriptor_set)) =
@@ -212,6 +213,55 @@ pub fn create_descriptors(
     }
     for sequences in scene.descriptor_sequences.values_mut() {
         sequences.sort_unstable();
+    }
+    Ok(())
+}
+
+fn create_embedded_sampler_sets(
+    scene: &mut Scene,
+    federation: &crate::federation::Federation,
+    capture: &Capture,
+) -> Result<(), Error> {
+    let embedded = vk::DescriptorSetLayoutCreateFlags::EMBEDDED_IMMUTABLE_SAMPLERS_EXT.as_raw();
+    for entry in capture.objects.iter() {
+        let Object::DescriptorSetLayout(layout) = &entry.object else {
+            continue;
+        };
+        if layout.flags & embedded == 0 {
+            continue;
+        }
+        let realm = federation.realm_of(capture, entry.id)?;
+        let context = federation.realm(realm);
+        let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
+        for binding in &layout.bindings {
+            *sizes.entry(binding.descriptor_type).or_default() += binding.count;
+        }
+        let pool_sizes: Vec<vk::DescriptorPoolSize> = sizes
+            .into_iter()
+            .map(|(raw, count)| {
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::from_raw(raw as i32))
+                    .descriptor_count(count)
+            })
+            .collect();
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        let pool = check("vkCreateDescriptorPool", unsafe {
+            context.device.create_descriptor_pool(&pool_info, None)
+        })?;
+        scene.descriptor_pools[realm].push(pool);
+        let handle = *scene
+            .set_layouts
+            .get(&entry.id)
+            .ok_or(Error::MissingObject(entry.id.raw()))?;
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(std::slice::from_ref(&handle));
+        let allocated = check("vkAllocateDescriptorSets", unsafe {
+            context.device.allocate_descriptor_sets(&allocate)
+        })?;
+        scene.embedded_sampler_sets.insert(entry.id, allocated[0]);
     }
     Ok(())
 }

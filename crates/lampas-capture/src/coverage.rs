@@ -28,44 +28,12 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_begin_transform_feedback_ext,
-    "vkCmdBeginTransformFeedbackEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        first_counter_buffer: u32,
-        counter_buffer_count: u32,
-        p_counter_buffers: *const vk::Buffer,
-        p_counter_buffer_offsets: *const vk::DeviceSize
-    ]
-);
-forwarded_command!(
     cmd_begin_video_coding_khr,
     "vkCmdBeginVideoCodingKHR",
     (),
     [
         command_buffer: vk::CommandBuffer,
         p_begin_info: *const vk::VideoBeginCodingInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_bind_descriptor_buffer_embedded_samplers2ext,
-    "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_bind_descriptor_buffer_embedded_samplers_info: *const vk::BindDescriptorBufferEmbeddedSamplersInfoEXT<'static>
-    ]
-);
-forwarded_command!(
-    cmd_bind_descriptor_buffer_embedded_samplers_ext,
-    "vkCmdBindDescriptorBufferEmbeddedSamplersEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        pipeline_bind_point: vk::PipelineBindPoint,
-        layout: vk::PipelineLayout,
-        set: u32
     ]
 );
 forwarded_command!(
@@ -95,19 +63,6 @@ forwarded_command!(
     [
         command_buffer: vk::CommandBuffer,
         p_tile_memory_bind_info: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_bind_transform_feedback_buffers_ext,
-    "vkCmdBindTransformFeedbackBuffersEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        first_binding: u32,
-        binding_count: u32,
-        p_buffers: *const vk::Buffer,
-        p_offsets: *const vk::DeviceSize,
-        p_sizes: *const vk::DeviceSize
     ]
 );
 forwarded_command!(
@@ -358,20 +313,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_draw_indirect_byte_count_ext,
-    "vkCmdDrawIndirectByteCountEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        instance_count: u32,
-        first_instance: u32,
-        counter_buffer: vk::Buffer,
-        counter_buffer_offset: vk::DeviceSize,
-        counter_offset: u32,
-        vertex_stride: u32
-    ]
-);
-forwarded_command!(
     cmd_encode_video_khr,
     "vkCmdEncodeVideoKHR",
     (),
@@ -387,18 +328,6 @@ forwarded_command!(
     [
         command_buffer: vk::CommandBuffer,
         p_per_tile_end_info: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_end_transform_feedback_ext,
-    "vkCmdEndTransformFeedbackEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        first_counter_buffer: u32,
-        counter_buffer_count: u32,
-        p_counter_buffers: *const vk::Buffer,
-        p_counter_buffer_offsets: *const vk::DeviceSize
     ]
 );
 forwarded_command!(
@@ -526,15 +455,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_set_descriptor_buffer_offsets2ext,
-    "vkCmdSetDescriptorBufferOffsets2EXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_set_descriptor_buffer_offsets_info: *const vk::SetDescriptorBufferOffsetsInfoEXT<'static>
-    ]
-);
-forwarded_command!(
     cmd_set_fragment_shading_rate_enum_nv,
     "vkCmdSetFragmentShadingRateEnumNV",
     (),
@@ -656,20 +576,10 @@ forwarded_command!(
 fn typed(name: &str) -> vk::PFN_vkVoidFunction {
     match name {
         "vkCmdBeginPerTileExecutionQCOM" => entry(cmd_begin_per_tile_execution_qcom as *const ()),
-        "vkCmdBeginTransformFeedbackEXT" => entry(cmd_begin_transform_feedback_ext as *const ()),
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
-        "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT" => {
-            entry(cmd_bind_descriptor_buffer_embedded_samplers2ext as *const ())
-        }
-        "vkCmdBindDescriptorBufferEmbeddedSamplersEXT" => {
-            entry(cmd_bind_descriptor_buffer_embedded_samplers_ext as *const ())
-        }
         "vkCmdBindInvocationMaskHUAWEI" => entry(cmd_bind_invocation_mask_huawei as *const ()),
         "vkCmdBindShadingRateImageNV" => entry(cmd_bind_shading_rate_image_nv as *const ()),
         "vkCmdBindTileMemoryQCOM" => entry(cmd_bind_tile_memory_qcom as *const ()),
-        "vkCmdBindTransformFeedbackBuffersEXT" => {
-            entry(cmd_bind_transform_feedback_buffers_ext as *const ())
-        }
         "vkCmdBuildClusterAccelerationStructureIndirectNV" => {
             entry(cmd_build_cluster_acceleration_structure_indirect_nv as *const ())
         }
@@ -709,10 +619,8 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdDispatchTileQCOM" => entry(cmd_dispatch_tile_qcom as *const ()),
         "vkCmdDrawClusterHUAWEI" => entry(cmd_draw_cluster_huawei as *const ()),
         "vkCmdDrawClusterIndirectHUAWEI" => entry(cmd_draw_cluster_indirect_huawei as *const ()),
-        "vkCmdDrawIndirectByteCountEXT" => entry(cmd_draw_indirect_byte_count_ext as *const ()),
         "vkCmdEncodeVideoKHR" => entry(cmd_encode_video_khr as *const ()),
         "vkCmdEndPerTileExecutionQCOM" => entry(cmd_end_per_tile_execution_qcom as *const ()),
-        "vkCmdEndTransformFeedbackEXT" => entry(cmd_end_transform_feedback_ext as *const ()),
         "vkCmdEndVideoCodingKHR" => entry(cmd_end_video_coding_khr as *const ()),
         "vkCmdExecuteGeneratedCommandsEXT" => {
             entry(cmd_execute_generated_commands_ext as *const ())
@@ -740,9 +648,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
             entry(cmd_set_coverage_to_color_location_nv as *const ())
         }
         "vkCmdSetDepthClampRangeEXT" => entry(cmd_set_depth_clamp_range_ext as *const ()),
-        "vkCmdSetDescriptorBufferOffsets2EXT" => {
-            entry(cmd_set_descriptor_buffer_offsets2ext as *const ())
-        }
         "vkCmdSetFragmentShadingRateEnumNV" => {
             entry(cmd_set_fragment_shading_rate_enum_nv as *const ())
         }
@@ -917,14 +822,10 @@ mod tests {
 
     const TYPED: &[&str] = &[
         "vkCmdBeginPerTileExecutionQCOM",
-        "vkCmdBeginTransformFeedbackEXT",
         "vkCmdBeginVideoCodingKHR",
-        "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT",
-        "vkCmdBindDescriptorBufferEmbeddedSamplersEXT",
         "vkCmdBindInvocationMaskHUAWEI",
         "vkCmdBindShadingRateImageNV",
         "vkCmdBindTileMemoryQCOM",
-        "vkCmdBindTransformFeedbackBuffersEXT",
         "vkCmdBuildClusterAccelerationStructureIndirectNV",
         "vkCmdBuildMicromapsEXT",
         "vkCmdBuildPartitionedAccelerationStructuresNV",
@@ -950,10 +851,8 @@ mod tests {
         "vkCmdDispatchTileQCOM",
         "vkCmdDrawClusterHUAWEI",
         "vkCmdDrawClusterIndirectHUAWEI",
-        "vkCmdDrawIndirectByteCountEXT",
         "vkCmdEncodeVideoKHR",
         "vkCmdEndPerTileExecutionQCOM",
-        "vkCmdEndTransformFeedbackEXT",
         "vkCmdEndVideoCodingKHR",
         "vkCmdExecuteGeneratedCommandsEXT",
         "vkCmdExecuteGeneratedCommandsNV",
@@ -967,7 +866,6 @@ mod tests {
         "vkCmdSetCoverageToColorEnableNV",
         "vkCmdSetCoverageToColorLocationNV",
         "vkCmdSetDepthClampRangeEXT",
-        "vkCmdSetDescriptorBufferOffsets2EXT",
         "vkCmdSetFragmentShadingRateEnumNV",
         "vkCmdSetPerformanceMarkerINTEL",
         "vkCmdSetPerformanceOverrideINTEL",
@@ -984,7 +882,7 @@ mod tests {
 
     #[test]
     fn trap_returns_forwarders_for_every_typed_command() {
-        assert_eq!(TYPED.len(), 64);
+        assert_eq!(TYPED.len(), 57);
         for name in TYPED {
             assert!(trap(name.as_bytes()).is_some(), "{name}");
         }

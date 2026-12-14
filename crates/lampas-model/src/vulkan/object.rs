@@ -1003,6 +1003,7 @@ pub struct GraphicsPipeline {
     pub viewport_w_scaling: Option<PipelineViewportWScaling>,
     pub coarse_sample_order: Option<PipelineCoarseSampleOrder>,
     pub coverage: Option<PipelineCoverage>,
+    pub rasterization_stream: Option<u32>,
 }
 
 pub mod pipeline_state {
@@ -1236,6 +1237,13 @@ impl GraphicsPipeline {
             }
             None => writer.bool(false),
         }
+        match self.rasterization_stream {
+            Some(stream) => {
+                writer.bool(true);
+                writer.u32(stream);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -1423,6 +1431,10 @@ impl GraphicsPipeline {
         } else {
             None
         };
+        let rasterization_stream = match reader.bool()? {
+            true => Some(reader.u32()?),
+            false => None,
+        };
         Ok(Self {
             layout,
             stages,
@@ -1483,6 +1495,7 @@ impl GraphicsPipeline {
             viewport_w_scaling,
             coarse_sample_order,
             coverage,
+            rasterization_stream,
         })
     }
 }

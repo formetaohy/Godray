@@ -166,10 +166,12 @@ fn final_overlaps(
     let mut ranges = Vec::new();
     for memory in crate::writerproof::memories() {
         for (start, end) in host.of(memory) {
-            let writer = crate::writerproof::fresh_writer(memory, start, end);
-            if writer != crate::writerproof::OverlapWriter::Host {
-                ranges.push((memory, start, end, writer));
-            }
+            ranges.extend(
+                crate::writerproof::write_overlaps(memory, start, end)
+                    .into_iter()
+                    .filter(|(_, _, writer)| *writer != crate::writerproof::OverlapWriter::Host)
+                    .map(|(offset, last, writer)| (memory, offset, last, writer)),
+            );
         }
     }
     ranges

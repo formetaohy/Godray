@@ -77,6 +77,10 @@ pub struct OptionalCommands {
     pub write_acceleration_structures_properties:
         Option<FnCmdWriteAccelerationStructuresProperties>,
     pub cmd_trace_rays_indirect2: Option<FnCmdTraceRaysIndirect2>,
+    pub cmd_bind_transform_feedback_buffers: Option<FnCmdBindTransformFeedbackBuffers>,
+    pub cmd_begin_transform_feedback: Option<FnCmdTransformFeedback>,
+    pub cmd_end_transform_feedback: Option<FnCmdTransformFeedback>,
+    pub cmd_draw_indirect_byte_count: Option<FnCmdDrawIndirectByteCount>,
     pub cmd_copy_memory: Option<crate::address::FnCmdCopyMemory>,
     pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
@@ -199,6 +203,24 @@ pub struct PushDataInfo {
 
 pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const BindHeapInfo);
 pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const PushDataInfo);
+
+pub type FnCmdBindTransformFeedbackBuffers = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const vk::Buffer,
+    *const vk::DeviceSize,
+    *const vk::DeviceSize,
+);
+pub type FnCmdTransformFeedback = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const vk::Buffer,
+    *const vk::DeviceSize,
+);
+pub type FnCmdDrawIndirectByteCount =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, vk::Buffer, vk::DeviceSize, u32, u32);
 
 pub type FnCmdTraceRaysIndirect2 = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
 

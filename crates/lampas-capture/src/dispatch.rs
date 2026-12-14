@@ -567,9 +567,30 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetDescriptorBufferOffsetsEXT" => {
             entry(crate::command::set_descriptor_buffer_offsets as *const ())
         }
+        b"vkCmdSetDescriptorBufferOffsets2EXT" => {
+            entry(crate::command::set_descriptor_buffer_offsets2 as *const ())
+        }
+        b"vkCmdBindDescriptorBufferEmbeddedSamplersEXT" => {
+            entry(crate::command::bind_descriptor_buffer_embedded_samplers as *const ())
+        }
+        b"vkCmdBindDescriptorBufferEmbeddedSamplers2EXT" => {
+            entry(crate::command::bind_descriptor_buffer_embedded_samplers2 as *const ())
+        }
         b"vkCmdBindResourceHeapEXT" => entry(crate::command::bind_resource_heap as *const ()),
         b"vkCmdBindSamplerHeapEXT" => entry(crate::command::bind_sampler_heap as *const ()),
         b"vkCmdPushDataEXT" => entry(crate::command::push_data as *const ()),
+        b"vkCmdBindTransformFeedbackBuffersEXT" => {
+            entry(crate::command::bind_transform_feedback_buffers as *const ())
+        }
+        b"vkCmdBeginTransformFeedbackEXT" => {
+            entry(crate::command::begin_transform_feedback as *const ())
+        }
+        b"vkCmdEndTransformFeedbackEXT" => {
+            entry(crate::command::end_transform_feedback as *const ())
+        }
+        b"vkCmdDrawIndirectByteCountEXT" => {
+            entry(crate::command::draw_indirect_byte_count as *const ())
+        }
         b"vkWriteResourceDescriptorsEXT" => {
             entry(crate::object::write_resource_descriptors as *const ())
         }

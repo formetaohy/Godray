@@ -107,6 +107,9 @@ pub mod bits {
     pub const MEMORY_READ: u64 = 1 << 15;
     pub const MEMORY_WRITE: u64 = 1 << 16;
     pub const FRAGMENT_SHADING_RATE_ATTACHMENT_READ: u64 = 1 << 23;
+    pub const TRANSFORM_FEEDBACK_WRITE: u64 = 1 << 25;
+    pub const TRANSFORM_FEEDBACK_COUNTER_READ: u64 = 1 << 26;
+    pub const TRANSFORM_FEEDBACK_COUNTER_WRITE: u64 = 1 << 27;
     pub const SHADER_SAMPLED_READ: u64 = 1 << 32;
     pub const SHADER_STORAGE_READ: u64 = 1 << 33;
     pub const SHADER_STORAGE_WRITE: u64 = 1 << 34;
@@ -123,12 +126,15 @@ pub mod bits {
         | UNIFORM_READ
         | INPUT_ATTACHMENT_READ
         | SHADER_READS
+        | TRANSFORM_FEEDBACK_COUNTER_READ
         | COLOR_ATTACHMENT_READ
         | DEPTH_STENCIL_ATTACHMENT_READ
         | TRANSFER_READS
         | ACCELERATION_STRUCTURE_READ
         | FRAGMENT_SHADING_RATE_ATTACHMENT_READ;
     pub const DEVICE_WRITES: u64 = SHADER_WRITES
+        | TRANSFORM_FEEDBACK_WRITE
+        | TRANSFORM_FEEDBACK_COUNTER_WRITE
         | COLOR_ATTACHMENT_WRITE
         | DEPTH_STENCIL_ATTACHMENT_WRITE
         | TRANSFER_WRITES
@@ -334,6 +340,21 @@ pub const INPUT_ATTACHMENT_READ_DETAIL: AccessDetail = AccessDetail::of(
 pub const SHADING_RATE_READ_DETAIL: AccessDetail = AccessDetail::of(
     stage::FRAGMENT_SHADING_RATE_ATTACHMENT,
     bits::FRAGMENT_SHADING_RATE_ATTACHMENT_READ,
+    bits::NONE,
+);
+pub const TRANSFORM_FEEDBACK_WRITE_DETAIL: AccessDetail = AccessDetail::of(
+    stage::TRANSFORM_FEEDBACK,
+    bits::NONE,
+    bits::TRANSFORM_FEEDBACK_WRITE,
+);
+pub const TRANSFORM_FEEDBACK_COUNTER_WRITE_DETAIL: AccessDetail = AccessDetail::of(
+    stage::TRANSFORM_FEEDBACK,
+    bits::NONE,
+    bits::TRANSFORM_FEEDBACK_COUNTER_WRITE,
+);
+pub const TRANSFORM_FEEDBACK_COUNTER_READ_DETAIL: AccessDetail = AccessDetail::of(
+    stage::DRAW_INDIRECT,
+    bits::TRANSFORM_FEEDBACK_COUNTER_READ,
     bits::NONE,
 );
 pub const TRANSFER_READ_DETAIL: AccessDetail =

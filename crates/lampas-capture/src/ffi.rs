@@ -1448,8 +1448,33 @@ pub type FnCmdSetDescriptorBufferOffsets = unsafe extern "system" fn(
     *const u32,
     *const vk::DeviceSize,
 );
+pub type FnCmdSetDescriptorBufferOffsets2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const vk::SetDescriptorBufferOffsetsInfoEXT<'_>);
+pub type FnCmdBindDescriptorBufferEmbeddedSamplers =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineBindPoint, vk::PipelineLayout, u32);
+pub type FnCmdBindDescriptorBufferEmbeddedSamplers2 = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::BindDescriptorBufferEmbeddedSamplersInfoEXT<'_>,
+);
 pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
 pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
+pub type FnCmdBindTransformFeedbackBuffers = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const vk::Buffer,
+    *const vk::DeviceSize,
+    *const vk::DeviceSize,
+);
+pub type FnCmdTransformFeedback = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const vk::Buffer,
+    *const vk::DeviceSize,
+);
+pub type FnCmdDrawIndirectByteCount =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, vk::Buffer, vk::DeviceSize, u32, u32);
 pub type FnWriteResourceDescriptors =
     unsafe extern "system" fn(vk::Device, u32, *const c_void, *const c_void) -> vk::Result;
 pub type FnWriteSamplerDescriptors =
@@ -1781,9 +1806,18 @@ pub struct DeviceNext {
     pub get_descriptor: Option<FnGetDescriptor>,
     pub cmd_bind_descriptor_buffers: Option<FnCmdBindDescriptorBuffers>,
     pub cmd_set_descriptor_buffer_offsets: Option<FnCmdSetDescriptorBufferOffsets>,
+    pub cmd_set_descriptor_buffer_offsets2: Option<FnCmdSetDescriptorBufferOffsets2>,
+    pub cmd_bind_descriptor_buffer_embedded_samplers:
+        Option<FnCmdBindDescriptorBufferEmbeddedSamplers>,
+    pub cmd_bind_descriptor_buffer_embedded_samplers2:
+        Option<FnCmdBindDescriptorBufferEmbeddedSamplers2>,
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
+    pub cmd_bind_transform_feedback_buffers: Option<FnCmdBindTransformFeedbackBuffers>,
+    pub cmd_begin_transform_feedback: Option<FnCmdTransformFeedback>,
+    pub cmd_end_transform_feedback: Option<FnCmdTransformFeedback>,
+    pub cmd_draw_indirect_byte_count: Option<FnCmdDrawIndirectByteCount>,
     pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
     pub write_sampler_descriptors: Option<FnWriteSamplerDescriptors>,
     pub transition_image_layout: Option<FnTransitionImageLayout>,
@@ -2327,9 +2361,24 @@ impl DeviceNext {
                 cmd_set_descriptor_buffer_offsets: load_optional!(
                     c"vkCmdSetDescriptorBufferOffsetsEXT"
                 ),
+                cmd_set_descriptor_buffer_offsets2: load_optional!(
+                    c"vkCmdSetDescriptorBufferOffsets2EXT"
+                ),
+                cmd_bind_descriptor_buffer_embedded_samplers: load_optional!(
+                    c"vkCmdBindDescriptorBufferEmbeddedSamplersEXT"
+                ),
+                cmd_bind_descriptor_buffer_embedded_samplers2: load_optional!(
+                    c"vkCmdBindDescriptorBufferEmbeddedSamplers2EXT"
+                ),
                 cmd_bind_resource_heap: load_optional!(c"vkCmdBindResourceHeapEXT"),
                 cmd_bind_sampler_heap: load_optional!(c"vkCmdBindSamplerHeapEXT"),
                 cmd_push_data: load_optional!(c"vkCmdPushDataEXT"),
+                cmd_bind_transform_feedback_buffers: load_optional!(
+                    c"vkCmdBindTransformFeedbackBuffersEXT"
+                ),
+                cmd_begin_transform_feedback: load_optional!(c"vkCmdBeginTransformFeedbackEXT"),
+                cmd_end_transform_feedback: load_optional!(c"vkCmdEndTransformFeedbackEXT"),
+                cmd_draw_indirect_byte_count: load_optional!(c"vkCmdDrawIndirectByteCountEXT"),
                 write_resource_descriptors: load_optional!(c"vkWriteResourceDescriptorsEXT"),
                 write_sampler_descriptors: load_optional!(c"vkWriteSamplerDescriptorsEXT"),
                 transition_image_layout: load_alias!(

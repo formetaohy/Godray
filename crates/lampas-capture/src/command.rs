@@ -649,6 +649,163 @@ pub unsafe extern "system" fn bind_sampler_heap(
     );
 }
 
+pub unsafe extern "system" fn bind_transform_feedback_buffers(
+    command_buffer: vk::CommandBuffer,
+    first_binding: u32,
+    binding_count: u32,
+    buffers: *const vk::Buffer,
+    offsets: *const vk::DeviceSize,
+    sizes: *const vk::DeviceSize,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_bind_transform_feedback_buffers,
+                "vkCmdBindTransformFeedbackBuffersEXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                bind(
+                    command_buffer,
+                    first_binding,
+                    binding_count,
+                    buffers,
+                    offsets,
+                    sizes,
+                )
+            };
+            crate::emit::transform::bind_transform_feedback_buffers(
+                entry,
+                first_binding,
+                binding_count,
+                buffers,
+                offsets,
+                sizes,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn begin_transform_feedback(
+    command_buffer: vk::CommandBuffer,
+    first_counter: u32,
+    counter_buffer_count: u32,
+    buffers: *const vk::Buffer,
+    offsets: *const vk::DeviceSize,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(begin) = state::next_function(
+                next.cmd_begin_transform_feedback,
+                "vkCmdBeginTransformFeedbackEXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                begin(
+                    command_buffer,
+                    first_counter,
+                    counter_buffer_count,
+                    buffers,
+                    offsets,
+                )
+            };
+            crate::emit::transform::begin_transform_feedback(
+                entry,
+                first_counter,
+                counter_buffer_count,
+                buffers,
+                offsets,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn end_transform_feedback(
+    command_buffer: vk::CommandBuffer,
+    first_counter: u32,
+    counter_buffer_count: u32,
+    buffers: *const vk::Buffer,
+    offsets: *const vk::DeviceSize,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(end) = state::next_function(
+                next.cmd_end_transform_feedback,
+                "vkCmdEndTransformFeedbackEXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                end(
+                    command_buffer,
+                    first_counter,
+                    counter_buffer_count,
+                    buffers,
+                    offsets,
+                )
+            };
+            crate::emit::transform::end_transform_feedback(
+                entry,
+                first_counter,
+                counter_buffer_count,
+                buffers,
+                offsets,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_indirect_byte_count(
+    command_buffer: vk::CommandBuffer,
+    instance_count: u32,
+    first_instance: u32,
+    counter_buffer: vk::Buffer,
+    counter_buffer_offset: vk::DeviceSize,
+    counter_offset: u32,
+    vertex_stride: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(draw) = state::next_function(
+                next.cmd_draw_indirect_byte_count,
+                "vkCmdDrawIndirectByteCountEXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                draw(
+                    command_buffer,
+                    instance_count,
+                    first_instance,
+                    counter_buffer,
+                    counter_buffer_offset,
+                    counter_offset,
+                    vertex_stride,
+                )
+            };
+            crate::emit::transform::draw_indirect_byte_count(
+                entry,
+                instance_count,
+                first_instance,
+                counter_buffer,
+                counter_buffer_offset,
+                counter_offset,
+                vertex_stride,
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn push_data(
     command_buffer: vk::CommandBuffer,
     info: *const std::ffi::c_void,
@@ -728,6 +885,92 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
                 offsets,
                 &bound,
             );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_descriptor_buffer_offsets2(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::SetDescriptorBufferOffsetsInfoEXT<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_set_descriptor_buffer_offsets2,
+                "vkCmdSetDescriptorBufferOffsets2EXT",
+            ) else {
+                return;
+            };
+            unsafe { bind(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let bound = crate::frame::command_buffer_descriptor_buffers_shared(command_buffer);
+            crate::emit::descriptor::set_descriptor_buffer_offsets2(
+                entry,
+                unsafe { &*info },
+                &bound,
+            );
+        },
+        || {},
+    );
+}
+
+unsafe fn record_embedded_samplers(
+    entry: &crate::state::RecordingEntry,
+    bind_point: vk::PipelineBindPoint,
+    layout: vk::PipelineLayout,
+    set: u32,
+) {
+    crate::emit::descriptor::bind_descriptor_buffer_embedded_samplers(
+        entry, bind_point, layout, set,
+    );
+}
+
+pub unsafe extern "system" fn bind_descriptor_buffer_embedded_samplers(
+    command_buffer: vk::CommandBuffer,
+    bind_point: vk::PipelineBindPoint,
+    layout: vk::PipelineLayout,
+    set: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_bind_descriptor_buffer_embedded_samplers,
+                "vkCmdBindDescriptorBufferEmbeddedSamplersEXT",
+            ) else {
+                return;
+            };
+            unsafe { bind(command_buffer, bind_point, layout, set) };
+            unsafe { record_embedded_samplers(entry, bind_point, layout, set) };
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn bind_descriptor_buffer_embedded_samplers2(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::BindDescriptorBufferEmbeddedSamplersInfoEXT<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_bind_descriptor_buffer_embedded_samplers2,
+                "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT",
+            ) else {
+                return;
+            };
+            unsafe { bind(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            crate::emit::descriptor::bind_descriptor_buffer_embedded_samplers2(entry, unsafe {
+                &*info
+            });
         },
         || {},
     );

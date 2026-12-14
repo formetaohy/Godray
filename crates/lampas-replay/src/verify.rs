@@ -1823,6 +1823,12 @@ pub fn run(
             continue;
         };
         let Some(expected) = content.at(lampas_model::vulkan::ContentStage::End) else {
+            if capture.objects.get(id).is_some_and(|entry| entry.destroyed) {
+                crate::replay::trace(&format!(
+                    "resource #{id} was destroyed before the frame ended, so it holds no frame end state to compare"
+                ));
+                continue;
+            }
             totals.uncovered += 1;
             totals.uncovered_bytes = totals
                 .uncovered_bytes

@@ -10,12 +10,21 @@ fn bind_points_for_stage_mask(stage_mask: vk::ShaderStageFlags) -> Vec<vk::Pipel
     let graphics_stages = vk::ShaderStageFlags::ALL_GRAPHICS
         | vk::ShaderStageFlags::TASK_EXT
         | vk::ShaderStageFlags::MESH_EXT;
-    let mut bind_points = Vec::with_capacity(2);
+    let ray_tracing_stages = vk::ShaderStageFlags::RAYGEN_KHR
+        | vk::ShaderStageFlags::ANY_HIT_KHR
+        | vk::ShaderStageFlags::CLOSEST_HIT_KHR
+        | vk::ShaderStageFlags::MISS_KHR
+        | vk::ShaderStageFlags::INTERSECTION_KHR
+        | vk::ShaderStageFlags::CALLABLE_KHR;
+    let mut bind_points = Vec::with_capacity(3);
     if stage_mask.intersects(graphics_stages) {
         bind_points.push(vk::PipelineBindPoint::GRAPHICS);
     }
     if stage_mask.contains(vk::ShaderStageFlags::COMPUTE) {
         bind_points.push(vk::PipelineBindPoint::COMPUTE);
+    }
+    if stage_mask.intersects(ray_tracing_stages) {
+        bind_points.push(vk::PipelineBindPoint::RAY_TRACING_KHR);
     }
     bind_points
 }
@@ -221,6 +230,7 @@ fn translated_buffer_sets(
     buffer_indices: *const u32,
     offsets: *const vk::DeviceSize,
     bound: &[DescriptorBufferBinding],
+    command: &str,
 ) -> Option<Vec<DescriptorBufferSet>> {
     if set_count == 0 || buffer_indices.is_null() || offsets.is_null() {
         return None;
@@ -233,13 +243,13 @@ fn translated_buffer_sets(
         let set = first_set.saturating_add(index as u32);
         let Some(set_layout) = set_layouts.get(set as usize).copied() else {
             state::blocker_now(format!(
-                "vkCmdSetDescriptorBufferOffsetsEXT bound set {set}, which pipeline layout #{layout} does not declare"
+                "{command} bound set {set}, which pipeline layout #{layout} does not declare"
             ));
             continue;
         };
         let Some(binding) = bound.get(*buffer_index as usize) else {
             state::blocker_now(format!(
-                "vkCmdSetDescriptorBufferOffsetsEXT bound set {set} to descriptor buffer {buffer_index}, which the command buffer never bound"
+                "{command} bound set {set} to descriptor buffer {buffer_index}, which the command buffer never bound"
             ));
             continue;
         };
@@ -267,12 +277,99 @@ pub fn set_descriptor_buffer_offsets(
         return;
     }
     let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
-    let Some(sets) =
-        translated_buffer_sets(layout, first_set, set_count, buffer_indices, offsets, bound)
-    else {
+    let Some(sets) = translated_buffer_sets(
+        layout,
+        first_set,
+        set_count,
+        buffer_indices,
+        offsets,
+        bound,
+        "vkCmdSetDescriptorBufferOffsetsEXT",
+    ) else {
         return;
     };
     emit_set_descriptor_buffer_offsets(entry, bind_point.as_raw() as u32, layout, &sets);
+}
+
+pub fn set_descriptor_buffer_offsets2(
+    entry: &crate::state::RecordingEntry,
+    info: &vk::SetDescriptorBufferOffsetsInfoEXT<'_>,
+    bound: &[DescriptorBufferBinding],
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(info.layout));
+    let bind_points = bind_points_for_stage_mask(info.stage_flags);
+    if bind_points.is_empty() {
+        state::warning_now(format!(
+            "vkCmdSetDescriptorBufferOffsets2EXT used stage flags 0x{:x}, which match no pipeline bind point",
+            info.stage_flags.as_raw()
+        ));
+        return;
+    }
+    let Some(sets) = translated_buffer_sets(
+        layout,
+        info.first_set,
+        info.set_count,
+        info.p_buffer_indices,
+        info.p_offsets,
+        bound,
+        "vkCmdSetDescriptorBufferOffsets2EXT",
+    ) else {
+        return;
+    };
+    for bind_point in bind_points {
+        emit_set_descriptor_buffer_offsets(entry, bind_point.as_raw() as u32, layout, &sets);
+    }
+}
+
+fn emit_embedded_samplers(
+    entry: &crate::state::RecordingEntry,
+    bind_point: u32,
+    layout: ObjectId,
+    set: u32,
+) {
+    emit_command(entry, |_state, writer| {
+        writer.u8(tag::BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS);
+        writer.u32(bind_point);
+        put_object(writer, layout);
+        writer.u32(set);
+    });
+}
+
+pub fn bind_descriptor_buffer_embedded_samplers(
+    entry: &crate::state::RecordingEntry,
+    bind_point: vk::PipelineBindPoint,
+    layout: vk::PipelineLayout,
+    set: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
+    emit_embedded_samplers(entry, bind_point.as_raw() as u32, layout, set);
+}
+
+pub fn bind_descriptor_buffer_embedded_samplers2(
+    entry: &crate::state::RecordingEntry,
+    info: &vk::BindDescriptorBufferEmbeddedSamplersInfoEXT<'_>,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(info.layout));
+    let bind_points = bind_points_for_stage_mask(info.stage_flags);
+    if bind_points.is_empty() {
+        state::warning_now(format!(
+            "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT used stage flags 0x{:x}, which match no pipeline bind point",
+            info.stage_flags.as_raw()
+        ));
+        return;
+    }
+    for bind_point in bind_points {
+        emit_embedded_samplers(entry, bind_point.as_raw() as u32, layout, info.set);
+    }
 }
 
 fn emit_push_descriptor_set(
@@ -444,4 +541,48 @@ pub fn push_data(entry: &crate::state::RecordingEntry, offset: u32, data: &[u8])
             .expect("lampas push data size fits the capture format");
         writer.bytes(data);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_points_for_stage_mask;
+    use ash::vk;
+
+    fn points(stage_mask: vk::ShaderStageFlags) -> Vec<i32> {
+        bind_points_for_stage_mask(stage_mask)
+            .into_iter()
+            .map(|point| point.as_raw())
+            .collect()
+    }
+
+    #[test]
+    fn stage_masks_map_to_their_pipeline_bind_points() {
+        assert_eq!(
+            points(vk::ShaderStageFlags::ALL_GRAPHICS),
+            [vk::PipelineBindPoint::GRAPHICS.as_raw()]
+        );
+        assert_eq!(
+            points(vk::ShaderStageFlags::COMPUTE),
+            [vk::PipelineBindPoint::COMPUTE.as_raw()]
+        );
+        assert_eq!(
+            points(vk::ShaderStageFlags::RAYGEN_KHR),
+            [vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw()]
+        );
+        assert_eq!(
+            points(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::COMPUTE),
+            [
+                vk::PipelineBindPoint::GRAPHICS.as_raw(),
+                vk::PipelineBindPoint::COMPUTE.as_raw()
+            ]
+        );
+        assert_eq!(
+            points(vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::MISS_KHR),
+            [
+                vk::PipelineBindPoint::GRAPHICS.as_raw(),
+                vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw()
+            ]
+        );
+        assert!(points(vk::ShaderStageFlags::empty()).is_empty());
+    }
 }

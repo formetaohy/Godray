@@ -19,7 +19,8 @@ pub use command::{
     ImageBlit, ImageCopy, ImageResolve, Indirect2Dispatch, IndirectBuild, MemoryBarrier,
     MemoryCopy, MemoryImageCopy, MultiDraw, MultiDrawIndexed, PassSampleLocations,
     RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect, SbtRegion, ShaderBinding,
-    ShadingRateAttachment, SubresourceLayers, SubresourceRange, VertexBufferBinding, Viewport,
+    ShadingRateAttachment, SubresourceLayers, SubresourceRange, TransformFeedbackBuffer,
+    TransformFeedbackCounter, VertexBufferBinding, Viewport,
 };
 pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,

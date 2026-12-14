@@ -476,6 +476,17 @@ impl Builder<'_> {
                 self.catalog.label(*buffer),
                 self.catalog.label(*count_buffer)
             ),
+            DrawCall::Bytes {
+                instance_count,
+                first_instance,
+                counter,
+                counter_offset,
+                counter_value_offset,
+                vertex_stride,
+            } => format!(
+                "bytes(instanceCount={instance_count} firstInstance={first_instance} counter={} counterOffset={counter_offset} counterValueOffset={counter_value_offset} vertexStride={vertex_stride})",
+                self.catalog.label(*counter)
+            ),
             DrawCall::Multi {
                 segments,
                 instances,

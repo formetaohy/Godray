@@ -1088,11 +1088,17 @@ pub(crate) fn compile_graphics(
     let mut depth_clip = pipeline.depth_clip_enable.map(|enabled| {
         vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(enabled)
     });
+    let mut rasterization_stream = pipeline.rasterization_stream.map(|stream| {
+        vk::PipelineRasterizationStateStreamCreateInfoEXT::default().rasterization_stream(stream)
+    });
     if let Some(conservative) = conservative.as_mut() {
         rasterization = rasterization.push_next(conservative);
     }
     if let Some(depth_clip) = depth_clip.as_mut() {
         rasterization = rasterization.push_next(depth_clip);
+    }
+    if let Some(rasterization_stream) = rasterization_stream.as_mut() {
+        rasterization = rasterization.push_next(rasterization_stream);
     }
     if pipeline.provoking_vertex_mode != 0 {
         rasterization = rasterization.push_next(&mut provoking);

@@ -1577,7 +1577,8 @@ fn descriptor_layout<'a>(
             };
             descriptor_set.layout
         }
-        crate::frame::DescriptorSource::Buffer { layout, .. } => layout,
+        crate::frame::DescriptorSource::Buffer { layout, .. }
+        | crate::frame::DescriptorSource::EmbeddedSamplers(layout) => layout,
     };
     match capture.objects.get(layout).map(|entry| &entry.object) {
         Some(Object::DescriptorSetLayout(layout)) => Some(layout),

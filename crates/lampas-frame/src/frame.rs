@@ -141,6 +141,14 @@ pub enum DrawCall {
         stride: u32,
         indexed: bool,
     },
+    Bytes {
+        instance_count: u32,
+        first_instance: u32,
+        counter: ObjectId,
+        counter_offset: u64,
+        counter_value_offset: u32,
+        vertex_stride: u32,
+    },
     Multi {
         segments: std::sync::Arc<[MultiDrawSegment]>,
         instances: u32,
@@ -275,6 +283,14 @@ pub struct IndexBindingState {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct TransformFeedbackBindingState {
+    pub binding: u32,
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum DescriptorSource {
     Set(ObjectId),
     Buffer {
@@ -282,6 +298,7 @@ pub enum DescriptorSource {
         offset: u64,
         layout: ObjectId,
     },
+    EmbeddedSamplers(ObjectId),
 }
 
 #[derive(Clone, Debug)]
@@ -308,6 +325,7 @@ impl DescriptorSlotState {
             } => capture
                 .descriptor_buffer_bindings(buffer, offset, layout, sequence)
                 .map(|set| set.bindings.as_slice()),
+            DescriptorSource::EmbeddedSamplers(_) => None,
         };
         if let Some(bound) = bound {
             entries.extend(bound.iter().filter(|entry| {
@@ -341,6 +359,8 @@ pub struct DrawState {
     pub ray_tracing_descriptor_sets: Vec<DescriptorSlotState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
+    pub transform_feedback: Vec<TransformFeedbackBindingState>,
+    pub transform_feedback_active: bool,
     pub viewports: Vec<Viewport>,
     pub viewport_source: StateSource,
     pub scissors: Vec<Rect>,
@@ -452,6 +472,15 @@ impl DrawState {
             RAY_TRACING_BIND_POINT => Some(&mut self.ray_tracing_descriptor_sets),
             _ => None,
         }
+    }
+
+    fn install_slot(&mut self, bind_point: u32, slot: DescriptorSlotState) {
+        let Some(slots) = self.slots_at_mut(bind_point) else {
+            return;
+        };
+        slots.retain(|existing| existing.slot != slot.slot);
+        let position = slots.partition_point(|existing| existing.slot < slot.slot);
+        slots.insert(position, slot);
     }
 
     fn bindings(
@@ -1279,6 +1308,7 @@ const fn mutates_state(command: &Command) -> bool {
         Command::BindPipeline { .. }
             | Command::BindDescriptorSets { .. }
             | Command::SetDescriptorBufferOffsets { .. }
+            | Command::BindDescriptorBufferEmbeddedSamplers { .. }
             | Command::PushDescriptorSet { .. }
             | Command::BindResourceHeap { .. }
             | Command::BindSamplerHeap { .. }
@@ -2768,14 +2798,8 @@ impl<'a> Walker<'a> {
                     }
                     let offsets = dynamic_offsets[consumed..end].to_vec();
                     consumed = end;
-                    let target = self
-                        .state
-                        .slots_at_mut(*bind_point)
-                        .expect("lampas validated the descriptor bind point");
-                    target.retain(|existing| existing.slot != slot);
-                    let position = target.partition_point(|existing| existing.slot < slot);
-                    target.insert(
-                        position,
+                    self.state.install_slot(
+                        *bind_point,
                         DescriptorSlotState {
                             slot,
                             source: DescriptorSource::Set(*set),
@@ -2797,17 +2821,10 @@ impl<'a> Walker<'a> {
                     return Ok(());
                 }
                 for set in sets.iter() {
-                    let slot = set.set;
-                    let target = self
-                        .state
-                        .slots_at_mut(*bind_point)
-                        .expect("lampas validated the descriptor bind point");
-                    target.retain(|existing| existing.slot != slot);
-                    let position = target.partition_point(|existing| existing.slot < slot);
-                    target.insert(
-                        position,
+                    self.state.install_slot(
+                        *bind_point,
                         DescriptorSlotState {
-                            slot,
+                            slot: set.set,
                             source: DescriptorSource::Buffer {
                                 buffer: set.buffer,
                                 offset: set.offset,
@@ -2818,6 +2835,29 @@ impl<'a> Walker<'a> {
                         },
                     );
                 }
+            }
+            Command::BindDescriptorBufferEmbeddedSamplers {
+                bind_point,
+                layout,
+                set,
+            } => {
+                if !binds_descriptors(*bind_point) {
+                    self.warning(format!(
+                        "BindDescriptorBufferEmbeddedSamplers used {} bind point {}, which the frame model does not hold",
+                        *bind_point,
+                        bind_point_name(*bind_point)
+                    ));
+                    return Ok(());
+                }
+                self.state.install_slot(
+                    *bind_point,
+                    DescriptorSlotState {
+                        slot: *set,
+                        source: DescriptorSource::EmbeddedSamplers(*layout),
+                        pushed: BTreeMap::new(),
+                        dynamic_offsets: Vec::new(),
+                    },
+                );
             }
             Command::PushDescriptorSet {
                 bind_point,
@@ -2902,6 +2942,42 @@ impl<'a> Walker<'a> {
                     index_type: *index_type,
                     size: *size,
                 })
+            }
+            Command::BindTransformFeedbackBuffers {
+                first_binding,
+                buffers,
+            } => {
+                for (index, binding) in buffers.iter().enumerate() {
+                    let binding_index = first_binding.saturating_add(index as u32);
+                    self.state
+                        .transform_feedback
+                        .retain(|existing| existing.binding != binding_index);
+                    let position = self
+                        .state
+                        .transform_feedback
+                        .partition_point(|existing| existing.binding < binding_index);
+                    self.state.transform_feedback.insert(
+                        position,
+                        TransformFeedbackBindingState {
+                            binding: binding_index,
+                            buffer: binding.buffer,
+                            offset: binding.offset,
+                            size: binding.size,
+                        },
+                    );
+                }
+            }
+            Command::BeginTransformFeedback { counters, .. } => {
+                let edges = self.transform_feedback_counter_edges(counters, false)?;
+                let label = format!("BeginTransformFeedback({} counters)", counters.len());
+                self.push_leaf_with(EventKind::Marker, label, merge_edges(edges));
+                self.state.transform_feedback_active = true;
+            }
+            Command::EndTransformFeedback { counters, .. } => {
+                let edges = self.transform_feedback_counter_edges(counters, true)?;
+                let label = format!("EndTransformFeedback({} counters)", counters.len());
+                self.push_leaf_with(EventKind::Marker, label, merge_edges(edges));
+                self.state.transform_feedback_active = false;
             }
             Command::PushConstants {
                 stages,
@@ -3005,6 +3081,37 @@ impl<'a> Walker<'a> {
                         first_index: *first_index,
                         vertex_offset: *vertex_offset,
                         first_instance: *first_instance,
+                    },
+                )?;
+            }
+            Command::DrawIndirectByteCount {
+                instance_count,
+                first_instance,
+                counter,
+                counter_offset,
+                counter_value_offset,
+                vertex_stride,
+            } => {
+                let label = format!(
+                    "DrawIndirectByteCount({instance_count} instances, base {first_instance})"
+                );
+                self.push_draw_with(
+                    label,
+                    false,
+                    vec![
+                        ResourceEdge::read_span(
+                            *counter,
+                            buffer_span(self.capture, *counter, *counter_offset, Some(4))?,
+                        )
+                        .detailed(crate::access::TRANSFORM_FEEDBACK_COUNTER_READ_DETAIL),
+                    ],
+                    DrawCall::Bytes {
+                        instance_count: *instance_count,
+                        first_instance: *first_instance,
+                        counter: *counter,
+                        counter_offset: *counter_offset,
+                        counter_value_offset: *counter_value_offset,
+                        vertex_stride: *vertex_stride,
                     },
                 )?;
             }
@@ -4458,10 +4565,52 @@ impl<'a> Walker<'a> {
         draw: DrawCall,
     ) -> Result<(), crate::Error> {
         let mut edges = self.draw_edges(indexed)?;
+        edges.extend(self.transform_feedback_edges()?);
         edges.extend(extra);
         let index = self.push_leaf_with(EventKind::Draw, label, merge_edges(edges));
         self.events[index].draw = Some(draw);
         Ok(())
+    }
+
+    fn transform_feedback_edges(&self) -> Result<Vec<ResourceEdge>, crate::Error> {
+        if !self.state.transform_feedback_active {
+            return Ok(Vec::new());
+        }
+        let mut edges = Vec::new();
+        for binding in &self.state.transform_feedback {
+            if binding.buffer.is_none() {
+                continue;
+            }
+            edges.push(
+                ResourceEdge::write_span(
+                    binding.buffer,
+                    buffer_span(self.capture, binding.buffer, binding.offset, binding.size)?,
+                )
+                .detailed(crate::access::TRANSFORM_FEEDBACK_WRITE_DETAIL),
+            );
+        }
+        Ok(edges)
+    }
+
+    fn transform_feedback_counter_edges(
+        &self,
+        counters: &[lampas_model::vulkan::TransformFeedbackCounter],
+        write: bool,
+    ) -> Result<Vec<ResourceEdge>, crate::Error> {
+        let mut edges = Vec::new();
+        for counter in counters {
+            if counter.buffer.is_none() {
+                continue;
+            }
+            let span = buffer_span(self.capture, counter.buffer, counter.offset, Some(4))?;
+            edges.push(match write {
+                true => ResourceEdge::write_span(counter.buffer, span)
+                    .detailed(crate::access::TRANSFORM_FEEDBACK_COUNTER_WRITE_DETAIL),
+                false => ResourceEdge::read_span(counter.buffer, span)
+                    .detailed(crate::access::TRANSFORM_FEEDBACK_COUNTER_READ_DETAIL),
+            });
+        }
+        Ok(edges)
     }
 
     fn push_dispatch(&mut self, label: String) -> Result<(), crate::Error> {

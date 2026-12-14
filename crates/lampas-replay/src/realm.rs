@@ -608,6 +608,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_ray_tracing_pipeline_stack_size: None,
         write_acceleration_structures_properties: None,
         cmd_trace_rays_indirect2: None,
+        cmd_bind_transform_feedback_buffers: None,
+        cmd_begin_transform_feedback: None,
+        cmd_end_transform_feedback: None,
+        cmd_draw_indirect_byte_count: None,
         cmd_copy_memory: None,
         cmd_copy_memory_to_image: None,
         cmd_copy_image_to_memory: None,
@@ -738,6 +742,19 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         c"vkCmdWriteAccelerationStructuresPropertiesKHR"
     );
     extended!(cmd_trace_rays_indirect2, c"vkCmdTraceRaysIndirect2KHR");
+    extended!(
+        cmd_bind_transform_feedback_buffers,
+        c"vkCmdBindTransformFeedbackBuffersEXT"
+    );
+    extended!(
+        cmd_begin_transform_feedback,
+        c"vkCmdBeginTransformFeedbackEXT"
+    );
+    extended!(cmd_end_transform_feedback, c"vkCmdEndTransformFeedbackEXT");
+    extended!(
+        cmd_draw_indirect_byte_count,
+        c"vkCmdDrawIndirectByteCountEXT"
+    );
     extended!(cmd_copy_memory, c"vkCmdCopyMemoryKHR");
     extended!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR");
     extended!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR");
