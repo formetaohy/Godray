@@ -1022,6 +1022,13 @@ struct SamplerYcbcrConversionInfoRaw {
     conversion: vk::SamplerYcbcrConversion,
 }
 
+#[repr(C)]
+struct ImageViewAstcDecodeModeRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    decode_mode: i32,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
@@ -1029,6 +1036,7 @@ const IMAGE_VIEW_USAGE_CREATE_INFO: i32 = 1_000_117_002;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
 const SAMPLER_YCBCR_CONVERSION_INFO: i32 = 1_000_156_001;
+const IMAGE_VIEW_ASTC_DECODE_MODE: i32 = 1_000_067_000;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ImageViewChain {
@@ -1036,6 +1044,7 @@ struct ImageViewChain {
     min_lod: Option<u32>,
     slice: Option<(u32, u32)>,
     ycbcr: Option<usize>,
+    astc: Option<u32>,
 }
 
 unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageViewChain> {
@@ -1043,6 +1052,7 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
     let mut min_lod = None;
     let mut slice = None;
     let mut ycbcr = None;
+    let mut astc = None;
     while !next.is_null() {
         let header = unsafe { &*(next as *const StructureHeader) };
         match header.s_type {
@@ -1074,6 +1084,13 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
                 }
                 ycbcr = Some(info.conversion.as_raw() as usize);
             }
+            IMAGE_VIEW_ASTC_DECODE_MODE => {
+                let info = unsafe { &*(next as *const ImageViewAstcDecodeModeRaw) };
+                if astc.is_some() {
+                    return None;
+                }
+                astc = Some(info.decode_mode as u32);
+            }
             _ => return None,
         }
         next = header.p_next;
@@ -1083,6 +1100,7 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
         min_lod,
         slice,
         ycbcr,
+        astc,
     })
 }
 
@@ -1171,6 +1189,7 @@ unsafe fn capture_resource_descriptors(
                 min_lod,
                 slice,
                 ycbcr_conversion,
+                astc_decode: chain.astc,
                 layout: info.layout as u32,
             });
             continue;
@@ -3778,9 +3797,14 @@ mod tests {
 
     #[test]
     fn image_view_usage_chain_is_read() {
+        let astc = ImageViewAstcDecodeModeRaw {
+            s_type: IMAGE_VIEW_ASTC_DECODE_MODE,
+            p_next: std::ptr::null(),
+            decode_mode: 37,
+        };
         let ycbcr = SamplerYcbcrConversionInfoRaw {
             s_type: SAMPLER_YCBCR_CONVERSION_INFO,
-            p_next: std::ptr::null(),
+            p_next: std::ptr::from_ref(&astc).cast(),
             conversion: vk::SamplerYcbcrConversion::from_raw(0x1234),
         };
         let sliced = ImageViewSlicedCreateInfoRaw {
@@ -3806,6 +3830,7 @@ mod tests {
                 min_lod: Some(0.5f32.to_bits()),
                 slice: Some((1, 2)),
                 ycbcr: Some(0x1234),
+                astc: Some(37),
             })
         );
         assert_eq!(
@@ -3815,6 +3840,7 @@ mod tests {
                 min_lod: None,
                 slice: None,
                 ycbcr: None,
+                astc: None,
             })
         );
     }

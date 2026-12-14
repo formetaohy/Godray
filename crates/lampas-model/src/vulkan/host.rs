@@ -320,6 +320,7 @@ pub enum ResourceDescriptor {
         min_lod: Option<u32>,
         slice: Option<(u32, u32)>,
         ycbcr_conversion: Option<ObjectId>,
+        astc_decode: Option<u32>,
         layout: u32,
     },
     AccelerationStructure {
@@ -358,6 +359,7 @@ impl ResourceDescriptor {
                 min_lod,
                 slice,
                 ycbcr_conversion,
+                astc_decode,
                 layout,
             } => {
                 writer.u8(1);
@@ -387,6 +389,10 @@ impl ResourceDescriptor {
                 writer.bool(ycbcr_conversion.is_some());
                 if let Some(conversion) = ycbcr_conversion {
                     writer.u32(conversion.raw());
+                }
+                writer.bool(astc_decode.is_some());
+                if let Some(mode) = astc_decode {
+                    writer.u32(*mode);
                 }
                 writer.u32(*layout);
             }
@@ -443,6 +449,11 @@ impl ResourceDescriptor {
                 },
                 ycbcr_conversion: if reader.bool()? {
                     Some(ObjectId::from_raw(reader.u32()?))
+                } else {
+                    None
+                },
+                astc_decode: if reader.bool()? {
+                    Some(reader.u32()?)
                 } else {
                     None
                 },

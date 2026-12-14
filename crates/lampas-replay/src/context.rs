@@ -127,6 +127,13 @@ pub struct ImageViewSlicedCreateInfo {
 }
 
 #[repr(C)]
+pub struct ImageViewAstcDecodeMode {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub decode_mode: i32,
+}
+
+#[repr(C)]
 pub struct HostAddressRangeMut {
     pub address: *mut std::ffi::c_void,
     pub size: usize,

@@ -2,8 +2,9 @@ use ash::vk;
 use lampas_frame::Capture;
 
 use crate::context::{
-    DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ImageViewMinLodCreateInfo,
-    ImageViewSlicedCreateInfo, ResourceDescriptorInfo, TexelBufferDescriptorInfo,
+    DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ImageViewAstcDecodeMode,
+    ImageViewMinLodCreateInfo, ImageViewSlicedCreateInfo, ResourceDescriptorInfo,
+    TexelBufferDescriptorInfo,
 };
 use crate::error::Error;
 use crate::federation::Federation;
@@ -14,6 +15,7 @@ const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
+const IMAGE_VIEW_ASTC_DECODE_MODE: i32 = 1_000_067_000;
 
 pub fn apply_before(
     federation: &Federation,
@@ -99,6 +101,7 @@ pub fn apply_one(
         let mut view_min_lods = Vec::new();
         let mut view_slices = Vec::new();
         let mut view_ycbcr = Vec::new();
+        let mut view_astc = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
@@ -158,6 +161,7 @@ pub fn apply_one(
                     min_lod,
                     slice,
                     ycbcr_conversion,
+                    astc_decode,
                     layout,
                     ..
                 } => {
@@ -185,6 +189,7 @@ pub fn apply_one(
                     view_min_lods.push(*min_lod);
                     view_slices.push(*slice);
                     view_ycbcr.push(*ycbcr_conversion);
+                    view_astc.push(*astc_decode);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
                 }
@@ -246,10 +251,30 @@ pub fn apply_one(
                 ycbcr_refs.push(None);
             }
         }
+        let mut astc_infos = Vec::new();
+        let mut astc_refs = Vec::with_capacity(views.len());
+        for mode in view_astc {
+            if let Some(mode) = mode {
+                astc_refs.push(Some(astc_infos.len()));
+                astc_infos.push(ImageViewAstcDecodeMode {
+                    s_type: IMAGE_VIEW_ASTC_DECODE_MODE,
+                    p_next: std::ptr::null(),
+                    decode_mode: mode as i32,
+                });
+            } else {
+                astc_refs.push(None);
+            }
+        }
         for (index, view) in views.iter_mut().enumerate() {
+            let astc = astc_refs[index]
+                .map(|index| &astc_infos[index] as *const ImageViewAstcDecodeMode)
+                .map_or(std::ptr::null(), |pointer| pointer.cast());
+            if let Some(ycbcr) = ycbcr_refs[index] {
+                ycbcr_infos[ycbcr].p_next = astc;
+            }
             let ycbcr = ycbcr_refs[index]
                 .map(|index| &ycbcr_infos[index] as *const vk::SamplerYcbcrConversionInfo)
-                .map_or(std::ptr::null(), |pointer| pointer.cast());
+                .map_or(astc, |pointer| pointer.cast());
             if let Some(slice) = slice_refs[index] {
                 slice_infos[slice].p_next = ycbcr;
             }
