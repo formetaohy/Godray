@@ -277,6 +277,17 @@ pub unsafe extern "system" fn create_image(
     };
     let mut image = translate::image(&used);
     if let Some(external) = image.external_format {
+        if let Some(properties) = crate::android::resolve(external) {
+            image.external_properties = Some(lampas_model::vulkan::ExternalFormatProperties {
+                format: properties.format,
+                format_features: properties.format_features,
+                ycbcr_model: properties.ycbcr_model,
+                ycbcr_range: properties.ycbcr_range,
+                x_chroma_offset: properties.x_chroma_offset,
+                y_chroma_offset: properties.y_chroma_offset,
+                components: properties.components,
+            });
+        }
         image.migration_format =
             match crate::android::migration_route(external, used.usage.as_raw()) {
                 crate::android::MigrationRoute::Copy { format }
@@ -2561,6 +2572,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             extent: [template.extent[0], template.extent[1], 1],
             format: template.format,
             external_format: None,
+            external_properties: None,
             migration_format: None,
             mip_levels: 1,
             array_layers: template.array_layers,

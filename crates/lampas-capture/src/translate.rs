@@ -324,6 +324,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
         external_format: external_format(info.p_next),
+        external_properties: None,
         migration_format: None,
         mip_levels: info.mip_levels,
         array_layers: info.array_layers,

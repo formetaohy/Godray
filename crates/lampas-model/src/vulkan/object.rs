@@ -315,11 +315,23 @@ impl Buffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalFormatProperties {
+    pub format: u32,
+    pub format_features: u32,
+    pub ycbcr_model: u32,
+    pub ycbcr_range: u32,
+    pub x_chroma_offset: u32,
+    pub y_chroma_offset: u32,
+    pub components: [u32; 4],
+}
+
 #[derive(Clone, Debug)]
 pub struct Image {
     pub extent: [u32; 3],
     pub format: u32,
     pub external_format: Option<u64>,
+    pub external_properties: Option<ExternalFormatProperties>,
     pub migration_format: Option<u32>,
     pub mip_levels: u32,
     pub array_layers: u32,
@@ -352,6 +364,21 @@ impl Image {
         }
         writer.u32(self.format);
         put_option_u64(writer, self.external_format);
+        match self.external_properties {
+            Some(properties) => {
+                writer.u8(1);
+                writer.u32(properties.format);
+                writer.u32(properties.format_features);
+                writer.u32(properties.ycbcr_model);
+                writer.u32(properties.ycbcr_range);
+                writer.u32(properties.x_chroma_offset);
+                writer.u32(properties.y_chroma_offset);
+                for component in properties.components {
+                    writer.u32(component);
+                }
+            }
+            None => writer.u8(0),
+        }
         put_option_u64(writer, self.migration_format.map(u64::from));
         writer.u32(self.mip_levels);
         writer.u32(self.array_layers);
@@ -386,6 +413,19 @@ impl Image {
         let extent = [reader.u32()?, reader.u32()?, reader.u32()?];
         let format = reader.u32()?;
         let external_format = get_option_u64(reader)?;
+        let external_properties = if reader.u8()? != 0 {
+            Some(ExternalFormatProperties {
+                format: reader.u32()?,
+                format_features: reader.u32()?,
+                ycbcr_model: reader.u32()?,
+                ycbcr_range: reader.u32()?,
+                x_chroma_offset: reader.u32()?,
+                y_chroma_offset: reader.u32()?,
+                components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+            })
+        } else {
+            None
+        };
         let migration_format = get_option_u64(reader)?
             .map(|value| {
                 u32::try_from(value).map_err(|_| Error::OutOfRange {
@@ -409,6 +449,7 @@ impl Image {
             extent,
             format,
             external_format,
+            external_properties,
             migration_format,
             mip_levels,
             array_layers,
@@ -2633,6 +2674,15 @@ mod tests {
             extent: [16, 16, 1],
             format: 0,
             external_format: Some(0xfeed_1234),
+            external_properties: Some(ExternalFormatProperties {
+                format: 37,
+                format_features: 1,
+                ycbcr_model: 2,
+                ycbcr_range: 1,
+                x_chroma_offset: 0,
+                y_chroma_offset: 1,
+                components: [0, 1, 2, 3],
+            }),
             migration_format: Some(37),
             mip_levels: 1,
             array_layers: 1,
@@ -2655,6 +2705,18 @@ mod tests {
         let mut reader = Reader::new(&bytes);
         let decoded = Image::decode(&mut reader).unwrap();
         assert_eq!(decoded.external_format, Some(0xfeed_1234));
+        assert_eq!(
+            decoded.external_properties,
+            Some(ExternalFormatProperties {
+                format: 37,
+                format_features: 1,
+                ycbcr_model: 2,
+                ycbcr_range: 1,
+                x_chroma_offset: 0,
+                y_chroma_offset: 1,
+                components: [0, 1, 2, 3],
+            })
+        );
         assert_eq!(decoded.migration_format, Some(37));
     }
 
@@ -2664,6 +2726,7 @@ mod tests {
             extent: [16, 16, 1],
             format: 0,
             external_format: None,
+            external_properties: None,
             migration_format: Some(37),
             mip_levels: 1,
             array_layers: 1,
@@ -2683,7 +2746,7 @@ mod tests {
         let mut writer = Writer::new();
         image.encode(&mut writer).unwrap();
         let mut bytes = writer.finish();
-        bytes[18..26].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[19..27].copy_from_slice(&u64::MAX.to_le_bytes());
         let mut reader = Reader::new(&bytes);
         assert!(matches!(
             Image::decode(&mut reader),
