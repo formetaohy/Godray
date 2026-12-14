@@ -23,6 +23,14 @@ pub enum Error {
     SectionGap(&'static str),
     #[error("capture declares no section")]
     EmptyDirectory,
+    #[error("capture section {0} is missing")]
+    SectionMissing(&'static str),
+    #[error("capture section {0} cannot be written in this order")]
+    SectionOrder(&'static str),
+    #[error("the capture carries no live content section")]
+    ContentSectionMissing,
+    #[error("the capture writer already finished")]
+    WriterFinished,
     #[error("capture declares {0} sections, which exceeds the format limit")]
     SectionCount(usize),
     #[error("capture section entry carries non zero padding")]

@@ -136,17 +136,20 @@ fn remove_spool_files(output: &Path) {
     let Some(name) = output.file_name() else {
         return;
     };
-    let mut prefix = name.to_owned();
-    prefix.push(".spool.");
+    let mut spool_prefix = name.to_owned();
+    spool_prefix.push(".spool.");
+    let mut capture_prefix = name.to_owned();
+    capture_prefix.push(".");
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
         let file = entry.file_name();
-        if !file
-            .as_encoded_bytes()
-            .starts_with(prefix.as_encoded_bytes())
-        {
+        let bytes = file.as_encoded_bytes();
+        let spool = bytes.starts_with(spool_prefix.as_encoded_bytes());
+        let partial =
+            bytes.starts_with(capture_prefix.as_encoded_bytes()) && bytes.ends_with(b".part");
+        if !spool && !partial {
             continue;
         }
         let _ = std::fs::remove_file(entry.path());

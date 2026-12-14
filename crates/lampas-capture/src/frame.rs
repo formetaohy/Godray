@@ -1300,7 +1300,6 @@ impl Layer {
             };
             let graphics = self.family_graphics(device_handle, family);
             snapshots.push(Snapshot {
-                spool: self.spool.clone(),
                 device: vk::Device::from_raw(device_handle as u64),
                 device_index: device_handle,
                 next,
@@ -1516,8 +1515,8 @@ impl Layer {
         )
     }
 
-    pub fn complete(&mut self, counters: (u64, u64, u64), contents: lampas_format::ChunkSpool) {
-        self.finish(counters, contents);
+    pub fn complete(&mut self, counters: (u64, u64, u64)) {
+        self.finish(counters);
     }
 
     pub fn dispose_faulted(&mut self) {
@@ -1781,10 +1780,11 @@ impl Layer {
         }
     }
 
-    fn finish(&mut self, counters: (u64, u64, u64), contents: lampas_format::ChunkSpool) {
+    fn finish(&mut self, counters: (u64, u64, u64)) {
         crate::state::audit_external_semaphores();
         if tables().capture_faulted() {
             self.request = None;
+            tables().abort_content();
             self.release_capture_state();
             return;
         }
@@ -1847,7 +1847,7 @@ impl Layer {
         };
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();
-        match crate::state::detach_capture(self, contents) {
+        match crate::state::detach_capture(self) {
             Ok(Some(payload)) => {
                 if tables().capture_faulted() {
                     return;
@@ -1860,6 +1860,7 @@ impl Layer {
     }
 
     pub fn release_capture_state(&mut self) {
+        tables().abort_content();
         self.frames = self.frames.fork();
         self.last_frames = self.last_frames.fork();
         tables().reset_object_spools();

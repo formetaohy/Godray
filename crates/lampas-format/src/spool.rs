@@ -149,6 +149,24 @@ impl Part {
         }
         Ok(())
     }
+
+    fn write_to_unhashed<W: Write>(&self, sink: &mut W) -> Result<(), Error> {
+        match self {
+            Self::Bytes(bytes) => sink.write_all(bytes)?,
+            Self::File { path, len } => {
+                let mut file = File::open(path)?;
+                let mut buffer = vec![0u8; COPY_BLOCK_BYTES];
+                let mut remaining = *len;
+                while remaining > 0 {
+                    let want = remaining.min(COPY_BLOCK_BYTES as u64) as usize;
+                    file.read_exact(&mut buffer[..want])?;
+                    sink.write_all(&buffer[..want])?;
+                    remaining -= want as u64;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Piece<'a> {
@@ -161,12 +179,12 @@ struct Piece<'a> {
 }
 
 pub struct Encoded {
-    bytes: Vec<u8>,
-    category: Category,
-    raw: u64,
-    stored: u64,
-    compressed: bool,
-    dedup_key: Option<[u8; 16]>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) category: Category,
+    pub(crate) raw: u64,
+    pub(crate) stored: u64,
+    pub(crate) compressed: bool,
+    pub(crate) dedup_key: Option<[u8; 16]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -362,6 +380,11 @@ impl ChunkSpool {
         block: DedupBlock<'_>,
     ) -> Result<(), Error> {
         self.ensure_healthy()?;
+        let encoded = Self::encode_dedup_block(category, block)?;
+        self.append_encoded(encoded)
+    }
+
+    pub fn encode_dedup_block(category: Category, block: DedupBlock<'_>) -> Result<Encoded, Error> {
         let DedupBlock { data, key } = block;
         let raw = DEDUP_KEY_BYTES.saturating_add(data.len());
         if raw > MAX_FRAGMENT_BYTES {
@@ -396,7 +419,8 @@ impl ChunkSpool {
         let mut hasher = Xxh3::new();
         hasher.update(&key);
         hasher.update(data);
-        let header = chunk_header(
+        let mut bytes = Vec::with_capacity(CHUNK_HEADER_LEN + stored_len as usize);
+        bytes.extend_from_slice(&chunk_header(
             crate::chunk::ids::DEDUP_BLOCK,
             category,
             0,
@@ -406,26 +430,20 @@ impl ChunkSpool {
             hasher.digest(),
             stored_len,
             payload.is_some(),
-        );
-        let offset = self.len();
-        self.append(&header)?;
-        self.append(&key)?;
+        ));
+        bytes.extend_from_slice(&key);
         match &payload {
-            Some(bytes) => self.append(bytes)?,
-            None => self.append(data)?,
+            Some(stored) => bytes.extend_from_slice(stored),
+            None => bytes.extend_from_slice(data),
         }
-        self.register_dedup(key, offset);
-        self.chunks = self
-            .chunks
-            .checked_add(1)
-            .ok_or(Error::TooManyChunks(self.chunks))?;
-        self.stats.account(
+        Ok(Encoded {
+            bytes,
             category,
-            u64::from(raw_len),
-            u64::from(stored_len),
-            payload.is_some(),
-        );
-        Ok(())
+            raw: u64::from(raw_len),
+            stored: u64::from(stored_len),
+            compressed: payload.is_some(),
+            dedup_key: Some(key),
+        })
     }
 
     pub fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
@@ -594,6 +612,15 @@ impl ChunkSpool {
             sink.write_all(&self.open)?;
             hasher.update(&self.open);
         }
+        Ok(())
+    }
+
+    pub fn write_to_unhashed<W: Write>(&self, sink: &mut W) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        for part in &self.parts {
+            part.write_to_unhashed(sink)?;
+        }
+        sink.write_all(&self.open)?;
         Ok(())
     }
 

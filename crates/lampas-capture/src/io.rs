@@ -1,7 +1,7 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use lampas_core::GraphicsApi;
-use lampas_format::{Category, ChunkSpool, SectionKind, SpoolTarget, ids};
+use lampas_format::{Category, ChunkSpool, LiveWriter, Section, SectionKind, SpoolTarget, ids};
 use lampas_model::CommandRun;
 use lampas_model::Record as CaptureRecord;
 
@@ -10,8 +10,8 @@ use crate::state::RecordingBuffer;
 pub struct CapturePayload {
     pub path: PathBuf,
     pub spool: SpoolTarget,
+    pub content: Arc<LiveWriter>,
     pub objects: ChunkSpool,
-    pub contents: ChunkSpool,
     pub recordings: Vec<RecordingBuffer>,
     pub frames: ChunkSpool,
 }
@@ -20,36 +20,31 @@ impl CapturePayload {
     pub fn write(self) -> Result<PathBuf, lampas_format::Error> {
         let started = std::time::Instant::now();
         let Self {
-            path,
+            path: _,
             spool,
+            content,
             objects,
-            contents,
             mut recordings,
             frames,
         } = self;
         let recordings = encode_recordings(&mut recordings, &spool)?;
         crate::state::account_finalize(started.elapsed());
         let written_started = std::time::Instant::now();
-        let sections = vec![
-            lampas_format::OwnedSection {
+        let sections = [
+            Section {
                 kind: SectionKind::Objects,
-                spool: objects,
+                spool: &objects,
             },
-            lampas_format::OwnedSection {
-                kind: SectionKind::Contents,
-                spool: contents,
-            },
-            lampas_format::OwnedSection {
+            Section {
                 kind: SectionKind::Recordings,
-                spool: recordings,
+                spool: &recordings,
             },
-            lampas_format::OwnedSection {
+            Section {
                 kind: SectionKind::Frames,
-                spool: frames,
+                spool: &frames,
             },
         ];
-        let written = lampas_format::write_owned(&path, GraphicsApi::Vulkan, sections)
-            .map(|written| written.path);
+        let written = content.finish(&sections).map(|written| written.path);
         crate::state::account_finalize(written_started.elapsed());
         if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {
             let (drain, gate, join, finalize) = crate::state::overhead_segments();

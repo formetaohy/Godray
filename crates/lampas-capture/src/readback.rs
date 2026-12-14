@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
-use lampas_format::{ChunkSpool, SpoolTarget, ids};
+use lampas_format::{ContentStream, ids};
 use lampas_image::{AspectLayout, ImageAspect, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
@@ -96,7 +96,6 @@ impl ImageRequest {
 }
 
 pub struct Snapshot {
-    pub spool: SpoolTarget,
     pub device: vk::Device,
     pub device_index: usize,
     pub ash: Arc<ash::Device>,
@@ -259,7 +258,6 @@ impl Slot {
 pub struct Domain {
     pools: HashMap<(usize, u32), Pool>,
     executor: Option<crate::executor::Executor>,
-    pub contents: ChunkSpool,
     content_sequence: u64,
     discarded: BTreeSet<u64>,
     content_snapshots: u64,
@@ -272,7 +270,6 @@ impl Domain {
         Self {
             pools: HashMap::new(),
             executor: None,
-            contents: ChunkSpool::new(&tables().spool),
             content_sequence: 0,
             discarded: BTreeSet::new(),
             content_snapshots: 0,
@@ -313,7 +310,7 @@ impl Domain {
         let started = std::time::Instant::now();
         self.drain_content();
         let stage = job.stage;
-        let mut pending = Pending::new(stage, job.frame_index, &tables().spool);
+        let mut pending = Pending::new(stage, job.frame_index, tables().content_stream());
         let mut messages = job.warnings;
         messages.extend(warnings);
         let memory_maps = tables().memory_maps_read();
@@ -442,12 +439,10 @@ impl Domain {
     fn append_resolved(&mut self, resolved: crate::executor::Resolved) {
         let crate::executor::Resolved {
             sequence,
-            stream,
             warnings,
             slots,
             poisoned,
             bytes,
-            ..
         } = resolved;
         for slot in &slots {
             if let Some(pool) = self.pools.get_mut(&(slot.device, slot.family)) {
@@ -469,23 +464,8 @@ impl Domain {
         if discarded || bytes == 0 {
             return;
         }
-        match self.contents.merge(stream) {
-            Ok(()) => {
-                self.content_snapshots = self.content_snapshots.saturating_add(1);
-                self.readback_bytes = self.readback_bytes.saturating_add(bytes);
-            }
-            Err(error) => {
-                crate::dirty::clear_full_start();
-                crate::state::capture_fault(format!(
-                    "content snapshot {sequence} could not be appended to the capture stream: {error}; the content captured so far was discarded with it, so the capture holds no partial content stream"
-                ));
-                self.contents = ChunkSpool::new(&tables().spool);
-            }
-        }
-    }
-
-    pub fn take_contents(&mut self) -> ChunkSpool {
-        std::mem::replace(&mut self.contents, ChunkSpool::new(&tables().spool))
+        self.content_snapshots = self.content_snapshots.saturating_add(1);
+        self.readback_bytes = self.readback_bytes.saturating_add(bytes);
     }
 
     pub fn detach(&mut self) {
@@ -1096,7 +1076,7 @@ pub struct Pending {
     pub sequence: u64,
     pub stage: ContentStage,
     pub frame_index: u32,
-    pub spool: SpoolTarget,
+    pub content: Option<ContentStream>,
     pub warnings: Vec<String>,
     pub device_resources: BTreeSet<ObjectId>,
     pub memories: BTreeSet<ObjectId>,
@@ -1203,7 +1183,7 @@ fn dedup_run(
     run: &RunReader<'_>,
     start: u64,
     len: u64,
-    stream: &mut ChunkSpool,
+    content: &ContentStream,
     category: lampas_format::Category,
     keys: &mut Vec<[u8; 16]>,
     writer: &mut lampas_core::binary::Writer,
@@ -1216,11 +1196,9 @@ fn dedup_run(
         let bytes = run.read(start + position, take, &mut window);
         let block = lampas_format::DedupBlock::new(bytes);
         let key = block.key();
-        if !crate::dedup::dedup_table().contains(&key) {
-            stream.push_dedup_block(category, block)?;
-            if crate::dedup::dedup_table().insert_if_new(&key) {
-                claimed.push(key);
-            }
+        if crate::dedup::dedup_table().insert_if_new(&key) {
+            claimed.push(key);
+            content.push_dedup_block(category, block)?;
         }
         keys.push(key);
         position += take as u64;
@@ -1232,7 +1210,7 @@ fn dedup_run(
 fn encode_manifest(
     item: &Item,
     prepared: Option<&PreparedRead>,
-    stream: &mut ChunkSpool,
+    content: &ContentStream,
     stage: ContentStage,
     claimed: &mut Vec<[u8; 16]>,
 ) -> Result<Vec<u8>, lampas_format::Error> {
@@ -1263,7 +1241,7 @@ fn encode_manifest(
                 &run,
                 0,
                 run.len(),
-                stream,
+                content,
                 category,
                 &mut keys,
                 &mut manifest,
@@ -1297,7 +1275,7 @@ fn encode_manifest(
                     &run,
                     0,
                     run.len(),
-                    stream,
+                    content,
                     category,
                     &mut keys,
                     &mut manifest,
@@ -1322,7 +1300,7 @@ fn encode_manifest(
                     &run,
                     0,
                     run.len(),
-                    stream,
+                    content,
                     category,
                     &mut keys,
                     &mut manifest,
@@ -1363,7 +1341,7 @@ fn encode_manifest(
                     &run,
                     range.offset,
                     u64::from(range.len),
-                    stream,
+                    content,
                     category,
                     &mut keys,
                     &mut manifest,
@@ -1379,13 +1357,16 @@ impl Item {
     pub(crate) fn encode(
         &mut self,
         prepared: Option<&Arc<PreparedRead>>,
-        spool: &SpoolTarget,
+        content: Option<&ContentStream>,
         stage: ContentStage,
         frame: u32,
-    ) -> Result<Option<(ChunkSpool, u64)>, lampas_format::Error> {
+    ) -> Result<u64, lampas_format::Error> {
         self.captured.completeness = self.completeness();
         let mut claimed = Vec::new();
-        let outcome = self.encode_stream(prepared, spool, stage, frame, &mut claimed);
+        let outcome = match content {
+            Some(content) => self.encode_stream(prepared, content, stage, frame, &mut claimed),
+            None => Err(lampas_format::Error::ContentSectionMissing),
+        };
         if outcome.is_err() {
             crate::dirty::clear_full_start();
             for key in claimed {
@@ -1398,43 +1379,43 @@ impl Item {
     fn encode_stream(
         &self,
         prepared: Option<&Arc<PreparedRead>>,
-        spool: &SpoolTarget,
+        content: &ContentStream,
         stage: ContentStage,
         frame: u32,
         claimed: &mut Vec<[u8; 16]>,
-    ) -> Result<Option<(ChunkSpool, u64)>, lampas_format::Error> {
+    ) -> Result<u64, lampas_format::Error> {
         let bytes = self.byte_len();
         let resource = self.captured.content.resource();
-        let mut stream = ChunkSpool::new(spool);
-        push_record(
-            &mut stream,
-            Record::ContentHeader {
-                resource,
-                stage,
-                frame,
-            },
-        )?;
-        push_record(
-            &mut stream,
-            Record::ContentSummary {
-                resource,
-                stage,
-                frame,
-                bytes,
-                source_samples: self.captured.content.source_samples(),
-                samples: self.captured.content.samples(),
-            },
-        )?;
-        let manifest =
-            encode_manifest(self, prepared.map(Arc::as_ref), &mut stream, stage, claimed)?;
-        stream.push(ids::CONTENT, self.captured.content.category(), &manifest)?;
-        Ok(Some((stream, bytes)))
+        let category = self.captured.content.category();
+        let manifest = encode_manifest(self, prepared.map(Arc::as_ref), content, stage, claimed)?;
+        let header = Record::ContentHeader {
+            resource,
+            stage,
+            frame,
+        }
+        .encode()
+        .map_err(crate::state::record_error)?;
+        let summary = Record::ContentSummary {
+            resource,
+            stage,
+            frame,
+            bytes,
+            source_samples: self.captured.content.source_samples(),
+            samples: self.captured.content.samples(),
+        }
+        .encode()
+        .map_err(crate::state::record_error)?;
+        content.push_group(&[
+            (ids::CONTENT_HEADER, category, header),
+            (ids::CONTENT_SUMMARY, category, summary),
+            (ids::CONTENT, category, manifest),
+        ])?;
+        Ok(bytes)
     }
 }
 
 pub struct Resolved {
     pub sequence: u64,
-    pub stream: ChunkSpool,
     pub warnings: Vec<String>,
     pub slots: Vec<SlotId>,
     pub poisoned: Vec<SlotId>,
@@ -1447,11 +1428,6 @@ fn content_run_len(len: u64) -> Result<u32, lampas_format::Error> {
         size: len,
         limit: u64::from(u32::MAX),
     })
-}
-
-fn push_record(stream: &mut ChunkSpool, record: Record) -> Result<(), lampas_format::Error> {
-    let payload = record.encode().map_err(crate::state::record_error)?;
-    stream.push(record.chunk_id(), record.category(), &payload)
 }
 
 impl DeviceRead {
@@ -1579,7 +1555,7 @@ impl Snapshot {
             ..
         } = plan;
         if buffers.is_empty() && images.is_empty() && memories.is_empty() && aliased.is_empty() {
-            return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
+            return Staged::Ready(Pending::new(stage, frame_index, tables().content_stream()));
         }
         let mut items: Vec<Option<Item>> =
             Vec::with_capacity(buffers.len() + images.len() + memories.len() + aliased.len());
@@ -1715,7 +1691,7 @@ impl Snapshot {
                 None => self.create_slot(pool, &sizes, warnings),
             };
             if index.is_none() {
-                return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
+                return Staged::Ready(Pending::new(stage, frame_index, tables().content_stream()));
             }
         }
         let groups = group_images(&images);
@@ -2285,7 +2261,7 @@ impl Snapshot {
             sequence: 0,
             stage,
             frame_index,
-            spool: self.spool.clone(),
+            content: tables().content_stream(),
             warnings: Vec::new(),
             device_resources,
             memories: memories_referenced,
@@ -3668,12 +3644,12 @@ impl Snapshot {
 }
 
 impl Pending {
-    pub fn new(stage: ContentStage, frame_index: u32, spool: &SpoolTarget) -> Self {
+    pub fn new(stage: ContentStage, frame_index: u32, content: Option<ContentStream>) -> Self {
         Self {
             sequence: 0,
             stage,
             frame_index,
-            spool: spool.clone(),
+            content,
             warnings: Vec::new(),
             device_resources: BTreeSet::new(),
             memories: BTreeSet::new(),

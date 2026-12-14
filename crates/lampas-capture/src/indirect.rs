@@ -103,7 +103,6 @@ fn harness(device: usize, trigger: vk::Queue) -> Option<crate::readback::Snapsho
         }
     };
     Some(crate::readback::Snapshot {
-        spool: tables().spool.clone(),
         device: vk::Device::from_raw(device as u64),
         device_index: device,
         next: std::sync::Arc::clone(&data.next),

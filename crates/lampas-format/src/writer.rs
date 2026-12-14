@@ -1,18 +1,15 @@
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::GraphicsApi;
 use lampas_core::binary::Writer as PayloadWriter;
-use xxhash_rust::xxh3::Xxh3;
 
-use crate::chunk::{END_PAYLOAD_LEN, ids};
 use crate::error::Error;
-use crate::header::{HEADER_LEN, Header};
 use crate::policy::Category;
-use crate::section::{SectionDirectory, SectionEntry, SectionKind};
+use crate::section::SectionKind;
 use crate::spool::ChunkSpool;
 use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
@@ -29,57 +26,31 @@ pub struct OwnedSection {
     pub spool: ChunkSpool,
 }
 
-enum SectionRef<'a> {
-    Borrowed(SectionKind, &'a ChunkSpool),
-    Owned(Box<OwnedSection>),
-}
-
-impl SectionRef<'_> {
-    fn kind(&self) -> SectionKind {
-        match self {
-            Self::Borrowed(kind, _) => *kind,
-            Self::Owned(section) => section.kind,
-        }
-    }
-
-    fn spool(&self) -> &ChunkSpool {
-        match self {
-            Self::Borrowed(_, spool) => spool,
-            Self::Owned(section) => &section.spool,
-        }
-    }
-
-    fn write_to<W: Write>(self, sink: &mut W, hasher: &mut Xxh3) -> Result<(), Error> {
-        match self {
-            Self::Borrowed(_, spool) => spool.write_to(sink, hasher),
-            Self::Owned(section) => section.spool.write_to_releasing(sink, hasher),
-        }
-    }
-}
-
-fn borrowed_sections<'a>(sections: &[Section<'a>]) -> Vec<SectionRef<'a>> {
-    sections
-        .iter()
-        .map(|section| SectionRef::Borrowed(section.kind, section.spool))
-        .collect()
-}
-
 pub struct Written {
     pub path: PathBuf,
     pub stats: StreamStats,
 }
 
-struct Limits {
-    fault_bytes: Option<u64>,
-    budget_bytes: Option<u64>,
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) fault_bytes: Option<u64>,
+    pub(crate) budget_bytes: Option<u64>,
 }
 
 impl Limits {
-    fn from_environment() -> Result<Self, Error> {
+    pub(crate) fn from_environment() -> Result<Self, Error> {
         Ok(Self {
             fault_bytes: limit_from_environment(FAULT_WRITE_BYTES_ENV)?,
             budget_bytes: limit_from_environment(CAPTURE_MAX_BYTES_ENV)?,
         })
+    }
+
+    pub(crate) fn with_budget(budget: Option<u64>) -> Result<Self, Error> {
+        let mut limits = Self::from_environment()?;
+        if budget.is_some() {
+            limits.budget_bytes = budget;
+        }
+        Ok(limits)
     }
 }
 
@@ -101,7 +72,7 @@ fn parse_limit(name: &'static str, value: Option<OsString>) -> Result<Option<u64
     })
 }
 
-struct Sink {
+pub(crate) struct Sink {
     file: BufWriter<File>,
     fault_bytes: Option<u64>,
     budget_bytes: Option<u64>,
@@ -109,7 +80,7 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(file: File, limits: Limits) -> Self {
+    pub(crate) fn new(file: File, limits: Limits) -> Self {
         Self {
             file: BufWriter::new(file),
             fault_bytes: limits.fault_bytes,
@@ -118,8 +89,13 @@ impl Sink {
         }
     }
 
-    fn get_ref(&self) -> &File {
-        self.file.get_ref()
+    pub(crate) fn seek(&mut self, position: u64) -> std::io::Result<u64> {
+        self.file.seek(std::io::SeekFrom::Start(position))
+    }
+
+    pub(crate) fn sync_all(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.file.get_ref().sync_all()
     }
 }
 
@@ -182,19 +158,15 @@ pub fn write_owned_limited(
     sections: Vec<OwnedSection>,
     budget_bytes: Option<u64>,
 ) -> Result<Written, Error> {
-    let mut limits = Limits::from_environment()?;
-    if let Some(budget) = budget_bytes {
-        limits.budget_bytes = Some(budget);
-    }
-    write_refs(
-        destination,
-        api,
-        sections
-            .into_iter()
-            .map(|section| SectionRef::Owned(Box::new(section)))
-            .collect(),
-        limits,
-    )
+    let limits = Limits::with_budget(budget_bytes)?;
+    let borrowed: Vec<Section<'_>> = sections
+        .iter()
+        .map(|section| Section {
+            kind: section.kind,
+            spool: &section.spool,
+        })
+        .collect();
+    write_with_limits(destination, api, &borrowed, limits)
 }
 
 fn write_with_limits(
@@ -203,43 +175,25 @@ fn write_with_limits(
     sections: &[Section<'_>],
     limits: Limits,
 ) -> Result<Written, Error> {
-    write_refs(destination, api, borrowed_sections(sections), limits)
-}
-
-fn write_refs(
-    destination: &Path,
-    api: GraphicsApi,
-    sections: Vec<SectionRef<'_>>,
-    limits: Limits,
-) -> Result<Written, Error> {
-    if destination.exists() {
-        return Err(Error::DestinationExists(destination.to_owned()));
+    if sections.is_empty() {
+        return Err(Error::EmptyDirectory);
     }
-    let temporary = temporary_path(destination);
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let mut guard = TemporaryFile {
-        file: Sink::new(file, limits),
-        path: temporary,
-        committed: false,
-    };
-    let stats = encode_refs(&mut guard.file, api, sections)?;
-    guard.file.flush()?;
-    guard.file.get_ref().sync_all()?;
-    publish(&guard.path, destination)?;
-    guard.committed = true;
-    Ok(Written {
-        path: destination.to_owned(),
-        stats,
-    })
+    let kinds: Vec<SectionKind> = sections.iter().map(|section| section.kind).collect();
+    let writer = crate::live::LiveWriter::with_limits(
+        destination,
+        api,
+        &kinds,
+        None,
+        Some(limits),
+        limits.budget_bytes,
+    );
+    writer.finish(sections)
 }
 
-fn publish(temporary: &Path, destination: &Path) -> Result<(), Error> {
+pub(crate) fn publish(temporary: &Path, destination: &Path) -> Result<(), Error> {
     match std::fs::hard_link(temporary, destination) {
         Ok(()) => {
-            std::fs::remove_file(temporary)?;
+            let _ = std::fs::remove_file(temporary);
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -271,7 +225,7 @@ fn copy_publish(temporary: &Path, destination: &Path) -> Result<(), Error> {
     guard.file.flush()?;
     guard.file.sync_all()?;
     guard.committed = true;
-    std::fs::remove_file(temporary)?;
+    let _ = std::fs::remove_file(temporary);
     Ok(())
 }
 
@@ -291,11 +245,7 @@ impl Drop for PublishedFile {
 
 pub const DEDUP_ENTRY_LEN: usize = 24;
 
-fn dedup_index_len(entries: usize) -> u64 {
-    (CHUNK_HEADER_LEN + 4 + entries * DEDUP_ENTRY_LEN) as u64
-}
-
-fn dedup_index_payload(entries: &[([u8; 16], u64)]) -> Vec<u8> {
+pub(crate) fn dedup_index_payload(entries: &[([u8; 16], u64)]) -> Vec<u8> {
     let mut writer = PayloadWriter::new();
     writer.u32(u32::try_from(entries.len()).expect("lampas dedup index fits the capture format"));
     for (key, offset) in entries {
@@ -305,116 +255,7 @@ fn dedup_index_payload(entries: &[([u8; 16], u64)]) -> Vec<u8> {
     writer.finish()
 }
 
-fn encode_refs<W: Write>(
-    file: &mut W,
-    api: GraphicsApi,
-    sections: Vec<SectionRef<'_>>,
-) -> Result<StreamStats, Error> {
-    if sections.is_empty() {
-        return Err(Error::EmptyDirectory);
-    }
-    let mut dedup_entries: Vec<Vec<([u8; 16], u64)>> = Vec::with_capacity(sections.len());
-    for section in &sections {
-        dedup_entries.push(match section.kind() == SectionKind::Contents {
-            true => section.spool().dedup_index(),
-            false => Vec::new(),
-        });
-    }
-    let directory_len = SectionDirectory::encoded_len(sections.len());
-    let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;
-    let mut entries = Vec::with_capacity(sections.len());
-    for (section, dedup) in sections.iter().zip(&dedup_entries) {
-        let length = section.spool().len()
-            + if dedup.is_empty() {
-                0
-            } else {
-                dedup_index_len(dedup.len())
-            };
-        let chunks = u64::from(section.spool().chunk_count()) + u64::from(!dedup.is_empty());
-        entries.push(SectionEntry {
-            kind: section.kind(),
-            offset: cursor,
-            length,
-            chunks,
-        });
-        cursor = cursor.saturating_add(length);
-    }
-    let directory = SectionDirectory::new(entries)?;
-    directory.require_layout(HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64)?;
-
-    let mut hasher = Xxh3::new();
-    let header = Header {
-        api,
-        directory_len: u32::try_from(directory_len)
-            .expect("lampas section directory fits the capture format"),
-    }
-    .encode();
-    write_hashed(file, &mut hasher, &header)?;
-
-    let mut payload = PayloadWriter::new();
-    directory.encode(&mut payload)?;
-    let payload = payload.finish();
-    debug_assert_eq!(payload.len(), directory_len);
-    write_hashed(
-        file,
-        &mut hasher,
-        &chunk_record(ids::SECTION_DIRECTORY, &payload),
-    )?;
-
-    let mut chunks = 1u64;
-    let mut stats = StreamStats {
-        chunks: 1,
-        raw_bytes: directory_len as u64,
-        stored_bytes: (CHUNK_HEADER_LEN + directory_len) as u64,
-        ..StreamStats::default()
-    };
-    for (section, dedup) in sections.into_iter().zip(dedup_entries) {
-        let kind = section.kind();
-        let chunk_count = section.spool().chunk_count();
-        let section_stats = *section.spool().stats();
-        section.write_to(file, &mut hasher)?;
-        chunks = chunks.saturating_add(u64::from(chunk_count));
-        stats.merge(&section_stats);
-        if dedup.is_empty() {
-            continue;
-        }
-        let section_entry = directory
-            .entries()
-            .iter()
-            .find(|entry| entry.kind == kind)
-            .expect("lampas directory carries every written section");
-        let located: Vec<([u8; 16], u64)> = dedup
-            .iter()
-            .map(|(key, spool_offset)| (*key, section_entry.offset + spool_offset))
-            .collect();
-        let payload = dedup_index_payload(&located);
-        let record = chunk_record(ids::DEDUP_INDEX, &payload);
-        write_hashed(file, &mut hasher, &record)?;
-        chunks = chunks.saturating_add(1);
-        stats.account(
-            Category::Metadata,
-            payload.len() as u64,
-            payload.len() as u64,
-            false,
-        );
-    }
-
-    let mut end = PayloadWriter::new();
-    end.u64(chunks);
-    end.bytes(&hasher.digest128().to_le_bytes());
-    let end = end.finish();
-    debug_assert_eq!(end.len(), END_PAYLOAD_LEN as usize);
-    file.write_all(&chunk_record(ids::END, &end))?;
-    Ok(stats)
-}
-
-fn write_hashed<W: Write>(file: &mut W, hasher: &mut Xxh3, bytes: &[u8]) -> Result<(), Error> {
-    file.write_all(bytes)?;
-    hasher.update(bytes);
-    Ok(())
-}
-
-fn chunk_record(id: crate::chunk::ChunkId, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn chunk_record(id: crate::chunk::ChunkId, payload: &[u8]) -> Vec<u8> {
     let stored_len = u32::try_from(payload.len()).expect("chunk payload fits a chunk");
     let mut record = Vec::with_capacity(CHUNK_HEADER_LEN + payload.len());
     record.extend_from_slice(&id.raw().to_le_bytes());
@@ -427,7 +268,7 @@ fn chunk_record(id: crate::chunk::ChunkId, payload: &[u8]) -> Vec<u8> {
     record
 }
 
-fn temporary_path(destination: &Path) -> PathBuf {
+pub(crate) fn temporary_path(destination: &Path) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut temporary = OsString::from(destination.as_os_str());
@@ -435,52 +276,19 @@ fn temporary_path(destination: &Path) -> PathBuf {
     PathBuf::from(temporary)
 }
 
-struct TemporaryFile {
-    file: Sink,
-    path: PathBuf,
-    committed: bool,
-}
-
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chunk::ids;
+    use crate::header::HEADER_LEN;
     use crate::policy::Category;
     use crate::spool::{ChunkSpool, SpoolTarget};
     use std::io::ErrorKind;
 
-    struct FullWriter {
-        remaining: usize,
-    }
-
-    impl Write for FullWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.remaining == 0 {
-                return Err(std::io::Error::new(
-                    ErrorKind::StorageFull,
-                    "injected disk full",
-                ));
-            }
-            let take = bytes.len().min(self.remaining);
-            self.remaining -= take;
-            Ok(take)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn encode_reports_storage_full_mid_stream() {
+        let destination = std::env::temp_dir().join("lampas-writer-storage-full.lcap");
+        let _ = std::fs::remove_file(&destination);
         let target = SpoolTarget::temporary();
         let mut spool = ChunkSpool::new(&target);
         spool
@@ -490,13 +298,22 @@ mod tests {
             kind: SectionKind::Objects,
             spool: &spool,
         }];
-        let mut sink = FullWriter {
-            remaining: HEADER_LEN + 8,
-        };
-        match encode_refs(&mut sink, GraphicsApi::Vulkan, borrowed_sections(&sections)) {
+        let writer = crate::live::LiveWriter::with_limits(
+            &destination,
+            GraphicsApi::Vulkan,
+            &[SectionKind::Objects],
+            None,
+            Some(Limits {
+                fault_bytes: Some(HEADER_LEN as u64 + 8),
+                budget_bytes: None,
+            }),
+            None,
+        );
+        match writer.finish(&sections) {
             Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::StorageFull),
             _ => panic!("disk full must surface as an io error"),
         }
+        assert!(!destination.exists());
     }
 
     #[test]
@@ -596,26 +413,38 @@ mod tests {
 
     #[test]
     fn uncommitted_temporary_file_is_removed() {
-        let destination = std::env::temp_dir().join("lampas-writer-drop");
-        let path = temporary_path(&destination);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let destination = std::env::temp_dir().join("lampas-writer-drop.lcap");
+        let prefix = format!("{}.", destination.file_name().unwrap().to_string_lossy());
+        let writer = crate::live::LiveWriter::with_limits(
+            &destination,
+            GraphicsApi::Vulkan,
+            &[SectionKind::Contents],
+            Some(SectionKind::Contents),
+            Some(Limits {
+                fault_bytes: None,
+                budget_bytes: None,
+            }),
+            None,
+        );
+        writer
+            .content()
+            .push(ids::WARNING, Category::Metadata, b"temporary")
             .unwrap();
-        {
-            let _guard = TemporaryFile {
-                file: Sink::new(
-                    file,
-                    Limits {
-                        fault_bytes: None,
-                        budget_bytes: None,
-                    },
-                ),
-                path: path.clone(),
-                committed: false,
-            };
-        }
-        assert!(!path.exists());
+        let temporary = std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "part")
+            })
+            .expect("the live writer creates its temporary file beside the destination");
+        assert!(temporary.exists());
+        drop(writer);
+        assert!(!temporary.exists());
+        assert!(!destination.exists());
     }
 }

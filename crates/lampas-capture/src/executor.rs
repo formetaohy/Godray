@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lampas_core::ObjectId;
-use lampas_format::{ChunkSpool, SpoolTarget};
+use lampas_format::ContentStream;
 use lampas_model::vulkan::ContentStage;
 
 pub use crate::readback::Resolved;
@@ -145,12 +145,11 @@ enum PrepareTask {
 pub(crate) struct JobState {
     stage: ContentStage,
     frame_index: u32,
-    spool: SpoolTarget,
+    content: Option<ContentStream>,
     warnings: Mutex<Vec<String>>,
     slots: Mutex<Vec<SlotId>>,
     poisoned: Mutex<Vec<SlotId>>,
     items: Mutex<Vec<Option<crate::readback::Item>>>,
-    encoded: Mutex<Vec<Option<ChunkSpool>>>,
     remaining: AtomicUsize,
     bytes: AtomicU64,
 }
@@ -177,7 +176,6 @@ impl JobState {
     fn failure_resolved(&self, sequence: u64) -> Resolved {
         Resolved {
             sequence,
-            stream: ChunkSpool::new(&self.spool),
             warnings: std::mem::take(&mut *lock(&self.warnings)),
             slots: std::mem::take(&mut *lock(&self.slots)),
             poisoned: std::mem::take(&mut *lock(&self.poisoned)),
@@ -187,34 +185,12 @@ impl JobState {
 
     fn assemble(&self, sequence: u64, lanes: &Lanes) {
         lanes.jobs.remove(sequence);
-        let mut stream = ChunkSpool::new(&self.spool);
-        let mut assembly = Ok(());
-        {
-            let mut encoded = lock(&self.encoded);
-            for slot in encoded.iter_mut() {
-                if let Some(segment) = slot.take()
-                    && assembly.is_ok()
-                {
-                    assembly = stream.merge(segment);
-                }
-            }
-        }
-        let resolved = match assembly {
-            Ok(()) => Resolved {
-                sequence,
-                stream,
-                warnings: std::mem::take(&mut *lock(&self.warnings)),
-                slots: std::mem::take(&mut *lock(&self.slots)),
-                poisoned: std::mem::take(&mut *lock(&self.poisoned)),
-                bytes: self.bytes.load(Ordering::Acquire),
-            },
-            Err(error) => {
-                crate::dedup::reset();
-                crate::state::capture_fault(format!(
-                    "content snapshot {sequence} could not be assembled because its spool merge failed: {error}, so the captured content would be incomplete"
-                ));
-                self.failure_resolved(sequence)
-            }
+        let resolved = Resolved {
+            sequence,
+            warnings: std::mem::take(&mut *lock(&self.warnings)),
+            slots: std::mem::take(&mut *lock(&self.slots)),
+            poisoned: std::mem::take(&mut *lock(&self.poisoned)),
+            bytes: self.bytes.load(Ordering::Acquire),
         };
         lanes.shared.deposit(resolved);
     }
@@ -384,30 +360,28 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
         return;
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        content_item.encode(prepared.as_ref(), &job.spool, job.stage, job.frame_index)
+        content_item.encode(
+            prepared.as_ref(),
+            job.content.as_ref(),
+            job.stage,
+            job.frame_index,
+        )
     }));
-    let segment = match outcome {
-        Ok(Ok(segment)) => segment,
+    match outcome {
+        Ok(Ok(bytes)) => {
+            job.bytes.fetch_add(bytes, Ordering::AcqRel);
+            content_item.commit_claims();
+        }
         Ok(Err(error)) => {
             crate::state::capture_fault(format!(
                 "content item {index} of snapshot {sequence} could not be stored: {error}, so the captured content would be incomplete"
             ));
-            None
         }
         Err(_) => {
             crate::state::capture_fault(format!(
                 "content item {index} of snapshot {sequence} could not be encoded because the compression worker panicked"
             ));
-            None
         }
-    };
-    if let Some((segment, bytes)) = segment {
-        job.bytes.fetch_add(bytes, Ordering::AcqRel);
-        let mut encoded = lock(&job.encoded);
-        if index < encoded.len() {
-            encoded[index] = Some(segment);
-        }
-        content_item.commit_claims();
     }
     job.finish_item(sequence, lanes);
 }
@@ -573,12 +547,11 @@ impl Executor {
         let job = Arc::new(JobState {
             stage: pending.stage,
             frame_index: pending.frame_index,
-            spool: pending.spool.clone(),
+            content: pending.content.clone(),
             warnings: Mutex::new(std::mem::take(&mut pending.warnings)),
             slots: Mutex::new(reads.iter().map(|read| read.slot).collect()),
             poisoned: Mutex::new(Vec::new()),
             items: Mutex::new(std::mem::take(&mut pending.items)),
-            encoded: Mutex::new(std::iter::repeat_with(|| None).take(total).collect()),
             remaining: AtomicUsize::new(total),
             bytes: AtomicU64::new(0),
         });
@@ -713,7 +686,6 @@ impl Drop for Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lampas_format::{Category, chunk::ids};
 
     fn lanes() -> Arc<Lanes> {
         Arc::new(Lanes {
@@ -729,16 +701,11 @@ mod tests {
         })
     }
 
-    fn job(
-        spool: &SpoolTarget,
-        encoded: Vec<Option<ChunkSpool>>,
-        items: Vec<Option<crate::readback::Item>>,
-        remaining: usize,
-    ) -> Arc<JobState> {
+    fn job(items: Vec<Option<crate::readback::Item>>, remaining: usize) -> Arc<JobState> {
         Arc::new(JobState {
             stage: ContentStage::Start,
             frame_index: 0,
-            spool: spool.clone(),
+            content: None,
             warnings: Mutex::new(vec!["earlier".to_owned()]),
             slots: Mutex::new(vec![SlotId {
                 device: 0,
@@ -747,18 +714,9 @@ mod tests {
             }]),
             poisoned: Mutex::new(Vec::new()),
             items: Mutex::new(items),
-            encoded: Mutex::new(encoded),
             remaining: AtomicUsize::new(remaining),
             bytes: AtomicU64::new(5),
         })
-    }
-
-    fn segment(spool: &SpoolTarget, payload: &[u8]) -> ChunkSpool {
-        let mut segment = ChunkSpool::new(spool);
-        segment
-            .push(ids::CONTENT, Category::Texture, payload)
-            .unwrap();
-        segment
     }
 
     fn finished(lanes: &Lanes, sequence: u64) -> Option<Resolved> {
@@ -789,27 +747,21 @@ mod tests {
     }
 
     #[test]
-    fn assemble_merges_segments_and_deposits() {
-        let spool = SpoolTarget::temporary();
-        let first = segment(&spool, b"alpha");
-        let second = segment(&spool, b"beta");
-        let state = job(&spool, vec![Some(first), Some(second)], Vec::new(), 0);
+    fn assemble_deposits_bytes_and_metadata() {
+        let state = job(Vec::new(), 0);
         let lanes = lanes();
         lanes.jobs.insert(3, Arc::clone(&state));
         state.assemble(3, &lanes);
         let resolved = finished(&lanes, 3).expect("assembly deposits a finished result");
-        assert_eq!(resolved.stream.chunk_count(), 2);
         assert_eq!(resolved.bytes, 5);
         assert_eq!(resolved.slots.len(), 1);
         assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
     }
 
     #[test]
-    fn failure_resolved_drops_stream_and_bytes_but_keeps_slots() {
-        let spool = SpoolTarget::temporary();
-        let state = job(&spool, Vec::new(), Vec::new(), 0);
+    fn failure_resolved_zeroes_bytes_but_keeps_slots() {
+        let state = job(Vec::new(), 0);
         let resolved = state.failure_resolved(9);
-        assert_eq!(resolved.stream.chunk_count(), 0);
         assert_eq!(resolved.bytes, 0);
         assert_eq!(resolved.slots.len(), 1);
         assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
@@ -817,8 +769,7 @@ mod tests {
 
     #[test]
     fn encode_missing_item_still_assembles() {
-        let spool = SpoolTarget::temporary();
-        let state = job(&spool, vec![None], vec![None], 1);
+        let state = job(vec![None], 1);
         let lanes = lanes();
         lanes.jobs.insert(4, Arc::clone(&state));
         encode(
@@ -830,7 +781,6 @@ mod tests {
             &lanes,
         );
         let resolved = finished(&lanes, 4).expect("missing item still deposits a finished result");
-        assert_eq!(resolved.stream.chunk_count(), 0);
         assert_eq!(resolved.bytes, 5);
     }
 
@@ -846,7 +796,7 @@ mod tests {
             sequence: 0,
             stage: ContentStage::Start,
             frame_index: 0,
-            spool: SpoolTarget::temporary(),
+            content: None,
             warnings: Vec::new(),
             device_resources: BTreeSet::new(),
             memories: BTreeSet::new(),

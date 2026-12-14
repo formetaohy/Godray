@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk::{self, Handle};
 use lampas_core::binary::Writer;
-use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
-use lampas_format::{ChunkSpool, SpoolTarget};
+use lampas_core::{GraphicsApi, ObjectAllocator, ObjectId, ObjectKind};
+use lampas_format::{ChunkSpool, LiveWriter, SectionKind, SpoolTarget};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
@@ -1360,6 +1360,7 @@ pub struct Tables {
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
     pub blockers: Mutex<(HashSet<String>, Vec<String>)>,
+    pub content: Mutex<Option<Arc<LiveWriter>>>,
     pub object_spools: [Mutex<lampas_format::ChunkSpool>; OBJECT_SPOOL_SHARDS],
     pub swapchains: RwLock<HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>>,
     pub linear_memory: RwLock<HashMap<ObjectId, Arc<lampas_model::vulkan::LinearImageMemory>>>,
@@ -1395,10 +1396,20 @@ pub struct Registry {
 impl Tables {
     fn new(spool: SpoolTarget, request: Option<CaptureRequest>) -> Self {
         let active = request.is_some();
+        let content = request.as_ref().map(|request| {
+            Arc::new(LiveWriter::new(
+                &request.path,
+                GraphicsApi::Vulkan,
+                &SectionKind::ALL,
+                Some(SectionKind::Contents),
+                request.max_bytes,
+            ))
+        });
         let object_spools =
             std::array::from_fn(|_| Mutex::new(lampas_format::ChunkSpool::new(&spool)));
         Self {
             spool,
+            content: Mutex::new(content),
             request,
             capture_phase: std::sync::atomic::AtomicU8::new(if active {
                 CAPTURE_ACTIVE
@@ -1459,6 +1470,27 @@ impl Tables {
             descriptor_sequences: RwLock::new(HashMap::new()),
             registry: RwLock::new(Registry::default()),
             blockpipe: crate::blockpipe::BlockPipe::new(),
+        }
+    }
+
+    pub fn content_stream(&self) -> Option<lampas_format::ContentStream> {
+        self.content
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|writer| writer.content())
+    }
+
+    pub fn take_content(&self) -> Option<Arc<LiveWriter>> {
+        self.content
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub fn abort_content(&self) {
+        if let Some(writer) = self.take_content() {
+            writer.abort();
         }
     }
 
@@ -5023,15 +5055,15 @@ pub fn complete_capture() {
     let gate = Arc::clone(&layer().gate);
     gate.close();
     gate.wait_idle();
-    let (counters, contents) = {
+    let counters = {
         let started = std::time::Instant::now();
         let mut domain = crate::readback::readback();
         domain.join_content();
         account_join(started.elapsed());
         domain.release();
-        (domain.counters(), domain.take_contents())
+        domain.counters()
     };
-    layer().complete(counters, contents);
+    layer().complete(counters);
     if std::env::var_os("LAMPAS_WRITER_STATS").is_some() {
         for memory in crate::writerproof::memories() {
             eprintln!("{}", crate::writerproof::memory_summary(memory));
@@ -5048,7 +5080,6 @@ pub fn complete_capture() {
 
 pub fn detach_capture(
     layer: &mut Layer,
-    contents: ChunkSpool,
 ) -> Result<Option<crate::io::CapturePayload>, lampas_format::Error> {
     let Some(path) = layer.request.as_ref().map(|request| request.path.clone()) else {
         layer.release_capture_state();
@@ -5087,12 +5118,23 @@ pub fn detach_capture(
             })
             .collect()
     };
-    let objects = tables().merge_object_spools()?;
+    let objects = match tables().merge_object_spools() {
+        Ok(objects) => objects,
+        Err(error) => {
+            tables().abort_content();
+            layer.release_capture_state();
+            return Err(error);
+        }
+    };
+    let Some(content) = tables().take_content() else {
+        layer.release_capture_state();
+        return Ok(None);
+    };
     let payload = crate::io::CapturePayload {
         path,
         spool: layer.spool.clone(),
+        content,
         objects,
-        contents,
         recordings,
         frames: std::mem::replace(&mut layer.frames, ChunkSpool::new(&layer.spool)),
     };
