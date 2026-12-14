@@ -229,6 +229,28 @@ pub struct DirtyTracker {
 }
 
 impl DirtyTracker {
+    fn consume_buffer_ranges(&mut self, resource: ObjectId, size: u64) {
+        if let Some(dirty) = self.resources.get_mut(&resource) {
+            for (start, len) in dirty.clip(0, size) {
+                dirty.subtract(start, start.saturating_add(len));
+            }
+            if dirty.is_empty() {
+                self.resources.remove(&resource);
+            }
+        }
+        let Some((memory, offset, _)) = crate::state::binding_of(resource) else {
+            return;
+        };
+        if let Some(dirty) = self.resources.get_mut(&memory) {
+            for (start, len) in dirty.clip(offset, size) {
+                dirty.subtract(start, start.saturating_add(len));
+            }
+            if dirty.is_empty() {
+                self.resources.remove(&memory);
+            }
+        }
+    }
+
     fn touch(&mut self, resource: ObjectId) {
         if resource.is_none() {
             return;
@@ -488,6 +510,53 @@ pub fn forget_resource(resource: ObjectId) {
 
 pub fn generation(resource: ObjectId) -> u64 {
     tracker_read().generation_locked(resource)
+}
+
+pub fn start_captured(resource: ObjectId, frame: u32) -> bool {
+    tracker_read().full_start.contains_key(&(frame, resource))
+}
+
+pub fn sparse_ranges(resource: ObjectId, size: u64, frame: u32) -> Option<Vec<(u64, u64)>> {
+    let tracker = tracker_read();
+    if !tracker.full_start.contains_key(&(frame, resource))
+        || tracker.is_unproven(resource)
+        || size == 0
+    {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    if let Some(direct) = tracker.dirty(resource) {
+        match direct.coverage() {
+            Coverage::Clean => {}
+            Coverage::Whole => return None,
+            Coverage::Ranges => ranges.extend(direct.clip(0, size)),
+        }
+    }
+    if let Some((memory, offset, _)) = crate::state::binding_of(resource) {
+        if crate::writerproof::poisoned(memory) {
+            return None;
+        }
+        if let Some(dirty) = tracker.dirty(memory) {
+            match dirty.coverage() {
+                Coverage::Clean => {}
+                Coverage::Whole => return None,
+                Coverage::Ranges => {
+                    for (start, len) in dirty.clip(offset, size) {
+                        let relative = start.saturating_sub(offset);
+                        if relative < size {
+                            ranges.push((relative, len.min(size - relative)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let merged = aligned_segments(ranges, 0, size);
+    (!merged.is_empty()).then_some(merged)
+}
+
+pub fn consume_buffer(resource: ObjectId, size: u64) {
+    tracker_write().consume_buffer_ranges(resource, size);
 }
 
 pub fn mark_full_start(frame: u32, resource: ObjectId, generation: u64) {

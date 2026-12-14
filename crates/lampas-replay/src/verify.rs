@@ -1577,6 +1577,9 @@ fn plan_resource<'a>(
         (Content::Alias { .. }, _) => {
             unreachable!("content aliases resolve to their source before verification")
         }
+        (Content::Sparse { .. }, _) => {
+            unreachable!("sparse content materializes before verification")
+        }
     }
     Ok(())
 }

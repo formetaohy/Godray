@@ -4,7 +4,7 @@ use lampas_format::policy::Category;
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
-    ContentVerifier, MemoryContentRange,
+    ContentVerifier, MemoryContentRange, SparseRange,
 };
 
 #[test]
@@ -222,6 +222,70 @@ fn verifier_accepts_forward_alias_snapshot() {
 #[test]
 fn verifier_rejects_backward_alias_snapshot() {
     let mut bytes = alias_snapshot().encode().unwrap();
+    bytes[14] = ContentStage::End.code();
+    let mut verifier = ContentVerifier::new();
+    verifier.feed(&bytes);
+    assert!(verifier.finish().is_err());
+}
+
+fn sparse_snapshot() -> ContentSnapshot {
+    ContentSnapshot {
+        stage: ContentStage::End,
+        layouts: Vec::new(),
+        content: Content::Sparse {
+            resource: ObjectId::from_raw(15),
+            source: ContentStage::Start,
+            bytes: 8,
+            ranges: vec![
+                SparseRange {
+                    offset: 0,
+                    len: 2,
+                    data: vec![1, 2],
+                },
+                SparseRange {
+                    offset: 6,
+                    len: 2,
+                    data: vec![3, 4],
+                },
+            ],
+        },
+        completeness: Completeness::complete(),
+    }
+}
+
+#[test]
+fn sparse_snapshot_round_trip_preserves_ranges() {
+    let bytes = sparse_snapshot().encode().unwrap();
+    let mut reader = Reader::new(&bytes);
+    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded.stage, ContentStage::End);
+    assert_eq!(decoded.resource(), ObjectId::from_raw(15));
+    assert_eq!(decoded.byte_len(), 8);
+    let Content::Sparse { source, ranges, .. } = &decoded.content else {
+        panic!("expected sparse content");
+    };
+    assert_eq!(*source, ContentStage::Start);
+    assert_eq!(ranges.len(), 2);
+    assert_eq!((ranges[0].offset, ranges[0].len), (0, 2));
+    assert_eq!(ranges[0].data, [1, 2]);
+    assert_eq!((ranges[1].offset, ranges[1].len), (6, 2));
+    assert_eq!(ranges[1].data, [3, 4]);
+}
+
+#[test]
+fn verifier_accepts_forward_sparse_snapshot() {
+    let bytes = sparse_snapshot().encode().unwrap();
+    let mut verifier = ContentVerifier::new();
+    verifier.feed(&bytes);
+    let (stage, resource) = verifier.finish().unwrap();
+    assert_eq!(stage, ContentStage::End);
+    assert_eq!(resource, ObjectId::from_raw(15));
+}
+
+#[test]
+fn verifier_rejects_backward_sparse_snapshot() {
+    let mut bytes = sparse_snapshot().encode().unwrap();
     bytes[14] = ContentStage::End.code();
     let mut verifier = ContentVerifier::new();
     verifier.feed(&bytes);

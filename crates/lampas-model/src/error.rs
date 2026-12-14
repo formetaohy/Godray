@@ -34,6 +34,13 @@ pub enum Error {
         stage: ContentStage,
         source_stage: ContentStage,
     },
+    #[error(
+        "content sparse patch from {stage:?} to {source_stage:?} is not a forward reference the capture format allows"
+    )]
+    InvalidContentSparse {
+        stage: ContentStage,
+        source_stage: ContentStage,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

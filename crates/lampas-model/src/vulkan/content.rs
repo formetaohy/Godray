@@ -303,6 +303,7 @@ impl LayerData for Content {
                 ranges.get(layer).map(|range| range.data.len()).unwrap_or(0)
             }
             Self::Alias { .. } => 0,
+            Self::Sparse { ranges, .. } => ranges.get(layer).map_or(0, |range| range.data.len()),
         }
     }
 
@@ -320,6 +321,11 @@ impl LayerData for Content {
                 }
             }
             Self::Alias { .. } => {}
+            Self::Sparse { ranges, .. } => {
+                if let Some(range) = ranges.get(layer) {
+                    sink.bytes(&range.data);
+                }
+            }
         }
     }
 }
@@ -429,6 +435,27 @@ impl ContentSnapshot {
                 header.u64(*bytes);
                 sink.bytes(&header.finish());
             }
+            Content::Sparse {
+                resource,
+                source,
+                bytes,
+                ranges,
+            } => {
+                let mut header = Writer::new();
+                header.u8(4);
+                header.u32(resource.raw());
+                source.encode(&mut header);
+                header.u64(*bytes);
+                header.count(ranges.len())?;
+                sink.bytes(&header.finish());
+                for (index, range) in ranges.iter().enumerate() {
+                    let mut header = Writer::new();
+                    header.u64(range.offset);
+                    header.u32(layer_len(data, index)?);
+                    sink.bytes(&header.finish());
+                    data.layer_bytes(index, sink);
+                }
+            }
         }
         Ok(())
     }
@@ -476,6 +503,12 @@ enum VerifyPhase {
     AliasId,
     AliasStage,
     AliasBytes,
+    SparseId,
+    SparseStage,
+    SparseBytes,
+    SparseRangeCount,
+    SparseRangeOffset,
+    SparseRangeLength,
     KeyCount,
     Done,
 }
@@ -503,6 +536,10 @@ impl VerifyPhase {
             Self::MemoryId | Self::MemoryRangeCount => "the captured memory header",
             Self::MemoryRangeOffset | Self::MemoryRangeLength => "a captured memory range header",
             Self::AliasId | Self::AliasStage | Self::AliasBytes => "the captured content alias",
+            Self::SparseId | Self::SparseStage | Self::SparseBytes => "the captured sparse header",
+            Self::SparseRangeCount | Self::SparseRangeOffset | Self::SparseRangeLength => {
+                "a captured sparse range"
+            }
             Self::Gap => "a content gap",
             Self::KeyCount => "a dedup block count",
             Self::Done => "the content payload",
@@ -744,6 +781,7 @@ impl ContentVerifier {
                     1 => VerifyPhase::ImageId,
                     2 => VerifyPhase::MemoryId,
                     3 => VerifyPhase::AliasId,
+                    4 => VerifyPhase::SparseId,
                     value => {
                         return Err(Error::UnknownTag {
                             kind: "content",
@@ -823,6 +861,71 @@ impl ContentVerifier {
                     return Ok(false);
                 }
                 self.phase = VerifyPhase::Done;
+            }
+            VerifyPhase::SparseId => {
+                let Some(id) = self.u32() else {
+                    return Ok(false);
+                };
+                self.resource = ObjectId::from_raw(id);
+                self.phase = VerifyPhase::SparseStage;
+            }
+            VerifyPhase::SparseStage => {
+                let Some(code) = self.u8() else {
+                    return Ok(false);
+                };
+                let source = ContentStage::from_code(code).ok_or(Error::UnknownTag {
+                    kind: "content stage",
+                    value: u32::from(code),
+                })?;
+                if self.stage != ContentStage::End || source != ContentStage::Start {
+                    return Err(Error::InvalidContentSparse {
+                        stage: self.stage,
+                        source_stage: source,
+                    });
+                }
+                self.phase = VerifyPhase::SparseBytes;
+            }
+            VerifyPhase::SparseBytes => {
+                if self.u64().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::SparseRangeCount;
+            }
+            VerifyPhase::SparseRangeCount => {
+                let Some(count) = self.u32() else {
+                    return Ok(false);
+                };
+                self.ranges_left = count;
+                self.phase = if count == 0 {
+                    VerifyPhase::Done
+                } else {
+                    VerifyPhase::SparseRangeOffset
+                };
+            }
+            VerifyPhase::SparseRangeOffset => {
+                if self.u64().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::SparseRangeLength;
+            }
+            VerifyPhase::SparseRangeLength => {
+                let Some(length) = self.u32() else {
+                    return Ok(false);
+                };
+                self.ranges_left -= 1;
+                let next = if self.ranges_left == 0 {
+                    VerifyPhase::Done
+                } else {
+                    VerifyPhase::SparseRangeOffset
+                };
+                if self.manifest {
+                    self.pending_len = length;
+                    self.pending_phase = next;
+                    self.phase = VerifyPhase::KeyCount;
+                } else {
+                    self.skip = u64::from(length);
+                    self.phase = next;
+                }
             }
             VerifyPhase::BufferId => {
                 let Some(id) = self.u32() else {
@@ -1013,6 +1116,13 @@ pub struct MemoryContentRange {
 }
 
 #[derive(Clone, Debug)]
+pub struct SparseRange {
+    pub offset: u64,
+    pub len: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Content {
     Buffer {
         buffer: ObjectId,
@@ -1035,6 +1145,12 @@ pub enum Content {
         source: ContentStage,
         bytes: u64,
     },
+    Sparse {
+        resource: ObjectId,
+        source: ContentStage,
+        bytes: u64,
+        ranges: Vec<SparseRange>,
+    },
 }
 
 fn layer_len(data: &dyn LayerData, layer: usize) -> Result<u32> {
@@ -1052,22 +1168,26 @@ impl Content {
             Self::Buffer { buffer, .. } => *buffer,
             Self::Image { image, .. } => *image,
             Self::Memory { memory, .. } => *memory,
-            Self::Alias { resource, .. } => *resource,
+            Self::Alias { resource, .. } | Self::Sparse { resource, .. } => *resource,
         }
     }
 
     pub fn source_samples(&self) -> u32 {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => 1,
+            Self::Buffer { .. }
+            | Self::Memory { .. }
+            | Self::Alias { .. }
+            | Self::Sparse { .. } => 1,
             Self::Image { source_samples, .. } => *source_samples,
         }
     }
 
     pub fn samples(&self) -> ContentSamples {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => {
-                ContentSamples::Single
-            }
+            Self::Buffer { .. }
+            | Self::Memory { .. }
+            | Self::Alias { .. }
+            | Self::Sparse { .. } => ContentSamples::Single,
             Self::Image { samples, .. } => *samples,
         }
     }
@@ -1081,13 +1201,16 @@ impl Content {
             Self::Buffer { data, .. } => data.len() as u64,
             Self::Image { layers, .. } => layers.iter().map(|layer| layer.data.len() as u64).sum(),
             Self::Memory { ranges, .. } => ranges.iter().map(|range| range.data.len() as u64).sum(),
-            Self::Alias { bytes, .. } => *bytes,
+            Self::Alias { bytes, .. } | Self::Sparse { bytes, .. } => *bytes,
         }
     }
 
     pub fn layer(&self, mip_level: u32, array_layer: u32) -> Option<&ContentLayer> {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => None,
+            Self::Buffer { .. }
+            | Self::Memory { .. }
+            | Self::Alias { .. }
+            | Self::Sparse { .. } => None,
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
@@ -1104,7 +1227,10 @@ impl Content {
         aspect: ImageAspect,
     ) -> Option<&ContentLayer> {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => None,
+            Self::Buffer { .. }
+            | Self::Memory { .. }
+            | Self::Alias { .. }
+            | Self::Sparse { .. } => None,
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
@@ -1116,7 +1242,10 @@ impl Content {
 
     pub fn aspects(&self, mip_level: u32, array_layer: u32) -> Vec<ImageAspect> {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => Vec::new(),
+            Self::Buffer { .. }
+            | Self::Memory { .. }
+            | Self::Alias { .. }
+            | Self::Sparse { .. } => Vec::new(),
             Self::Image { layers, .. } => layers
                 .iter()
                 .filter(|layer| {
@@ -1168,6 +1297,23 @@ impl Content {
                 source: ContentStage::decode(reader)?,
                 bytes: reader.u64()?,
             },
+            4 => {
+                let resource = ObjectId::from_raw(reader.u32()?);
+                let source = ContentStage::decode(reader)?;
+                let bytes = reader.u64()?;
+                let ranges = get_vec(reader, |reader| {
+                    let offset = reader.u64()?;
+                    let len = reader.u32()?;
+                    let data = reader.slice(len as usize)?.to_vec();
+                    Ok(SparseRange { offset, len, data })
+                })?;
+                Self::Sparse {
+                    resource,
+                    source,
+                    bytes,
+                    ranges,
+                }
+            }
             value => {
                 return Err(Error::UnknownTag {
                     kind: "content",
@@ -1181,9 +1327,10 @@ impl Content {
 impl Content {
     pub const fn category(&self) -> lampas_format::Category {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => {
-                lampas_format::Category::Geometry
-            }
+            Self::Buffer { .. }
+            | Self::Memory { .. }
+            | Self::Alias { .. }
+            | Self::Sparse { .. } => lampas_format::Category::Geometry,
             Self::Image { .. } => lampas_format::Category::Texture,
         }
     }

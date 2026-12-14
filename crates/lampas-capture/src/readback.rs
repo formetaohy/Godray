@@ -10,7 +10,9 @@ use lampas_model::Record;
 use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
 };
-use lampas_model::vulkan::{Content, ContentLayer, ContentSamples, ContentStage, SubresourceRange};
+use lampas_model::vulkan::{
+    Content, ContentLayer, ContentSamples, ContentStage, SparseRange, SubresourceRange,
+};
 
 use crate::ffi::{DeviceNext, InstanceNext};
 use crate::memory::HostMemory;
@@ -806,6 +808,28 @@ fn compose_pieces(
     set
 }
 
+fn compose_sparse_pieces(
+    total: u64,
+    segments: &[(u64, u64)],
+    copied: impl Fn(u64, u64) -> PieceSource,
+) -> PieceSet {
+    let mut pieces = Vec::with_capacity(segments.len());
+    for &(start, len) in segments {
+        if len == 0 {
+            continue;
+        }
+        pieces.push(Piece {
+            start,
+            len,
+            source: copied(start, len),
+        });
+    }
+    PieceSet {
+        size: total,
+        pieces,
+    }
+}
+
 impl Item {
     pub fn apply_stitch(&mut self, prepared: Option<&Arc<PreparedRead>>) {
         if self.terminal {
@@ -943,6 +967,7 @@ impl Item {
                 .iter()
                 .all(|layer| layer.as_ref().is_some_and(PieceSet::complete)),
             Content::Alias { .. } => true,
+            Content::Sparse { .. } => true,
         }
     }
 
@@ -971,6 +996,7 @@ impl Item {
                 .map(|layer| layer.as_ref().map_or(0, |set| set.size))
                 .sum(),
             Content::Alias { bytes, .. } => *bytes,
+            Content::Sparse { bytes, .. } => *bytes,
         }
     }
 
@@ -1173,18 +1199,19 @@ impl<'a> RunReader<'a> {
 
 fn dedup_run(
     run: &RunReader<'_>,
+    start: u64,
+    len: u64,
     stream: &mut ChunkSpool,
     category: lampas_format::Category,
     keys: &mut Vec<[u8; 16]>,
     writer: &mut lampas_core::binary::Writer,
     claimed: &mut Vec<[u8; 16]>,
 ) -> Result<(), lampas_format::Error> {
-    let total = run.len();
     let mut window: Vec<u8> = Vec::new();
     let mut position = 0u64;
-    while position < total {
-        let take = (total - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
-        let bytes = run.read(position, take, &mut window);
+    while position < len {
+        let take = (len - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
+        let bytes = run.read(start + position, take, &mut window);
         let block = lampas_format::DedupBlock::new(bytes);
         let key = block.key();
         if !crate::dedup::dedup_table().contains(&key) {
@@ -1230,7 +1257,16 @@ fn encode_manifest(
             };
             let len = content_run_len(run.len())?;
             manifest.u32(len);
-            dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
+            dedup_run(
+                &run,
+                0,
+                run.len(),
+                stream,
+                category,
+                &mut keys,
+                &mut manifest,
+                claimed,
+            )?;
         }
         Content::Image {
             image,
@@ -1255,7 +1291,16 @@ fn encode_manifest(
                 let len = content_run_len(run.len())?;
                 layer.encode_header(&mut manifest, len);
                 keys.clear();
-                dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
+                dedup_run(
+                    &run,
+                    0,
+                    run.len(),
+                    stream,
+                    category,
+                    &mut keys,
+                    &mut manifest,
+                    claimed,
+                )?;
             }
         }
         Content::Memory { memory, ranges } => {
@@ -1271,7 +1316,16 @@ fn encode_manifest(
                 manifest.u64(range.offset);
                 manifest.u32(len);
                 keys.clear();
-                dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
+                dedup_run(
+                    &run,
+                    0,
+                    run.len(),
+                    stream,
+                    category,
+                    &mut keys,
+                    &mut manifest,
+                    claimed,
+                )?;
             }
         }
         Content::Alias {
@@ -1283,6 +1337,37 @@ fn encode_manifest(
             manifest.u32(resource.raw());
             source.encode(&mut manifest);
             manifest.u64(*bytes);
+        }
+        Content::Sparse {
+            resource,
+            source,
+            bytes,
+            ranges,
+        } => {
+            manifest.u8(4);
+            manifest.u32(resource.raw());
+            source.encode(&mut manifest);
+            manifest.u64(*bytes);
+            manifest.count(ranges.len())?;
+            let run = RunReader {
+                pieces: item.buffer_pieces.as_ref(),
+                prepared,
+            };
+            for range in ranges {
+                manifest.u64(range.offset);
+                manifest.u32(range.len);
+                keys.clear();
+                dedup_run(
+                    &run,
+                    range.offset,
+                    u64::from(range.len),
+                    stream,
+                    category,
+                    &mut keys,
+                    &mut manifest,
+                    claimed,
+                )?;
+            }
         }
     }
     Ok(manifest.finish())
@@ -1300,6 +1385,7 @@ impl Item {
         let mut claimed = Vec::new();
         let outcome = self.encode_stream(prepared, spool, stage, frame, &mut claimed);
         if outcome.is_err() {
+            crate::dirty::clear_full_start();
             for key in claimed {
                 crate::dedup::dedup_table().remove(&key);
             }
@@ -1451,17 +1537,36 @@ impl Snapshot {
     ) -> Staged {
         let mut plan = self.plan();
         let mut aliased = Vec::new();
+        let mut sparse = BTreeSet::new();
         if stage == ContentStage::End {
-            plan.buffers.retain(|placement| {
-                let full = placement.route == Route::Device
-                    && placement.segments.len() == 1
-                    && placement.segments[0] == (0, placement.size);
-                if full && crate::dirty::start_reuses(placement.request.id, frame_index) {
-                    aliased.push(placement.clone());
-                    false
-                } else {
-                    true
+            plan.buffers.retain_mut(|placement| {
+                if placement.route != Route::Device
+                    || !crate::dirty::start_captured(placement.request.id, frame_index)
+                {
+                    return true;
                 }
+                if crate::dirty::start_reuses(placement.request.id, frame_index) {
+                    aliased.push(placement.clone());
+                    return false;
+                }
+                if let Some(ranges) =
+                    crate::dirty::sparse_ranges(placement.request.id, placement.size, frame_index)
+                {
+                    if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {
+                        let bytes: u64 = ranges.iter().map(|&(_, len)| len).sum();
+                        eprintln!(
+                            "w capture sparse buffer #{} ranges {} bytes {}",
+                            placement.request.id,
+                            ranges.len(),
+                            bytes
+                        );
+                    }
+                    placement.segments = ranges;
+                    sparse.insert(placement.request.id);
+                } else if placement.segments.is_empty() {
+                    placement.segments = Placement::<BufferRequest>::full_segments(placement.size);
+                }
+                true
             });
         }
         let tier = Packer::tier(&plan);
@@ -1501,13 +1606,32 @@ impl Snapshot {
         let mut buffer_items = Vec::with_capacity(buffers.len());
         for placement in &buffers {
             buffer_items.push(items.len());
+            let content = if sparse.contains(&placement.request.id) {
+                Content::Sparse {
+                    resource: placement.request.id,
+                    source: ContentStage::Start,
+                    bytes: placement.size,
+                    ranges: placement
+                        .segments
+                        .iter()
+                        .map(|&(offset, len)| SparseRange {
+                            offset,
+                            len: u32::try_from(len)
+                                .expect("lampas sparse range fits the capture format"),
+                            data: Vec::new(),
+                        })
+                        .collect(),
+                }
+            } else {
+                Content::Buffer {
+                    buffer: placement.request.id,
+                    data: Vec::new(),
+                }
+            };
             items.push(Some(Item {
                 captured: Captured {
                     completeness: lampas_model::vulkan::Completeness::complete(),
-                    content: Content::Buffer {
-                        buffer: placement.request.id,
-                        data: Vec::new(),
-                    },
+                    content,
                     layouts: Vec::new(),
                 },
                 layers: Vec::new(),
@@ -1725,7 +1849,7 @@ impl Snapshot {
                 }
             }
         }
-        let start_generations: Vec<(ObjectId, u64)> =
+        let start_generations: Vec<(ObjectId, u64, u64)> =
             if stage == ContentStage::Start && index.is_some() {
                 buffers
                     .iter()
@@ -1737,6 +1861,7 @@ impl Snapshot {
                     .map(|placement| {
                         (
                             placement.request.id,
+                            placement.size,
                             crate::dirty::generation(placement.request.id),
                         )
                     })
@@ -1775,9 +1900,10 @@ impl Snapshot {
         });
         let recorded = recorded.flatten();
         if recorded.is_some() {
-            for &(resource, generation) in &start_generations {
+            for &(resource, size, generation) in &start_generations {
                 if crate::dirty::generation(resource) == generation {
                     crate::dirty::mark_full_start(frame_index, resource, generation);
+                    crate::dirty::consume_buffer(resource, size);
                 }
             }
         }
@@ -1939,20 +2065,30 @@ impl Snapshot {
                 let buffer_id = placement.request.id;
                 let block = placement.block;
                 let block_offset = placement.block_offset;
-                let set = compose_pieces(
-                    size,
-                    &placement.segments,
-                    move |start, _len| PieceSource::Device {
-                        block,
-                        offset: block_offset + start,
-                    },
-                    move |start, len| {
-                        crate::dirty::baseline_buffer_view(buffer_id, start, start + len)
-                            .into_iter()
-                            .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
-                            .collect()
-                    },
-                );
+                let sparse_item = matches!(&item.captured.content, Content::Sparse { .. });
+                let set = if sparse_item {
+                    compose_sparse_pieces(size, &placement.segments, move |start, _len| {
+                        PieceSource::Device {
+                            block,
+                            offset: block_offset + start,
+                        }
+                    })
+                } else {
+                    compose_pieces(
+                        size,
+                        &placement.segments,
+                        move |start, _len| PieceSource::Device {
+                            block,
+                            offset: block_offset + start,
+                        },
+                        move |start, len| {
+                            crate::dirty::baseline_buffer_view(buffer_id, start, start + len)
+                                .into_iter()
+                                .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
+                                .collect()
+                        },
+                    )
+                };
                 item.buffer_pieces = Some(set);
                 item.writebacks.push(Writeback::Buffer);
             }
@@ -2067,6 +2203,16 @@ impl Snapshot {
                     .collect();
                 let claim = crate::dirty::claim_memory_ranges(placement.request.id, &ranges);
                 item.claims.push(claim);
+                if let Some((memory, offset, _)) = crate::state::binding_of(placement.request.id) {
+                    let absolute: Vec<(u64, u64)> = ranges
+                        .iter()
+                        .map(|&(start, end)| {
+                            (offset.saturating_add(start), offset.saturating_add(end))
+                        })
+                        .collect();
+                    let claim = crate::dirty::claim_memory_ranges(memory, &absolute);
+                    item.claims.push(claim);
+                }
             }
             {
                 let mut copied_cells: BTreeMap<ObjectId, BTreeSet<(u32, u32, u32)>> =

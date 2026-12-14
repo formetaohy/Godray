@@ -139,6 +139,28 @@ pub fn parse_manifest(data: &[u8]) -> Result<Vec<ManifestStep>> {
                 len: reader.position() - start,
             });
         }
+        4 => {
+            let start = reader.position() - 1;
+            reader.u32()?;
+            reader.u8()?;
+            reader.u64()?;
+            let ranges = reader.count()?;
+            steps.push(ManifestStep::Bytes {
+                start,
+                len: reader.position() - start,
+            });
+            for _ in 0..ranges {
+                let start = reader.position();
+                reader.u64()?;
+                let data_len = u64::from(reader.u32()?);
+                steps.push(ManifestStep::Bytes {
+                    start,
+                    len: reader.position() - start,
+                });
+                let keys = key_count(&mut reader, data_len)?;
+                steps.push(ManifestStep::Blocks { data_len, keys });
+            }
+        }
         value => {
             return Err(Error::UnknownTag {
                 kind: "content",

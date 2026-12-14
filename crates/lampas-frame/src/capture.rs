@@ -88,6 +88,14 @@ pub enum Error {
     OffsetOverflow { offset: u64, addition: u64 },
     #[error("descriptor set slot {first_set} plus position {position} overflows")]
     DescriptorSlotOutOfRange { first_set: u32, position: u32 },
+    #[error(
+        "content at frame {frame} for resource #{resource} references start content the capture does not contain"
+    )]
+    MissingContentSource { frame: u32, resource: u32 },
+    #[error(
+        "sparse content at frame {frame} for resource #{resource} does not match its start content"
+    )]
+    InvalidSparseContent { frame: u32, resource: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,6 +153,10 @@ impl ResourceContent {
             self.end_reuses_start = true;
             return;
         }
+        assert!(
+            !matches!(snapshot.content, Content::Sparse { .. }),
+            "lampas sparse content must be materialized before it reaches resource content"
+        );
         match snapshot.stage {
             ContentStage::Start => self.start = Some(snapshot),
             ContentStage::End => {
@@ -731,6 +743,15 @@ impl Capture {
     ) -> Result<(), Error> {
         let mut reader = CaptureReader::open(path, Verification::Content)?;
         let locations = reader.collect_content()?.to_vec();
+        let offsets: BTreeMap<(u32, u32, u8), u64> = locations
+            .iter()
+            .map(|location| {
+                (
+                    (location.frame, location.resource, location.stage),
+                    location.offset,
+                )
+            })
+            .collect();
         for location in locations {
             let resource = ObjectId::from_raw(location.resource);
             let Some(stage) = ContentStage::from_code(location.stage) else {
@@ -739,36 +760,161 @@ impl Capture {
             if !filter(location.frame, resource, stage) {
                 continue;
             }
-            let chunk = reader.read_record_at(location.offset)?;
-            if chunk.id != lampas_format::ids::CONTENT {
-                continue;
-            }
-            let flat = lampas_model::vulkan::manifest::expand_manifest(&chunk.data, |key| {
-                reader.read_block(key)
-            })
-            .map_err(|failure| match failure {
-                lampas_model::vulkan::manifest::ExpandFailure::Manifest(error) => {
-                    Error::Model(error)
-                }
-                lampas_model::vulkan::manifest::ExpandFailure::Resolve(error) => {
-                    Error::Capture(error)
-                }
-            })?;
-            let chunk = lampas_format::Chunk {
-                id: chunk.id,
-                data: flat,
-                offset: chunk.offset,
-            };
-            let Some(Record::Content(content)) = decode_record(&chunk)? else {
+            let Some(content) = Self::read_content(&mut reader, location.offset)? else {
                 continue;
             };
-            self.content_resources.insert(content.resource());
-            self.contents
-                .entry((location.frame, content.resource()))
-                .or_default()
-                .insert(content);
+            self.insert_content(location.frame, content, &mut reader, &offsets)?;
         }
         Ok(())
+    }
+
+    fn insert_content(
+        &mut self,
+        frame: u32,
+        content: ContentSnapshot,
+        reader: &mut CaptureReader,
+        offsets: &BTreeMap<(u32, u32, u8), u64>,
+    ) -> Result<(), Error> {
+        let resource = content.resource();
+        let stage = content.stage;
+        let source_start = matches!(
+            &content.content,
+            Content::Alias {
+                source: ContentStage::Start,
+                ..
+            } | Content::Sparse {
+                source: ContentStage::Start,
+                ..
+            }
+        );
+        if source_start
+            && self
+                .contents
+                .get(&(frame, resource))
+                .and_then(|entry| entry.start.as_ref())
+                .is_none()
+        {
+            let offset = offsets
+                .get(&(frame, resource.raw(), ContentStage::Start.code()))
+                .copied()
+                .ok_or(Error::MissingContentSource {
+                    frame,
+                    resource: resource.raw(),
+                })?;
+            let start = Self::read_content(reader, offset)?.ok_or(Error::MissingContentSource {
+                frame,
+                resource: resource.raw(),
+            })?;
+            self.content_resources.insert(start.resource());
+            self.contents
+                .entry((frame, start.resource()))
+                .or_default()
+                .insert(start);
+        }
+        if let Content::Sparse {
+            ranges,
+            bytes,
+            source,
+            ..
+        } = &content.content
+        {
+            assert_eq!(*source, ContentStage::Start);
+            let start = self
+                .contents
+                .get(&(frame, resource))
+                .and_then(|entry| entry.start.as_ref())
+                .ok_or(Error::MissingContentSource {
+                    frame,
+                    resource: resource.raw(),
+                })?;
+            if !start.is_complete() {
+                return Err(Error::InvalidSparseContent {
+                    frame,
+                    resource: resource.raw(),
+                });
+            }
+            let Content::Buffer { data: base, .. } = &start.content else {
+                return Err(Error::InvalidSparseContent {
+                    frame,
+                    resource: resource.raw(),
+                });
+            };
+            if base.len() as u64 != *bytes {
+                return Err(Error::InvalidSparseContent {
+                    frame,
+                    resource: resource.raw(),
+                });
+            }
+            let mut data = base.clone();
+            for range in ranges {
+                let offset =
+                    usize::try_from(range.offset).map_err(|_| Error::InvalidSparseContent {
+                        frame,
+                        resource: resource.raw(),
+                    })?;
+                let end =
+                    offset
+                        .checked_add(range.data.len())
+                        .ok_or(Error::InvalidSparseContent {
+                            frame,
+                            resource: resource.raw(),
+                        })?;
+                let target = data
+                    .get_mut(offset..end)
+                    .ok_or(Error::InvalidSparseContent {
+                        frame,
+                        resource: resource.raw(),
+                    })?;
+                target.copy_from_slice(&range.data);
+            }
+            let materialized = ContentSnapshot {
+                stage,
+                layouts: content.layouts.clone(),
+                content: Content::Buffer {
+                    buffer: resource,
+                    data,
+                },
+                completeness: content.completeness.clone(),
+            };
+            self.content_resources.insert(resource);
+            self.contents
+                .entry((frame, resource))
+                .or_default()
+                .insert(materialized);
+            return Ok(());
+        }
+        self.content_resources.insert(resource);
+        self.contents
+            .entry((frame, resource))
+            .or_default()
+            .insert(content);
+        Ok(())
+    }
+
+    fn read_content(
+        reader: &mut CaptureReader,
+        offset: u64,
+    ) -> Result<Option<ContentSnapshot>, Error> {
+        let chunk = reader.read_record_at(offset)?;
+        if chunk.id != lampas_format::ids::CONTENT {
+            return Ok(None);
+        }
+        let flat = lampas_model::vulkan::manifest::expand_manifest(&chunk.data, |key| {
+            reader.read_block(key)
+        })
+        .map_err(|failure| match failure {
+            lampas_model::vulkan::manifest::ExpandFailure::Manifest(error) => Error::Model(error),
+            lampas_model::vulkan::manifest::ExpandFailure::Resolve(error) => Error::Capture(error),
+        })?;
+        let chunk = lampas_format::Chunk {
+            id: chunk.id,
+            data: flat,
+            offset: chunk.offset,
+        };
+        let Some(Record::Content(content)) = decode_record(&chunk)? else {
+            return Ok(None);
+        };
+        Ok(Some(content))
     }
 
     fn load_with(

@@ -23,7 +23,7 @@ pub use command::{
 };
 pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
-    ContentVerifier, LayerData, MemoryContentRange,
+    ContentVerifier, LayerData, MemoryContentRange, SparseRange,
 };
 pub use host::{
     HostDescriptorRange, HostDescriptorWrite, HostImageEvent, HostImageOp, HostWrite,

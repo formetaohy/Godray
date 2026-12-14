@@ -365,6 +365,9 @@ impl Plan {
                 Content::Alias { .. } => {
                     unreachable!("content aliases resolve to their source before replay planning")
                 }
+                Content::Sparse { .. } => {
+                    unreachable!("sparse content materializes before replay planning")
+                }
             }
         }
         if !chunk.is_empty() {

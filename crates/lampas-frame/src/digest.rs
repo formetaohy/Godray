@@ -702,6 +702,9 @@ impl Builder<'_> {
                 Content::Alias { .. } => {
                     unreachable!("content aliases resolve to their source before digesting")
                 }
+                Content::Sparse { .. } => {
+                    unreachable!("sparse content materializes before digesting")
+                }
             }
             digests.push(ContentDigest { stage, segments });
         }

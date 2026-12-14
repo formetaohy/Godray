@@ -16,7 +16,7 @@ use crate::spool::ChunkSpool;
 use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
-pub const FORMAT_VERSION: u8 = 51;
+pub const FORMAT_VERSION: u8 = 52;
 pub const HEADER_LEN: usize = 28;
 pub const CAPTURE_MAX_BYTES_ENV: &str = "LAMPAS_CAPTURE_MAX_BYTES";
 const FAULT_WRITE_BYTES_ENV: &str = "LAMPAS_FAULT_WRITE_BYTES";

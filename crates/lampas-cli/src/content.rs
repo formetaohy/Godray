@@ -292,6 +292,9 @@ fn write_content(
         Content::Alias { .. } => {
             unreachable!("content aliases resolve to their source before export")
         }
+        Content::Sparse { .. } => {
+            unreachable!("sparse content materializes before export")
+        }
     }
 }
 
