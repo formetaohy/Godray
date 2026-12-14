@@ -8,7 +8,9 @@ use crate::codec::{
 };
 use crate::error::{Error, Result};
 use crate::vulkan::command::{Rect, Viewport};
-use crate::vulkan::indirect::{IndirectCommandsLayout, IndirectExecutionSet};
+use crate::vulkan::indirect::{
+    ExtIndirectCommandsLayout, IndirectExecutionSet, NvIndirectCommandsLayout,
+};
 use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
@@ -82,7 +84,8 @@ pub enum Object {
     Micromap(Micromap),
     RayTracingPipeline(RayTracingPipeline),
     ShaderObject(ShaderObject),
-    IndirectCommandsLayout(IndirectCommandsLayout),
+    IndirectCommandsLayoutExt(ExtIndirectCommandsLayout),
+    IndirectCommandsLayoutNv(NvIndirectCommandsLayout),
     IndirectExecutionSet(IndirectExecutionSet),
 }
 
@@ -131,7 +134,8 @@ impl Object {
             Self::Micromap(_) => ObjectKind::Micromap,
             Self::RayTracingPipeline(_) => ObjectKind::RayTracingPipeline,
             Self::ShaderObject(_) => ObjectKind::ShaderObject,
-            Self::IndirectCommandsLayout(_) => ObjectKind::IndirectCommandsLayout,
+            Self::IndirectCommandsLayoutExt(_) => ObjectKind::IndirectCommandsLayoutExt,
+            Self::IndirectCommandsLayoutNv(_) => ObjectKind::IndirectCommandsLayoutNv,
             Self::IndirectExecutionSet(_) => ObjectKind::IndirectExecutionSet,
         }
     }
@@ -247,8 +251,12 @@ impl Object {
                 value.encode(writer);
                 Ok(())
             }
-            Self::IndirectCommandsLayout(value) => {
+            Self::IndirectCommandsLayoutExt(value) => {
                 writer.u8(26);
+                value.encode(writer)
+            }
+            Self::IndirectCommandsLayoutNv(value) => {
+                writer.u8(28);
                 value.encode(writer)
             }
             Self::IndirectExecutionSet(value) => {
@@ -286,8 +294,9 @@ impl Object {
             23 => Self::ShaderObject(ShaderObject::decode(reader)?),
             24 => Self::Fence(crate::vulkan::query::FenceObject::decode(reader)?),
             25 => Self::Micromap(Micromap::decode(reader)?),
-            26 => Self::IndirectCommandsLayout(IndirectCommandsLayout::decode(reader)?),
+            26 => Self::IndirectCommandsLayoutExt(ExtIndirectCommandsLayout::decode(reader)?),
             27 => Self::IndirectExecutionSet(IndirectExecutionSet::decode(reader)?),
+            28 => Self::IndirectCommandsLayoutNv(NvIndirectCommandsLayout::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",

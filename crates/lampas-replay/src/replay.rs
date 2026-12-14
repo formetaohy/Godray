@@ -6,9 +6,10 @@ use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::indirect::{
-    GeneratedCommandsInfoExt, GeneratedCommandsPipelineInfo,
+    GeneratedCommandsInfoExt, GeneratedCommandsPipelineInfo, GeneratedCommandsShaderInfo,
     STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
     STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+    STRUCTURE_TYPE_GENERATED_COMMANDS_SHADER_INFO_EXT,
 };
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
@@ -2495,6 +2496,26 @@ impl Replayer {
                     )
                 };
             }
+            Command::WriteBufferMarker2 {
+                stage,
+                buffer: target,
+                offset,
+                marker,
+            } => {
+                let Some(call) = self.realm().optional.write_buffer_marker2 else {
+                    return Err(Error::UnsupportedCommand("synchronization2 buffer marker"));
+                };
+                let handle = self.scene.buffer(*target)?;
+                unsafe {
+                    call(
+                        buffer,
+                        vk::PipelineStageFlags2::from_raw(*stage),
+                        handle,
+                        *offset,
+                        *marker,
+                    )
+                };
+            }
             Command::CopyMemory { regions } => {
                 let Some(call) = self.realm().optional.cmd_copy_memory else {
                     return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
@@ -3863,85 +3884,183 @@ impl Replayer {
                 };
                 unsafe { end(buffer) };
             }
-            Command::ExecuteGeneratedCommands { info } => {
-                let layout = match capture.objects.get(info.layout).map(|entry| &entry.object) {
-                    Some(Object::IndirectCommandsLayout(layout)) => layout,
-                    _ => {
-                        return Err(Error::UnsupportedCommand(
-                            "generated commands without a captured layout",
-                        ));
-                    }
-                };
-                let action = layout.action().ok_or(Error::UnsupportedCommand(
-                    "generated commands without an action token",
-                ))?;
-                let bind_point = if action.is_dispatch() {
-                    COMPUTE_BIND_POINT
-                } else if action.is_ray_tracing() {
-                    RAY_TRACING_BIND_POINT
-                } else {
-                    GRAPHICS_BIND_POINT
-                };
-                let pipeline = self
-                    .bound_pipelines
-                    .get(&(buffer, bind_point))
-                    .copied()
-                    .map(|pipeline| self.scene.pipeline(pipeline))
-                    .transpose()?;
-                let execution_set = if info.execution_set.is_none() {
-                    0
-                } else {
-                    self.scene.indirect_execution_set(info.execution_set)?
-                };
-                if execution_set == 0 {
-                    pipeline.ok_or(Error::UnsupportedCommand(
-                        "generated commands without a bound pipeline",
+            Command::ExecuteGeneratedCommands { info } => match info {
+                lampas_model::vulkan::GeneratedCommandsInfo::Ext(info) => {
+                    let layout = match capture.objects.get(info.layout).map(|entry| &entry.object) {
+                        Some(Object::IndirectCommandsLayoutExt(layout)) => layout,
+                        _ => {
+                            return Err(Error::UnsupportedCommand(
+                                "generated commands without a captured layout",
+                            ));
+                        }
+                    };
+                    let action = layout.action().ok_or(Error::UnsupportedCommand(
+                        "generated commands without an action token",
                     ))?;
-                }
-                let pipeline_info = GeneratedCommandsPipelineInfo {
-                    s_type: STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
-                    p_next: std::ptr::null(),
-                    pipeline: pipeline.unwrap_or(vk::Pipeline::null()).as_raw(),
-                };
-                let raw = GeneratedCommandsInfoExt {
-                    s_type: STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
-                    p_next: if execution_set == 0 {
-                        (&pipeline_info as *const GeneratedCommandsPipelineInfo).cast()
+                    let bind_point = if action.is_dispatch() {
+                        COMPUTE_BIND_POINT
+                    } else if action.is_ray_tracing() {
+                        RAY_TRACING_BIND_POINT
                     } else {
-                        std::ptr::null()
-                    },
-                    shader_stages: info.shader_stages,
-                    execution_set,
-                    layout: self.scene.indirect_layout(info.layout)?,
-                    indirect_address: self.scene.slice_address(&info.indirect)?,
-                    indirect_address_size: info.indirect_size,
-                    preprocess_address: if info.preprocess.buffer.is_none() {
+                        GRAPHICS_BIND_POINT
+                    };
+                    let pipeline = self
+                        .bound_pipelines
+                        .get(&(buffer, bind_point))
+                        .copied()
+                        .map(|pipeline| self.scene.pipeline(pipeline))
+                        .transpose()?;
+                    let execution_set = if info.execution_set.is_none() {
                         0
                     } else {
-                        self.scene.slice_address(&info.preprocess)?
-                    },
-                    preprocess_size: info.preprocess_size,
-                    max_sequence_count: info.max_sequence_count,
-                    sequence_count_address: match info.sequence_count {
-                        Some(sequence_count) => self.scene.slice_address(&sequence_count)?,
-                        None => 0,
-                    },
-                    max_draw_count: info.max_draw_count,
-                };
-                let Some(execute) = self.realm().indirect.execute else {
-                    return Err(Error::MissingExtension("VK_EXT_device_generated_commands"));
-                };
-                unsafe { execute(buffer, 0, &raw) };
-                if !info.preprocess.buffer.is_none() && info.preprocess_size != 0 {
-                    self.nondeterministic
-                        .entry(info.preprocess.buffer)
-                        .or_default()
-                        .push(crate::patch::Span {
-                            offset: info.preprocess.offset,
-                            width: info.preprocess_size,
-                        });
+                        self.scene.indirect_execution_set(info.execution_set)?
+                    };
+                    let shader_handles: Vec<vk::ShaderEXT> = info
+                        .shaders
+                        .iter()
+                        .map(|shader| {
+                            self.scene
+                                .shader_objects
+                                .get(shader)
+                                .copied()
+                                .ok_or(Error::MissingObject(shader.raw()))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let shader_raw: Vec<u64> = shader_handles
+                        .iter()
+                        .map(|shader| shader.as_raw())
+                        .collect();
+                    let shader_info = GeneratedCommandsShaderInfo {
+                        s_type: STRUCTURE_TYPE_GENERATED_COMMANDS_SHADER_INFO_EXT,
+                        p_next: std::ptr::null_mut(),
+                        shader_count: u32::try_from(shader_raw.len()).unwrap_or(u32::MAX),
+                        p_shaders: if shader_raw.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            shader_raw.as_ptr()
+                        },
+                    };
+                    if execution_set == 0 && shader_raw.is_empty() {
+                        pipeline.ok_or(Error::UnsupportedCommand(
+                            "generated commands without a bound pipeline or shader objects",
+                        ))?;
+                    }
+                    let pipeline_info = GeneratedCommandsPipelineInfo {
+                        s_type: STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        pipeline: pipeline.unwrap_or(vk::Pipeline::null()).as_raw(),
+                    };
+                    let mut raw = GeneratedCommandsInfoExt {
+                        s_type: STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        shader_stages: info.shader_stages,
+                        execution_set,
+                        layout: self.scene.indirect_layout(info.layout)?,
+                        indirect_address: self.scene.slice_address(&info.indirect)?,
+                        indirect_address_size: info.indirect_size,
+                        preprocess_address: if info.preprocess.buffer.is_none() {
+                            0
+                        } else {
+                            self.scene.slice_address(&info.preprocess)?
+                        },
+                        preprocess_size: info.preprocess_size,
+                        max_sequence_count: info.max_sequence_count,
+                        sequence_count_address: match info.sequence_count {
+                            Some(sequence_count) => self.scene.slice_address(&sequence_count)?,
+                            None => 0,
+                        },
+                        max_draw_count: info.max_draw_count,
+                    };
+                    if execution_set == 0 && !shader_raw.is_empty() {
+                        raw.p_next = (&shader_info as *const GeneratedCommandsShaderInfo).cast();
+                    } else if execution_set == 0 {
+                        raw.p_next =
+                            (&pipeline_info as *const GeneratedCommandsPipelineInfo).cast();
+                    }
+                    let Some(execute) = self.realm().indirect.execute else {
+                        return Err(Error::MissingExtension("VK_EXT_device_generated_commands"));
+                    };
+                    unsafe { execute(buffer, 0, &raw) };
+                    if !info.preprocess.buffer.is_none() && info.preprocess_size != 0 {
+                        self.nondeterministic
+                            .entry(info.preprocess.buffer)
+                            .or_default()
+                            .push(crate::patch::Span {
+                                offset: info.preprocess.offset,
+                                width: info.preprocess_size,
+                            });
+                    }
                 }
-            }
+                lampas_model::vulkan::GeneratedCommandsInfo::Nv(info) => {
+                    let layout = match capture.objects.get(info.layout).map(|entry| &entry.object) {
+                        Some(Object::IndirectCommandsLayoutNv(layout)) => layout,
+                        _ => {
+                            return Err(Error::UnsupportedCommand(
+                                "NV generated commands without a captured layout",
+                            ));
+                        }
+                    };
+                    layout.action().ok_or(Error::UnsupportedCommand(
+                        "NV generated commands without an action token",
+                    ))?;
+                    let pipeline = if info.pipeline.is_none() {
+                        vk::Pipeline::null()
+                    } else {
+                        self.scene.pipeline(info.pipeline)?
+                    };
+                    let streams = info
+                        .streams
+                        .iter()
+                        .map(|stream| -> Result<vk::IndirectCommandsStreamNV, Error> {
+                            Ok(vk::IndirectCommandsStreamNV::default()
+                                .buffer(self.scene.buffer(stream.buffer)?)
+                                .offset(stream.offset))
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    let count = info.count_buffer;
+                    let index = info.index_buffer;
+                    let raw = vk::GeneratedCommandsInfoNV::default()
+                        .pipeline_bind_point(vk::PipelineBindPoint::from_raw(
+                            i32::try_from(info.bind_point).unwrap_or(i32::MAX),
+                        ))
+                        .pipeline(pipeline)
+                        .indirect_commands_layout(vk::IndirectCommandsLayoutNV::from_raw(
+                            self.scene.indirect_layout(info.layout)?,
+                        ))
+                        .streams(&streams)
+                        .sequences_count(info.sequences_count)
+                        .preprocess_buffer(if info.preprocess.buffer.is_none() {
+                            vk::Buffer::null()
+                        } else {
+                            self.scene.buffer(info.preprocess.buffer)?
+                        })
+                        .preprocess_offset(info.preprocess.offset)
+                        .preprocess_size(info.preprocess_size)
+                        .sequences_count_buffer(match count {
+                            Some(count) => self.scene.buffer(count.buffer)?,
+                            None => vk::Buffer::null(),
+                        })
+                        .sequences_count_offset(count.map_or(0, |count| count.offset))
+                        .sequences_index_buffer(match index {
+                            Some(index) => self.scene.buffer(index.buffer)?,
+                            None => vk::Buffer::null(),
+                        })
+                        .sequences_index_offset(index.map_or(0, |index| index.offset));
+                    let Some(execute) = self.realm().indirect.execute_nv else {
+                        return Err(Error::MissingExtension("VK_NV_device_generated_commands"));
+                    };
+                    unsafe { execute(buffer, 0, &raw) };
+                    if !info.preprocess.buffer.is_none() && info.preprocess_size != 0 {
+                        self.nondeterministic
+                            .entry(info.preprocess.buffer)
+                            .or_default()
+                            .push(crate::patch::Span {
+                                offset: info.preprocess.offset,
+                                width: info.preprocess_size,
+                            });
+                    }
+                }
+            },
         }
         Ok(())
     }

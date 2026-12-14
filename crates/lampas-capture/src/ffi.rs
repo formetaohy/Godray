@@ -986,6 +986,8 @@ pub type FnCmdDrawMultiIndexed = unsafe extern "system" fn(
 );
 pub type FnCmdWriteBufferMarker =
     unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags, vk::Buffer, u64, u32);
+pub type FnCmdWriteBufferMarker2 =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags2, vk::Buffer, u64, u32);
 pub type FnCmdSetPolygonMode = unsafe extern "system" fn(vk::CommandBuffer, vk::PolygonMode);
 pub type FnCmdSetRasterizationSamples =
     unsafe extern "system" fn(vk::CommandBuffer, vk::SampleCountFlags);
@@ -1788,6 +1790,7 @@ pub struct DeviceNext {
     pub cmd_draw_multi: Option<FnCmdDrawMulti>,
     pub cmd_draw_multi_indexed: Option<FnCmdDrawMultiIndexed>,
     pub cmd_write_buffer_marker: Option<FnCmdWriteBufferMarker>,
+    pub cmd_write_buffer_marker2: Option<FnCmdWriteBufferMarker2>,
     pub cmd_set_polygon_mode: Option<FnCmdSetPolygonMode>,
     pub cmd_set_rasterization_samples: Option<FnCmdSetRasterizationSamples>,
     pub cmd_set_sample_mask: Option<FnCmdSetSampleMask>,
@@ -1834,8 +1837,12 @@ pub struct DeviceNext {
     pub cmd_set_depth_clamp_range: Option<FnCmdSetDepthClampRange>,
     pub cmd_preprocess_generated_commands_ext: Option<crate::dgc::FnCmdPreprocess>,
     pub cmd_execute_generated_commands_ext: Option<crate::dgc::FnCmdExecute>,
+    pub cmd_preprocess_generated_commands_nv: Option<crate::dgc::FnCmdPreprocessNv>,
+    pub cmd_execute_generated_commands_nv: Option<crate::dgc::FnCmdExecuteNv>,
     pub create_indirect_commands_layout_ext: Option<crate::dgc::FnCreateLayout>,
     pub destroy_indirect_commands_layout_ext: Option<crate::dgc::FnDestroyLayout>,
+    pub create_indirect_commands_layout_nv: Option<crate::dgc::FnCreateLayoutNv>,
+    pub destroy_indirect_commands_layout_nv: Option<crate::dgc::FnDestroyLayoutNv>,
     pub create_indirect_execution_set_ext: Option<crate::dgc::FnCreateExecutionSet>,
     pub destroy_indirect_execution_set_ext: Option<crate::dgc::FnDestroyExecutionSet>,
     pub update_indirect_execution_set_pipeline_ext:
@@ -2355,6 +2362,7 @@ impl DeviceNext {
                 cmd_draw_multi: load_optional!(c"vkCmdDrawMultiEXT"),
                 cmd_draw_multi_indexed: load_optional!(c"vkCmdDrawMultiIndexedEXT"),
                 cmd_write_buffer_marker: load_optional!(c"vkCmdWriteBufferMarkerAMD"),
+                cmd_write_buffer_marker2: load_optional!(c"vkCmdWriteBufferMarker2AMD"),
                 cmd_set_polygon_mode: load_optional!(c"vkCmdSetPolygonModeEXT"),
                 cmd_set_rasterization_samples: load_optional!(c"vkCmdSetRasterizationSamplesEXT"),
                 cmd_set_sample_mask: load_optional!(c"vkCmdSetSampleMaskEXT"),
@@ -2447,11 +2455,23 @@ impl DeviceNext {
                 cmd_execute_generated_commands_ext: load_optional!(
                     c"vkCmdExecuteGeneratedCommandsEXT"
                 ),
+                cmd_preprocess_generated_commands_nv: load_optional!(
+                    c"vkCmdPreprocessGeneratedCommandsNV"
+                ),
+                cmd_execute_generated_commands_nv: load_optional!(
+                    c"vkCmdExecuteGeneratedCommandsNV"
+                ),
                 create_indirect_commands_layout_ext: load_optional!(
                     c"vkCreateIndirectCommandsLayoutEXT"
                 ),
                 destroy_indirect_commands_layout_ext: load_optional!(
                     c"vkDestroyIndirectCommandsLayoutEXT"
+                ),
+                create_indirect_commands_layout_nv: load_optional!(
+                    c"vkCreateIndirectCommandsLayoutNV"
+                ),
+                destroy_indirect_commands_layout_nv: load_optional!(
+                    c"vkDestroyIndirectCommandsLayoutNV"
                 ),
                 create_indirect_execution_set_ext: load_optional!(
                     c"vkCreateIndirectExecutionSetEXT"

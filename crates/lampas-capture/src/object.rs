@@ -1615,6 +1615,20 @@ pub unsafe extern "system" fn create_graphics_pipelines(
         if pipeline.is_null() {
             continue;
         }
+        if unsafe {
+            crate::ffi::chain_find::<std::ffi::c_void>(
+                info.p_next,
+                lampas_model::vulkan::indirect::STRUCTURE_TYPE_GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV,
+            )
+        }
+        .is_some()
+        {
+            state::blocker_now(
+                "vkCreateGraphicsPipelines carried VkGraphicsPipelineShaderGroupsCreateInfoNV, whose shader groups lampas does not model"
+                    .to_owned(),
+            );
+            continue;
+        }
         let object = Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(info)));
         state::register_object_shared(
             device,
@@ -3659,7 +3673,7 @@ pub unsafe extern "system" fn create_indirect_commands_layout_ext(
     let created = unsafe { *layout };
     state::register_object_shared(
         device,
-        ObjectKind::IndirectCommandsLayout,
+        ObjectKind::IndirectCommandsLayoutExt,
         usize::try_from(created).unwrap_or(usize::MAX),
         object,
         ResourceEntry::Other,
@@ -3683,7 +3697,64 @@ pub unsafe extern "system" fn destroy_indirect_commands_layout_ext(
     };
     unsafe { destroy(device.as_raw(), layout, allocator) };
     state::destroy_object_shared(
-        ObjectKind::IndirectCommandsLayout,
+        ObjectKind::IndirectCommandsLayoutExt,
+        usize::try_from(layout).unwrap_or(usize::MAX),
+    );
+}
+
+pub unsafe extern "system" fn create_indirect_commands_layout_nv(
+    device: vk::Device,
+    info: *const lampas_model::vulkan::indirect::IndirectCommandsLayoutCreateInfoNv,
+    allocator: *const std::ffi::c_void,
+    layout: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_indirect_commands_layout_nv,
+        "vkCreateIndirectCommandsLayoutNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device.as_raw(), info, allocator, layout) };
+    if result != vk::Result::SUCCESS.as_raw() || layout.is_null() || info.is_null() {
+        return vk::Result::from_raw(result);
+    }
+    if !state::tables().capturing() {
+        return vk::Result::from_raw(result);
+    }
+    let Some(object) = crate::dgc::nv_layout_create_info(unsafe { &*info }) else {
+        return vk::Result::from_raw(result);
+    };
+    let created = unsafe { *layout };
+    state::register_object_shared(
+        device,
+        ObjectKind::IndirectCommandsLayoutNv,
+        usize::try_from(created).unwrap_or(usize::MAX),
+        object,
+        ResourceEntry::Other,
+    );
+    vk::Result::from_raw(result)
+}
+
+pub unsafe extern "system" fn destroy_indirect_commands_layout_nv(
+    device: vk::Device,
+    layout: u64,
+    allocator: *const std::ffi::c_void,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_indirect_commands_layout_nv,
+        "vkDestroyIndirectCommandsLayoutNV",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device.as_raw(), layout, allocator) };
+    state::destroy_object_shared(
+        ObjectKind::IndirectCommandsLayoutNv,
         usize::try_from(layout).unwrap_or(usize::MAX),
     );
 }

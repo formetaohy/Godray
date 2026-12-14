@@ -37,6 +37,7 @@ pub struct OptionalCommands {
     pub draw_multi: Option<FnCmdDrawMulti>,
     pub draw_multi_indexed: Option<FnCmdDrawMultiIndexed>,
     pub write_buffer_marker: Option<FnCmdWriteBufferMarker>,
+    pub write_buffer_marker2: Option<FnCmdWriteBufferMarker2>,
     pub set_polygon_mode: Option<FnCmdSetPolygonMode>,
     pub set_rasterization_samples: Option<FnCmdSetRasterizationSamples>,
     pub set_sample_mask: Option<FnCmdSetSampleMask>,
@@ -305,6 +306,8 @@ pub type FnCmdDrawMultiIndexed = unsafe extern "system" fn(
 );
 pub type FnCmdWriteBufferMarker =
     unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags, vk::Buffer, u64, u32);
+pub type FnCmdWriteBufferMarker2 =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags2, vk::Buffer, u64, u32);
 pub type FnCmdSetPolygonMode = unsafe extern "system" fn(vk::CommandBuffer, vk::PolygonMode);
 pub type FnCmdSetRasterizationSamples =
     unsafe extern "system" fn(vk::CommandBuffer, vk::SampleCountFlags);

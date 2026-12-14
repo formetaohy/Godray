@@ -204,6 +204,7 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
         Command::UpdateBuffer { buffer, .. } => vec![*buffer],
         Command::CopyQueryPoolResults { destination, .. } => vec![*destination],
         Command::WriteBufferMarker { buffer, .. } => vec![*buffer],
+        Command::WriteBufferMarker2 { buffer, .. } => vec![*buffer],
         Command::CopyAccelerationStructure { destination, .. } => vec![*destination],
         Command::CopyAccelerationStructureToMemory { destination, .. } => {
             vec![destination.buffer]

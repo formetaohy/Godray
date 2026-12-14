@@ -689,7 +689,120 @@ fn declare_positions(
                 table_positions(capture, region, positions)?;
             }
         }
+        Command::ExecuteGeneratedCommands { info } => {
+            dgc_positions(capture, info, positions)?;
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn dgc_positions(
+    capture: &Capture,
+    info: &lampas_model::vulkan::GeneratedCommandsInfo,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    match info {
+        lampas_model::vulkan::GeneratedCommandsInfo::Ext(info) => {
+            let Some(Object::IndirectCommandsLayoutExt(layout)) =
+                capture.objects.get(info.layout).map(|entry| &entry.object)
+            else {
+                return Err(Error::UnsupportedCapture(
+                    "generated commands declare no captured layout".to_owned(),
+                ));
+            };
+            for token in &layout.tokens {
+                if !matches!(
+                    token.kind,
+                    lampas_model::vulkan::indirect::TOKEN_INDEX_BUFFER
+                        | lampas_model::vulkan::indirect::TOKEN_VERTEX_BUFFER
+                ) {
+                    continue;
+                }
+                if info.indirect.buffer.is_none() {
+                    continue;
+                }
+                let size = buffer_size(capture, info.indirect.buffer)?;
+                let entries = positions.entry(info.indirect.buffer).or_default();
+                for sequence in 0..u64::from(info.max_sequence_count) {
+                    let offset = sequence
+                        .checked_mul(u64::from(layout.stride))
+                        .and_then(|shift| info.indirect.offset.checked_add(shift))
+                        .and_then(|start| start.checked_add(u64::from(token.offset)))
+                        .ok_or_else(|| {
+                            Error::UnsupportedCapture(
+                                "generated commands indirect buffer offset overflows".to_owned(),
+                            )
+                        })?;
+                    if offset.saturating_add(8) > size {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "generated commands indirect buffer #{} reaches a token address at offset {offset}, beyond its {size} captured bytes",
+                            info.indirect.buffer.raw()
+                        )));
+                    }
+                    entries.push(PatchPosition {
+                        offset,
+                        kind: PatchKind::Address,
+                    });
+                }
+            }
+        }
+        lampas_model::vulkan::GeneratedCommandsInfo::Nv(info) => {
+            let Some(Object::IndirectCommandsLayoutNv(layout)) =
+                capture.objects.get(info.layout).map(|entry| &entry.object)
+            else {
+                return Err(Error::UnsupportedCapture(
+                    "NV generated commands declare no captured layout".to_owned(),
+                ));
+            };
+            for (index, stream) in info.streams.iter().enumerate() {
+                if stream.buffer.is_none() {
+                    continue;
+                }
+                let stride = u64::from(layout.stream_strides.get(index).copied().unwrap_or(0));
+                if stride == 0 {
+                    return Err(Error::UnsupportedCapture(
+                        "NV generated commands stream has no stride".to_owned(),
+                    ));
+                }
+                let size = buffer_size(capture, stream.buffer)?;
+                let entries = positions.entry(stream.buffer).or_default();
+                for token in layout
+                    .tokens
+                    .iter()
+                    .filter(|token| token.stream as usize == index)
+                {
+                    if !matches!(
+                        token.kind,
+                        lampas_model::vulkan::indirect::TOKEN_NV_INDEX_BUFFER
+                            | lampas_model::vulkan::indirect::TOKEN_NV_VERTEX_BUFFER
+                    ) {
+                        continue;
+                    }
+                    for sequence in 0..u64::from(info.sequences_count) {
+                        let offset = sequence
+                            .checked_mul(stride)
+                            .and_then(|shift| stream.offset.checked_add(shift))
+                            .and_then(|start| start.checked_add(u64::from(token.offset)))
+                            .ok_or_else(|| {
+                                Error::UnsupportedCapture(
+                                    "NV generated commands stream offset overflows".to_owned(),
+                                )
+                            })?;
+                        if offset.saturating_add(8) > size {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "NV generated commands stream buffer #{} reaches a token address at offset {offset}, beyond its {size} captured bytes",
+                                stream.buffer.raw()
+                            )));
+                        }
+                        entries.push(PatchPosition {
+                            offset,
+                            kind: PatchKind::Address,
+                        });
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

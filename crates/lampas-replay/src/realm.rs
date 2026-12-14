@@ -572,6 +572,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         draw_multi: None,
         draw_multi_indexed: None,
         write_buffer_marker: None,
+        write_buffer_marker2: None,
         set_polygon_mode: None,
         set_rasterization_samples: None,
         set_sample_mask: None,
@@ -678,6 +679,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(draw_multi, c"vkCmdDrawMultiEXT");
     extended!(draw_multi_indexed, c"vkCmdDrawMultiIndexedEXT");
     extended!(write_buffer_marker, c"vkCmdWriteBufferMarkerAMD");
+    extended!(write_buffer_marker2, c"vkCmdWriteBufferMarker2AMD");
     extended!(set_polygon_mode, c"vkCmdSetPolygonModeEXT");
     extended!(
         set_rasterization_samples,

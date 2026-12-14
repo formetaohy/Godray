@@ -288,6 +288,20 @@ pub(crate) const fn scratch_align(value: u64) -> u64 {
     value.div_ceil(SCRATCH_ALIGN) * SCRATCH_ALIGN
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum IndirectLayout {
+    Ext(u64),
+    Nv(u64),
+}
+
+impl IndirectLayout {
+    pub const fn handle(self) -> u64 {
+        match self {
+            Self::Ext(handle) | Self::Nv(handle) => handle,
+        }
+    }
+}
+
 pub struct Scene {
     devices: Vec<ash::Device>,
     accelerations: Vec<ash::khr::acceleration_structure::Device>,
@@ -314,7 +328,7 @@ pub struct Scene {
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
-    pub indirect_layouts: HashMap<ObjectId, u64>,
+    pub indirect_layouts: HashMap<ObjectId, IndirectLayout>,
     pub indirect_execution_sets: HashMap<ObjectId, u64>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
@@ -792,7 +806,9 @@ impl Scene {
     pub fn indirect_layout(&self, id: ObjectId) -> Result<u64, Error> {
         self.indirect_layouts
             .get(&id)
-            .copied()
+            .map(|layout| match layout {
+                IndirectLayout::Ext(handle) | IndirectLayout::Nv(handle) => *handle,
+            })
             .ok_or(Error::MissingObject(id.raw()))
     }
 
@@ -814,8 +830,14 @@ impl Scene {
 
     pub fn create_indirect_objects(&mut self, capture: &Capture) -> Result<(), Error> {
         for entry in capture.objects.iter() {
-            if let Object::IndirectCommandsLayout(layout) = &entry.object {
-                self.create_indirect_layout(entry.id, layout)?;
+            match &entry.object {
+                Object::IndirectCommandsLayoutExt(layout) => {
+                    self.create_indirect_layout_ext(entry.id, layout)?;
+                }
+                Object::IndirectCommandsLayoutNv(layout) => {
+                    self.create_indirect_layout_nv(entry.id, layout)?;
+                }
+                _ => {}
             }
         }
         for entry in capture.objects.iter() {
@@ -826,10 +848,10 @@ impl Scene {
         Ok(())
     }
 
-    fn create_indirect_layout(
+    fn create_indirect_layout_ext(
         &mut self,
         id: ObjectId,
-        layout: &lampas_model::vulkan::IndirectCommandsLayout,
+        layout: &lampas_model::vulkan::ExtIndirectCommandsLayout,
     ) -> Result<(), Error> {
         let realm = self.owner(id)?;
         let device = &mut self.indirect_devices[realm];
@@ -849,10 +871,10 @@ impl Scene {
         for token in &layout.tokens {
             let kind = i32::try_from(token.kind).unwrap_or(i32::MAX);
             let token_data = match token.data {
-                lampas_model::vulkan::IndirectTokenData::None => IndirectCommandsTokenData {
+                lampas_model::vulkan::ExtIndirectTokenData::None => IndirectCommandsTokenData {
                     execution_set: std::ptr::null(),
                 },
-                lampas_model::vulkan::IndirectTokenData::ExecutionSet { set_type, stages } => {
+                lampas_model::vulkan::ExtIndirectTokenData::ExecutionSet { set_type, stages } => {
                     let value = Box::new(IndirectCommandsExecutionSetToken {
                         set_type: i32::try_from(set_type).unwrap_or(i32::MAX),
                         shader_stages: stages,
@@ -863,7 +885,7 @@ impl Scene {
                         execution_set: pointer,
                     }
                 }
-                lampas_model::vulkan::IndirectTokenData::PushConstant {
+                lampas_model::vulkan::ExtIndirectTokenData::PushConstant {
                     stages,
                     offset,
                     size,
@@ -879,7 +901,7 @@ impl Scene {
                         push_constant: pointer,
                     }
                 }
-                lampas_model::vulkan::IndirectTokenData::VertexBuffer { binding } => {
+                lampas_model::vulkan::ExtIndirectTokenData::VertexBuffer { binding } => {
                     let value = Box::new(IndirectCommandsVertexBufferToken { binding });
                     let pointer = value.as_ref() as *const _;
                     data.push(value);
@@ -887,7 +909,7 @@ impl Scene {
                         vertex_buffer: pointer,
                     }
                 }
-                lampas_model::vulkan::IndirectTokenData::IndexBuffer { mode } => {
+                lampas_model::vulkan::ExtIndirectTokenData::IndexBuffer { mode } => {
                     let value = Box::new(IndirectCommandsIndexBufferToken { mode });
                     let pointer = value.as_ref() as *const _;
                     data.push(value);
@@ -931,7 +953,111 @@ impl Scene {
             });
         }
         drop(data);
-        self.indirect_layouts.insert(id, handle);
+        self.indirect_layouts
+            .insert(id, IndirectLayout::Ext(handle));
+        Ok(())
+    }
+
+    fn create_indirect_layout_nv(
+        &mut self,
+        id: ObjectId,
+        layout: &lampas_model::vulkan::NvIndirectCommandsLayout,
+    ) -> Result<(), Error> {
+        let realm = self.owner(id)?;
+        let create = self.indirect_devices[realm]
+            .create_layout_nv
+            .ok_or(Error::MissingExtension("VK_NV_device_generated_commands"))?;
+        let mut index_types_storage: Vec<Box<[vk::IndexType]>> = Vec::new();
+        let mut index_values_storage: Vec<Box<[u32]>> = Vec::new();
+        let mut tokens = Vec::with_capacity(layout.tokens.len());
+        for token in &layout.tokens {
+            let push_layout = match token.push_constant {
+                Some(push) => self
+                    .pipeline_layouts
+                    .get(&push.pipeline_layout)
+                    .copied()
+                    .ok_or(Error::MissingObject(push.pipeline_layout.raw()))?,
+                None => vk::PipelineLayout::null(),
+            };
+            let (p_index_types, p_index_type_values) = if token.index_types.is_empty() {
+                (std::ptr::null(), std::ptr::null())
+            } else {
+                let types: Box<[vk::IndexType]> = token
+                    .index_types
+                    .iter()
+                    .map(|value| vk::IndexType::from_raw(*value as i32))
+                    .collect();
+                let values: Box<[u32]> = token.index_type_values.clone().into_boxed_slice();
+                if values.len() != types.len() {
+                    return Err(Error::UnsupportedCommand(
+                        "NV indirect commands index type mapping",
+                    ));
+                }
+                index_types_storage.push(types);
+                index_values_storage.push(values);
+                let types = index_types_storage
+                    .last()
+                    .map(|values| values.as_ptr())
+                    .unwrap_or(std::ptr::null());
+                let values = index_values_storage
+                    .last()
+                    .map(|values| values.as_ptr())
+                    .unwrap_or(std::ptr::null());
+                (types, values)
+            };
+            let push = token
+                .push_constant
+                .map(|push| (push.stages, push.offset, push.size));
+            tokens.push(vk::IndirectCommandsLayoutTokenNV {
+                s_type: vk::StructureType::INDIRECT_COMMANDS_LAYOUT_TOKEN_NV,
+                p_next: std::ptr::null(),
+                token_type: vk::IndirectCommandsTokenTypeNV::from_raw(
+                    i32::try_from(token.kind).unwrap_or(i32::MAX),
+                ),
+                stream: token.stream,
+                offset: token.offset,
+                vertex_binding_unit: token.vertex_binding_unit,
+                vertex_dynamic_stride: u32::from(token.vertex_dynamic_stride),
+                pushconstant_pipeline_layout: push_layout,
+                pushconstant_shader_stage_flags: vk::ShaderStageFlags::from_raw(
+                    push.map(|push| push.0).unwrap_or(0),
+                ),
+                pushconstant_offset: push.map(|push| push.1).unwrap_or(0),
+                pushconstant_size: push.map(|push| push.2).unwrap_or(0),
+                indirect_state_flags: vk::IndirectStateFlagsNV::from_raw(
+                    token.indirect_state_flags,
+                ),
+                index_type_count: u32::try_from(token.index_types.len()).unwrap_or(u32::MAX),
+                p_index_types,
+                p_index_type_values,
+                _marker: std::marker::PhantomData,
+            });
+        }
+        let info = vk::IndirectCommandsLayoutCreateInfoNV::default()
+            .flags(vk::IndirectCommandsLayoutUsageFlagsNV::from_raw(
+                layout.flags & !lampas_model::vulkan::indirect::LAYOUT_NV_EXPLICIT_PREPROCESS,
+            ))
+            .pipeline_bind_point(vk::PipelineBindPoint::from_raw(
+                i32::try_from(layout.bind_point).unwrap_or(i32::MAX),
+            ))
+            .tokens(&tokens)
+            .stream_strides(&layout.stream_strides);
+        let mut handle = 0u64;
+        let result = unsafe {
+            create(
+                self.devices[realm].handle().as_raw(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS.as_raw() {
+            return Err(Error::Vulkan {
+                call: "vkCreateIndirectCommandsLayoutNV",
+                source: vk::Result::from_raw(result),
+            });
+        }
+        self.indirect_layouts.insert(id, IndirectLayout::Nv(handle));
         Ok(())
     }
 
@@ -3311,8 +3437,16 @@ impl Scene {
             }
             for (id, layout) in std::mem::take(&mut self.indirect_layouts) {
                 let realm = owners.get(&id).copied().unwrap_or(0);
-                if let Some(destroy) = indirect[realm].destroy_layout {
-                    destroy(devices[realm].handle().as_raw(), layout, std::ptr::null());
+                let destroy = match layout {
+                    IndirectLayout::Ext(_) => indirect[realm]
+                        .destroy_layout
+                        .map(|destroy| (destroy, layout.handle())),
+                    IndirectLayout::Nv(_) => indirect[realm]
+                        .destroy_layout_nv
+                        .map(|destroy| (destroy, layout.handle())),
+                };
+                if let Some((destroy, handle)) = destroy {
+                    destroy(devices[realm].handle().as_raw(), handle, std::ptr::null());
                 }
             }
             for (id, shader) in std::mem::take(&mut self.shader_objects) {

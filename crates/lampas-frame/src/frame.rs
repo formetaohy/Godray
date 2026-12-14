@@ -3306,6 +3306,28 @@ impl<'a> Walker<'a> {
                     ],
                 );
             }
+            Command::WriteBufferMarker2 {
+                stage,
+                buffer,
+                offset,
+                marker,
+            } => {
+                let label = format!(
+                    "WriteBufferMarker2({}, offset {offset}, marker {marker}, stage {stage:#x})",
+                    self.capture.object_label(*buffer)
+                );
+                self.push_leaf_with(
+                    EventKind::Marker,
+                    label,
+                    vec![
+                        ResourceEdge::write_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(4))?,
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
+                );
+            }
             Command::DrawMeshTasks {
                 group_count_x,
                 group_count_y,
@@ -4701,62 +4723,151 @@ impl<'a> Walker<'a> {
                 );
             }
             Command::ExecuteGeneratedCommands { info } => {
-                let layout = match self
+                let layout_id = info.layout();
+                let layout = self
                     .capture
                     .objects
-                    .get(info.layout)
-                    .map(|entry| &entry.object)
-                {
-                    Some(Object::IndirectCommandsLayout(layout)) => layout,
-                    _ => {
-                        return Err(crate::Error::InvalidGeneratedCommands(info.layout));
+                    .get(layout_id)
+                    .map(|entry| &entry.object);
+                let (action, label, reads) = match info {
+                    lampas_model::vulkan::GeneratedCommandsInfo::Ext(info) => {
+                        let Some(Object::IndirectCommandsLayoutExt(layout)) = layout else {
+                            return Err(crate::Error::InvalidGeneratedCommands(layout_id));
+                        };
+                        let action = layout
+                            .action()
+                            .ok_or(crate::Error::InvalidGeneratedCommands(layout_id))?;
+                        let label = format!(
+                            "ExecuteGeneratedCommandsExt({}, {}, {} sequences, {})",
+                            self.capture.object_label(layout_id),
+                            if info.execution_set.is_none() {
+                                "bound pipeline".to_owned()
+                            } else {
+                                self.capture.object_label(info.execution_set)
+                            },
+                            info.max_sequence_count,
+                            action.name()
+                        );
+                        let mut reads = Vec::new();
+                        if !info.indirect.buffer.is_none() && info.indirect_size != 0 {
+                            reads.push(
+                                ResourceEdge::read_span(
+                                    info.indirect.buffer,
+                                    buffer_span(
+                                        self.capture,
+                                        info.indirect.buffer,
+                                        info.indirect.offset,
+                                        Some(info.indirect_size),
+                                    )?,
+                                )
+                                .detailed(crate::access::INDIRECT_READ),
+                            );
+                        }
+                        if let Some(sequence_count) = info.sequence_count
+                            && !sequence_count.buffer.is_none()
+                        {
+                            reads.push(
+                                ResourceEdge::read_span(
+                                    sequence_count.buffer,
+                                    buffer_span(
+                                        self.capture,
+                                        sequence_count.buffer,
+                                        sequence_count.offset,
+                                        Some(4),
+                                    )?,
+                                )
+                                .detailed(crate::access::INDIRECT_READ),
+                            );
+                        }
+                        (action, label, reads)
+                    }
+                    lampas_model::vulkan::GeneratedCommandsInfo::Nv(info) => {
+                        let Some(Object::IndirectCommandsLayoutNv(layout)) = layout else {
+                            return Err(crate::Error::InvalidGeneratedCommands(layout_id));
+                        };
+                        let action = layout
+                            .action()
+                            .ok_or(crate::Error::InvalidGeneratedCommands(layout_id))?;
+                        let label = format!(
+                            "ExecuteGeneratedCommandsNv({}, {}, {} streams, {} sequences, {})",
+                            self.capture.object_label(layout_id),
+                            if info.pipeline.is_none() {
+                                "no pipeline".to_owned()
+                            } else {
+                                self.capture.object_label(info.pipeline)
+                            },
+                            info.streams.len(),
+                            info.sequences_count,
+                            action.name()
+                        );
+                        let mut reads = Vec::new();
+                        for (index, stream) in info.streams.iter().enumerate() {
+                            if stream.buffer.is_none() {
+                                continue;
+                            }
+                            let stride =
+                                u64::from(layout.stream_strides.get(index).copied().unwrap_or(0));
+                            let token_end = layout
+                                .tokens
+                                .iter()
+                                .filter(|token| token.stream as usize == index)
+                                .map(|token| {
+                                    u64::from(token.offset)
+                                        .saturating_add(nv_token_bytes(token.kind, token))
+                                })
+                                .max()
+                                .unwrap_or(0);
+                            let sequences = u64::from(info.sequences_count);
+                            let size = sequences
+                                .saturating_sub(1)
+                                .saturating_mul(stride)
+                                .saturating_add(token_end);
+                            if size == 0 {
+                                continue;
+                            }
+                            reads.push(
+                                ResourceEdge::read_span(
+                                    stream.buffer,
+                                    buffer_span(
+                                        self.capture,
+                                        stream.buffer,
+                                        stream.offset,
+                                        Some(size),
+                                    )?,
+                                )
+                                .detailed(crate::access::INDIRECT_READ),
+                            );
+                        }
+                        for (buffer, width) in [
+                            (info.count_buffer, 4u64),
+                            (
+                                info.index_buffer,
+                                u64::from(info.sequences_count).saturating_mul(4),
+                            ),
+                        ] {
+                            let Some(buffer) = buffer.filter(|buffer| !buffer.buffer.is_none())
+                            else {
+                                continue;
+                            };
+                            if width == 0 {
+                                continue;
+                            }
+                            reads.push(
+                                ResourceEdge::read_span(
+                                    buffer.buffer,
+                                    buffer_span(
+                                        self.capture,
+                                        buffer.buffer,
+                                        buffer.offset,
+                                        Some(width),
+                                    )?,
+                                )
+                                .detailed(crate::access::INDIRECT_READ),
+                            );
+                        }
+                        (action, label, reads)
                     }
                 };
-                let action = layout
-                    .action()
-                    .ok_or(crate::Error::InvalidGeneratedCommands(info.layout))?;
-                let label = format!(
-                    "ExecuteGeneratedCommands({}, {}, {} sequences, {})",
-                    self.capture.object_label(info.layout),
-                    if info.execution_set.is_none() {
-                        "bound pipeline".to_owned()
-                    } else {
-                        self.capture.object_label(info.execution_set)
-                    },
-                    info.max_sequence_count,
-                    action.name()
-                );
-                let mut reads = Vec::new();
-                if !info.indirect.buffer.is_none() && info.indirect_size != 0 {
-                    reads.push(
-                        ResourceEdge::read_span(
-                            info.indirect.buffer,
-                            buffer_span(
-                                self.capture,
-                                info.indirect.buffer,
-                                info.indirect.offset,
-                                Some(info.indirect_size),
-                            )?,
-                        )
-                        .detailed(crate::access::INDIRECT_READ),
-                    );
-                }
-                if let Some(sequence_count) = info.sequence_count
-                    && !sequence_count.buffer.is_none()
-                {
-                    reads.push(
-                        ResourceEdge::read_span(
-                            sequence_count.buffer,
-                            buffer_span(
-                                self.capture,
-                                sequence_count.buffer,
-                                sequence_count.offset,
-                                Some(4),
-                            )?,
-                        )
-                        .detailed(crate::access::INDIRECT_READ),
-                    );
-                }
                 if action.is_dispatch() {
                     let mut edges = self.dispatch_edges(COMPUTE_BIND_POINT)?;
                     edges.extend(reads);
@@ -4769,14 +4880,19 @@ impl<'a> Walker<'a> {
                         self.push_leaf_at(EventKind::Dispatch, label, RAY_TRACING_BIND_POINT);
                     self.events[index].edges = merge_edges(edges);
                 } else {
+                    let sequences = match info {
+                        lampas_model::vulkan::GeneratedCommandsInfo::Ext(info) => {
+                            info.max_sequence_count
+                        }
+                        lampas_model::vulkan::GeneratedCommandsInfo::Nv(info) => {
+                            info.sequences_count
+                        }
+                    };
                     self.push_draw_with(
                         label,
                         action.indexed(),
                         reads,
-                        DrawCall::Generated {
-                            sequences: info.max_sequence_count,
-                            action,
-                        },
+                        DrawCall::Generated { sequences, action },
                     )?;
                 }
             }
@@ -6270,5 +6386,22 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<BufferSlice> {
             .then_some(*instances)
             .into_iter()
             .collect(),
+    }
+}
+
+fn nv_token_bytes(kind: u32, token: &lampas_model::vulkan::NvIndirectCommandsToken) -> u64 {
+    use lampas_model::vulkan::indirect::{
+        TOKEN_NV_DISPATCH, TOKEN_NV_DRAW, TOKEN_NV_DRAW_INDEXED, TOKEN_NV_DRAW_MESH_TASKS,
+        TOKEN_NV_DRAW_TASKS, TOKEN_NV_INDEX_BUFFER, TOKEN_NV_PIPELINE, TOKEN_NV_PUSH_CONSTANT,
+        TOKEN_NV_SHADER_GROUP, TOKEN_NV_STATE_FLAGS, TOKEN_NV_VERTEX_BUFFER,
+    };
+    match kind {
+        TOKEN_NV_SHADER_GROUP | TOKEN_NV_STATE_FLAGS => 4,
+        TOKEN_NV_INDEX_BUFFER | TOKEN_NV_VERTEX_BUFFER | TOKEN_NV_DRAW => 16,
+        TOKEN_NV_DRAW_INDEXED => 20,
+        TOKEN_NV_DRAW_TASKS | TOKEN_NV_DRAW_MESH_TASKS | TOKEN_NV_DISPATCH => 12,
+        TOKEN_NV_PUSH_CONSTANT => token.push_constant.map_or(0, |push| u64::from(push.size)),
+        TOKEN_NV_PIPELINE => 8,
+        _ => 0,
     }
 }

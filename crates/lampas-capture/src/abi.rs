@@ -271,6 +271,7 @@ pub fn verify() {
         let _: vk::PFN_vkCmdDrawMultiEXT = same(crate::command::draw_multi);
         let _: vk::PFN_vkCmdDrawMultiIndexedEXT = same(crate::command::draw_multi_indexed);
         let _: vk::PFN_vkCmdWriteBufferMarkerAMD = same(crate::command::write_buffer_marker);
+        let _: vk::PFN_vkCmdWriteBufferMarker2AMD = same(crate::command::write_buffer_marker2);
         let _: vk::PFN_vkCmdSetPolygonModeEXT = same(crate::command::set_polygon_mode);
         let _: vk::PFN_vkCmdSetRasterizationSamplesEXT =
             same(crate::command::set_rasterization_samples);

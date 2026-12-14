@@ -1066,6 +1066,34 @@ pub fn update_memory(
     });
 }
 
+pub fn write_buffer_marker2(
+    entry: &crate::state::RecordingEntry,
+    stage: vk::PipelineStageFlags2,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    marker: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::WRITE_BUFFER_MARKER2);
+        writer.u64(stage.as_raw());
+        writer.u32(buffer.raw());
+        writer.u64(offset);
+        writer.u32(marker);
+        if !buffer.is_none() {
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                buffer,
+                offset,
+                offset.saturating_add(4),
+            ));
+        }
+        state.use_resource(buffer);
+    });
+}
+
 pub fn write_memory_marker(
     entry: &crate::state::RecordingEntry,
     stage: u64,

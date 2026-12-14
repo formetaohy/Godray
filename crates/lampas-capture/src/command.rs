@@ -3499,6 +3499,65 @@ pub unsafe extern "system" fn execute_generated_commands_ext(
     );
 }
 
+pub unsafe extern "system" fn preprocess_generated_commands_nv(
+    command_buffer: vk::CommandBuffer,
+    info: *const lampas_model::vulkan::indirect::GeneratedCommandsInfoNv,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, _entry| {
+            let Some(call) = state::next_function(
+                next.cmd_preprocess_generated_commands_nv,
+                "vkCmdPreprocessGeneratedCommandsNV",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+        },
+        || {
+            if let Some(next) = state::command_buffer_next(command_buffer)
+                && let Some(call) = next.cmd_preprocess_generated_commands_nv
+            {
+                unsafe { call(command_buffer, info) };
+            }
+        },
+    );
+}
+
+pub unsafe extern "system" fn execute_generated_commands_nv(
+    command_buffer: vk::CommandBuffer,
+    is_preprocessed: vk::Bool32,
+    info: *const lampas_model::vulkan::indirect::GeneratedCommandsInfoNv,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_execute_generated_commands_nv,
+                "vkCmdExecuteGeneratedCommandsNV",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, is_preprocessed, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            let Some(info) = crate::dgc::nv_generated_commands_info(info, is_preprocessed != 0)
+            else {
+                return;
+            };
+            crate::emit::indirect::execute_generated_commands(entry, &info);
+        },
+        || {
+            if let Some(next) = state::command_buffer_next(command_buffer)
+                && let Some(call) = next.cmd_execute_generated_commands_nv
+            {
+                unsafe { call(command_buffer, is_preprocessed, info) };
+            }
+        },
+    );
+}
+
 pub unsafe extern "system" fn trace_rays_nv(
     command_buffer: vk::CommandBuffer,
     raygen: vk::Buffer,
@@ -5159,6 +5218,28 @@ pub unsafe extern "system" fn write_buffer_marker(
             };
             unsafe { call(command_buffer, stage, buffer, offset, marker) };
             crate::emit::transfer::write_buffer_marker(entry, stage, buffer, offset, marker);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn write_buffer_marker2(
+    command_buffer: vk::CommandBuffer,
+    stage: vk::PipelineStageFlags2,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    marker: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) =
+                state::next_function(next.cmd_write_buffer_marker2, "vkCmdWriteBufferMarker2AMD")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, stage, buffer, offset, marker) };
+            crate::emit::transfer::write_buffer_marker2(entry, stage, buffer, offset, marker);
         },
         || {},
     );

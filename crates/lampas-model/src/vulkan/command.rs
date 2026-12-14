@@ -257,6 +257,7 @@ pub mod tag {
     pub const COPY_ACCELERATION_STRUCTURE_TO_MEMORY: u8 = 84;
     pub const COPY_MEMORY_TO_ACCELERATION_STRUCTURE: u8 = 85;
     pub const EXECUTE_GENERATED_COMMANDS: u8 = 86;
+    pub const WRITE_BUFFER_MARKER2: u8 = 87;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -901,6 +902,12 @@ pub enum Command {
     },
     WriteBufferMarker {
         stage: u32,
+        buffer: ObjectId,
+        offset: u64,
+        marker: u32,
+    },
+    WriteBufferMarker2 {
+        stage: u64,
         buffer: ObjectId,
         offset: u64,
         marker: u32,
@@ -2136,6 +2143,7 @@ impl Command {
             | Self::ConditionalRenderingBegin { .. }
             | Self::ConditionalRenderingEnd
             | Self::WriteBufferMarker { .. }
+            | Self::WriteBufferMarker2 { .. }
             | Self::SetDeviceMask { .. }
             | Self::SetRayTracingPipelineStackSize { .. }
             | Self::FillMemory { .. }
@@ -2184,6 +2192,7 @@ impl Command {
                 | Self::FillBuffer { .. }
                 | Self::UpdateBuffer { .. }
                 | Self::WriteBufferMarker { .. }
+                | Self::WriteBufferMarker2 { .. }
                 | Self::CopyQueryPoolResults { .. }
                 | Self::BuildAccelerationStructures { .. }
                 | Self::CopyAccelerationStructure { .. }
@@ -2615,6 +2624,12 @@ impl Command {
             }
             tag::WRITE_BUFFER_MARKER => Self::WriteBufferMarker {
                 stage: reader.u32()?,
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                marker: reader.u32()?,
+            },
+            tag::WRITE_BUFFER_MARKER2 => Self::WriteBufferMarker2 {
+                stage: reader.u64()?,
                 buffer: ObjectId::from_raw(reader.u32()?),
                 offset: reader.u64()?,
                 marker: reader.u32()?,
@@ -3354,6 +3369,15 @@ impl std::fmt::Display for Command {
                 formatter,
                 "WriteBufferMarker({stage}, #{buffer}, {offset}, {marker:#x})"
             ),
+            Self::WriteBufferMarker2 {
+                stage,
+                buffer,
+                offset,
+                marker,
+            } => write!(
+                formatter,
+                "WriteBufferMarker2({stage:#x}, #{buffer}, {offset}, {marker:#x})"
+            ),
             Self::BindDescriptorBuffers { buffers } => write!(
                 formatter,
                 "BindDescriptorBuffers({} buffers: {})",
@@ -3475,18 +3499,32 @@ impl std::fmt::Display for Command {
                     "BindShadingRateImage(view #{view}, layout {layout})"
                 )
             }
-            Self::ExecuteGeneratedCommands { info } => write!(
-                formatter,
-                "ExecuteGeneratedCommands(layout #{}, set #{}, {} sequences, indirect #{}+{}, preprocess #{}+{}, preprocessed {})",
-                info.layout,
-                info.execution_set,
-                info.max_sequence_count,
-                info.indirect.buffer,
-                info.indirect.offset,
-                info.preprocess.buffer,
-                info.preprocess.offset,
-                info.is_preprocessed
-            ),
+            Self::ExecuteGeneratedCommands { info } => match info {
+                GeneratedCommandsInfo::Ext(info) => write!(
+                    formatter,
+                    "ExecuteGeneratedCommandsExt(layout #{}, set #{}, {} sequences, indirect #{}+{}, preprocess #{}+{}, {} shaders, preprocessed {})",
+                    info.layout,
+                    info.execution_set,
+                    info.max_sequence_count,
+                    info.indirect.buffer,
+                    info.indirect.offset,
+                    info.preprocess.buffer,
+                    info.preprocess.offset,
+                    info.shaders.len(),
+                    info.is_preprocessed
+                ),
+                GeneratedCommandsInfo::Nv(info) => write!(
+                    formatter,
+                    "ExecuteGeneratedCommandsNv(layout #{}, pipeline #{}, {} streams, {} sequences, preprocess #{}+{}, preprocessed {})",
+                    info.layout,
+                    info.pipeline,
+                    info.streams.len(),
+                    info.sequences_count,
+                    info.preprocess.buffer,
+                    info.preprocess.offset,
+                    info.is_preprocessed
+                ),
+            },
         }
     }
 }

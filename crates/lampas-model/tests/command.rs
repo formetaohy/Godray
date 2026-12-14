@@ -2,8 +2,8 @@ use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 use lampas_model::vulkan::command::tag;
 use lampas_model::vulkan::{
-    BufferSlice, BuildRange, BuildRanges, Command, GeneratedCommandsInfo, Indirect2Dispatch,
-    IndirectBuild, SbtRegion, SubresourceLayers, SubresourceRange,
+    BufferSlice, BuildRange, BuildRanges, Command, ExtGeneratedCommandsInfo, GeneratedCommandsInfo,
+    Indirect2Dispatch, IndirectBuild, SbtRegion, SubresourceLayers, SubresourceRange,
 };
 
 fn sample_range() -> SubresourceRange {
@@ -367,11 +367,37 @@ fn command_tags_are_sequential_from_zero() {
     assert_eq!(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY, 84);
     assert_eq!(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE, 85);
     assert_eq!(tag::EXECUTE_GENERATED_COMMANDS, 86);
+    assert_eq!(tag::WRITE_BUFFER_MARKER2, 87);
+}
+
+#[test]
+fn write_buffer_marker2_round_trips_every_operand() {
+    let mut writer = Writer::new();
+    writer.u8(tag::WRITE_BUFFER_MARKER2);
+    writer.u64(0x10000);
+    writer.u32(7);
+    writer.u64(0x40);
+    writer.u32(0x1234);
+    let bytes = writer.finish();
+    match Command::decode(&mut Reader::new(&bytes)).unwrap() {
+        Command::WriteBufferMarker2 {
+            stage,
+            buffer,
+            offset,
+            marker,
+        } => {
+            assert_eq!(stage, 0x10000);
+            assert_eq!(buffer, ObjectId::from_raw(7));
+            assert_eq!(offset, 0x40);
+            assert_eq!(marker, 0x1234);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
 }
 
 #[test]
 fn execute_generated_commands_round_trips_every_operand() {
-    let info = GeneratedCommandsInfo {
+    let info = GeneratedCommandsInfo::Ext(ExtGeneratedCommandsInfo {
         shader_stages: 0x20,
         execution_set: ObjectId::from_raw(9),
         layout: ObjectId::from_raw(10),
@@ -391,15 +417,18 @@ fn execute_generated_commands_round_trips_every_operand() {
             offset: 0x300,
         }),
         max_draw_count: 4,
+        shaders: vec![ObjectId::from_raw(14)],
         is_preprocessed: true,
-    };
+    });
     let mut writer = Writer::new();
     writer.u8(tag::EXECUTE_GENERATED_COMMANDS);
-    info.encode(&mut writer);
+    info.encode(&mut writer).unwrap();
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
     match Command::decode(&mut reader).unwrap() {
-        Command::ExecuteGeneratedCommands { info: decoded } => {
+        Command::ExecuteGeneratedCommands {
+            info: GeneratedCommandsInfo::Ext(decoded),
+        } => {
             assert_eq!(decoded.shader_stages, 0x20);
             assert_eq!(decoded.execution_set, ObjectId::from_raw(9));
             assert_eq!(decoded.layout, ObjectId::from_raw(10));
@@ -417,6 +446,7 @@ fn execute_generated_commands_round_trips_every_operand() {
                 })
             );
             assert_eq!(decoded.max_draw_count, 4);
+            assert_eq!(decoded.shaders, vec![ObjectId::from_raw(14)]);
             assert!(decoded.is_preprocessed);
         }
         command => panic!("unexpected command {command:?}"),

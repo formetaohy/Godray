@@ -1455,7 +1455,9 @@ pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
         "micromap" => matches!(entry.object, Object::Micromap(_)),
         "indirect" | "generated" => matches!(
             entry.object,
-            Object::IndirectCommandsLayout(_) | Object::IndirectExecutionSet(_)
+            Object::IndirectCommandsLayoutExt(_)
+                | Object::IndirectCommandsLayoutNv(_)
+                | Object::IndirectExecutionSet(_)
         ),
         "descriptor" => matches!(
             entry.object,
@@ -1730,12 +1732,20 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             names::sampler_ycbcr_range(conversion.range),
             names::chroma_location(conversion.x_chroma_offset)
         ),
-        Object::IndirectCommandsLayout(layout) => format!(
+        Object::IndirectCommandsLayoutExt(layout) => format!(
             "flags={:#x} stages={} stride={} layout={} tokens={}",
             layout.flags,
             names::shader_stage(layout.shader_stages),
             layout.stride,
             label(capture, layout.pipeline_layout),
+            layout.tokens.len()
+        ),
+        Object::IndirectCommandsLayoutNv(layout) => format!(
+            "nv flags={:#x} bindPoint={} streams={} strides={:?} tokens={}",
+            layout.flags,
+            layout.bind_point,
+            layout.stream_strides.len(),
+            layout.stream_strides,
             layout.tokens.len()
         ),
         Object::IndirectExecutionSet(set) => format!(

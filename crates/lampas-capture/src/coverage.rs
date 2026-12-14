@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+﻿use std::ffi::c_void;
 
 use ash::vk;
 
@@ -330,16 +330,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_execute_generated_commands_nv,
-    "vkCmdExecuteGeneratedCommandsNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        is_preprocessed: vk::Bool32,
-        p_generated_commands_info: *const vk::GeneratedCommandsInfoNV<'static>
-    ]
-);
-forwarded_command!(
     cmd_initialize_graph_scratch_memory_amdx,
     "vkCmdInitializeGraphScratchMemoryAMDX",
     (),
@@ -358,15 +348,6 @@ forwarded_command!(
         command_buffer: vk::CommandBuffer,
         session: vk::OpticalFlowSessionNV,
         p_execute_info: *const vk::OpticalFlowExecuteInfoNV<'static>
-    ]
-);
-forwarded_command!(
-    cmd_preprocess_generated_commands_nv,
-    "vkCmdPreprocessGeneratedCommandsNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_generated_commands_info: *const vk::GeneratedCommandsInfoNV<'static>
     ]
 );
 forwarded_command!(
@@ -431,18 +412,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_write_buffer_marker2amd,
-    "vkCmdWriteBufferMarker2AMD",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        stage: vk::PipelineStageFlags2,
-        dst_buffer: vk::Buffer,
-        dst_offset: vk::DeviceSize,
-        marker: u32
-    ]
-);
-forwarded_command!(
     cmd_write_micromaps_properties_ext,
     "vkCmdWriteMicromapsPropertiesEXT",
     (),
@@ -504,14 +473,10 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdEncodeVideoKHR" => entry(cmd_encode_video_khr as *const ()),
         "vkCmdEndPerTileExecutionQCOM" => entry(cmd_end_per_tile_execution_qcom as *const ()),
         "vkCmdEndVideoCodingKHR" => entry(cmd_end_video_coding_khr as *const ()),
-        "vkCmdExecuteGeneratedCommandsNV" => entry(cmd_execute_generated_commands_nv as *const ()),
         "vkCmdInitializeGraphScratchMemoryAMDX" => {
             entry(cmd_initialize_graph_scratch_memory_amdx as *const ())
         }
         "vkCmdOpticalFlowExecuteNV" => entry(cmd_optical_flow_execute_nv as *const ()),
-        "vkCmdPreprocessGeneratedCommandsNV" => {
-            entry(cmd_preprocess_generated_commands_nv as *const ())
-        }
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
         "vkCmdSetCheckpointNV" => entry(cmd_set_checkpoint_nv as *const ()),
         "vkCmdSetPerformanceMarkerINTEL" => entry(cmd_set_performance_marker_intel as *const ()),
@@ -525,7 +490,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdUpdatePipelineIndirectBufferNV" => {
             entry(cmd_update_pipeline_indirect_buffer_nv as *const ())
         }
-        "vkCmdWriteBufferMarker2AMD" => entry(cmd_write_buffer_marker2amd as *const ()),
         "vkCmdWriteMicromapsPropertiesEXT" => {
             entry(cmd_write_micromaps_properties_ext as *const ())
         }
@@ -706,10 +670,8 @@ mod tests {
         "vkCmdEncodeVideoKHR",
         "vkCmdEndPerTileExecutionQCOM",
         "vkCmdEndVideoCodingKHR",
-        "vkCmdExecuteGeneratedCommandsNV",
         "vkCmdInitializeGraphScratchMemoryAMDX",
         "vkCmdOpticalFlowExecuteNV",
-        "vkCmdPreprocessGeneratedCommandsNV",
         "vkCmdRefreshObjectsKHR",
         "vkCmdSetCheckpointNV",
         "vkCmdSetPerformanceMarkerINTEL",
@@ -717,13 +679,12 @@ mod tests {
         "vkCmdSetPerformanceStreamMarkerINTEL",
         "vkCmdSubpassShadingHUAWEI",
         "vkCmdUpdatePipelineIndirectBufferNV",
-        "vkCmdWriteBufferMarker2AMD",
         "vkCmdWriteMicromapsPropertiesEXT",
     ];
 
     #[test]
     fn trap_returns_forwarders_for_every_typed_command() {
-        assert_eq!(TYPED.len(), 45);
+        assert_eq!(TYPED.len(), 42);
         for name in TYPED {
             assert!(trap(name.as_bytes()).is_some(), "{name}");
         }

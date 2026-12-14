@@ -36,6 +36,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroyIndirectCommandsLayoutEXT" => {
             entry(crate::object::destroy_indirect_commands_layout_ext as *const ())
         }
+        b"vkCreateIndirectCommandsLayoutNV" => {
+            entry(crate::object::create_indirect_commands_layout_nv as *const ())
+        }
+        b"vkDestroyIndirectCommandsLayoutNV" => {
+            entry(crate::object::destroy_indirect_commands_layout_nv as *const ())
+        }
         b"vkCreateIndirectExecutionSetEXT" => {
             entry(crate::object::create_indirect_execution_set_ext as *const ())
         }
@@ -414,6 +420,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdExecuteGeneratedCommandsEXT" => {
             entry(crate::command::execute_generated_commands_ext as *const ())
         }
+        b"vkCmdPreprocessGeneratedCommandsNV" => {
+            entry(crate::command::preprocess_generated_commands_nv as *const ())
+        }
+        b"vkCmdExecuteGeneratedCommandsNV" => {
+            entry(crate::command::execute_generated_commands_nv as *const ())
+        }
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),
         b"vkDestroyCommandPool" => entry(crate::object::destroy_command_pool as *const ()),
         b"vkCreateQueryPool" => entry(crate::object::create_query_pool as *const ()),
@@ -475,6 +487,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDrawMultiEXT" => entry(crate::command::draw_multi as *const ()),
         b"vkCmdDrawMultiIndexedEXT" => entry(crate::command::draw_multi_indexed as *const ()),
         b"vkCmdWriteBufferMarkerAMD" => entry(crate::command::write_buffer_marker as *const ()),
+        b"vkCmdWriteBufferMarker2AMD" => entry(crate::command::write_buffer_marker2 as *const ()),
         b"vkCmdSetPolygonModeEXT" => entry(crate::command::set_polygon_mode as *const ()),
         b"vkCmdSetRasterizationSamplesEXT" => {
             entry(crate::command::set_rasterization_samples as *const ())

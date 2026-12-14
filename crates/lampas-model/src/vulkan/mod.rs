@@ -33,8 +33,10 @@ pub use host::{
     ImageCopyRegion, ImageWrite, LayoutTransition as HostLayoutTransition, ResourceDescriptor,
 };
 pub use indirect::{
-    GeneratedAction, GeneratedCommandsInfo, IndirectCommandsLayout, IndirectCommandsToken,
-    IndirectExecutionSet, IndirectTokenData,
+    ExtGeneratedCommandsInfo, ExtIndirectCommandsLayout, ExtIndirectCommandsToken,
+    ExtIndirectTokenData, GeneratedAction, GeneratedCommandsInfo, IndirectExecutionSet,
+    NvGeneratedCommandsInfo, NvIndirectCommandsLayout, NvIndirectCommandsToken,
+    NvPushConstantToken,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,

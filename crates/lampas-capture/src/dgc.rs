@@ -2,12 +2,18 @@ use std::ffi::c_void;
 
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::vulkan::indirect::{
-    EXECUTION_SET_PIPELINES, EXECUTION_SET_SHADERS, IndirectCommandsLayout,
-    IndirectCommandsLayoutCreateInfo, IndirectCommandsToken, IndirectExecutionSet,
-    IndirectExecutionSetCreateInfo, IndirectTokenData, STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
-    STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+    EXECUTION_SET_PIPELINES, EXECUTION_SET_SHADERS, ExtGeneratedCommandsInfo,
+    ExtIndirectCommandsLayout, ExtIndirectCommandsToken, ExtIndirectTokenData,
+    GeneratedCommandsInfo, GeneratedCommandsInfoNv, GeneratedCommandsShaderInfo,
+    IndirectCommandsLayoutCreateInfo, IndirectCommandsLayoutCreateInfoNv, IndirectExecutionSet,
+    IndirectExecutionSetCreateInfo, NvGeneratedCommandsInfo, NvIndirectCommandsLayout,
+    NvIndirectCommandsToken, NvPushConstantToken, STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+    STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_NV, STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+    STRUCTURE_TYPE_GENERATED_COMMANDS_SHADER_INFO_EXT,
     STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+    STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_NV,
     STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+    STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_NV,
     STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT,
     STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT,
     STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_SHADER_INFO_EXT,
@@ -16,11 +22,13 @@ use lampas_model::vulkan::indirect::{
     STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT, TOKEN_DISPATCH, TOKEN_DRAW,
     TOKEN_DRAW_COUNT, TOKEN_DRAW_INDEXED, TOKEN_DRAW_INDEXED_COUNT, TOKEN_DRAW_MESH_TASKS,
     TOKEN_DRAW_MESH_TASKS_COUNT, TOKEN_DRAW_MESH_TASKS_COUNT_NV, TOKEN_DRAW_MESH_TASKS_NV,
-    TOKEN_EXECUTION_SET, TOKEN_INDEX_BUFFER, TOKEN_PUSH_CONSTANT, TOKEN_SEQUENCE_INDEX,
-    TOKEN_TRACE_RAYS2, TOKEN_VERTEX_BUFFER, WriteIndirectExecutionSetPipeline,
-    WriteIndirectExecutionSetShader,
+    TOKEN_EXECUTION_SET, TOKEN_INDEX_BUFFER, TOKEN_NV_DISPATCH, TOKEN_NV_DRAW,
+    TOKEN_NV_DRAW_INDEXED, TOKEN_NV_DRAW_MESH_TASKS, TOKEN_NV_DRAW_TASKS, TOKEN_NV_INDEX_BUFFER,
+    TOKEN_NV_PIPELINE, TOKEN_NV_PUSH_CONSTANT, TOKEN_NV_SHADER_GROUP, TOKEN_NV_STATE_FLAGS,
+    TOKEN_NV_VERTEX_BUFFER, TOKEN_PUSH_CONSTANT, TOKEN_SEQUENCE_INDEX, TOKEN_TRACE_RAYS2,
+    TOKEN_VERTEX_BUFFER, WriteIndirectExecutionSetPipeline, WriteIndirectExecutionSetShader,
 };
-use lampas_model::vulkan::{BufferSlice, GeneratedCommandsInfo, Object, PushConstantRange};
+use lampas_model::vulkan::{BufferSlice, Object, PushConstantRange};
 
 use crate::state;
 
@@ -118,14 +126,14 @@ pub fn layout_create_info(info: &IndirectCommandsLayoutCreateInfo) -> Option<Obj
         let data = match kind {
             TOKEN_EXECUTION_SET => {
                 let data = unsafe { token.data.execution_set.as_ref() }?;
-                IndirectTokenData::ExecutionSet {
+                ExtIndirectTokenData::ExecutionSet {
                     set_type: data.set_type as u32,
                     stages: data.shader_stages,
                 }
             }
             TOKEN_PUSH_CONSTANT | TOKEN_SEQUENCE_INDEX => {
                 let data = unsafe { token.data.push_constant.as_ref() }?;
-                IndirectTokenData::PushConstant {
+                ExtIndirectTokenData::PushConstant {
                     stages: data.stages,
                     offset: data.offset,
                     size: data.size,
@@ -133,13 +141,13 @@ pub fn layout_create_info(info: &IndirectCommandsLayoutCreateInfo) -> Option<Obj
             }
             TOKEN_VERTEX_BUFFER => {
                 let data = unsafe { token.data.vertex_buffer.as_ref() }?;
-                IndirectTokenData::VertexBuffer {
+                ExtIndirectTokenData::VertexBuffer {
                     binding: data.binding,
                 }
             }
             TOKEN_INDEX_BUFFER => {
                 let data = unsafe { token.data.index_buffer.as_ref() }?;
-                IndirectTokenData::IndexBuffer { mode: data.mode }
+                ExtIndirectTokenData::IndexBuffer { mode: data.mode }
             }
             TOKEN_DRAW
             | TOKEN_DRAW_INDEXED
@@ -150,7 +158,7 @@ pub fn layout_create_info(info: &IndirectCommandsLayoutCreateInfo) -> Option<Obj
             | TOKEN_DRAW_MESH_TASKS_NV
             | TOKEN_DRAW_MESH_TASKS_COUNT
             | TOKEN_DRAW_MESH_TASKS_COUNT_NV
-            | TOKEN_TRACE_RAYS2 => IndirectTokenData::None,
+            | TOKEN_TRACE_RAYS2 => ExtIndirectTokenData::None,
             other => {
                 state::blocker_now(format!(
                     "an indirect commands layout used token type {other}, which lampas does not model"
@@ -158,19 +166,21 @@ pub fn layout_create_info(info: &IndirectCommandsLayoutCreateInfo) -> Option<Obj
                 return None;
             }
         };
-        tokens.push(IndirectCommandsToken {
+        tokens.push(ExtIndirectCommandsToken {
             kind,
             offset: token.offset,
             data,
         });
     }
-    Some(Object::IndirectCommandsLayout(IndirectCommandsLayout {
-        flags: info.flags,
-        shader_stages: info.shader_stages,
-        stride: info.indirect_stride,
-        pipeline_layout,
-        tokens,
-    }))
+    Some(Object::IndirectCommandsLayoutExt(
+        ExtIndirectCommandsLayout {
+            flags: info.flags,
+            shader_stages: info.shader_stages,
+            stride: info.indirect_stride,
+            pipeline_layout,
+            tokens,
+        },
+    ))
 }
 
 pub fn execution_set_create_info(info: &IndirectExecutionSetCreateInfo) -> Option<Object> {
@@ -425,6 +435,7 @@ pub fn generated_commands_info(
         ));
         return None;
     }
+    let mut shaders = Vec::new();
     let mut node = info.p_next;
     while !node.is_null() {
         #[repr(C)]
@@ -435,6 +446,37 @@ pub fn generated_commands_info(
         let header = unsafe { &*node.cast::<Header>() };
         match header.s_type {
             STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT => {}
+            STRUCTURE_TYPE_GENERATED_COMMANDS_SHADER_INFO_EXT => {
+                let shader_info = unsafe { &*node.cast::<GeneratedCommandsShaderInfo>() };
+                if shader_info.shader_count != 0 && shader_info.p_shaders.is_null() {
+                    state::blocker_now(
+                        "vkCmdExecuteGeneratedCommandsEXT carried shader info without its shader array"
+                            .to_owned(),
+                    );
+                    return None;
+                }
+                let handles = if shader_info.p_shaders.is_null() {
+                    &[][..]
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            shader_info.p_shaders,
+                            shader_info.shader_count as usize,
+                        )
+                    }
+                };
+                for handle in handles {
+                    let id = object_id(ObjectKind::ShaderObject, *handle);
+                    if id.is_none() {
+                        state::blocker_now(
+                            "vkCmdExecuteGeneratedCommandsEXT used a shader object the capture never created"
+                                .to_owned(),
+                        );
+                        return None;
+                    }
+                    shaders.push(id);
+                }
+            }
             other => {
                 state::blocker_now(format!(
                     "vkCmdExecuteGeneratedCommandsEXT carried pNext structure type {other}, which lampas does not model"
@@ -444,7 +486,7 @@ pub fn generated_commands_info(
         }
         node = header.p_next;
     }
-    let layout = object_id(ObjectKind::IndirectCommandsLayout, info.layout);
+    let layout = object_id(ObjectKind::IndirectCommandsLayoutExt, info.layout);
     if layout.is_none() {
         state::blocker_now(
             "vkCmdExecuteGeneratedCommandsEXT used an indirect commands layout the capture never created"
@@ -483,7 +525,7 @@ pub fn generated_commands_info(
         }
         Some(slice)
     };
-    Some(GeneratedCommandsInfo {
+    Some(GeneratedCommandsInfo::Ext(ExtGeneratedCommandsInfo {
         shader_stages: info.shader_stages,
         execution_set,
         layout,
@@ -494,8 +536,318 @@ pub fn generated_commands_info(
         max_sequence_count: info.max_sequence_count,
         sequence_count,
         max_draw_count: info.max_draw_count,
+        shaders,
         is_preprocessed,
-    })
+    }))
+}
+
+pub fn nv_layout_create_info(info: &IndirectCommandsLayoutCreateInfoNv) -> Option<Object> {
+    if info.s_type != STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_NV {
+        state::blocker_now(format!(
+            "vkCreateIndirectCommandsLayoutNV carried structure type {}, which lampas does not model",
+            info.s_type
+        ));
+        return None;
+    }
+    if !info.p_next.is_null() {
+        state::blocker_now(
+            "vkCreateIndirectCommandsLayoutNV carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+        return None;
+    }
+    if !matches!(info.pipeline_bind_point, 0 | 1) {
+        state::blocker_now(format!(
+            "vkCreateIndirectCommandsLayoutNV used pipeline bind point {}, which lampas does not model",
+            info.pipeline_bind_point
+        ));
+        return None;
+    }
+    if info.pipeline_bind_point == 1 {
+        state::blocker_now(
+            "vkCreateIndirectCommandsLayoutNV created a compute layout, whose indirect pipeline metadata replay cannot rebuild"
+                .to_owned(),
+        );
+        return None;
+    }
+    if info.p_tokens.is_null() && info.token_count != 0 {
+        state::blocker_now(
+            "vkCreateIndirectCommandsLayoutNV omitted its token list, so the layout cannot be replayed"
+                .to_owned(),
+        );
+        return None;
+    }
+    if info.p_stream_strides.is_null() && info.stream_count != 0 {
+        state::blocker_now(
+            "vkCreateIndirectCommandsLayoutNV omitted its stream strides, so the layout cannot be replayed"
+                .to_owned(),
+        );
+        return None;
+    }
+    let strides = if info.p_stream_strides.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_stream_strides, info.stream_count as usize) }
+    };
+    if strides.contains(&0) {
+        state::blocker_now(
+            "vkCreateIndirectCommandsLayoutNV used a zero stream stride, so the layout cannot be replayed"
+                .to_owned(),
+        );
+        return None;
+    }
+    let raw = if info.p_tokens.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_tokens, info.token_count as usize) }
+    };
+    let mut tokens = Vec::with_capacity(raw.len());
+    for token in raw {
+        if token.s_type != STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_NV {
+            state::blocker_now(format!(
+                "an indirect commands layout token carried structure type {}, which lampas does not model",
+                token.s_type
+            ));
+            return None;
+        }
+        if !token.p_next.is_null() {
+            state::blocker_now(
+                "an indirect commands layout token carried pNext structures, which lampas does not model"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let kind = u32::try_from(token.token_type).ok()?;
+        if token.stream as usize >= strides.len() {
+            state::blocker_now(format!(
+                "an indirect commands layout token used stream {}, past its {} declared streams",
+                token.stream,
+                strides.len()
+            ));
+            return None;
+        }
+        let push_constant = if kind == TOKEN_NV_PUSH_CONSTANT {
+            let layout = object_id(
+                ObjectKind::PipelineLayout,
+                token.pushconstant_pipeline_layout,
+            );
+            if layout.is_none() {
+                state::blocker_now(
+                    "an indirect commands layout push constant token used a pipeline layout the capture never created"
+                        .to_owned(),
+                );
+                return None;
+            }
+            Some(NvPushConstantToken {
+                pipeline_layout: layout,
+                stages: token.pushconstant_shader_stage_flags,
+                offset: token.pushconstant_offset,
+                size: token.pushconstant_size,
+            })
+        } else {
+            None
+        };
+        let index_types = if token.index_type_count == 0 {
+            Vec::new()
+        } else {
+            if token.p_index_types.is_null() || token.p_index_type_values.is_null() {
+                state::blocker_now(
+                    "an indirect commands layout index buffer token omitted its index type mapping"
+                        .to_owned(),
+                );
+                return None;
+            }
+            unsafe {
+                std::slice::from_raw_parts(token.p_index_types, token.index_type_count as usize)
+                    .iter()
+                    .map(|value| *value as u32)
+                    .collect()
+            }
+        };
+        let index_type_values = if token.index_type_count == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    token.p_index_type_values,
+                    token.index_type_count as usize,
+                )
+                .to_vec()
+            }
+        };
+        match kind {
+            TOKEN_NV_SHADER_GROUP => {
+                state::blocker_now(
+                    "an indirect commands layout used the shader group token, whose pipeline shader groups lampas does not model"
+                        .to_owned(),
+                );
+                return None;
+            }
+            TOKEN_NV_PIPELINE | TOKEN_NV_DISPATCH => {
+                state::blocker_now(
+                    "an indirect commands layout used a compute pipeline token, whose indirect pipeline metadata replay cannot rebuild"
+                        .to_owned(),
+                );
+                return None;
+            }
+            TOKEN_NV_STATE_FLAGS
+            | TOKEN_NV_INDEX_BUFFER
+            | TOKEN_NV_VERTEX_BUFFER
+            | TOKEN_NV_PUSH_CONSTANT
+            | TOKEN_NV_DRAW_INDEXED
+            | TOKEN_NV_DRAW
+            | TOKEN_NV_DRAW_TASKS
+            | TOKEN_NV_DRAW_MESH_TASKS => {}
+            other => {
+                state::blocker_now(format!(
+                    "an indirect commands layout used token type {other}, which lampas does not model"
+                ));
+                return None;
+            }
+        }
+        tokens.push(NvIndirectCommandsToken {
+            kind,
+            stream: token.stream,
+            offset: token.offset,
+            vertex_binding_unit: token.vertex_binding_unit,
+            vertex_dynamic_stride: token.vertex_dynamic_stride != 0,
+            push_constant,
+            indirect_state_flags: token.indirect_state_flags,
+            index_types,
+            index_type_values,
+        });
+    }
+    Some(Object::IndirectCommandsLayoutNv(NvIndirectCommandsLayout {
+        flags: info.flags,
+        bind_point: info.pipeline_bind_point as u32,
+        stream_strides: strides.to_vec(),
+        tokens,
+    }))
+}
+
+pub fn nv_generated_commands_info(
+    info: &GeneratedCommandsInfoNv,
+    is_preprocessed: bool,
+) -> Option<GeneratedCommandsInfo> {
+    if info.s_type != STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_NV {
+        state::blocker_now(format!(
+            "vkCmdExecuteGeneratedCommandsNV carried structure type {}, which lampas does not model",
+            info.s_type
+        ));
+        return None;
+    }
+    if !info.p_next.is_null() {
+        state::blocker_now(
+            "vkCmdExecuteGeneratedCommandsNV carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+        return None;
+    }
+    if info.pipeline_bind_point != 0 {
+        state::blocker_now(
+            "vkCmdExecuteGeneratedCommandsNV executed a compute layout, whose indirect pipeline metadata replay cannot rebuild"
+                .to_owned(),
+        );
+        return None;
+    }
+    let layout = object_id(
+        ObjectKind::IndirectCommandsLayoutNv,
+        info.indirect_commands_layout,
+    );
+    if layout.is_none() {
+        state::blocker_now(
+            "vkCmdExecuteGeneratedCommandsNV used an indirect commands layout the capture never created"
+                .to_owned(),
+        );
+        return None;
+    }
+    let pipeline = if info.pipeline == 0 {
+        ObjectId::NONE
+    } else {
+        let id = pipeline_id(info.pipeline);
+        if id.is_none() {
+            state::blocker_now(
+                "vkCmdExecuteGeneratedCommandsNV used a pipeline the capture never created"
+                    .to_owned(),
+            );
+            return None;
+        }
+        id
+    };
+    let streams = if info.p_streams.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_streams, info.stream_count as usize) }
+    };
+    let mut stream_slices = Vec::with_capacity(streams.len());
+    for stream in streams {
+        let id = object_id(ObjectKind::Buffer, stream.buffer);
+        if id.is_none() {
+            state::blocker_now(
+                "vkCmdExecuteGeneratedCommandsNV used a stream buffer the capture never created"
+                    .to_owned(),
+            );
+            return None;
+        }
+        stream_slices.push(BufferSlice {
+            buffer: id,
+            offset: stream.offset,
+        });
+    }
+    let preprocess = if info.preprocess_buffer == 0 {
+        BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        }
+    } else {
+        let id = object_id(ObjectKind::Buffer, info.preprocess_buffer);
+        if id.is_none() {
+            state::blocker_now(
+                "vkCmdExecuteGeneratedCommandsNV used a preprocess buffer the capture never created"
+                    .to_owned(),
+            );
+            return None;
+        }
+        BufferSlice {
+            buffer: id,
+            offset: info.preprocess_offset,
+        }
+    };
+    let optional = |buffer: u64, offset: u64, subject: &str| -> Option<Option<BufferSlice>> {
+        if buffer == 0 {
+            return Some(None);
+        }
+        let id = object_id(ObjectKind::Buffer, buffer);
+        if id.is_none() {
+            state::blocker_now(format!(
+                "vkCmdExecuteGeneratedCommandsNV used a {subject} buffer the capture never created"
+            ));
+            return None;
+        }
+        Some(Some(BufferSlice { buffer: id, offset }))
+    };
+    let count_buffer = optional(
+        info.sequences_count_buffer,
+        info.sequences_count_offset,
+        "sequence count",
+    )?;
+    let index_buffer = optional(
+        info.sequences_index_buffer,
+        info.sequences_index_offset,
+        "sequence index",
+    )?;
+    Some(GeneratedCommandsInfo::Nv(NvGeneratedCommandsInfo {
+        bind_point: info.pipeline_bind_point as u32,
+        pipeline,
+        layout,
+        streams: stream_slices,
+        sequences_count: info.sequences_count,
+        preprocess,
+        preprocess_size: info.preprocess_size,
+        count_buffer,
+        index_buffer,
+        is_preprocessed,
+    }))
 }
 
 pub type FnCreateLayout = unsafe extern "system" fn(
@@ -526,3 +878,15 @@ pub type FnCmdExecute = unsafe extern "system" fn(
     u32,
     *const lampas_model::vulkan::indirect::GeneratedCommandsInfoExt,
 );
+
+pub type FnCreateLayoutNv = unsafe extern "system" fn(
+    u64,
+    *const IndirectCommandsLayoutCreateInfoNv,
+    *const c_void,
+    *mut u64,
+) -> i32;
+pub type FnDestroyLayoutNv = unsafe extern "system" fn(u64, u64, *const c_void);
+pub type FnCmdPreprocessNv =
+    unsafe extern "system" fn(ash::vk::CommandBuffer, *const GeneratedCommandsInfoNv);
+pub type FnCmdExecuteNv =
+    unsafe extern "system" fn(ash::vk::CommandBuffer, u32, *const GeneratedCommandsInfoNv);

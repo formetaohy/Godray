@@ -80,7 +80,8 @@ pub enum ObjectKind {
     Micromap,
     RayTracingPipeline,
     ShaderObject,
-    IndirectCommandsLayout,
+    IndirectCommandsLayoutExt,
+    IndirectCommandsLayoutNv,
     IndirectExecutionSet,
 }
 
@@ -113,7 +114,8 @@ impl ObjectKind {
             Self::Micromap => "micromap",
             Self::RayTracingPipeline => "ray tracing pipeline",
             Self::ShaderObject => "shader object",
-            Self::IndirectCommandsLayout => "indirect commands layout",
+            Self::IndirectCommandsLayoutExt => "indirect commands layout",
+            Self::IndirectCommandsLayoutNv => "NV indirect commands layout",
             Self::IndirectExecutionSet => "indirect execution set",
         }
     }
