@@ -3598,6 +3598,158 @@ pub unsafe extern "system" fn get_acceleration_structure_device_address(
     address
 }
 
+pub unsafe extern "system" fn create_micromap(
+    device: vk::Device,
+    create_info: *const vk::MicromapCreateInfoEXT<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    micromap: *mut vk::MicromapEXT,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_micromap, "vkCreateMicromapEXT") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, micromap) };
+    if result != vk::Result::SUCCESS || micromap.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let created = unsafe { *micromap };
+    let object = Object::Micromap(translate::micromap(unsafe { &*create_info }));
+    state::register_object_shared(
+        device,
+        ObjectKind::Micromap,
+        handle_of(created),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_micromap(
+    device: vk::Device,
+    micromap: vk::MicromapEXT,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(next.destroy_micromap, "vkDestroyMicromapEXT") else {
+        return;
+    };
+    unsafe { destroy(device, micromap, allocator) };
+    state::destroy_object_shared(ObjectKind::Micromap, handle_of(micromap));
+}
+
+pub unsafe extern "system" fn build_micromaps(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    info_count: u32,
+    infos: *const vk::MicromapBuildInfoEXT<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(build) = state::next_function(next.build_micromaps, "vkBuildMicromapsEXT") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { build(device, deferred_operation, info_count, infos) };
+    if state::tables().capturing() {
+        state::blocker_now(
+            "vkBuildMicromapsEXT built micromaps outside a command buffer from host addresses, which lampas cannot relocate during replay"
+                .to_owned(),
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn copy_micromap(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    info: *const vk::CopyMicromapInfoEXT<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(copy) = state::next_function(next.copy_micromap, "vkCopyMicromapEXT") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { copy(device, deferred_operation, info) };
+    if !state::tables().capturing() {
+        return result;
+    }
+    if !deferred_operation.is_null() {
+        state::blocker_now(
+            "vkCopyMicromapEXT used a deferred operation, which lampas cannot replay".to_owned(),
+        );
+        return result;
+    }
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return result;
+    };
+    if info.mode == vk::CopyMicromapModeEXT::CLONE || info.mode == vk::CopyMicromapModeEXT::COMPACT
+    {
+        let source = state::object_id_of(ObjectKind::Micromap, handle_of(info.src));
+        let destination = state::object_id_of(ObjectKind::Micromap, handle_of(info.dst));
+        state::note_micromap_clone(source, destination);
+        return result;
+    }
+    state::blocker_now(
+        "vkCopyMicromapEXT serialized or deserialized a micromap outside a command buffer, which lampas cannot replay"
+            .to_owned(),
+    );
+    result
+}
+
+pub unsafe extern "system" fn copy_micromap_to_memory(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    info: *const vk::CopyMicromapToMemoryInfoEXT<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(copy) =
+        state::next_function(next.copy_micromap_to_memory, "vkCopyMicromapToMemoryEXT")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { copy(device, deferred_operation, info) };
+    if state::tables().capturing() {
+        state::blocker_now(
+            "vkCopyMicromapToMemoryEXT serialized a micromap outside a command buffer, which lampas cannot replay"
+                .to_owned(),
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn copy_memory_to_micromap(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    info: *const vk::CopyMemoryToMicromapInfoEXT<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(copy) =
+        state::next_function(next.copy_memory_to_micromap, "vkCopyMemoryToMicromapEXT")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { copy(device, deferred_operation, info) };
+    if state::tables().capturing() {
+        state::blocker_now(
+            "vkCopyMemoryToMicromapEXT deserialized a micromap outside a command buffer, which lampas cannot replay"
+                .to_owned(),
+        );
+    }
+    result
+}
+
 pub unsafe extern "system" fn get_buffer_device_address(
     device: vk::Device,
     info: *const vk::BufferDeviceAddressInfo<'_>,

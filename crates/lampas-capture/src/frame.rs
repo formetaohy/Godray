@@ -481,6 +481,7 @@ impl Layer {
                 }
             }
             crate::state::acceleration_inputs(&mut targets);
+            crate::state::micromap_inputs(&mut targets);
             targets
         });
         self.scan_watches();
@@ -938,6 +939,7 @@ impl Layer {
         targets.extend(self.host_written.iter().copied());
         targets.extend(Self::bda_targets());
         crate::state::acceleration_inputs(&mut targets);
+        crate::state::micromap_inputs(&mut targets);
         if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
             targets.insert(presented);
         }
@@ -1533,6 +1535,30 @@ impl Layer {
         self.release_capture_state();
     }
 
+    fn record_micromap_prestate(&mut self) {
+        let builds_table: BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>> =
+            tables().micromap_builds_read().clone();
+        let mut micromaps: Vec<ObjectId> = builds_table
+            .keys()
+            .copied()
+            .filter(|micromap| tables().pending_read().contains_key(micromap))
+            .collect();
+        micromaps.sort();
+        for micromap in micromaps {
+            let Some(first) = builds_table.get(&micromap).and_then(|chain| chain.first()) else {
+                continue;
+            };
+            if first.mode != vk::BuildMicromapModeEXT::BUILD.as_raw() as u32 {
+                self.blocker(format!(
+                    "micromap #{micromap} was only ever updated before the captured frame and the capture holds no build to reconstruct it from"
+                ));
+                continue;
+            }
+            let builds = builds_table.get(&micromap).cloned().unwrap_or_default();
+            self.record(Record::MicromapBuilds { micromap, builds });
+        }
+    }
+
     fn record_acceleration_prestate(&mut self) {
         let builds_table: BTreeMap<
             ObjectId,
@@ -1770,6 +1796,7 @@ impl Layer {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
         self.drain_warnings();
+        self.record_micromap_prestate();
         self.record_acceleration_prestate();
         self.flush_objects();
         let layouts: Vec<ImageLayout> = tables()
@@ -1904,11 +1931,22 @@ pub(crate) fn collect_geometry_resources(
             vertex,
             index,
             transform,
+            micromap,
             ..
         } => {
             for slice in [Some(*vertex), *index, *transform].into_iter().flatten() {
                 if !slice.buffer.is_none() {
                     used.push(slice.buffer);
+                }
+            }
+            if let Some(micromap) = micromap {
+                if !micromap.micromap.is_none() {
+                    used.push(micromap.micromap);
+                }
+                if let Some(index) = micromap.index_buffer
+                    && !index.buffer.is_none()
+                {
+                    used.push(index.buffer);
                 }
             }
         }

@@ -81,6 +81,7 @@ impl FrameScan {
                         }
                         events.push(BuildEvent::Build(builds.clone()));
                     }
+                    Command::BuildMicromaps { .. } => {}
                     Command::Barrier {
                         memory_barriers,
                         buffer_barriers,
@@ -155,10 +156,13 @@ impl FrameScan {
 
 fn needs_scan(capture: &Capture) -> bool {
     !capture.acceleration_builds.is_empty()
+        || !capture.micromap_builds.is_empty()
         || capture.objects.iter().any(|entry| {
             matches!(
                 &entry.object,
-                Object::AccelerationStructure(_) | Object::RayTracingPipeline(_)
+                Object::AccelerationStructure(_)
+                    | Object::RayTracingPipeline(_)
+                    | Object::Micromap(_)
             )
         })
 }

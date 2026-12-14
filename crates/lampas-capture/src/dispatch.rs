@@ -341,6 +341,39 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdCopyMemoryToAccelerationStructureKHR" => {
             entry(crate::command::copy_memory_to_acceleration_structure as *const ())
         }
+        b"vkCreateMicromapEXT" | b"vkCreateMicromapKHR" => {
+            entry(crate::object::create_micromap as *const ())
+        }
+        b"vkDestroyMicromapEXT" | b"vkDestroyMicromapKHR" => {
+            entry(crate::object::destroy_micromap as *const ())
+        }
+        b"vkBuildMicromapsEXT" | b"vkBuildMicromapsKHR" => {
+            entry(crate::object::build_micromaps as *const ())
+        }
+        b"vkCopyMicromapEXT" | b"vkCopyMicromapKHR" => {
+            entry(crate::object::copy_micromap as *const ())
+        }
+        b"vkCopyMicromapToMemoryEXT" | b"vkCopyMicromapToMemoryKHR" => {
+            entry(crate::object::copy_micromap_to_memory as *const ())
+        }
+        b"vkCopyMemoryToMicromapEXT" | b"vkCopyMemoryToMicromapKHR" => {
+            entry(crate::object::copy_memory_to_micromap as *const ())
+        }
+        b"vkCmdBuildMicromapsEXT" | b"vkCmdBuildMicromapsKHR" => {
+            entry(crate::command::build_micromaps as *const ())
+        }
+        b"vkCmdCopyMicromapEXT" | b"vkCmdCopyMicromapKHR" => {
+            entry(crate::command::copy_micromap as *const ())
+        }
+        b"vkCmdCopyMicromapToMemoryEXT" | b"vkCmdCopyMicromapToMemoryKHR" => {
+            entry(crate::command::copy_micromap_to_memory as *const ())
+        }
+        b"vkCmdCopyMemoryToMicromapEXT" | b"vkCmdCopyMemoryToMicromapKHR" => {
+            entry(crate::command::copy_memory_to_micromap as *const ())
+        }
+        b"vkCmdWriteMicromapsPropertiesEXT" | b"vkCmdWriteMicromapsPropertiesKHR" => {
+            entry(crate::command::write_micromaps_properties as *const ())
+        }
         b"vkCmdTraceRaysIndirectKHR" => entry(crate::command::trace_rays_indirect as *const ()),
         b"vkCmdTraceRaysIndirect2KHR" => entry(crate::command::trace_rays_indirect2 as *const ()),
         b"vkCmdTraceRaysKHR" => entry(crate::command::trace_rays as *const ()),

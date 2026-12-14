@@ -9,6 +9,7 @@ pub mod descriptor;
 pub mod draw;
 pub mod dynamic;
 pub mod marker;
+pub mod micromap;
 pub mod render;
 pub mod rt;
 pub mod sync;
@@ -304,11 +305,22 @@ pub fn note_geometry_resources(
             vertex,
             index,
             transform,
+            micromap,
             ..
         } => {
             for slice in [Some(*vertex), *index, *transform].into_iter().flatten() {
                 if !slice.buffer.is_none() {
                     state.use_resource(slice.buffer);
+                }
+            }
+            if let Some(micromap) = micromap {
+                if !micromap.micromap.is_none() {
+                    state.use_resource(micromap.micromap);
+                }
+                if let Some(index) = micromap.index_buffer
+                    && !index.buffer.is_none()
+                {
+                    state.use_resource(index.buffer);
                 }
             }
         }

@@ -389,6 +389,7 @@ fn triangles_geometry_contributes_no_dependencies() {
             index: None,
             index_type: 0,
             transform: None,
+            micromap: None,
         }],
         ranges: BuildRanges::Direct(vec![BuildRange {
             primitive_count: 1,

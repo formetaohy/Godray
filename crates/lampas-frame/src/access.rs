@@ -23,6 +23,7 @@ pub mod stage {
     pub const FRAGMENT_SHADING_RATE_ATTACHMENT: u64 = 1 << 22;
     pub const TRANSFORM_FEEDBACK: u64 = 1 << 24;
     pub const ACCELERATION_STRUCTURE_BUILD: u64 = 1 << 25;
+    pub const MICROMAP_BUILD: u64 = 1 << 30;
     pub const ACCELERATION_STRUCTURE_COPY: u64 = 1 << 28;
     pub const COPY: u64 = 1 << 32;
     pub const RESOLVE: u64 = 1 << 33;
@@ -84,6 +85,7 @@ pub mod stage {
         | TRANSFER
         | TRANSFER_OPS
         | ACCELERATION_STRUCTURE_BUILD
+        | MICROMAP_BUILD
         | RAY_TRACING_SHADER;
 }
 
@@ -115,6 +117,8 @@ pub mod bits {
     pub const SHADER_STORAGE_WRITE: u64 = 1 << 34;
     pub const ACCELERATION_STRUCTURE_READ: u64 = 1 << 41;
     pub const ACCELERATION_STRUCTURE_WRITE: u64 = 1 << 42;
+    pub const MICROMAP_READ: u64 = 1 << 44;
+    pub const MICROMAP_WRITE: u64 = 1 << 45;
 
     pub const SHADER_READS: u64 = SHADER_SAMPLED_READ | SHADER_STORAGE_READ;
     pub const SHADER_WRITES: u64 = SHADER_STORAGE_WRITE;
@@ -131,6 +135,7 @@ pub mod bits {
         | DEPTH_STENCIL_ATTACHMENT_READ
         | TRANSFER_READS
         | ACCELERATION_STRUCTURE_READ
+        | MICROMAP_READ
         | FRAGMENT_SHADING_RATE_ATTACHMENT_READ;
     pub const DEVICE_WRITES: u64 = SHADER_WRITES
         | TRANSFORM_FEEDBACK_WRITE
@@ -138,7 +143,8 @@ pub mod bits {
         | COLOR_ATTACHMENT_WRITE
         | DEPTH_STENCIL_ATTACHMENT_WRITE
         | TRANSFER_WRITES
-        | ACCELERATION_STRUCTURE_WRITE;
+        | ACCELERATION_STRUCTURE_WRITE
+        | MICROMAP_WRITE;
     pub const ATTACHMENT_ACCESSES: u64 = INPUT_ATTACHMENT_READ
         | COLOR_ATTACHMENT_READ
         | COLOR_ATTACHMENT_WRITE
@@ -385,6 +391,20 @@ pub const AS_COPY_DETAIL: AccessDetail = AccessDetail::of(
     stage::ACCELERATION_STRUCTURE_COPY,
     bits::ACCELERATION_STRUCTURE_READ,
     bits::ACCELERATION_STRUCTURE_WRITE,
+);
+pub const MICROMAP_BUILD_READ_DETAIL: AccessDetail =
+    AccessDetail::of(stage::MICROMAP_BUILD, bits::MICROMAP_READ, bits::NONE);
+pub const AS_BUILD_MICROMAP_READ_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_BUILD,
+    bits::MICROMAP_READ,
+    bits::NONE,
+);
+pub const MICROMAP_BUILD_WRITE_DETAIL: AccessDetail =
+    AccessDetail::of(stage::MICROMAP_BUILD, bits::NONE, bits::MICROMAP_WRITE);
+pub const MICROMAP_COPY_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_COPY,
+    bits::MICROMAP_READ,
+    bits::MICROMAP_WRITE,
 );
 pub const RAY_TRACING_READ_DETAIL: AccessDetail =
     AccessDetail::of(stage::RAY_TRACING_SHADER, bits::SHADER_READ, bits::NONE);

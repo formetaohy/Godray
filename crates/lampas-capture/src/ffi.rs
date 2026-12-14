@@ -1731,6 +1731,17 @@ pub struct DeviceNext {
     pub copy_acceleration_structure: Option<FnCopyAccelerationStructure>,
     pub copy_acceleration_structure_to_memory: Option<FnCopyAccelerationStructureToMemory>,
     pub copy_memory_to_acceleration_structure: Option<FnCopyMemoryToAccelerationStructure>,
+    pub create_micromap: Option<vk::PFN_vkCreateMicromapEXT>,
+    pub destroy_micromap: Option<vk::PFN_vkDestroyMicromapEXT>,
+    pub cmd_build_micromaps: Option<vk::PFN_vkCmdBuildMicromapsEXT>,
+    pub cmd_copy_micromap: Option<vk::PFN_vkCmdCopyMicromapEXT>,
+    pub cmd_copy_micromap_to_memory: Option<vk::PFN_vkCmdCopyMicromapToMemoryEXT>,
+    pub cmd_copy_memory_to_micromap: Option<vk::PFN_vkCmdCopyMemoryToMicromapEXT>,
+    pub cmd_write_micromaps_properties: Option<vk::PFN_vkCmdWriteMicromapsPropertiesEXT>,
+    pub copy_micromap: Option<vk::PFN_vkCopyMicromapEXT>,
+    pub copy_micromap_to_memory: Option<vk::PFN_vkCopyMicromapToMemoryEXT>,
+    pub copy_memory_to_micromap: Option<vk::PFN_vkCopyMemoryToMicromapEXT>,
+    pub build_micromaps: Option<vk::PFN_vkBuildMicromapsEXT>,
     pub get_memory_win32_handle: Option<FnGetMemoryWin32Handle>,
     pub get_memory_fd: Option<FnGetMemoryFd>,
     pub get_memory_remote_address: Option<FnGetMemoryRemoteAddress>,
@@ -2247,6 +2258,35 @@ impl DeviceNext {
                 copy_memory_to_acceleration_structure: load_optional!(
                     c"vkCopyMemoryToAccelerationStructureKHR"
                 ),
+                create_micromap: load_alias!(c"vkCreateMicromapEXT", c"vkCreateMicromapKHR"),
+                destroy_micromap: load_alias!(c"vkDestroyMicromapEXT", c"vkDestroyMicromapKHR"),
+                cmd_build_micromaps: load_alias!(
+                    c"vkCmdBuildMicromapsEXT",
+                    c"vkCmdBuildMicromapsKHR"
+                ),
+                cmd_copy_micromap: load_alias!(c"vkCmdCopyMicromapEXT", c"vkCmdCopyMicromapKHR"),
+                cmd_copy_micromap_to_memory: load_alias!(
+                    c"vkCmdCopyMicromapToMemoryEXT",
+                    c"vkCmdCopyMicromapToMemoryKHR"
+                ),
+                cmd_copy_memory_to_micromap: load_alias!(
+                    c"vkCmdCopyMemoryToMicromapEXT",
+                    c"vkCmdCopyMemoryToMicromapKHR"
+                ),
+                cmd_write_micromaps_properties: load_alias!(
+                    c"vkCmdWriteMicromapsPropertiesEXT",
+                    c"vkCmdWriteMicromapsPropertiesKHR"
+                ),
+                copy_micromap: load_alias!(c"vkCopyMicromapEXT", c"vkCopyMicromapKHR"),
+                copy_micromap_to_memory: load_alias!(
+                    c"vkCopyMicromapToMemoryEXT",
+                    c"vkCopyMicromapToMemoryKHR"
+                ),
+                copy_memory_to_micromap: load_alias!(
+                    c"vkCopyMemoryToMicromapEXT",
+                    c"vkCopyMemoryToMicromapKHR"
+                ),
+                build_micromaps: load_alias!(c"vkBuildMicromapsEXT", c"vkBuildMicromapsKHR"),
                 get_memory_win32_handle: load_optional!(c"vkGetMemoryWin32HandleKHR"),
                 get_memory_fd: load_optional!(c"vkGetMemoryFdKHR"),
                 get_memory_remote_address: load_optional!(c"vkGetMemoryRemoteAddressNV"),

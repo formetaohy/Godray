@@ -361,4 +361,6 @@ fn command_tags_are_sequential_from_zero() {
     assert_eq!(tag::END_RENDER_PASS, 1);
     assert_eq!(tag::DRAW, 11);
     assert_eq!(tag::WRITE_MEMORY_MARKER, 69);
+    assert_eq!(tag::BIND_SHADING_RATE_IMAGE, 78);
+    assert_eq!(tag::WRITE_MICROMAPS_PROPERTIES, 83);
 }

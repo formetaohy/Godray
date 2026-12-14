@@ -3554,6 +3554,17 @@ impl<'a> Walker<'a> {
                                 .detailed(crate::access::AS_BUILD_READ_DETAIL),
                             );
                         }
+                        if let BuildGeometry::Triangles {
+                            micromap: Some(micromap),
+                            ..
+                        } = geometry
+                            && !micromap.micromap.is_none()
+                        {
+                            edges.push(
+                                ResourceEdge::read(micromap.micromap)
+                                    .detailed(crate::access::AS_BUILD_MICROMAP_READ_DETAIL),
+                            );
+                        }
                     }
                     if let Some((indirect, _)) = build.ranges.indirect()
                         && !indirect.address.buffer.is_none()
@@ -3599,6 +3610,134 @@ impl<'a> Walker<'a> {
                         ResourceEdge::write(*destination).detailed(crate::access::AS_COPY_DETAIL),
                     ],
                 );
+            }
+            Command::BuildMicromaps { builds } => {
+                let mut edges = Vec::new();
+                for build in builds {
+                    for slice in [build.data, build.triangle_array] {
+                        if !slice.buffer.is_none() {
+                            edges.push(
+                                ResourceEdge::read_span(
+                                    slice.buffer,
+                                    buffer_span(self.capture, slice.buffer, slice.offset, None)?,
+                                )
+                                .detailed(crate::access::MICROMAP_BUILD_READ_DETAIL),
+                            );
+                        }
+                    }
+                    if !build.scratch.buffer.is_none() {
+                        edges.push(
+                            ResourceEdge::write_span(
+                                build.scratch.buffer,
+                                buffer_span(
+                                    self.capture,
+                                    build.scratch.buffer,
+                                    build.scratch.offset,
+                                    None,
+                                )?,
+                            )
+                            .detailed(crate::access::MICROMAP_BUILD_WRITE_DETAIL),
+                        );
+                    }
+                    if !build.destination.is_none() {
+                        edges.push(
+                            ResourceEdge::write(build.destination)
+                                .detailed(crate::access::MICROMAP_BUILD_WRITE_DETAIL),
+                        );
+                    }
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("BuildMicromaps({} builds)", builds.len()),
+                    merge_edges(edges),
+                );
+            }
+            Command::CopyMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("CopyMicromap(mode {mode})"),
+                    vec![
+                        ResourceEdge::read(*source).detailed(crate::access::MICROMAP_COPY_DETAIL),
+                        ResourceEdge::write(*destination)
+                            .detailed(crate::access::MICROMAP_COPY_DETAIL),
+                    ],
+                );
+            }
+            Command::CopyMicromapToMemory {
+                source,
+                destination,
+                mode,
+            } => {
+                let mut edges =
+                    vec![ResourceEdge::read(*source).detailed(crate::access::MICROMAP_COPY_DETAIL)];
+                if !destination.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::write_span(
+                            destination.buffer,
+                            buffer_span(
+                                self.capture,
+                                destination.buffer,
+                                destination.offset,
+                                None,
+                            )?,
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("CopyMicromapToMemory(mode {mode})"),
+                    merge_edges(edges),
+                );
+            }
+            Command::CopyMemoryToMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                let mut edges = vec![
+                    ResourceEdge::write(*destination).detailed(crate::access::MICROMAP_COPY_DETAIL),
+                ];
+                if !source.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            source.buffer,
+                            buffer_span(self.capture, source.buffer, source.offset, None)?,
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("CopyMemoryToMicromap(mode {mode})"),
+                    merge_edges(edges),
+                );
+            }
+            Command::WriteMicromapsProperties {
+                micromaps,
+                query_type,
+                pool,
+                first,
+            } => {
+                let mut edges = Vec::new();
+                for micromap in micromaps {
+                    if !micromap.is_none() {
+                        edges.push(
+                            ResourceEdge::read(*micromap)
+                                .detailed(crate::access::MICROMAP_COPY_DETAIL),
+                        );
+                    }
+                }
+                let label = format!(
+                    "WriteMicromapsProperties({} micromaps, type {query_type}, {} from {first})",
+                    micromaps.len(),
+                    self.capture.object_label(*pool)
+                );
+                self.push_leaf_with(EventKind::Query, label, merge_edges(edges));
             }
             Command::SetRayTracingPipelineStackSize { .. } => {}
             Command::WriteAccelerationStructuresProperties {
@@ -4662,7 +4801,7 @@ impl<'a> Walker<'a> {
     fn dispatch_edges(&self, bind_point: u32) -> Result<Vec<ResourceEdge>, crate::Error> {
         let mut edges = Vec::new();
         for slot in self.state.slots_at(bind_point) {
-            self.slot_edges(slot, &mut edges)?;
+            self.slot_edges(slot, bind_point, &mut edges)?;
         }
         self.bda_edges(bind_point, &mut edges);
         Ok(edges)
@@ -4671,13 +4810,14 @@ impl<'a> Walker<'a> {
     fn slot_edges(
         &self,
         slot: &DescriptorSlotState,
+        bind_point: u32,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let sequence = self.capture.descriptor_sequence(self.submission);
         let entries = slot.entries(self.capture, sequence);
         for binding in &entries {
             let dynamic = self.state.dynamic_offset(slot, self.capture, binding)?;
-            self.binding_edge(binding, dynamic, edges)?;
+            self.binding_edge(binding, dynamic, bind_point, edges)?;
         }
         Ok(())
     }
@@ -5340,7 +5480,7 @@ impl<'a> Walker<'a> {
             );
         }
         for slot in &self.state.descriptor_sets {
-            self.slot_edges(slot, &mut edges)?;
+            self.slot_edges(slot, GRAPHICS_BIND_POINT, &mut edges)?;
         }
         self.bda_edges(GRAPHICS_BIND_POINT, &mut edges);
         Ok(edges)
@@ -5365,9 +5505,13 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn pipeline_shader_stages(&self) -> u64 {
-        let Some(pipeline) = self.state.pipeline else {
-            return crate::access::stage::GRAPHICS_CORE | crate::access::stage::COMPUTE_SHADER;
+    fn pipeline_shader_stages(&self, bind_point: u32) -> u64 {
+        let Some(pipeline) = self.state.pipeline_at(bind_point) else {
+            return match bind_point {
+                COMPUTE_BIND_POINT => crate::access::stage::COMPUTE_SHADER,
+                RAY_TRACING_BIND_POINT => crate::access::stage::RAY_TRACING_SHADER,
+                _ => crate::access::stage::GRAPHICS_CORE,
+            };
         };
         match self
             .capture
@@ -5387,7 +5531,11 @@ impl<'a> Walker<'a> {
             Some(lampas_model::vulkan::Object::RayTracingPipeline(_)) => {
                 crate::access::stage::RAY_TRACING_SHADER
             }
-            _ => crate::access::stage::GRAPHICS_CORE | crate::access::stage::COMPUTE_SHADER,
+            _ => match bind_point {
+                COMPUTE_BIND_POINT => crate::access::stage::COMPUTE_SHADER,
+                RAY_TRACING_BIND_POINT => crate::access::stage::RAY_TRACING_SHADER,
+                _ => crate::access::stage::GRAPHICS_CORE,
+            },
         }
     }
 
@@ -5395,6 +5543,7 @@ impl<'a> Walker<'a> {
         &self,
         binding: &DescriptorBindingContent,
         dynamic: Option<u32>,
+        bind_point: u32,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let access = if binding.descriptor_type.writable() {
@@ -5402,7 +5551,7 @@ impl<'a> Walker<'a> {
         } else {
             ResourceAccess::Read
         };
-        let stages = self.pipeline_shader_stages();
+        let stages = self.pipeline_shader_stages(bind_point);
         let detail = match binding.descriptor_type {
             lampas_model::vulkan::DescriptorKind::UniformBuffer
             | lampas_model::vulkan::DescriptorKind::UniformBufferDynamic
@@ -5963,12 +6112,23 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<BufferSlice> {
             vertex,
             index,
             transform,
+            micromap,
             ..
-        } => [Some(*vertex), *index, *transform]
-            .into_iter()
-            .flatten()
-            .filter(|slice| !slice.buffer.is_none())
-            .collect(),
+        } => {
+            let mut slices: Vec<BufferSlice> = [Some(*vertex), *index, *transform]
+                .into_iter()
+                .flatten()
+                .collect();
+            if let Some(micromap) = micromap
+                && let Some(index) = micromap.index_buffer
+            {
+                slices.push(index);
+            }
+            slices
+                .into_iter()
+                .filter(|slice| !slice.buffer.is_none())
+                .collect()
+        }
         BuildGeometry::Aabbs { aabbs, .. } => (!aabbs.buffer.is_none())
             .then_some(*aabbs)
             .into_iter()

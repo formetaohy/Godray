@@ -251,6 +251,15 @@ pub struct AccelerationStructureResources {
     pub address: vk::DeviceAddress,
 }
 
+const MICROMAP_STORAGE_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(0x0100_0000);
+
+pub struct MicromapResources {
+    pub handle: vk::MicromapEXT,
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+}
+
 pub struct ScratchBuffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -272,16 +281,22 @@ pub struct Scene {
     owners: HashMap<ObjectId, usize>,
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
+    micromap_destroys: Vec<Option<vk::PFN_vkDestroyMicromapEXT>>,
     pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
     scratch: Vec<Option<ScratchBuffer>>,
     scratch_generation: u64,
     temporary: Vec<Vec<AccelerationStructureResources>>,
+    temporary_buffers: Vec<Vec<(vk::Buffer, vk::DeviceMemory)>>,
     arenas: Vec<Arena>,
     pub dummies: Vec<DummyResources>,
     pub buffers: HashMap<ObjectId, vk::Buffer>,
     pub buffer_sizes: HashMap<ObjectId, u64>,
     pub buffer_addresses: HashMap<ObjectId, vk::DeviceAddress>,
     pub acceleration_structures: HashMap<ObjectId, AccelerationStructureResources>,
+    pub micromaps: HashMap<ObjectId, MicromapResources>,
+    pub micromap_pnext:
+        std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
+    pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
@@ -374,10 +389,16 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_shader)
                 .collect(),
+            micromap_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_micromap)
+                .collect(),
             descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
             scratch: (0..realm_count).map(|_| None).collect(),
             scratch_generation: 0,
             temporary: (0..realm_count).map(|_| Vec::new()).collect(),
+            temporary_buffers: (0..realm_count).map(|_| Vec::new()).collect(),
             arenas: (0..realm_count).map(|_| Arena::default()).collect(),
             dummies: (0..realm_count)
                 .map(|_| DummyResources::default())
@@ -389,6 +410,9 @@ impl Scene {
             image_samples: HashMap::new(),
             buffer_addresses: HashMap::new(),
             acceleration_structures: HashMap::new(),
+            micromaps: HashMap::new(),
+            micromap_pnext: std::cell::RefCell::new(Vec::new()),
+            micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
             views: HashMap::new(),
@@ -501,6 +525,15 @@ impl Scene {
                     federation.object_realm(capture, entry.id)?,
                     entry.id,
                     buffer,
+                )?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::Micromap(micromap) = &entry.object {
+                scene.create_micromap(
+                    federation.object_realm(capture, entry.id)?,
+                    entry.id,
+                    micromap,
                 )?;
             }
         }
@@ -732,6 +765,134 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    fn create_micromap(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        micromap: &lampas_model::vulkan::Micromap,
+    ) -> Result<(), Error> {
+        let Some(create) = context.optional.create_micromap else {
+            return Err(Error::MissingExtension(
+                "VK_EXT_opacity_micromap, which the capture creates a micromap with",
+            ));
+        };
+        let size = micromap.size.max(1);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(MICROMAP_STORAGE_USAGE);
+        let buffer = check("vkCreateBuffer", unsafe {
+            context.device.create_buffer(&info, None)
+        })?;
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let memory = context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
+        check("vkBindBufferMemory", unsafe {
+            context.device.bind_buffer_memory(buffer, memory, 0)
+        })?;
+        let create_info = vk::MicromapCreateInfoEXT::default()
+            .create_flags(
+                vk::MicromapCreateFlagsEXT::from_raw(micromap.flags)
+                    & !vk::MicromapCreateFlagsEXT::DEVICE_ADDRESS_CAPTURE_REPLAY,
+            )
+            .buffer(buffer)
+            .offset(0)
+            .size(size)
+            .ty(vk::MicromapTypeEXT::from_raw(micromap.kind as i32));
+        let mut handle = vk::MicromapEXT::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &create_info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateMicromapEXT",
+                source: result,
+            });
+        }
+        self.micromaps.insert(
+            id,
+            MicromapResources {
+                handle,
+                buffer,
+                memory,
+                size,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn micromap(&self, id: ObjectId) -> Result<&MicromapResources, Error> {
+        self.micromaps
+            .get(&id)
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn keep_micromap_usage_counts(
+        &self,
+        counts: Vec<vk::MicromapUsageEXT>,
+    ) -> (*const vk::MicromapUsageEXT, u32) {
+        let counts = counts.into_boxed_slice();
+        let pointer = counts.as_ptr();
+        let length = counts.len() as u32;
+        self.micromap_usage_counts.borrow_mut().push(counts);
+        (pointer, length)
+    }
+
+    pub fn create_micromap_pnext(
+        &self,
+        micromap: &lampas_model::vulkan::MicromapGeometry,
+    ) -> Result<*mut vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>, Error> {
+        let handle = self.micromap(micromap.micromap)?.handle;
+        let usage_counts: Vec<vk::MicromapUsageEXT> = micromap
+            .usage_counts
+            .iter()
+            .map(|usage| {
+                vk::MicromapUsageEXT::default()
+                    .format(usage.format)
+                    .count(usage.count)
+                    .subdivision_level(usage.subdivision_level)
+            })
+            .collect();
+        let index = micromap
+            .index_buffer
+            .map(|slice| self.slice_address(&slice))
+            .transpose()?
+            .unwrap_or(0);
+        let mut info = vk::AccelerationStructureTrianglesOpacityMicromapEXT::default()
+            .index_type(vk::IndexType::from_raw(micromap.index_type as i32))
+            .index_stride(micromap.index_stride)
+            .base_triangle(micromap.base_triangle)
+            .micromap(handle);
+        info.index_buffer = vk::DeviceOrHostAddressConstKHR {
+            device_address: index,
+        };
+        if !usage_counts.is_empty() {
+            let counts = usage_counts.into_boxed_slice();
+            let length = counts.len() as u32;
+            let pointer = counts.as_ptr();
+            info.usage_counts_count = length;
+            info.p_usage_counts = pointer;
+            self.micromap_usage_counts.borrow_mut().push(counts);
+        }
+        let mut storage = self.micromap_pnext.borrow_mut();
+        storage.push(Box::new(info));
+        let pointer = storage
+            .last_mut()
+            .expect("micromap pNext was just pushed")
+            .as_mut();
+        Ok(pointer as *mut _)
+    }
+
     fn create_acceleration_structure(
         &mut self,
         context: &Context,
@@ -752,6 +913,37 @@ impl Scene {
         )?;
         self.acceleration_structures.insert(id, resources);
         Ok(())
+    }
+
+    pub fn temporary_scratch(
+        &mut self,
+        context: &Context,
+        realm: usize,
+        size: u64,
+    ) -> Result<vk::DeviceAddress, Error> {
+        let size = scratch_align(size).max(1);
+        let usage =
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let buffer = check("vkCreateBuffer", unsafe {
+            context.device.create_buffer(&info, None)
+        })?;
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let memory = context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
+        check("vkBindBufferMemory", unsafe {
+            context.device.bind_buffer_memory(buffer, memory, 0)
+        })?;
+        let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let address = context.buffer_address(&address_info)?;
+        self.temporary_buffers[realm].push((buffer, memory));
+        Ok(address)
     }
 
     pub fn temporary_acceleration_structure(
@@ -882,6 +1074,7 @@ impl Scene {
                 index,
                 index_type,
                 transform,
+                micromap,
             } => {
                 let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                     .vertex_format(vk::Format::from_raw(*vertex_format as i32))
@@ -900,6 +1093,9 @@ impl Scene {
                     triangles = triangles.transform_data(vk::DeviceOrHostAddressConstKHR {
                         device_address: self.slice_address(transform)?,
                     });
+                }
+                if let Some(micromap) = micromap {
+                    triangles.p_next = self.create_micromap_pnext(micromap)?.cast_const().cast();
                 }
                 info = info
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
@@ -2790,6 +2986,23 @@ impl Scene {
                     devices[realm].destroy_buffer(structure.buffer, None);
                     devices[realm].free_memory(structure.memory, None);
                 }
+            }
+            for (realm, buffers) in std::mem::take(&mut self.temporary_buffers)
+                .into_iter()
+                .enumerate()
+            {
+                for (buffer, memory) in buffers {
+                    devices[realm].destroy_buffer(buffer, None);
+                    devices[realm].free_memory(memory, None);
+                }
+            }
+            for (id, micromap) in std::mem::take(&mut self.micromaps) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.micromap_destroys[realm] {
+                    destroy(devices[realm].handle(), micromap.handle, std::ptr::null());
+                }
+                devices[realm].destroy_buffer(micromap.buffer, None);
+                devices[realm].free_memory(micromap.memory, None);
             }
             for (id, structure) in std::mem::take(&mut self.acceleration_structures) {
                 let realm = owners.get(&id).copied().unwrap_or(0);

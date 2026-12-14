@@ -77,6 +77,7 @@ pub enum ObjectKind {
     QueryPool,
     SamplerYcbcrConversion,
     AccelerationStructure,
+    Micromap,
     RayTracingPipeline,
     ShaderObject,
 }
@@ -107,6 +108,7 @@ impl ObjectKind {
             Self::QueryPool => "query pool",
             Self::SamplerYcbcrConversion => "sampler ycbcr conversion",
             Self::AccelerationStructure => "acceleration structure",
+            Self::Micromap => "micromap",
             Self::RayTracingPipeline => "ray tracing pipeline",
             Self::ShaderObject => "shader object",
         }

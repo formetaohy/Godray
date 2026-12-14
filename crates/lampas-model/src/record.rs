@@ -297,6 +297,10 @@ pub enum Record {
         structure: ObjectId,
         builds: Vec<crate::vulkan::AccelerationStructureBuild>,
     },
+    MicromapBuilds {
+        micromap: ObjectId,
+        builds: Vec<crate::vulkan::MicromapBuild>,
+    },
     SparseBind(crate::vulkan::SparseBind),
     HostImage(crate::vulkan::HostImageEvent),
     HostDescriptor(crate::vulkan::HostDescriptorWrite),
@@ -347,6 +351,7 @@ impl Record {
             Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::ShaderGroupHandles { .. } => ids::SHADER_GROUP_HANDLES,
             Self::AccelerationStructureBuilds { .. } => ids::ACCELERATION_STRUCTURE_BUILDS,
+            Self::MicromapBuilds { .. } => ids::MICROMAP_BUILDS,
             Self::SparseBind(_) => ids::SPARSE_BIND,
             Self::HostImage(_) => ids::HOST_IMAGE,
             Self::HostDescriptor(_) => ids::HOST_DESCRIPTOR,
@@ -493,6 +498,14 @@ impl Record {
                 writer.u32(structure.raw());
                 put_vec(&mut writer, builds, crate::vulkan::command::put_build)?;
             }
+            Self::MicromapBuilds { micromap, builds } => {
+                writer.u32(micromap.raw());
+                put_vec(
+                    &mut writer,
+                    builds,
+                    crate::vulkan::command::put_micromap_build,
+                )?;
+            }
             Self::SparseBind(bind) => bind.encode(&mut writer)?,
             Self::HostImage(event) => event.encode(&mut writer)?,
             Self::HostDescriptor(event) => event.encode(&mut writer)?,
@@ -637,6 +650,11 @@ impl Record {
             Self::AccelerationStructureBuilds {
                 structure: ObjectId::from_raw(reader.u32()?),
                 builds: get_vec(&mut reader, crate::vulkan::command::get_build)?,
+            }
+        } else if id == ids::MICROMAP_BUILDS {
+            Self::MicromapBuilds {
+                micromap: ObjectId::from_raw(reader.u32()?),
+                builds: get_vec(&mut reader, crate::vulkan::command::get_micromap_build)?,
             }
         } else if id == ids::SPARSE_BIND {
             Self::SparseBind(crate::vulkan::SparseBind::decode(&mut reader)?)

@@ -5416,6 +5416,192 @@ pub unsafe extern "system" fn set_ray_tracing_pipeline_stack_size(
     );
 }
 
+pub unsafe extern "system" fn build_micromaps(
+    command_buffer: vk::CommandBuffer,
+    info_count: u32,
+    infos: *const vk::MicromapBuildInfoEXT<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(build) =
+                state::next_function(next.cmd_build_micromaps, "vkCmdBuildMicromapsEXT")
+            else {
+                return;
+            };
+            unsafe { build(command_buffer, info_count, infos) };
+            if infos.is_null() {
+                return;
+            }
+            let builds = unsafe { std::slice::from_raw_parts(infos, info_count as usize) }
+                .iter()
+                .map(crate::emit::micromap::build_info)
+                .collect::<Vec<_>>();
+            for build in &builds {
+                state::note_micromap_build(build);
+            }
+            crate::emit::micromap::emit_build_micromaps(entry, &builds);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_micromap(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::CopyMicromapInfoEXT<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(copy) = state::next_function(next.cmd_copy_micromap, "vkCmdCopyMicromapEXT")
+            else {
+                return;
+            };
+            unsafe { copy(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            let source = state::object_id_of(ObjectKind::Micromap, handle_of(info.src));
+            let destination = state::object_id_of(ObjectKind::Micromap, handle_of(info.dst));
+            if info.mode == vk::CopyMicromapModeEXT::CLONE
+                || info.mode == vk::CopyMicromapModeEXT::COMPACT
+            {
+                state::note_micromap_clone(source, destination);
+            }
+            crate::emit::micromap::emit_copy_micromap(
+                entry,
+                source,
+                destination,
+                info.mode.as_raw() as u32,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_micromap_to_memory(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::CopyMicromapToMemoryInfoEXT<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(copy) = state::next_function(
+                next.cmd_copy_micromap_to_memory,
+                "vkCmdCopyMicromapToMemoryEXT",
+            ) else {
+                return;
+            };
+            unsafe { copy(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            let source = state::object_id_of(ObjectKind::Micromap, handle_of(info.src));
+            let destination = crate::emit::rt::buffer_slice(
+                unsafe { info.dst.device_address },
+                "vkCmdCopyMicromapToMemoryEXT destination",
+            )
+            .unwrap_or(lampas_model::vulkan::BufferSlice {
+                buffer: lampas_core::ObjectId::NONE,
+                offset: 0,
+            });
+            crate::emit::micromap::emit_copy_micromap_to_memory(
+                entry,
+                source,
+                destination,
+                info.mode.as_raw() as u32,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_memory_to_micromap(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::CopyMemoryToMicromapInfoEXT<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(copy) = state::next_function(
+                next.cmd_copy_memory_to_micromap,
+                "vkCmdCopyMemoryToMicromapEXT",
+            ) else {
+                return;
+            };
+            unsafe { copy(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            let source = crate::emit::micromap::micromap_slice(
+                info.src,
+                "vkCmdCopyMemoryToMicromapEXT source",
+            )
+            .unwrap_or(lampas_model::vulkan::BufferSlice {
+                buffer: lampas_core::ObjectId::NONE,
+                offset: 0,
+            });
+            let destination = state::object_id_of(ObjectKind::Micromap, handle_of(info.dst));
+            crate::emit::micromap::emit_copy_memory_to_micromap(
+                entry,
+                source,
+                destination,
+                info.mode.as_raw() as u32,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn write_micromaps_properties(
+    command_buffer: vk::CommandBuffer,
+    count: u32,
+    micromaps: *const vk::MicromapEXT,
+    query_type: vk::QueryType,
+    query_pool: vk::QueryPool,
+    first_query: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(write) = state::next_function(
+                next.cmd_write_micromaps_properties,
+                "vkCmdWriteMicromapsPropertiesEXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                write(
+                    command_buffer,
+                    count,
+                    micromaps,
+                    query_type,
+                    query_pool,
+                    first_query,
+                )
+            };
+            let handles: &[vk::MicromapEXT] = if micromaps.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(micromaps, count as usize) }
+            };
+            let ids = handles
+                .iter()
+                .map(|micromap| state::object_id_of(ObjectKind::Micromap, handle_of(*micromap)))
+                .collect::<Vec<_>>();
+            let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+            crate::emit::micromap::emit_write_micromaps_properties(
+                entry,
+                &ids,
+                query_type.as_raw() as u32,
+                pool,
+                first_query,
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn write_acceleration_structures_properties(
     command_buffer: vk::CommandBuffer,
     count: u32,

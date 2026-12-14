@@ -1728,6 +1728,26 @@ pub fn run(
         merge_ranges(segments);
     }
     let mut opaque: std::collections::BTreeMap<ObjectId, Vec<Span>> = nondeterministic.clone();
+    for (micromap, builds) in &capture.micromap_builds {
+        if let Some(entry) = capture.objects.get(*micromap)
+            && let lampas_model::vulkan::Object::Micromap(object) = &entry.object
+            && let Some(backing) = object.backing.filter(|id| !id.is_none())
+        {
+            opaque.entry(backing).or_default().push(Span {
+                offset: object.backing_offset,
+                width: object.size.max(1),
+            });
+        }
+        for build in builds {
+            if build.scratch.buffer.is_none() {
+                continue;
+            }
+            opaque.entry(build.scratch.buffer).or_default().push(Span {
+                offset: build.scratch.offset,
+                width: u64::MAX,
+            });
+        }
+    }
     for (structure, builds) in &capture.acceleration_builds {
         if let Some(entry) = capture.objects.get(*structure)
             && let lampas_model::vulkan::Object::AccelerationStructure(object) = &entry.object

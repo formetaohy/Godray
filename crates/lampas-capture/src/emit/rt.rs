@@ -12,7 +12,7 @@ use lampas_model::vulkan::{
 use crate::emit::{emit_command, handle_of, note_geometry_resources, note_query};
 use crate::state::{self, tables};
 
-fn buffer_slice(address: vk::DeviceAddress, subject: &str) -> Option<BufferSlice> {
+pub(crate) fn buffer_slice(address: vk::DeviceAddress, subject: &str) -> Option<BufferSlice> {
     if address == 0 {
         return None;
     }
@@ -61,12 +61,65 @@ fn sbt_region(region: *const vk::StridedDeviceAddressRegionKHR) -> SbtRegion {
     }
 }
 
+fn micromap_geometry(
+    triangles: &vk::AccelerationStructureGeometryTrianglesDataKHR<'_>,
+) -> Option<lampas_model::vulkan::MicromapGeometry> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'_>>(
+            triangles.p_next,
+            vk::StructureType::ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT.as_raw(),
+        )
+    }?;
+    unsafe {
+        crate::ffi::chain_each(triangles.p_next, |kind| {
+            if kind
+                != vk::StructureType::ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT.as_raw()
+            {
+                state::blocker_now(format!(
+                    "an acceleration structure triangle geometry carried pNext structure {kind}, which lampas does not model"
+                ));
+            }
+        });
+    }
+    let micromap = unsafe { &*pointer };
+    if !micromap.p_next.is_null() {
+        state::blocker_now(
+            "an acceleration structure opacity micromap carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    let id = state::object_id_of(ObjectKind::Micromap, handle_of(micromap.micromap));
+    if id.is_none() {
+        state::blocker_now(
+            "an acceleration structure geometry referenced a micromap the capture never created"
+                .to_owned(),
+        );
+    }
+    let index_buffer = crate::emit::micromap::micromap_slice(
+        micromap.index_buffer,
+        "acceleration structure micromap indices",
+    );
+    Some(lampas_model::vulkan::MicromapGeometry {
+        micromap: id,
+        index_type: micromap.index_type.as_raw() as u32,
+        index_buffer,
+        index_stride: micromap.index_stride,
+        base_triangle: micromap.base_triangle,
+        usage_counts: crate::emit::micromap::micromap_usages(
+            micromap.usage_counts_count,
+            micromap.p_usage_counts,
+            micromap.pp_usage_counts,
+        ),
+    })
+}
+
 fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option<BuildGeometry> {
     let flags = geometry.flags.as_raw();
     Some(match geometry.geometry_type {
         vk::GeometryTypeKHR::TRIANGLES => {
             let triangles = unsafe { geometry.geometry.triangles };
             BuildGeometry::Triangles {
+                micromap: micromap_geometry(&triangles),
                 flags,
                 vertex: buffer_slice(
                     unsafe { triangles.vertex_data.device_address },
@@ -209,7 +262,7 @@ fn write_build(writer: &mut lampas_core::binary::Writer, build: &AccelerationStr
         .count(build.geometries.len())
         .expect("lampas geometry count fits the capture format");
     for geometry in &build.geometries {
-        put_geometry(writer, geometry);
+        put_geometry(writer, geometry).expect("lampas geometry fits the capture format");
     }
     put_buffer_slice(writer, &build.scratch);
     put_build_ranges(writer, &build.ranges).expect("lampas build ranges fit the capture format");

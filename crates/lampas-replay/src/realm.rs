@@ -630,6 +630,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_representative_fragment_test_enable: None,
         set_attachment_feedback_loop_enable: None,
         set_depth_clamp_range: None,
+        create_micromap: None,
+        destroy_micromap: None,
+        cmd_build_micromaps: None,
+        cmd_copy_micromap: None,
+        cmd_copy_micromap_to_memory: None,
+        cmd_copy_memory_to_micromap: None,
+        cmd_write_micromaps_properties: None,
+        build_micromaps: None,
+        get_micromap_build_sizes: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -831,5 +840,36 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         .map(|pointer| unsafe { std::mem::transmute(pointer) });
     optional.bind_shaders = command_pointer(instance, handle, c"vkCmdBindShadersEXT")
         .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.create_micromap = command_pointer(instance, handle, c"vkCreateMicromapEXT")
+        .or_else(|| command_pointer(instance, handle, c"vkCreateMicromapKHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.destroy_micromap = command_pointer(instance, handle, c"vkDestroyMicromapEXT")
+        .or_else(|| command_pointer(instance, handle, c"vkDestroyMicromapKHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_build_micromaps = command_pointer(instance, handle, c"vkCmdBuildMicromapsEXT")
+        .or_else(|| command_pointer(instance, handle, c"vkCmdBuildMicromapsKHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_copy_micromap = command_pointer(instance, handle, c"vkCmdCopyMicromapEXT")
+        .or_else(|| command_pointer(instance, handle, c"vkCmdCopyMicromapKHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_copy_micromap_to_memory =
+        command_pointer(instance, handle, c"vkCmdCopyMicromapToMemoryEXT")
+            .or_else(|| command_pointer(instance, handle, c"vkCmdCopyMicromapToMemoryKHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_copy_memory_to_micromap =
+        command_pointer(instance, handle, c"vkCmdCopyMemoryToMicromapEXT")
+            .or_else(|| command_pointer(instance, handle, c"vkCmdCopyMemoryToMicromapKHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_write_micromaps_properties =
+        command_pointer(instance, handle, c"vkCmdWriteMicromapsPropertiesEXT")
+            .or_else(|| command_pointer(instance, handle, c"vkCmdWriteMicromapsPropertiesKHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.build_micromaps = command_pointer(instance, handle, c"vkBuildMicromapsEXT")
+        .or_else(|| command_pointer(instance, handle, c"vkBuildMicromapsKHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.get_micromap_build_sizes =
+        command_pointer(instance, handle, c"vkGetMicromapBuildSizesEXT")
+            .or_else(|| command_pointer(instance, handle, c"vkGetMicromapBuildSizesKHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
     optional
 }

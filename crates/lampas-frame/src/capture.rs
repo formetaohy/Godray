@@ -353,6 +353,7 @@ pub struct Capture {
     pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
     pub shader_group_handles: BTreeMap<ObjectId, BTreeMap<u32, (u32, Vec<u8>)>>,
     pub acceleration_builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>,
+    pub micromap_builds: BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
@@ -688,6 +689,7 @@ impl Capture {
             overhead: None,
             shader_group_handles: BTreeMap::new(),
             acceleration_builds: BTreeMap::new(),
+            micromap_builds: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
             host_descriptor_writes: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
@@ -1118,6 +1120,9 @@ impl Capture {
                 }
                 Record::AccelerationStructureBuilds { structure, builds } => {
                     capture.acceleration_builds.insert(structure, builds);
+                }
+                Record::MicromapBuilds { micromap, builds } => {
+                    capture.micromap_builds.insert(micromap, builds);
                 }
                 Record::BufferAddress { buffer, address } => {
                     capture.buffer_addresses.insert(buffer, address);

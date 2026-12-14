@@ -2273,6 +2273,24 @@ pub fn acceleration_structure(
     }
 }
 
+pub fn micromap(info: &vk::MicromapCreateInfoEXT<'_>) -> lampas_model::vulkan::Micromap {
+    lampas_model::vulkan::Micromap {
+        kind: info.ty.as_raw() as u32,
+        flags: info.create_flags.as_raw(),
+        size: info.size,
+        device_address: info.device_address,
+        backing: if info.buffer.is_null() {
+            None
+        } else {
+            Some(crate::state::object_id_of(
+                ObjectKind::Buffer,
+                info.buffer.as_raw() as usize,
+            ))
+        },
+        backing_offset: info.offset,
+    }
+}
+
 pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> RayTracingPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()

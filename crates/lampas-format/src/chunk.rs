@@ -73,6 +73,7 @@ pub mod ids {
     pub const QUERY_POOL_RESET: ChunkId = chunk_id(b"QRST");
     pub const SHADER_GROUP_HANDLES: ChunkId = chunk_id(b"SGHH");
     pub const ACCELERATION_STRUCTURE_BUILDS: ChunkId = chunk_id(b"ABLD");
+    pub const MICROMAP_BUILDS: ChunkId = chunk_id(b"MBLD");
     pub const REPLAY_BLOCKER: ChunkId = chunk_id(b"BLKR");
     pub const COMMAND_INDEX: ChunkId = chunk_id(b"RIDX");
     pub const SPARSE_BIND: ChunkId = chunk_id(b"SPRS");
@@ -88,7 +89,7 @@ pub mod ids {
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 46] = [
+    pub const KNOWN: [ChunkId; 47] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -121,6 +122,7 @@ pub mod ids {
         QUERY_POOL_RESET,
         SHADER_GROUP_HANDLES,
         ACCELERATION_STRUCTURE_BUILDS,
+        MICROMAP_BUILDS,
         REPLAY_BLOCKER,
         COMMAND_INDEX,
         SPARSE_BIND,

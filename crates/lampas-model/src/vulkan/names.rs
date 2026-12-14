@@ -720,6 +720,13 @@ pub fn acceleration_structure_type(value: u32) -> Option<&'static str> {
     }
 }
 
+pub fn micromap_type(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("OPACITY_MICROMAP"),
+        _ => None,
+    }
+}
+
 pub fn acceleration_structure_geometry(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("TRIANGLES"),

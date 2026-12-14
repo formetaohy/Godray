@@ -636,6 +636,8 @@ fn execute_core_with(
         )?),
         None => None,
     };
+    trace("micromap prestate");
+    replayer.execute_micromap_prestate(capture, frame)?;
     trace("acceleration prestate");
     replayer.execute_prestate(capture, frame, &prestate)?;
     trace("load sparse binds");
@@ -3297,6 +3299,96 @@ impl Replayer {
                         .cmd_copy_acceleration_structure(buffer, &info)
                 };
             }
+            Command::BuildMicromaps { builds } => {
+                for build in builds {
+                    self.build_micromap(buffer, build)?;
+                }
+            }
+            Command::CopyMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                let Some(copy) = self.realm().optional.cmd_copy_micromap else {
+                    return Err(Error::MissingExtension(
+                        "VK_EXT_opacity_micromap, which the capture copies a micromap with",
+                    ));
+                };
+                let info = vk::CopyMicromapInfoEXT::default()
+                    .src(self.scene.micromap(*source)?.handle)
+                    .dst(self.scene.micromap(*destination)?.handle)
+                    .mode(vk::CopyMicromapModeEXT::from_raw(*mode as i32));
+                unsafe { copy(buffer, &info) };
+            }
+            Command::CopyMicromapToMemory {
+                source,
+                destination,
+                mode,
+            } => {
+                let Some(copy) = self.realm().optional.cmd_copy_micromap_to_memory else {
+                    return Err(Error::MissingExtension(
+                        "VK_EXT_opacity_micromap, which the capture serializes a micromap with",
+                    ));
+                };
+                let info = vk::CopyMicromapToMemoryInfoEXT::default()
+                    .src(self.scene.micromap(*source)?.handle)
+                    .dst(vk::DeviceOrHostAddressKHR {
+                        device_address: self.scene.slice_address(destination)?,
+                    })
+                    .mode(vk::CopyMicromapModeEXT::from_raw(*mode as i32));
+                unsafe { copy(buffer, &info) };
+            }
+            Command::CopyMemoryToMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                let Some(copy) = self.realm().optional.cmd_copy_memory_to_micromap else {
+                    return Err(Error::MissingExtension(
+                        "VK_EXT_opacity_micromap, which the capture deserializes a micromap with",
+                    ));
+                };
+                let info = vk::CopyMemoryToMicromapInfoEXT::default()
+                    .src(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.scene.slice_address(source)?,
+                    })
+                    .dst(self.scene.micromap(*destination)?.handle)
+                    .mode(vk::CopyMicromapModeEXT::from_raw(*mode as i32));
+                unsafe { copy(buffer, &info) };
+            }
+            Command::WriteMicromapsProperties {
+                micromaps,
+                query_type,
+                pool,
+                first,
+            } => {
+                let Some(write) = self.realm().optional.cmd_write_micromaps_properties else {
+                    return Err(Error::MissingExtension(
+                        "VK_EXT_opacity_micromap, which the capture queries a micromap with",
+                    ));
+                };
+                if let Some(query_pool) = self.scene.query_pool(*pool)? {
+                    let handles = micromaps
+                        .iter()
+                        .map(|micromap| self.scene.micromap(*micromap))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into_iter()
+                        .map(|micromap| micromap.handle)
+                        .collect::<Vec<_>>();
+                    unsafe {
+                        write(
+                            buffer,
+                            handles.len() as u32,
+                            handles.as_ptr(),
+                            vk::QueryType::from_raw(*query_type as i32),
+                            query_pool,
+                            *first,
+                        )
+                    };
+                } else {
+                    self.skipped_query_commands += 1;
+                }
+            }
             Command::ResetQueryPool { pool, first, count } => {
                 if let Some(handle) = self.scene.query_pool(*pool)? {
                     unsafe {
@@ -4073,6 +4165,19 @@ impl Replayer {
             buffer,
             build,
             destination,
+        )
+    }
+
+    fn build_micromap(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        build: &lampas_model::vulkan::MicromapBuild,
+    ) -> Result<(), Error> {
+        record_micromap_build(
+            &mut self.scene,
+            self.federation.realm(self.recording_realm),
+            buffer,
+            build,
         )
     }
 
@@ -5526,6 +5631,54 @@ impl Replayer {
         Ok(())
     }
 
+    fn execute_micromap_prestate(&mut self, capture: &Capture, frame: u32) -> Result<(), Error> {
+        if capture.micromap_builds.is_empty() {
+            return Ok(());
+        }
+        let mut grouped: BTreeMap<usize, Vec<&Vec<lampas_model::vulkan::MicromapBuild>>> =
+            BTreeMap::new();
+        for (micromap, chain) in &capture.micromap_builds {
+            if chain.is_empty() || capture.objects.get(*micromap).is_none() {
+                continue;
+            }
+            let realm = self.federation.realm_of(capture, *micromap)?;
+            grouped.entry(realm).or_default().push(chain);
+        }
+        for (realm, chains) in grouped {
+            let context = self.federation.realm(realm);
+            let (queue, family) = context.upload_queue(capture, frame)?;
+            let Replayer { scene, .. } = self;
+            let count = chains.len();
+            let recorded = context.one_shot(queue, family, |buffer| {
+                for chain in chains {
+                    for build in chain {
+                        record_micromap_build(scene, context, buffer, build)?;
+                    }
+                }
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ);
+                unsafe {
+                    context.device.cmd_pipeline_barrier(
+                        buffer,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        std::slice::from_ref(&barrier),
+                        &[],
+                        &[],
+                    )
+                };
+                Ok::<(), Error>(())
+            });
+            recorded??;
+            self.warnings.push(format!(
+                "rebuilt {count} micromap(s) that the capture built before its frame"
+            ));
+        }
+        Ok(())
+    }
+
     fn execute_prestate(
         &mut self,
         capture: &Capture,
@@ -5551,6 +5704,20 @@ impl Replayer {
             } = self;
             let chain_count = chains.len();
             let recorded = context.one_shot(queue, family, |buffer| {
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ);
+                unsafe {
+                    context.device.cmd_pipeline_barrier(
+                        buffer,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        std::slice::from_ref(&barrier),
+                        &[],
+                        &[],
+                    )
+                };
                 for chain in chains {
                     for build in chain {
                         scene.scratch_release(realm);
@@ -7792,6 +7959,70 @@ fn range_info(range: &BuildRange) -> vk::AccelerationStructureBuildRangeInfoKHR 
         .primitive_offset(range.primitive_offset)
         .first_vertex(range.first_vertex)
         .transform_offset(range.transform_offset)
+}
+
+fn record_micromap_build(
+    scene: &mut Scene,
+    context: &Context,
+    buffer: vk::CommandBuffer,
+    build: &lampas_model::vulkan::MicromapBuild,
+) -> Result<(), Error> {
+    let Some(build_command) = context.optional.cmd_build_micromaps else {
+        return Err(Error::MissingExtension(
+            "VK_EXT_opacity_micromap, which the capture builds a micromap with",
+        ));
+    };
+    let Some(sizes_command) = context.optional.get_micromap_build_sizes else {
+        return Err(Error::MissingExtension(
+            "VK_EXT_opacity_micromap, which the capture sizes a micromap with",
+        ));
+    };
+    let realm = scene.owner(build.destination)?;
+    let destination = scene.micromap(build.destination)?.handle;
+    let usage_counts: Vec<vk::MicromapUsageEXT> = build
+        .usage_counts
+        .iter()
+        .map(|usage| {
+            vk::MicromapUsageEXT::default()
+                .format(usage.format)
+                .count(usage.count)
+                .subdivision_level(usage.subdivision_level)
+        })
+        .collect();
+    let (usage_pointer, usage_length) = scene.keep_micromap_usage_counts(usage_counts);
+    let mut info = vk::MicromapBuildInfoEXT::default()
+        .ty(vk::MicromapTypeEXT::from_raw(build.kind as i32))
+        .flags(vk::BuildMicromapFlagsEXT::from_raw(build.flags))
+        .mode(vk::BuildMicromapModeEXT::from_raw(build.mode as i32))
+        .dst_micromap(vk::MicromapEXT::null())
+        .data(vk::DeviceOrHostAddressConstKHR {
+            device_address: scene.slice_address(&build.data)?,
+        })
+        .triangle_array(vk::DeviceOrHostAddressConstKHR {
+            device_address: scene.slice_address(&build.triangle_array)?,
+        })
+        .triangle_array_stride(build.triangle_stride);
+    if usage_length != 0 {
+        info.usage_counts_count = usage_length;
+        info.p_usage_counts = usage_pointer;
+    }
+    let mut sizes = vk::MicromapBuildSizesInfoEXT::default();
+    unsafe {
+        sizes_command(
+            context.device.handle(),
+            vk::AccelerationStructureBuildTypeKHR::DEVICE,
+            &info,
+            &mut sizes,
+        )
+    };
+    let address = scene.temporary_scratch(context, realm, sizes.build_scratch_size)?;
+    info = info
+        .dst_micromap(destination)
+        .scratch_data(vk::DeviceOrHostAddressKHR {
+            device_address: address,
+        });
+    unsafe { build_command(buffer, 1, &info) };
+    Ok(())
 }
 
 fn record_acceleration_build(

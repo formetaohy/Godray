@@ -1352,6 +1352,7 @@ pub struct Tables {
     pub external_semaphores: Mutex<ExternalSemaphores>,
     pub host_write_ranges: RwLock<HostWriteRanges>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
+    pub micromap_builds: RwLock<BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
     pub blockers: Mutex<(HashSet<String>, Vec<String>)>,
@@ -1443,6 +1444,7 @@ impl Tables {
             memory_owners: RwLock::new(HashMap::new()),
             host_write_ranges: RwLock::new(HostWriteRanges::default()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
+            micromap_builds: RwLock::new(BTreeMap::new()),
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
             blockers: Mutex::new((HashSet::new(), Vec::new())),
@@ -1778,6 +1780,24 @@ impl Tables {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub fn micromap_builds_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>
+    {
+        self.micromap_builds
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn micromap_builds_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>
+    {
+        self.micromap_builds
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn update_templates_read(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, HashMap<usize, UpdateTemplateData>> {
@@ -1932,6 +1952,9 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
     }
     if kind == ObjectKind::AccelerationStructure {
         tables().acceleration_builds_write().remove(&id);
+    }
+    if kind == ObjectKind::Micromap {
+        tables().micromap_builds_write().remove(&id);
     }
     write_object_shared(id);
     tables().resources_write().remove(&id);
@@ -2467,6 +2490,66 @@ pub fn acceleration_backing(structure: ObjectId) -> Option<(ObjectId, u64)> {
         .backing
         .filter(|backing| !backing.is_none())
         .map(|backing| (backing, structure.backing_offset))
+}
+
+pub fn note_micromap_build(build: &lampas_model::vulkan::MicromapBuild) {
+    let update = build.mode != vk::BuildMicromapModeEXT::BUILD.as_raw() as u32;
+    let mut builds = tables().micromap_builds_write();
+    let chain = builds.entry(build.destination).or_default();
+    if !update {
+        chain.clear();
+    }
+    chain.push(build.clone());
+}
+
+pub fn note_micromap_clone(source: ObjectId, destination: ObjectId) {
+    let mut builds = tables().micromap_builds_write();
+    let Some(chain) = builds.get(&source).cloned() else {
+        builds.remove(&destination);
+        return;
+    };
+    let chain = chain
+        .into_iter()
+        .map(|mut build| {
+            build.destination = destination;
+            build
+        })
+        .collect();
+    builds.insert(destination, chain);
+}
+
+pub fn micromap_backing(micromap: ObjectId) -> Option<(ObjectId, u64)> {
+    let entry = tables().pending_read();
+    let object = entry.get(&micromap)?;
+    let Object::Micromap(micromap) = &object.object else {
+        return None;
+    };
+    micromap
+        .backing
+        .filter(|backing| !backing.is_none())
+        .map(|backing| (backing, micromap.backing_offset))
+}
+
+pub fn micromap_inputs(targets: &mut BTreeSet<ObjectId>) {
+    let chains: Vec<(ObjectId, Vec<lampas_model::vulkan::MicromapBuild>)> = tables()
+        .micromap_builds_read()
+        .iter()
+        .map(|(micromap, chain)| (*micromap, chain.clone()))
+        .collect();
+    let mut collected = Vec::new();
+    for (micromap, chain) in chains {
+        if !tables().pending_read().contains_key(&micromap) {
+            continue;
+        }
+        for build in &chain {
+            for slice in [build.data, build.triangle_array] {
+                if !slice.buffer.is_none() {
+                    collected.push(slice.buffer);
+                }
+            }
+        }
+    }
+    targets.extend(collected);
 }
 
 pub fn acceleration_inputs(targets: &mut BTreeSet<ObjectId>) {

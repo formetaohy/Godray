@@ -1452,6 +1452,7 @@ pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
                 | Object::RayTracingPipeline(_)
         ),
         "acceleration" => matches!(entry.object, Object::AccelerationStructure(_)),
+        "micromap" => matches!(entry.object, Object::Micromap(_)),
         "descriptor" => matches!(
             entry.object,
             Object::DescriptorSet(_) | Object::DescriptorSetLayout(_)
@@ -1634,6 +1635,20 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 structure.flags,
                 bytes(structure.size),
                 structure.device_address
+            )
+        }
+        Object::Micromap(micromap) => {
+            let builds = capture
+                .micromap_builds
+                .get(&entry.id)
+                .map(Vec::len)
+                .unwrap_or(0);
+            format!(
+                "type={} flags={:#x} size={} address={:#x} builds={builds}",
+                names::micromap_type(micromap.kind).unwrap_or("?"),
+                micromap.flags,
+                bytes(micromap.size),
+                micromap.device_address
             )
         }
         Object::RenderPass(pass) => format!(

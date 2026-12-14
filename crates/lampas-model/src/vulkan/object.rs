@@ -78,6 +78,7 @@ pub enum Object {
     Fence(crate::vulkan::query::FenceObject),
     SamplerYcbcrConversion(SamplerYcbcrConversion),
     AccelerationStructure(AccelerationStructure),
+    Micromap(Micromap),
     RayTracingPipeline(RayTracingPipeline),
     ShaderObject(ShaderObject),
 }
@@ -124,6 +125,7 @@ impl Object {
             Self::Event(_) => ObjectKind::Event,
             Self::Fence(_) => ObjectKind::Fence,
             Self::AccelerationStructure(_) => ObjectKind::AccelerationStructure,
+            Self::Micromap(_) => ObjectKind::Micromap,
             Self::RayTracingPipeline(_) => ObjectKind::RayTracingPipeline,
             Self::ShaderObject(_) => ObjectKind::ShaderObject,
         }
@@ -235,6 +237,11 @@ impl Object {
                 value.encode(writer);
                 Ok(())
             }
+            Self::Micromap(value) => {
+                writer.u8(25);
+                value.encode(writer);
+                Ok(())
+            }
         }
     }
 
@@ -265,6 +272,7 @@ impl Object {
             22 => Self::RayTracingPipeline(RayTracingPipeline::decode(reader)?),
             23 => Self::ShaderObject(ShaderObject::decode(reader)?),
             24 => Self::Fence(crate::vulkan::query::FenceObject::decode(reader)?),
+            25 => Self::Micromap(Micromap::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -1696,6 +1704,38 @@ pub struct AccelerationStructure {
 }
 
 impl AccelerationStructure {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.kind);
+        writer.u32(self.flags);
+        writer.u64(self.size);
+        writer.u64(self.device_address);
+        put_option_u32(writer, self.backing.map(|id| id.raw()));
+        writer.u64(self.backing_offset);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            kind: reader.u32()?,
+            flags: reader.u32()?,
+            size: reader.u64()?,
+            device_address: reader.u64()?,
+            backing: get_option_u32(reader)?.map(ObjectId::from_raw),
+            backing_offset: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Micromap {
+    pub kind: u32,
+    pub flags: u32,
+    pub size: u64,
+    pub device_address: u64,
+    pub backing: Option<ObjectId>,
+    pub backing_offset: u64,
+}
+
+impl Micromap {
     pub fn encode(&self, writer: &mut Writer) {
         writer.u32(self.kind);
         writer.u32(self.flags);

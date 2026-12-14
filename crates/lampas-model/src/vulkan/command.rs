@@ -248,6 +248,11 @@ pub mod tag {
     pub const END_TRANSFORM_FEEDBACK: u8 = 76;
     pub const DRAW_INDIRECT_BYTE_COUNT: u8 = 77;
     pub const BIND_SHADING_RATE_IMAGE: u8 = 78;
+    pub const BUILD_MICROMAPS: u8 = 79;
+    pub const COPY_MICROMAP: u8 = 80;
+    pub const COPY_MICROMAP_TO_MEMORY: u8 = 81;
+    pub const COPY_MEMORY_TO_MICROMAP: u8 = 82;
+    pub const WRITE_MICROMAPS_PROPERTIES: u8 = 83;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -323,6 +328,36 @@ pub struct BuildRange {
     pub transform_offset: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MicromapUsageCount {
+    pub format: u32,
+    pub count: u32,
+    pub subdivision_level: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct MicromapGeometry {
+    pub micromap: ObjectId,
+    pub index_type: u32,
+    pub index_buffer: Option<BufferSlice>,
+    pub index_stride: u64,
+    pub base_triangle: u32,
+    pub usage_counts: Vec<MicromapUsageCount>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MicromapBuild {
+    pub destination: ObjectId,
+    pub kind: u32,
+    pub flags: u32,
+    pub mode: u32,
+    pub usage_counts: Vec<MicromapUsageCount>,
+    pub data: BufferSlice,
+    pub scratch: BufferSlice,
+    pub triangle_array: BufferSlice,
+    pub triangle_stride: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum BuildGeometry {
     Triangles {
@@ -334,6 +369,7 @@ pub enum BuildGeometry {
         index: Option<BufferSlice>,
         index_type: u32,
         transform: Option<BufferSlice>,
+        micromap: Option<MicromapGeometry>,
     },
     Aabbs {
         flags: u32,
@@ -747,6 +783,30 @@ pub enum Command {
         source: ObjectId,
         destination: ObjectId,
         mode: u32,
+    },
+    BuildMicromaps {
+        builds: Vec<MicromapBuild>,
+    },
+    CopyMicromap {
+        source: ObjectId,
+        destination: ObjectId,
+        mode: u32,
+    },
+    CopyMicromapToMemory {
+        source: ObjectId,
+        destination: BufferSlice,
+        mode: u32,
+    },
+    CopyMemoryToMicromap {
+        source: BufferSlice,
+        destination: ObjectId,
+        mode: u32,
+    },
+    WriteMicromapsProperties {
+        micromaps: Vec<ObjectId>,
+        query_type: u32,
+        pool: ObjectId,
+        first: u32,
     },
     PushDescriptorSet {
         bind_point: u32,
@@ -1510,7 +1570,74 @@ fn get_build_range(reader: &mut Reader<'_>) -> Result<BuildRange> {
     })
 }
 
-pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
+fn put_micromap_usage_counts(writer: &mut Writer, counts: &[MicromapUsageCount]) -> Result<()> {
+    writer.count(counts.len())?;
+    for count in counts {
+        writer.u32(count.format);
+        writer.u32(count.count);
+        writer.u32(count.subdivision_level);
+    }
+    Ok(())
+}
+
+fn get_micromap_usage_counts(reader: &mut Reader<'_>) -> Result<Vec<MicromapUsageCount>> {
+    get_vec(reader, |reader| {
+        Ok(MicromapUsageCount {
+            format: reader.u32()?,
+            count: reader.u32()?,
+            subdivision_level: reader.u32()?,
+        })
+    })
+}
+
+fn put_micromap_geometry(writer: &mut Writer, geometry: &MicromapGeometry) -> Result<()> {
+    put_object(writer, geometry.micromap);
+    writer.u32(geometry.index_type);
+    put_optional_slice(writer, &geometry.index_buffer);
+    writer.u64(geometry.index_stride);
+    writer.u32(geometry.base_triangle);
+    put_micromap_usage_counts(writer, &geometry.usage_counts)
+}
+
+fn get_micromap_geometry(reader: &mut Reader<'_>) -> Result<MicromapGeometry> {
+    Ok(MicromapGeometry {
+        micromap: get_object(reader)?,
+        index_type: reader.u32()?,
+        index_buffer: get_optional_slice(reader)?,
+        index_stride: reader.u64()?,
+        base_triangle: reader.u32()?,
+        usage_counts: get_micromap_usage_counts(reader)?,
+    })
+}
+
+pub fn put_micromap_build(writer: &mut Writer, build: &MicromapBuild) -> Result<()> {
+    put_object(writer, build.destination);
+    writer.u32(build.kind);
+    writer.u32(build.flags);
+    writer.u32(build.mode);
+    put_micromap_usage_counts(writer, &build.usage_counts)?;
+    put_buffer_slice(writer, &build.data);
+    put_buffer_slice(writer, &build.scratch);
+    put_buffer_slice(writer, &build.triangle_array);
+    writer.u64(build.triangle_stride);
+    Ok(())
+}
+
+pub fn get_micromap_build(reader: &mut Reader<'_>) -> Result<MicromapBuild> {
+    Ok(MicromapBuild {
+        destination: get_object(reader)?,
+        kind: reader.u32()?,
+        flags: reader.u32()?,
+        mode: reader.u32()?,
+        usage_counts: get_micromap_usage_counts(reader)?,
+        data: get_buffer_slice(reader)?,
+        scratch: get_buffer_slice(reader)?,
+        triangle_array: get_buffer_slice(reader)?,
+        triangle_stride: reader.u64()?,
+    })
+}
+
+pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) -> Result<()> {
     match geometry {
         BuildGeometry::Triangles {
             flags,
@@ -1521,6 +1648,7 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
             index,
             index_type,
             transform,
+            micromap,
         } => {
             writer.u8(0);
             writer.u32(*flags);
@@ -1531,6 +1659,13 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
             put_optional_slice(writer, index);
             writer.u32(*index_type);
             put_optional_slice(writer, transform);
+            match micromap {
+                Some(micromap) => {
+                    writer.bool(true);
+                    put_micromap_geometry(writer, micromap)?;
+                }
+                None => writer.bool(false),
+            }
         }
         BuildGeometry::Aabbs {
             flags,
@@ -1548,6 +1683,7 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
             put_buffer_slice(writer, instances);
         }
     }
+    Ok(())
 }
 
 fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
@@ -1561,6 +1697,10 @@ fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
             index: get_optional_slice(reader)?,
             index_type: reader.u32()?,
             transform: get_optional_slice(reader)?,
+            micromap: match reader.bool()? {
+                true => Some(get_micromap_geometry(reader)?),
+                false => None,
+            },
         },
         1 => BuildGeometry::Aabbs {
             flags: reader.u32()?,
@@ -1585,10 +1725,7 @@ pub(crate) fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild)
     put_optional_object(writer, build.source);
     writer.u32(build.flags);
     writer.u32(build.mode);
-    put_vec(writer, &build.geometries, |writer, geometry| {
-        put_geometry(writer, geometry);
-        Ok(())
-    })?;
+    put_vec(writer, &build.geometries, put_geometry)?;
     put_buffer_slice(writer, &build.scratch);
     put_build_ranges(writer, &build.ranges)
 }
@@ -1741,9 +1878,24 @@ impl BuildRanges {
 
 impl AccelerationStructureBuild {
     pub fn deep_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>() as u64)
-            .saturating_add(heap_vec(&self.geometries))
-            .saturating_add(self.ranges.deep_bytes())
+        self.geometries.iter().fold(
+            (std::mem::size_of::<Self>() as u64)
+                .saturating_add(heap_vec(&self.geometries))
+                .saturating_add(self.ranges.deep_bytes()),
+            |total, geometry| match geometry {
+                BuildGeometry::Triangles {
+                    micromap: Some(micromap),
+                    ..
+                } => total.saturating_add(heap_vec(&micromap.usage_counts)),
+                _ => total,
+            },
+        )
+    }
+}
+
+impl MicromapBuild {
+    pub fn deep_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64).saturating_add(heap_vec(&self.usage_counts))
     }
 }
 
@@ -1903,6 +2055,10 @@ impl Command {
                     total.saturating_add(build.deep_bytes())
                 })
             }
+            Self::BuildMicromaps { builds } => builds.iter().fold(0u64, |total, build| {
+                total.saturating_add(heap_vec(&build.usage_counts))
+            }),
+            Self::WriteMicromapsProperties { micromaps, .. } => heap_vec(micromaps),
             Self::PushDescriptorSet { bindings, .. } => {
                 bindings.iter().fold(0u64, |total, binding| {
                     total.saturating_add(binding.deep_bytes())
@@ -1951,6 +2107,9 @@ impl Command {
             | Self::TraceRaysIndirect { .. }
             | Self::TraceRaysIndirect2 { .. }
             | Self::CopyAccelerationStructure { .. }
+            | Self::CopyMicromap { .. }
+            | Self::CopyMicromapToMemory { .. }
+            | Self::CopyMemoryToMicromap { .. }
             | Self::ResetQueryPool { .. }
             | Self::BeginQuery { .. }
             | Self::EndQuery { .. }
@@ -2008,6 +2167,11 @@ impl Command {
                 | Self::CopyQueryPoolResults { .. }
                 | Self::BuildAccelerationStructures { .. }
                 | Self::CopyAccelerationStructure { .. }
+                | Self::BuildMicromaps { .. }
+                | Self::CopyMicromap { .. }
+                | Self::CopyMicromapToMemory { .. }
+                | Self::CopyMemoryToMicromap { .. }
+                | Self::WriteMicromapsProperties { .. }
                 | Self::WriteAccelerationStructuresProperties { .. }
                 | Self::CopyMemory { .. }
                 | Self::CopyMemoryImage { .. }
@@ -2439,6 +2603,30 @@ impl Command {
                 source: get_object(reader)?,
                 destination: get_object(reader)?,
                 mode: reader.u32()?,
+            },
+            tag::BUILD_MICROMAPS => Self::BuildMicromaps {
+                builds: get_vec(reader, get_micromap_build)?,
+            },
+            tag::COPY_MICROMAP => Self::CopyMicromap {
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                mode: reader.u32()?,
+            },
+            tag::COPY_MICROMAP_TO_MEMORY => Self::CopyMicromapToMemory {
+                source: get_object(reader)?,
+                destination: get_buffer_slice(reader)?,
+                mode: reader.u32()?,
+            },
+            tag::COPY_MEMORY_TO_MICROMAP => Self::CopyMemoryToMicromap {
+                source: get_buffer_slice(reader)?,
+                destination: get_object(reader)?,
+                mode: reader.u32()?,
+            },
+            tag::WRITE_MICROMAPS_PROPERTIES => Self::WriteMicromapsProperties {
+                micromaps: get_vec(reader, get_object)?,
+                query_type: reader.u32()?,
+                pool: get_object(reader)?,
+                first: reader.u32()?,
             },
             tag::BIND_DESCRIPTOR_BUFFERS => Self::BindDescriptorBuffers {
                 buffers: get_vec(reader, |reader| {
@@ -2949,6 +3137,45 @@ impl std::fmt::Display for Command {
                 "CopyAccelerationStructure(#{source} to #{destination}, {})",
                 crate::vulkan::names::acceleration_structure_copy_mode(*mode).unwrap_or("unknown")
             ),
+            Self::BuildMicromaps { builds } => {
+                write!(formatter, "BuildMicromaps({} builds)", builds.len())
+            }
+            Self::CopyMicromap {
+                source,
+                destination,
+                mode,
+            } => write!(
+                formatter,
+                "CopyMicromap(#{source} to #{destination}, mode {mode})"
+            ),
+            Self::CopyMicromapToMemory {
+                source,
+                destination,
+                mode,
+            } => write!(
+                formatter,
+                "CopyMicromapToMemory(#{source} to #{} +{}, mode {mode})",
+                destination.buffer, destination.offset
+            ),
+            Self::CopyMemoryToMicromap {
+                source,
+                destination,
+                mode,
+            } => write!(
+                formatter,
+                "CopyMemoryToMicromap(#{} +{} to #{destination}, mode {mode})",
+                source.buffer, source.offset
+            ),
+            Self::WriteMicromapsProperties {
+                micromaps,
+                query_type,
+                pool,
+                first,
+            } => write!(
+                formatter,
+                "WriteMicromapsProperties({} micromaps, type {query_type}, #{pool} from {first})",
+                micromaps.len()
+            ),
             Self::PushDescriptorSet {
                 bind_point,
                 layout,
@@ -3353,6 +3580,211 @@ mod tests {
                 assert_eq!(bind_point, 1_000_165_000);
                 assert_eq!(layout, ObjectId::from_raw(9));
                 assert_eq!(set, 3);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+    }
+
+    #[test]
+    fn acceleration_structure_geometry_round_trips_a_micromap() {
+        let build = AccelerationStructureBuild {
+            destination: ObjectId::from_raw(1),
+            source: None,
+            flags: 0,
+            mode: 0,
+            geometries: vec![BuildGeometry::Triangles {
+                flags: 0,
+                vertex: BufferSlice {
+                    buffer: ObjectId::from_raw(2),
+                    offset: 0,
+                },
+                vertex_format: 0,
+                vertex_stride: 12,
+                max_vertex: 5,
+                index: None,
+                index_type: 1_000_265_000,
+                transform: None,
+                micromap: Some(MicromapGeometry {
+                    micromap: ObjectId::from_raw(3),
+                    index_type: 1,
+                    index_buffer: Some(BufferSlice {
+                        buffer: ObjectId::from_raw(4),
+                        offset: 8,
+                    }),
+                    index_stride: 4,
+                    base_triangle: 7,
+                    usage_counts: vec![MicromapUsageCount {
+                        format: 1,
+                        count: 2,
+                        subdivision_level: 3,
+                    }],
+                }),
+            }],
+            ranges: BuildRanges::Direct(vec![BuildRange {
+                primitive_count: 2,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }]),
+            scratch: BufferSlice {
+                buffer: ObjectId::from_raw(5),
+                offset: 16,
+            },
+        };
+        let mut writer = Writer::new();
+        put_build(&mut writer, &build).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        let decoded = get_build(&mut reader).unwrap();
+        let BuildGeometry::Triangles { micromap, .. } = &decoded.geometries[0] else {
+            panic!("expected triangles");
+        };
+        let micromap = micromap.as_ref().expect("micromap survives the round trip");
+        assert_eq!(micromap.micromap, ObjectId::from_raw(3));
+        assert_eq!(micromap.index_type, 1);
+        assert_eq!(micromap.index_buffer.unwrap().buffer, ObjectId::from_raw(4));
+        assert_eq!(micromap.index_buffer.unwrap().offset, 8);
+        assert_eq!(micromap.index_stride, 4);
+        assert_eq!(micromap.base_triangle, 7);
+        assert_eq!(micromap.usage_counts[0].format, 1);
+        assert_eq!(micromap.usage_counts[0].count, 2);
+        assert_eq!(micromap.usage_counts[0].subdivision_level, 3);
+    }
+
+    #[test]
+    fn micromap_commands_decode_their_operands() {
+        let build = MicromapBuild {
+            destination: ObjectId::from_raw(31),
+            kind: 0,
+            flags: 2,
+            mode: 0,
+            usage_counts: vec![
+                MicromapUsageCount {
+                    format: 1,
+                    count: 7,
+                    subdivision_level: 3,
+                },
+                MicromapUsageCount {
+                    format: 2,
+                    count: 9,
+                    subdivision_level: 0,
+                },
+            ],
+            data: BufferSlice {
+                buffer: ObjectId::from_raw(32),
+                offset: 64,
+            },
+            scratch: BufferSlice {
+                buffer: ObjectId::from_raw(33),
+                offset: 128,
+            },
+            triangle_array: BufferSlice {
+                buffer: ObjectId::from_raw(34),
+                offset: 256,
+            },
+            triangle_stride: 8,
+        };
+        let mut writer = Writer::new();
+        writer.u8(tag::BUILD_MICROMAPS);
+        writer.count(1).unwrap();
+        put_micromap_build(&mut writer, &build).unwrap();
+        writer.u8(tag::COPY_MICROMAP);
+        put_object(&mut writer, ObjectId::from_raw(31));
+        put_object(&mut writer, ObjectId::from_raw(35));
+        writer.u32(0);
+        writer.u8(tag::COPY_MICROMAP_TO_MEMORY);
+        put_object(&mut writer, ObjectId::from_raw(31));
+        put_buffer_slice(
+            &mut writer,
+            &BufferSlice {
+                buffer: ObjectId::from_raw(36),
+                offset: 4,
+            },
+        );
+        writer.u32(1);
+        writer.u8(tag::COPY_MEMORY_TO_MICROMAP);
+        put_buffer_slice(
+            &mut writer,
+            &BufferSlice {
+                buffer: ObjectId::from_raw(36),
+                offset: 8,
+            },
+        );
+        put_object(&mut writer, ObjectId::from_raw(35));
+        writer.u32(2);
+        writer.u8(tag::WRITE_MICROMAPS_PROPERTIES);
+        writer.count(2).unwrap();
+        writer.u32(31);
+        writer.u32(35);
+        writer.u32(3);
+        put_object(&mut writer, ObjectId::from_raw(37));
+        writer.u32(5);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        match Command::decode(&mut reader).unwrap() {
+            Command::BuildMicromaps { builds } => {
+                assert_eq!(builds.len(), 1);
+                let decoded = &builds[0];
+                assert_eq!(decoded.destination, ObjectId::from_raw(31));
+                assert_eq!(decoded.flags, 2);
+                assert_eq!(decoded.usage_counts.len(), 2);
+                assert_eq!(decoded.usage_counts[0].subdivision_level, 3);
+                assert_eq!(decoded.data.buffer, ObjectId::from_raw(32));
+                assert_eq!(decoded.scratch.offset, 128);
+                assert_eq!(decoded.triangle_array.offset, 256);
+                assert_eq!(decoded.triangle_stride, 8);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::CopyMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                assert_eq!(source, ObjectId::from_raw(31));
+                assert_eq!(destination, ObjectId::from_raw(35));
+                assert_eq!(mode, 0);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::CopyMicromapToMemory {
+                source,
+                destination,
+                mode,
+            } => {
+                assert_eq!(source, ObjectId::from_raw(31));
+                assert_eq!(destination.buffer, ObjectId::from_raw(36));
+                assert_eq!(destination.offset, 4);
+                assert_eq!(mode, 1);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::CopyMemoryToMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                assert_eq!(source.buffer, ObjectId::from_raw(36));
+                assert_eq!(source.offset, 8);
+                assert_eq!(destination, ObjectId::from_raw(35));
+                assert_eq!(mode, 2);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::WriteMicromapsProperties {
+                micromaps,
+                query_type,
+                pool,
+                first,
+            } => {
+                assert_eq!(micromaps, [ObjectId::from_raw(31), ObjectId::from_raw(35)]);
+                assert_eq!(query_type, 3);
+                assert_eq!(pool, ObjectId::from_raw(37));
+                assert_eq!(first, 5);
             }
             command => panic!("unexpected command {command:?}"),
         }

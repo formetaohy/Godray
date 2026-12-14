@@ -99,6 +99,15 @@ pub struct OptionalCommands {
     pub set_representative_fragment_test_enable: Option<FnCmdSetBool>,
     pub set_attachment_feedback_loop_enable: Option<FnCmdSetUint>,
     pub set_depth_clamp_range: Option<crate::address::FnCmdSetDepthClampRange>,
+    pub create_micromap: Option<vk::PFN_vkCreateMicromapEXT>,
+    pub destroy_micromap: Option<vk::PFN_vkDestroyMicromapEXT>,
+    pub cmd_build_micromaps: Option<vk::PFN_vkCmdBuildMicromapsEXT>,
+    pub cmd_copy_micromap: Option<vk::PFN_vkCmdCopyMicromapEXT>,
+    pub cmd_copy_micromap_to_memory: Option<vk::PFN_vkCmdCopyMicromapToMemoryEXT>,
+    pub cmd_copy_memory_to_micromap: Option<vk::PFN_vkCmdCopyMemoryToMicromapEXT>,
+    pub cmd_write_micromaps_properties: Option<vk::PFN_vkCmdWriteMicromapsPropertiesEXT>,
+    pub build_micromaps: Option<vk::PFN_vkBuildMicromapsEXT>,
+    pub get_micromap_build_sizes: Option<vk::PFN_vkGetMicromapBuildSizesEXT>,
 }
 
 #[repr(C)]
