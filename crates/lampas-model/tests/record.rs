@@ -34,6 +34,25 @@ fn frame_end_round_trip_and_identity() {
 }
 
 #[test]
+fn frame_semaphores_round_trip_preserves_state() {
+    let record = Record::FrameSemaphores {
+        frame: 9,
+        signaled: vec![ObjectId::from_raw(11), ObjectId::from_raw(12)],
+    };
+    let decoded = round_trip(&record);
+    let Record::FrameSemaphores { frame, signaled } = decoded else {
+        panic!("frame semaphores decode as frame semaphores");
+    };
+    assert_eq!(frame, 9);
+    assert_eq!(
+        signaled,
+        vec![ObjectId::from_raw(11), ObjectId::from_raw(12)]
+    );
+    assert_eq!(record.chunk_id(), ids::FRAME_SEMAPHORES);
+    assert_eq!(record.category(), Category::Metadata);
+}
+
+#[test]
 fn object_destroyed_round_trip_preserves_id() {
     let record = Record::ObjectDestroyed(ObjectId::from_raw(991));
     let decoded = round_trip(&record);

@@ -434,6 +434,7 @@ impl Layer {
         }
         self.presented_image = present.presented();
         self.present_count = self.present_count.saturating_add(1);
+        crate::state::note_binary_semaphores(&present.waits, &[]);
         self.extend_frame_stream(Record::Present(present));
         if self.present_count >= self.capture_last() {
             self.boundary_taken = true;
@@ -673,6 +674,7 @@ impl Layer {
                 }
             }
         }
+        crate::state::note_binary_semaphores(&waits, &signals);
         self.extend_frame_stream(Record::SparseBind(lampas_model::vulkan::SparseBind {
             sequence,
             queue: queue_id,
@@ -719,6 +721,7 @@ impl Layer {
             .enumerate()
         {
             recordings.extend(submit.recordings.iter().copied());
+            crate::state::note_binary_semaphores(&submit.waits, &submit.signals);
             self.extend_frame_stream(Record::Submit(Submission {
                 sequence,
                 queue,
@@ -1600,6 +1603,13 @@ impl Layer {
             self.last_submitted_recordings.clear();
         }
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
+        let signaled = crate::state::binary_semaphore_snapshot();
+        if !signaled.is_empty() {
+            self.extend_frame_stream(Record::FrameSemaphores {
+                frame: self.frame_index,
+                signaled,
+            });
+        }
         self.frame_open = true;
         self.seed_event_states();
     }

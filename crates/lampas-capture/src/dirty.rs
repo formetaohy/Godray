@@ -551,7 +551,12 @@ pub fn sparse_ranges(resource: ObjectId, size: u64, frame: u32) -> Option<Vec<(u
             }
         }
     }
-    let merged = aligned_segments(ranges, 0, size);
+    let merged = aligned_segments(
+        ranges,
+        0,
+        size,
+        lampas_model::vulkan::manifest::DEDUP_BLOCK_BYTES,
+    );
     (!merged.is_empty()).then_some(merged)
 }
 
@@ -959,7 +964,7 @@ pub fn clip_ranges(resource: ObjectId, offset: u64, size: u64) -> Clip {
     {
         return Clip::Full;
     }
-    if !baseline_buffer_covers(resource, offset, offset.saturating_add(size)) {
+    if offset != 0 || !baseline_buffer_covers(resource, size) {
         return Clip::Full;
     }
     let Some(dirty) = tracker.dirty(resource) else {
@@ -973,123 +978,148 @@ pub fn clip_ranges(resource: ObjectId, offset: u64, size: u64) -> Clip {
             if clipped.is_empty() {
                 return Clip::Skip;
             }
-            clip_of(aligned_segments(clipped, offset, size), offset, size)
+            clip_of(
+                aligned_segments(
+                    clipped,
+                    offset,
+                    size,
+                    lampas_model::vulkan::manifest::DEDUP_BLOCK_BYTES,
+                ),
+                offset,
+                size,
+            )
         }
     }
 }
 
-pub struct MemorySpan {
-    pub end: u64,
-    pub offset: u64,
-    pub bytes: Arc<Vec<u8>>,
+#[derive(Clone, Copy)]
+pub struct BaselineSpan {
+    pub len: u64,
+    pub key: [u8; 16],
 }
 
-#[derive(Default)]
-pub struct MemoryCoverage {
-    spans: BTreeMap<u64, MemorySpan>,
+pub struct KeyCoverage {
+    base: u64,
+    spans: BTreeMap<u64, BaselineSpan>,
 }
 
-impl MemoryCoverage {
-    fn span_at(&self, position: u64) -> Option<(u64, &MemorySpan)> {
-        self.spans
-            .range(..=position)
-            .next_back()
-            .filter(|(_, span)| span.end > position)
-            .map(|(start, span)| (*start, span))
+impl Default for KeyCoverage {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl KeyCoverage {
+    fn new(base: u64) -> Self {
+        Self {
+            base,
+            spans: BTreeMap::new(),
+        }
     }
 
-    pub fn uncovered(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
-        let mut holes = Vec::new();
-        let mut cursor = start;
-        while cursor < end {
-            match self.span_at(cursor) {
-                Some((_, span)) => cursor = span.end,
-                None => {
-                    let hole_end = self
-                        .spans
-                        .range((cursor + 1)..end)
-                        .next()
-                        .map(|(key, _)| (*key).min(end))
-                        .unwrap_or(end);
-                    holes.push((cursor, hole_end.saturating_sub(cursor)));
-                    cursor = hole_end;
-                }
-            }
-        }
-        holes
-    }
-
-    pub fn pieces(&self, start: u64, end: u64) -> Vec<(u64, Arc<Vec<u8>>, u64)> {
-        let mut pieces = Vec::new();
-        let mut cursor = start;
-        while cursor < end {
-            let Some((span_start, span)) = self.span_at(cursor) else {
-                break;
-            };
-            let piece_end = span.end.min(end);
-            pieces.push((
-                piece_end - cursor,
-                Arc::clone(&span.bytes),
-                span.offset.saturating_add(cursor - span_start),
-            ));
-            cursor = piece_end;
-        }
-        pieces
-    }
-
-    pub fn trim(&mut self, start: u64, end: u64) {
-        if end <= start {
-            return;
-        }
-        let overlapping: Vec<(u64, u64, u64, Arc<Vec<u8>>)> = self
+    fn remove_overlapping(&mut self, start: u64, end: u64) {
+        let overlapping: Vec<u64> = self
             .spans
             .range(..end)
-            .rev()
-            .take_while(|(_, span)| span.end > start)
-            .map(|(key, span)| (*key, span.end, span.offset, Arc::clone(&span.bytes)))
+            .filter(|(span_start, span)| {
+                **span_start < end && span_start.saturating_add(span.len) > start
+            })
+            .map(|(span_start, _)| *span_start)
             .collect();
-        for (key, _, _, _) in &overlapping {
-            self.spans.remove(key);
-        }
-        for (span_start, span_end, span_offset, bytes) in overlapping {
-            if span_start < start {
-                self.spans.insert(
-                    span_start,
-                    MemorySpan {
-                        end: start,
-                        offset: span_offset,
-                        bytes: Arc::clone(&bytes),
-                    },
-                );
-            }
-            if span_end > end {
-                self.spans.insert(
-                    end,
-                    MemorySpan {
-                        end: span_end,
-                        offset: span_offset.saturating_add(end - span_start),
-                        bytes,
-                    },
-                );
-            }
+        for span_start in overlapping {
+            self.spans.remove(&span_start);
         }
     }
 
-    pub fn insert(&mut self, start: u64, len: u64, bytes: Arc<Vec<u8>>, offset: u64) {
+    fn insert(&mut self, start: u64, len: u64, key: [u8; 16]) {
         let end = start.saturating_add(len);
         if end <= start {
             return;
         }
-        self.trim(start, end);
-        self.spans.insert(start, MemorySpan { end, offset, bytes });
+        self.remove_overlapping(start, end);
+        self.spans.insert(start, BaselineSpan { len, key });
     }
+
+    fn trim(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        self.remove_overlapping(start, end);
+    }
+
+    fn covers(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return true;
+        }
+        if start < self.base {
+            return false;
+        }
+        let mut cursor = start;
+        while cursor < end {
+            let Some((&span_start, span)) = self.spans.range(..=cursor).next_back() else {
+                return false;
+            };
+            if span_start != cursor {
+                return false;
+            }
+            cursor = span_start.saturating_add(span.len);
+        }
+        cursor == end
+    }
+
+    fn pieces(&self, start: u64, end: u64) -> Vec<BaselineSpan> {
+        if !self.covers(start, end) {
+            return Vec::new();
+        }
+        let mut pieces = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            let Some((&span_start, span)) = self.spans.range(..=cursor).next_back() else {
+                return Vec::new();
+            };
+            pieces.push(*span);
+            cursor = span_start.saturating_add(span.len);
+        }
+        pieces
+    }
+
+    fn clear(&mut self) {
+        self.spans.clear();
+    }
+
+    fn trim_absolute(&mut self, start: u64, end: u64) {
+        let start = start.max(self.base);
+        if end > start {
+            self.trim(start, end);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BaselineId {
+    Buffer,
+    Memory(u64),
+    Image((u32, u32, u32, u32)),
 }
 
 #[derive(Default)]
 pub struct ResourceBaseline {
-    pub buffer: MemoryCoverage,
-    pub memory: MemoryCoverage,
-    pub image_layers: BTreeMap<(u32, u32, u32, u32), Arc<Vec<u8>>>,
+    buffer: KeyCoverage,
+    memory: BTreeMap<u64, KeyCoverage>,
+    image_layers: BTreeMap<(u32, u32, u32, u32), KeyCoverage>,
+    versions: BTreeMap<BaselineId, u64>,
+}
+
+impl ResourceBaseline {
+    fn admit(&mut self, id: BaselineId, version: u64) -> bool {
+        match self.versions.get(&id) {
+            Some(&current) if version < current => false,
+            _ => {
+                self.versions.insert(id, version);
+                true
+            }
+        }
+    }
 }
 
 fn baselines() -> &'static RwLock<BTreeMap<ObjectId, ResourceBaseline>> {
@@ -1097,11 +1127,18 @@ fn baselines() -> &'static RwLock<BTreeMap<ObjectId, ResourceBaseline>> {
     BASELINES.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
-pub fn baseline_buffer_view(
-    resource: ObjectId,
-    start: u64,
-    end: u64,
-) -> Vec<(u64, Arc<Vec<u8>>, u64)> {
+pub fn baseline_buffer_covers(resource: ObjectId, size: u64) -> bool {
+    if size == 0 {
+        return true;
+    }
+    baselines()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&resource)
+        .is_some_and(|baseline| baseline.buffer.covers(0, size))
+}
+
+pub fn baseline_buffer_keys(resource: ObjectId, start: u64, end: u64) -> Vec<BaselineSpan> {
     baselines()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1110,44 +1147,51 @@ pub fn baseline_buffer_view(
         .unwrap_or_default()
 }
 
-pub fn baseline_buffer_covers(resource: ObjectId, start: u64, end: u64) -> bool {
-    if end <= start {
-        return true;
-    }
-    let table = baselines()
-        .read()
+pub fn insert_buffer_key(resource: ObjectId, start: u64, len: u64, key: [u8; 16], version: u64) {
+    let mut table = baselines()
+        .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    table
-        .get(&resource)
-        .is_some_and(|baseline| baseline.buffer.uncovered(start, end).is_empty())
+    let baseline = table.entry(resource).or_default();
+    if baseline.admit(BaselineId::Buffer, version) {
+        baseline.buffer.insert(start, len, key);
+    }
 }
 
-pub fn insert_buffer_span(
-    resource: ObjectId,
-    start: u64,
-    len: u64,
-    bytes: Arc<Vec<u8>>,
-    offset: u64,
-) {
-    baselines()
+pub fn clear_buffer_baseline(resource: ObjectId, version: u64) {
+    if let Some(baseline) = baselines()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(resource)
-        .or_default()
-        .buffer
-        .insert(start, len, bytes, offset);
+        .get_mut(&resource)
+        && baseline.admit(BaselineId::Buffer, version)
+    {
+        baseline.buffer.clear();
+    }
 }
 
-pub fn baseline_memory_view(
-    resource: ObjectId,
-    start: u64,
-    end: u64,
-) -> Vec<(u64, Arc<Vec<u8>>, u64)> {
+pub fn baseline_memory_covers(resource: ObjectId, base: u64, size: u64) -> bool {
+    if size == 0 {
+        return true;
+    }
     baselines()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&resource)
-        .map(|baseline| baseline.memory.pieces(start, end))
+        .and_then(|baseline| baseline.memory.get(&base))
+        .is_some_and(|coverage| coverage.covers(base, base.saturating_add(size)))
+}
+
+pub fn baseline_memory_keys(
+    resource: ObjectId,
+    base: u64,
+    start: u64,
+    end: u64,
+) -> Vec<BaselineSpan> {
+    baselines()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&resource)
+        .and_then(|baseline| baseline.memory.get(&base))
+        .map(|coverage| coverage.pieces(start, end))
         .unwrap_or_default()
 }
 
@@ -1161,33 +1205,67 @@ pub fn trim_memory_baseline(resource: ObjectId, ranges: &[(u64, u64)]) {
     let Some(baseline) = table.get_mut(&resource) else {
         return;
     };
-    for &(start, end) in ranges {
-        baseline.memory.trim(start, end);
+    for coverage in baseline.memory.values_mut() {
+        for &(start, end) in ranges {
+            coverage.trim_absolute(start, end);
+        }
     }
 }
 
-pub fn insert_memory_span(
+pub fn insert_memory_key(
     resource: ObjectId,
+    base: u64,
     start: u64,
     len: u64,
-    bytes: Arc<Vec<u8>>,
-    offset: u64,
+    key: [u8; 16],
+    version: u64,
 ) {
-    baselines()
+    let mut table = baselines()
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(resource)
-        .or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let baseline = table.entry(resource).or_default();
+    if !baseline.admit(BaselineId::Memory(base), version) {
+        return;
+    }
+    let coverage = baseline
         .memory
-        .insert(start, len, bytes, offset);
+        .entry(base)
+        .or_insert_with(|| KeyCoverage::new(base));
+    coverage.insert(start, len, key);
 }
 
-pub fn baseline_image_layer(resource: ObjectId, key: (u32, u32, u32, u32)) -> Option<Arc<Vec<u8>>> {
-    baselines()
+pub fn clear_memory_baseline(resource: ObjectId, base: u64, size: u64, version: u64) {
+    let mut table = baselines()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(baseline) = table.get_mut(&resource)
+        && baseline.admit(BaselineId::Memory(base), version)
+    {
+        if let Some(coverage) = baseline.memory.get_mut(&base) {
+            coverage.trim_absolute(base, base.saturating_add(size));
+        }
+        baseline
+            .memory
+            .retain(|_, coverage| !coverage.spans.is_empty());
+    }
+}
+
+pub fn baseline_image_layer(
+    resource: ObjectId,
+    key: (u32, u32, u32, u32),
+) -> Option<Vec<BaselineSpan>> {
+    let table = baselines()
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&resource)
-        .and_then(|baseline| baseline.image_layers.get(&key).cloned())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let coverage = table.get(&resource)?.image_layers.get(&key)?;
+    Some(coverage.pieces(0, coverage_end(coverage)?))
+}
+
+fn coverage_end(coverage: &KeyCoverage) -> Option<u64> {
+    coverage
+        .spans
+        .last_key_value()
+        .map(|(start, span)| start.saturating_add(span.len))
 }
 
 pub fn baseline_covers_image_layer(resource: ObjectId, key: (u32, u32, u32, u32)) -> bool {
@@ -1198,38 +1276,75 @@ pub fn baseline_covers_image_layer(resource: ObjectId, key: (u32, u32, u32, u32)
         .is_some_and(|baseline| baseline.image_layers.contains_key(&key))
 }
 
-pub fn insert_image_layer_baseline(
+pub fn insert_image_key(
     resource: ObjectId,
     key: (u32, u32, u32, u32),
-    bytes: Arc<Vec<u8>>,
+    start: u64,
+    len: u64,
+    dedup: [u8; 16],
+    version: u64,
 ) {
-    baselines()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(resource)
-        .or_default()
-        .image_layers
-        .insert(key, bytes);
-}
-
-pub fn retain_image_layers(resource: ObjectId, keep: &BTreeSet<(u32, u32, u32, u32)>) {
     let mut table = baselines()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(baseline) = table.get_mut(&resource) {
-        baseline.image_layers.retain(|key, _| keep.contains(key));
+    let baseline = table.entry(resource).or_default();
+    if !baseline.admit(BaselineId::Image(key), version) {
+        return;
+    }
+    baseline
+        .image_layers
+        .entry(key)
+        .or_insert_with(|| KeyCoverage::new(0))
+        .insert(start, len, dedup);
+}
+
+pub fn clear_image_layer(resource: ObjectId, key: (u32, u32, u32, u32), version: u64) {
+    if let Some(baseline) = baselines()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(&resource)
+        && baseline.admit(BaselineId::Image(key), version)
+    {
+        baseline.image_layers.remove(&key);
     }
 }
 
-fn aligned_segments(mut ranges: Vec<(u64, u64)>, offset: u64, size: u64) -> Vec<(u64, u64)> {
+pub fn retain_image_layers(
+    resource: ObjectId,
+    keep: &BTreeSet<(u32, u32, u32, u32)>,
+    version: u64,
+) {
+    let mut table = baselines()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(baseline) = table.get_mut(&resource)
+        && !keep.is_empty()
+    {
+        for key in baseline.image_layers.keys().copied().collect::<Vec<_>>() {
+            if !keep.contains(&key) && baseline.admit(BaselineId::Image(key), version) {
+                baseline.image_layers.remove(&key);
+            }
+        }
+    }
+}
+
+fn aligned_segments(
+    mut ranges: Vec<(u64, u64)>,
+    offset: u64,
+    size: u64,
+    align: u64,
+) -> Vec<(u64, u64)> {
     let end_bound = offset.saturating_add(size);
     crate::sparse::merge_ranges(&mut ranges);
     let aligned: Vec<(u64, u64)> = ranges
         .iter()
         .map(|&(start, length)| {
             let end = start.saturating_add(length);
-            let aligned_start = start & !3u64;
-            let aligned_end = end.saturating_add(3) & !3u64;
+            let aligned_start =
+                offset.saturating_add((start.saturating_sub(offset)) & !(align - 1));
+            let aligned_end = offset.saturating_add(
+                (end.saturating_sub(offset).saturating_add(align - 1)) & !(align - 1),
+            );
             let first = aligned_start.max(offset);
             let last = aligned_end.min(end_bound);
             (first, last.saturating_sub(first))
@@ -1273,7 +1388,6 @@ pub fn clip_memory(resource: ObjectId, range_offset: u64, size: u64) -> Clip {
         }
         return Clip::Full;
     }
-    let end = range_offset.saturating_add(size);
     let mut need: Vec<(u64, u64)> = Vec::new();
     if let Some(dirty) = tracker.dirty(resource) {
         match dirty.coverage() {
@@ -1288,26 +1402,115 @@ pub fn clip_memory(resource: ObjectId, range_offset: u64, size: u64) -> Clip {
         }
     }
     drop(tracker);
-    let holes = {
-        let table = baselines()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match table.get(&resource) {
-            Some(baseline) => baseline.memory.uncovered(range_offset, end),
-            None => vec![(range_offset, size)],
+    if !baseline_memory_covers(resource, range_offset, size) {
+        if trace {
+            eprintln!("cliptrace memory#{resource} full-reason=baseline");
         }
-    };
+        return Clip::Full;
+    }
     if trace {
-        let hole_bytes: u64 = holes.iter().map(|&(_, len)| len).sum();
         eprintln!(
-            "cliptrace memory#{resource} holes={hole_bytes} needspans={}",
+            "cliptrace memory#{resource} baseline=full needspans={}",
             need.len()
         );
     }
-    need.extend(holes);
     clip_of(
-        aligned_segments(need, range_offset, size),
+        aligned_segments(
+            need,
+            range_offset,
+            size,
+            lampas_model::vulkan::manifest::DEDUP_BLOCK_BYTES,
+        ),
         range_offset,
         size,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const WINDOW: u64 = lampas_model::vulkan::manifest::DEDUP_BLOCK_BYTES;
+
+    fn resource() -> ObjectId {
+        static NEXT: AtomicU32 = AtomicU32::new(1_000_000);
+        ObjectId::from_raw(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn key(byte: u8) -> [u8; 16] {
+        [byte; 16]
+    }
+
+    #[test]
+    fn key_coverage_requires_exact_window_continuation() {
+        let mut coverage = KeyCoverage::new(0);
+        coverage.insert(0, WINDOW, key(1));
+        coverage.insert(WINDOW, WINDOW, key(2));
+        assert!(coverage.covers(0, WINDOW * 2));
+        assert_eq!(
+            coverage
+                .pieces(0, WINDOW * 2)
+                .into_iter()
+                .map(|span| span.key)
+                .collect::<Vec<_>>(),
+            vec![key(1), key(2)]
+        );
+        assert!(!coverage.covers(0, WINDOW * 3));
+        assert!(!coverage.covers(WINDOW / 2, WINDOW * 3 / 2));
+    }
+
+    #[test]
+    fn replacing_a_window_drops_its_old_key() {
+        let mut coverage = KeyCoverage::new(0);
+        coverage.insert(0, WINDOW, key(1));
+        coverage.insert(0, WINDOW, key(9));
+        assert_eq!(coverage.pieces(0, WINDOW)[0].key, key(9));
+        coverage.trim(WINDOW / 2, WINDOW);
+        assert!(!coverage.covers(0, WINDOW));
+    }
+
+    #[test]
+    fn baseline_admits_only_the_newest_snapshot() {
+        let id = resource();
+        insert_buffer_key(id, 0, WINDOW, key(5), 7);
+        insert_buffer_key(id, 0, WINDOW, key(4), 6);
+        assert_eq!(baseline_buffer_keys(id, 0, WINDOW)[0].key, key(5));
+        insert_buffer_key(id, 0, WINDOW, key(9), 8);
+        insert_buffer_key(id, 0, WINDOW, key(1), 7);
+        assert_eq!(baseline_buffer_keys(id, 0, WINDOW)[0].key, key(9));
+        clear_buffer_baseline(id, 7);
+        assert!(baseline_buffer_covers(id, WINDOW));
+        clear_buffer_baseline(id, 8);
+        assert!(!baseline_buffer_covers(id, WINDOW));
+    }
+
+    #[test]
+    fn memory_keys_are_scoped_to_their_range_base() {
+        let id = resource();
+        insert_memory_key(id, 0x1000, 0x1000, WINDOW, key(3), 4);
+        assert!(baseline_memory_covers(id, 0x1000, WINDOW));
+        assert!(!baseline_memory_covers(id, 0x2000, WINDOW));
+        assert_eq!(
+            baseline_memory_keys(id, 0x1000, 0x1000, 0x1000 + WINDOW)[0].key,
+            key(3)
+        );
+    }
+
+    #[test]
+    fn image_layers_keep_every_window_and_version() {
+        let id = resource();
+        let layer = (1, 2, 3, 0);
+        insert_image_key(id, layer, 0, WINDOW, key(1), 5);
+        insert_image_key(id, layer, WINDOW, WINDOW / 2, key(2), 5);
+        let spans = baseline_image_layer(id, layer).unwrap();
+        assert_eq!(
+            spans.iter().map(|span| span.len).sum::<u64>(),
+            WINDOW * 3 / 2
+        );
+        clear_image_layer(id, layer, 4);
+        assert!(baseline_covers_image_layer(id, layer));
+        clear_image_layer(id, layer, 5);
+        assert!(!baseline_covers_image_layer(id, layer));
+    }
 }

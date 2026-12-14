@@ -210,6 +210,11 @@ fn copy_frames(
                     copy_chunk(source, spool, &chunk)?;
                 }
             }
+            Some(Record::FrameSemaphores { frame, .. }) => {
+                if frame == plan.frame {
+                    copy_chunk(source, spool, &chunk)?;
+                }
+            }
             Some(Record::Submit(mut submission)) => {
                 if plan.frame_sequences.contains(&submission.sequence) {
                     submission

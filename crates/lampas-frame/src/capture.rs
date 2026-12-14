@@ -345,6 +345,7 @@ pub struct Capture {
     pub query_index: BTreeMap<(ObjectId, u32), Vec<usize>>,
     pub query_origin: BTreeMap<u32, f64>,
     pub frame_ops: Vec<FrameOp>,
+    pub signaled_semaphores: BTreeMap<u32, BTreeSet<ObjectId>>,
     pub warnings: Vec<String>,
     pub frames: Vec<u32>,
     pub path: PathBuf,
@@ -677,6 +678,7 @@ impl Capture {
             query_index: BTreeMap::new(),
             query_origin: BTreeMap::new(),
             frame_ops: Vec::new(),
+            signaled_semaphores: BTreeMap::new(),
             warnings: Vec::new(),
             frames: Vec::new(),
             path: PathBuf::new(),
@@ -1144,6 +1146,11 @@ impl Capture {
                 }
                 Record::FrameBegin(index) => capture.frames.push(index),
                 Record::FrameEnd(_) => {}
+                Record::FrameSemaphores { frame, signaled } => {
+                    capture
+                        .signaled_semaphores
+                        .insert(frame, signaled.into_iter().collect());
+                }
                 Record::Warning(message) => capture.warnings.push(message),
             }
         }

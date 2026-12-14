@@ -308,7 +308,7 @@ impl Domain {
 
     pub fn stage_job(&mut self, job: CaptureJob, warnings: Vec<String>) -> Option<u64> {
         let started = std::time::Instant::now();
-        self.drain_content();
+        self.join_content();
         let stage = job.stage;
         let mut pending = Pending::new(stage, job.frame_index, tables().content_stream());
         let mut messages = job.warnings;
@@ -628,6 +628,7 @@ impl Pool {
 pub enum PieceSource {
     Device { block: usize, offset: u64 },
     Bytes { bytes: Arc<Vec<u8>>, offset: u64 },
+    Key { key: [u8; 16] },
 }
 
 #[derive(Clone)]
@@ -665,6 +666,20 @@ impl PieceSet {
         Self::single(size, PieceSource::Bytes { bytes, offset: 0 })
     }
 
+    fn keys(size: u64, spans: &[crate::dirty::BaselineSpan]) -> Self {
+        let mut pieces = Vec::with_capacity(spans.len());
+        let mut cursor = 0u64;
+        for span in spans {
+            pieces.push(Piece {
+                start: cursor,
+                len: span.len,
+                source: PieceSource::Key { key: span.key },
+            });
+            cursor = cursor.saturating_add(span.len);
+        }
+        Self { size, pieces }
+    }
+
     fn complete(&self) -> bool {
         let mut cursor = 0u64;
         for piece in &self.pieces {
@@ -683,24 +698,13 @@ impl PieceSet {
     }
 }
 
-#[derive(Clone)]
-pub enum SpanSource {
-    Device { block: usize, offset: u64 },
-    Bytes { bytes: Arc<Vec<u8>>, offset: u64 },
-}
-
-pub enum Writeback {
-    Memory {
-        start: u64,
-        len: u64,
-        source: SpanSource,
-    },
-    ImageLayer {
-        key: (u32, u32, u32, u32),
-        len: u64,
-        source: SpanSource,
-    },
-    Buffer,
+impl PieceSource {
+    fn key(&self) -> Option<[u8; 16]> {
+        match self {
+            Self::Key { key } => Some(*key),
+            Self::Device { .. } | Self::Bytes { .. } => None,
+        }
+    }
 }
 
 pub struct Item {
@@ -708,7 +712,6 @@ pub struct Item {
     layers: Vec<Option<PieceSet>>,
     buffer_pieces: Option<PieceSet>,
     gaps: Vec<lampas_model::vulkan::ContentGap>,
-    writebacks: Vec<Writeback>,
     terminal: bool,
     image_keys: Vec<(u32, u32, u32, u32)>,
     claims: Vec<crate::dirty::DirtyClaim>,
@@ -718,17 +721,11 @@ fn aspect_key(aspect: ImageAspect) -> u32 {
     aspect as u32
 }
 
-pub struct BaselineSlice {
-    pub len: u64,
-    pub bytes: Arc<Vec<u8>>,
-    pub offset: u64,
-}
-
 fn compose_pieces(
     total: u64,
     segments: &[(u64, u64)],
     copied: impl Fn(u64, u64) -> PieceSource,
-    baseline: impl Fn(u64, u64) -> Vec<BaselineSlice>,
+    baseline: impl Fn(u64, u64) -> Vec<crate::dirty::BaselineSpan>,
 ) -> PieceSet {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut cursor = 0u64;
@@ -742,10 +739,7 @@ fn compose_pieces(
                 pieces.push(Piece {
                     start: covered,
                     len: slice.len,
-                    source: PieceSource::Bytes {
-                        bytes: slice.bytes,
-                        offset: slice.offset,
-                    },
+                    source: PieceSource::Key { key: slice.key },
                 });
                 covered += slice.len;
             }
@@ -767,10 +761,7 @@ fn compose_pieces(
             pieces.push(Piece {
                 start: covered,
                 len: slice.len,
-                source: PieceSource::Bytes {
-                    bytes: slice.bytes,
-                    offset: slice.offset,
-                },
+                source: PieceSource::Key { key: slice.key },
             });
             covered += slice.len;
         }
@@ -809,127 +800,6 @@ fn compose_sparse_pieces(
     PieceSet {
         size: total,
         pieces,
-    }
-}
-
-impl Item {
-    pub fn apply_stitch(&mut self, prepared: Option<&Arc<PreparedRead>>) {
-        if self.terminal {
-            return;
-        }
-        let id = self.captured.content.resource();
-        let writebacks = std::mem::take(&mut self.writebacks);
-        for writeback in writebacks {
-            match writeback {
-                Writeback::Memory { start, len, source } => {
-                    if len == 0 {
-                        continue;
-                    }
-                    let Some((bytes, arc_offset)) = self.materialize(prepared, len, &source) else {
-                        continue;
-                    };
-                    crate::dirty::insert_memory_span(id, start, len, bytes, arc_offset);
-                }
-                Writeback::ImageLayer { key, len, source } => {
-                    if len == 0 {
-                        continue;
-                    }
-                    let Some((bytes, arc_offset)) = self.materialize(prepared, len, &source) else {
-                        continue;
-                    };
-                    if arc_offset == 0 {
-                        crate::dirty::insert_image_layer_baseline(id, key, bytes);
-                    } else {
-                        let bytes = Arc::new(bytes[arc_offset as usize..][..len as usize].to_vec());
-                        crate::state::account_stitch(len);
-                        crate::dirty::insert_image_layer_baseline(id, key, bytes);
-                    }
-                }
-                Writeback::Buffer => {
-                    let Some(set) = &self.buffer_pieces else {
-                        continue;
-                    };
-                    let pieces: Vec<(u64, u64, PieceSource)> = set
-                        .pieces
-                        .iter()
-                        .map(|piece| (piece.start, piece.len, piece.source.clone()))
-                        .collect();
-                    for (start, len, source) in pieces {
-                        if len == 0 {
-                            continue;
-                        }
-                        match source {
-                            PieceSource::Bytes { bytes, offset } => {
-                                crate::dirty::insert_buffer_span(id, start, len, bytes, offset);
-                            }
-                            PieceSource::Device { block, offset } => {
-                                let prepared = prepared.expect(
-                                    "lampas buffer baseline writeback requires a prepared staging read",
-                                );
-                                let copied = prepared.bytes(block, offset, len).to_vec();
-                                crate::state::account_stitch(len);
-                                crate::dirty::insert_buffer_span(
-                                    id,
-                                    start,
-                                    len,
-                                    Arc::new(copied),
-                                    0,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !self.image_keys.is_empty() {
-            let keys: BTreeSet<(u32, u32, u32, u32)> = self.image_keys.iter().copied().collect();
-            crate::dirty::retain_image_layers(id, &keys);
-        }
-    }
-
-    fn materialize(
-        &mut self,
-        prepared: Option<&Arc<PreparedRead>>,
-        len: u64,
-        source: &SpanSource,
-    ) -> Option<(Arc<Vec<u8>>, u64)> {
-        match source {
-            SpanSource::Bytes { bytes, offset } => Some((Arc::clone(bytes), *offset)),
-            SpanSource::Device { block, offset } => {
-                let prepared =
-                    prepared.expect("lampas baseline writeback requires a prepared staging read");
-                let copied = prepared.bytes(*block, *offset, len).to_vec();
-                crate::state::account_stitch(len);
-                let shared = Arc::new(copied);
-                self.rewrite_device_piece(*block, *offset, len, Arc::clone(&shared));
-                Some((shared, 0))
-            }
-        }
-    }
-
-    fn rewrite_device_piece(&mut self, block: usize, offset: u64, len: u64, bytes: Arc<Vec<u8>>) {
-        let mut sets: Vec<&mut PieceSet> = Vec::new();
-        if let Some(set) = &mut self.buffer_pieces {
-            sets.push(set);
-        }
-        sets.extend(self.layers.iter_mut().flatten());
-        for set in sets {
-            for piece in &mut set.pieces {
-                let matches_device = matches!(
-                    piece.source,
-                    PieceSource::Device {
-                        block: piece_block,
-                        offset: piece_offset
-                    } if piece_block == block && piece_offset == offset && piece.len == len
-                );
-                if matches_device {
-                    piece.source = PieceSource::Bytes {
-                        bytes: Arc::clone(&bytes),
-                        offset: 0,
-                    };
-                }
-            }
-        }
     }
 }
 
@@ -991,10 +861,6 @@ impl Item {
             return true;
         }
         self.layers.iter().flatten().any(PieceSet::has_device)
-    }
-
-    pub(crate) fn needs_commit(&self) -> bool {
-        !self.terminal && (!self.writebacks.is_empty() || !self.image_keys.is_empty())
     }
 
     pub(crate) fn commit_claims(&mut self) {
@@ -1114,6 +980,36 @@ impl<'a> RunReader<'a> {
         self.pieces.map_or(0, |set| set.size)
     }
 
+    fn key(&self, start: u64, len: u64) -> Option<[u8; 16]> {
+        let set = self.pieces?;
+        let end = start.checked_add(len)?;
+        let mut found = None;
+        for piece in set
+            .pieces
+            .iter()
+            .filter(|piece| piece.start < end && piece.start + piece.len > start)
+        {
+            let key = piece.source.key()?;
+            if piece.start != start || piece.len != len || found.is_some() {
+                return None;
+            }
+            found = Some(key);
+        }
+        found
+    }
+
+    fn has_key(&self, start: u64, len: u64) -> bool {
+        let Some(set) = self.pieces else {
+            return false;
+        };
+        let end = start.saturating_add(len);
+        set.pieces.iter().any(|piece| {
+            piece.start < end
+                && piece.start.saturating_add(piece.len) > start
+                && piece.source.key().is_some()
+        })
+    }
+
     fn parts(&self, start: u64, len: usize) -> Option<Vec<&'a [u8]>> {
         let set = self.pieces?;
         let end = start + len as u64;
@@ -1142,6 +1038,7 @@ impl<'a> RunReader<'a> {
                         .expect("lampas dedup run reads a prepared staging block");
                     parts.push(prepared.bytes(*block, *offset + within, take as u64));
                 }
+                PieceSource::Key { .. } => return None,
             }
             cursor = overlap_end;
         }
@@ -1163,10 +1060,20 @@ fn dedup_run(
     writer: &mut lampas_core::binary::Writer,
     claimed: &mut Vec<[u8; 16]>,
 ) -> Result<(), lampas_format::Error> {
+    keys.clear();
     let mut zeros = Vec::new();
     let mut position = 0u64;
     while position < len {
         let take = (len - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
+        if let Some(key) = run.key(start + position, take as u64) {
+            keys.push(key);
+            position += take as u64;
+            continue;
+        }
+        assert!(
+            !run.has_key(start + position, take as u64),
+            "lampas baseline keys must align with the dedup windows they describe"
+        );
         let parts = match run.parts(start + position, take) {
             Some(parts) => parts,
             None => {
@@ -1191,13 +1098,27 @@ fn dedup_run(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum BaselineTarget {
+    Buffer,
+    Memory(u64),
+    Image((u32, u32, u32, u32)),
+}
+
+struct BaselineRun {
+    target: BaselineTarget,
+    start: u64,
+    len: u64,
+    keys: Vec<[u8; 16]>,
+}
+
 fn encode_manifest(
     item: &Item,
     prepared: Option<&PreparedRead>,
     content: &ContentStream,
     stage: ContentStage,
     claimed: &mut Vec<[u8; 16]>,
-) -> Result<Vec<u8>, lampas_format::Error> {
+) -> Result<(Vec<u8>, Vec<BaselineRun>), lampas_format::Error> {
     let category = item.captured.content.category();
     let mut manifest = lampas_core::binary::Writer::new();
     stage.encode(&mut manifest);
@@ -1210,6 +1131,7 @@ fn encode_manifest(
         .completeness
         .encode(&mut manifest)
         .map_err(crate::state::record_error)?;
+    let mut runs = Vec::new();
     let mut keys = Vec::new();
     match &item.captured.content {
         Content::Buffer { buffer, .. } => {
@@ -1231,6 +1153,12 @@ fn encode_manifest(
                 &mut manifest,
                 claimed,
             )?;
+            runs.push(BaselineRun {
+                target: BaselineTarget::Buffer,
+                start: 0,
+                len: run.len(),
+                keys: keys.clone(),
+            });
         }
         Content::Image {
             image,
@@ -1254,7 +1182,6 @@ fn encode_manifest(
                 };
                 let len = content_run_len(run.len())?;
                 layer.encode_header(&mut manifest, len);
-                keys.clear();
                 dedup_run(
                     &run,
                     0,
@@ -1265,6 +1192,17 @@ fn encode_manifest(
                     &mut manifest,
                     claimed,
                 )?;
+                runs.push(BaselineRun {
+                    target: BaselineTarget::Image((
+                        aspect_key(layer.aspect),
+                        layer.mip_level,
+                        layer.array_layer,
+                        layer.sample,
+                    )),
+                    start: 0,
+                    len: run.len(),
+                    keys: keys.clone(),
+                });
             }
         }
         Content::Memory { memory, ranges } => {
@@ -1279,7 +1217,6 @@ fn encode_manifest(
                 let len = content_run_len(run.len())?;
                 manifest.u64(range.offset);
                 manifest.u32(len);
-                keys.clear();
                 dedup_run(
                     &run,
                     0,
@@ -1290,6 +1227,12 @@ fn encode_manifest(
                     &mut manifest,
                     claimed,
                 )?;
+                runs.push(BaselineRun {
+                    target: BaselineTarget::Memory(range.offset),
+                    start: range.offset,
+                    len: run.len(),
+                    keys: keys.clone(),
+                });
             }
         }
         Content::Alias {
@@ -1320,7 +1263,6 @@ fn encode_manifest(
             for range in ranges {
                 manifest.u64(range.offset);
                 manifest.u32(range.len);
-                keys.clear();
                 dedup_run(
                     &run,
                     range.offset,
@@ -1331,10 +1273,16 @@ fn encode_manifest(
                     &mut manifest,
                     claimed,
                 )?;
+                runs.push(BaselineRun {
+                    target: BaselineTarget::Buffer,
+                    start: range.offset,
+                    len: u64::from(range.len),
+                    keys: keys.clone(),
+                });
             }
         }
     }
-    Ok(manifest.finish())
+    Ok((manifest.finish(), runs))
 }
 
 impl Item {
@@ -1344,6 +1292,7 @@ impl Item {
         content: Option<&ContentStream>,
         stage: ContentStage,
         frame: u32,
+        version: u64,
     ) -> Result<u64, lampas_format::Error> {
         self.captured.completeness = self.completeness();
         let mut claimed = Vec::new();
@@ -1351,13 +1300,26 @@ impl Item {
             Some(content) => self.encode_stream(prepared, content, stage, frame, &mut claimed),
             None => Err(lampas_format::Error::ContentSectionMissing),
         };
-        if outcome.is_err() {
-            crate::dirty::clear_full_start();
-            for key in claimed {
-                crate::dedup::dedup_table().remove(&key);
+        let bytes = match outcome {
+            Ok((bytes, runs)) => {
+                if self.captured.completeness.gaps.is_empty() {
+                    self.commit_baseline(&runs, version);
+                } else {
+                    self.clear_baseline(version);
+                }
+                self.retain_image_layers(version);
+                bytes
             }
-        }
-        outcome
+            Err(error) => {
+                crate::dirty::clear_full_start();
+                self.clear_baseline(version);
+                for key in claimed {
+                    crate::dedup::dedup_table().remove(&key);
+                }
+                return Err(error);
+            }
+        };
+        Ok(bytes)
     }
 
     fn encode_stream(
@@ -1367,11 +1329,12 @@ impl Item {
         stage: ContentStage,
         frame: u32,
         claimed: &mut Vec<[u8; 16]>,
-    ) -> Result<u64, lampas_format::Error> {
+    ) -> Result<(u64, Vec<BaselineRun>), lampas_format::Error> {
         let bytes = self.byte_len();
         let resource = self.captured.content.resource();
         let category = self.captured.content.category();
-        let manifest = encode_manifest(self, prepared.map(Arc::as_ref), content, stage, claimed)?;
+        let (manifest, runs) =
+            encode_manifest(self, prepared.map(Arc::as_ref), content, stage, claimed)?;
         let header = Record::ContentHeader {
             resource,
             stage,
@@ -1394,7 +1357,80 @@ impl Item {
             (ids::CONTENT_SUMMARY, category, summary),
             (ids::CONTENT, category, manifest),
         ])?;
-        Ok(bytes)
+        Ok((bytes, runs))
+    }
+
+    fn commit_baseline(&self, runs: &[BaselineRun], version: u64) {
+        if self.terminal {
+            return;
+        }
+        let id = self.captured.content.resource();
+        for run in runs {
+            let expected = run.len.div_ceil(crate::dedup::DEDUP_BLOCK_BYTES);
+            assert_eq!(
+                run.keys.len() as u64,
+                expected,
+                "lampas content run keys must cover every dedup window"
+            );
+            for (index, key) in run.keys.iter().enumerate() {
+                let relative = index as u64 * crate::dedup::DEDUP_BLOCK_BYTES;
+                let len = (run.len - relative).min(crate::dedup::DEDUP_BLOCK_BYTES);
+                let start = run.start.saturating_add(relative);
+                match run.target {
+                    BaselineTarget::Buffer => {
+                        crate::dirty::insert_buffer_key(id, start, len, *key, version);
+                    }
+                    BaselineTarget::Memory(base) => {
+                        crate::dirty::insert_memory_key(id, base, start, len, *key, version);
+                    }
+                    BaselineTarget::Image(layer) => {
+                        crate::dirty::insert_image_key(id, layer, start, len, *key, version);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_baseline(&self, version: u64) {
+        let id = self.captured.content.resource();
+        match &self.captured.content {
+            Content::Buffer { .. } | Content::Sparse { .. } => {
+                crate::dirty::clear_buffer_baseline(id, version);
+            }
+            Content::Image { layers, .. } => {
+                for layer in layers {
+                    crate::dirty::clear_image_layer(
+                        id,
+                        (
+                            aspect_key(layer.aspect),
+                            layer.mip_level,
+                            layer.array_layer,
+                            layer.sample,
+                        ),
+                        version,
+                    );
+                }
+            }
+            Content::Memory { ranges, .. } => {
+                for (index, range) in ranges.iter().enumerate() {
+                    let size = self
+                        .layers
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .map_or(0, |set| set.size);
+                    crate::dirty::clear_memory_baseline(id, range.offset, size, version);
+                }
+            }
+            Content::Alias { .. } => {}
+        }
+    }
+
+    fn retain_image_layers(&self, version: u64) {
+        if self.image_keys.is_empty() {
+            return;
+        }
+        let keys: BTreeSet<(u32, u32, u32, u32)> = self.image_keys.iter().copied().collect();
+        crate::dirty::retain_image_layers(self.captured.content.resource(), &keys, version);
     }
 }
 
@@ -1559,7 +1595,6 @@ impl Snapshot {
                 layers: Vec::new(),
                 buffer_pieces: None,
                 gaps: Vec::new(),
-                writebacks: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
                 claims: Vec::new(),
@@ -1599,7 +1634,6 @@ impl Snapshot {
                 layers: Vec::new(),
                 buffer_pieces: None,
                 gaps: Vec::new(),
-                writebacks: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
                 claims: Vec::new(),
@@ -1629,7 +1663,6 @@ impl Snapshot {
                 layers: vec![None; request.ranges.len()],
                 buffer_pieces: None,
                 gaps: Vec::new(),
-                writebacks: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
                 claims: Vec::new(),
@@ -1769,7 +1802,6 @@ impl Snapshot {
                 layers: vec![None; group.placements.len()],
                 buffer_pieces: None,
                 gaps,
-                writebacks: Vec::new(),
                 terminal,
                 image_keys: group
                     .placements
@@ -1903,29 +1935,14 @@ impl Snapshot {
                     offset: block_offset + start,
                 },
                 |start, len| {
-                    crate::dirty::baseline_memory_view(
+                    crate::dirty::baseline_memory_keys(
                         memory_id,
+                        range_offset,
                         range_offset + start,
                         range_offset + start + len,
                     )
-                    .into_iter()
-                    .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
-                    .collect()
                 },
             );
-            for &(start, len) in &placement.segments {
-                if len == 0 {
-                    continue;
-                }
-                item.writebacks.push(Writeback::Memory {
-                    start: range_offset.saturating_add(start),
-                    len,
-                    source: SpanSource::Device {
-                        block: placement.block,
-                        offset: placement.block_offset + start,
-                    },
-                });
-            }
             if let Some(layer) = item.layers.get_mut(placement.request.index) {
                 *layer = Some(set);
             }
@@ -1961,7 +1978,7 @@ impl Snapshot {
                     let anchor = crate::dirty::baseline_image_layer(placement.request.id, key)
                         .expect("lampas inherit copy plan implies a baseline image layer exists");
                     if let Some(layer) = item.layers.get_mut(position) {
-                        *layer = Some(PieceSet::bytes(placement.size, anchor));
+                        *layer = Some(PieceSet::keys(placement.size, &anchor));
                     }
                     continue;
                 }
@@ -1975,14 +1992,6 @@ impl Snapshot {
                         placement.block_offset,
                     ));
                 }
-                item.writebacks.push(Writeback::ImageLayer {
-                    key,
-                    len: placement.size,
-                    source: SpanSource::Device {
-                        block: placement.block,
-                        offset: placement.block_offset,
-                    },
-                });
             }
         }
         let mut reads = Vec::new();
@@ -2003,22 +2012,12 @@ impl Snapshot {
                         });
                         continue;
                     }
-                    let anchor = crate::dirty::baseline_buffer_view(placement.request.id, 0, size);
+                    let anchor = crate::dirty::baseline_buffer_keys(placement.request.id, 0, size);
                     assert!(
-                        anchor.iter().map(|(len, _, _)| *len).sum::<u64>() == size,
+                        anchor.iter().map(|span| span.len).sum::<u64>() == size,
                         "lampas inherit copy plan implies full baseline buffer coverage"
                     );
-                    let mut pieces = Vec::new();
-                    let mut cursor = 0u64;
-                    for (len, bytes, offset) in anchor {
-                        pieces.push(Piece {
-                            start: cursor,
-                            len,
-                            source: PieceSource::Bytes { bytes, offset },
-                        });
-                        cursor += len;
-                    }
-                    item.buffer_pieces = Some(PieceSet { size, pieces });
+                    item.buffer_pieces = Some(PieceSet::keys(size, &anchor));
                     continue;
                 }
                 if recorded.is_none() {
@@ -2044,15 +2043,11 @@ impl Snapshot {
                             offset: block_offset + start,
                         },
                         move |start, len| {
-                            crate::dirty::baseline_buffer_view(buffer_id, start, start + len)
-                                .into_iter()
-                                .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
-                                .collect()
+                            crate::dirty::baseline_buffer_keys(buffer_id, start, start + len)
                         },
                     )
                 };
                 item.buffer_pieces = Some(set);
-                item.writebacks.push(Writeback::Buffer);
             }
         }
         if let (Some(index), true) = (index, recorded.is_some()) {
@@ -2118,7 +2113,7 @@ impl Snapshot {
             let needs_prepare = items
                 .get(index)
                 .and_then(|item| item.as_ref())
-                .is_some_and(|item| item.has_device_content() || item.needs_commit());
+                .is_some_and(Item::has_device_content);
             if needs_prepare {
                 if let Some(read) = reads.last_mut() {
                     read.items.push(index);
@@ -3255,26 +3250,13 @@ impl Snapshot {
                     continue;
                 }
                 let anchor =
-                    crate::dirty::baseline_buffer_view(placement.request.id, 0, placement.size);
+                    crate::dirty::baseline_buffer_keys(placement.request.id, 0, placement.size);
                 assert!(
-                    anchor.iter().map(|(len, _, _)| *len).sum::<u64>() == placement.size,
+                    anchor.iter().map(|span| span.len).sum::<u64>() == placement.size,
                     "lampas inherit host copy plan implies full baseline buffer coverage"
                 );
                 if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
-                    let mut pieces = Vec::new();
-                    let mut cursor = 0u64;
-                    for (len, bytes, offset) in anchor {
-                        pieces.push(Piece {
-                            start: cursor,
-                            len,
-                            source: PieceSource::Bytes { bytes, offset },
-                        });
-                        cursor += len;
-                    }
-                    item.buffer_pieces = Some(PieceSet {
-                        size: placement.size,
-                        pieces,
-                    });
+                    item.buffer_pieces = Some(PieceSet::keys(placement.size, &anchor));
                 }
                 continue;
             }
@@ -3330,14 +3312,10 @@ impl Snapshot {
                         }
                     },
                     move |start, len| {
-                        crate::dirty::baseline_buffer_view(buffer_id, start, start + len)
-                            .into_iter()
-                            .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
-                            .collect()
+                        crate::dirty::baseline_buffer_keys(buffer_id, start, start + len)
                     },
                 );
                 item.buffer_pieces = Some(set);
-                item.writebacks.push(Writeback::Buffer);
             }
         }
         for placement in memories {
@@ -3351,8 +3329,9 @@ impl Snapshot {
                 continue;
             };
             if placement.segments.is_empty() {
-                let anchor = crate::dirty::baseline_memory_view(
+                let anchor = crate::dirty::baseline_memory_keys(
                     placement.request.id,
+                    placement.request.range_offset,
                     placement.request.range_offset,
                     placement
                         .request
@@ -3360,26 +3339,13 @@ impl Snapshot {
                         .saturating_add(placement.size),
                 );
                 assert!(
-                    anchor.iter().map(|(len, _, _)| *len).sum::<u64>() == placement.size,
+                    anchor.iter().map(|span| span.len).sum::<u64>() == placement.size,
                     "lampas inherit host copy plan implies full baseline memory coverage"
                 );
-                if let Some(Some(item)) = items.get_mut(*first) {
-                    let mut pieces = Vec::new();
-                    let mut cursor = 0u64;
-                    for (len, bytes, offset) in anchor {
-                        pieces.push(Piece {
-                            start: cursor,
-                            len,
-                            source: PieceSource::Bytes { bytes, offset },
-                        });
-                        cursor += len;
-                    }
-                    if let Some(layer) = item.layers.get_mut(placement.request.index) {
-                        *layer = Some(PieceSet {
-                            size: placement.size,
-                            pieces,
-                        });
-                    }
+                if let Some(Some(item)) = items.get_mut(*first)
+                    && let Some(layer) = item.layers.get_mut(placement.request.index)
+                {
+                    *layer = Some(PieceSet::keys(placement.size, &anchor));
                 }
                 continue;
             }
@@ -3418,7 +3384,6 @@ impl Snapshot {
             crate::state::account_copy(copied_len, placement.size);
             if let Some(Some(item)) = items.get_mut(*first) {
                 let bytes = Arc::new(data);
-                let shared = Arc::clone(&bytes);
                 let memory_id = placement.request.id;
                 let range_offset = placement.request.range_offset;
                 let set = compose_pieces(
@@ -3441,30 +3406,16 @@ impl Snapshot {
                         }
                     },
                     move |start, len| {
-                        crate::dirty::baseline_memory_view(
+                        crate::dirty::baseline_memory_keys(
                             memory_id,
+                            range_offset,
                             range_offset + start,
                             range_offset + start + len,
                         )
-                        .into_iter()
-                        .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
-                        .collect()
                     },
                 );
                 if let Some(layer) = item.layers.get_mut(placement.request.index) {
                     *layer = Some(set);
-                }
-                for (&(start, len), &piece_offset) in
-                    placement.segments.iter().zip(copied_offsets.iter())
-                {
-                    item.writebacks.push(Writeback::Memory {
-                        start: placement.request.range_offset.saturating_add(start),
-                        len,
-                        source: SpanSource::Bytes {
-                            bytes: Arc::clone(&shared),
-                            offset: piece_offset,
-                        },
-                    });
                 }
             }
         }
@@ -3521,18 +3472,8 @@ impl Snapshot {
                             crate::state::account_stitch(placement.size);
                             let bytes = Arc::new(data);
                             if let Some(layer) = item.layers.get_mut(index) {
-                                *layer = Some(PieceSet::bytes(placement.size, Arc::clone(&bytes)));
+                                *layer = Some(PieceSet::bytes(placement.size, bytes));
                             }
-                            item.writebacks.push(Writeback::ImageLayer {
-                                key: (
-                                    aspect_key(placement.request.aspect),
-                                    placement.mip_level,
-                                    placement.array_layer,
-                                    placement.sample,
-                                ),
-                                len: placement.size,
-                                source: SpanSource::Bytes { bytes, offset: 0 },
-                            });
                         }
                     }
                     None => {

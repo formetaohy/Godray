@@ -151,6 +151,47 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
     })
 }
 
+pub struct Leading {
+    pub signals: Vec<Vec<SemaphoreSignal>>,
+    pub unsatisfied: BTreeSet<ObjectId>,
+    pub unsatisfied_waits: usize,
+}
+
+pub fn lead_frame_waits(
+    plan: &mut Plan,
+    signaled: &BTreeSet<ObjectId>,
+    local: impl Fn(usize, &SemaphoreSignal) -> bool,
+) -> Leading {
+    let mut signals: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); plan.waits.len()];
+    let mut unsatisfied = BTreeSet::new();
+    let mut unsatisfied_waits = 0usize;
+    let mut led = BTreeSet::new();
+    for index in 0..plan.waits.len() {
+        let external = std::mem::take(&mut plan.external[index]);
+        for (wait, source, sequence) in external {
+            if source == ExternalSource::SignaledBeforeFrame
+                && signaled.contains(&wait.semaphore)
+                && local(index, &wait)
+                && led.insert(wait.semaphore)
+            {
+                signals[index].push(wait);
+                plan.waits[index].push(wait);
+                continue;
+            }
+            if source == ExternalSource::SignaledBeforeFrame {
+                unsatisfied_waits = unsatisfied_waits.saturating_add(1);
+                unsatisfied.insert(wait.semaphore);
+            }
+            plan.external[index].push((wait, source, sequence));
+        }
+    }
+    Leading {
+        signals,
+        unsatisfied,
+        unsatisfied_waits,
+    }
+}
+
 fn topological(dependencies: &[Vec<usize>]) -> Result<Vec<usize>, Error> {
     let count = dependencies.len();
     let mut remaining: Vec<usize> = dependencies.iter().map(Vec::len).collect();
@@ -353,5 +394,82 @@ mod extended_tests {
         assert_eq!(plan.waits[1].len(), 1);
         assert_eq!(plan.external[0].len(), 1);
         assert!(plan.external[1].is_empty());
+    }
+}
+
+#[cfg(test)]
+mod leading_tests {
+    use super::*;
+
+    fn wait(semaphore: ObjectId) -> SemaphoreSignal {
+        SemaphoreSignal {
+            semaphore,
+            value: 0,
+            stage_mask: 0,
+        }
+    }
+
+    fn make_plan(external: Vec<(SemaphoreSignal, ExternalSource, u64)>) -> Plan {
+        Plan {
+            order: vec![0],
+            waits: vec![Vec::new()],
+            external: vec![external],
+        }
+    }
+
+    #[test]
+    fn a_frame_start_signal_leads_the_waits_that_needed_it() {
+        let semaphore = ObjectId::from_raw(51);
+        let mut value = make_plan(vec![(
+            wait(semaphore),
+            ExternalSource::SignaledBeforeFrame,
+            4,
+        )]);
+        let signaled = BTreeSet::from([semaphore]);
+        let leading = lead_frame_waits(&mut value, &signaled, |_, _| true);
+        assert_eq!(value.waits[0].len(), 1);
+        assert_eq!(leading.signals[0].len(), 1);
+        assert_eq!(leading.unsatisfied_waits, 0);
+    }
+
+    #[test]
+    fn a_foreign_or_unknown_frame_start_signal_stays_unproven() {
+        let semaphore = ObjectId::from_raw(52);
+        let mut value = make_plan(vec![(
+            wait(semaphore),
+            ExternalSource::SignaledBeforeFrame,
+            4,
+        )]);
+        let signaled = BTreeSet::from([semaphore]);
+        let leading = lead_frame_waits(&mut value, &signaled, |_, _| false);
+        assert!(value.waits[0].is_empty());
+        assert_eq!(leading.unsatisfied_waits, 1);
+        assert!(leading.unsatisfied.contains(&semaphore));
+
+        let mut value = make_plan(vec![(
+            wait(semaphore),
+            ExternalSource::SignaledBeforeFrame,
+            4,
+        )]);
+        let leading = lead_frame_waits(&mut value, &BTreeSet::new(), |_, _| true);
+        assert_eq!(leading.unsatisfied_waits, 1);
+    }
+
+    #[test]
+    fn one_leading_signal_cannot_satisfy_two_binary_waits() {
+        let semaphore = ObjectId::from_raw(53);
+        let mut value = Plan {
+            order: vec![0, 1],
+            waits: vec![Vec::new(), Vec::new()],
+            external: vec![
+                vec![(wait(semaphore), ExternalSource::SignaledBeforeFrame, 1)],
+                vec![(wait(semaphore), ExternalSource::SignaledBeforeFrame, 2)],
+            ],
+        };
+        let signaled = BTreeSet::from([semaphore]);
+        let leading = lead_frame_waits(&mut value, &signaled, |_, _| true);
+        assert_eq!(leading.signals[0].len(), 1);
+        assert!(leading.signals[1].is_empty());
+        assert_eq!(leading.unsatisfied_waits, 1);
     }
 }

@@ -136,10 +136,6 @@ enum PrepareTask {
         sequence: u64,
         read: crate::readback::DeviceRead,
     },
-    Stitch {
-        sequence: u64,
-        indices: Vec<usize>,
-    },
 }
 
 pub(crate) struct JobState {
@@ -272,35 +268,8 @@ impl Shared {
     }
 }
 
-fn prepare_stitch(sequence: u64, indices: Vec<usize>, lanes: &Lanes) {
-    let Some(job) = lanes.jobs.get(&sequence) else {
-        return;
-    };
-    {
-        let mut items = lock(&job.items);
-        for index in &indices {
-            if let Some(Some(item)) = items.get_mut(*index) {
-                item.apply_stitch(None);
-            }
-        }
-    }
-    for index in indices {
-        lanes.encode.push(EncodeTask {
-            sequence,
-            index,
-            prepared: None,
-        });
-    }
-}
-
 fn prepare(task: PrepareTask, lanes: &Lanes) {
-    let (sequence, read) = match task {
-        PrepareTask::Read { sequence, read } => (sequence, read),
-        PrepareTask::Stitch { sequence, indices } => {
-            prepare_stitch(sequence, indices, lanes);
-            return;
-        }
-    };
+    let PrepareTask::Read { sequence, read } = task;
     let control = Arc::clone(&read.control);
     let indices = read.items.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -324,14 +293,6 @@ fn prepare(task: PrepareTask, lanes: &Lanes) {
                 job.warn(warning);
             }
             let prepared = Arc::new(prepared);
-            {
-                let mut items = lock(&job.items);
-                for index in &indices {
-                    if let Some(Some(item)) = items.get_mut(*index) {
-                        item.apply_stitch(Some(&prepared));
-                    }
-                }
-            }
             for index in indices {
                 lanes.encode.push(EncodeTask {
                     sequence,
@@ -399,6 +360,7 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
             job.content.as_ref(),
             job.stage,
             job.frame_index,
+            sequence,
         )
     }));
     match outcome {
@@ -446,10 +408,8 @@ impl Jobs {
 }
 
 fn prepare_once(task: PrepareTask, lanes: &Lanes) {
-    let (sequence, indices) = match &task {
-        PrepareTask::Read { sequence, read } => (*sequence, read.items.clone()),
-        PrepareTask::Stitch { sequence, indices } => (*sequence, indices.clone()),
-    };
+    let PrepareTask::Read { sequence, read } = &task;
+    let (sequence, indices) = (*sequence, read.items.clone());
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(task, lanes))).is_err()
         && let Some(job) = lanes.jobs.get(&sequence)
     {
@@ -599,29 +559,7 @@ impl Executor {
                 .prepare
                 .push(PrepareTask::Read { sequence, read });
         }
-        let mut plain_hosts = Vec::new();
-        let mut stitch_hosts = Vec::new();
-        {
-            let items = lock(&job.items);
-            for index in hosts {
-                let stitch = items
-                    .get(index)
-                    .and_then(|item| item.as_ref())
-                    .is_some_and(|item| item.needs_commit());
-                if stitch {
-                    stitch_hosts.push(index);
-                } else {
-                    plain_hosts.push(index);
-                }
-            }
-        }
-        if !stitch_hosts.is_empty() {
-            self.lanes.prepare.push(PrepareTask::Stitch {
-                sequence,
-                indices: stitch_hosts,
-            });
-        }
-        for index in plain_hosts {
+        for index in hosts {
             self.lanes.encode.push(EncodeTask {
                 sequence,
                 index,

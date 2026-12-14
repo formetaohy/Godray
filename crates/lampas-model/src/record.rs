@@ -285,6 +285,10 @@ pub enum Record {
     QueryPoolReset(crate::vulkan::QueryPoolReset),
     FrameBegin(u32),
     FrameEnd(u32),
+    FrameSemaphores {
+        frame: u32,
+        signaled: Vec<ObjectId>,
+    },
     QueryResult(crate::vulkan::query::QueryResult),
     QueryClock(crate::vulkan::query::QueryClock),
     ShaderGroupHandles {
@@ -347,6 +351,7 @@ impl Record {
             Self::QueryPoolReset(_) => ids::QUERY_POOL_RESET,
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
+            Self::FrameSemaphores { .. } => ids::FRAME_SEMAPHORES,
             Self::QueryResult(_) => ids::QUERY_RESULT,
             Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::ShaderGroupHandles { .. } => ids::SHADER_GROUP_HANDLES,
@@ -480,6 +485,13 @@ impl Record {
             Self::EventStates(states) => states.encode(&mut writer)?,
             Self::QueryPoolReset(reset) => reset.encode(&mut writer),
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
+            Self::FrameSemaphores { frame, signaled } => {
+                writer.u32(*frame);
+                put_vec(&mut writer, signaled, |writer, semaphore| {
+                    writer.u32(semaphore.raw());
+                    Ok(())
+                })?;
+            }
             Self::QueryResult(result) => result.encode(&mut writer)?,
             Self::QueryClock(clock) => clock.encode(&mut writer)?,
             Self::ShaderGroupHandles {
@@ -635,6 +647,11 @@ impl Record {
             Self::FrameBegin(reader.u32()?)
         } else if id == ids::FRAME_END {
             Self::FrameEnd(reader.u32()?)
+        } else if id == ids::FRAME_SEMAPHORES {
+            Self::FrameSemaphores {
+                frame: reader.u32()?,
+                signaled: get_vec(&mut reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            }
         } else if id == ids::QUERY_RESULT {
             Self::QueryResult(crate::vulkan::query::QueryResult::decode(&mut reader)?)
         } else if id == ids::QUERY_CLOCK {

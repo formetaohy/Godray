@@ -6245,18 +6245,22 @@ impl Replayer {
                 .map(crate::schedule::Operation::SparseBind),
         );
         operations.sort_by_key(crate::schedule::Operation::sequence);
-        let plan = crate::schedule::plan(capture, frame, &operations)?;
-        let mut before_frame_semaphores: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut before_frame_waits = 0usize;
-        for waits in &plan.external {
-            for (wait, source, _) in waits {
-                if *source != crate::schedule::ExternalSource::SignaledBeforeFrame {
-                    continue;
-                }
-                before_frame_waits = before_frame_waits.saturating_add(1);
-                before_frame_semaphores.insert(wait.semaphore);
-            }
+        let mut plan = crate::schedule::plan(capture, frame, &operations)?;
+        let signaled = capture
+            .signaled_semaphores
+            .get(&frame)
+            .cloned()
+            .unwrap_or_default();
+        let mut realms = Vec::with_capacity(operations.len());
+        for operation in &operations {
+            realms.push(operation_realm(&self.federation, capture, operation)?);
         }
+        let planned = crate::schedule::lead_frame_waits(&mut plan, &signaled, |index, wait| {
+            semaphore_realm(capture, wait.semaphore) == Some(realms[index])
+        });
+        let before_frame_waits = planned.unsatisfied_waits;
+        let before_frame_semaphores = planned.unsatisfied;
+        let mut leading = planned.signals;
         if before_frame_waits > 0 {
             self.warnings.push(format!(
                 "{before_frame_waits} wait(s) on semaphore(s) {} that the capture signals before frame {frame} were treated as satisfied, because replay starts from the content the capture holds for that moment",
@@ -6304,7 +6308,7 @@ impl Replayer {
             (0..operations.len()).collect()
         };
         let mut recorded: Vec<Option<Recorded<'_>>> = Vec::with_capacity(operations.len());
-        for operation in &operations {
+        for (operation_index, operation) in operations.iter().enumerate() {
             let crate::schedule::Operation::Submit(submission) = operation else {
                 recorded.push(None);
                 continue;
@@ -6404,6 +6408,7 @@ impl Replayer {
                 pool,
                 buffers,
                 host_writes: !staged.is_empty(),
+                leading: std::mem::take(&mut leading[operation_index]),
             }));
             trace(&format!("recorded {count} command buffers"));
         }
@@ -6471,7 +6476,7 @@ impl Replayer {
                     self.submit(capture, item, &plan.waits[*index])?;
                 }
                 crate::schedule::Operation::SparseBind(bind) => {
-                    self.bind_sparse(capture, bind, &plan.waits[*index])?;
+                    self.bind_sparse(capture, bind, &plan.waits[*index], &leading[*index])?;
                 }
             }
         }
@@ -6666,6 +6671,7 @@ impl Replayer {
         capture: &Capture,
         bind: &lampas_model::vulkan::SparseBind,
         waits: &[SemaphoreSignal],
+        leading: &[SemaphoreSignal],
     ) -> Result<(), Error> {
         let realm_index = self.federation.queue_device(capture, bind.queue)?;
         let (local_waits, local_signals) =
@@ -6673,6 +6679,7 @@ impl Replayer {
         let injected = self.upload_wait(realm_index);
         let context = self.federation.realm(realm_index);
         let queue = context.queue(bind.queue)?;
+        self.signal_leading_sparse(realm_index, queue, leading)?;
         let buffer_binds: Vec<Vec<vk::SparseMemoryBind>> = bind
             .buffers
             .iter()
@@ -7073,6 +7080,7 @@ impl Replayer {
         let (local_waits, local_signals) =
             self.local_semaphores(capture, item.realm, waits, &submission.signals)?;
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
+        self.signal_leading(item.realm, queue, &item.leading)?;
         let injected = self.upload_wait(item.realm);
         let result = match submission.kind {
             SubmissionKind::Submit2 => {
@@ -7165,6 +7173,53 @@ impl Replayer {
             });
         }
         trace(&format!("submitted {} command buffers", item.buffers.len()));
+        Ok(())
+    }
+
+    fn leading_handles(&self, signals: &[SemaphoreSignal]) -> Result<Vec<vk::Semaphore>, Error> {
+        signals
+            .iter()
+            .map(|signal| self.semaphore_handle(signal))
+            .collect()
+    }
+
+    fn signal_leading(
+        &self,
+        realm: usize,
+        queue: vk::Queue,
+        signals: &[SemaphoreSignal],
+    ) -> Result<(), Error> {
+        if signals.is_empty() {
+            return Ok(());
+        }
+        let handles = self.leading_handles(signals)?;
+        let info = vk::SubmitInfo::default().signal_semaphores(&handles);
+        check("vkQueueSubmit", unsafe {
+            self.federation
+                .realm(realm)
+                .device
+                .queue_submit(queue, &[info], vk::Fence::null())
+        })?;
+        Ok(())
+    }
+
+    fn signal_leading_sparse(
+        &self,
+        realm: usize,
+        queue: vk::Queue,
+        signals: &[SemaphoreSignal],
+    ) -> Result<(), Error> {
+        if signals.is_empty() {
+            return Ok(());
+        }
+        let handles = self.leading_handles(signals)?;
+        let info = vk::BindSparseInfo::default().signal_semaphores(&handles);
+        check("vkQueueBindSparse", unsafe {
+            self.federation
+                .realm(realm)
+                .device
+                .queue_bind_sparse(queue, &[info], vk::Fence::null())
+        })?;
         Ok(())
     }
 
@@ -8144,6 +8199,7 @@ struct Recorded<'a> {
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
     host_writes: bool,
+    leading: Vec<SemaphoreSignal>,
 }
 
 struct Readback {
@@ -8999,6 +9055,18 @@ fn same_attachment(a: &Attachment, b: &Attachment) -> bool {
         && a.layout == b.layout
         && a.load_op == b.load_op
         && a.store_op == b.store_op
+}
+
+fn operation_realm(
+    federation: &crate::federation::Federation,
+    capture: &Capture,
+    operation: &crate::schedule::Operation<'_>,
+) -> Result<usize, Error> {
+    let queue = match operation {
+        crate::schedule::Operation::Submit(submission) => submission.queue,
+        crate::schedule::Operation::SparseBind(bind) => bind.queue,
+    };
+    federation.queue_device(capture, queue)
 }
 
 fn semaphore_realm(capture: &Capture, semaphore: ObjectId) -> Option<usize> {

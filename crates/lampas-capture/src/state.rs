@@ -1315,6 +1315,69 @@ pub struct ExternalSemaphores {
     unpaired: BTreeSet<ObjectId>,
 }
 
+#[derive(Default)]
+pub struct BinarySemaphores {
+    signaled: BTreeSet<ObjectId>,
+    unknown: BTreeSet<ObjectId>,
+}
+
+impl BinarySemaphores {
+    fn observe(
+        &mut self,
+        waits: &[lampas_model::vulkan::SemaphoreSignal],
+        signals: &[lampas_model::vulkan::SemaphoreSignal],
+    ) {
+        for wait in waits {
+            if !binary(wait.semaphore) || self.unknown.contains(&wait.semaphore) {
+                continue;
+            }
+            if !self.signaled.remove(&wait.semaphore) {
+                self.unknown.insert(wait.semaphore);
+            }
+        }
+        for signal in signals {
+            if !binary(signal.semaphore) || self.unknown.contains(&signal.semaphore) {
+                continue;
+            }
+            if !self.signaled.insert(signal.semaphore) {
+                self.unknown.insert(signal.semaphore);
+            }
+        }
+    }
+
+    fn acquire(&mut self, semaphore: ObjectId) {
+        if !binary(semaphore) || self.unknown.contains(&semaphore) {
+            return;
+        }
+        if !self.signaled.insert(semaphore) {
+            self.unknown.insert(semaphore);
+        }
+    }
+
+    fn unknown(&mut self, semaphore: ObjectId) {
+        if !semaphore.is_none() {
+            self.signaled.remove(&semaphore);
+            self.unknown.insert(semaphore);
+        }
+    }
+
+    fn forget(&mut self, semaphore: ObjectId) {
+        self.signaled.remove(&semaphore);
+        self.unknown.remove(&semaphore);
+    }
+
+    fn snapshot(&self) -> Vec<ObjectId> {
+        self.signaled.iter().copied().collect()
+    }
+}
+
+fn binary(semaphore: ObjectId) -> bool {
+    matches!(
+        object_clone_of(semaphore),
+        Some(lampas_model::vulkan::Object::Semaphore(entry)) if !entry.timeline
+    )
+}
+
 pub struct Tables {
     pub spool: SpoolTarget,
     pub request: Option<CaptureRequest>,
@@ -1354,6 +1417,7 @@ pub struct Tables {
     pub memory_objects: RwLock<HashMap<ObjectId, MemoryObject>>,
     pub memory_owners: RwLock<HashMap<ObjectId, Vec<MemoryOwner>>>,
     pub external_semaphores: Mutex<ExternalSemaphores>,
+    pub binary_semaphores: Mutex<BinarySemaphores>,
     pub host_write_ranges: RwLock<HostWriteRanges>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub micromap_builds: RwLock<BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>,
@@ -1456,6 +1520,7 @@ impl Tables {
             sparse_buffers: RwLock::new(HashMap::new()),
             memory_objects: RwLock::new(HashMap::new()),
             external_semaphores: Mutex::new(ExternalSemaphores::default()),
+            binary_semaphores: Mutex::new(BinarySemaphores::default()),
             memory_owners: RwLock::new(HashMap::new()),
             host_write_ranges: RwLock::new(HostWriteRanges::default()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
@@ -2049,6 +2114,9 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
     }
     tables().pending_write().remove(&id);
     tables().referenced.remove(id);
+    if kind == ObjectKind::Semaphore {
+        forget_binary_semaphore(id);
+    }
     if kind == ObjectKind::DescriptorSet {
         tables()
             .descriptor_sequences
@@ -3213,6 +3281,9 @@ impl Layer {
             ));
         }
         let sequence = self.reserve_sequence();
+        if let Some(semaphore) = semaphore {
+            note_binary_acquire(semaphore);
+        }
         let swapchain_id = self.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
         if let Some(image) = image {
             self.set_image_layouts(
@@ -4968,6 +5039,7 @@ pub fn note_semaphore_export(kind: u8, handle: usize, id: ObjectId) -> bool {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     external.handles.insert((kind, handle), id);
     external.unpaired.insert(id);
+    note_binary_unknown(id);
     true
 }
 
@@ -4985,7 +5057,52 @@ pub fn note_semaphore_import(kind: u8, handle: usize, imported: ObjectId) -> boo
     let exported = external.aliases.get(&exported).copied().unwrap_or(exported);
     external.aliases.insert(imported, exported);
     external.unpaired.remove(&exported);
+    note_binary_unknown(imported);
+    note_binary_unknown(exported);
     true
+}
+
+pub fn note_binary_semaphores(
+    waits: &[lampas_model::vulkan::SemaphoreSignal],
+    signals: &[lampas_model::vulkan::SemaphoreSignal],
+) {
+    tables()
+        .binary_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .observe(waits, signals);
+}
+
+pub fn note_binary_acquire(semaphore: ObjectId) {
+    tables()
+        .binary_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .acquire(semaphore);
+}
+
+pub fn note_binary_unknown(semaphore: ObjectId) {
+    tables()
+        .binary_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unknown(semaphore);
+}
+
+pub fn forget_binary_semaphore(semaphore: ObjectId) {
+    tables()
+        .binary_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .forget(semaphore);
+}
+
+pub fn binary_semaphore_snapshot() -> Vec<ObjectId> {
+    tables()
+        .binary_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot()
 }
 
 pub fn resolve_semaphore_alias(id: ObjectId) -> ObjectId {
@@ -5030,6 +5147,10 @@ pub fn reset_external_semaphores() {
         .external_semaphores
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = ExternalSemaphores::default();
+    *tables()
+        .binary_semaphores
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = BinarySemaphores::default();
 }
 
 pub fn swapchain_image_of(swapchain: vk::SwapchainKHR, image_index: u32) -> Option<ObjectId> {
@@ -5407,6 +5528,69 @@ mod capture_fault_tests {
         assert!(tables.capture_faulted());
         tables.push_meta_record(Record::Warning("later".to_owned()));
         assert!(tables.merge_object_spools().is_err());
+    }
+}
+
+#[cfg(test)]
+mod binary_semaphore_tests {
+    use super::*;
+    use lampas_model::vulkan::{Object, Semaphore, SemaphoreSignal};
+
+    fn register(id: ObjectId, timeline: bool) {
+        tables().pending_write().insert(
+            id,
+            PendingObject {
+                device: None,
+                name: String::new(),
+                object: Object::Semaphore(Semaphore {
+                    timeline,
+                    initial_value: 0,
+                }),
+                written: false,
+            },
+        );
+    }
+
+    fn signal(id: ObjectId) -> SemaphoreSignal {
+        SemaphoreSignal {
+            semaphore: id,
+            value: 0,
+            stage_mask: 0,
+        }
+    }
+
+    #[test]
+    fn binary_state_consumes_signals_and_distrusts_invalid_sequences() {
+        let semaphore = ObjectId::from_raw(9_000_001);
+        let timeline = ObjectId::from_raw(9_000_002);
+        let acquired = ObjectId::from_raw(9_000_003);
+        register(semaphore, false);
+        register(timeline, true);
+        register(acquired, false);
+
+        note_binary_semaphores(&[], &[signal(semaphore)]);
+        note_binary_semaphores(&[], &[signal(timeline)]);
+        assert!(binary_semaphore_snapshot().contains(&semaphore));
+        assert!(!binary_semaphore_snapshot().contains(&timeline));
+
+        note_binary_semaphores(&[signal(semaphore)], &[]);
+        assert!(!binary_semaphore_snapshot().contains(&semaphore));
+
+        note_binary_semaphores(&[signal(semaphore)], &[]);
+        note_binary_semaphores(&[], &[signal(semaphore)]);
+        assert!(!binary_semaphore_snapshot().contains(&semaphore));
+
+        note_binary_acquire(acquired);
+        assert!(binary_semaphore_snapshot().contains(&acquired));
+        note_binary_semaphores(&[signal(acquired)], &[]);
+        assert!(!binary_semaphore_snapshot().contains(&acquired));
+
+        forget_binary_semaphore(semaphore);
+        forget_binary_semaphore(timeline);
+        forget_binary_semaphore(acquired);
+        tables().pending_write().remove(&semaphore);
+        tables().pending_write().remove(&timeline);
+        tables().pending_write().remove(&acquired);
     }
 }
 
