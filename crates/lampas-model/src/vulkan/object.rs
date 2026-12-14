@@ -11,6 +11,7 @@ use crate::vulkan::command::{Rect, Viewport};
 use crate::vulkan::indirect::{
     ExtIndirectCommandsLayout, IndirectExecutionSet, NvIndirectCommandsLayout,
 };
+use crate::vulkan::mapping::{ShaderMapping, decode_mappings, encode_mappings};
 use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
@@ -691,6 +692,14 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    pub(crate) fn encode_embedded(&self, writer: &mut Writer) -> Result<()> {
+        self.encode(writer)
+    }
+
+    pub(crate) fn decode_embedded(reader: &mut Reader<'_>) -> Result<Self> {
+        Self::decode(reader)
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.mag_filter);
         writer.u32(self.min_filter);
@@ -812,6 +821,7 @@ pub struct PipelineStage {
     pub module: ObjectId,
     pub entry_point: String,
     pub specialization: Specialization,
+    pub mappings: Vec<ShaderMapping>,
 }
 
 impl PipelineStage {
@@ -829,7 +839,8 @@ impl PipelineStage {
                 Ok(())
             },
         )?;
-        put_bytes(writer, &self.specialization.data)
+        put_bytes(writer, &self.specialization.data)?;
+        encode_mappings(writer, &self.mappings)
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -847,6 +858,7 @@ impl PipelineStage {
                 })?,
                 data: get_bytes(reader)?,
             },
+            mappings: decode_mappings(reader)?,
         })
     }
 }
@@ -2380,6 +2392,7 @@ impl PushConstantRange {
 
 #[derive(Clone, Debug)]
 pub struct PipelineLayout {
+    pub flags: u32,
     pub set_layouts: Vec<ObjectId>,
     pub push_constants: Vec<PushConstantRange>,
 }
@@ -2396,6 +2409,7 @@ pub struct ShaderObject {
     pub push_constants: Vec<PushConstantRange>,
     pub specialization: Specialization,
     pub required_subgroup_size: Option<u32>,
+    pub mappings: Vec<ShaderMapping>,
 }
 
 pub const SHADER_LINK_STAGE_FLAG: u32 = 0x0000_0001;
@@ -2437,7 +2451,7 @@ impl ShaderObject {
         )?;
         put_bytes(writer, &self.specialization.data)?;
         put_option_u32(writer, self.required_subgroup_size);
-        Ok(())
+        encode_mappings(writer, &self.mappings)
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2461,12 +2475,14 @@ impl ShaderObject {
                 data: get_bytes(reader)?,
             },
             required_subgroup_size: get_option_u32(reader)?,
+            mappings: decode_mappings(reader)?,
         })
     }
 }
 
 impl PipelineLayout {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
         put_vec(writer, &self.set_layouts, |writer, id| {
             writer.u32(id.raw());
             Ok(())
@@ -2479,6 +2495,7 @@ impl PipelineLayout {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
+            flags: reader.u32()?,
             set_layouts: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             push_constants: get_vec(reader, PushConstantRange::decode)?,
         })
@@ -3018,6 +3035,7 @@ mod tests {
                 module: ObjectId::from_raw(7),
                 entry_point: "main".to_owned(),
                 specialization: Specialization::default(),
+                mappings: Vec::new(),
             }],
             vertex_bindings: Some(vec![VertexBinding {
                 binding: 0,

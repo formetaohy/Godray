@@ -4,6 +4,7 @@ pub mod host;
 pub mod indirect;
 pub mod layout;
 pub mod manifest;
+pub mod mapping;
 pub mod metadata;
 pub mod names;
 pub mod object;
@@ -42,6 +43,7 @@ pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,
     SubresourceMemory, merge_depth_stencil, single_aspect_layout,
 };
+pub use mapping::{MappingSource, ShaderMapping};
 pub use metadata::{
     CaptureInfo, DeviceInfo, DeviceQueue, FeatureBlock, InstanceInfo, MemoryHeap, MemoryType,
     PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,

@@ -2588,6 +2588,10 @@ impl Scene {
         if shader.required_subgroup_size.is_some() {
             info = info.push_next(&mut subgroup);
         }
+        let mapping = crate::mapping::MappingBuild::build(&shader.mappings)?;
+        if let Some(mapping) = mapping.as_ref() {
+            info.p_next = mapping.as_ptr();
+        }
         let mut created = vk::ShaderEXT::null();
         let result = unsafe {
             create(

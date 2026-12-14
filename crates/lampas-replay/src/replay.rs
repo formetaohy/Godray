@@ -633,6 +633,7 @@ fn execute_core_with(
         cross_joined: BTreeSet::new(),
         cross_signals: BTreeMap::new(),
     };
+    replayer.mark_host_descriptor_spans(capture, frame);
     let instrumentation_realm = match &instrumentation {
         Some((instrumentation, _)) => match instrumentation.modules.first() {
             Some(module) => replayer.federation.realm_of(capture, module.pipeline)?,
@@ -5817,6 +5818,47 @@ impl Replayer {
             .subresource_range(subresource_range(range)))
     }
 
+    fn mark_host_descriptor_spans(&mut self, capture: &Capture, frame: u32) {
+        for write in &capture.host_descriptor_writes {
+            if write.frame_index > frame {
+                continue;
+            }
+            for range in &write.ranges {
+                self.push_nondeterministic(range.memory, range.offset, range.size);
+                for entry in capture.objects.iter() {
+                    let lampas_model::vulkan::Object::Buffer(buffer) = &entry.object else {
+                        continue;
+                    };
+                    let Some(memory) = buffer.memory.memory else {
+                        continue;
+                    };
+                    if memory != range.memory {
+                        continue;
+                    }
+                    let start = range.offset.max(buffer.memory.offset);
+                    let end = range
+                        .offset
+                        .saturating_add(range.size)
+                        .min(buffer.memory.offset.saturating_add(buffer.size));
+                    if end > start {
+                        self.push_nondeterministic(
+                            entry.id,
+                            start - buffer.memory.offset,
+                            end - start,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_nondeterministic(&mut self, resource: ObjectId, offset: u64, width: u64) {
+        self.nondeterministic
+            .entry(resource)
+            .or_default()
+            .push(crate::patch::Span { offset, width });
+    }
+
     fn pipeline_layout_of(
         &self,
         capture: &Capture,
@@ -5837,6 +5879,9 @@ impl Replayer {
                 });
             }
         };
+        if layout.is_none() {
+            return Ok(vk::PipelineLayout::null());
+        }
         self.scene
             .pipeline_layouts
             .get(&layout)

@@ -3,6 +3,15 @@ use std::ffi::CStr;
 use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::PixelFormat;
+use lampas_model::vulkan::mapping::{
+    MappingSource, RawIndirectIndex, RawIndirectIndexArray, RawPushIndex, RawShaderMapping,
+    RawShaderMappingInfo, RawShaderRecordIndex, SOURCE_CONSTANT_OFFSET, SOURCE_INDIRECT_ADDRESS,
+    SOURCE_INDIRECT_INDEX, SOURCE_INDIRECT_INDEX_ARRAY, SOURCE_PUSH_ADDRESS, SOURCE_PUSH_DATA,
+    SOURCE_PUSH_INDEX, SOURCE_RESOURCE_HEAP_DATA, SOURCE_SHADER_RECORD_ADDRESS,
+    SOURCE_SHADER_RECORD_DATA, SOURCE_SHADER_RECORD_INDEX,
+    STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
+    STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO, ShaderMapping, raw_mappings,
+};
 use lampas_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
     ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
@@ -1168,6 +1177,7 @@ pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>) -> ShaderObject {
         push_constants,
         specialization: specialization(info.p_specialization_info),
         required_subgroup_size: required_subgroup_size(info.p_next),
+        mappings: shader_mappings(info.p_next),
     }
 }
 
@@ -1214,6 +1224,7 @@ pub fn pipeline_layout(info: &vk::PipelineLayoutCreateInfo<'_>) -> PipelineLayou
         .collect()
     };
     PipelineLayout {
+        flags: info.flags.as_raw(),
         set_layouts,
         push_constants,
     }
@@ -1236,7 +1247,182 @@ fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStag
         module: crate::state::object_id_of(ObjectKind::Shader, stage.module.as_raw() as usize),
         entry_point: c_string(stage.p_name),
         specialization: specialization(stage.p_specialization_info),
+        mappings: shader_mappings(stage.p_next),
     }
+}
+
+fn embedded_sampler(pointer: *const std::ffi::c_void) -> Option<Sampler> {
+    if pointer.is_null() {
+        return None;
+    }
+    let info = unsafe { &*pointer.cast::<vk::SamplerCreateInfo<'static>>() };
+    if !info.p_next.is_null() {
+        crate::state::blocker_now(
+            "a descriptor heap mapping embedded sampler carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+        return None;
+    }
+    Some(sampler(info))
+}
+
+fn shader_mappings(next: *const std::ffi::c_void) -> Vec<ShaderMapping> {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<RawShaderMappingInfo>(
+            next,
+            STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO,
+        )
+    }) else {
+        return Vec::new();
+    };
+    let info = unsafe { &*pointer };
+    if !info.p_next.is_null() {
+        crate::state::blocker_now(
+            "a shader descriptor set and binding mapping info carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+        return Vec::new();
+    }
+    let Some(raw) = raw_mappings(info) else {
+        crate::state::blocker_now(
+            "a shader descriptor set and binding mapping info omitted its mapping array, so the shader bindings cannot be replayed"
+                .to_owned(),
+        );
+        return Vec::new();
+    };
+    let mut mappings = Vec::with_capacity(raw.len());
+    for mapping in raw {
+        if mapping.s_type != STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING
+            || !mapping.p_next.is_null()
+        {
+            crate::state::blocker_now(
+                "a shader descriptor set and binding mapping used an unmodeled structure chain, so the shader bindings cannot be replayed"
+                    .to_owned(),
+            );
+            return Vec::new();
+        }
+        let Some(source) = mapping_source(mapping) else {
+            return Vec::new();
+        };
+        mappings.push(ShaderMapping {
+            descriptor_set: mapping.descriptor_set,
+            first_binding: mapping.first_binding,
+            binding_count: mapping.binding_count,
+            resource_mask: mapping.resource_mask,
+            source,
+        });
+    }
+    mappings
+}
+
+fn mapping_source(mapping: &RawShaderMapping) -> Option<MappingSource> {
+    let data = &mapping.source_data;
+    Some(match mapping.source {
+        SOURCE_CONSTANT_OFFSET => {
+            let source = unsafe { &data.constant_offset };
+            MappingSource::ConstantOffset {
+                heap_offset: source.heap_offset,
+                heap_array_stride: source.heap_array_stride,
+                sampler_heap_offset: source.sampler_heap_offset,
+                sampler_heap_array_stride: source.sampler_heap_array_stride,
+                sampler: embedded_sampler(source.embedded_sampler),
+            }
+        }
+        SOURCE_PUSH_INDEX => {
+            let source: &RawPushIndex = unsafe { &data.push_index };
+            MappingSource::PushIndex {
+                heap_offset: source.heap_offset,
+                push_offset: source.push_offset,
+                heap_index_stride: source.heap_index_stride,
+                heap_array_stride: source.heap_array_stride,
+                use_combined_image_sampler_index: source.use_combined_image_sampler_index != 0,
+                sampler_heap_offset: source.sampler_heap_offset,
+                sampler_push_offset: source.sampler_push_offset,
+                sampler_heap_index_stride: source.sampler_heap_index_stride,
+                sampler_heap_array_stride: source.sampler_heap_array_stride,
+                sampler: embedded_sampler(source.embedded_sampler),
+            }
+        }
+        SOURCE_INDIRECT_INDEX => {
+            let source: &RawIndirectIndex = unsafe { &data.indirect_index };
+            MappingSource::IndirectIndex {
+                heap_offset: source.heap_offset,
+                push_offset: source.push_offset,
+                address_offset: source.address_offset,
+                heap_index_stride: source.heap_index_stride,
+                heap_array_stride: source.heap_array_stride,
+                use_combined_image_sampler_index: source.use_combined_image_sampler_index != 0,
+                sampler_heap_offset: source.sampler_heap_offset,
+                sampler_push_offset: source.sampler_push_offset,
+                sampler_address_offset: source.sampler_address_offset,
+                sampler_heap_index_stride: source.sampler_heap_index_stride,
+                sampler_heap_array_stride: source.sampler_heap_array_stride,
+                sampler: embedded_sampler(source.embedded_sampler),
+            }
+        }
+        SOURCE_INDIRECT_INDEX_ARRAY => {
+            let source: &RawIndirectIndexArray = unsafe { &data.indirect_index_array };
+            MappingSource::IndirectIndexArray {
+                heap_offset: source.heap_offset,
+                push_offset: source.push_offset,
+                address_offset: source.address_offset,
+                heap_index_stride: source.heap_index_stride,
+                use_combined_image_sampler_index: source.use_combined_image_sampler_index != 0,
+                sampler_heap_offset: source.sampler_heap_offset,
+                sampler_push_offset: source.sampler_push_offset,
+                sampler_address_offset: source.sampler_address_offset,
+                sampler_heap_index_stride: source.sampler_heap_index_stride,
+                sampler: embedded_sampler(source.embedded_sampler),
+            }
+        }
+        SOURCE_RESOURCE_HEAP_DATA => {
+            let source = unsafe { &data.heap_data };
+            MappingSource::ResourceHeapData {
+                heap_offset: source.heap_offset,
+                push_offset: source.push_offset,
+            }
+        }
+        SOURCE_PUSH_DATA => MappingSource::PushData {
+            offset: unsafe { data.push_data_offset },
+        },
+        SOURCE_PUSH_ADDRESS => MappingSource::PushAddress {
+            offset: unsafe { data.push_address_offset },
+        },
+        SOURCE_INDIRECT_ADDRESS => {
+            let source = unsafe { &data.indirect_address };
+            MappingSource::IndirectAddress {
+                push_offset: source.push_offset,
+                address_offset: source.address_offset,
+            }
+        }
+        SOURCE_SHADER_RECORD_INDEX => {
+            let source: &RawShaderRecordIndex = unsafe { &data.shader_record_index };
+            MappingSource::ShaderRecordIndex {
+                heap_offset: source.heap_offset,
+                shader_record_offset: source.shader_record_offset,
+                heap_index_stride: source.heap_index_stride,
+                heap_array_stride: source.heap_array_stride,
+                use_combined_image_sampler_index: source.use_combined_image_sampler_index != 0,
+                sampler_heap_offset: source.sampler_heap_offset,
+                sampler_shader_record_offset: source.sampler_shader_record_offset,
+                sampler_heap_index_stride: source.sampler_heap_index_stride,
+                sampler_heap_array_stride: source.sampler_heap_array_stride,
+                sampler: embedded_sampler(source.embedded_sampler),
+            }
+        }
+        SOURCE_SHADER_RECORD_DATA => MappingSource::ShaderRecordData {
+            offset: unsafe { data.shader_record_data_offset },
+        },
+        SOURCE_SHADER_RECORD_ADDRESS => MappingSource::ShaderRecordAddress {
+            offset: unsafe { data.shader_record_address_offset },
+        },
+        other => {
+            crate::state::blocker_now(format!(
+                "a shader descriptor set and binding mapping used source {other}, which lampas does not model"
+            ));
+            return None;
+        }
+    })
 }
 
 fn pipeline_shader_groups(
@@ -2418,15 +2604,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
     } else {
         unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
             .iter()
-            .map(|stage| PipelineStage {
-                stage: stage.stage.as_raw(),
-                module: crate::state::object_id_of(
-                    ObjectKind::Shader,
-                    stage.module.as_raw() as usize,
-                ),
-                entry_point: c_string(stage.p_name),
-                specialization: specialization(stage.p_specialization_info),
-            })
+            .map(pipeline_stage)
             .collect()
     };
     let groups = if info.p_groups.is_null() {
@@ -2509,15 +2687,7 @@ pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipe
             ObjectKind::PipelineLayout,
             info.layout.as_raw() as usize,
         ),
-        stage: PipelineStage {
-            stage: info.stage.stage.as_raw(),
-            module: crate::state::object_id_of(
-                ObjectKind::Shader,
-                info.stage.module.as_raw() as usize,
-            ),
-            entry_point: c_string(info.stage.p_name),
-            specialization: specialization(info.stage.p_specialization_info),
-        },
+        stage: pipeline_stage(&info.stage),
         flags: info.flags.as_raw(),
         flags2: pipeline_flags2(info.p_next),
         indirect: compute_pipeline_indirect(info.p_next),
@@ -2829,5 +2999,38 @@ mod tests {
         assert_eq!(rate.rate, 5);
         assert_eq!(rate.combiner_ops, [0, 1]);
         assert_eq!(pipeline.representative_fragment_test, Some(true));
+    }
+
+    #[test]
+    fn shader_mapping_info_reads_every_source() {
+        let source = |source: u32| RawShaderMapping {
+            s_type: STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
+            p_next: std::ptr::null(),
+            descriptor_set: 1,
+            first_binding: 2,
+            binding_count: 3,
+            resource_mask: 4,
+            source,
+            source_data: unsafe {
+                std::mem::zeroed::<lampas_model::vulkan::mapping::RawMappingSourceData>()
+            },
+        };
+        let mappings = (0..=SOURCE_SHADER_RECORD_ADDRESS)
+            .map(source)
+            .collect::<Vec<_>>();
+        let info = RawShaderMappingInfo {
+            s_type: STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO,
+            p_next: std::ptr::null(),
+            mapping_count: mappings.len() as u32,
+            mappings: mappings.as_ptr(),
+        };
+        let parsed = shader_mappings((&info as *const RawShaderMappingInfo).cast());
+        assert_eq!(parsed.len(), 11);
+        assert_eq!(parsed[0].source.code(), SOURCE_CONSTANT_OFFSET);
+        assert_eq!(parsed[10].source.code(), SOURCE_SHADER_RECORD_ADDRESS);
+        assert_eq!(parsed[0].descriptor_set, 1);
+        assert_eq!(parsed[0].first_binding, 2);
+        assert_eq!(parsed[0].binding_count, 3);
+        assert_eq!(parsed[0].resource_mask, 4);
     }
 }

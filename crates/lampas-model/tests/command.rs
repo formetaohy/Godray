@@ -4,7 +4,8 @@ use lampas_model::vulkan::command::tag;
 use lampas_model::vulkan::{
     BufferSlice, BuildRange, BuildRanges, Command, ComputePipeline, ExtGeneratedCommandsInfo,
     GeneratedCommandsInfo, Indirect2Dispatch, IndirectBuild, Object, PipelineIndirectBuffer,
-    PipelineStage, SbtRegion, Specialization, SubresourceLayers, SubresourceRange,
+    PipelineLayout, PipelineStage, PushConstantRange, SbtRegion, Specialization, SubresourceLayers,
+    SubresourceRange,
 };
 
 fn sample_range() -> SubresourceRange {
@@ -439,6 +440,7 @@ fn compute_pipeline_indirect_buffer_round_trips() {
             module: ObjectId::from_raw(4),
             entry_point: "main".to_owned(),
             specialization: Specialization::default(),
+            mappings: Vec::new(),
         },
         flags: 1,
         flags2: 2,
@@ -522,4 +524,27 @@ fn execute_generated_commands_round_trips_every_operand() {
         }
         command => panic!("unexpected command {command:?}"),
     }
+}
+
+#[test]
+fn pipeline_layout_round_trips_its_create_flags() {
+    let object = Object::PipelineLayout(PipelineLayout {
+        flags: 0x0000_0002,
+        set_layouts: vec![ObjectId::from_raw(3)],
+        push_constants: vec![PushConstantRange {
+            stages: 0x10,
+            offset: 4,
+            size: 32,
+        }],
+    });
+    let mut writer = Writer::new();
+    object.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let decoded = Object::decode(&mut Reader::new(&bytes)).unwrap();
+    let Object::PipelineLayout(decoded) = decoded else {
+        panic!("pipeline layout must decode as a pipeline layout");
+    };
+    assert_eq!(decoded.flags, 0x0000_0002);
+    assert_eq!(decoded.set_layouts, vec![ObjectId::from_raw(3)]);
+    assert_eq!(decoded.push_constants[0].size, 32);
 }

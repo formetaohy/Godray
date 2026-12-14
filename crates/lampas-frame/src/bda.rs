@@ -414,6 +414,7 @@ mod tests {
                     module: shader,
                     entry_point: "main".to_owned(),
                     specialization: Default::default(),
+                    mappings: Default::default(),
                 },
                 flags: 0,
                 flags2: 0,

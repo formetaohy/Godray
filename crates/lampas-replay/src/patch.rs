@@ -13,6 +13,13 @@ const INSTANCE_REFERENCE_OFFSET: u64 = 56;
 const INSTANCE_REFERENCE_BYTES: u64 = 8;
 const DEVICE_ADDRESS_BYTES: u64 = 8;
 
+const ACCELERATION_STRUCTURE_TOP_LEVEL: u32 = 0;
+const ACCELERATION_STRUCTURE_BOTTOM_LEVEL: u32 = 1;
+const ACCELERATION_STRUCTURE_GENERIC: u32 = 2;
+const SERIALIZED_HEADER_BYTES: u64 = 56;
+const SERIALIZED_BLOCK_FORMAT: u32 = 0xFFFF_FFFF;
+const SERIALIZED_BLOCK_OPACITY_MICROMAP: u32 = 0;
+
 const INDIRECT2_REGION_ADDRESSES: [u64; 4] = [0, 16, 40, 64];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -699,9 +706,35 @@ fn declare_positions(
         Command::ExecuteGeneratedCommands { info } => {
             dgc_positions(capture, info, positions)?;
         }
+        Command::CopyMemoryToAccelerationStructure {
+            source,
+            destination,
+            ..
+        } => {
+            if source.buffer.is_none() {
+                return Ok(());
+            }
+            let Some(kind) = acceleration_structure_kind(capture, *destination) else {
+                return Ok(());
+            };
+            let Some(content) = memory.bytes(source.buffer)? else {
+                return Ok(());
+            };
+            positions
+                .entry(source.buffer)
+                .or_default()
+                .extend(serialized_positions(content, source.offset, kind)?);
+        }
         _ => {}
     }
     Ok(())
+}
+
+fn acceleration_structure_kind(capture: &Capture, structure: ObjectId) -> Option<u32> {
+    match capture.objects.get(structure).map(|entry| &entry.object) {
+        Some(Object::AccelerationStructure(structure)) => Some(structure.kind),
+        _ => None,
+    }
 }
 
 fn dgc_positions(
@@ -817,6 +850,118 @@ fn buffer_size(capture: &Capture, buffer: ObjectId) -> Result<u64, Error> {
         Some(Object::Buffer(object)) => Ok(object.size),
         _ => Err(Error::MissingObject(buffer.raw())),
     }
+}
+
+fn serialized_positions(data: &[u8], base: u64, kind: u32) -> Result<Vec<PatchPosition>, Error> {
+    let length = data.len() as u64;
+    if base > length || length - base < SERIALIZED_HEADER_BYTES {
+        return Ok(Vec::new());
+    }
+    let start = usize::try_from(base).expect("serialized base fits this address space");
+    let bytes = &data[start..];
+    let total = u64::from_le_bytes(
+        bytes[32..40]
+            .try_into()
+            .expect("serialized header carries a total size"),
+    );
+    let deserialized = u64::from_le_bytes(
+        bytes[40..48]
+            .try_into()
+            .expect("serialized header carries a deserialized size"),
+    );
+    if total == 0 || deserialized == 0 || total > length - base {
+        return Ok(Vec::new());
+    }
+    let data_end = total;
+    let marker = u64::from_le_bytes(
+        bytes[48..56]
+            .try_into()
+            .expect("serialized header carries a type marker"),
+    );
+    let block_format = (marker >> 32) as u32 == SERIALIZED_BLOCK_FORMAT;
+    let bottom = match kind {
+        ACCELERATION_STRUCTURE_TOP_LEVEL => false,
+        ACCELERATION_STRUCTURE_BOTTOM_LEVEL => true,
+        ACCELERATION_STRUCTURE_GENERIC => block_format,
+        _ => {
+            return Err(Error::UnsupportedCapture(format!(
+                "a serialized acceleration structure names type {kind}, which replay does not model"
+            )));
+        }
+    };
+    if !bottom {
+        let count = marker;
+        let handles = count.checked_mul(DEVICE_ADDRESS_BYTES).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "a serialized top-level acceleration structure declares {count} handles, which overflows its byte space"
+            ))
+        })?;
+        if SERIALIZED_HEADER_BYTES
+            .checked_add(handles)
+            .is_none_or(|end| end > total)
+        {
+            return Ok(Vec::new());
+        }
+        return Ok((0..count)
+            .map(|index| PatchPosition {
+                offset: base + SERIALIZED_HEADER_BYTES + index * DEVICE_ADDRESS_BYTES,
+                kind: PatchKind::Reference,
+            })
+            .collect());
+    }
+    if !block_format {
+        return Ok(Vec::new());
+    }
+    let blocks = marker & u64::from(u32::MAX);
+    if blocks > (data_end - SERIALIZED_HEADER_BYTES) / 16 {
+        return Ok(Vec::new());
+    }
+    let blocks = usize::try_from(blocks).expect("serialized block count fits this address space");
+    let mut cursor = SERIALIZED_HEADER_BYTES;
+    let mut positions = Vec::new();
+    for block in 0..blocks {
+        let header_end = cursor.checked_add(16).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "serialized acceleration structure block {block} overflows its byte space"
+            ))
+        })?;
+        if header_end > data_end {
+            return Ok(Vec::new());
+        }
+        let at = usize::try_from(cursor).expect("serialized cursor fits this address space");
+        let block_type = u32::from_le_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .expect("serialized block carries a type"),
+        );
+        if block_type != SERIALIZED_BLOCK_OPACITY_MICROMAP {
+            return Err(Error::UnsupportedCapture(format!(
+                "serialized acceleration structure block {block} uses type {block_type}, which replay does not model"
+            )));
+        }
+        let addresses = u64::from_le_bytes(
+            bytes[at + 8..at + 16]
+                .try_into()
+                .expect("serialized block carries an address count"),
+        );
+        cursor = header_end;
+        let payload = addresses.checked_mul(DEVICE_ADDRESS_BYTES).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "serialized acceleration structure block {block} declares {addresses} addresses, which overflows its byte space"
+            ))
+        })?;
+        if cursor.checked_add(payload).is_none_or(|end| end > data_end) {
+            return Ok(Vec::new());
+        }
+        for index in 0..addresses {
+            positions.push(PatchPosition {
+                offset: base + cursor + index * DEVICE_ADDRESS_BYTES,
+                kind: PatchKind::Address,
+            });
+        }
+        cursor += payload;
+    }
+    Ok(positions)
 }
 
 fn table_positions(
@@ -1729,6 +1874,76 @@ mod ray_indirect_tests {
         let mut memory = VirtualMemory::new(&capture, 0);
         let mut positions = BTreeMap::new();
         let result = declare_positions(&capture, 1, 0, &command, &mut memory, &mut positions);
+        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+    }
+
+    fn serialized_header(total: u64, deserialized: u64, marker: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 56];
+        data[32..40].copy_from_slice(&total.to_le_bytes());
+        data[40..48].copy_from_slice(&deserialized.to_le_bytes());
+        data[48..56].copy_from_slice(&marker.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn serialized_top_level_positions_relocate_each_handle() {
+        let mut data = serialized_header(72, 4096, 2);
+        data.extend_from_slice(&0x1000u64.to_le_bytes());
+        data.extend_from_slice(&0x2000u64.to_le_bytes());
+        let positions = serialized_positions(&data, 0, ACCELERATION_STRUCTURE_TOP_LEVEL).unwrap();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].offset, 56);
+        assert_eq!(positions[1].offset, 64);
+        assert!(
+            positions
+                .iter()
+                .all(|position| matches!(position.kind, PatchKind::Reference))
+        );
+    }
+
+    #[test]
+    fn serialized_bottom_level_positions_relocate_micromap_addresses() {
+        let mut data = vec![0u8; 16];
+        data.extend_from_slice(&serialized_header(88, 4096, 0xFFFF_FFFF_0000_0001));
+        data.extend_from_slice(&SERIALIZED_BLOCK_OPACITY_MICROMAP.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&2u64.to_le_bytes());
+        data.extend_from_slice(&0x3000u64.to_le_bytes());
+        data.extend_from_slice(&0x4000u64.to_le_bytes());
+        let positions =
+            serialized_positions(&data, 16, ACCELERATION_STRUCTURE_BOTTOM_LEVEL).unwrap();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].offset, 88);
+        assert_eq!(positions[1].offset, 96);
+        assert!(
+            positions
+                .iter()
+                .all(|position| matches!(position.kind, PatchKind::Address))
+        );
+    }
+
+    #[test]
+    fn serialized_positions_ignore_content_that_is_not_serialized_data() {
+        let data = vec![0u8; 128];
+        assert!(
+            serialized_positions(&data, 0, ACCELERATION_STRUCTURE_TOP_LEVEL)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            serialized_positions(&data, 0, ACCELERATION_STRUCTURE_BOTTOM_LEVEL)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn serialized_positions_reject_unmodeled_blocks() {
+        let mut data = serialized_header(72, 4096, 0xFFFF_FFFF_0000_0001);
+        data.extend_from_slice(&7u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        let result = serialized_positions(&data, 0, ACCELERATION_STRUCTURE_BOTTOM_LEVEL);
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
 }

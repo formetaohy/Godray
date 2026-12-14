@@ -778,6 +778,7 @@ impl Scene {
             })
             .collect();
         let info = vk::PipelineLayoutCreateInfo::default()
+            .flags(vk::PipelineLayoutCreateFlags::from_raw(layout.flags))
             .set_layouts(&set_layouts)
             .push_constant_ranges(&ranges);
         let handle = check("vkCreatePipelineLayout", unsafe {
@@ -889,6 +890,17 @@ impl Scene {
     }
 }
 
+fn pipeline_layout(tables: &PipelineTables, layout: ObjectId) -> Result<vk::PipelineLayout, Error> {
+    if layout.is_none() {
+        return Ok(vk::PipelineLayout::null());
+    }
+    tables
+        .pipeline_layouts
+        .get(&layout)
+        .copied()
+        .ok_or(Error::MissingObject(layout.raw()))
+}
+
 pub(crate) fn compile_graphics(
     tables: &PipelineTables,
     linked: &std::collections::BTreeMap<ObjectId, vk::Pipeline>,
@@ -914,12 +926,18 @@ pub(crate) fn compile_graphics(
         .iter()
         .map(SpecializationBuild::info)
         .collect();
+    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| crate::mapping::MappingBuild::build(&stage.mappings))
+        .collect::<Result<_, Error>>()?;
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
         .iter()
         .zip(entry_points.iter())
         .zip(specialization_infos.iter())
-        .map(|((stage, entry), specialization)| {
+        .zip(mapping_builds.iter())
+        .map(|(((stage, entry), specialization), mapping)| {
             let module = tables
                 .shaders
                 .get(&stage.module)
@@ -931,6 +949,9 @@ pub(crate) fn compile_graphics(
                 .name(entry.as_c_str());
             if let Some(specialization) = specialization.as_ref() {
                 info = info.specialization_info(specialization);
+            }
+            if let Some(mapping) = mapping {
+                info.p_next = mapping.as_ptr();
             }
             Ok(info)
         })
@@ -954,17 +975,30 @@ pub(crate) fn compile_graphics(
             .iter()
             .map(|group| group.iter().map(SpecializationBuild::info).collect())
             .collect();
+    let group_mappings: Vec<Vec<Option<crate::mapping::MappingBuild>>> = pipeline
+        .shader_groups
+        .iter()
+        .map(|group| {
+            group
+                .stages
+                .iter()
+                .map(|stage| crate::mapping::MappingBuild::build(&stage.mappings))
+                .collect::<Result<_, Error>>()
+        })
+        .collect::<Result<_, Error>>()?;
     let mut group_stages: Vec<Vec<vk::PipelineShaderStageCreateInfo>> =
         Vec::with_capacity(pipeline.shader_groups.len());
     for (index, group) in pipeline.shader_groups.iter().enumerate() {
         let entries = &group_entry_points[index];
         let specializations = &group_specialization_infos[index];
+        let mappings = &group_mappings[index];
         let stages = group
             .stages
             .iter()
             .zip(entries.iter())
             .zip(specializations.iter())
-            .map(|((stage, entry), specialization)| {
+            .zip(mappings.iter())
+            .map(|(((stage, entry), specialization), mapping)| {
                 let module = tables
                     .shaders
                     .get(&stage.module)
@@ -976,6 +1010,9 @@ pub(crate) fn compile_graphics(
                     .name(entry.as_c_str());
                 if let Some(specialization) = specialization.as_ref() {
                     info = info.specialization_info(specialization);
+                }
+                if let Some(mapping) = mapping {
+                    info.p_next = mapping.as_ptr();
                 }
                 Ok(info)
             })
@@ -1553,11 +1590,7 @@ pub(crate) fn compile_graphics(
         .map(|state| vk::DynamicState::from_raw(*state as i32))
         .collect();
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let layout = tables
-        .pipeline_layouts
-        .get(&pipeline.layout)
-        .copied()
-        .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
     let render_pass = match pipeline.render_pass {
         Some(render_pass) => tables
             .render_passes
@@ -1790,12 +1823,18 @@ fn compile_ray_tracing(
         .iter()
         .map(SpecializationBuild::info)
         .collect();
+    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| crate::mapping::MappingBuild::build(&stage.mappings))
+        .collect::<Result<_, Error>>()?;
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
         .iter()
         .zip(entry_points.iter())
         .zip(specialization_infos.iter())
-        .map(|((stage, entry), specialization)| {
+        .zip(mapping_builds.iter())
+        .map(|(((stage, entry), specialization), mapping)| {
             let module = tables
                 .shaders
                 .get(&stage.module)
@@ -1807,6 +1846,9 @@ fn compile_ray_tracing(
                 .name(entry.as_c_str());
             if let Some(specialization) = specialization.as_ref() {
                 info = info.specialization_info(specialization);
+            }
+            if let Some(mapping) = mapping {
+                info.p_next = mapping.as_ptr();
             }
             Ok(info)
         })
@@ -1842,11 +1884,7 @@ fn compile_ray_tracing(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
-    let layout = tables
-        .pipeline_layouts
-        .get(&pipeline.layout)
-        .copied()
-        .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
     let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
         .flags(replay_pipeline_flags(pipeline.flags))
         .stages(&stages)
@@ -1895,14 +1933,11 @@ fn compile_compute(
         .get(&pipeline.stage.module)
         .copied()
         .ok_or(Error::MissingObject(pipeline.stage.module.raw()))?;
-    let layout = tables
-        .pipeline_layouts
-        .get(&pipeline.layout)
-        .copied()
-        .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
     let entry = c_string(&pipeline.stage.entry_point)?;
     let specialization = SpecializationBuild::from(&pipeline.stage);
     let specialization_info = specialization.info();
+    let mapping = crate::mapping::MappingBuild::build(&pipeline.stage.mappings)?;
     let mut info = vk::ComputePipelineCreateInfo::default()
         .flags(replay_pipeline_flags(pipeline.flags))
         .stage(
@@ -1914,6 +1949,9 @@ fn compile_compute(
         .layout(layout);
     if let Some(specialization) = specialization_info.as_ref() {
         info = info.stage(info.stage.specialization_info(specialization));
+    }
+    if let Some(mapping) = mapping.as_ref() {
+        info.stage.p_next = mapping.as_ptr();
     }
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));

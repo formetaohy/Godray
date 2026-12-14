@@ -502,22 +502,6 @@ pub fn copy_acceleration_structure_to_memory(
         return;
     }
     let source = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(info.src));
-    if state::acceleration_kind(source)
-        != Some(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL.as_raw() as u32)
-    {
-        state::blocker_now(
-            "vkCmdCopyAccelerationStructureToMemoryKHR serialized a top-level acceleration structure, whose serialized handles replay cannot relocate inside the device copy"
-                .to_owned(),
-        );
-        return;
-    }
-    if state::acceleration_has_micromap(source) {
-        state::blocker_now(
-            "vkCmdCopyAccelerationStructureToMemoryKHR serialized a bottom-level acceleration structure that references an opacity micromap, whose serialized address replay cannot relocate inside the device copy"
-                .to_owned(),
-        );
-        return;
-    }
     let destination = buffer_slice(
         unsafe { info.dst.device_address },
         "vkCmdCopyAccelerationStructureToMemoryKHR destination",
@@ -560,15 +544,6 @@ pub fn copy_memory_to_acceleration_structure(
         offset: 0,
     });
     let destination = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(info.dst));
-    if state::acceleration_kind(destination)
-        != Some(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL.as_raw() as u32)
-    {
-        state::blocker_now(
-            "vkCmdCopyMemoryToAccelerationStructureKHR deserialized into a top-level acceleration structure, whose serialized handles replay cannot relocate inside the device copy"
-                .to_owned(),
-        );
-        return;
-    }
     let mode = info.mode.as_raw() as u32;
     emit_command(entry, |state, writer| {
         writer.u8(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE);

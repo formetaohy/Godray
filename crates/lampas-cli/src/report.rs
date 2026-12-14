@@ -2827,7 +2827,7 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     comparison.nondeterministic_bytes
                 ));
                 out.push_str(&format!(
-                    "w {} byte(s) hold query results or implementation-defined acceleration structure serialization data, which differ by construction between the captured run and replay, so those bytes were excluded from the comparison\n",
+                    "w {} byte(s) hold query results, descriptor heap descriptors or implementation-defined acceleration structure serialization data, which are device specific or differ by construction between the captured run and replay, so those bytes were excluded from the comparison\n",
                     comparison.nondeterministic_bytes
                 ));
             }
