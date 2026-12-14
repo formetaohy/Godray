@@ -72,6 +72,11 @@ pub fn apply_one(
     let result = (|| -> Result<(), Error> {
         let mut host_ranges = Vec::with_capacity(write.ranges.len());
         for range in &write.ranges {
+            if !std::ptr::eq(federation.object_realm(capture, range.memory)?, context) {
+                return Err(Error::UnsupportedCommand(
+                    "descriptor heap write spans several devices",
+                ));
+            }
             let memory = scene.memory(range.memory)?;
             let size = scene.memory_size(range.memory)?;
             if range.offset.saturating_add(range.size) > size {
@@ -111,6 +116,19 @@ pub fn apply_one(
         }
         let mut references = Vec::with_capacity(write.resources.len());
         for resource in &write.resources {
+            let object = match resource {
+                lampas_model::vulkan::ResourceDescriptor::Buffer { buffer, .. } => *buffer,
+                lampas_model::vulkan::ResourceDescriptor::Image { image, .. } => *image,
+                lampas_model::vulkan::ResourceDescriptor::AccelerationStructure {
+                    structure,
+                    ..
+                } => *structure,
+            };
+            if !std::ptr::eq(federation.object_realm(capture, object)?, context) {
+                return Err(Error::UnsupportedCommand(
+                    "descriptor heap write spans several devices",
+                ));
+            }
             match resource {
                 lampas_model::vulkan::ResourceDescriptor::Buffer {
                     buffer,
