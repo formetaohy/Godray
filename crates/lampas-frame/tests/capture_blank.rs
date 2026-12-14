@@ -80,6 +80,38 @@ fn resource_content_insert_replaces_stage_and_preferred_prefers_end() {
 }
 
 #[test]
+fn resource_content_alias_end_resolves_to_start_and_falls_back() {
+    let mut content = ResourceContent::default();
+    content.insert(buffer_snapshot(ContentStage::Start, id(7), b"stable"));
+    content.insert(ContentSnapshot {
+        stage: ContentStage::End,
+        layouts: Vec::new(),
+        content: Content::Alias {
+            resource: id(7),
+            source: ContentStage::Start,
+            bytes: 6,
+        },
+        completeness: Completeness::complete(),
+    });
+    assert!(content.end.is_none());
+    assert!(content.end_reuses_start);
+    let end = content.at(ContentStage::End).unwrap();
+    assert_eq!(end.stage, ContentStage::Start);
+    let Content::Buffer { data, .. } = &end.content else {
+        panic!("expected buffer content");
+    };
+    assert_eq!(data, b"stable");
+    assert_eq!(content.preferred().unwrap().stage, ContentStage::Start);
+
+    content.insert(buffer_snapshot(ContentStage::End, id(7), b"final"));
+    assert!(!content.end_reuses_start);
+    let Content::Buffer { data, .. } = &content.at(ContentStage::End).unwrap().content else {
+        panic!("expected buffer content");
+    };
+    assert_eq!(data, b"final");
+}
+
+#[test]
 fn object_table_insert_rename_destroy_and_count() {
     let mut table = ObjectTable::default();
     table.insert(

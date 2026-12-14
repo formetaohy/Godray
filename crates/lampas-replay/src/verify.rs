@@ -1574,6 +1574,9 @@ fn plan_resource<'a>(
                 reads.extend(base..planner.items.len());
             }
         }
+        (Content::Alias { .. }, _) => {
+            unreachable!("content aliases resolve to their source before verification")
+        }
     }
     Ok(())
 }
@@ -1816,7 +1819,7 @@ pub fn run(
             }
             continue;
         };
-        let Some(expected) = content.end.as_ref() else {
+        let Some(expected) = content.at(lampas_model::vulkan::ContentStage::End) else {
             totals.uncovered += 1;
             totals.uncovered_bytes = totals
                 .uncovered_bytes

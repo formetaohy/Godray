@@ -223,13 +223,33 @@ pub struct DirtyTracker {
     resources: BTreeMap<ObjectId, DirtyRanges>,
     images: BTreeMap<ObjectId, ImageDirty>,
     unproven: BTreeSet<ObjectId>,
+    generations: BTreeMap<ObjectId, u64>,
+    clock: u64,
+    full_start: BTreeMap<(u32, ObjectId), u64>,
 }
 
 impl DirtyTracker {
+    fn touch(&mut self, resource: ObjectId) {
+        if resource.is_none() {
+            return;
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.generations.insert(resource, self.clock);
+    }
+
+    fn generation_locked(&self, resource: ObjectId) -> u64 {
+        let direct = self.generations.get(&resource).copied().unwrap_or(0);
+        let bound = crate::state::binding_of(resource)
+            .and_then(|(memory, _, _)| self.generations.get(&memory).copied())
+            .unwrap_or(0);
+        direct.max(bound)
+    }
+
     pub fn note(&mut self, resource: ObjectId, start: u64, end: u64) {
         if resource.is_none() {
             return;
         }
+        self.touch(resource);
         self.resources.entry(resource).or_default().note(start, end);
     }
 
@@ -247,6 +267,7 @@ impl DirtyTracker {
         if resource.is_none() {
             return;
         }
+        self.touch(resource);
         self.images
             .entry(resource)
             .or_default()
@@ -257,6 +278,7 @@ impl DirtyTracker {
         if resource.is_none() {
             return;
         }
+        self.touch(resource);
         self.images.entry(resource).or_default().whole = true;
     }
 
@@ -462,6 +484,36 @@ pub fn forget_resource(resource: ObjectId) {
         .write()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&resource);
+}
+
+pub fn generation(resource: ObjectId) -> u64 {
+    tracker_read().generation_locked(resource)
+}
+
+pub fn mark_full_start(frame: u32, resource: ObjectId, generation: u64) {
+    tracker_write()
+        .full_start
+        .insert((frame, resource), generation);
+}
+
+pub fn start_reuses(resource: ObjectId, frame: u32) -> bool {
+    let tracker = tracker_read();
+    if tracker.is_unproven(resource) {
+        return false;
+    }
+    if crate::state::binding_of(resource)
+        .is_some_and(|(memory, _, _)| crate::writerproof::poisoned(memory))
+    {
+        return false;
+    }
+    tracker
+        .full_start
+        .get(&(frame, resource))
+        .is_some_and(|&generation| generation == tracker.generation_locked(resource))
+}
+
+pub fn clear_full_start() {
+    tracker_write().full_start.clear();
 }
 
 pub fn reset() {

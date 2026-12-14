@@ -1,6 +1,8 @@
 use lampas_format::ChunkId;
 use thiserror::Error;
 
+use crate::vulkan::ContentStage;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("encode: {0}")]
@@ -25,6 +27,13 @@ pub enum Error {
     AspectSpecificLayout { layout: u32 },
     #[error("content payload ends while reading {part}")]
     TruncatedContent { part: &'static str },
+    #[error(
+        "content alias from {stage:?} to {source_stage:?} is not a forward reference the capture format allows"
+    )]
+    InvalidContentAlias {
+        stage: ContentStage,
+        source_stage: ContentStage,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

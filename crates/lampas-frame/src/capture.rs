@@ -94,6 +94,7 @@ pub enum Error {
 pub struct ResourceContent {
     pub start: Option<ContentSnapshot>,
     pub end: Option<ContentSnapshot>,
+    pub end_reuses_start: bool,
 }
 
 pub struct LossyContent {
@@ -120,18 +121,36 @@ impl ResourceContent {
     pub fn at(&self, stage: ContentStage) -> Option<&ContentSnapshot> {
         match stage {
             ContentStage::Start => self.start.as_ref(),
-            ContentStage::End => self.end.as_ref(),
+            ContentStage::End => self.end.as_ref().or_else(|| {
+                self.end_reuses_start
+                    .then_some(self.start.as_ref())
+                    .flatten()
+            }),
         }
     }
 
     pub fn preferred(&self) -> Option<&ContentSnapshot> {
-        self.end.as_ref().or(self.start.as_ref())
+        self.at(ContentStage::End).or(self.start.as_ref())
     }
 
     pub fn insert(&mut self, snapshot: ContentSnapshot) {
+        if let Content::Alias {
+            resource, source, ..
+        } = &snapshot.content
+        {
+            assert_eq!(*resource, snapshot.resource());
+            assert_eq!(snapshot.stage, ContentStage::End);
+            assert_eq!(*source, ContentStage::Start);
+            self.end = None;
+            self.end_reuses_start = true;
+            return;
+        }
         match snapshot.stage {
             ContentStage::Start => self.start = Some(snapshot),
-            ContentStage::End => self.end = Some(snapshot),
+            ContentStage::End => {
+                self.end = Some(snapshot);
+                self.end_reuses_start = false;
+            }
         }
     }
 }

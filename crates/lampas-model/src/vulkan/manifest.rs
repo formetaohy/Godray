@@ -129,6 +129,16 @@ pub fn parse_manifest(data: &[u8]) -> Result<Vec<ManifestStep>> {
                 steps.push(ManifestStep::Blocks { data_len, keys });
             }
         }
+        3 => {
+            let start = reader.position() - 1;
+            reader.u32()?;
+            reader.u8()?;
+            reader.u64()?;
+            steps.push(ManifestStep::Bytes {
+                start,
+                len: reader.position() - start,
+            });
+        }
         value => {
             return Err(Error::UnknownTag {
                 kind: "content",

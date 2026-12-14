@@ -455,6 +455,9 @@ impl Domain {
                 pool.poison(slot.index);
             }
         }
+        if !poisoned.is_empty() {
+            crate::dirty::clear_full_start();
+        }
         let discarded = self.discarded.remove(&sequence);
         for message in warnings {
             crate::state::warning_now(message);
@@ -468,6 +471,7 @@ impl Domain {
                 self.readback_bytes = self.readback_bytes.saturating_add(bytes);
             }
             Err(error) => {
+                crate::dirty::clear_full_start();
                 crate::state::capture_fault(format!(
                     "content snapshot {sequence} could not be appended to the capture stream: {error}; the content captured so far was discarded with it, so the capture holds no partial content stream"
                 ));
@@ -938,6 +942,7 @@ impl Item {
                 .layers
                 .iter()
                 .all(|layer| layer.as_ref().is_some_and(PieceSet::complete)),
+            Content::Alias { .. } => true,
         }
     }
 
@@ -965,6 +970,7 @@ impl Item {
                 .iter()
                 .map(|layer| layer.as_ref().map_or(0, |set| set.size))
                 .sum(),
+            Content::Alias { bytes, .. } => *bytes,
         }
     }
 
@@ -1273,6 +1279,16 @@ fn encode_manifest(
                 dedup_run(&run, stream, category, &mut keys, &mut manifest, claimed)?;
             }
         }
+        Content::Alias {
+            resource,
+            source,
+            bytes,
+        } => {
+            manifest.u8(3);
+            manifest.u32(resource.raw());
+            source.encode(&mut manifest);
+            manifest.u64(*bytes);
+        }
     }
     Ok(manifest.finish())
 }
@@ -1438,7 +1454,21 @@ impl Snapshot {
         warnings: &mut Vec<String>,
         busy: u64,
     ) -> Staged {
-        let plan = self.plan();
+        let mut plan = self.plan();
+        let mut aliased = Vec::new();
+        if stage == ContentStage::End {
+            plan.buffers.retain(|placement| {
+                let full = placement.route == Route::Device
+                    && placement.segments.len() == 1
+                    && placement.segments[0] == (0, placement.size);
+                if full && crate::dirty::start_reuses(placement.request.id, frame_index) {
+                    aliased.push(placement.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let tier = Packer::tier(&plan);
         let Plan {
             mut buffers,
@@ -1446,11 +1476,33 @@ impl Snapshot {
             mut memories,
             ..
         } = plan;
-        if buffers.is_empty() && images.is_empty() && memories.is_empty() {
+        if buffers.is_empty() && images.is_empty() && memories.is_empty() && aliased.is_empty() {
             return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
         }
         let mut items: Vec<Option<Item>> =
-            Vec::with_capacity(buffers.len() + images.len() + memories.len());
+            Vec::with_capacity(buffers.len() + images.len() + memories.len() + aliased.len());
+        let mut alias_items = Vec::with_capacity(aliased.len());
+        for placement in &aliased {
+            alias_items.push(items.len());
+            items.push(Some(Item {
+                captured: Captured {
+                    completeness: lampas_model::vulkan::Completeness::complete(),
+                    content: Content::Alias {
+                        resource: placement.request.id,
+                        source: ContentStage::Start,
+                        bytes: placement.size,
+                    },
+                    layouts: Vec::new(),
+                },
+                layers: Vec::new(),
+                buffer_pieces: None,
+                gaps: Vec::new(),
+                writebacks: Vec::new(),
+                terminal,
+                image_keys: Vec::new(),
+                claims: Vec::new(),
+            }));
+        }
         let mut buffer_items = Vec::with_capacity(buffers.len());
         for placement in &buffers {
             buffer_items.push(items.len());
@@ -1678,6 +1730,25 @@ impl Snapshot {
                 }
             }
         }
+        let start_generations: Vec<(ObjectId, u64)> =
+            if stage == ContentStage::Start && index.is_some() {
+                buffers
+                    .iter()
+                    .filter(|placement| {
+                        placement.route == Route::Device
+                            && placement.segments.len() == 1
+                            && placement.segments[0] == (0, placement.size)
+                    })
+                    .map(|placement| {
+                        (
+                            placement.request.id,
+                            crate::dirty::generation(placement.request.id),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let recorded = index.map(|index| {
             if needs_extraction {
                 let extractor = pool
@@ -1708,6 +1779,13 @@ impl Snapshot {
             }
         });
         let recorded = recorded.flatten();
+        if recorded.is_some() {
+            for &(resource, generation) in &start_generations {
+                if crate::dirty::generation(resource) == generation {
+                    crate::dirty::mark_full_start(frame_index, resource, generation);
+                }
+            }
+        }
         for placement in &memories {
             if placement.route != Route::Device {
                 continue;
@@ -1936,9 +2014,10 @@ impl Snapshot {
             }
         }
         let mut hosts = Vec::new();
-        let all_items: Vec<usize> = buffer_items
+        let all_items: Vec<usize> = alias_items
             .iter()
             .copied()
+            .chain(buffer_items.iter().copied())
             .chain(memory_items.iter().map(|(_, first)| *first))
             .chain(group_items.values().map(|(first, _)| *first))
             .collect();

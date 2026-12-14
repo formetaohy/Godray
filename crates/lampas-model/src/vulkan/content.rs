@@ -302,6 +302,7 @@ impl LayerData for Content {
             Self::Memory { ranges, .. } => {
                 ranges.get(layer).map(|range| range.data.len()).unwrap_or(0)
             }
+            Self::Alias { .. } => 0,
         }
     }
 
@@ -318,6 +319,7 @@ impl LayerData for Content {
                     sink.bytes(&range.data);
                 }
             }
+            Self::Alias { .. } => {}
         }
     }
 }
@@ -415,6 +417,18 @@ impl ContentSnapshot {
                     data.layer_bytes(index, sink);
                 }
             }
+            Content::Alias {
+                resource,
+                source,
+                bytes,
+            } => {
+                let mut header = Writer::new();
+                header.u8(3);
+                header.u32(resource.raw());
+                source.encode(&mut header);
+                header.u64(*bytes);
+                sink.bytes(&header.finish());
+            }
         }
         Ok(())
     }
@@ -459,6 +473,9 @@ enum VerifyPhase {
     MemoryRangeCount,
     MemoryRangeOffset,
     MemoryRangeLength,
+    AliasId,
+    AliasStage,
+    AliasBytes,
     KeyCount,
     Done,
 }
@@ -485,6 +502,7 @@ impl VerifyPhase {
             Self::LayerLength => "a captured layer length",
             Self::MemoryId | Self::MemoryRangeCount => "the captured memory header",
             Self::MemoryRangeOffset | Self::MemoryRangeLength => "a captured memory range header",
+            Self::AliasId | Self::AliasStage | Self::AliasBytes => "the captured content alias",
             Self::Gap => "a content gap",
             Self::KeyCount => "a dedup block count",
             Self::Done => "the content payload",
@@ -725,6 +743,7 @@ impl ContentVerifier {
                     0 => VerifyPhase::BufferId,
                     1 => VerifyPhase::ImageId,
                     2 => VerifyPhase::MemoryId,
+                    3 => VerifyPhase::AliasId,
                     value => {
                         return Err(Error::UnknownTag {
                             kind: "content",
@@ -775,6 +794,35 @@ impl ContentVerifier {
                     self.skip = u64::from(length);
                     self.phase = next;
                 }
+            }
+            VerifyPhase::AliasId => {
+                let Some(id) = self.u32() else {
+                    return Ok(false);
+                };
+                self.resource = ObjectId::from_raw(id);
+                self.phase = VerifyPhase::AliasStage;
+            }
+            VerifyPhase::AliasStage => {
+                let Some(code) = self.u8() else {
+                    return Ok(false);
+                };
+                let source = ContentStage::from_code(code).ok_or(Error::UnknownTag {
+                    kind: "content stage",
+                    value: u32::from(code),
+                })?;
+                if self.stage != ContentStage::End || source != ContentStage::Start {
+                    return Err(Error::InvalidContentAlias {
+                        stage: self.stage,
+                        source_stage: source,
+                    });
+                }
+                self.phase = VerifyPhase::AliasBytes;
+            }
+            VerifyPhase::AliasBytes => {
+                if self.u64().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::Done;
             }
             VerifyPhase::BufferId => {
                 let Some(id) = self.u32() else {
@@ -982,6 +1030,11 @@ pub enum Content {
         memory: ObjectId,
         ranges: Vec<MemoryContentRange>,
     },
+    Alias {
+        resource: ObjectId,
+        source: ContentStage,
+        bytes: u64,
+    },
 }
 
 fn layer_len(data: &dyn LayerData, layer: usize) -> Result<u32> {
@@ -999,19 +1052,22 @@ impl Content {
             Self::Buffer { buffer, .. } => *buffer,
             Self::Image { image, .. } => *image,
             Self::Memory { memory, .. } => *memory,
+            Self::Alias { resource, .. } => *resource,
         }
     }
 
     pub fn source_samples(&self) -> u32 {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } => 1,
+            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => 1,
             Self::Image { source_samples, .. } => *source_samples,
         }
     }
 
     pub fn samples(&self) -> ContentSamples {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } => ContentSamples::Single,
+            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => {
+                ContentSamples::Single
+            }
             Self::Image { samples, .. } => *samples,
         }
     }
@@ -1025,12 +1081,13 @@ impl Content {
             Self::Buffer { data, .. } => data.len() as u64,
             Self::Image { layers, .. } => layers.iter().map(|layer| layer.data.len() as u64).sum(),
             Self::Memory { ranges, .. } => ranges.iter().map(|range| range.data.len() as u64).sum(),
+            Self::Alias { bytes, .. } => *bytes,
         }
     }
 
     pub fn layer(&self, mip_level: u32, array_layer: u32) -> Option<&ContentLayer> {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } => None,
+            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => None,
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
@@ -1047,7 +1104,7 @@ impl Content {
         aspect: ImageAspect,
     ) -> Option<&ContentLayer> {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } => None,
+            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => None,
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
@@ -1059,7 +1116,7 @@ impl Content {
 
     pub fn aspects(&self, mip_level: u32, array_layer: u32) -> Vec<ImageAspect> {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } => Vec::new(),
+            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => Vec::new(),
             Self::Image { layers, .. } => layers
                 .iter()
                 .filter(|layer| {
@@ -1106,6 +1163,11 @@ impl Content {
                 })?;
                 Self::Memory { memory, ranges }
             }
+            3 => Self::Alias {
+                resource: ObjectId::from_raw(reader.u32()?),
+                source: ContentStage::decode(reader)?,
+                bytes: reader.u64()?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "content",
@@ -1119,7 +1181,9 @@ impl Content {
 impl Content {
     pub const fn category(&self) -> lampas_format::Category {
         match self {
-            Self::Buffer { .. } | Self::Memory { .. } => lampas_format::Category::Geometry,
+            Self::Buffer { .. } | Self::Memory { .. } | Self::Alias { .. } => {
+                lampas_format::Category::Geometry
+            }
             Self::Image { .. } => lampas_format::Category::Texture,
         }
     }

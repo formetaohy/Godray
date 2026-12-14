@@ -305,6 +305,7 @@ pub fn gate_readbacks(queue: vk::Queue) {
 fn discard_staged(staged: Option<u64>) {
     if let Some(sequence) = staged {
         crate::readback::readback().discard(sequence);
+        crate::dirty::clear_full_start();
     }
 }
 

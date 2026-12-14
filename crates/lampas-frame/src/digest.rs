@@ -662,7 +662,7 @@ impl Builder<'_> {
         let mut digests = Vec::new();
         for (stage, snapshot) in [
             (ContentStage::Start, content.start.as_ref()),
-            (ContentStage::End, content.end.as_ref()),
+            (ContentStage::End, content.at(ContentStage::End)),
         ] {
             let Some(snapshot) = snapshot else {
                 continue;
@@ -698,6 +698,9 @@ impl Builder<'_> {
                             hash: xxh3_64(&range.data),
                         });
                     }
+                }
+                Content::Alias { .. } => {
+                    unreachable!("content aliases resolve to their source before digesting")
                 }
             }
             digests.push(ContentDigest { stage, segments });

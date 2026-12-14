@@ -362,6 +362,9 @@ impl Plan {
                         }
                     }
                 }
+                Content::Alias { .. } => {
+                    unreachable!("content aliases resolve to their source before replay planning")
+                }
             }
         }
         if !chunk.is_empty() {

@@ -177,6 +177,57 @@ fn buffer_snapshot_round_trip_preserves_payload() {
     ));
 }
 
+fn alias_snapshot() -> ContentSnapshot {
+    ContentSnapshot {
+        stage: ContentStage::End,
+        layouts: Vec::new(),
+        content: Content::Alias {
+            resource: ObjectId::from_raw(15),
+            source: ContentStage::Start,
+            bytes: 5,
+        },
+        completeness: Completeness::complete(),
+    }
+}
+
+#[test]
+fn alias_snapshot_round_trip_preserves_source_and_size() {
+    let bytes = alias_snapshot().encode().unwrap();
+    let mut reader = Reader::new(&bytes);
+    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded.stage, ContentStage::End);
+    assert_eq!(decoded.resource(), ObjectId::from_raw(15));
+    assert_eq!(decoded.byte_len(), 5);
+    assert!(decoded.is_complete());
+    assert!(matches!(
+        decoded.content,
+        Content::Alias { resource, source, bytes }
+            if resource == ObjectId::from_raw(15)
+                && source == ContentStage::Start
+                && bytes == 5
+    ));
+}
+
+#[test]
+fn verifier_accepts_forward_alias_snapshot() {
+    let bytes = alias_snapshot().encode().unwrap();
+    let mut verifier = ContentVerifier::new();
+    verifier.feed(&bytes);
+    let (stage, resource) = verifier.finish().unwrap();
+    assert_eq!(stage, ContentStage::End);
+    assert_eq!(resource, ObjectId::from_raw(15));
+}
+
+#[test]
+fn verifier_rejects_backward_alias_snapshot() {
+    let mut bytes = alias_snapshot().encode().unwrap();
+    bytes[14] = ContentStage::End.code();
+    let mut verifier = ContentVerifier::new();
+    verifier.feed(&bytes);
+    assert!(verifier.finish().is_err());
+}
+
 #[test]
 fn image_snapshot_round_trip_preserves_layers() {
     let snapshot = ContentSnapshot {
