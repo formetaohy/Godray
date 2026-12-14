@@ -510,6 +510,11 @@ impl Layer {
         if captures_frame {
             self.commit_indirect(resolved_indirect, &scan.scans, &mut target_set);
         }
+        let instance_pointers = if captures_frame {
+            scan.instance_pointers.clone()
+        } else {
+            Vec::new()
+        };
         let mut reserve = Box::new(SubmitReserve {
             sequences,
             queue: queue_id,
@@ -522,15 +527,17 @@ impl Layer {
             scans: scan.scans,
             job: None,
         });
-        if !reserve.targets.is_empty() {
-            reserve.job = Some(self.snapshot_job(
+        if !reserve.targets.is_empty() || !instance_pointers.is_empty() {
+            let mut job = self.snapshot_job(
                 reserve.targets.clone(),
                 Some(queue),
                 ContentStage::Start,
                 Vec::new(),
                 false,
                 self.frame_index,
-            ));
+            );
+            job.instance_pointers = instance_pointers;
+            reserve.job = Some(job);
         }
         SubmitPlan::Reserved(reserve)
     }
@@ -901,6 +908,7 @@ impl Layer {
     }
 
     fn rotate_frame(&mut self) {
+        crate::state::clear_instance_targets();
         if self.captures_frame() {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
             self.frame_recordings.clear();
@@ -938,6 +946,7 @@ impl Layer {
         let mut targets: BTreeSet<ObjectId> = self.frame.iter().collect();
         targets.extend(self.host_written.iter().copied());
         targets.extend(Self::bda_targets());
+        targets.extend(crate::state::instance_targets());
         crate::state::acceleration_inputs(&mut targets);
         crate::state::micromap_inputs(&mut targets);
         if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
@@ -1043,7 +1052,7 @@ impl Layer {
                     let Some(handle) = tables().handles().handle(id) else {
                         continue;
                     };
-                    let host_read = Self::buffer_host_read(id);
+                    let host_read = buffer_host_read(id);
                     let group = grouped.entry((device, family)).or_default();
                     group.note_owner(owner);
                     group.resources.insert(id);
@@ -1293,6 +1302,7 @@ impl Layer {
             snapshots.push(Snapshot {
                 spool: self.spool.clone(),
                 device: vk::Device::from_raw(device_handle as u64),
+                device_index: device_handle,
                 next,
                 instance,
                 physical_device,
@@ -1331,6 +1341,7 @@ impl Layer {
             stage,
             frame_index,
             terminal: flush || (stage == ContentStage::End && frame_index >= self.capture_last()),
+            instance_pointers: Vec::new(),
         }
     }
 
@@ -1354,30 +1365,6 @@ impl Layer {
             }
         }
         targets
-    }
-
-    fn buffer_host_read(id: ObjectId) -> Option<(vk::DeviceMemory, u64)> {
-        let object = crate::state::object_clone_of(id)?;
-        let Object::Buffer(buffer) = object else {
-            return None;
-        };
-        let binding = buffer.memory;
-        let memory = binding.memory?;
-        let end = binding.offset.saturating_add(binding.size);
-        let overlaps = tables()
-            .host_write_ranges_read()
-            .intersects(memory, binding.offset, end);
-        if !overlaps {
-            return None;
-        }
-        let device_written = crate::writerproof::write_overlaps(memory, binding.offset, end)
-            .iter()
-            .any(|(_, _, writer)| *writer != crate::writerproof::OverlapWriter::Host);
-        if device_written {
-            return None;
-        }
-        let handle = tables().handles().handle(memory)?;
-        Some((vk::DeviceMemory::from_raw(handle as u64), binding.offset))
     }
 
     fn memory_snapshot_plans(&self, folded: &MemoryRanges) -> MemoryRanges {
@@ -1594,6 +1581,9 @@ impl Layer {
     pub(crate) fn ensure_frame_open(&mut self) {
         if self.frame_open {
             return;
+        }
+        if self.captures_frame() && self.present_count == 0 {
+            crate::writerproof::finish_frame();
         }
         self.frame_index = self.present_count + 1;
         self.frame.clear();
@@ -2202,4 +2192,45 @@ pub fn buffer_of_view_shared(view: ObjectId) -> Option<ObjectId> {
         Some(ResourceEntry::BufferView { buffer }) => Some(*buffer),
         _ => None,
     }
+}
+
+pub(crate) fn buffer_host_read(id: ObjectId) -> Option<(vk::DeviceMemory, u64)> {
+    let object = crate::state::object_clone_of(id)?;
+    let Object::Buffer(buffer) = object else {
+        return None;
+    };
+    let binding = buffer.memory;
+    let memory = binding.memory?;
+    let end = binding.offset.saturating_add(binding.size);
+    let overlaps = tables()
+        .host_write_ranges_read()
+        .intersects(memory, binding.offset, end);
+    if !overlaps {
+        return None;
+    }
+    let device_written = crate::writerproof::write_overlaps(memory, binding.offset, end)
+        .iter()
+        .any(|(_, _, writer)| *writer != crate::writerproof::OverlapWriter::Host);
+    if device_written {
+        return None;
+    }
+    let handle = tables().handles().handle(memory)?;
+    Some((vk::DeviceMemory::from_raw(handle as u64), binding.offset))
+}
+
+pub(crate) fn buffer_request(id: ObjectId) -> Option<crate::readback::BufferRequest> {
+    let (size, readable) = match tables().resources_read().get(&id) {
+        Some(ResourceEntry::Buffer { size, readable, .. }) => (*size, *readable),
+        _ => return None,
+    };
+    if !readable || size == 0 {
+        return None;
+    }
+    let handle = tables().handles().handle(id)?;
+    Some(crate::readback::BufferRequest {
+        id,
+        buffer: vk::Buffer::from_raw(handle as u64),
+        size,
+        host_read: buffer_host_read(id),
+    })
 }

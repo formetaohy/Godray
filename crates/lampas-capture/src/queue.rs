@@ -268,7 +268,7 @@ fn read_queries(job: &crate::readback::CaptureJob, warnings: &mut Vec<String>) {
 }
 
 pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
-    let job = job?;
+    let mut job = job?;
     let triggers: BTreeSet<usize> = job
         .snapshots
         .iter()
@@ -284,6 +284,7 @@ pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
     warnings.append(&mut drain_queues(waits));
     state::account_drain(started.elapsed());
     read_queries(&job, &mut warnings);
+    warnings.extend(crate::instance::discover(&mut job));
     crate::readback::readback().stage_job(job, warnings)
 }
 

@@ -98,6 +98,7 @@ impl ImageRequest {
 pub struct Snapshot {
     pub spool: SpoolTarget,
     pub device: vk::Device,
+    pub device_index: usize,
     pub ash: Arc<ash::Device>,
     pub next: Arc<DeviceNext>,
     pub instance: InstanceNext,
@@ -125,6 +126,7 @@ pub struct CaptureJob {
     pub stage: ContentStage,
     pub frame_index: u32,
     pub terminal: bool,
+    pub instance_pointers: Vec<(ObjectId, u64, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

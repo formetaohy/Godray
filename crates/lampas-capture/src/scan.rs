@@ -15,6 +15,7 @@ pub struct SubmitScan {
     pub write_generation: u64,
     pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     pub indirect: Vec<crate::indirect::IndirectScan>,
+    pub instance_pointers: Vec<(ObjectId, u64, u64)>,
 }
 
 pub struct DescriptorBufferScan {
@@ -59,10 +60,12 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
     let mut triplets = BTreeSet::new();
     let mut queries: BTreeMap<ObjectId, BTreeSet<u32>> = BTreeMap::new();
     let mut indirect = Vec::new();
+    let mut instance_pointers = Vec::new();
     for (recording, scan) in scans.iter() {
         collected.extend(scan.resources.iter().copied());
         sets.extend(scan.descriptor_sets.iter().copied());
         triplets.extend(scan.descriptor_buffers.iter().copied());
+        instance_pointers.extend(scan.instance_pointers.iter().copied());
         for (pool, indices) in scan.queries.iter() {
             queries
                 .entry(*pool)
@@ -93,6 +96,8 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
     }
     collected.sort_unstable();
     collected.dedup();
+    instance_pointers.sort_unstable();
+    instance_pointers.dedup();
     let mut resources: BTreeSet<ObjectId> = collected.into_iter().collect();
     let write_generation = crate::state::descriptor_write_generation();
     let mut descriptor_sets = Vec::new();
@@ -142,6 +147,7 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
         write_generation,
         queries,
         indirect,
+        instance_pointers,
     }
 }
 

@@ -27,6 +27,7 @@ pub mod host;
 mod hostimage;
 mod hostwrite;
 mod indirect;
+mod instance;
 mod io;
 mod memory;
 mod object;

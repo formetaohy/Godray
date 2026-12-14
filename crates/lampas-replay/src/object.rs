@@ -1716,9 +1716,13 @@ impl Scene {
                     .geometry_type(vk::GeometryTypeKHR::AABBS)
                     .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: boxes });
             }
-            BuildGeometry::Instances { flags, instances } => {
+            BuildGeometry::Instances {
+                flags,
+                instances,
+                array_of_pointers,
+            } => {
                 let array = vk::AccelerationStructureGeometryInstancesDataKHR::default()
-                    .array_of_pointers(false)
+                    .array_of_pointers(*array_of_pointers)
                     .data(vk::DeviceOrHostAddressConstKHR {
                         device_address: self.slice_address(instances)?,
                     });

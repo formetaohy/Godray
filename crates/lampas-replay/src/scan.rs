@@ -448,7 +448,12 @@ pub fn proven_instance_references(
     built: &str,
     stage_for: &dyn Fn(ObjectId) -> Result<ContentStage, Error>,
 ) -> Result<Vec<u64>, Error> {
-    let Some(BuildGeometry::Instances { instances, .. }) = build.geometries.get(index) else {
+    let Some(BuildGeometry::Instances {
+        instances,
+        array_of_pointers,
+        ..
+    }) = build.geometries.get(index)
+    else {
         return Ok(Vec::new());
     };
     let instances = *instances;
@@ -473,7 +478,103 @@ pub fn proven_instance_references(
             ))
         })?
     };
-    instance_references(build, index, range, data)
+    if *array_of_pointers {
+        pointer_instance_references(
+            capture, frame, structure, build, index, range, data, built, stage_for,
+        )
+    } else {
+        instance_references(build, index, range, data)
+    }
+}
+
+fn pointer_instance_references(
+    capture: &Capture,
+    frame: u32,
+    structure: ObjectId,
+    build: &AccelerationStructureBuild,
+    index: usize,
+    range: BuildRange,
+    pointers: &[u8],
+    built: &str,
+    stage_for: &dyn Fn(ObjectId) -> Result<ContentStage, Error>,
+) -> Result<Vec<u64>, Error> {
+    let Some(BuildGeometry::Instances { instances, .. }) = build.geometries.get(index) else {
+        return Ok(Vec::new());
+    };
+    let overflow = || {
+        Error::UnsupportedCapture(format!(
+            "acceleration structure #{} geometry {index} instance pointers overflow their own byte space, so replay cannot prove their references",
+            build.destination.raw()
+        ))
+    };
+    let base = instances
+        .offset
+        .checked_add(
+            u64::from(range.primitive_offset)
+                .checked_mul(8)
+                .ok_or_else(overflow)?,
+        )
+        .ok_or_else(overflow)?;
+    let mut references = Vec::new();
+    for instance in 0..u64::from(range.primitive_count) {
+        let position = instance
+            .checked_mul(8)
+            .and_then(|shift| base.checked_add(shift))
+            .ok_or_else(overflow)?;
+        let start = usize::try_from(position).map_err(|_| overflow())?;
+        let end = start.checked_add(8).ok_or_else(overflow)?;
+        let bytes = pointers.get(start..end).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "acceleration structure #{} geometry {index} instance {instance} reads its pointer at offset {start}, beyond the {} captured pointer bytes, so replay cannot prove its instance references",
+                build.destination.raw(),
+                pointers.len()
+            ))
+        })?;
+        let pointer = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+        if pointer == 0 {
+            continue;
+        }
+        let (target, target_offset) =
+            capture_buffer_at_address(capture, pointer).ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "acceleration structure #{} geometry {index} instance pointer {pointer:#x} does not belong to a captured buffer, so replay cannot prove its instance reference",
+                    build.destination.raw()
+                ))
+            })?;
+        let target_stage = stage_for(target)?;
+        let target_data =
+            require_instance_data(capture, frame, structure, target, target_stage, built)?;
+        let at = usize::try_from(target_offset.checked_add(56).ok_or_else(overflow)?)
+            .map_err(|_| overflow())?;
+        let end = at.checked_add(8).ok_or_else(overflow)?;
+        let bytes = target_data.get(at..end).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "acceleration structure #{} geometry {index} instance {instance} reads its reference at offset {at} of buffer #{target}, beyond the {} captured instance bytes",
+                build.destination.raw(),
+                target_data.len()
+            ))
+        })?;
+        let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+        if reference != 0 {
+            references.push(reference);
+        }
+    }
+    Ok(references)
+}
+
+fn capture_buffer_at_address(capture: &Capture, address: u64) -> Option<(ObjectId, u64)> {
+    for (buffer, base) in &capture.buffer_addresses {
+        let Some(entry) = capture.objects.get(*buffer) else {
+            continue;
+        };
+        let Object::Buffer(object) = &entry.object else {
+            continue;
+        };
+        if address >= *base && address < base.saturating_add(object.size) {
+            return Some((*buffer, address - base));
+        }
+    }
+    None
 }
 
 pub fn build_instance_stage(

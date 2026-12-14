@@ -386,6 +386,7 @@ pub enum BuildGeometry {
     Instances {
         flags: u32,
         instances: BufferSlice,
+        array_of_pointers: bool,
     },
 }
 
@@ -1722,10 +1723,15 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) -> Result<()>
             put_buffer_slice(writer, aabbs);
             writer.u64(*stride);
         }
-        BuildGeometry::Instances { flags, instances } => {
+        BuildGeometry::Instances {
+            flags,
+            instances,
+            array_of_pointers,
+        } => {
             writer.u8(2);
             writer.u32(*flags);
             put_buffer_slice(writer, instances);
+            writer.bool(*array_of_pointers);
         }
     }
     Ok(())
@@ -1755,6 +1761,7 @@ fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
         2 => BuildGeometry::Instances {
             flags: reader.u32()?,
             instances: get_buffer_slice(reader)?,
+            array_of_pointers: reader.bool()?,
         },
         value => {
             return Err(Error::UnknownTag {

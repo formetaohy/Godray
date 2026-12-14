@@ -160,14 +160,9 @@ fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option
         }
         vk::GeometryTypeKHR::INSTANCES => {
             let instances = unsafe { geometry.geometry.instances };
-            if instances.array_of_pointers == vk::TRUE {
-                state::blocker_now(
-                    "an acceleration structure instance geometry addressed its instances through an array of pointers, which lampas does not model"
-                        .to_owned(),
-                );
-            }
             BuildGeometry::Instances {
                 flags,
+                array_of_pointers: instances.array_of_pointers == vk::TRUE,
                 instances: buffer_slice(
                     unsafe { instances.data.device_address },
                     "acceleration structure instances",
@@ -309,6 +304,32 @@ fn emit_build_acceleration_structures(
                 state
                     .range_arrays
                     .push((indirect.address.buffer, indirect.address.offset, size));
+            }
+            for (index, geometry) in build.geometries.iter().enumerate() {
+                let BuildGeometry::Instances {
+                    instances,
+                    array_of_pointers: true,
+                    ..
+                } = geometry
+                else {
+                    continue;
+                };
+                if instances.buffer.is_none() {
+                    continue;
+                }
+                let direct = build.ranges.direct().and_then(|ranges| ranges.get(index));
+                let (start, size) = match direct {
+                    Some(range) => (
+                        instances
+                            .offset
+                            .saturating_add(u64::from(range.primitive_offset).saturating_mul(8)),
+                        u64::from(range.primitive_count).saturating_mul(8),
+                    ),
+                    None => (instances.offset, 0),
+                };
+                state
+                    .instance_pointers
+                    .push((instances.buffer, start, size));
             }
         }
         for build in builds {

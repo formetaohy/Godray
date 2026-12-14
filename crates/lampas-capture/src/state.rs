@@ -668,6 +668,7 @@ pub struct RecordingScan {
     pub queries: Arc<BTreeMap<ObjectId, BTreeSet<u32>>>,
     pub indirect2: JournalSnapshot<(u32, lampas_model::vulkan::BufferSlice)>,
     pub range_arrays: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
+    pub instance_pointers: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
     pub transfer_writes: JournalSnapshot<WriteNote>,
     pub shader_writes: bool,
 }
@@ -730,6 +731,7 @@ pub struct RecordingState {
     pub queries: QueryJournal,
     pub indirect2: JournalVec<(u32, lampas_model::vulkan::BufferSlice)>,
     pub range_arrays: JournalVec<(lampas_core::ObjectId, u64, u64)>,
+    pub instance_pointers: JournalVec<(lampas_core::ObjectId, u64, u64)>,
     pub transfer_writes: JournalVec<WriteNote>,
     pub shader_writes: bool,
     pub commands: u32,
@@ -749,6 +751,7 @@ impl RecordingState {
             queries: QueryJournal::default(),
             indirect2: JournalVec::new(),
             range_arrays: JournalVec::new(),
+            instance_pointers: JournalVec::new(),
             transfer_writes: JournalVec::new(),
             shader_writes: false,
             commands: 0,
@@ -816,6 +819,7 @@ impl RecordingBuffer {
             queries,
             indirect2: self.state.indirect2.seal(),
             range_arrays: self.state.range_arrays.seal(),
+            instance_pointers: self.state.instance_pointers.seal(),
             transfer_writes: self.state.transfer_writes.seal(),
             shader_writes: self.state.shader_writes,
         });
@@ -4084,6 +4088,30 @@ pub fn image_format_supports_shared(
         .image_format
         .insert(key, answer);
     answer
+}
+
+static INSTANCE_TARGETS: std::sync::Mutex<BTreeSet<lampas_core::ObjectId>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+pub fn note_instance_target(target: lampas_core::ObjectId) {
+    INSTANCE_TARGETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(target);
+}
+
+pub fn instance_targets() -> BTreeSet<ObjectId> {
+    INSTANCE_TARGETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+pub fn clear_instance_targets() {
+    INSTANCE_TARGETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 pub fn record_shader_group_handles_shared(

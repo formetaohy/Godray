@@ -15,6 +15,7 @@ const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
 const IMAGE_TRANSFER_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
 );
+const MICROMAP_STORAGE_USAGE: u32 = 0x0100_0000;
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
@@ -45,6 +46,9 @@ fn image_memory_size(next: &crate::ffi::DeviceNext, device: vk::Device, image: v
 fn with_usage<'a>(info: &vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
     let mut patched = *info;
     patched.usage |= TRANSFER_USAGE;
+    if patched.usage.as_raw() & MICROMAP_STORAGE_USAGE != 0 {
+        patched.usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    }
     patched
 }
 
@@ -128,15 +132,18 @@ pub unsafe extern "system" fn create_buffer(
                 .to_owned(),
         );
     }
+    let micromap_storage = effective & MICROMAP_STORAGE_USAGE != 0;
     let patches = with_usage(&original);
     let capturing = state::tables().capturing();
     let patched = capturing && (usage2.is_some() || patches.usage != original.usage);
     let mut patched_usage2 = usage2;
     let mut patched_info = patches;
     if let Some(info) = patched_usage2.as_mut() {
-        info.usage = vk::BufferUsageFlags2KHR::from_raw(
-            info.usage.as_raw() | u64::from(TRANSFER_USAGE.as_raw()),
-        );
+        let mut usage = info.usage.as_raw() | u64::from(TRANSFER_USAGE.as_raw());
+        if micromap_storage {
+            usage |= u64::from(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw());
+        }
+        info.usage = vk::BufferUsageFlags2KHR::from_raw(usage);
         patched_info.p_next =
             info as *const vk::BufferUsageFlags2CreateInfoKHR<'_> as *const std::ffi::c_void;
     }
@@ -149,7 +156,11 @@ pub unsafe extern "system" fn create_buffer(
         return result;
     }
     let mut used = if usage2.is_some() {
-        effective | TRANSFER_USAGE.as_raw()
+        let mut usage = effective | TRANSFER_USAGE.as_raw();
+        if micromap_storage {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw();
+        }
+        usage
     } else {
         patches.usage.as_raw()
     };

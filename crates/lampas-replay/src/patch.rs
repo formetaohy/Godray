@@ -11,6 +11,8 @@ use crate::scan::indirect_build_range;
 const INSTANCE_BYTES: u64 = 64;
 const INSTANCE_REFERENCE_OFFSET: u64 = 56;
 const INSTANCE_REFERENCE_BYTES: u64 = 8;
+const INSTANCE_POINTER_BYTES: u64 = 8;
+const INSTANCE_POINTER_WIDTH: usize = INSTANCE_POINTER_BYTES as usize;
 const DEVICE_ADDRESS_BYTES: u64 = 8;
 
 const ACCELERATION_STRUCTURE_TOP_LEVEL: u32 = 0;
@@ -266,6 +268,7 @@ impl Patcher {
                     ordinal as u32,
                     &command,
                     &mut memory,
+                    &addresses,
                     &mut positions,
                 )?;
                 ordinal += 1;
@@ -273,8 +276,8 @@ impl Patcher {
         }
         for chain in capture.acceleration_builds.values() {
             for build in chain {
-                direct_instance_positions(capture, build, &mut positions)?;
-                indirect_instance_positions(&mut memory, build, &mut positions)?;
+                direct_instance_positions(capture, &mut memory, &addresses, build, &mut positions)?;
+                indirect_instance_positions(&mut memory, &addresses, build, &mut positions)?;
             }
         }
         propagate_copies(capture, recordings, &mut positions)?;
@@ -661,6 +664,7 @@ fn declare_positions(
     ordinal: u32,
     command: &Command,
     memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
     if let Some(regions) = command.sbt_regions() {
@@ -672,8 +676,8 @@ fn declare_positions(
     match command {
         Command::BuildAccelerationStructures { builds } => {
             for build in builds {
-                direct_instance_positions(capture, build, positions)?;
-                indirect_instance_positions(memory, build, positions)?;
+                direct_instance_positions(capture, memory, addresses, build, positions)?;
+                indirect_instance_positions(memory, addresses, build, positions)?;
             }
         }
         Command::TraceRaysIndirect2 { dispatch } => {
@@ -1019,6 +1023,8 @@ fn table_positions(
 
 fn direct_instance_positions(
     capture: &Capture,
+    memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
     build: &lampas_model::vulkan::AccelerationStructureBuild,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
@@ -1026,7 +1032,12 @@ fn direct_instance_positions(
         return Ok(());
     }
     for (index, geometry) in build.geometries.iter().enumerate() {
-        let BuildGeometry::Instances { instances, .. } = geometry else {
+        let BuildGeometry::Instances {
+            instances,
+            array_of_pointers,
+            ..
+        } = geometry
+        else {
             continue;
         };
         let range = build.ranges.range(index).ok_or_else(|| {
@@ -1037,10 +1048,12 @@ fn direct_instance_positions(
         })?;
         instance_span(
             capture,
-            instances.buffer,
-            instances.offset,
+            memory,
+            addresses,
+            *instances,
             u64::from(range.primitive_offset),
             u64::from(range.primitive_count),
+            *array_of_pointers,
             positions,
         )?;
     }
@@ -1049,20 +1062,23 @@ fn direct_instance_positions(
 
 fn indirect_instance_positions(
     memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
     build: &lampas_model::vulkan::AccelerationStructureBuild,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
     let BuildRanges::Indirect { indirect, .. } = &build.ranges else {
         return Ok(());
     };
-    let instances: Vec<(usize, lampas_model::vulkan::BufferSlice)> = build
+    let instances: Vec<(usize, lampas_model::vulkan::BufferSlice, bool)> = build
         .geometries
         .iter()
         .enumerate()
         .filter_map(|(index, geometry)| match geometry {
-            BuildGeometry::Instances { instances, .. } if !instances.buffer.is_none() => {
-                Some((index, *instances))
-            }
+            BuildGeometry::Instances {
+                instances,
+                array_of_pointers,
+                ..
+            } if !instances.buffer.is_none() => Some((index, *instances, *array_of_pointers)),
             _ => None,
         })
         .collect();
@@ -1076,14 +1092,16 @@ fn indirect_instance_positions(
         )));
     };
     let content = content.to_vec();
-    for (index, instance) in instances {
+    for (index, instance, array_of_pointers) in instances {
         let range = indirect_build_range(indirect, index, &content)?;
         instance_span(
             memory.capture,
-            instance.buffer,
-            instance.offset,
+            memory,
+            addresses,
+            instance,
             u64::from(range.primitive_offset),
             u64::from(range.primitive_count),
+            array_of_pointers,
             positions,
         )?;
     }
@@ -1092,15 +1110,46 @@ fn indirect_instance_positions(
 
 fn instance_span(
     capture: &Capture,
+    memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
+    slice: lampas_model::vulkan::BufferSlice,
+    primitive_offset: u64,
+    primitive_count: u64,
+    array_of_pointers: bool,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    if slice.buffer.is_none() {
+        return Ok(());
+    }
+    if array_of_pointers {
+        return pointer_array_span(
+            capture,
+            memory,
+            addresses,
+            slice,
+            primitive_offset,
+            primitive_count,
+            positions,
+        );
+    }
+    direct_instance_reference_span(
+        capture,
+        slice.buffer,
+        slice.offset,
+        primitive_offset,
+        primitive_count,
+        positions,
+    )
+}
+
+fn direct_instance_reference_span(
+    capture: &Capture,
     buffer: ObjectId,
     offset: u64,
     primitive_offset: u64,
     primitive_count: u64,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
-    if buffer.is_none() {
-        return Ok(());
-    }
     let size = buffer_size(capture, buffer)?;
     let base = offset.checked_add(primitive_offset).ok_or_else(|| {
         Error::UnsupportedCapture(format!(
@@ -1130,6 +1179,113 @@ fn instance_span(
             )));
         }
         entries.push(PatchPosition {
+            offset: at,
+            kind: PatchKind::Reference,
+        });
+    }
+    Ok(())
+}
+
+fn pointer_array_span(
+    capture: &Capture,
+    memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
+    slice: lampas_model::vulkan::BufferSlice,
+    primitive_offset: u64,
+    primitive_count: u64,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    let size = buffer_size(capture, slice.buffer)?;
+    let base = slice
+        .offset
+        .checked_add(primitive_offset.checked_mul(INSTANCE_POINTER_BYTES).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "instance pointer buffer #{} primitive offset {primitive_offset} overflows its own byte space",
+                slice.buffer.raw()
+            ))
+        })?)
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "instance pointer buffer #{} build offset {} plus primitive offset {primitive_offset} overflows its own byte space",
+                slice.buffer.raw(),
+                slice.offset
+            ))
+        })?;
+    let end = primitive_count
+        .checked_mul(INSTANCE_POINTER_BYTES)
+        .and_then(|bytes| base.checked_add(bytes))
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "instance pointer buffer #{} instance count {primitive_count} overflows its own byte space",
+                slice.buffer.raw()
+            ))
+        })?;
+    if end > size {
+        return Err(Error::UnsupportedCapture(format!(
+            "instance pointer buffer #{} reaches offset {end}, beyond the {size} captured bytes, so replay cannot rebuild the instance array",
+            slice.buffer.raw()
+        )));
+    }
+    let Some(content) = memory.bytes(slice.buffer)? else {
+        return Err(Error::UnsupportedCapture(format!(
+            "instance pointer buffer #{} has no captured content, so replay cannot rebuild the instance array",
+            slice.buffer.raw()
+        )));
+    };
+    let start = usize::try_from(base).expect("captured offset fits usize");
+    let stop = usize::try_from(end).expect("captured offset fits usize");
+    let Some(pointers) = content.get(start..stop) else {
+        return Err(Error::UnsupportedCapture(format!(
+            "instance pointer buffer #{} captured content does not cover offsets {base}..{end}, so replay cannot rebuild the instance array",
+            slice.buffer.raw()
+        )));
+    };
+    let device = addresses.device_of(slice.buffer);
+    for (index, bytes) in pointers
+        .as_chunks::<INSTANCE_POINTER_WIDTH>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let offset = base
+            .checked_add((index as u64).saturating_mul(INSTANCE_POINTER_BYTES))
+            .expect("pointer array fits its captured byte space");
+        positions
+            .entry(slice.buffer)
+            .or_default()
+            .push(PatchPosition {
+                offset,
+                kind: PatchKind::Address,
+            });
+        let pointer = u64::from_le_bytes(*bytes);
+        if pointer == 0 {
+            continue;
+        }
+        let Some((target, target_offset)) =
+            device.and_then(|device| addresses.locate(pointer, device))
+        else {
+            return Err(Error::UnsupportedCapture(format!(
+                "instance pointer buffer #{} holds a device address {pointer:#x} at offset {offset}, which no captured buffer on the same device owns, so replay cannot rebuild the instance array",
+                slice.buffer.raw()
+            )));
+        };
+        let target_size = buffer_size(capture, target)?;
+        let at = target_offset
+            .checked_add(INSTANCE_REFERENCE_OFFSET)
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "instance buffer #{target} at offset {target_offset} overflows its own byte space"
+                ))
+            })?;
+        if at
+            .checked_add(INSTANCE_REFERENCE_BYTES)
+            .is_none_or(|end| end > target_size)
+        {
+            return Err(Error::UnsupportedCapture(format!(
+                "instance {index} of buffer #{target} reaches offset {at}, beyond the {target_size} captured bytes, so its acceleration structure reference cannot be rebuilt"
+            )));
+        }
+        positions.entry(target).or_default().push(PatchPosition {
             offset: at,
             kind: PatchKind::Reference,
         });
@@ -1850,7 +2006,16 @@ mod ray_indirect_tests {
         };
         let mut memory = VirtualMemory::new(&capture, 0);
         let mut positions = BTreeMap::new();
-        declare_positions(&capture, 1, 0, &command, &mut memory, &mut positions).unwrap();
+        declare_positions(
+            &capture,
+            1,
+            0,
+            &command,
+            &mut memory,
+            &AddressSpace::default(),
+            &mut positions,
+        )
+        .unwrap();
         let entries = positions
             .get(&ObjectId::from_raw(7))
             .expect("indirect2 addresses");
@@ -1874,7 +2039,15 @@ mod ray_indirect_tests {
         };
         let mut memory = VirtualMemory::new(&capture, 0);
         let mut positions = BTreeMap::new();
-        let result = declare_positions(&capture, 1, 0, &command, &mut memory, &mut positions);
+        let result = declare_positions(
+            &capture,
+            1,
+            0,
+            &command,
+            &mut memory,
+            &AddressSpace::default(),
+            &mut positions,
+        );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
 

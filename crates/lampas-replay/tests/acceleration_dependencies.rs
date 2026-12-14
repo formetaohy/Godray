@@ -4,13 +4,14 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_frame::Capture;
 use lampas_frame::capture::ResourceContent;
 use lampas_model::vulkan::{
-    AccelerationStructure, AccelerationStructureBuild, BufferSlice, BuildGeometry, BuildRange,
-    BuildRanges, Completeness, Content, ContentGap, ContentSnapshot, ContentStage, IndirectBuild,
-    Object,
+    AccelerationStructure, AccelerationStructureBuild, Buffer, BufferSlice, BuildGeometry,
+    BuildRange, BuildRanges, Completeness, Content, ContentGap, ContentSnapshot, ContentStage,
+    IndirectBuild, MemoryBinding, Object,
 };
 use lampas_replay::Error;
 use lampas_replay::scan::{
     BuildPosition, acceleration_dependencies, build_instance_stage, instance_references,
+    proven_instance_references,
 };
 
 const FRAME: u32 = 7;
@@ -128,6 +129,7 @@ fn instance_build(destination: ObjectId, ranges: BuildRanges) -> AccelerationStr
                 buffer: instance_buffer(),
                 offset: 0,
             },
+            array_of_pointers: false,
         }],
         ranges,
         scratch: BufferSlice {
@@ -487,6 +489,7 @@ fn indirect_build_reads_range_at_address_offset_and_stride() {
             buffer: instance_buffer(),
             offset: 0,
         },
+        array_of_pointers: false,
     };
     let build = AccelerationStructureBuild {
         destination: parent(),
@@ -671,4 +674,93 @@ fn indirect_instance_offset_overflow_is_rejected() {
         Err(Error::UnsupportedCapture(message)) => assert!(message.contains("overflows")),
         other => panic!("expected overflow rejection, got {other:?}"),
     }
+}
+
+fn pointer_buffer() -> ObjectId {
+    id(23)
+}
+
+fn target_buffer() -> ObjectId {
+    id(24)
+}
+
+fn pointer_capture() -> Capture {
+    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
+    for (buffer, size) in [(pointer_buffer(), 8), (target_buffer(), 64)] {
+        capture.objects.insert(
+            buffer,
+            None,
+            format!("buffer-{}", buffer.raw()),
+            Object::Buffer(Buffer {
+                size,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+    }
+    capture.buffer_addresses.insert(pointer_buffer(), 0x5000);
+    capture.buffer_addresses.insert(target_buffer(), 0x6000);
+    let mut pointer_content = ResourceContent::default();
+    pointer_content.insert(buffer_snapshot(
+        ContentStage::Start,
+        pointer_buffer(),
+        TARGET_ADDRESS.to_le_bytes().to_vec(),
+    ));
+    capture
+        .contents
+        .insert((FRAME, pointer_buffer()), pointer_content);
+    let mut target_content = ResourceContent::default();
+    target_content.insert(buffer_snapshot(
+        ContentStage::Start,
+        target_buffer(),
+        instance_data(&[CHILD_ADDRESS]),
+    ));
+    capture
+        .contents
+        .insert((FRAME, target_buffer()), target_content);
+    capture
+}
+
+const TARGET_ADDRESS: u64 = 0x6000;
+
+#[test]
+fn instance_pointer_array_resolves_target_references() {
+    let capture = pointer_capture();
+    let build = AccelerationStructureBuild {
+        destination: parent(),
+        source: None,
+        flags: 0,
+        mode: 0,
+        geometries: vec![BuildGeometry::Instances {
+            flags: 0,
+            instances: BufferSlice {
+                buffer: pointer_buffer(),
+                offset: 0,
+            },
+            array_of_pointers: true,
+        }],
+        ranges: BuildRanges::Direct(vec![BuildRange {
+            primitive_count: 1,
+            ..Default::default()
+        }]),
+        scratch: BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        },
+    };
+    let references = proven_instance_references(
+        &capture,
+        FRAME,
+        parent(),
+        &build,
+        0,
+        "in the captured frame",
+        &|_| Ok(ContentStage::Start),
+    )
+    .unwrap();
+    assert_eq!(references, vec![CHILD_ADDRESS]);
 }
