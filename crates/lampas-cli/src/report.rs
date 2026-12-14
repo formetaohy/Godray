@@ -308,6 +308,64 @@ fn state_name(state: DynamicState) -> (&'static str, String) {
             ("coverageModulationTableOn", flag(value).to_string())
         }
         DynamicState::CoverageReductionMode(value) => ("coverageReduction", value.to_string()),
+        DynamicState::DepthClampRange { mode, range } => (
+            "depthClampRange",
+            match range {
+                Some(range) => format!(
+                    "{mode}:{}..{}",
+                    short(f64::from(range[0])),
+                    short(f64::from(range[1]))
+                ),
+                None => mode.to_string(),
+            },
+        ),
+        DynamicState::ViewportSwizzle { first, swizzles } => (
+            "viewportSwizzle",
+            format!(
+                "{first}:{}",
+                swizzles
+                    .iter()
+                    .map(|swizzle| format!(
+                        "{}/{}/{}/{}",
+                        swizzle.x, swizzle.y, swizzle.z, swizzle.w
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
+        DynamicState::CoverageToColorEnable(value) => ("coverageToColor", flag(value).to_string()),
+        DynamicState::CoverageToColorLocation(value) => ("coverageToColorLoc", value.to_string()),
+        DynamicState::ShadingRateImageEnable(value) => {
+            ("shadingRateImage", flag(value).to_string())
+        }
+        DynamicState::ViewportShadingRatePalette { first, palettes } => (
+            "shadingRatePalette",
+            format!(
+                "{first}:{}",
+                palettes
+                    .iter()
+                    .map(|palette| {
+                        palette
+                            .entries
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
+        DynamicState::FragmentShadingRateEnum { rate, combiner_ops } => (
+            "shadingRateEnum",
+            format!("{rate}:{}/{}", combiner_ops[0], combiner_ops[1]),
+        ),
+        DynamicState::RepresentativeFragmentTestEnable(value) => {
+            ("representativeTest", flag(value).to_string())
+        }
+        DynamicState::AttachmentFeedbackLoopEnable(value) => {
+            ("feedbackLoop", format!("{value:#x}"))
+        }
     }
 }
 
@@ -980,6 +1038,16 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 .join(" "),
         );
         out.push('\n');
+    }
+    if let Some(binding) = state.shading_rate_image {
+        out.push_str(&format!(
+            "shadingRateImage view={} image={} layout={}\n",
+            label(capture, binding.view),
+            capture
+                .image_of_view(binding.view)
+                .map_or_else(|| "-".to_owned(), |image| label(capture, image)),
+            names::image_layout(binding.layout).unwrap_or("?")
+        ));
     }
     let pipeline_bindings = match state
         .pipeline
@@ -1697,6 +1765,70 @@ fn pipeline_static_lines(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> V
             coverage.modulation_table.len(),
             coverage.reduction_mode
         ));
+    }
+    if let Some(rate) = &pipeline.fragment_shading_rate {
+        lines.push(format!(
+            "shadingRate extent={}x{} combine={}/{}",
+            rate.extent[0], rate.extent[1], rate.combiner_ops[0], rate.combiner_ops[1]
+        ));
+    }
+    if let Some(rate) = &pipeline.fragment_shading_rate_enum {
+        lines.push(format!(
+            "shadingRateEnum type={} rate={} combine={}/{}",
+            rate.rate_type, rate.rate, rate.combiner_ops[0], rate.combiner_ops[1]
+        ));
+    }
+    if let Some(image) = &pipeline.shading_rate_image {
+        lines.push(format!(
+            "shadingRateImage on={} palettes={}",
+            flag(image.enable),
+            image
+                .palettes
+                .iter()
+                .map(|palette| palette
+                    .entries
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("/"))
+                .collect::<Vec<_>>()
+                .join(";")
+        ));
+    }
+    if let Some(control) = &pipeline.depth_clamp_control {
+        lines.push(format!(
+            "depthClampRange mode={} range={}",
+            control.mode,
+            control.range.map_or_else(
+                || "-".to_owned(),
+                |range| format!(
+                    "{}..{}",
+                    short(f64::from(range[0])),
+                    short(f64::from(range[1]))
+                )
+            )
+        ));
+    }
+    if let Some(swizzle) = &pipeline.viewport_swizzle {
+        lines.push(format!(
+            "viewportSwizzle {}",
+            swizzle
+                .swizzles
+                .iter()
+                .map(|entry| format!("{}/{}/{}/{}", entry.x, entry.y, entry.z, entry.w))
+                .collect::<Vec<_>>()
+                .join(";")
+        ));
+    }
+    if let Some(coverage) = &pipeline.coverage_to_color {
+        lines.push(format!(
+            "coverageToColor on={} location={}",
+            flag(coverage.enable),
+            coverage.location
+        ));
+    }
+    if let Some(enable) = pipeline.representative_fragment_test {
+        lines.push(format!("representativeTest on={}", flag(enable)));
     }
     lines
 }

@@ -247,6 +247,7 @@ pub mod tag {
     pub const BEGIN_TRANSFORM_FEEDBACK: u8 = 75;
     pub const END_TRANSFORM_FEEDBACK: u8 = 76;
     pub const DRAW_INDIRECT_BYTE_COUNT: u8 = 77;
+    pub const BIND_SHADING_RATE_IMAGE: u8 = 78;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -898,6 +899,10 @@ pub enum Command {
         stage: u64,
         destination: BufferSlice,
         marker: u32,
+    },
+    BindShadingRateImage {
+        view: ObjectId,
+        layout: u32,
     },
 }
 
@@ -1778,6 +1783,12 @@ impl DynamicState {
                 })
             }
             Self::CoverageModulationTable(values) => heap_vec(values),
+            Self::ViewportSwizzle { swizzles, .. } => heap_vec(swizzles),
+            Self::ViewportShadingRatePalette { palettes, .. } => {
+                palettes.iter().fold(heap_vec(palettes), |total, palette| {
+                    total.saturating_add(heap_vec(&palette.entries))
+                })
+            }
             Self::CullMode(_)
             | Self::FrontFace(_)
             | Self::PrimitiveTopology(_)
@@ -1823,7 +1834,14 @@ impl DynamicState {
             | Self::DepthClampEnable(_)
             | Self::RasterizationStream(_)
             | Self::ConservativeRasterizationMode(_)
-            | Self::ExtraPrimitiveOverestimationSize(_) => 0,
+            | Self::ExtraPrimitiveOverestimationSize(_)
+            | Self::DepthClampRange { .. }
+            | Self::CoverageToColorEnable(_)
+            | Self::CoverageToColorLocation(_)
+            | Self::ShadingRateImageEnable(_)
+            | Self::FragmentShadingRateEnum { .. }
+            | Self::RepresentativeFragmentTestEnable(_)
+            | Self::AttachmentFeedbackLoopEnable(_) => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -1950,7 +1968,8 @@ impl Command {
             | Self::BindResourceHeap { .. }
             | Self::BindSamplerHeap { .. }
             | Self::BindDescriptorBufferEmbeddedSamplers { .. }
-            | Self::DrawIndirectByteCount { .. } => 0,
+            | Self::DrawIndirectByteCount { .. }
+            | Self::BindShadingRateImage { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2255,6 +2274,10 @@ impl Command {
             tag::END_TRANSFORM_FEEDBACK => Self::EndTransformFeedback {
                 first_counter: reader.u32()?,
                 counters: get_transform_feedback_counters(reader)?,
+            },
+            tag::BIND_SHADING_RATE_IMAGE => Self::BindShadingRateImage {
+                view: get_object(reader)?,
+                layout: reader.u32()?,
             },
             tag::DISPATCH_BASE => Self::DispatchBase {
                 base_x: reader.u32()?,
@@ -3165,6 +3188,12 @@ impl std::fmt::Display for Command {
                 "WriteMemoryMarker({stage:#x}, #{}, +{}, {marker:#x})",
                 destination.buffer, destination.offset
             ),
+            Self::BindShadingRateImage { view, layout } => {
+                write!(
+                    formatter,
+                    "BindShadingRateImage(view #{view}, layout {layout})"
+                )
+            }
         }
     }
 }
@@ -3324,6 +3353,23 @@ mod tests {
                 assert_eq!(bind_point, 1_000_165_000);
                 assert_eq!(layout, ObjectId::from_raw(9));
                 assert_eq!(set, 3);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+    }
+
+    #[test]
+    fn shading_rate_image_bind_decodes_its_operands() {
+        let mut writer = Writer::new();
+        writer.u8(tag::BIND_SHADING_RATE_IMAGE);
+        put_object(&mut writer, ObjectId::from_raw(11));
+        writer.u32(4);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        match Command::decode(&mut reader).unwrap() {
+            Command::BindShadingRateImage { view, layout } => {
+                assert_eq!(view, ObjectId::from_raw(11));
+                assert_eq!(layout, 4);
             }
             command => panic!("unexpected command {command:?}"),
         }

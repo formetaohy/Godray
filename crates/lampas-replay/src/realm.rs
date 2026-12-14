@@ -620,6 +620,16 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_sampler_heap: None,
         cmd_push_data: None,
         write_resource_descriptors: None,
+        bind_shading_rate_image: None,
+        set_viewport_shading_rate_palette: None,
+        set_shading_rate_image_enable: None,
+        set_viewport_swizzle: None,
+        set_coverage_to_color_enable: None,
+        set_coverage_to_color_location: None,
+        set_fragment_shading_rate_enum: None,
+        set_representative_fragment_test_enable: None,
+        set_attachment_feedback_loop_enable: None,
+        set_depth_clamp_range: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -763,6 +773,37 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
     extended!(cmd_push_data, c"vkCmdPushDataEXT");
     extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");
+    extended!(bind_shading_rate_image, c"vkCmdBindShadingRateImageNV");
+    extended!(
+        set_viewport_shading_rate_palette,
+        c"vkCmdSetViewportShadingRatePaletteNV"
+    );
+    extended!(
+        set_shading_rate_image_enable,
+        c"vkCmdSetShadingRateImageEnableNV"
+    );
+    extended!(set_viewport_swizzle, c"vkCmdSetViewportSwizzleNV");
+    extended!(
+        set_coverage_to_color_enable,
+        c"vkCmdSetCoverageToColorEnableNV"
+    );
+    extended!(
+        set_coverage_to_color_location,
+        c"vkCmdSetCoverageToColorLocationNV"
+    );
+    extended!(
+        set_fragment_shading_rate_enum,
+        c"vkCmdSetFragmentShadingRateEnumNV"
+    );
+    extended!(
+        set_representative_fragment_test_enable,
+        c"vkCmdSetRepresentativeFragmentTestEnableNV"
+    );
+    extended!(
+        set_attachment_feedback_loop_enable,
+        c"vkCmdSetAttachmentFeedbackLoopEnableEXT"
+    );
+    extended!(set_depth_clamp_range, c"vkCmdSetDepthClampRangeEXT");
     optional.set_viewport_with_count =
         command_pointer(instance, handle, c"vkCmdSetViewportWithCount")
             .or_else(|| command_pointer(instance, handle, c"vkCmdSetViewportWithCountEXT"))

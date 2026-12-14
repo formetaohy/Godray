@@ -871,3 +871,171 @@ pub fn set_coverage_reduction_mode(
         writer.u32(mode.as_raw() as u32);
     });
 }
+
+pub fn set_depth_clamp_range(
+    entry: &crate::state::RecordingEntry,
+    mode: crate::address::DepthClampMode,
+    range: *const crate::address::DepthClampRange,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let range = unsafe { range.as_ref() }.map(|range| [range.min, range.max]);
+    emit_command(entry, |_state, writer| {
+        dynamic(writer, DynamicKind::DepthClampRange);
+        writer.u32(mode as u32);
+        writer.bool(range.is_some());
+        for value in range.iter().flatten() {
+            writer.f32(*value);
+        }
+    });
+}
+
+pub fn set_viewport_swizzle(
+    entry: &crate::state::RecordingEntry,
+    first: u32,
+    count: u32,
+    swizzles: *const vk::ViewportSwizzleNV,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let swizzles: &[vk::ViewportSwizzleNV] = if swizzles.is_null() || count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(swizzles, count as usize) }
+    };
+    emit_command(entry, |_state, writer| {
+        dynamic(writer, DynamicKind::ViewportSwizzle);
+        writer.u32(first);
+        writer
+            .count(swizzles.len())
+            .expect("lampas swizzle count fits the capture format");
+        for swizzle in swizzles {
+            for value in [swizzle.x, swizzle.y, swizzle.z, swizzle.w] {
+                writer.u32(value.as_raw() as u32);
+            }
+        }
+    });
+}
+
+pub fn set_coverage_to_color_enable(entry: &crate::state::RecordingEntry, enable: vk::Bool32) {
+    emit_scalar(entry, DynamicKind::CoverageToColorEnable, |writer| {
+        writer.bool(enable != 0);
+    });
+}
+
+pub fn set_coverage_to_color_location(entry: &crate::state::RecordingEntry, location: u32) {
+    emit_scalar(entry, DynamicKind::CoverageToColorLocation, |writer| {
+        writer.u32(location);
+    });
+}
+
+pub fn set_shading_rate_image_enable(entry: &crate::state::RecordingEntry, enable: vk::Bool32) {
+    emit_scalar(entry, DynamicKind::ShadingRateImageEnable, |writer| {
+        writer.bool(enable != 0);
+    });
+}
+
+pub fn set_viewport_shading_rate_palette(
+    entry: &crate::state::RecordingEntry,
+    first: u32,
+    count: u32,
+    palettes: *const vk::ShadingRatePaletteNV<'_>,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let palettes: &[vk::ShadingRatePaletteNV<'_>] = if palettes.is_null() || count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(palettes, count as usize) }
+    };
+    emit_command(entry, |_state, writer| {
+        dynamic(writer, DynamicKind::ViewportShadingRatePalette);
+        writer.u32(first);
+        writer
+            .count(palettes.len())
+            .expect("lampas palette count fits the capture format");
+        for palette in palettes {
+            if palette.p_shading_rate_palette_entries.is_null()
+                || palette.shading_rate_palette_entry_count == 0
+            {
+                writer.count(0).expect("lampas empty palette fits");
+                continue;
+            }
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    palette.p_shading_rate_palette_entries,
+                    palette.shading_rate_palette_entry_count as usize,
+                )
+            };
+            writer
+                .count(entries.len())
+                .expect("lampas palette entry count fits the capture format");
+            for entry in entries {
+                writer.u32(entry.as_raw() as u32);
+            }
+        }
+    });
+}
+
+pub fn set_fragment_shading_rate_enum(
+    entry: &crate::state::RecordingEntry,
+    rate: vk::FragmentShadingRateNV,
+    combiner_ops: *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let combiner_ops = unsafe { combiner_ops.as_ref() }
+        .map(|ops| [ops[0].as_raw() as u32, ops[1].as_raw() as u32])
+        .unwrap_or_default();
+    emit_command(entry, |_state, writer| {
+        dynamic(writer, DynamicKind::FragmentShadingRateEnum);
+        writer.u32(rate.as_raw() as u32);
+        for operation in combiner_ops {
+            writer.u32(operation);
+        }
+    });
+}
+
+pub fn set_representative_fragment_test_enable(
+    entry: &crate::state::RecordingEntry,
+    enable: vk::Bool32,
+) {
+    emit_scalar(
+        entry,
+        DynamicKind::RepresentativeFragmentTestEnable,
+        |writer| {
+            writer.bool(enable != 0);
+        },
+    );
+}
+
+pub fn set_attachment_feedback_loop_enable(
+    entry: &crate::state::RecordingEntry,
+    aspects: vk::ImageAspectFlags,
+) {
+    emit_scalar(entry, DynamicKind::AttachmentFeedbackLoopEnable, |writer| {
+        writer.u32(aspects.as_raw());
+    });
+}
+
+pub fn bind_shading_rate_image(
+    entry: &crate::state::RecordingEntry,
+    view: lampas_core::ObjectId,
+    layout: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::BIND_SHADING_RATE_IMAGE);
+        lampas_model::vulkan::command::put_object(writer, view);
+        writer.u32(layout);
+        if let Some(image) = crate::emit::image_of_view_shared(view) {
+            state.use_resource(image);
+        }
+    });
+}

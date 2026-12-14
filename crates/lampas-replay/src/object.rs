@@ -2359,6 +2359,13 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn view(&self, id: ObjectId) -> Result<vk::ImageView, Error> {
+        self.views
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
     pub fn ensure_layout(
         &mut self,
         device: &ash::Device,

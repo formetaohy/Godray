@@ -1254,6 +1254,8 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::PIPELINE_VIEWPORT_COARSE_SAMPLE_ORDER_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_COVERAGE_MODULATION_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_COVERAGE_REDUCTION_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_ENUM_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_REPRESENTATIVE_FRAGMENT_TEST_STATE_CREATE_INFO_NV.as_raw(),
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -1542,6 +1544,131 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             reduction_mode: reduction.unwrap_or(0),
         })
     };
+    let depth_clamp_control = unsafe {
+        crate::ffi::chain_find::<crate::address::PipelineViewportDepthClampControlCreateInfo>(
+            viewport_next,
+            crate::address::STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO,
+        )
+        .or_else(|| {
+            crate::ffi::chain_find::<crate::address::PipelineViewportDepthClampControlCreateInfo>(
+                info.p_next,
+                crate::address::STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO,
+            )
+        })
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineDepthClampControl {
+            mode: state_info.depth_clamp_mode as u32,
+            range: unsafe { state_info.p_depth_clamp_range.as_ref() }
+                .map(|range| [range.min, range.max]),
+        }
+    });
+    let viewport_swizzle = unsafe {
+        crate::ffi::chain_find::<vk::PipelineViewportSwizzleStateCreateInfoNV<'_>>(
+            viewport_next,
+            vk::StructureType::PIPELINE_VIEWPORT_SWIZZLE_STATE_CREATE_INFO_NV.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineViewportSwizzle {
+            swizzles: if state_info.p_viewport_swizzles.is_null() {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        state_info.p_viewport_swizzles,
+                        state_info.viewport_count as usize,
+                    )
+                }
+                .iter()
+                .map(|swizzle| lampas_model::vulkan::ViewportSwizzle {
+                    x: swizzle.x.as_raw() as u32,
+                    y: swizzle.y.as_raw() as u32,
+                    z: swizzle.z.as_raw() as u32,
+                    w: swizzle.w.as_raw() as u32,
+                })
+                .collect()
+            },
+        }
+    });
+    let shading_rate_image = unsafe {
+        crate::ffi::chain_find::<vk::PipelineViewportShadingRateImageStateCreateInfoNV<'_>>(
+            viewport_next,
+            vk::StructureType::PIPELINE_VIEWPORT_SHADING_RATE_IMAGE_STATE_CREATE_INFO_NV.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineShadingRateImage {
+            enable: state_info.shading_rate_image_enable != 0,
+            palettes: if state_info.p_shading_rate_palettes.is_null() {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        state_info.p_shading_rate_palettes,
+                        state_info.viewport_count as usize,
+                    )
+                }
+                .iter()
+                .map(|palette| lampas_model::vulkan::ShadingRatePalette {
+                    entries: if palette.p_shading_rate_palette_entries.is_null() {
+                        Vec::new()
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                palette.p_shading_rate_palette_entries,
+                                palette.shading_rate_palette_entry_count as usize,
+                            )
+                        }
+                        .iter()
+                        .map(|entry| entry.as_raw() as u32)
+                        .collect()
+                    },
+                })
+                .collect()
+            },
+        }
+    });
+    let coverage_to_color = unsafe {
+        crate::ffi::chain_find::<vk::PipelineCoverageToColorStateCreateInfoNV<'_>>(
+            multisample_next,
+            vk::StructureType::PIPELINE_COVERAGE_TO_COLOR_STATE_CREATE_INFO_NV.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineCoverageToColor {
+            enable: state_info.coverage_to_color_enable != 0,
+            location: state_info.coverage_to_color_location,
+        }
+    });
+    let fragment_shading_rate_enum = unsafe {
+        crate::ffi::chain_find::<vk::PipelineFragmentShadingRateEnumStateCreateInfoNV<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_ENUM_STATE_CREATE_INFO_NV.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineFragmentShadingRateEnum {
+            rate_type: state_info.shading_rate_type.as_raw() as u32,
+            rate: state_info.shading_rate.as_raw() as u32,
+            combiner_ops: [
+                state_info.combiner_ops[0].as_raw() as u32,
+                state_info.combiner_ops[1].as_raw() as u32,
+            ],
+        }
+    });
+    let representative_fragment_test = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRepresentativeFragmentTestStateCreateInfoNV<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_REPRESENTATIVE_FRAGMENT_TEST_STATE_CREATE_INFO_NV.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { &*pointer }.representative_fragment_test_enable != 0);
     GraphicsPipeline {
         layout: crate::state::object_id_of(
             ObjectKind::PipelineLayout,
@@ -1606,6 +1733,12 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         coarse_sample_order,
         coverage,
         rasterization_stream: rasterization.rasterization_stream,
+        depth_clamp_control,
+        viewport_swizzle,
+        coverage_to_color,
+        shading_rate_image,
+        fragment_shading_rate_enum,
+        representative_fragment_test,
     }
 }
 
@@ -2428,5 +2561,101 @@ mod tests {
         let mut zero = vk::ExternalFormatANDROID::default().external_format(0);
         let info = vk::ImageCreateInfo::default().push_next(&mut zero);
         assert_eq!(image_external_format(&info), None);
+    }
+
+    #[test]
+    fn graphics_pipeline_records_shading_rate_and_coverage_state() {
+        let entries = [vk::ShadingRatePaletteEntryNV::from_raw(8)];
+        let palettes = [vk::ShadingRatePaletteNV {
+            shading_rate_palette_entry_count: entries.len() as u32,
+            p_shading_rate_palette_entries: entries.as_ptr(),
+            ..Default::default()
+        }];
+        let shading_rate_image = vk::PipelineViewportShadingRateImageStateCreateInfoNV::default()
+            .shading_rate_image_enable(true)
+            .shading_rate_palettes(&palettes);
+        let swizzles = [vk::ViewportSwizzleNV {
+            x: vk::ViewportCoordinateSwizzleNV::NEGATIVE_X,
+            y: vk::ViewportCoordinateSwizzleNV::POSITIVE_Y,
+            z: vk::ViewportCoordinateSwizzleNV::POSITIVE_Z,
+            w: vk::ViewportCoordinateSwizzleNV::NEGATIVE_W,
+        }];
+        let swizzle = vk::PipelineViewportSwizzleStateCreateInfoNV {
+            viewport_count: swizzles.len() as u32,
+            p_viewport_swizzles: swizzles.as_ptr(),
+            p_next: (&shading_rate_image
+                as *const vk::PipelineViewportShadingRateImageStateCreateInfoNV<'_>)
+                .cast(),
+            ..Default::default()
+        };
+        let range = crate::address::DepthClampRange {
+            min: 0.25,
+            max: 0.75,
+        };
+        let depth_clamp = crate::address::PipelineViewportDepthClampControlCreateInfo {
+            s_type:
+                crate::address::STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO,
+            p_next: (&swizzle as *const vk::PipelineViewportSwizzleStateCreateInfoNV<'_>).cast(),
+            depth_clamp_mode: 1,
+            p_depth_clamp_range: &range,
+        };
+        let viewport = vk::PipelineViewportStateCreateInfo {
+            p_next: (&depth_clamp
+                as *const crate::address::PipelineViewportDepthClampControlCreateInfo)
+                .cast(),
+            ..Default::default()
+        };
+        let coverage_to_color = vk::PipelineCoverageToColorStateCreateInfoNV::default()
+            .coverage_to_color_enable(true)
+            .coverage_to_color_location(2);
+        let multisample = vk::PipelineMultisampleStateCreateInfo {
+            p_next: (&coverage_to_color as *const vk::PipelineCoverageToColorStateCreateInfoNV<'_>)
+                .cast(),
+            ..Default::default()
+        };
+        let representative = vk::PipelineRepresentativeFragmentTestStateCreateInfoNV {
+            representative_fragment_test_enable: vk::TRUE,
+            ..Default::default()
+        };
+        let rate_enum = vk::PipelineFragmentShadingRateEnumStateCreateInfoNV {
+            p_next: (&representative
+                as *const vk::PipelineRepresentativeFragmentTestStateCreateInfoNV<'_>)
+                .cast(),
+            shading_rate_type: vk::FragmentShadingRateTypeNV::FRAGMENT_SIZE,
+            shading_rate: vk::FragmentShadingRateNV::TYPE_1_INVOCATION_PER_2X2_PIXELS,
+            combiner_ops: [
+                vk::FragmentShadingRateCombinerOpKHR::KEEP,
+                vk::FragmentShadingRateCombinerOpKHR::REPLACE,
+            ],
+            ..Default::default()
+        };
+        let info = vk::GraphicsPipelineCreateInfo {
+            p_next: (&rate_enum as *const vk::PipelineFragmentShadingRateEnumStateCreateInfoNV<'_>)
+                .cast(),
+            p_viewport_state: &viewport,
+            p_multisample_state: &multisample,
+            ..Default::default()
+        };
+        let pipeline = graphics_pipeline(&info);
+        let control = pipeline.depth_clamp_control.expect("depth clamp control");
+        assert_eq!(control.mode, 1);
+        assert_eq!(control.range, Some([0.25, 0.75]));
+        let swizzle = pipeline.viewport_swizzle.expect("viewport swizzle");
+        assert_eq!(swizzle.swizzles.len(), 1);
+        assert_eq!(swizzle.swizzles[0].x, 1);
+        assert_eq!(swizzle.swizzles[0].w, 7);
+        let image = pipeline.shading_rate_image.expect("shading rate image");
+        assert!(image.enable);
+        assert_eq!(image.palettes[0].entries, [8]);
+        let coverage = pipeline.coverage_to_color.expect("coverage to color");
+        assert!(coverage.enable);
+        assert_eq!(coverage.location, 2);
+        let rate = pipeline
+            .fragment_shading_rate_enum
+            .expect("fragment shading rate enum");
+        assert_eq!(rate.rate_type, 0);
+        assert_eq!(rate.rate, 5);
+        assert_eq!(rate.combiner_ops, [0, 1]);
+        assert_eq!(pipeline.representative_fragment_test, Some(true));
     }
 }

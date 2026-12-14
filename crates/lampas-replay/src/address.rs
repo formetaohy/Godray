@@ -7,6 +7,22 @@ pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO: i32 = 1_000_318_001;
 pub const STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY: i32 = 1_000_318_002;
 pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO: i32 = 1_000_318_003;
 pub const STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD: i32 = 1_000_318_014;
+pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DepthClampRange {
+    pub min: f32,
+    pub max: f32,
+}
+
+#[repr(C)]
+pub struct PipelineViewportDepthClampControlCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub depth_clamp_mode: i32,
+    pub p_depth_clamp_range: *const DepthClampRange,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -74,3 +90,5 @@ pub type FnCmdCopyImageToMemory =
     unsafe extern "system" fn(vk::CommandBuffer, *const CopyDeviceMemoryImageInfo);
 pub type FnCmdWriteMarkerToMemoryAmd =
     unsafe extern "system" fn(vk::CommandBuffer, *const MemoryMarkerInfoAmd);
+pub type FnCmdSetDepthClampRange =
+    unsafe extern "system" fn(vk::CommandBuffer, i32, *const DepthClampRange);

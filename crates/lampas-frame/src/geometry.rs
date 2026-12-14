@@ -80,6 +80,19 @@ pub enum Error {
         offset: u64,
         stride: u64,
     },
+    #[error(
+        "event {event} draws from a transform feedback counter holding {value} at offset {offset} with vertex stride {stride}, which cannot yield a vertex count"
+    )]
+    InvalidByteCount {
+        event: u32,
+        value: u32,
+        offset: u32,
+        stride: u32,
+    },
+    #[error(
+        "event {event} reads its draw count from byte {offset} of a counter buffer holding {size} byte(s)"
+    )]
+    ByteCountOverrun { event: u32, offset: u64, size: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,11 +214,22 @@ struct IndirectPlan {
     indexed: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ByteCountPlan {
+    counter: ObjectId,
+    counter_offset: u64,
+    counter_value_offset: u32,
+    vertex_stride: u32,
+    instance_count: u32,
+    first_instance: u32,
+}
+
 #[derive(Clone, Debug)]
 enum Sequence {
     Direct(Draw),
     Multi(Vec<Draw>),
     Indirect(IndirectPlan),
+    ByteCount(ByteCountPlan),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -497,8 +521,26 @@ impl Plan {
             DrawCall::MeshTasksIndirect { .. } | DrawCall::MeshTasksIndirectCount { .. } => {
                 return Err(Error::UnsupportedDraw("mesh task indirection"));
             }
-            DrawCall::Bytes { .. } => {
-                return Err(Error::UnsupportedDraw("transform feedback byte counts"));
+            DrawCall::Bytes {
+                instance_count,
+                first_instance,
+                counter,
+                counter_offset,
+                counter_value_offset,
+                vertex_stride,
+            } => {
+                note(counter)?;
+                (
+                    Sequence::ByteCount(ByteCountPlan {
+                        counter,
+                        counter_offset,
+                        counter_value_offset,
+                        vertex_stride,
+                        instance_count,
+                        first_instance,
+                    }),
+                    false,
+                )
             }
         };
         if indexed && index.is_none() {
@@ -542,6 +584,7 @@ impl Plan {
                     })
                     .collect::<Result<Vec<_>, Error>>()?
             }
+            Sequence::ByteCount(_) => vec![self.draw(buffer, 0)?.parameters()],
         };
         Ok(DrawList {
             event: self.event,
@@ -769,6 +812,7 @@ impl Plan {
             Sequence::Direct(_) => 1,
             Sequence::Multi(draws) => draws.len() as u32,
             Sequence::Indirect(indirect) => self.indirect_count(buffer, *indirect)?,
+            Sequence::ByteCount(_) => 1,
         })
     }
 
@@ -806,6 +850,56 @@ impl Plan {
                 }
                 let data = buffer(indirect.buffer)?;
                 self.indirect_draw(data, *indirect, sub, count)
+            }
+            Sequence::ByteCount(plan) => {
+                if sub != 0 {
+                    return Err(Error::SubDrawOutOfRange {
+                        event: self.event,
+                        count: 1,
+                    });
+                }
+                let data = buffer(plan.counter)?;
+                let start =
+                    usize::try_from(plan.counter_offset).map_err(|_| Error::InvalidByteCount {
+                        event: self.event,
+                        value: 0,
+                        offset: plan.counter_value_offset,
+                        stride: plan.vertex_stride,
+                    })?;
+                let end = start.checked_add(4).ok_or(Error::InvalidByteCount {
+                    event: self.event,
+                    value: 0,
+                    offset: plan.counter_value_offset,
+                    stride: plan.vertex_stride,
+                })?;
+                let Some(bytes) = data.get(start..end) else {
+                    return Err(Error::ByteCountOverrun {
+                        event: self.event,
+                        offset: plan.counter_offset,
+                        size: data.len() as u64,
+                    });
+                };
+                let value = u32::from_le_bytes(bytes.try_into().expect("four counter bytes"));
+                let subtractable = value.checked_sub(plan.counter_value_offset);
+                let vertex_stride = plan.vertex_stride;
+                let (Some(difference), true) = (subtractable, vertex_stride != 0) else {
+                    return Err(Error::InvalidByteCount {
+                        event: self.event,
+                        value,
+                        offset: plan.counter_value_offset,
+                        stride: plan.vertex_stride,
+                    });
+                };
+                Ok(Draw {
+                    vertex_count: difference / vertex_stride,
+                    index_count: 0,
+                    instance_count: plan.instance_count,
+                    first_vertex: 0,
+                    first_index: 0,
+                    vertex_offset: 0,
+                    first_instance: plan.first_instance,
+                    sub,
+                })
             }
         }
     }
@@ -904,4 +998,119 @@ fn decode_attribute(channels: &[Channel], pixel: &[u8]) -> [f64; 4] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use lampas_core::ObjectId;
+
+    use super::{BufferRange, ByteCountPlan, DrawList, Error, Geometry, Plan, Selection, Sequence};
+
+    fn byte_count(stride: u32, value_offset: u32, offset: u64) -> Plan {
+        Plan {
+            event: 7,
+            label: "draw".to_owned(),
+            sequence: Sequence::ByteCount(ByteCountPlan {
+                counter: ObjectId::from_raw(5),
+                counter_offset: offset,
+                counter_value_offset: value_offset,
+                vertex_stride: stride,
+                instance_count: 2,
+                first_instance: 3,
+            }),
+            index: None,
+            bindings: Vec::new(),
+            attributes: Vec::new(),
+            indexed: false,
+            ranges: vec![BufferRange {
+                buffer: ObjectId::from_raw(5),
+                offset,
+                size: 4,
+            }],
+        }
+    }
+
+    fn counter(value: u32) -> BTreeMap<ObjectId, Vec<u8>> {
+        let mut contents = BTreeMap::new();
+        contents.insert(ObjectId::from_raw(5), value.to_le_bytes().to_vec());
+        contents
+    }
+
+    #[test]
+    fn byte_count_divides_the_counter_after_the_value_offset() {
+        let plan = byte_count(32, 12, 0);
+        let list: DrawList = plan.draws(&counter(108)).unwrap();
+        assert_eq!(list.draws.len(), 1);
+        assert_eq!(list.draws[0].vertex_count, 3);
+        assert_eq!(list.draws[0].instance_count, 2);
+        assert_eq!(list.draws[0].first_instance, 3);
+        assert!(!list.indirect);
+        let geometry: Geometry = plan
+            .decode(
+                &counter(108),
+                Selection {
+                    instance: 0,
+                    sub: 0,
+                    first: 0,
+                    count: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(geometry.rows.len(), 3);
+        assert_eq!(
+            geometry
+                .rows
+                .iter()
+                .map(|row| row.vertex)
+                .collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2)]
+        );
+    }
+
+    #[test]
+    fn byte_count_reads_the_counter_at_its_offset() {
+        let plan = byte_count(16, 0, 4);
+        let mut contents = counter(0);
+        let buffer = contents.get_mut(&ObjectId::from_raw(5)).unwrap();
+        buffer.resize(8, 0);
+        buffer[4..8].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(plan.draws(&contents).unwrap().draws[0].vertex_count, 2);
+    }
+
+    #[test]
+    fn byte_count_rejects_values_below_the_offset_and_zero_stride() {
+        let plan = byte_count(32, 12, 0);
+        assert!(matches!(
+            plan.draws(&counter(11)),
+            Err(Error::InvalidByteCount {
+                value: 11,
+                offset: 12,
+                stride: 32,
+                ..
+            })
+        ));
+        assert!(matches!(
+            byte_count(0, 0, 0).draws(&counter(4)),
+            Err(Error::InvalidByteCount { stride: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn byte_count_reports_a_counter_outside_the_buffer() {
+        let plan = byte_count(32, 0, 8);
+        assert!(matches!(
+            plan.draws(&counter(32)),
+            Err(Error::ByteCountOverrun {
+                event: 7,
+                offset: 8,
+                size: 4,
+            })
+        ));
+        assert!(matches!(
+            plan.draws(&BTreeMap::new()),
+            Err(Error::MissingBufferContent { .. })
+        ));
+    }
 }

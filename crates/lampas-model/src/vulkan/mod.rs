@@ -45,12 +45,14 @@ pub use object::{
     DescriptorCount, DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetContent,
     DescriptorSetLayout, ExternalFormatProperties, FragmentShadingRate, Framebuffer,
     FramebufferAttachmentImage, GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object,
-    PipelineCoarseSampleOrder, PipelineCoverage, PipelineDiscardRectangles, PipelineLayout,
-    PipelineSampleLocations, PipelineStage, PipelineViewportWScaling, PushConstantRange,
-    RayTracingPipeline, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
-    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShaderObject,
-    ShadingRateReference, Specialization, SpecializationConstant, SubpassDependency, Swapchain,
-    VertexAttribute, VertexBinding, pipeline_state,
+    PipelineCoarseSampleOrder, PipelineCoverage, PipelineCoverageToColor,
+    PipelineDepthClampControl, PipelineDiscardRectangles, PipelineFragmentShadingRateEnum,
+    PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage, PipelineStage,
+    PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
+    SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
+    Specialization, SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute,
+    VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
@@ -59,8 +61,8 @@ pub use query::{
 pub use sparse::{SparseBufferMemory, SparseImageAspect, SparseImageMemory};
 pub use state::{
     CoarseSampleLocation, CoarseSampleOrder, ColorBlendAdvanced, ColorBlendAttachment,
-    ColorBlendEquation, DynamicKind, DynamicState, SampleLocation, StencilOpState,
-    ViewportWScaling, dynamic_state,
+    ColorBlendEquation, DynamicKind, DynamicState, SampleLocation, ShadingRatePalette,
+    StencilOpState, ViewportSwizzle, ViewportWScaling, dynamic_state,
 };
 pub use stats::CaptureOverhead;
 pub use submit::{

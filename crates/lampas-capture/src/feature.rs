@@ -209,6 +209,9 @@ const VULKAN_1_4_FEATURES_NAME: &str = "PHYSICAL_DEVICE_VULKAN_1_4_FEATURES";
 const DESCRIPTOR_HEAP_FEATURES_TYPE: i32 = 1_000_135_009;
 const DESCRIPTOR_HEAP_FEATURES_BYTES: usize = 24;
 const DESCRIPTOR_HEAP_FEATURES_NAME: &str = "PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT";
+const DEPTH_CLAMP_FEATURES_TYPE: i32 = 1_000_582_000;
+const DEPTH_CLAMP_FEATURES_BYTES: usize = 24;
+const DEPTH_CLAMP_FEATURES_NAME: &str = "PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT";
 
 pub struct FeatureChain {
     pub blocks: Vec<FeatureBlock>,
@@ -290,6 +293,9 @@ fn feature_size(structure_type: i32) -> Option<(&'static str, usize)> {
             DESCRIPTOR_HEAP_FEATURES_BYTES,
         ));
     }
+    if structure_type == DEPTH_CLAMP_FEATURES_TYPE {
+        return Some((DEPTH_CLAMP_FEATURES_NAME, DEPTH_CLAMP_FEATURES_BYTES));
+    }
     FEATURE_STRUCTS
         .iter()
         .find(|(candidate, _, _)| *candidate == structure_type)
@@ -364,5 +370,13 @@ mod tests {
             format!("VK_STRUCTURE_TYPE_{DESCRIPTOR_HEAP_FEATURES_NAME}")
         );
         assert_eq!(captured.values, [1, 0]);
+    }
+
+    #[test]
+    fn depth_clamp_control_features_are_recognized() {
+        assert_eq!(
+            feature_size(DEPTH_CLAMP_FEATURES_TYPE),
+            Some((DEPTH_CLAMP_FEATURES_NAME, DEPTH_CLAMP_FEATURES_BYTES))
+        );
     }
 }

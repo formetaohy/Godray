@@ -1048,11 +1048,87 @@ pub(crate) fn compile_graphics(
             ))
             .custom_sample_orders(&order_customs)
     });
+    let depth_clamp_range = pipeline
+        .depth_clamp_control
+        .and_then(|control| control.range)
+        .map(|range| crate::address::DepthClampRange {
+            min: range[0],
+            max: range[1],
+        });
+    let mut depth_clamp_control = pipeline.depth_clamp_control.map(|control| {
+        crate::address::PipelineViewportDepthClampControlCreateInfo {
+            s_type:
+                crate::address::STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO,
+            p_next: std::ptr::null(),
+            depth_clamp_mode: control.mode as i32,
+            p_depth_clamp_range: depth_clamp_range
+                .as_ref()
+                .map_or(std::ptr::null(), |range| range as *const _),
+        }
+    });
+    let swizzle_tables: Vec<vk::ViewportSwizzleNV> = pipeline
+        .viewport_swizzle
+        .as_ref()
+        .map(|swizzle| {
+            swizzle
+                .swizzles
+                .iter()
+                .map(|entry| vk::ViewportSwizzleNV {
+                    x: vk::ViewportCoordinateSwizzleNV::from_raw(entry.x as i32),
+                    y: vk::ViewportCoordinateSwizzleNV::from_raw(entry.y as i32),
+                    z: vk::ViewportCoordinateSwizzleNV::from_raw(entry.z as i32),
+                    w: vk::ViewportCoordinateSwizzleNV::from_raw(entry.w as i32),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut viewport_swizzle = pipeline.viewport_swizzle.as_ref().map(|_| {
+        vk::PipelineViewportSwizzleStateCreateInfoNV::default().viewport_swizzles(&swizzle_tables)
+    });
+    let palette_tables: Vec<Vec<vk::ShadingRatePaletteEntryNV>> = pipeline
+        .shading_rate_image
+        .as_ref()
+        .map(|image| {
+            image
+                .palettes
+                .iter()
+                .map(|palette| {
+                    palette
+                        .entries
+                        .iter()
+                        .map(|entry| vk::ShadingRatePaletteEntryNV::from_raw(*entry as i32))
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let palette_values: Vec<vk::ShadingRatePaletteNV<'_>> = palette_tables
+        .iter()
+        .map(|entries| vk::ShadingRatePaletteNV {
+            shading_rate_palette_entry_count: entries.len() as u32,
+            p_shading_rate_palette_entries: entries.as_ptr(),
+            _marker: std::marker::PhantomData,
+        })
+        .collect();
+    let mut shading_rate_image = pipeline.shading_rate_image.as_ref().map(|image| {
+        vk::PipelineViewportShadingRateImageStateCreateInfoNV::default()
+            .shading_rate_image_enable(image.enable)
+            .shading_rate_palettes(&palette_values)
+    });
     viewport.p_next = chain_nodes(&mut [
         viewport_w_scaling
             .as_mut()
             .map(|node| std::ptr::from_mut(node).cast()),
         coarse_sample_order
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+        depth_clamp_control
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+        viewport_swizzle
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+        shading_rate_image
             .as_mut()
             .map(|node| std::ptr::from_mut(node).cast()),
     ]);
@@ -1131,11 +1207,19 @@ pub(crate) fn compile_graphics(
             vk::CoverageReductionModeNV::from_raw(coverage.reduction_mode as i32),
         )
     });
+    let mut coverage_to_color = pipeline.coverage_to_color.map(|coverage| {
+        vk::PipelineCoverageToColorStateCreateInfoNV::default()
+            .coverage_to_color_enable(coverage.enable)
+            .coverage_to_color_location(coverage.location)
+    });
     multisample.p_next = chain_nodes(&mut [
         coverage_modulation
             .as_mut()
             .map(|node| std::ptr::from_mut(node).cast()),
         coverage_reduction
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+        coverage_to_color
             .as_mut()
             .map(|node| std::ptr::from_mut(node).cast()),
     ]);
@@ -1282,6 +1366,27 @@ pub(crate) fn compile_graphics(
                 vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[1] as i32),
             ])
     });
+    let mut fragment_shading_rate_enum = pipeline.fragment_shading_rate_enum.map(|state| {
+        vk::PipelineFragmentShadingRateEnumStateCreateInfoNV {
+            s_type: vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_ENUM_STATE_CREATE_INFO_NV,
+            p_next: std::ptr::null(),
+            shading_rate_type: vk::FragmentShadingRateTypeNV::from_raw(state.rate_type as i32),
+            shading_rate: vk::FragmentShadingRateNV::from_raw(state.rate as i32),
+            combiner_ops: [
+                vk::FragmentShadingRateCombinerOpKHR::from_raw(state.combiner_ops[0] as i32),
+                vk::FragmentShadingRateCombinerOpKHR::from_raw(state.combiner_ops[1] as i32),
+            ],
+            _marker: std::marker::PhantomData,
+        }
+    });
+    let mut representative_fragment_test = pipeline.representative_fragment_test.map(|enable| {
+        vk::PipelineRepresentativeFragmentTestStateCreateInfoNV {
+            s_type: vk::StructureType::PIPELINE_REPRESENTATIVE_FRAGMENT_TEST_STATE_CREATE_INFO_NV,
+            p_next: std::ptr::null(),
+            representative_fragment_test_enable: vk::Bool32::from(enable),
+            _marker: std::marker::PhantomData,
+        }
+    });
     let location_table: Vec<vk::SampleLocationEXT> = pipeline
         .sample_locations
         .as_ref()
@@ -1362,6 +1467,12 @@ pub(crate) fn compile_graphics(
     }
     if let Some(rate) = fragment_shading_rate.as_mut() {
         info = info.push_next(rate);
+    }
+    if let Some(rate) = fragment_shading_rate_enum.as_mut() {
+        info = info.push_next(rate);
+    }
+    if let Some(test) = representative_fragment_test.as_mut() {
+        info = info.push_next(test);
     }
     let discard_tables: Vec<vk::Rect2D> = pipeline
         .discard_rectangles

@@ -3,6 +3,24 @@ use std::ffi::c_void;
 use ash::vk;
 
 pub const STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO: i32 = 1_000_318_004;
+pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
+
+pub type DepthClampMode = i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DepthClampRange {
+    pub min: f32,
+    pub max: f32,
+}
+
+#[repr(C)]
+pub struct PipelineViewportDepthClampControlCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub depth_clamp_mode: DepthClampMode,
+    pub p_depth_clamp_range: *const DepthClampRange,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -210,3 +228,5 @@ pub type FnCreateAccelerationStructure2 = unsafe extern "system" fn(
     *const vk::AllocationCallbacks<'_>,
     *mut vk::AccelerationStructureKHR,
 ) -> vk::Result;
+pub type FnCmdSetDepthClampRange =
+    unsafe extern "system" fn(vk::CommandBuffer, DepthClampMode, *const DepthClampRange);

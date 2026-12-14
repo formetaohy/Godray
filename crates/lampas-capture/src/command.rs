@@ -5451,6 +5451,215 @@ pub unsafe extern "system" fn write_acceleration_structures_properties(
     );
 }
 
+pub unsafe extern "system" fn set_depth_clamp_range(
+    command_buffer: vk::CommandBuffer,
+    mode: crate::address::DepthClampMode,
+    range: *const crate::address::DepthClampRange,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) =
+                state::next_function(next.cmd_set_depth_clamp_range, "vkCmdSetDepthClampRangeEXT")
+            else {
+                return;
+            };
+            unsafe { set(command_buffer, mode, range) };
+            crate::emit::dynamic::set_depth_clamp_range(entry, mode, range);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_viewport_swizzle(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    swizzles: *const vk::ViewportSwizzleNV,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) =
+                state::next_function(next.cmd_set_viewport_swizzle, "vkCmdSetViewportSwizzleNV")
+            else {
+                return;
+            };
+            unsafe { set(command_buffer, first, count, swizzles) };
+            crate::emit::dynamic::set_viewport_swizzle(entry, first, count, swizzles);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_coverage_to_color_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_coverage_to_color_enable,
+                "vkCmdSetCoverageToColorEnableNV",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, enable) };
+            crate::emit::dynamic::set_coverage_to_color_enable(entry, enable);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_coverage_to_color_location(
+    command_buffer: vk::CommandBuffer,
+    location: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_coverage_to_color_location,
+                "vkCmdSetCoverageToColorLocationNV",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, location) };
+            crate::emit::dynamic::set_coverage_to_color_location(entry, location);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_shading_rate_image_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_shading_rate_image_enable,
+                "vkCmdSetShadingRateImageEnableNV",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, enable) };
+            crate::emit::dynamic::set_shading_rate_image_enable(entry, enable);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_viewport_shading_rate_palette(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    palettes: *const vk::ShadingRatePaletteNV<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_viewport_shading_rate_palette,
+                "vkCmdSetViewportShadingRatePaletteNV",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, first, count, palettes) };
+            crate::emit::dynamic::set_viewport_shading_rate_palette(entry, first, count, palettes);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_fragment_shading_rate_enum(
+    command_buffer: vk::CommandBuffer,
+    rate: vk::FragmentShadingRateNV,
+    combiner_ops: *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_fragment_shading_rate_enum,
+                "vkCmdSetFragmentShadingRateEnumNV",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, rate, combiner_ops) };
+            crate::emit::dynamic::set_fragment_shading_rate_enum(entry, rate, combiner_ops);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_representative_fragment_test_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_representative_fragment_test_enable,
+                "vkCmdSetRepresentativeFragmentTestEnableNV",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, enable) };
+            crate::emit::dynamic::set_representative_fragment_test_enable(entry, enable);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_attachment_feedback_loop_enable(
+    command_buffer: vk::CommandBuffer,
+    aspects: vk::ImageAspectFlags,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_attachment_feedback_loop_enable,
+                "vkCmdSetAttachmentFeedbackLoopEnableEXT",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, aspects.as_raw()) };
+            crate::emit::dynamic::set_attachment_feedback_loop_enable(entry, aspects);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn bind_shading_rate_image(
+    command_buffer: vk::CommandBuffer,
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_bind_shading_rate_image,
+                "vkCmdBindShadingRateImageNV",
+            ) else {
+                return;
+            };
+            unsafe { bind(command_buffer, view, layout) };
+            if view.is_null() {
+                return;
+            }
+            let id = state::object_id_of(ObjectKind::ImageView, handle_of(view));
+            crate::emit::dynamic::bind_shading_rate_image(entry, id, layout.as_raw() as u32);
+        },
+        || {},
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

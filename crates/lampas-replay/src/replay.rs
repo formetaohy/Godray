@@ -3035,6 +3035,16 @@ impl Replayer {
             Command::SetDynamic(state) => {
                 self.record_dynamic(buffer, state.clone(), ordinal)?;
             }
+            Command::BindShadingRateImage { view, layout } => {
+                let Some(bind) = self.realm().optional.bind_shading_rate_image else {
+                    return Err(Error::MissingExtension(
+                        "VK_NV_shading_rate_image, which the capture binds a shading rate image with",
+                    ));
+                };
+                let handle = self.scene.view(*view)?;
+                let layout = crate::context::image_layout(*layout);
+                unsafe { bind(buffer, handle, layout) };
+            }
             Command::ClearAttachments { attachments, rects } => {
                 let attachments: Vec<vk::ClearAttachment> = attachments
                     .iter()
@@ -4669,6 +4679,125 @@ impl Replayer {
                         return Err(Error::UnsupportedCommand("dynamic coverage reduction mode"));
                     };
                     set(buffer, vk::CoverageReductionModeNV::from_raw(value as i32));
+                }
+                DynamicState::DepthClampRange { mode, range } => {
+                    let Some(set) = self.realm().optional.set_depth_clamp_range else {
+                        return Err(Error::MissingExtension(
+                            "VK_EXT_depth_clamp_control, which the capture sets a depth clamp range with",
+                        ));
+                    };
+                    let range = range.map(|range| crate::address::DepthClampRange {
+                        min: range[0],
+                        max: range[1],
+                    });
+                    let pointer = range
+                        .as_ref()
+                        .map_or(std::ptr::null(), |range| range as *const _);
+                    set(buffer, mode as i32, pointer);
+                }
+                DynamicState::ViewportSwizzle { first, swizzles } => {
+                    let Some(set) = self.realm().optional.set_viewport_swizzle else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_viewport_swizzle, which the capture sets a viewport swizzle with",
+                        ));
+                    };
+                    let values: Vec<vk::ViewportSwizzleNV> = swizzles
+                        .iter()
+                        .map(|swizzle| vk::ViewportSwizzleNV {
+                            x: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.x as i32),
+                            y: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.y as i32),
+                            z: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.z as i32),
+                            w: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.w as i32),
+                        })
+                        .collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::CoverageToColorEnable(value) => {
+                    let Some(set) = self.realm().optional.set_coverage_to_color_enable else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_fragment_coverage_to_color, which the capture enables coverage to color with",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::CoverageToColorLocation(value) => {
+                    let Some(set) = self.realm().optional.set_coverage_to_color_location else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_fragment_coverage_to_color, which the capture locates coverage to color with",
+                        ));
+                    };
+                    set(buffer, value);
+                }
+                DynamicState::ShadingRateImageEnable(value) => {
+                    let Some(set) = self.realm().optional.set_shading_rate_image_enable else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_shading_rate_image, which the capture enables a shading rate image with",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::ViewportShadingRatePalette { first, palettes } => {
+                    let Some(set) = self.realm().optional.set_viewport_shading_rate_palette else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_shading_rate_image, which the capture sets a shading rate palette with",
+                        ));
+                    };
+                    let entries: Vec<Vec<vk::ShadingRatePaletteEntryNV>> = palettes
+                        .iter()
+                        .map(|palette| {
+                            palette
+                                .entries
+                                .iter()
+                                .map(|entry| vk::ShadingRatePaletteEntryNV::from_raw(*entry as i32))
+                                .collect()
+                        })
+                        .collect();
+                    let values: Vec<vk::ShadingRatePaletteNV<'_>> = entries
+                        .iter()
+                        .map(|entries| vk::ShadingRatePaletteNV {
+                            shading_rate_palette_entry_count: entries.len() as u32,
+                            p_shading_rate_palette_entries: entries.as_ptr(),
+                            _marker: std::marker::PhantomData,
+                        })
+                        .collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::FragmentShadingRateEnum { rate, combiner_ops } => {
+                    let Some(set) = self.realm().optional.set_fragment_shading_rate_enum else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_fragment_shading_rate_enums, which the capture sets a fragment shading rate enum with",
+                        ));
+                    };
+                    let ops = [
+                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[0] as i32),
+                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[1] as i32),
+                    ];
+                    set(
+                        buffer,
+                        vk::FragmentShadingRateNV::from_raw(rate as i32),
+                        &ops,
+                    );
+                }
+                DynamicState::RepresentativeFragmentTestEnable(value) => {
+                    let Some(set) = self
+                        .realm()
+                        .optional
+                        .set_representative_fragment_test_enable
+                    else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_representative_fragment_test, which the capture enables a representative fragment test with",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::AttachmentFeedbackLoopEnable(value) => {
+                    let Some(set) = self.realm().optional.set_attachment_feedback_loop_enable
+                    else {
+                        return Err(Error::MissingExtension(
+                            "VK_EXT_attachment_feedback_loop_dynamic_state, which the capture sets a feedback loop mask with",
+                        ));
+                    };
+                    set(buffer, value);
                 }
             }
         }

@@ -89,6 +89,16 @@ pub struct OptionalCommands {
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
     pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
+    pub bind_shading_rate_image: Option<FnCmdBindShadingRateImage>,
+    pub set_viewport_shading_rate_palette: Option<FnCmdSetViewportShadingRatePalette>,
+    pub set_shading_rate_image_enable: Option<FnCmdSetBool>,
+    pub set_viewport_swizzle: Option<FnCmdSetViewportSwizzle>,
+    pub set_coverage_to_color_enable: Option<FnCmdSetBool>,
+    pub set_coverage_to_color_location: Option<FnCmdSetUint>,
+    pub set_fragment_shading_rate_enum: Option<FnCmdSetFragmentShadingRateEnum>,
+    pub set_representative_fragment_test_enable: Option<FnCmdSetBool>,
+    pub set_attachment_feedback_loop_enable: Option<FnCmdSetUint>,
+    pub set_depth_clamp_range: Option<crate::address::FnCmdSetDepthClampRange>,
 }
 
 #[repr(C)]
@@ -170,6 +180,22 @@ pub type FnWriteResourceDescriptors = unsafe extern "system" fn(
     *const ResourceDescriptorInfo,
     *const HostAddressRangeMut,
 ) -> vk::Result;
+
+pub type FnCmdBindShadingRateImage =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ImageView, vk::ImageLayout);
+pub type FnCmdSetViewportShadingRatePalette = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const vk::ShadingRatePaletteNV<'static>,
+);
+pub type FnCmdSetViewportSwizzle =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ViewportSwizzleNV);
+pub type FnCmdSetFragmentShadingRateEnum = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::FragmentShadingRateNV,
+    *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

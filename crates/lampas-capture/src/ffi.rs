@@ -1036,6 +1036,22 @@ pub type FnCmdSetCoverageModulationMode =
     unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageModulationModeNV);
 pub type FnCmdSetCoverageReductionMode =
     unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageReductionModeNV);
+pub type FnCmdBindShadingRateImage =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ImageView, vk::ImageLayout);
+pub type FnCmdSetViewportShadingRatePalette = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const vk::ShadingRatePaletteNV<'a>,
+);
+pub type FnCmdSetViewportSwizzle =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ViewportSwizzleNV);
+pub type FnCmdSetFragmentShadingRateEnum = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::FragmentShadingRateNV,
+    *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+);
+pub type FnCmdSetDepthClampRange = crate::address::FnCmdSetDepthClampRange;
 pub type FnCmdSetConservativeRasterizationMode =
     unsafe extern "system" fn(vk::CommandBuffer, vk::ConservativeRasterizationModeEXT);
 pub type FnCmdSetExtraPrimitiveOverestimationSize =
@@ -1795,6 +1811,16 @@ pub struct DeviceNext {
     pub cmd_set_coverage_modulation_mode: Option<FnCmdSetCoverageModulationMode>,
     pub cmd_set_coverage_modulation_table_enable: Option<FnCmdSetBool>,
     pub cmd_set_coverage_reduction_mode: Option<FnCmdSetCoverageReductionMode>,
+    pub cmd_bind_shading_rate_image: Option<FnCmdBindShadingRateImage>,
+    pub cmd_set_viewport_shading_rate_palette: Option<FnCmdSetViewportShadingRatePalette>,
+    pub cmd_set_viewport_swizzle: Option<FnCmdSetViewportSwizzle>,
+    pub cmd_set_coverage_to_color_enable: Option<FnCmdSetBool>,
+    pub cmd_set_coverage_to_color_location: Option<FnCmdSetUint>,
+    pub cmd_set_shading_rate_image_enable: Option<FnCmdSetBool>,
+    pub cmd_set_fragment_shading_rate_enum: Option<FnCmdSetFragmentShadingRateEnum>,
+    pub cmd_set_representative_fragment_test_enable: Option<FnCmdSetBool>,
+    pub cmd_set_attachment_feedback_loop_enable: Option<FnCmdSetUint>,
+    pub cmd_set_depth_clamp_range: Option<FnCmdSetDepthClampRange>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -2342,6 +2368,30 @@ impl DeviceNext {
                     c"vkCmdSetCoverageModulationTableEnableNV"
                 ),
                 cmd_set_coverage_reduction_mode: load_optional!(c"vkCmdSetCoverageReductionModeNV"),
+                cmd_bind_shading_rate_image: load_optional!(c"vkCmdBindShadingRateImageNV"),
+                cmd_set_viewport_shading_rate_palette: load_optional!(
+                    c"vkCmdSetViewportShadingRatePaletteNV"
+                ),
+                cmd_set_viewport_swizzle: load_optional!(c"vkCmdSetViewportSwizzleNV"),
+                cmd_set_coverage_to_color_enable: load_optional!(
+                    c"vkCmdSetCoverageToColorEnableNV"
+                ),
+                cmd_set_coverage_to_color_location: load_optional!(
+                    c"vkCmdSetCoverageToColorLocationNV"
+                ),
+                cmd_set_shading_rate_image_enable: load_optional!(
+                    c"vkCmdSetShadingRateImageEnableNV"
+                ),
+                cmd_set_fragment_shading_rate_enum: load_optional!(
+                    c"vkCmdSetFragmentShadingRateEnumNV"
+                ),
+                cmd_set_representative_fragment_test_enable: load_optional!(
+                    c"vkCmdSetRepresentativeFragmentTestEnableNV"
+                ),
+                cmd_set_attachment_feedback_loop_enable: load_optional!(
+                    c"vkCmdSetAttachmentFeedbackLoopEnableEXT"
+                ),
+                cmd_set_depth_clamp_range: load_optional!(c"vkCmdSetDepthClampRangeEXT"),
                 get_calibrated_timestamps: load_alias!(
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetCalibratedTimestampsEXT"

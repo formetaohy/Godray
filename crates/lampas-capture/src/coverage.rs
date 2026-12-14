@@ -47,16 +47,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_bind_shading_rate_image_nv,
-    "vkCmdBindShadingRateImageNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        image_view: vk::ImageView,
-        image_layout: vk::ImageLayout
-    ]
-);
-forwarded_command!(
     cmd_bind_tile_memory_qcom,
     "vkCmdBindTileMemoryQCOM",
     (),
@@ -409,59 +399,12 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_set_attachment_feedback_loop_enable_ext,
-    "vkCmdSetAttachmentFeedbackLoopEnableEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        aspect_mask: vk::ImageAspectFlags
-    ]
-);
-forwarded_command!(
     cmd_set_checkpoint_nv,
     "vkCmdSetCheckpointNV",
     (),
     [
         command_buffer: vk::CommandBuffer,
         p_checkpoint_marker: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_set_coverage_to_color_enable_nv,
-    "vkCmdSetCoverageToColorEnableNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        coverage_to_color_enable: vk::Bool32
-    ]
-);
-forwarded_command!(
-    cmd_set_coverage_to_color_location_nv,
-    "vkCmdSetCoverageToColorLocationNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        coverage_to_color_location: u32
-    ]
-);
-forwarded_command!(
-    cmd_set_depth_clamp_range_ext,
-    "vkCmdSetDepthClampRangeEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        depth_clamp_mode: u32,
-        p_depth_clamp_range: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_set_fragment_shading_rate_enum_nv,
-    "vkCmdSetFragmentShadingRateEnumNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        shading_rate: vk::FragmentShadingRateNV,
-        combiner_ops: *const [vk::FragmentShadingRateCombinerOpKHR; 2]
     ]
 );
 forwarded_command!(
@@ -489,46 +432,6 @@ forwarded_command!(
     [
         command_buffer: vk::CommandBuffer,
         p_marker_info: *const vk::PerformanceStreamMarkerInfoINTEL<'static>
-    ]
-);
-forwarded_command!(
-    cmd_set_representative_fragment_test_enable_nv,
-    "vkCmdSetRepresentativeFragmentTestEnableNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        representative_fragment_test_enable: vk::Bool32
-    ]
-);
-forwarded_command!(
-    cmd_set_shading_rate_image_enable_nv,
-    "vkCmdSetShadingRateImageEnableNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        shading_rate_image_enable: vk::Bool32
-    ]
-);
-forwarded_command!(
-    cmd_set_viewport_shading_rate_palette_nv,
-    "vkCmdSetViewportShadingRatePaletteNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        first_viewport: u32,
-        viewport_count: u32,
-        p_shading_rate_palettes: *const vk::ShadingRatePaletteNV<'static>
-    ]
-);
-forwarded_command!(
-    cmd_set_viewport_swizzle_nv,
-    "vkCmdSetViewportSwizzleNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        first_viewport: u32,
-        viewport_count: u32,
-        p_viewport_swizzles: *const vk::ViewportSwizzleNV
     ]
 );
 forwarded_command!(
@@ -578,7 +481,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdBeginPerTileExecutionQCOM" => entry(cmd_begin_per_tile_execution_qcom as *const ()),
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
         "vkCmdBindInvocationMaskHUAWEI" => entry(cmd_bind_invocation_mask_huawei as *const ()),
-        "vkCmdBindShadingRateImageNV" => entry(cmd_bind_shading_rate_image_nv as *const ()),
         "vkCmdBindTileMemoryQCOM" => entry(cmd_bind_tile_memory_qcom as *const ()),
         "vkCmdBuildClusterAccelerationStructureIndirectNV" => {
             entry(cmd_build_cluster_acceleration_structure_indirect_nv as *const ())
@@ -637,20 +539,7 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
             entry(cmd_preprocess_generated_commands_nv as *const ())
         }
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
-        "vkCmdSetAttachmentFeedbackLoopEnableEXT" => {
-            entry(cmd_set_attachment_feedback_loop_enable_ext as *const ())
-        }
         "vkCmdSetCheckpointNV" => entry(cmd_set_checkpoint_nv as *const ()),
-        "vkCmdSetCoverageToColorEnableNV" => {
-            entry(cmd_set_coverage_to_color_enable_nv as *const ())
-        }
-        "vkCmdSetCoverageToColorLocationNV" => {
-            entry(cmd_set_coverage_to_color_location_nv as *const ())
-        }
-        "vkCmdSetDepthClampRangeEXT" => entry(cmd_set_depth_clamp_range_ext as *const ()),
-        "vkCmdSetFragmentShadingRateEnumNV" => {
-            entry(cmd_set_fragment_shading_rate_enum_nv as *const ())
-        }
         "vkCmdSetPerformanceMarkerINTEL" => entry(cmd_set_performance_marker_intel as *const ()),
         "vkCmdSetPerformanceOverrideINTEL" => {
             entry(cmd_set_performance_override_intel as *const ())
@@ -658,16 +547,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdSetPerformanceStreamMarkerINTEL" => {
             entry(cmd_set_performance_stream_marker_intel as *const ())
         }
-        "vkCmdSetRepresentativeFragmentTestEnableNV" => {
-            entry(cmd_set_representative_fragment_test_enable_nv as *const ())
-        }
-        "vkCmdSetShadingRateImageEnableNV" => {
-            entry(cmd_set_shading_rate_image_enable_nv as *const ())
-        }
-        "vkCmdSetViewportShadingRatePaletteNV" => {
-            entry(cmd_set_viewport_shading_rate_palette_nv as *const ())
-        }
-        "vkCmdSetViewportSwizzleNV" => entry(cmd_set_viewport_swizzle_nv as *const ()),
         "vkCmdSubpassShadingHUAWEI" => entry(cmd_subpass_shading_huawei as *const ()),
         "vkCmdUpdatePipelineIndirectBufferNV" => {
             entry(cmd_update_pipeline_indirect_buffer_nv as *const ())
@@ -824,7 +703,6 @@ mod tests {
         "vkCmdBeginPerTileExecutionQCOM",
         "vkCmdBeginVideoCodingKHR",
         "vkCmdBindInvocationMaskHUAWEI",
-        "vkCmdBindShadingRateImageNV",
         "vkCmdBindTileMemoryQCOM",
         "vkCmdBuildClusterAccelerationStructureIndirectNV",
         "vkCmdBuildMicromapsEXT",
@@ -861,19 +739,10 @@ mod tests {
         "vkCmdPreprocessGeneratedCommandsEXT",
         "vkCmdPreprocessGeneratedCommandsNV",
         "vkCmdRefreshObjectsKHR",
-        "vkCmdSetAttachmentFeedbackLoopEnableEXT",
         "vkCmdSetCheckpointNV",
-        "vkCmdSetCoverageToColorEnableNV",
-        "vkCmdSetCoverageToColorLocationNV",
-        "vkCmdSetDepthClampRangeEXT",
-        "vkCmdSetFragmentShadingRateEnumNV",
         "vkCmdSetPerformanceMarkerINTEL",
         "vkCmdSetPerformanceOverrideINTEL",
         "vkCmdSetPerformanceStreamMarkerINTEL",
-        "vkCmdSetRepresentativeFragmentTestEnableNV",
-        "vkCmdSetShadingRateImageEnableNV",
-        "vkCmdSetViewportShadingRatePaletteNV",
-        "vkCmdSetViewportSwizzleNV",
         "vkCmdSubpassShadingHUAWEI",
         "vkCmdUpdatePipelineIndirectBufferNV",
         "vkCmdWriteBufferMarker2AMD",
@@ -882,7 +751,7 @@ mod tests {
 
     #[test]
     fn trap_returns_forwarders_for_every_typed_command() {
-        assert_eq!(TYPED.len(), 57);
+        assert_eq!(TYPED.len(), 47);
         for name in TYPED {
             assert!(trap(name.as_bytes()).is_some(), "{name}");
         }

@@ -367,6 +367,13 @@ pub struct DrawState {
     pub scissor_source: StateSource,
     pub push_constants: Vec<PushConstantRange>,
     pub dynamic: Vec<DynamicState>,
+    pub shading_rate_image: Option<ShadingRateImageState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadingRateImageState {
+    pub view: ObjectId,
+    pub layout: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -609,6 +616,20 @@ impl DrawState {
                         masks: incoming,
                     },
                 ) => merge_range(first, masks, incoming_first, incoming),
+                (
+                    DynamicState::ViewportSwizzle { first, swizzles },
+                    DynamicState::ViewportSwizzle {
+                        first: incoming_first,
+                        swizzles: incoming,
+                    },
+                ) => merge_range(first, swizzles, incoming_first, incoming),
+                (
+                    DynamicState::ViewportShadingRatePalette { first, palettes },
+                    DynamicState::ViewportShadingRatePalette {
+                        first: incoming_first,
+                        palettes: incoming,
+                    },
+                ) => merge_range(first, palettes, incoming_first, incoming),
                 (existing, state) => *existing = state,
             },
         }
@@ -1320,6 +1341,7 @@ const fn mutates_state(command: &Command) -> bool {
             | Command::SetScissor { .. }
             | Command::SetDynamic(_)
             | Command::BindShaders { .. }
+            | Command::BindShadingRateImage { .. }
     )
 }
 
@@ -3026,6 +3048,12 @@ impl<'a> Walker<'a> {
             Command::SetDynamic(state) => {
                 self.state.apply_dynamic(state.clone());
             }
+            Command::BindShadingRateImage { view, layout } => {
+                self.state.shading_rate_image = Some(ShadingRateImageState {
+                    view: *view,
+                    layout: *layout,
+                });
+            }
             Command::ClearAttachments { attachments, .. } => {
                 let mut edges = Vec::new();
                 for clear in attachments {
@@ -3103,7 +3131,7 @@ impl<'a> Walker<'a> {
                             *counter,
                             buffer_span(self.capture, *counter, *counter_offset, Some(4))?,
                         )
-                        .detailed(crate::access::TRANSFORM_FEEDBACK_COUNTER_READ_DETAIL),
+                        .detailed(crate::access::INDIRECT_READ),
                     ],
                     DrawCall::Bytes {
                         instance_count: *instance_count,
@@ -4566,6 +4594,14 @@ impl<'a> Walker<'a> {
     ) -> Result<(), crate::Error> {
         let mut edges = self.draw_edges(indexed)?;
         edges.extend(self.transform_feedback_edges()?);
+        if let Some(binding) = self.state.shading_rate_image
+            && let Some(image) = self.capture.image_of_view(binding.view)
+        {
+            edges.push(
+                ResourceEdge::read_span(image, view_span(self.capture, binding.view))
+                    .detailed(crate::access::SHADING_RATE_READ_DETAIL),
+            );
+        }
         edges.extend(extra);
         let index = self.push_leaf_with(EventKind::Draw, label, merge_edges(edges));
         self.events[index].draw = Some(draw);

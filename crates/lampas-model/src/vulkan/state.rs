@@ -150,6 +150,15 @@ pub enum DynamicKind {
     CoverageModulationMode,
     CoverageModulationTableEnable,
     CoverageReductionMode,
+    DepthClampRange,
+    ViewportSwizzle,
+    CoverageToColorEnable,
+    CoverageToColorLocation,
+    ShadingRateImageEnable,
+    ViewportShadingRatePalette,
+    FragmentShadingRateEnum,
+    RepresentativeFragmentTestEnable,
+    AttachmentFeedbackLoopEnable,
 }
 
 impl DynamicKind {
@@ -217,6 +226,15 @@ impl DynamicKind {
             Self::CoverageModulationMode => 59,
             Self::CoverageModulationTableEnable => 60,
             Self::CoverageReductionMode => 61,
+            Self::DepthClampRange => 62,
+            Self::ViewportSwizzle => 63,
+            Self::CoverageToColorEnable => 64,
+            Self::CoverageToColorLocation => 65,
+            Self::ShadingRateImageEnable => 66,
+            Self::ViewportShadingRatePalette => 67,
+            Self::FragmentShadingRateEnum => 68,
+            Self::RepresentativeFragmentTestEnable => 69,
+            Self::AttachmentFeedbackLoopEnable => 70,
         }
     }
 
@@ -282,6 +300,15 @@ impl DynamicKind {
             Self::CoverageModulationMode => Some(1_000_455_027),
             Self::CoverageModulationTableEnable => Some(1_000_455_028),
             Self::CoverageReductionMode => Some(1_000_455_032),
+            Self::DepthClampRange => Some(1_000_582_000),
+            Self::ViewportSwizzle => Some(1_000_455_024),
+            Self::CoverageToColorEnable => Some(1_000_455_025),
+            Self::CoverageToColorLocation => Some(1_000_455_026),
+            Self::ShadingRateImageEnable => Some(1_000_455_030),
+            Self::ViewportShadingRatePalette => Some(1_000_164_004),
+            Self::FragmentShadingRateEnum => Some(1_000_226_000),
+            Self::RepresentativeFragmentTestEnable => Some(1_000_455_031),
+            Self::AttachmentFeedbackLoopEnable => Some(1_000_524_000),
         }
     }
 
@@ -349,6 +376,15 @@ impl DynamicKind {
             Self::CoverageModulationMode => "coverage modulation mode",
             Self::CoverageModulationTableEnable => "coverage modulation table enable",
             Self::CoverageReductionMode => "coverage reduction mode",
+            Self::DepthClampRange => "depth clamp range",
+            Self::ViewportSwizzle => "viewport swizzle",
+            Self::CoverageToColorEnable => "coverage to color enable",
+            Self::CoverageToColorLocation => "coverage to color location",
+            Self::ShadingRateImageEnable => "shading rate image enable",
+            Self::ViewportShadingRatePalette => "viewport shading rate palette",
+            Self::FragmentShadingRateEnum => "fragment shading rate enum",
+            Self::RepresentativeFragmentTestEnable => "representative fragment test enable",
+            Self::AttachmentFeedbackLoopEnable => "attachment feedback loop enable",
         }
     }
 }
@@ -494,6 +530,27 @@ pub enum DynamicState {
     CoverageModulationMode(u32),
     CoverageModulationTableEnable(bool),
     CoverageReductionMode(u32),
+    DepthClampRange {
+        mode: u32,
+        range: Option<[f32; 2]>,
+    },
+    ViewportSwizzle {
+        first: u32,
+        swizzles: Vec<ViewportSwizzle>,
+    },
+    CoverageToColorEnable(bool),
+    CoverageToColorLocation(u32),
+    ShadingRateImageEnable(bool),
+    ViewportShadingRatePalette {
+        first: u32,
+        palettes: Vec<ShadingRatePalette>,
+    },
+    FragmentShadingRateEnum {
+        rate: u32,
+        combiner_ops: [u32; 2],
+    },
+    RepresentativeFragmentTestEnable(bool),
+    AttachmentFeedbackLoopEnable(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -539,6 +596,19 @@ pub struct CoarseSampleOrder {
     pub shading_rate: u32,
     pub sample_count: u32,
     pub locations: Vec<CoarseSampleLocation>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewportSwizzle {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShadingRatePalette {
+    pub entries: Vec<u32>,
 }
 
 impl DynamicState {
@@ -610,6 +680,17 @@ impl DynamicState {
             Self::CoverageModulationMode(_) => DynamicKind::CoverageModulationMode,
             Self::CoverageModulationTableEnable(_) => DynamicKind::CoverageModulationTableEnable,
             Self::CoverageReductionMode(_) => DynamicKind::CoverageReductionMode,
+            Self::DepthClampRange { .. } => DynamicKind::DepthClampRange,
+            Self::ViewportSwizzle { .. } => DynamicKind::ViewportSwizzle,
+            Self::CoverageToColorEnable(_) => DynamicKind::CoverageToColorEnable,
+            Self::CoverageToColorLocation(_) => DynamicKind::CoverageToColorLocation,
+            Self::ShadingRateImageEnable(_) => DynamicKind::ShadingRateImageEnable,
+            Self::ViewportShadingRatePalette { .. } => DynamicKind::ViewportShadingRatePalette,
+            Self::FragmentShadingRateEnum { .. } => DynamicKind::FragmentShadingRateEnum,
+            Self::RepresentativeFragmentTestEnable(_) => {
+                DynamicKind::RepresentativeFragmentTestEnable
+            }
+            Self::AttachmentFeedbackLoopEnable(_) => DynamicKind::AttachmentFeedbackLoopEnable,
         }
     }
 
@@ -643,7 +724,10 @@ impl DynamicState {
             | Self::RasterizerDiscardEnable(value)
             | Self::SampleLocationsEnable(value)
             | Self::DepthClampEnable(value)
-            | Self::PrimitiveRestartEnable(value) => {
+            | Self::PrimitiveRestartEnable(value)
+            | Self::CoverageToColorEnable(value)
+            | Self::ShadingRateImageEnable(value)
+            | Self::RepresentativeFragmentTestEnable(value) => {
                 writer.u8(state_tag(self.kind()));
                 writer.bool(*value);
             }
@@ -911,6 +995,50 @@ impl DynamicState {
                 writer.count(table.len())?;
                 for value in table {
                     writer.f32(*value);
+                }
+            }
+            Self::DepthClampRange { mode, range } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*mode);
+                writer.bool(range.is_some());
+                for value in range.iter().flatten() {
+                    writer.f32(*value);
+                }
+            }
+            Self::ViewportSwizzle { first, swizzles } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer.count(swizzles.len())?;
+                for swizzle in swizzles {
+                    for value in [swizzle.x, swizzle.y, swizzle.z, swizzle.w] {
+                        writer.u32(value);
+                    }
+                }
+            }
+            Self::CoverageToColorLocation(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
+            Self::AttachmentFeedbackLoopEnable(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
+            Self::ViewportShadingRatePalette { first, palettes } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer.count(palettes.len())?;
+                for palette in palettes {
+                    writer.count(palette.entries.len())?;
+                    for entry in &palette.entries {
+                        writer.u32(*entry);
+                    }
+                }
+            }
+            Self::FragmentShadingRateEnum { rate, combiner_ops } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*rate);
+                for operation in combiner_ops {
+                    writer.u32(*operation);
                 }
             }
         }
@@ -1204,6 +1332,74 @@ impl DynamicState {
             59 => Self::CoverageModulationMode(reader.u32()?),
             60 => Self::CoverageModulationTableEnable(reader.bool()?),
             61 => Self::CoverageReductionMode(reader.u32()?),
+            62 => {
+                let mode = reader.u32()?;
+                if mode > 1 {
+                    return Err(Error::OutOfRange {
+                        kind: "depth clamp mode",
+                        value: u64::from(mode),
+                        limit: 1,
+                    });
+                }
+                let range = match reader.bool()? {
+                    true => Some([reader.f32()?, reader.f32()?]),
+                    false => None,
+                };
+                Self::DepthClampRange { mode, range }
+            }
+            63 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut swizzles = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let values = [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?];
+                    if let Some(value) = values.iter().find(|value| **value > 7) {
+                        return Err(Error::OutOfRange {
+                            kind: "viewport swizzle",
+                            value: u64::from(*value),
+                            limit: 7,
+                        });
+                    }
+                    swizzles.push(ViewportSwizzle {
+                        x: values[0],
+                        y: values[1],
+                        z: values[2],
+                        w: values[3],
+                    });
+                }
+                Self::ViewportSwizzle { first, swizzles }
+            }
+            64 => Self::CoverageToColorEnable(reader.bool()?),
+            65 => Self::CoverageToColorLocation(reader.u32()?),
+            66 => Self::ShadingRateImageEnable(reader.bool()?),
+            67 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut palettes = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let entry_count = reader.count()?;
+                    let mut entries = Vec::with_capacity(entry_count.min(64));
+                    for _ in 0..entry_count {
+                        let entry = reader.u32()?;
+                        if entry > 11 {
+                            return Err(Error::OutOfRange {
+                                kind: "shading rate palette entry",
+                                value: u64::from(entry),
+                                limit: 11,
+                            });
+                        }
+                        entries.push(entry);
+                    }
+                    palettes.push(ShadingRatePalette { entries });
+                }
+                Self::ViewportShadingRatePalette { first, palettes }
+            }
+            68 => Self::FragmentShadingRateEnum {
+                rate: reader.u32()?,
+                combiner_ops: [reader.u32()?, reader.u32()?],
+            },
+            69 => Self::RepresentativeFragmentTestEnable(reader.bool()?),
+            70 => Self::AttachmentFeedbackLoopEnable(reader.u32()?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",
@@ -1272,4 +1468,116 @@ fn color_attachment_range(first: u32, count: usize) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DynamicState, ShadingRatePalette, ViewportSwizzle};
+    use lampas_core::binary::{Reader, Writer};
+
+    fn round_trip(state: DynamicState) -> DynamicState {
+        let mut writer = Writer::new();
+        state.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        DynamicState::decode(&mut reader).unwrap()
+    }
+
+    #[test]
+    fn depth_clamp_range_and_viewport_swizzle_round_trip() {
+        let range = DynamicState::DepthClampRange {
+            mode: 1,
+            range: Some([0.25, 0.75]),
+        };
+        assert_eq!(round_trip(range.clone()), range);
+        let disabled = DynamicState::DepthClampRange {
+            mode: 0,
+            range: None,
+        };
+        assert_eq!(round_trip(disabled.clone()), disabled);
+        let swizzle = DynamicState::ViewportSwizzle {
+            first: 1,
+            swizzles: vec![
+                ViewportSwizzle {
+                    x: 0,
+                    y: 1,
+                    z: 2,
+                    w: 3,
+                },
+                ViewportSwizzle {
+                    x: 7,
+                    y: 6,
+                    z: 5,
+                    w: 4,
+                },
+            ],
+        };
+        assert_eq!(round_trip(swizzle.clone()), swizzle);
+    }
+
+    #[test]
+    fn coverage_and_shading_rate_states_round_trip() {
+        for state in [
+            DynamicState::CoverageToColorEnable(true),
+            DynamicState::CoverageToColorLocation(3),
+            DynamicState::ShadingRateImageEnable(true),
+            DynamicState::RepresentativeFragmentTestEnable(true),
+            DynamicState::AttachmentFeedbackLoopEnable(0xF),
+            DynamicState::FragmentShadingRateEnum {
+                rate: 8,
+                combiner_ops: [0, 1],
+            },
+        ] {
+            assert_eq!(round_trip(state.clone()), state);
+        }
+        let palette = DynamicState::ViewportShadingRatePalette {
+            first: 0,
+            palettes: vec![
+                ShadingRatePalette {
+                    entries: vec![8, 11],
+                },
+                ShadingRatePalette { entries: vec![] },
+            ],
+        };
+        assert_eq!(round_trip(palette.clone()), palette);
+    }
+
+    #[test]
+    fn dynamic_state_decode_rejects_out_of_range_values() {
+        let mut writer = Writer::new();
+        DynamicState::ViewportSwizzle {
+            first: 0,
+            swizzles: vec![ViewportSwizzle {
+                x: 8,
+                y: 0,
+                z: 0,
+                w: 0,
+            }],
+        }
+        .encode(&mut writer)
+        .unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert!(DynamicState::decode(&mut reader).is_err());
+        let mut writer = Writer::new();
+        DynamicState::DepthClampRange {
+            mode: 2,
+            range: None,
+        }
+        .encode(&mut writer)
+        .unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert!(DynamicState::decode(&mut reader).is_err());
+        let mut writer = Writer::new();
+        DynamicState::ViewportShadingRatePalette {
+            first: 0,
+            palettes: vec![ShadingRatePalette { entries: vec![12] }],
+        }
+        .encode(&mut writer)
+        .unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert!(DynamicState::decode(&mut reader).is_err());
+    }
 }

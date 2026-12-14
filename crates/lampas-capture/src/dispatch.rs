@@ -542,6 +542,32 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetCoverageReductionModeNV" => {
             entry(crate::command::set_coverage_reduction_mode as *const ())
         }
+        b"vkCmdSetDepthClampRangeEXT" => entry(crate::command::set_depth_clamp_range as *const ()),
+        b"vkCmdSetViewportSwizzleNV" => entry(crate::command::set_viewport_swizzle as *const ()),
+        b"vkCmdSetCoverageToColorEnableNV" => {
+            entry(crate::command::set_coverage_to_color_enable as *const ())
+        }
+        b"vkCmdSetCoverageToColorLocationNV" => {
+            entry(crate::command::set_coverage_to_color_location as *const ())
+        }
+        b"vkCmdSetShadingRateImageEnableNV" => {
+            entry(crate::command::set_shading_rate_image_enable as *const ())
+        }
+        b"vkCmdSetViewportShadingRatePaletteNV" => {
+            entry(crate::command::set_viewport_shading_rate_palette as *const ())
+        }
+        b"vkCmdSetFragmentShadingRateEnumNV" => {
+            entry(crate::command::set_fragment_shading_rate_enum as *const ())
+        }
+        b"vkCmdSetRepresentativeFragmentTestEnableNV" => {
+            entry(crate::command::set_representative_fragment_test_enable as *const ())
+        }
+        b"vkCmdSetAttachmentFeedbackLoopEnableEXT" => {
+            entry(crate::command::set_attachment_feedback_loop_enable as *const ())
+        }
+        b"vkCmdBindShadingRateImageNV" => {
+            entry(crate::command::bind_shading_rate_image as *const ())
+        }
         b"vkGetDescriptorSetLayoutSizeEXT" => {
             entry(crate::object::get_descriptor_set_layout_size as *const ())
         }

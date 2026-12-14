@@ -919,6 +919,36 @@ pub struct PipelineCoverage {
     pub reduction_mode: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineDepthClampControl {
+    pub mode: u32,
+    pub range: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineViewportSwizzle {
+    pub swizzles: Vec<crate::vulkan::state::ViewportSwizzle>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineCoverageToColor {
+    pub enable: bool,
+    pub location: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineShadingRateImage {
+    pub enable: bool,
+    pub palettes: Vec<crate::vulkan::state::ShadingRatePalette>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineFragmentShadingRateEnum {
+    pub rate_type: u32,
+    pub rate: u32,
+    pub combiner_ops: [u32; 2],
+}
+
 fn put_rects(writer: &mut Writer, rectangles: &[Rect]) -> Result<()> {
     writer.count(rectangles.len())?;
     for rectangle in rectangles {
@@ -1004,6 +1034,12 @@ pub struct GraphicsPipeline {
     pub coarse_sample_order: Option<PipelineCoarseSampleOrder>,
     pub coverage: Option<PipelineCoverage>,
     pub rasterization_stream: Option<u32>,
+    pub depth_clamp_control: Option<PipelineDepthClampControl>,
+    pub viewport_swizzle: Option<PipelineViewportSwizzle>,
+    pub coverage_to_color: Option<PipelineCoverageToColor>,
+    pub shading_rate_image: Option<PipelineShadingRateImage>,
+    pub fragment_shading_rate_enum: Option<PipelineFragmentShadingRateEnum>,
+    pub representative_fragment_test: Option<bool>,
 }
 
 pub mod pipeline_state {
@@ -1244,6 +1280,68 @@ impl GraphicsPipeline {
             }
             None => writer.bool(false),
         }
+        match self.depth_clamp_control {
+            Some(control) => {
+                writer.bool(true);
+                writer.u32(control.mode);
+                writer.bool(control.range.is_some());
+                for value in control.range.iter().flatten() {
+                    writer.f32(*value);
+                }
+            }
+            None => writer.bool(false),
+        }
+        match &self.viewport_swizzle {
+            Some(swizzle) => {
+                writer.bool(true);
+                put_vec(writer, &swizzle.swizzles, |writer, entry| {
+                    for value in [entry.x, entry.y, entry.z, entry.w] {
+                        writer.u32(value);
+                    }
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
+        match self.coverage_to_color {
+            Some(coverage) => {
+                writer.bool(true);
+                writer.bool(coverage.enable);
+                writer.u32(coverage.location);
+            }
+            None => writer.bool(false),
+        }
+        match &self.shading_rate_image {
+            Some(image) => {
+                writer.bool(true);
+                writer.bool(image.enable);
+                put_vec(writer, &image.palettes, |writer, palette| {
+                    writer.count(palette.entries.len())?;
+                    for entry in &palette.entries {
+                        writer.u32(*entry);
+                    }
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
+        match self.fragment_shading_rate_enum {
+            Some(state) => {
+                writer.bool(true);
+                writer.u32(state.rate_type);
+                writer.u32(state.rate);
+                writer.u32(state.combiner_ops[0]);
+                writer.u32(state.combiner_ops[1]);
+            }
+            None => writer.bool(false),
+        }
+        match self.representative_fragment_test {
+            Some(enable) => {
+                writer.bool(true);
+                writer.bool(enable);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -1435,6 +1533,63 @@ impl GraphicsPipeline {
             true => Some(reader.u32()?),
             false => None,
         };
+        let depth_clamp_control = if reader.bool()? {
+            let mode = reader.u32()?;
+            let range = match reader.bool()? {
+                true => Some([reader.f32()?, reader.f32()?]),
+                false => None,
+            };
+            Some(PipelineDepthClampControl { mode, range })
+        } else {
+            None
+        };
+        let viewport_swizzle = if reader.bool()? {
+            Some(PipelineViewportSwizzle {
+                swizzles: get_vec(reader, |reader| {
+                    Ok(crate::vulkan::state::ViewportSwizzle {
+                        x: reader.u32()?,
+                        y: reader.u32()?,
+                        z: reader.u32()?,
+                        w: reader.u32()?,
+                    })
+                })?,
+            })
+        } else {
+            None
+        };
+        let coverage_to_color = if reader.bool()? {
+            Some(PipelineCoverageToColor {
+                enable: reader.bool()?,
+                location: reader.u32()?,
+            })
+        } else {
+            None
+        };
+        let shading_rate_image = if reader.bool()? {
+            Some(PipelineShadingRateImage {
+                enable: reader.bool()?,
+                palettes: get_vec(reader, |reader| {
+                    Ok(crate::vulkan::state::ShadingRatePalette {
+                        entries: get_vec(reader, |reader| Ok(reader.u32()?))?,
+                    })
+                })?,
+            })
+        } else {
+            None
+        };
+        let fragment_shading_rate_enum = if reader.bool()? {
+            Some(PipelineFragmentShadingRateEnum {
+                rate_type: reader.u32()?,
+                rate: reader.u32()?,
+                combiner_ops: [reader.u32()?, reader.u32()?],
+            })
+        } else {
+            None
+        };
+        let representative_fragment_test = match reader.bool()? {
+            true => Some(reader.bool()?),
+            false => None,
+        };
         Ok(Self {
             layout,
             stages,
@@ -1496,6 +1651,12 @@ impl GraphicsPipeline {
             coarse_sample_order,
             coverage,
             rasterization_stream,
+            depth_clamp_control,
+            viewport_swizzle,
+            coverage_to_color,
+            shading_rate_image,
+            fragment_shading_rate_enum,
+            representative_fragment_test,
         })
     }
 }

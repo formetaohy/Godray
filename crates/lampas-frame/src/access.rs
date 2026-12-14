@@ -353,7 +353,7 @@ pub const TRANSFORM_FEEDBACK_COUNTER_WRITE_DETAIL: AccessDetail = AccessDetail::
     bits::TRANSFORM_FEEDBACK_COUNTER_WRITE,
 );
 pub const TRANSFORM_FEEDBACK_COUNTER_READ_DETAIL: AccessDetail = AccessDetail::of(
-    stage::DRAW_INDIRECT,
+    stage::TRANSFORM_FEEDBACK,
     bits::TRANSFORM_FEEDBACK_COUNTER_READ,
     bits::NONE,
 );
