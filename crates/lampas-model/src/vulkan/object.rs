@@ -1008,6 +1008,7 @@ fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
 pub struct GraphicsPipeline {
     pub layout: ObjectId,
     pub stages: Vec<PipelineStage>,
+    pub shader_groups: Vec<Vec<PipelineStage>>,
     pub render_pass: Option<ObjectId>,
     pub subpass: u32,
     pub rendering_color_formats: Vec<u32>,
@@ -1124,6 +1125,9 @@ impl GraphicsPipeline {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
         put_vec(writer, &self.stages, |writer, stage| stage.encode(writer))?;
+        put_vec(writer, &self.shader_groups, |writer, group| {
+            put_vec(writer, group, |writer, stage| stage.encode(writer))
+        })?;
         put_option_u32(writer, self.render_pass.map(|id| id.raw()));
         writer.u32(self.subpass);
         put_vec(writer, &self.rendering_color_formats, |writer, value| {
@@ -1382,6 +1386,7 @@ impl GraphicsPipeline {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let layout = ObjectId::from_raw(reader.u32()?);
         let stages = get_vec(reader, PipelineStage::decode)?;
+        let shader_groups = get_vec(reader, |reader| get_vec(reader, PipelineStage::decode))?;
         let render_pass = get_option_u32(reader)?.map(ObjectId::from_raw);
         let subpass = reader.u32()?;
         let rendering_color_formats = get_vec(reader, |reader| Ok(reader.u32()?))?;
@@ -1628,6 +1633,7 @@ impl GraphicsPipeline {
         Ok(Self {
             layout,
             stages,
+            shader_groups,
             render_pass,
             subpass,
             rendering_color_formats,
@@ -1697,12 +1703,20 @@ impl GraphicsPipeline {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineIndirectBuffer {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ComputePipeline {
     pub layout: ObjectId,
     pub stage: PipelineStage,
     pub flags: u32,
     pub flags2: u64,
+    pub indirect: Option<PipelineIndirectBuffer>,
 }
 
 impl ComputePipeline {
@@ -1711,15 +1725,37 @@ impl ComputePipeline {
         self.stage.encode(writer)?;
         writer.u32(self.flags);
         writer.u64(self.flags2);
+        match self.indirect {
+            Some(indirect) => {
+                writer.bool(true);
+                writer.u32(indirect.buffer.raw());
+                writer.u64(indirect.offset);
+                writer.u64(indirect.size);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let layout = ObjectId::from_raw(reader.u32()?);
+        let stage = PipelineStage::decode(reader)?;
+        let flags = reader.u32()?;
+        let flags2 = reader.u64()?;
+        let indirect = match reader.bool()? {
+            true => Some(PipelineIndirectBuffer {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                size: reader.u64()?,
+            }),
+            false => None,
+        };
         Ok(Self {
-            layout: ObjectId::from_raw(reader.u32()?),
-            stage: PipelineStage::decode(reader)?,
-            flags: reader.u32()?,
-            flags2: reader.u64()?,
+            layout,
+            stage,
+            flags,
+            flags2,
+            indirect,
         })
     }
 }

@@ -653,6 +653,8 @@ fn execute_core_with(
     replayer.execute_micromap_prestate(capture, frame)?;
     trace("acceleration prestate");
     replayer.execute_prestate(capture, frame, &prestate)?;
+    trace("update pipeline indirect buffers");
+    replayer.update_pipeline_indirect_buffers(capture, frame)?;
     trace("load sparse binds");
     let sparse_binds = sparse_binds(capture, frame);
     trace("execute");
@@ -1848,6 +1850,23 @@ impl Replayer {
                 }
                 self.in_rendering = false;
                 self.active_attachments.clear();
+            }
+            Command::BindPipelineShaderGroup {
+                bind_point,
+                pipeline,
+                group,
+            } => {
+                let Some(bind) = self.realm().optional.cmd_bind_pipeline_shader_group_nv else {
+                    return Err(Error::MissingExtension("VK_NV_device_generated_commands"));
+                };
+                let handle = self.scene.pipeline(*pipeline)?;
+                let bind_point = vk::PipelineBindPoint::from_raw(*bind_point as i32);
+                unsafe {
+                    self.realm()
+                        .device
+                        .cmd_bind_pipeline(buffer, bind_point, handle);
+                    bind(buffer, bind_point, handle, *group);
+                }
             }
             Command::BindPipeline {
                 bind_point,
@@ -3269,6 +3288,33 @@ impl Replayer {
                     return Err(Error::UnsupportedCommand("ray tracing pipeline stack size"));
                 };
                 unsafe { set(buffer, *size) };
+            }
+            Command::UpdatePipelineIndirectBuffer { pipeline } => {
+                let Some(update) = self.realm().optional.cmd_update_pipeline_indirect_buffer_nv
+                else {
+                    return Err(Error::MissingExtension(
+                        "VK_NV_device_generated_commands_compute",
+                    ));
+                };
+                let handle = self.scene.pipeline(*pipeline)?;
+                unsafe { update(buffer, vk::PipelineBindPoint::COMPUTE, handle) };
+                let Some(Object::ComputePipeline(model)) =
+                    capture.objects.get(*pipeline).map(|entry| &entry.object)
+                else {
+                    return Err(Error::MissingObject(pipeline.raw()));
+                };
+                let Some(indirect) = model.indirect else {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "pipeline #{pipeline} was updated as an indirect pipeline without a captured indirect buffer"
+                    )));
+                };
+                self.nondeterministic
+                    .entry(indirect.buffer)
+                    .or_default()
+                    .push(crate::patch::Span {
+                        offset: indirect.offset,
+                        width: indirect.size,
+                    });
             }
             Command::WriteAccelerationStructuresProperties {
                 structures,
@@ -5891,6 +5937,49 @@ impl Replayer {
                 .device
                 .reset_query_pool(handle, reset.first, reset.count)
         };
+        Ok(())
+    }
+
+    fn update_pipeline_indirect_buffers(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+    ) -> Result<(), Error> {
+        let pipelines: Vec<(ObjectId, lampas_model::vulkan::PipelineIndirectBuffer)> = capture
+            .objects
+            .iter()
+            .filter_map(|entry| match &entry.object {
+                Object::ComputePipeline(pipeline) => {
+                    pipeline.indirect.map(|indirect| (entry.id, indirect))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, indirect) in pipelines {
+            if !self.scene.compute_pipelines.contains_key(&id) {
+                continue;
+            }
+            let realm = self.federation.realm_of(capture, id)?;
+            let context = self.federation.realm(realm);
+            let Some(update) = context.optional.cmd_update_pipeline_indirect_buffer_nv else {
+                return Err(Error::MissingExtension(
+                    "VK_NV_device_generated_commands_compute",
+                ));
+            };
+            let (queue, family) = context.upload_queue(capture, frame)?;
+            let handle = self.scene.pipeline(id)?;
+            context.one_shot(queue, family, |buffer| {
+                unsafe { update(buffer, vk::PipelineBindPoint::COMPUTE, handle) };
+                Ok::<(), Error>(())
+            })??;
+            self.nondeterministic
+                .entry(indirect.buffer)
+                .or_default()
+                .push(crate::patch::Span {
+                    offset: indirect.offset,
+                    width: indirect.size,
+                });
+        }
         Ok(())
     }
 

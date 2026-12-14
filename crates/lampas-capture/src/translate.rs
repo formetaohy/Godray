@@ -7,9 +7,9 @@ use lampas_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
     ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
     DescriptorSetLayout, DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
-    GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineLayout,
-    PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass,
-    RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
+    GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineIndirectBuffer,
+    PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
     SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
     Specialization, SpecializationConstant, StencilOpState, SubpassDependency, Swapchain,
     VertexAttribute, VertexBinding, Viewport, pipeline_state,
@@ -1230,21 +1230,82 @@ fn pipeline_flags2(chain: *const std::ffi::c_void) -> u64 {
     }
 }
 
+fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStage {
+    PipelineStage {
+        stage: stage.stage.as_raw(),
+        module: crate::state::object_id_of(ObjectKind::Shader, stage.module.as_raw() as usize),
+        entry_point: c_string(stage.p_name),
+        specialization: specialization(stage.p_specialization_info),
+    }
+}
+
+fn pipeline_shader_groups(next: *const std::ffi::c_void) -> Vec<Vec<PipelineStage>> {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<vk::GraphicsPipelineShaderGroupsCreateInfoNV<'_>>(
+            next,
+            vk::StructureType::GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV.as_raw(),
+        )
+    }) else {
+        return Vec::new();
+    };
+    let info = unsafe { &*pointer };
+    if info.pipeline_count != 0 {
+        crate::state::blocker_now(
+            "vkCreateGraphicsPipelines referenced other pipelines through VkGraphicsPipelineShaderGroupsCreateInfoNV, whose pipeline handles replay cannot rebuild"
+                .to_owned(),
+        );
+    }
+    if info.p_groups.is_null() && info.group_count != 0 {
+        crate::state::blocker_now(
+            "vkCreateGraphicsPipelines omitted its shader group list, so the groups cannot be replayed"
+                .to_owned(),
+        );
+        return Vec::new();
+    }
+    let groups = if info.p_groups.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_groups, info.group_count as usize) }
+    };
+    groups
+        .iter()
+        .map(|group| {
+            if !group.p_next.is_null() {
+                crate::state::blocker_now(
+                    "a graphics shader group carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            if !group.p_vertex_input_state.is_null() || !group.p_tessellation_state.is_null() {
+                crate::state::blocker_now(
+                    "a graphics shader group overrode vertex input or tessellation state, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            if group.p_stages.is_null() && group.stage_count != 0 {
+                crate::state::blocker_now(
+                    "a graphics shader group omitted its stages, so the group cannot be replayed"
+                        .to_owned(),
+                );
+                return Vec::new();
+            }
+            let stages = if group.p_stages.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(group.p_stages, group.stage_count as usize) }
+            };
+            stages.iter().map(pipeline_stage).collect()
+        })
+        .collect()
+}
+
 pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
             .iter()
-            .map(|stage| PipelineStage {
-                stage: stage.stage.as_raw(),
-                module: crate::state::object_id_of(
-                    ObjectKind::Shader,
-                    stage.module.as_raw() as usize,
-                ),
-                entry_point: c_string(stage.p_name),
-                specialization: specialization(stage.p_specialization_info),
-            })
+            .map(pipeline_stage)
             .collect()
     };
     let (vertex_bindings, vertex_attributes) = vertex_input(info);
@@ -1268,6 +1329,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_ENUM_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_REPRESENTATIVE_FRAGMENT_TEST_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+            vk::StructureType::GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV.as_raw(),
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -1687,6 +1749,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             info.layout.as_raw() as usize,
         ),
         stages,
+        shader_groups: pipeline_shader_groups(info.p_next),
         render_pass,
         subpass: info.subpass,
         rendering_color_formats,
@@ -2412,7 +2475,37 @@ pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipe
         },
         flags: info.flags.as_raw(),
         flags2: pipeline_flags2(info.p_next),
+        indirect: compute_pipeline_indirect(info.p_next),
     }
+}
+
+fn compute_pipeline_indirect(next: *const std::ffi::c_void) -> Option<PipelineIndirectBuffer> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::ComputePipelineIndirectBufferInfoNV<'_>>(
+            next,
+            vk::StructureType::COMPUTE_PIPELINE_INDIRECT_BUFFER_INFO_NV.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    if info.pipeline_device_address_capture_replay != 0 {
+        crate::state::blocker_now(
+            "vkCreateComputePipelines requested a capture replay pipeline device address, which replay cannot reproduce"
+                .to_owned(),
+        );
+        return None;
+    }
+    let Some((buffer, offset)) = crate::state::buffer_at_address(info.device_address) else {
+        crate::state::blocker_now(format!(
+            "vkCreateComputePipelines stored pipeline metadata at device address 0x{:x}, which does not belong to a buffer whose address the capture saw",
+            info.device_address
+        ));
+        return None;
+    };
+    Some(PipelineIndirectBuffer {
+        buffer,
+        offset,
+        size: info.size,
+    })
 }
 
 fn specialization(info: *const vk::SpecializationInfo<'_>) -> Specialization {

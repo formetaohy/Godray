@@ -91,10 +91,17 @@ pub fn split_by_realm(
                 render_passes.insert(*id, *handle);
             }
         }
+        let mut buffer_addresses = std::collections::BTreeMap::new();
+        for (id, address) in &tables.buffer_addresses {
+            if scene.owner(*id)? == realm {
+                buffer_addresses.insert(*id, *address);
+            }
+        }
         inputs.tables = PipelineTables {
             shaders,
             pipeline_layouts,
             render_passes,
+            buffer_addresses,
         };
         result.push((realm, inputs));
     }
@@ -106,6 +113,7 @@ pub struct PipelineTables {
     pub shaders: std::collections::BTreeMap<ObjectId, vk::ShaderModule>,
     pub pipeline_layouts: std::collections::BTreeMap<ObjectId, vk::PipelineLayout>,
     pub render_passes: std::collections::BTreeMap<ObjectId, vk::RenderPass>,
+    pub buffer_addresses: std::collections::BTreeMap<ObjectId, vk::DeviceAddress>,
 }
 
 fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
@@ -159,14 +167,31 @@ impl PipelineInputs {
             let mut stream = capture.command_stream(*recording)?;
             while let Some(command) = stream.next_command() {
                 let command = command?;
-                if let Command::BindPipeline { pipeline, .. } = &*command {
-                    bound.insert(*pipeline);
+                match &*command {
+                    Command::BindPipeline { pipeline, .. }
+                    | Command::BindPipelineShaderGroup { pipeline, .. } => {
+                        bound.insert(*pipeline);
+                    }
+                    _ => {}
                 }
             }
         }
         for entry in capture.objects.iter() {
             if let Object::IndirectExecutionSet(set) = &entry.object {
                 bound.extend(set.pipelines.iter().copied().filter(|id| !id.is_none()));
+            }
+        }
+        let compute_dgc = capture.objects.iter().any(|entry| {
+            matches!(
+                &entry.object,
+                Object::IndirectCommandsLayoutNv(layout) if layout.bind_point == 1
+            )
+        });
+        if compute_dgc {
+            for entry in capture.objects.iter() {
+                if matches!(&entry.object, Object::ComputePipeline(_)) {
+                    bound.insert(entry.id);
+                }
             }
         }
         include_libraries(capture, &mut bound);
@@ -207,6 +232,11 @@ impl PipelineInputs {
                     .render_passes
                     .iter()
                     .map(|(id, handle)| (*id, *handle))
+                    .collect(),
+                buffer_addresses: scene
+                    .buffer_addresses
+                    .iter()
+                    .map(|(id, address)| (*id, *address))
                     .collect(),
             },
             graphics,
@@ -751,6 +781,11 @@ impl Scene {
                 .iter()
                 .map(|(id, handle)| (*id, *handle))
                 .collect(),
+            buffer_addresses: self
+                .buffer_addresses
+                .iter()
+                .map(|(id, address)| (*id, *address))
+                .collect(),
         }
     }
 
@@ -877,6 +912,55 @@ pub(crate) fn compile_graphics(
             Ok(info)
         })
         .collect::<Result<_, Error>>()?;
+    let mut group_entry_points: Vec<Vec<CString>> =
+        Vec::with_capacity(pipeline.shader_groups.len());
+    let mut group_specializations: Vec<Vec<SpecializationBuild>> =
+        Vec::with_capacity(pipeline.shader_groups.len());
+    for group in &pipeline.shader_groups {
+        group_entry_points.push(
+            group
+                .iter()
+                .map(|stage| c_string(&stage.entry_point))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        group_specializations.push(group.iter().map(SpecializationBuild::from).collect());
+    }
+    let group_specialization_infos: Vec<Vec<Option<vk::SpecializationInfo<'_>>>> =
+        group_specializations
+            .iter()
+            .map(|group| group.iter().map(SpecializationBuild::info).collect())
+            .collect();
+    let mut group_stages: Vec<Vec<vk::PipelineShaderStageCreateInfo>> =
+        Vec::with_capacity(pipeline.shader_groups.len());
+    for (index, group) in pipeline.shader_groups.iter().enumerate() {
+        let entries = &group_entry_points[index];
+        let specializations = &group_specialization_infos[index];
+        let stages = group
+            .iter()
+            .zip(entries.iter())
+            .zip(specializations.iter())
+            .map(|((stage, entry), specialization)| {
+                let module = tables
+                    .shaders
+                    .get(&stage.module)
+                    .copied()
+                    .ok_or(Error::MissingObject(stage.module.raw()))?;
+                let mut info = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(raw_stage_flags(stage.stage))
+                    .module(module)
+                    .name(entry.as_c_str());
+                if let Some(specialization) = specialization.as_ref() {
+                    info = info.specialization_info(specialization);
+                }
+                Ok(info)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        group_stages.push(stages);
+    }
+    let shader_group_infos: Vec<vk::GraphicsShaderGroupCreateInfoNV> = group_stages
+        .iter()
+        .map(|stages| vk::GraphicsShaderGroupCreateInfoNV::default().stages(stages))
+        .collect();
     let bindings: Vec<vk::VertexInputBindingDescription> = pipeline
         .vertex_bindings
         .iter()
@@ -1513,6 +1597,13 @@ pub(crate) fn compile_graphics(
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
+    let mut shader_groups = (!shader_group_infos.is_empty()).then(|| {
+        vk::GraphicsPipelineShaderGroupsCreateInfoNV::default().groups(&shader_group_infos)
+    });
+    if let Some(groups) = shader_groups.as_mut() {
+        groups.p_next = info.p_next;
+        info.p_next = (groups as *const vk::GraphicsPipelineShaderGroupsCreateInfoNV<'_>).cast();
+    }
     let pipelines = unsafe {
         target.device.create_graphics_pipelines(
             target.pipeline_cache,
@@ -1681,6 +1772,27 @@ fn compile_compute(
     if pipeline.flags2 != 0 {
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
+    }
+    let mut indirect_info = pipeline
+        .indirect
+        .map(
+            |indirect| -> Result<vk::ComputePipelineIndirectBufferInfoNV<'_>, Error> {
+                let address = tables
+                    .buffer_addresses
+                    .get(&indirect.buffer)
+                    .copied()
+                    .ok_or(Error::MissingBufferAddress(indirect.buffer))?
+                    .checked_add(indirect.offset)
+                    .ok_or(Error::MissingBufferAddress(indirect.buffer))?;
+                Ok(vk::ComputePipelineIndirectBufferInfoNV::default()
+                    .device_address(address)
+                    .size(indirect.size))
+            },
+        )
+        .transpose()?;
+    if let Some(indirect_info) = indirect_info.as_mut() {
+        indirect_info.p_next = info.p_next;
+        info.p_next = (indirect_info as *const vk::ComputePipelineIndirectBufferInfoNV<'_>).cast();
     }
     let pipelines = unsafe {
         target.device.create_compute_pipelines(

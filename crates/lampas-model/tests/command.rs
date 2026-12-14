@@ -2,8 +2,9 @@ use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 use lampas_model::vulkan::command::tag;
 use lampas_model::vulkan::{
-    BufferSlice, BuildRange, BuildRanges, Command, ExtGeneratedCommandsInfo, GeneratedCommandsInfo,
-    Indirect2Dispatch, IndirectBuild, SbtRegion, SubresourceLayers, SubresourceRange,
+    BufferSlice, BuildRange, BuildRanges, Command, ComputePipeline, ExtGeneratedCommandsInfo,
+    GeneratedCommandsInfo, Indirect2Dispatch, IndirectBuild, Object, PipelineIndirectBuffer,
+    PipelineStage, SbtRegion, Specialization, SubresourceLayers, SubresourceRange,
 };
 
 fn sample_range() -> SubresourceRange {
@@ -393,6 +394,76 @@ fn write_buffer_marker2_round_trips_every_operand() {
         }
         command => panic!("unexpected command {command:?}"),
     }
+}
+
+#[test]
+fn update_pipeline_indirect_buffer_round_trips() {
+    let mut writer = Writer::new();
+    writer.u8(tag::UPDATE_PIPELINE_INDIRECT_BUFFER);
+    writer.u32(7);
+    let bytes = writer.finish();
+    let command = Command::decode(&mut Reader::new(&bytes)).unwrap();
+    assert!(matches!(
+        command,
+        Command::UpdatePipelineIndirectBuffer { pipeline } if pipeline == ObjectId::from_raw(7)
+    ));
+    assert_eq!(command.to_string(), "UpdatePipelineIndirectBuffer(#7)");
+}
+
+#[test]
+fn bind_pipeline_shader_group_round_trips() {
+    let mut writer = Writer::new();
+    writer.u8(tag::BIND_PIPELINE_SHADER_GROUP);
+    writer.u32(0);
+    writer.u32(9);
+    writer.u32(2);
+    let bytes = writer.finish();
+    let command = Command::decode(&mut Reader::new(&bytes)).unwrap();
+    assert!(matches!(
+        command,
+        Command::BindPipelineShaderGroup {
+            bind_point: 0,
+            pipeline,
+            group: 2,
+        } if pipeline == ObjectId::from_raw(9)
+    ));
+    assert_eq!(command.to_string(), "BindPipelineShaderGroup(0, #9, 2)");
+}
+
+#[test]
+fn compute_pipeline_indirect_buffer_round_trips() {
+    let pipeline = ComputePipeline {
+        layout: ObjectId::from_raw(3),
+        stage: PipelineStage {
+            stage: 0x20,
+            module: ObjectId::from_raw(4),
+            entry_point: "main".to_owned(),
+            specialization: Specialization::default(),
+        },
+        flags: 1,
+        flags2: 2,
+        indirect: Some(PipelineIndirectBuffer {
+            buffer: ObjectId::from_raw(5),
+            offset: 64,
+            size: 128,
+        }),
+    };
+    let object = Object::ComputePipeline(pipeline);
+    let mut writer = Writer::new();
+    object.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let decoded = Object::decode(&mut Reader::new(&bytes)).unwrap();
+    let Object::ComputePipeline(decoded) = decoded else {
+        panic!("compute pipeline must decode as a compute pipeline");
+    };
+    assert_eq!(
+        decoded.indirect,
+        Some(PipelineIndirectBuffer {
+            buffer: ObjectId::from_raw(5),
+            offset: 64,
+            size: 128,
+        })
+    );
 }
 
 #[test]

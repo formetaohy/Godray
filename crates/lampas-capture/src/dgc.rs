@@ -39,7 +39,7 @@ fn object_id(kind: ObjectKind, handle: u64) -> ObjectId {
     state::object_id_of(kind, handle as usize)
 }
 
-fn pipeline_id(handle: u64) -> ObjectId {
+pub(crate) fn pipeline_id(handle: u64) -> ObjectId {
     for kind in [
         ObjectKind::GraphicsPipeline,
         ObjectKind::ComputePipeline,
@@ -563,13 +563,7 @@ pub fn nv_layout_create_info(info: &IndirectCommandsLayoutCreateInfoNv) -> Optio
         ));
         return None;
     }
-    if info.pipeline_bind_point == 1 {
-        state::blocker_now(
-            "vkCreateIndirectCommandsLayoutNV created a compute layout, whose indirect pipeline metadata replay cannot rebuild"
-                .to_owned(),
-        );
-        return None;
-    }
+
     if info.p_tokens.is_null() && info.token_count != 0 {
         state::blocker_now(
             "vkCreateIndirectCommandsLayoutNV omitted its token list, so the layout cannot be replayed"
@@ -676,28 +670,17 @@ pub fn nv_layout_create_info(info: &IndirectCommandsLayoutCreateInfoNv) -> Optio
             }
         };
         match kind {
-            TOKEN_NV_SHADER_GROUP => {
-                state::blocker_now(
-                    "an indirect commands layout used the shader group token, whose pipeline shader groups lampas does not model"
-                        .to_owned(),
-                );
-                return None;
-            }
-            TOKEN_NV_PIPELINE | TOKEN_NV_DISPATCH => {
-                state::blocker_now(
-                    "an indirect commands layout used a compute pipeline token, whose indirect pipeline metadata replay cannot rebuild"
-                        .to_owned(),
-                );
-                return None;
-            }
-            TOKEN_NV_STATE_FLAGS
+            TOKEN_NV_SHADER_GROUP
+            | TOKEN_NV_STATE_FLAGS
             | TOKEN_NV_INDEX_BUFFER
             | TOKEN_NV_VERTEX_BUFFER
             | TOKEN_NV_PUSH_CONSTANT
             | TOKEN_NV_DRAW_INDEXED
             | TOKEN_NV_DRAW
             | TOKEN_NV_DRAW_TASKS
-            | TOKEN_NV_DRAW_MESH_TASKS => {}
+            | TOKEN_NV_DRAW_MESH_TASKS
+            | TOKEN_NV_PIPELINE
+            | TOKEN_NV_DISPATCH => {}
             other => {
                 state::blocker_now(format!(
                     "an indirect commands layout used token type {other}, which lampas does not model"
@@ -743,9 +726,10 @@ pub fn nv_generated_commands_info(
         );
         return None;
     }
-    if info.pipeline_bind_point != 0 {
+
+    if is_preprocessed && info.pipeline_bind_point == 1 {
         state::blocker_now(
-            "vkCmdExecuteGeneratedCommandsNV executed a compute layout, whose indirect pipeline metadata replay cannot rebuild"
+            "vkCmdExecuteGeneratedCommandsNV executed preprocessed compute sequences, whose preprocessing output holds captured pipeline metadata that replay cannot rebuild"
                 .to_owned(),
         );
         return None;

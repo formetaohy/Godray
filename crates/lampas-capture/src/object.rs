@@ -1615,20 +1615,6 @@ pub unsafe extern "system" fn create_graphics_pipelines(
         if pipeline.is_null() {
             continue;
         }
-        if unsafe {
-            crate::ffi::chain_find::<std::ffi::c_void>(
-                info.p_next,
-                lampas_model::vulkan::indirect::STRUCTURE_TYPE_GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV,
-            )
-        }
-        .is_some()
-        {
-            state::blocker_now(
-                "vkCreateGraphicsPipelines carried VkGraphicsPipelineShaderGroupsCreateInfoNV, whose shader groups lampas does not model"
-                    .to_owned(),
-            );
-            continue;
-        }
         let object = Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(info)));
         state::register_object_shared(
             device,

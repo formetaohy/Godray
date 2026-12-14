@@ -3558,6 +3558,52 @@ pub unsafe extern "system" fn execute_generated_commands_nv(
     );
 }
 
+pub unsafe extern "system" fn update_pipeline_indirect_buffer_nv(
+    command_buffer: vk::CommandBuffer,
+    bind_point: vk::PipelineBindPoint,
+    pipeline: vk::Pipeline,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_update_pipeline_indirect_buffer_nv,
+                "vkCmdUpdatePipelineIndirectBufferNV",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, bind_point, pipeline) };
+            if bind_point != vk::PipelineBindPoint::COMPUTE {
+                state::blocker_now(format!(
+                    "vkCmdUpdatePipelineIndirectBufferNV was recorded for bind point {}, which lampas does not model",
+                    bind_point.as_raw()
+                ));
+                return;
+            }
+            let pipeline = crate::dgc::pipeline_id(pipeline.as_raw());
+            if pipeline.is_none() {
+                state::blocker_now(
+                    "vkCmdUpdatePipelineIndirectBufferNV updated a pipeline the capture never created"
+                        .to_owned(),
+                );
+                return;
+            }
+            crate::emit::emit_command(entry, |state, writer| {
+                writer.u8(lampas_model::vulkan::command::tag::UPDATE_PIPELINE_INDIRECT_BUFFER);
+                lampas_model::vulkan::command::put_object(writer, pipeline);
+                state.use_resource(pipeline);
+            });
+        },
+        || {
+            if let Some(next) = state::command_buffer_next(command_buffer)
+                && let Some(call) = next.cmd_update_pipeline_indirect_buffer_nv
+            {
+                unsafe { call(command_buffer, bind_point, pipeline) };
+            }
+        },
+    );
+}
+
 pub unsafe extern "system" fn trace_rays_nv(
     command_buffer: vk::CommandBuffer,
     raygen: vk::Buffer,
@@ -3733,7 +3779,7 @@ pub unsafe extern "system" fn bind_pipeline_shader_group_nv(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(bind) = state::next_function(
                 next.cmd_bind_pipeline_shader_group_nv,
                 "vkCmdBindPipelineShaderGroupNV",
@@ -3744,10 +3790,21 @@ pub unsafe extern "system" fn bind_pipeline_shader_group_nv(
             if !state::tables().capturing() {
                 return;
             }
-            state::blocker_now(
-        "vkCmdBindPipelineShaderGroupNV binds shader groups through the NVIDIA extension, which lampas does not model"
-            .to_owned(),
-    );
+            let pipeline = crate::dgc::pipeline_id(pipeline.as_raw());
+            if pipeline.is_none() {
+                state::blocker_now(
+                    "vkCmdBindPipelineShaderGroupNV bound a pipeline the capture never created"
+                        .to_owned(),
+                );
+                return;
+            }
+            crate::emit::emit_command(entry, |state, writer| {
+                writer.u8(lampas_model::vulkan::command::tag::BIND_PIPELINE_SHADER_GROUP);
+                writer.u32(bind_point.as_raw() as u32);
+                lampas_model::vulkan::command::put_object(writer, pipeline);
+                writer.u32(group);
+                state.use_resource(pipeline);
+            });
         },
         || {},
     );

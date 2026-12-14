@@ -64,6 +64,13 @@ struct AddressSpace {
 impl AddressSpace {
     fn of(capture: &Capture, scene: &Scene) -> Self {
         let mut space = Self::default();
+        for entry in capture.objects.iter() {
+            if matches!(&entry.object, Object::Buffer(_))
+                && let Some(device) = entry.device
+            {
+                space.devices.insert(entry.id, device as usize);
+            }
+        }
         for (buffer, address) in &capture.buffer_addresses {
             let Some(entry) = capture.objects.get(*buffer) else {
                 continue;
@@ -772,13 +779,14 @@ fn dgc_positions(
                     .iter()
                     .filter(|token| token.stream as usize == index)
                 {
-                    if !matches!(
-                        token.kind,
+                    let kind = match token.kind {
                         lampas_model::vulkan::indirect::TOKEN_NV_INDEX_BUFFER
-                            | lampas_model::vulkan::indirect::TOKEN_NV_VERTEX_BUFFER
-                    ) {
-                        continue;
-                    }
+                        | lampas_model::vulkan::indirect::TOKEN_NV_VERTEX_BUFFER => {
+                            PatchKind::Address
+                        }
+                        lampas_model::vulkan::indirect::TOKEN_NV_PIPELINE => PatchKind::Address,
+                        _ => continue,
+                    };
                     for sequence in 0..u64::from(info.sequences_count) {
                         let offset = sequence
                             .checked_mul(stride)
@@ -795,10 +803,7 @@ fn dgc_positions(
                                 stream.buffer.raw()
                             )));
                         }
-                        entries.push(PatchPosition {
-                            offset,
-                            kind: PatchKind::Address,
-                        });
+                        entries.push(PatchPosition { offset, kind });
                     }
                 }
             }

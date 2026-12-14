@@ -258,6 +258,8 @@ pub mod tag {
     pub const COPY_MEMORY_TO_ACCELERATION_STRUCTURE: u8 = 85;
     pub const EXECUTE_GENERATED_COMMANDS: u8 = 86;
     pub const WRITE_BUFFER_MARKER2: u8 = 87;
+    pub const UPDATE_PIPELINE_INDIRECT_BUFFER: u8 = 88;
+    pub const BIND_PIPELINE_SHADER_GROUP: u8 = 89;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -558,6 +560,11 @@ pub enum Command {
     BindPipeline {
         bind_point: u32,
         pipeline: ObjectId,
+    },
+    BindPipelineShaderGroup {
+        bind_point: u32,
+        pipeline: ObjectId,
+        group: u32,
     },
     BindDescriptorSets {
         bind_point: u32,
@@ -934,6 +941,9 @@ pub enum Command {
     },
     SetRayTracingPipelineStackSize {
         size: u32,
+    },
+    UpdatePipelineIndirectBuffer {
+        pipeline: ObjectId,
     },
     WriteAccelerationStructuresProperties {
         structures: Vec<ObjectId>,
@@ -2146,6 +2156,8 @@ impl Command {
             | Self::WriteBufferMarker2 { .. }
             | Self::SetDeviceMask { .. }
             | Self::SetRayTracingPipelineStackSize { .. }
+            | Self::UpdatePipelineIndirectBuffer { .. }
+            | Self::BindPipelineShaderGroup { .. }
             | Self::FillMemory { .. }
             | Self::CopyQueryPoolResultsMemory { .. }
             | Self::WriteMemoryMarker { .. }
@@ -2211,6 +2223,7 @@ impl Command {
                 | Self::CopyAccelerationStructureToMemory { .. }
                 | Self::CopyMemoryToAccelerationStructure { .. }
                 | Self::ExecuteGeneratedCommands { .. }
+                | Self::UpdatePipelineIndirectBuffer { .. }
         )
     }
 
@@ -2700,6 +2713,14 @@ impl Command {
             tag::BIND_SHADERS => Self::BindShaders {
                 stages: get_vec(reader, |reader| Ok(reader.u32()?))?,
                 shaders: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            },
+            tag::UPDATE_PIPELINE_INDIRECT_BUFFER => Self::UpdatePipelineIndirectBuffer {
+                pipeline: ObjectId::from_raw(reader.u32()?),
+            },
+            tag::BIND_PIPELINE_SHADER_GROUP => Self::BindPipelineShaderGroup {
+                bind_point: reader.u32()?,
+                pipeline: ObjectId::from_raw(reader.u32()?),
+                group: reader.u32()?,
             },
             tag::SET_RAY_TRACING_PIPELINE_STACK_SIZE => Self::SetRayTracingPipelineStackSize {
                 size: reader.u32()?,
@@ -3431,6 +3452,19 @@ impl std::fmt::Display for Command {
             ),
             Self::SetRayTracingPipelineStackSize { size } => {
                 write!(formatter, "SetRayTracingPipelineStackSize({size})")
+            }
+            Self::UpdatePipelineIndirectBuffer { pipeline } => {
+                write!(formatter, "UpdatePipelineIndirectBuffer(#{pipeline})")
+            }
+            Self::BindPipelineShaderGroup {
+                bind_point,
+                pipeline,
+                group,
+            } => {
+                write!(
+                    formatter,
+                    "BindPipelineShaderGroup({bind_point}, #{pipeline}, {group})"
+                )
             }
             Self::WriteAccelerationStructuresProperties {
                 structures,

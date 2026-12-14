@@ -402,16 +402,6 @@ forwarded_command!(
     [command_buffer: vk::CommandBuffer]
 );
 forwarded_command!(
-    cmd_update_pipeline_indirect_buffer_nv,
-    "vkCmdUpdatePipelineIndirectBufferNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        pipeline_bind_point: vk::PipelineBindPoint,
-        pipeline: vk::Pipeline
-    ]
-);
-forwarded_command!(
     cmd_write_micromaps_properties_ext,
     "vkCmdWriteMicromapsPropertiesEXT",
     (),
@@ -487,9 +477,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
             entry(cmd_set_performance_stream_marker_intel as *const ())
         }
         "vkCmdSubpassShadingHUAWEI" => entry(cmd_subpass_shading_huawei as *const ()),
-        "vkCmdUpdatePipelineIndirectBufferNV" => {
-            entry(cmd_update_pipeline_indirect_buffer_nv as *const ())
-        }
         "vkCmdWriteMicromapsPropertiesEXT" => {
             entry(cmd_write_micromaps_properties_ext as *const ())
         }
@@ -678,13 +665,12 @@ mod tests {
         "vkCmdSetPerformanceOverrideINTEL",
         "vkCmdSetPerformanceStreamMarkerINTEL",
         "vkCmdSubpassShadingHUAWEI",
-        "vkCmdUpdatePipelineIndirectBufferNV",
         "vkCmdWriteMicromapsPropertiesEXT",
     ];
 
     #[test]
     fn trap_returns_forwarders_for_every_typed_command() {
-        assert_eq!(TYPED.len(), 42);
+        assert_eq!(TYPED.len(), 41);
         for name in TYPED {
             assert!(trap(name.as_bytes()).is_some(), "{name}");
         }

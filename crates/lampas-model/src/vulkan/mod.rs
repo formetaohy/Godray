@@ -55,12 +55,12 @@ pub use object::{
     FramebufferAttachmentImage, GraphicsPipeline, Image, ImageView, Memory, MemoryBinding,
     Micromap, Object, PipelineCoarseSampleOrder, PipelineCoverage, PipelineCoverageToColor,
     PipelineDepthClampControl, PipelineDiscardRectangles, PipelineFragmentShadingRateEnum,
-    PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage, PipelineStage,
-    PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
-    SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
-    Specialization, SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute,
-    VertexBinding, pipeline_state,
+    PipelineIndirectBuffer, PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage,
+    PipelineStage, PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange,
+    RayTracingPipeline, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShaderObject,
+    ShadingRateReference, Specialization, SpecializationConstant, SubpassDependency, Swapchain,
+    VertexAttribute, VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,

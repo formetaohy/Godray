@@ -1331,6 +1331,7 @@ const fn mutates_state(command: &Command) -> bool {
     matches!(
         command,
         Command::BindPipeline { .. }
+            | Command::BindPipelineShaderGroup { .. }
             | Command::BindDescriptorSets { .. }
             | Command::SetDescriptorBufferOffsets { .. }
             | Command::BindDescriptorBufferEmbeddedSamplers { .. }
@@ -2752,6 +2753,23 @@ impl<'a> Walker<'a> {
                 self.close(EventKind::Pass);
                 self.clear_pass();
             }
+            Command::BindPipelineShaderGroup {
+                bind_point,
+                pipeline,
+                group,
+            } => {
+                match *bind_point {
+                    GRAPHICS_BIND_POINT => self.state.pipeline = Some(*pipeline),
+                    COMPUTE_BIND_POINT => self.state.compute_pipeline = Some(*pipeline),
+                    RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
+                    _ => {}
+                }
+                self.push_leaf_with(
+                    EventKind::Bind,
+                    format!("BindPipelineShaderGroup(#{pipeline}, {group})"),
+                    Vec::new(),
+                );
+            }
             Command::BindPipeline {
                 bind_point,
                 pipeline,
@@ -3815,6 +3833,39 @@ impl<'a> Walker<'a> {
                 self.push_leaf_with(EventKind::Query, label, merge_edges(edges));
             }
             Command::SetRayTracingPipelineStackSize { .. } => {}
+            Command::UpdatePipelineIndirectBuffer { pipeline } => {
+                let indirect = match self
+                    .capture
+                    .objects
+                    .get(*pipeline)
+                    .map(|entry| &entry.object)
+                {
+                    Some(lampas_model::vulkan::Object::ComputePipeline(pipeline)) => {
+                        pipeline.indirect
+                    }
+                    _ => None,
+                };
+                let edges = match indirect {
+                    Some(indirect) if !indirect.buffer.is_none() => vec![
+                        ResourceEdge::write_span(
+                            indirect.buffer,
+                            buffer_span(
+                                self.capture,
+                                indirect.buffer,
+                                indirect.offset,
+                                Some(indirect.size),
+                            )?,
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
+                    _ => Vec::new(),
+                };
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("UpdatePipelineIndirectBuffer(#{pipeline})"),
+                    edges,
+                );
+            }
             Command::WriteAccelerationStructuresProperties {
                 structures,
                 query_type,

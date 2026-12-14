@@ -107,6 +107,8 @@ pub struct OptionalCommands {
     pub cmd_copy_micromap_to_memory: Option<vk::PFN_vkCmdCopyMicromapToMemoryEXT>,
     pub cmd_copy_memory_to_micromap: Option<vk::PFN_vkCmdCopyMemoryToMicromapEXT>,
     pub cmd_write_micromaps_properties: Option<vk::PFN_vkCmdWriteMicromapsPropertiesEXT>,
+    pub cmd_update_pipeline_indirect_buffer_nv: Option<vk::PFN_vkCmdUpdatePipelineIndirectBufferNV>,
+    pub cmd_bind_pipeline_shader_group_nv: Option<vk::PFN_vkCmdBindPipelineShaderGroupNV>,
     pub build_micromaps: Option<vk::PFN_vkBuildMicromapsEXT>,
     pub get_micromap_build_sizes: Option<vk::PFN_vkGetMicromapBuildSizesEXT>,
 }

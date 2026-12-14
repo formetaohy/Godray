@@ -1839,6 +1839,7 @@ pub struct DeviceNext {
     pub cmd_execute_generated_commands_ext: Option<crate::dgc::FnCmdExecute>,
     pub cmd_preprocess_generated_commands_nv: Option<crate::dgc::FnCmdPreprocessNv>,
     pub cmd_execute_generated_commands_nv: Option<crate::dgc::FnCmdExecuteNv>,
+    pub cmd_update_pipeline_indirect_buffer_nv: Option<vk::PFN_vkCmdUpdatePipelineIndirectBufferNV>,
     pub create_indirect_commands_layout_ext: Option<crate::dgc::FnCreateLayout>,
     pub destroy_indirect_commands_layout_ext: Option<crate::dgc::FnDestroyLayout>,
     pub create_indirect_commands_layout_nv: Option<crate::dgc::FnCreateLayoutNv>,
@@ -2457,6 +2458,9 @@ impl DeviceNext {
                 ),
                 cmd_preprocess_generated_commands_nv: load_optional!(
                     c"vkCmdPreprocessGeneratedCommandsNV"
+                ),
+                cmd_update_pipeline_indirect_buffer_nv: load_optional!(
+                    c"vkCmdUpdatePipelineIndirectBufferNV"
                 ),
                 cmd_execute_generated_commands_nv: load_optional!(
                     c"vkCmdExecuteGeneratedCommandsNV"

@@ -641,6 +641,8 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_copy_micromap_to_memory: None,
         cmd_copy_memory_to_micromap: None,
         cmd_write_micromaps_properties: None,
+        cmd_update_pipeline_indirect_buffer_nv: None,
+        cmd_bind_pipeline_shader_group_nv: None,
         build_micromaps: None,
         get_micromap_build_sizes: None,
     };
@@ -868,6 +870,12 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     optional.cmd_write_micromaps_properties =
         command_pointer(instance, handle, c"vkCmdWriteMicromapsPropertiesEXT")
             .or_else(|| command_pointer(instance, handle, c"vkCmdWriteMicromapsPropertiesKHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_update_pipeline_indirect_buffer_nv =
+        command_pointer(instance, handle, c"vkCmdUpdatePipelineIndirectBufferNV")
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_bind_pipeline_shader_group_nv =
+        command_pointer(instance, handle, c"vkCmdBindPipelineShaderGroupNV")
             .map(|pointer| unsafe { std::mem::transmute(pointer) });
     optional.build_micromaps = command_pointer(instance, handle, c"vkBuildMicromapsEXT")
         .or_else(|| command_pointer(instance, handle, c"vkBuildMicromapsKHR"))

@@ -420,6 +420,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdExecuteGeneratedCommandsEXT" => {
             entry(crate::command::execute_generated_commands_ext as *const ())
         }
+        b"vkCmdUpdatePipelineIndirectBufferNV" => {
+            entry(crate::command::update_pipeline_indirect_buffer_nv as *const ())
+        }
         b"vkCmdPreprocessGeneratedCommandsNV" => {
             entry(crate::command::preprocess_generated_commands_nv as *const ())
         }

@@ -118,6 +118,16 @@ impl FrameScan {
                         .or_default()
                         .push(position);
                 }
+                if let Command::UpdatePipelineIndirectBuffer { pipeline } = &*command
+                    && let Some(Object::ComputePipeline(model)) =
+                        capture.objects.get(*pipeline).map(|entry| &entry.object)
+                    && let Some(indirect) = model.indirect
+                {
+                    scan.write_positions
+                        .entry(indirect.buffer)
+                        .or_default()
+                        .push(position);
+                }
             }
             scan.events.insert(recording, events);
         }
@@ -177,13 +187,12 @@ impl FrameScan {
 fn needs_scan(capture: &Capture) -> bool {
     !capture.acceleration_builds.is_empty()
         || !capture.micromap_builds.is_empty()
-        || capture.objects.iter().any(|entry| {
-            matches!(
-                &entry.object,
-                Object::AccelerationStructure(_)
-                    | Object::RayTracingPipeline(_)
-                    | Object::Micromap(_)
-            )
+        || capture.objects.iter().any(|entry| match &entry.object {
+            Object::AccelerationStructure(_)
+            | Object::RayTracingPipeline(_)
+            | Object::Micromap(_) => true,
+            Object::ComputePipeline(pipeline) => pipeline.indirect.is_some(),
+            _ => false,
         })
 }
 
