@@ -564,7 +564,14 @@ pub(crate) unsafe fn host_ranges_captured(count: u32, ranges: *const std::ffi::c
         else {
             return false;
         };
-        state::memory_has_buffer_owner(memory)
+        let owners = state::memory_buffer_owners(memory);
+        if owners.is_empty() {
+            return false;
+        }
+        for owner in owners {
+            state::reference_resource(owner);
+        }
+        true
     })
 }
 

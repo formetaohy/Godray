@@ -1279,8 +1279,12 @@ unsafe fn capture_resource_descriptors(
         else {
             return false;
         };
-        if !state::memory_has_buffer_owner(memory) {
+        let owners = state::memory_buffer_owners(memory);
+        if owners.is_empty() {
             return false;
+        }
+        for owner in owners {
+            state::reference_resource(owner);
         }
         ranges.push(HostDescriptorRange {
             memory,

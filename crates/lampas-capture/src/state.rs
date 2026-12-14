@@ -2502,18 +2502,26 @@ pub fn record_host_descriptor(mut write: HostDescriptorWrite) {
     tables().push_meta_record(Record::HostDescriptor(write));
 }
 
-pub fn memory_has_buffer_owner(memory: ObjectId) -> bool {
+pub fn memory_buffer_owners(memory: ObjectId) -> Vec<ObjectId> {
     let owners = tables()
         .memory_owners_read()
         .get(&memory)
         .cloned()
         .unwrap_or_default();
-    owners.into_iter().any(|owner| {
-        matches!(
-            tables().resources_read().get(&owner.resource),
-            Some(ResourceEntry::Buffer { .. })
-        )
-    })
+    owners
+        .into_iter()
+        .filter_map(|owner| {
+            matches!(
+                tables().resources_read().get(&owner.resource),
+                Some(ResourceEntry::Buffer { .. })
+            )
+            .then_some(owner.resource)
+        })
+        .collect()
+}
+
+pub fn reference_resource(resource: ObjectId) {
+    tables().referenced.insert(resource);
 }
 
 fn allocation_size(memory: vk::DeviceMemory) -> Option<u64> {
