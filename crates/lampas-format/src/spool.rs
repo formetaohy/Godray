@@ -21,6 +21,7 @@ const COPY_BLOCK_BYTES: usize = 1 << 20;
 const PARALLEL_THRESHOLD_BYTES: usize = 4 << 20;
 const STREAM_BATCH_BYTES: usize = 64 << 20;
 const STREAM_FRAGMENT_BYTES: usize = MAX_FRAGMENT_BYTES;
+const DEDUP_KEY_BYTES: usize = 16;
 
 #[derive(Debug)]
 struct SpoolBudget {
@@ -166,6 +167,25 @@ pub struct Encoded {
     stored: u64,
     compressed: bool,
     dedup_key: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DedupBlock<'a> {
+    data: &'a [u8],
+    key: [u8; 16],
+}
+
+impl<'a> DedupBlock<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            key: xxhash_rust::xxh3::xxh3_128(data).to_le_bytes(),
+        }
+    }
+
+    pub fn key(self) -> [u8; 16] {
+        self.key
+    }
 }
 
 pub struct ChunkSpool {
@@ -333,6 +353,82 @@ impl ChunkSpool {
         for encoded in Self::encode(id, category, payload)? {
             self.append_encoded(encoded)?;
         }
+        Ok(())
+    }
+
+    pub fn push_dedup_block(
+        &mut self,
+        category: Category,
+        block: DedupBlock<'_>,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        let DedupBlock { data, key } = block;
+        let raw = DEDUP_KEY_BYTES.saturating_add(data.len());
+        if raw > MAX_FRAGMENT_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id: crate::chunk::ids::DEDUP_BLOCK,
+                size: raw as u64,
+            });
+        }
+        let raw_len = u32::try_from(raw).map_err(|_| Error::ChunkTooLarge {
+            id: crate::chunk::ids::DEDUP_BLOCK,
+            size: raw as u64,
+        })?;
+        let payload = if raw >= category.policy().threshold {
+            let mut payload = Vec::with_capacity(raw);
+            payload.extend_from_slice(&key);
+            payload.extend_from_slice(data);
+            policy::compress(category, &payload)?
+        } else {
+            None
+        };
+        let stored_len = match &payload {
+            Some(bytes) => u32::try_from(bytes.len()).map_err(|_| Error::ChunkTooLarge {
+                id: crate::chunk::ids::DEDUP_BLOCK,
+                size: bytes.len() as u64,
+            })?,
+            None => raw_len,
+        };
+        if u64::from(stored_len) > MAX_CHUNK_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id: crate::chunk::ids::DEDUP_BLOCK,
+                size: u64::from(stored_len),
+            });
+        }
+        let mut hasher = Xxh3::new();
+        hasher.update(&key);
+        hasher.update(data);
+        let header = chunk_header(
+            crate::chunk::ids::DEDUP_BLOCK,
+            category,
+            0,
+            false,
+            false,
+            raw_len,
+            hasher.digest(),
+            stored_len,
+            payload.is_some(),
+        );
+        let offset = self.len();
+        self.append(&header)?;
+        match &payload {
+            Some(bytes) => self.append(bytes)?,
+            None => {
+                self.append(&key)?;
+                self.append(data)?;
+            }
+        }
+        self.register_dedup(key, offset);
+        self.chunks = self
+            .chunks
+            .checked_add(1)
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        self.stats.account(
+            category,
+            u64::from(raw_len),
+            u64::from(stored_len),
+            payload.is_some(),
+        );
         Ok(())
     }
 
@@ -702,6 +798,31 @@ fn dedup_key_of(payload: &[u8]) -> Result<[u8; 16], Error> {
     Ok(key)
 }
 
+fn chunk_header(
+    id: ChunkId,
+    category: Category,
+    part: u16,
+    last: bool,
+    fragmented: bool,
+    raw_len: u32,
+    checksum: u64,
+    stored_len: u32,
+    compressed: bool,
+) -> [u8; CHUNK_HEADER_LEN] {
+    let flags = if compressed { FLAG_COMPRESSED } else { 0 }
+        | if fragmented { FLAG_FRAGMENT } else { 0 }
+        | (category.code() << CATEGORY_SHIFT);
+    let mut bytes = [0u8; CHUNK_HEADER_LEN];
+    bytes[0..4].copy_from_slice(&id.raw().to_le_bytes());
+    bytes[4] = flags;
+    bytes[5..7].copy_from_slice(&part.to_le_bytes());
+    bytes[7] = u8::from(last);
+    bytes[8..12].copy_from_slice(&stored_len.to_le_bytes());
+    bytes[12..16].copy_from_slice(&raw_len.to_le_bytes());
+    bytes[16..24].copy_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
 fn chunk_record(
     id: ChunkId,
     category: Category,
@@ -714,17 +835,10 @@ fn chunk_record(
     stored: &[u8],
     compressed: bool,
 ) -> Vec<u8> {
-    let flags = if compressed { FLAG_COMPRESSED } else { 0 }
-        | if fragmented { FLAG_FRAGMENT } else { 0 }
-        | (category.code() << CATEGORY_SHIFT);
     let mut bytes = Vec::with_capacity(CHUNK_HEADER_LEN + stored.len());
-    bytes.extend_from_slice(&id.raw().to_le_bytes());
-    bytes.push(flags);
-    bytes.extend_from_slice(&part.to_le_bytes());
-    bytes.push(u8::from(last));
-    bytes.extend_from_slice(&stored_len.to_le_bytes());
-    bytes.extend_from_slice(&raw_len.to_le_bytes());
-    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes.extend_from_slice(&chunk_header(
+        id, category, part, last, fragmented, raw_len, checksum, stored_len, compressed,
+    ));
     bytes.extend_from_slice(stored);
     bytes
 }

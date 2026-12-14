@@ -1181,19 +1181,14 @@ fn dedup_run(
 ) -> Result<(), lampas_format::Error> {
     let total = run.len();
     let mut window: Vec<u8> = Vec::new();
-    let mut payload = Vec::with_capacity(
-        lampas_model::vulkan::manifest::DEDUP_KEY_BYTES + crate::dedup::DEDUP_BLOCK_BYTES as usize,
-    );
     let mut position = 0u64;
     while position < total {
         let take = (total - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
         let bytes = run.read(position, take, &mut window);
-        let key = xxhash_rust::xxh3::xxh3_128(bytes).to_le_bytes();
+        let block = lampas_format::DedupBlock::new(bytes);
+        let key = block.key();
         if !crate::dedup::dedup_table().contains(&key) {
-            payload.clear();
-            payload.extend_from_slice(&key);
-            payload.extend_from_slice(bytes);
-            stream.push(ids::DEDUP_BLOCK, category, &payload)?;
+            stream.push_dedup_block(category, block)?;
             if crate::dedup::dedup_table().insert_if_new(&key) {
                 claimed.push(key);
             }
