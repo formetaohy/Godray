@@ -315,6 +315,7 @@ pub struct Buffer {
     pub flags: u32,
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
+    pub external_handle_types: u32,
     pub memory: MemoryBinding,
 }
 
@@ -332,6 +333,7 @@ impl Buffer {
             writer.u32(*value);
             Ok(())
         })?;
+        writer.u32(self.external_handle_types);
         self.memory.encode(writer);
         Ok(())
     }
@@ -343,6 +345,7 @@ impl Buffer {
             flags: reader.u32()?,
             sharing_mode: reader.u32()?,
             queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            external_handle_types: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
         })
     }
@@ -2908,11 +2911,107 @@ impl DedicatedMemory {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalHandleKind {
+    Win32,
+    Fd,
+}
+
+impl ExternalHandleKind {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Win32 => 0,
+            Self::Fd => 1,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Win32),
+            1 => Some(Self::Fd),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalHandle {
+    pub kind: ExternalHandleKind,
+    pub handle_type: u32,
+    pub value: u64,
+}
+
+impl ExternalHandle {
+    fn encode(self, writer: &mut Writer) {
+        writer.u8(self.kind.code());
+        writer.u32(self.handle_type);
+        writer.u64(self.value);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let code = reader.u8()?;
+        let kind = ExternalHandleKind::from_code(code).ok_or(Error::UnknownTag {
+            kind: "external handle kind",
+            value: u32::from(code),
+        })?;
+        Ok(Self {
+            kind,
+            handle_type: reader.u32()?,
+            value: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExternalMemory {
+    pub export_handle_types: u32,
+    pub import: Option<ExternalHandle>,
+    pub export: Option<ExternalHandle>,
+    pub origin: Option<ObjectId>,
+}
+
+impl ExternalMemory {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.export_handle_types);
+        match self.import {
+            Some(handle) => {
+                writer.bool(true);
+                handle.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match self.export {
+            Some(handle) => {
+                writer.bool(true);
+                handle.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        put_option_u32(writer, self.origin.map(|id| id.raw()));
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            export_handle_types: reader.u32()?,
+            import: match reader.bool()? {
+                true => Some(ExternalHandle::decode(reader)?),
+                false => None,
+            },
+            export: match reader.bool()? {
+                true => Some(ExternalHandle::decode(reader)?),
+                false => None,
+            },
+            origin: get_option_u32(reader)?.map(ObjectId::from_raw),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Memory {
     pub allocation_size: u64,
     pub memory_type_index: u32,
     pub dedicated: Option<DedicatedMemory>,
+    pub external: Option<ExternalMemory>,
 }
 
 impl Memory {
@@ -2923,6 +3022,13 @@ impl Memory {
             Some(dedicated) => dedicated.encode(writer),
             None => writer.u8(0),
         }
+        match &self.external {
+            Some(external) => {
+                writer.bool(true);
+                external.encode(writer);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -2931,6 +3037,10 @@ impl Memory {
             allocation_size: reader.u64()?,
             memory_type_index: reader.u32()?,
             dedicated: DedicatedMemory::decode(reader)?,
+            external: match reader.bool()? {
+                true => Some(ExternalMemory::decode(reader)?),
+                false => None,
+            },
         })
     }
 }
@@ -3152,5 +3262,69 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn memory_external_lineage_round_trips() {
+        let memory = Memory {
+            allocation_size: 4096,
+            memory_type_index: 3,
+            dedicated: Some(DedicatedMemory::Buffer(ObjectId::from_raw(9))),
+            external: Some(ExternalMemory {
+                export_handle_types: 0x1,
+                import: Some(ExternalHandle {
+                    kind: ExternalHandleKind::Win32,
+                    handle_type: 0x2,
+                    value: 0x1234,
+                }),
+                export: Some(ExternalHandle {
+                    kind: ExternalHandleKind::Fd,
+                    handle_type: 0x4,
+                    value: 7,
+                }),
+                origin: Some(ObjectId::from_raw(8)),
+            }),
+        };
+        let mut writer = Writer::new();
+        memory.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let decoded = Memory::decode(&mut Reader::new(&bytes)).unwrap();
+        let external = decoded.external.expect("external memory");
+        assert_eq!(external.export_handle_types, 0x1);
+        assert_eq!(
+            external.import,
+            Some(ExternalHandle {
+                kind: ExternalHandleKind::Win32,
+                handle_type: 0x2,
+                value: 0x1234,
+            })
+        );
+        assert_eq!(
+            external.export,
+            Some(ExternalHandle {
+                kind: ExternalHandleKind::Fd,
+                handle_type: 0x4,
+                value: 7,
+            })
+        );
+        assert_eq!(external.origin, Some(ObjectId::from_raw(8)));
+        assert_eq!(decoded.allocation_size, 4096);
+        assert_eq!(decoded.memory_type_index, 3);
+    }
+
+    #[test]
+    fn memory_without_external_survives_a_round_trip() {
+        let memory = Memory {
+            allocation_size: 16,
+            memory_type_index: 0,
+            dedicated: None,
+            external: None,
+        };
+        let mut writer = Writer::new();
+        memory.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let decoded = Memory::decode(&mut Reader::new(&bytes)).unwrap();
+        assert!(decoded.external.is_none());
+        assert_eq!(decoded.allocation_size, 16);
     }
 }

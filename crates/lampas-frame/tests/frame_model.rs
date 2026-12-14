@@ -51,6 +51,7 @@ fn capture() -> Capture {
             flags: 0,
             sharing_mode: 0,
             queue_families: Vec::new(),
+            external_handle_types: 0,
             memory: MemoryBinding::default(),
         }),
     );

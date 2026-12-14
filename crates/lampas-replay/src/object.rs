@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ash::vk;
 use ash::vk::Handle;
@@ -38,6 +38,51 @@ pub fn preserved_store(op: u32) -> u32 {
         STORE_OP_DONT_CARE | STORE_OP_NONE => STORE_OP_STORE,
         other => other,
     }
+}
+
+#[derive(Default)]
+pub struct ExternalPlan {
+    pub required: BTreeSet<ObjectId>,
+    pub anchors: BTreeMap<(u8, u64), ObjectId>,
+}
+
+pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
+    let mut exporters: BTreeMap<(u8, u64), ObjectId> = BTreeMap::new();
+    let mut members: BTreeMap<(u8, u64), BTreeSet<ObjectId>> = BTreeMap::new();
+    for entry in capture.objects.iter() {
+        let Object::Memory(memory) = &entry.object else {
+            continue;
+        };
+        let Some(external) = &memory.external else {
+            continue;
+        };
+        if let Some(export) = external.export {
+            let key = (export.kind.code(), export.value);
+            exporters.entry(key).or_insert(entry.id);
+            members.entry(key).or_default().insert(entry.id);
+        }
+        if let Some(import) = external.import {
+            members
+                .entry((import.kind.code(), import.value))
+                .or_default()
+                .insert(entry.id);
+        }
+    }
+    let mut plan = ExternalPlan::default();
+    for (key, group) in members {
+        if group.len() < 2 {
+            continue;
+        }
+        let anchor = exporters
+            .get(&key)
+            .copied()
+            .or_else(|| group.first().copied());
+        if let Some(anchor) = anchor {
+            plan.required.insert(anchor);
+            plan.anchors.insert(key, anchor);
+        }
+    }
+    plan
 }
 const PORTABLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
@@ -307,6 +352,11 @@ pub struct Scene {
     accelerations: Vec<ash::khr::acceleration_structure::Device>,
     ray_tracings: Vec<ash::khr::ray_tracing_pipeline::Device>,
     indirect_devices: Vec<crate::indirect::Device>,
+    external_apis: Vec<crate::external::Api>,
+    exported_memory: BTreeMap<(u8, u64), (ObjectId, crate::external::OwnedHandle)>,
+    external_plan: ExternalPlan,
+    external_fallback_warned: bool,
+    external_reconstructed_warned: bool,
     owners: HashMap<ObjectId, usize>,
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
@@ -387,6 +437,7 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
         let realm_count = federation.realms.len();
+        let external_plan = plan_external_memory(capture);
         let capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>> = capture
             .devices
             .iter()
@@ -418,6 +469,15 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.indirect)
                 .collect(),
+            external_apis: federation
+                .realms
+                .iter()
+                .map(|realm| crate::external::Api::load(federation.instance(), &realm.device))
+                .collect(),
+            exported_memory: BTreeMap::new(),
+            external_plan,
+            external_fallback_warned: false,
+            external_reconstructed_warned: false,
             owners: HashMap::new(),
             capture_devices,
             shader_object_destroys: federation
@@ -1815,7 +1875,7 @@ impl Scene {
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(buffer.sharing_mode as i32);
         let wide = buffer.usage & 0x8000_0000 != 0;
-        let usage2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+        let mut usage2 = vk::BufferUsageFlags2CreateInfoKHR::default()
             .usage(vk::BufferUsageFlags2KHR::from_raw(u64::from(buffer.usage)));
         let mut info = vk::BufferCreateInfo::default()
             .flags(vk::BufferCreateFlags::from_raw(buffer.flags))
@@ -1827,7 +1887,20 @@ impl Scene {
             })
             .sharing_mode(sharing)
             .queue_family_indices(&buffer.queue_families);
-        if wide {
+        let external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(
+            vk::ExternalMemoryHandleTypeFlags::from_raw(buffer.external_handle_types),
+        );
+        if buffer.external_handle_types != 0 {
+            if wide {
+                usage2.p_next = (&external as *const vk::ExternalMemoryBufferCreateInfo<'_>)
+                    .cast::<std::ffi::c_void>();
+                info.p_next = (&usage2 as *const vk::BufferUsageFlags2CreateInfoKHR<'_>)
+                    .cast::<std::ffi::c_void>();
+            } else {
+                info.p_next = (&external as *const vk::ExternalMemoryBufferCreateInfo<'_>)
+                    .cast::<std::ffi::c_void>();
+            }
+        } else if wide {
             info.p_next = (&usage2 as *const vk::BufferUsageFlags2CreateInfoKHR<'_>)
                 .cast::<std::ffi::c_void>();
         }
@@ -1881,20 +1954,146 @@ impl Scene {
         device_address: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
-        let (size, memory_type) = self.memory_allocation(context, id, memory, warnings)?;
-        let handle = match memory.dedicated {
+        let external = memory.external.as_ref();
+        let export_handle = external.and_then(|external| external.export);
+        let import_handle = external.and_then(|external| external.import);
+        let key = export_handle
+            .map(|handle| (handle.kind.code(), handle.value))
+            .or_else(|| import_handle.map(|handle| (handle.kind.code(), handle.value)));
+        let anchor = key.and_then(|key| self.external_plan.anchors.get(&key).copied());
+        let export_required = anchor == Some(id);
+        let allocation = if export_required {
+            let (handle_type, declared) = match (export_handle, import_handle) {
+                (Some(export), _) => (
+                    export.handle_type,
+                    external
+                        .map(|external| external.export_handle_types)
+                        .unwrap_or(0),
+                ),
+                (None, Some(import)) => (import.handle_type, import.handle_type),
+                (None, None) => {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "memory #{id} is the anchor of an external handle group but records neither an import nor an export"
+                    )));
+                }
+            };
+            if declared & handle_type == 0 {
+                return Err(Error::UnsupportedCapture(format!(
+                    "memory #{id} needs to export handle type {handle_type:#x}, which its allocation did not declare exportable"
+                )));
+            }
+            Some(crate::external::Allocation::Export {
+                handle_types: handle_type,
+            })
+        } else if let Some(import) = import_handle {
+            let found = key.and_then(|key| self.exported_memory.get(&key));
+            match found {
+                Some((source, replay)) => {
+                    if external
+                        .and_then(|external| external.origin)
+                        .is_some_and(|origin| origin != *source)
+                    {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "memory #{id} external handle lineage disagrees with the memory replay exported it from"
+                        )));
+                    }
+                    Some(crate::external::Allocation::Import {
+                        kind: import.kind,
+                        handle_type: import.handle_type,
+                        handle: replay.raw(),
+                    })
+                }
+                None => {
+                    if external.and_then(|external| external.origin).is_some() {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "memory #{id} names a captured exporter for its external handle, but replay has not recreated it"
+                        )));
+                    }
+                    if !self.external_fallback_warned {
+                        self.external_fallback_warned = true;
+                        warnings.push(format!(
+                            "memory #{id} was imported from an external handle the capture does not own; replay reconstructed its captured content in internal memory, so external-side writes during the frame cannot be reproduced"
+                        ));
+                    }
+                    None
+                }
+            }
+        } else {
+            if export_handle.is_some() && !self.external_fallback_warned {
+                self.external_fallback_warned = true;
+                warnings.push(format!(
+                    "memory #{id} was exported outside the capture; replay allocated internal memory, so an external consumer cannot observe the replayed frame"
+                ));
+            }
+            None
+        };
+        let (mut size, memory_type) =
+            self.memory_allocation(context, id, memory, allocation.is_some(), warnings)?;
+        if matches!(allocation, Some(crate::external::Allocation::Import { .. })) {
+            let source = anchor.ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "memory #{id} imports an external handle without a captured export to derive its allocation size"
+                ))
+            })?;
+            let source_size = self
+                .memories
+                .get(&source)
+                .ok_or(Error::MissingObject(source.raw()))?
+                .size;
+            if size > source_size {
+                return Err(Error::UnsupportedCapture(format!(
+                    "memory #{id} needs {size} bytes, but the external memory #{source} it imports was recreated with only {source_size} bytes"
+                )));
+            }
+            size = source_size;
+        }
+        let dedicated = match memory.dedicated {
             Some(lampas_model::vulkan::DedicatedMemory::Buffer(resource)) => {
                 let buffer = self.buffer(resource)?;
-                let dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-                context.allocate_memory(size, memory_type, Some(dedicated), device_address)?
+                Some(vk::MemoryDedicatedAllocateInfo::default().buffer(buffer))
             }
             Some(lampas_model::vulkan::DedicatedMemory::Image(resource)) => {
                 let image = self.image(resource)?;
-                let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                context.allocate_memory(size, memory_type, Some(dedicated), device_address)?
+                Some(vk::MemoryDedicatedAllocateInfo::default().image(image))
             }
-            None => context.allocate_memory(size, memory_type, None, device_address)?,
+            None => None,
         };
+        let realm = self.owner(id)?;
+        let handle = context.allocate_memory_with(
+            size,
+            memory_type,
+            dedicated,
+            device_address,
+            allocation,
+        )?;
+        if export_required {
+            if export_handle.is_none() && !self.external_fallback_warned {
+                self.external_fallback_warned = true;
+                warnings.push(format!(
+                    "memory #{id} was imported from an external handle the capture does not own; replay recreated sharing from its captured content, so external-side writes during the frame cannot be reproduced"
+                ));
+            }
+            let external_handle = export_handle
+                .or(import_handle)
+                .expect("an external anchor records an import or an export");
+            let owned = crate::external::export(
+                &self.external_apis[realm],
+                &context.device,
+                handle,
+                external_handle,
+            )?;
+            self.exported_memory.insert(
+                (external_handle.kind.code(), external_handle.value),
+                (id, owned),
+            );
+            if !self.external_reconstructed_warned {
+                self.external_reconstructed_warned = true;
+                warnings.push(
+                    "external memory sharing inside the capture was recreated with a replay-side exported handle"
+                        .to_owned(),
+                );
+            }
+        }
         if memory.dedicated.is_some() && memory.allocation_size == 0 {
             warnings.push(format!(
                 "memory #{id} recorded a dedicated allocation without a size"
@@ -1919,6 +2118,7 @@ impl Scene {
         context: &Context,
         id: ObjectId,
         memory: &lampas_model::vulkan::Memory,
+        external: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(u64, u32), Error> {
         let captured =
@@ -1939,8 +2139,14 @@ impl Scene {
         if bits == 0 {
             bits = captured.bits;
         }
-        let memory_type = context
-            .find_memory_type(bits, captured.required, captured.preferred)
+        let preferred = if external && context.has_memory_type(memory.memory_type_index) {
+            Some(memory.memory_type_index)
+        } else {
+            None
+        };
+        let memory_type = preferred
+            .filter(|index| bits & (1 << index) != 0)
+            .or_else(|| context.find_memory_type(bits, captured.required, captured.preferred))
             .or_else(|| {
                 context.find_memory_type(
                     bits,

@@ -1924,6 +1924,7 @@ impl Layer {
         self.indirect2_declared.clear();
         self.indirect_blocked.clear();
         crate::state::reset_external_semaphores();
+        crate::state::reset_external_memory_handles();
     }
 }
 

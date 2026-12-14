@@ -272,6 +272,14 @@ pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
 }
 
 pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
+    let external_handle_types = unsafe {
+        crate::ffi::chain_find::<vk::ExternalMemoryBufferCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|external| unsafe { (*external).handle_types.as_raw() })
+    .unwrap_or(0);
     Buffer {
         size: info.size,
         usage: info.usage.as_raw(),
@@ -282,6 +290,7 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
             info.p_queue_family_indices,
             info.queue_family_index_count,
         ),
+        external_handle_types,
         memory: lampas_model::vulkan::MemoryBinding::default(),
     }
 }
@@ -2805,6 +2814,7 @@ pub fn device_queues(
             DeviceQueue {
                 index: queue.queue_family_index,
                 flags,
+                count: queue.queue_count,
                 priorities: queue_priorities(queue),
             }
         })
@@ -3032,5 +3042,23 @@ mod tests {
         assert_eq!(parsed[0].first_binding, 2);
         assert_eq!(parsed[0].binding_count, 3);
         assert_eq!(parsed[0].resource_mask, 4);
+    }
+
+    #[test]
+    fn device_queues_keep_a_null_priority_array_with_its_queue_count() {
+        let mut null = vk::DeviceQueueCreateInfo::default().queue_family_index(3);
+        null.queue_count = 2;
+        let queues = [
+            null,
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(4)
+                .queue_priorities(&[0.5, 1.0]),
+        ];
+        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let parsed = device_queues(&info, None);
+        assert_eq!(parsed[0].queue_count(), 2);
+        assert!(parsed[0].priorities.is_empty());
+        assert_eq!(parsed[1].queue_count(), 2);
+        assert_eq!(parsed[1].priorities, vec![0.5, 1.0]);
     }
 }

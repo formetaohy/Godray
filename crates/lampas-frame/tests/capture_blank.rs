@@ -133,6 +133,7 @@ fn object_table_insert_rename_destroy_and_count() {
             flags: 0,
             sharing_mode: 0,
             queue_families: Vec::new(),
+            external_handle_types: 0,
             memory: MemoryBinding::default(),
         }),
     );
@@ -168,6 +169,7 @@ fn object_table_set_memory_reaches_buffer_objects_only() {
             flags: 0,
             sharing_mode: 0,
             queue_families: Vec::new(),
+            external_handle_types: 0,
             memory: MemoryBinding::default(),
         }),
     );

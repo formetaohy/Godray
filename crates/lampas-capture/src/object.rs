@@ -2772,11 +2772,20 @@ pub unsafe extern "system" fn allocate_memory(
         return result;
     }
     let info = unsafe { &*allocate_info };
+    let external = match external_memory_info(info.p_next) {
+        Ok(external) => external,
+        Err(message) => {
+            state::blocker_now(message);
+            None
+        }
+    };
+    let external_present = external.is_some();
     let created = unsafe { *memory };
     let object = Object::Memory(Memory {
         allocation_size: info.allocation_size,
         memory_type_index: info.memory_type_index,
         dedicated: dedicated_target(info.p_next),
+        external,
     });
     state::register_object_shared(
         device,
@@ -2799,53 +2808,150 @@ pub unsafe extern "system" fn allocate_memory(
                 memory_type_index: info.memory_type_index,
             },
         );
-    if memory_external(info.p_next) {
+    if external_present {
         crate::writerproof::poison(id);
-        state::blocker_now(external_memory_blocker("created or imported"));
+    }
+    if let Some(external) = state::object_clone_of(id)
+        .and_then(|object| match object {
+            Object::Memory(memory) => memory.external,
+            _ => None,
+        })
+        .filter(|external| external.import.is_some())
+    {
+        let import = external.import.expect("filtered import");
+        if let Some(origin) = state::memory_external_origin(&import) {
+            state::update_object_shared(id, |object| {
+                if let Object::Memory(memory) = object
+                    && let Some(external) = memory.external.as_mut()
+                {
+                    external.origin = Some(origin);
+                }
+            });
+        }
     }
     result
 }
 
-fn memory_external(p_next: *const std::ffi::c_void) -> bool {
-    [
-        vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR.as_raw(),
-        vk::StructureType::IMPORT_MEMORY_FD_INFO_KHR.as_raw(),
-        vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_NV.as_raw(),
-        vk::StructureType::IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID.as_raw(),
-        vk::StructureType::IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA.as_raw(),
-        vk::StructureType::IMPORT_MEMORY_HOST_POINTER_INFO_EXT.as_raw(),
-        vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO.as_raw(),
-        vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO_NV.as_raw(),
-    ]
-    .into_iter()
-    .any(|structure_type| {
-        unsafe { crate::ffi::chain_find::<std::ffi::c_void>(p_next, structure_type) }.is_some()
-    })
+fn external_memory_info(
+    p_next: *const std::ffi::c_void,
+) -> Result<Option<lampas_model::vulkan::ExternalMemory>, String> {
+    let export = unsafe {
+        crate::ffi::chain_find::<vk::ExportMemoryAllocateInfo<'_>>(
+            p_next,
+            vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO.as_raw(),
+        )
+        .map(|info| *info)
+    };
+    let export_nv = unsafe {
+        crate::ffi::chain_find::<vk::ExportMemoryAllocateInfoNV<'_>>(
+            p_next,
+            vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO_NV.as_raw(),
+        )
+        .map(|info| *info)
+    };
+    let export_handle_types = export
+        .map(|info| info.handle_types.as_raw())
+        .or_else(|| export_nv.map(|info| info.handle_types.as_raw()))
+        .unwrap_or(0);
+    let mut external = lampas_model::vulkan::ExternalMemory {
+        export_handle_types,
+        ..Default::default()
+    };
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::ImportMemoryWin32HandleInfoKHR<'_>>(
+            p_next,
+            vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR.as_raw(),
+        )
+        .map(|info| *info)
+    } {
+        if info.handle == 0 {
+            return Err(
+                "an imported external memory named a Win32 handle that was zero, so its content cannot be captured"
+                    .to_owned(),
+            );
+        }
+        external.import = Some(lampas_model::vulkan::ExternalHandle {
+            kind: lampas_model::vulkan::ExternalHandleKind::Win32,
+            handle_type: info.handle_type.as_raw(),
+            value: info.handle as usize as u64,
+        });
+        return Ok(Some(external));
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::ImportMemoryWin32HandleInfoNV<'_>>(
+            p_next,
+            vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_NV.as_raw(),
+        )
+        .map(|info| *info)
+    } {
+        if info.handle == 0 {
+            return Err(
+                "an imported external memory named an NV Win32 handle that was zero, so its content cannot be captured"
+                    .to_owned(),
+            );
+        }
+        external.import = Some(lampas_model::vulkan::ExternalHandle {
+            kind: lampas_model::vulkan::ExternalHandleKind::Win32,
+            handle_type: info.handle_type.as_raw(),
+            value: info.handle as usize as u64,
+        });
+        return Ok(Some(external));
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::ImportMemoryFdInfoKHR<'_>>(
+            p_next,
+            vk::StructureType::IMPORT_MEMORY_FD_INFO_KHR.as_raw(),
+        )
+        .map(|info| *info)
+    } {
+        if info.fd < 0 {
+            return Err(
+                "an imported external memory named a file descriptor below zero, so its content cannot be captured"
+                    .to_owned(),
+            );
+        }
+        external.import = Some(lampas_model::vulkan::ExternalHandle {
+            kind: lampas_model::vulkan::ExternalHandleKind::Fd,
+            handle_type: info.handle_type.as_raw(),
+            value: info.fd as u64,
+        });
+        return Ok(Some(external));
+    }
+    for (structure, name) in [
+        (
+            vk::StructureType::IMPORT_MEMORY_HOST_POINTER_INFO_EXT.as_raw(),
+            "VkImportMemoryHostPointerInfoEXT",
+        ),
+        (
+            vk::StructureType::IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID.as_raw(),
+            "VkImportAndroidHardwareBufferInfoANDROID",
+        ),
+        (
+            vk::StructureType::IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA.as_raw(),
+            "VkImportMemoryZirconHandleInfoFUCHSIA",
+        ),
+    ] {
+        if unsafe { crate::ffi::chain_find::<std::ffi::c_void>(p_next, structure) }.is_some() {
+            return Err(format!(
+                "the captured program imported device memory through {name}, whose lifetime and content live outside the capture, so replay cannot reconstruct it"
+            ));
+        }
+    }
+    if export_handle_types == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(external))
+    }
 }
 
-fn external_memory_blocker(lineage: &str) -> String {
-    format!(
-        "the captured program {lineage} device memory that is shared outside the capture, so replay cannot recreate its contents or handle lineage and the capture is marked unsupported"
-    )
-}
-
-fn poison_exported_memory(memory: vk::DeviceMemory) {
-    if memory.as_raw() == 0 {
+fn note_exported_memory(memory: vk::DeviceMemory, handle: lampas_model::vulkan::ExternalHandle) {
+    if memory.is_null() || !state::tables().capturing() {
         return;
     }
     let id = state::object_id_or_none(ObjectKind::Memory, handle_of(memory));
-    crate::writerproof::poison(id);
     if !id.is_none() {
-        state::blocker_now(external_memory_blocker("exported"));
+        state::note_memory_export(id, handle);
     }
-}
-
-fn export_memory(memory: vk::DeviceMemory, export: impl FnOnce() -> vk::Result) -> vk::Result {
-    if memory.is_null() {
-        return export();
-    }
-    poison_exported_memory(memory);
-    export()
 }
 
 pub unsafe extern "system" fn get_memory_win32_handle(
@@ -2859,12 +2965,21 @@ pub unsafe extern "system" fn get_memory_win32_handle(
     let Some(get) = next.get_memory_win32_handle else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    if info.is_null() {
-        return unsafe { get(device, info, handle) };
+    let result = unsafe { get(device, info, handle) };
+    if result == vk::Result::SUCCESS && !info.is_null() && !handle.is_null() {
+        let value = unsafe { *handle };
+        if value != 0 {
+            note_exported_memory(
+                unsafe { (*info).memory },
+                lampas_model::vulkan::ExternalHandle {
+                    kind: lampas_model::vulkan::ExternalHandleKind::Win32,
+                    handle_type: unsafe { (*info).handle_type }.as_raw(),
+                    value: value as usize as u64,
+                },
+            );
+        }
     }
-    export_memory(unsafe { (*info).memory }, || unsafe {
-        get(device, info, handle)
-    })
+    result
 }
 
 pub unsafe extern "system" fn get_memory_fd(
@@ -2878,12 +2993,21 @@ pub unsafe extern "system" fn get_memory_fd(
     let Some(get) = next.get_memory_fd else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    if info.is_null() {
-        return unsafe { get(device, info, fd) };
+    let result = unsafe { get(device, info, fd) };
+    if result == vk::Result::SUCCESS && !info.is_null() && !fd.is_null() {
+        let value = unsafe { *fd };
+        if value >= 0 {
+            note_exported_memory(
+                unsafe { (*info).memory },
+                lampas_model::vulkan::ExternalHandle {
+                    kind: lampas_model::vulkan::ExternalHandleKind::Fd,
+                    handle_type: unsafe { (*info).handle_type }.as_raw(),
+                    value: value as u64,
+                },
+            );
+        }
     }
-    export_memory(unsafe { (*info).memory }, || unsafe {
-        get(device, info, fd)
-    })
+    result
 }
 
 pub unsafe extern "system" fn get_memory_remote_address(
@@ -2897,12 +3021,7 @@ pub unsafe extern "system" fn get_memory_remote_address(
     let Some(get) = next.get_memory_remote_address else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    if info.is_null() {
-        return unsafe { get(device, info, address) };
-    }
-    export_memory(unsafe { (*info).memory }, || unsafe {
-        get(device, info, address)
-    })
+    unsafe { get(device, info, address) }
 }
 
 fn dedicated_target(p_next: *const std::ffi::c_void) -> Option<DedicatedMemory> {
@@ -4351,16 +4470,36 @@ mod tests {
     }
 
     #[test]
-    fn external_memory_chains_are_detected_for_fail_fast() {
-        let import = vk::ImportMemoryWin32HandleInfoKHR::default();
-        assert!(memory_external(
-            (&import as *const vk::ImportMemoryWin32HandleInfoKHR).cast()
-        ));
-        let export = vk::ExportMemoryAllocateInfo::default();
-        assert!(memory_external(
-            (&export as *const vk::ExportMemoryAllocateInfo).cast()
-        ));
-        assert!(!memory_external(std::ptr::null()));
-        assert!(external_memory_blocker("imported").contains("shared outside the capture"));
+    fn external_memory_chains_record_lineage() {
+        let import = vk::ImportMemoryWin32HandleInfoKHR::default()
+            .handle(1234)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        let parsed =
+            external_memory_info((&import as *const vk::ImportMemoryWin32HandleInfoKHR).cast())
+                .unwrap()
+                .expect("imported memory");
+        let handle = parsed.import.expect("import handle");
+        assert_eq!(handle.kind, lampas_model::vulkan::ExternalHandleKind::Win32);
+        assert_eq!(handle.value, 1234);
+        assert_eq!(
+            handle.handle_type,
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32.as_raw()
+        );
+        let export = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        let parsed = external_memory_info((&export as *const vk::ExportMemoryAllocateInfo).cast())
+            .unwrap()
+            .expect("exported memory");
+        assert!(parsed.import.is_none());
+        assert_eq!(
+            parsed.export_handle_types,
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32.as_raw()
+        );
+        assert!(external_memory_info(std::ptr::null()).unwrap().is_none());
+        let host = vk::ImportMemoryHostPointerInfoEXT::default();
+        let error =
+            external_memory_info((&host as *const vk::ImportMemoryHostPointerInfoEXT).cast())
+                .unwrap_err();
+        assert!(error.contains("VkImportMemoryHostPointerInfoEXT"));
     }
 }

@@ -4,6 +4,7 @@ pub mod context;
 pub mod descriptor;
 pub mod device;
 pub mod error;
+pub mod external;
 pub mod federation;
 pub mod history;
 pub mod hostdescriptor;

@@ -211,6 +211,7 @@ fn two_device_capture() -> Capture {
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),
+                external_handle_types: 0,
                 memory: lampas_model::vulkan::MemoryBinding::default(),
             }),
         );

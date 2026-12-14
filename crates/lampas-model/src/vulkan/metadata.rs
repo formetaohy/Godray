@@ -1,7 +1,7 @@
 use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_strings, put_strings};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 #[derive(Clone, Debug)]
 pub struct CaptureInfo {
@@ -312,17 +312,19 @@ impl QueueInfo {
 pub struct DeviceQueue {
     pub index: u32,
     pub flags: u32,
+    pub count: u32,
     pub priorities: Vec<f32>,
 }
 
 impl DeviceQueue {
     pub fn queue_count(&self) -> u32 {
-        u32::try_from(self.priorities.len()).expect("lampas device queue count fits the model")
+        self.count
     }
 
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.index);
         writer.u32(self.flags);
+        writer.u32(self.count);
         writer.count(self.priorities.len())?;
         for priority in &self.priorities {
             writer.u32(priority.to_bits());
@@ -333,14 +335,23 @@ impl DeviceQueue {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let index = reader.u32()?;
         let flags = reader.u32()?;
-        let count = reader.count()?;
-        let mut priorities = Vec::with_capacity(count.min(1 << 8));
-        for _ in 0..count {
+        let count = reader.u32()?;
+        let priorities_count = reader.count()?;
+        if priorities_count != 0 && priorities_count != count as usize {
+            return Err(Error::OutOfRange {
+                kind: "device queue priority count",
+                value: u64::try_from(priorities_count).unwrap_or(u64::MAX),
+                limit: u64::from(count),
+            });
+        }
+        let mut priorities = Vec::with_capacity(priorities_count.min(1 << 8));
+        for _ in 0..priorities_count {
             priorities.push(f32::from_bits(reader.u32()?));
         }
         Ok(Self {
             index,
             flags,
+            count,
             priorities,
         })
     }
@@ -413,5 +424,62 @@ impl DeviceInfo {
         self.enabled_features
             .iter()
             .find(|block| block.structure_type == structure_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceQueue;
+    use crate::error::Error;
+    use lampas_core::binary::{Reader, Writer};
+
+    #[test]
+    fn device_queue_round_trips_explicit_priorities() {
+        let queue = DeviceQueue {
+            index: 2,
+            flags: 1,
+            count: 3,
+            priorities: vec![0.5, 1.0, 0.0],
+        };
+        let mut writer = Writer::new();
+        queue.encode(&mut writer).unwrap();
+        let decoded = DeviceQueue::decode(&mut Reader::new(&writer.finish())).unwrap();
+        assert_eq!(decoded.index, 2);
+        assert_eq!(decoded.flags, 1);
+        assert_eq!(decoded.queue_count(), 3);
+        assert_eq!(decoded.priorities, vec![0.5, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn device_queue_round_trips_null_priorities() {
+        let queue = DeviceQueue {
+            index: 1,
+            flags: 0,
+            count: 2,
+            priorities: Vec::new(),
+        };
+        let mut writer = Writer::new();
+        queue.encode(&mut writer).unwrap();
+        let decoded = DeviceQueue::decode(&mut Reader::new(&writer.finish())).unwrap();
+        assert_eq!(decoded.queue_count(), 2);
+        assert!(decoded.priorities.is_empty());
+    }
+
+    #[test]
+    fn device_queue_rejects_a_partial_priority_array() {
+        let mut writer = Writer::new();
+        writer.u32(0);
+        writer.u32(0);
+        writer.u32(2);
+        writer.count(1).unwrap();
+        writer.u32(0.5f32.to_bits());
+        let bytes = writer.finish();
+        assert!(matches!(
+            DeviceQueue::decode(&mut Reader::new(&bytes)),
+            Err(Error::OutOfRange {
+                kind: "device queue priority count",
+                ..
+            })
+        ));
     }
 }

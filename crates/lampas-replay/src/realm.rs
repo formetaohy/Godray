@@ -94,11 +94,14 @@ impl Realm {
             if queue.queue_count() > available {
                 return Err(Error::MissingQueueFamily(queue.index));
             }
-            create_infos.push(
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(queue.index)
-                    .queue_priorities(&queue.priorities),
-            );
+            let mut create = vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(queue.index)
+                .queue_priorities(&queue.priorities);
+            create.queue_count = queue.queue_count();
+            if queue.priorities.is_empty() {
+                create.p_queue_priorities = std::ptr::null();
+            }
+            create_infos.push(create);
             families.insert(queue.index, queue.queue_count());
         }
         for info in &plan.queues {
@@ -473,30 +476,68 @@ impl Realm {
         dedicated: Option<vk::MemoryDedicatedAllocateInfo<'_>>,
         device_address: bool,
     ) -> Result<vk::DeviceMemory, Error> {
+        self.allocate_memory_with(size, memory_type, dedicated, device_address, None)
+    }
+
+    pub fn allocate_memory_with(
+        &self,
+        size: u64,
+        memory_type: u32,
+        dedicated: Option<vk::MemoryDedicatedAllocateInfo<'_>>,
+        device_address: bool,
+        external: Option<crate::external::Allocation>,
+    ) -> Result<vk::DeviceMemory, Error> {
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut dedicated = dedicated;
+        let mut export = vk::ExportMemoryAllocateInfo::default();
+        let mut import_win32 = vk::ImportMemoryWin32HandleInfoKHR::default();
+        let mut import_fd = vk::ImportMemoryFdInfoKHR::default();
+        let mut chain: *const std::ffi::c_void = std::ptr::null();
+        match external {
+            Some(crate::external::Allocation::Export { handle_types }) => {
+                export =
+                    export.handle_types(vk::ExternalMemoryHandleTypeFlags::from_raw(handle_types));
+                export.p_next = chain;
+                chain = (&export as *const vk::ExportMemoryAllocateInfo<'_>).cast();
+            }
+            Some(crate::external::Allocation::Import {
+                kind,
+                handle_type,
+                handle,
+            }) => match kind {
+                lampas_model::vulkan::ExternalHandleKind::Win32 => {
+                    import_win32 = import_win32
+                        .handle_type(vk::ExternalMemoryHandleTypeFlags::from_raw(handle_type))
+                        .handle(handle as usize as isize);
+                    import_win32.p_next = chain;
+                    chain = (&import_win32 as *const vk::ImportMemoryWin32HandleInfoKHR<'_>).cast();
+                }
+                lampas_model::vulkan::ExternalHandleKind::Fd => {
+                    import_fd = import_fd
+                        .handle_type(vk::ExternalMemoryHandleTypeFlags::from_raw(handle_type))
+                        .fd(handle as std::ffi::c_int);
+                    import_fd.p_next = chain;
+                    chain = (&import_fd as *const vk::ImportMemoryFdInfoKHR<'_>).cast();
+                }
+            },
+            None => {}
+        }
+        if let Some(dedicated) = dedicated.as_mut() {
+            dedicated.p_next = chain;
+            chain = (dedicated as *const vk::MemoryDedicatedAllocateInfo<'_>).cast();
+        }
+        if device_address {
+            flags.p_next = chain;
+            chain = (&flags as *const vk::MemoryAllocateFlagsInfo<'_>).cast();
+        }
         let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(size.max(1))
             .memory_type_index(memory_type);
-        match dedicated {
-            Some(mut dedicated) => {
-                if device_address {
-                    dedicated.p_next = (&flags as *const vk::MemoryAllocateFlagsInfo<'_>).cast();
-                }
-                allocate.p_next = (&dedicated as *const vk::MemoryDedicatedAllocateInfo<'_>).cast();
-                check("vkAllocateMemory", unsafe {
-                    self.device.allocate_memory(&allocate, None)
-                })
-            }
-            None => {
-                if device_address {
-                    allocate = allocate.push_next(&mut flags);
-                }
-                check("vkAllocateMemory", unsafe {
-                    self.device.allocate_memory(&allocate, None)
-                })
-            }
-        }
+        allocate.p_next = chain;
+        check("vkAllocateMemory", unsafe {
+            self.device.allocate_memory(&allocate, None)
+        })
     }
 
     pub fn wait_idle(&self) -> Result<(), Error> {

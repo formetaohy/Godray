@@ -1939,6 +1939,41 @@ pub fn update_object_shared(id: ObjectId, update: impl FnOnce(&mut Object)) {
     write_object_shared(id);
 }
 
+fn exported_memory_handles() -> &'static Mutex<BTreeMap<(u8, u64), ObjectId>> {
+    static HANDLES: OnceLock<Mutex<BTreeMap<(u8, u64), ObjectId>>> = OnceLock::new();
+    HANDLES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn note_memory_export(id: ObjectId, handle: lampas_model::vulkan::ExternalHandle) {
+    exported_memory_handles()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert((handle.kind.code(), handle.value), id);
+    update_object_shared(id, |object| {
+        if let Object::Memory(memory) = object {
+            memory
+                .external
+                .get_or_insert_with(lampas_model::vulkan::ExternalMemory::default)
+                .export = Some(handle);
+        }
+    });
+}
+
+pub fn memory_external_origin(handle: &lampas_model::vulkan::ExternalHandle) -> Option<ObjectId> {
+    exported_memory_handles()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(handle.kind.code(), handle.value))
+        .copied()
+}
+
+pub fn reset_external_memory_handles() {
+    exported_memory_handles()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
     let Some(id) = tables().handles().unregister(kind, handle) else {
         return;

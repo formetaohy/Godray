@@ -1692,11 +1692,29 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             label(capture, set.layout),
             entry.bindings.len()
         ),
-        Object::Memory(memory) => format!(
-            "size={} type={}",
-            bytes(memory.allocation_size),
-            memory.memory_type_index
-        ),
+        Object::Memory(memory) => {
+            let mut text = format!(
+                "size={} type={}",
+                bytes(memory.allocation_size),
+                memory.memory_type_index
+            );
+            if let Some(external) = &memory.external {
+                let mut flags = Vec::new();
+                if external.import.is_some() {
+                    flags.push("import");
+                }
+                if external.export.is_some() {
+                    flags.push("export");
+                }
+                if !flags.is_empty() {
+                    text.push_str(&format!(" external={}", flags.join("+")));
+                }
+                if let Some(origin) = external.origin {
+                    text.push_str(&format!(" from=#{}", origin.raw()));
+                }
+            }
+            text
+        }
         Object::Semaphore(semaphore) => {
             if semaphore.timeline {
                 format!("timeline initial={}", semaphore.initial_value)
