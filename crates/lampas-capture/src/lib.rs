@@ -9,6 +9,7 @@ mod command;
 mod coverage;
 mod dedup;
 mod descblob;
+mod dgc;
 mod dirty;
 mod dispatch;
 mod emit;

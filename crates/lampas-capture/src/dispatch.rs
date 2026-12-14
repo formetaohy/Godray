@@ -30,6 +30,24 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         }
         b"vkCreateShaderModule" => entry(crate::object::create_shader_module as *const ()),
         b"vkDestroyShaderModule" => entry(crate::object::destroy_shader_module as *const ()),
+        b"vkCreateIndirectCommandsLayoutEXT" => {
+            entry(crate::object::create_indirect_commands_layout_ext as *const ())
+        }
+        b"vkDestroyIndirectCommandsLayoutEXT" => {
+            entry(crate::object::destroy_indirect_commands_layout_ext as *const ())
+        }
+        b"vkCreateIndirectExecutionSetEXT" => {
+            entry(crate::object::create_indirect_execution_set_ext as *const ())
+        }
+        b"vkDestroyIndirectExecutionSetEXT" => {
+            entry(crate::object::destroy_indirect_execution_set_ext as *const ())
+        }
+        b"vkUpdateIndirectExecutionSetPipelineEXT" => {
+            entry(crate::object::update_indirect_execution_set_pipeline_ext as *const ())
+        }
+        b"vkUpdateIndirectExecutionSetShaderEXT" => {
+            entry(crate::object::update_indirect_execution_set_shader_ext as *const ())
+        }
         b"vkCreateRenderPass" => entry(crate::object::create_render_pass as *const ()),
         b"vkCreateRenderPass2" | b"vkCreateRenderPass2KHR" => {
             entry(crate::object::create_render_pass2 as *const ())
@@ -389,6 +407,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         }
         b"vkCmdBindPipelineShaderGroupNV" => {
             entry(crate::command::bind_pipeline_shader_group_nv as *const ())
+        }
+        b"vkCmdPreprocessGeneratedCommandsEXT" => {
+            entry(crate::command::preprocess_generated_commands_ext as *const ())
+        }
+        b"vkCmdExecuteGeneratedCommandsEXT" => {
+            entry(crate::command::execute_generated_commands_ext as *const ())
         }
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),
         b"vkDestroyCommandPool" => entry(crate::object::destroy_command_pool as *const ()),

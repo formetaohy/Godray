@@ -13,6 +13,7 @@ pub struct Realm {
     pub acceleration: ash::khr::acceleration_structure::Device,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
     pub device_address: Option<vk::PFN_vkGetBufferDeviceAddress>,
+    pub indirect: crate::indirect::Device,
     pub timeline_commands: Option<crate::transfer::TimelineCommands>,
     pub queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
@@ -255,6 +256,7 @@ impl Realm {
             .collect();
         let acceleration = ash::khr::acceleration_structure::Device::new(instance, &device);
         let ray_tracing = ash::khr::ray_tracing_pipeline::Device::new(instance, &device);
+        let indirect = crate::indirect::Device::load(instance, &device);
         let device_address =
             command_pointer(instance, device.handle(), c"vkGetBufferDeviceAddressKHR")
                 .or_else(|| command_pointer(instance, device.handle(), c"vkGetBufferDeviceAddress"))
@@ -288,6 +290,7 @@ impl Realm {
             acceleration,
             ray_tracing,
             device_address,
+            indirect,
             timeline_commands,
             queues,
             pools,

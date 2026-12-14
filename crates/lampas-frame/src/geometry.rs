@@ -25,6 +25,10 @@ pub enum Error {
     #[error("geometry of {0} is not available; only vertex fetching draws carry it")]
     UnsupportedDraw(&'static str),
     #[error(
+        "event {event} records device-generated commands, whose draw data lives only on the device"
+    )]
+    UnsupportedGenerated { event: u32 },
+    #[error(
         "event {event} issues {count} draw(s); pass --sub with a value below {count} to choose one"
     )]
     SubDrawOutOfRange { event: u32, count: u32 },
@@ -541,6 +545,9 @@ impl Plan {
                     }),
                     false,
                 )
+            }
+            DrawCall::Generated { .. } => {
+                return Err(Error::UnsupportedGenerated { event });
             }
         };
         if indexed && index.is_none() {

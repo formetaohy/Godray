@@ -1,8 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ash::vk;
+use ash::vk::Handle;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
+use lampas_model::vulkan::indirect::{
+    IndirectCommandsExecutionSetToken, IndirectCommandsIndexBufferToken,
+    IndirectCommandsLayoutToken, IndirectCommandsPushConstantToken, IndirectCommandsTokenData,
+    IndirectCommandsVertexBufferToken, IndirectExecutionSetInfo, IndirectExecutionSetPipelineInfo,
+    IndirectExecutionSetShaderInfo, IndirectExecutionSetShaderLayoutInfo, PushConstantRangeValue,
+    STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+    STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT,
+    STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_SHADER_INFO_EXT,
+    STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_SHADER_LAYOUT_INFO_EXT,
+    STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT,
+    STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT, WriteIndirectExecutionSetPipeline,
+    WriteIndirectExecutionSetShader,
+};
 use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask, single_aspect_layout};
 use lampas_model::vulkan::{
     Command, Content, ContentSnapshot, LayoutTransition, Object, SubresourceLayouts,
@@ -278,6 +292,7 @@ pub struct Scene {
     devices: Vec<ash::Device>,
     accelerations: Vec<ash::khr::acceleration_structure::Device>,
     ray_tracings: Vec<ash::khr::ray_tracing_pipeline::Device>,
+    indirect_devices: Vec<crate::indirect::Device>,
     owners: HashMap<ObjectId, usize>,
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
@@ -299,6 +314,8 @@ pub struct Scene {
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
+    pub indirect_layouts: HashMap<ObjectId, u64>,
+    pub indirect_execution_sets: HashMap<ObjectId, u64>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
     pub image_samples: HashMap<ObjectId, vk::SampleCountFlags>,
@@ -382,6 +399,11 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.ray_tracing.clone())
                 .collect(),
+            indirect_devices: federation
+                .realms
+                .iter()
+                .map(|realm| realm.indirect)
+                .collect(),
             owners: HashMap::new(),
             capture_devices,
             shader_object_destroys: federation
@@ -415,6 +437,8 @@ impl Scene {
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
+            indirect_layouts: HashMap::new(),
+            indirect_execution_sets: HashMap::new(),
             views: HashMap::new(),
             view_formats: HashMap::new(),
             view_images: HashMap::new(),
@@ -763,6 +787,396 @@ impl Scene {
         self.acceleration_structures
             .get(&id)
             .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn indirect_layout(&self, id: ObjectId) -> Result<u64, Error> {
+        self.indirect_layouts
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn indirect_execution_set(&self, id: ObjectId) -> Result<u64, Error> {
+        self.indirect_execution_sets
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn pipeline(&self, id: ObjectId) -> Result<vk::Pipeline, Error> {
+        self.graphics_pipelines
+            .get(&id)
+            .or_else(|| self.compute_pipelines.get(&id))
+            .or_else(|| self.ray_tracing_pipelines.get(&id))
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn create_indirect_objects(&mut self, capture: &Capture) -> Result<(), Error> {
+        for entry in capture.objects.iter() {
+            if let Object::IndirectCommandsLayout(layout) = &entry.object {
+                self.create_indirect_layout(entry.id, layout)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::IndirectExecutionSet(set) = &entry.object {
+                self.create_indirect_execution_set(entry.id, set)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn create_indirect_layout(
+        &mut self,
+        id: ObjectId,
+        layout: &lampas_model::vulkan::IndirectCommandsLayout,
+    ) -> Result<(), Error> {
+        let realm = self.owner(id)?;
+        let device = &mut self.indirect_devices[realm];
+        let create = device
+            .create_layout
+            .ok_or(Error::MissingExtension("VK_EXT_device_generated_commands"))?;
+        let pipeline_layout = if layout.pipeline_layout.is_none() {
+            vk::PipelineLayout::null()
+        } else {
+            self.pipeline_layouts
+                .get(&layout.pipeline_layout)
+                .copied()
+                .ok_or(Error::MissingObject(layout.pipeline_layout.raw()))?
+        };
+        let mut data: Vec<Box<dyn std::any::Any>> = Vec::new();
+        let mut tokens = Vec::with_capacity(layout.tokens.len());
+        for token in &layout.tokens {
+            let kind = i32::try_from(token.kind).unwrap_or(i32::MAX);
+            let token_data = match token.data {
+                lampas_model::vulkan::IndirectTokenData::None => IndirectCommandsTokenData {
+                    execution_set: std::ptr::null(),
+                },
+                lampas_model::vulkan::IndirectTokenData::ExecutionSet { set_type, stages } => {
+                    let value = Box::new(IndirectCommandsExecutionSetToken {
+                        set_type: i32::try_from(set_type).unwrap_or(i32::MAX),
+                        shader_stages: stages,
+                    });
+                    let pointer = value.as_ref() as *const _;
+                    data.push(value);
+                    IndirectCommandsTokenData {
+                        execution_set: pointer,
+                    }
+                }
+                lampas_model::vulkan::IndirectTokenData::PushConstant {
+                    stages,
+                    offset,
+                    size,
+                } => {
+                    let value = Box::new(IndirectCommandsPushConstantToken {
+                        stages,
+                        offset,
+                        size,
+                    });
+                    let pointer = value.as_ref() as *const _;
+                    data.push(value);
+                    IndirectCommandsTokenData {
+                        push_constant: pointer,
+                    }
+                }
+                lampas_model::vulkan::IndirectTokenData::VertexBuffer { binding } => {
+                    let value = Box::new(IndirectCommandsVertexBufferToken { binding });
+                    let pointer = value.as_ref() as *const _;
+                    data.push(value);
+                    IndirectCommandsTokenData {
+                        vertex_buffer: pointer,
+                    }
+                }
+                lampas_model::vulkan::IndirectTokenData::IndexBuffer { mode } => {
+                    let value = Box::new(IndirectCommandsIndexBufferToken { mode });
+                    let pointer = value.as_ref() as *const _;
+                    data.push(value);
+                    IndirectCommandsTokenData {
+                        index_buffer: pointer,
+                    }
+                }
+            };
+            tokens.push(IndirectCommandsLayoutToken {
+                s_type: STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+                p_next: std::ptr::null(),
+                kind,
+                data: token_data,
+                offset: token.offset,
+            });
+        }
+        let info = lampas_model::vulkan::indirect::IndirectCommandsLayoutCreateInfo {
+            s_type: lampas_model::vulkan::indirect::STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+            p_next: std::ptr::null(),
+            flags: layout.flags
+                & !lampas_model::vulkan::indirect::LAYOUT_EXPLICIT_PREPROCESS,
+            shader_stages: layout.shader_stages,
+            indirect_stride: layout.stride,
+            pipeline_layout: pipeline_layout.as_raw(),
+            token_count: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+            p_tokens: tokens.as_ptr(),
+        };
+        let mut handle = 0u64;
+        let result = unsafe {
+            create(
+                self.devices[realm].handle().as_raw(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS.as_raw() {
+            return Err(Error::Vulkan {
+                call: "vkCreateIndirectCommandsLayoutEXT",
+                source: vk::Result::from_raw(result),
+            });
+        }
+        drop(data);
+        self.indirect_layouts.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_indirect_execution_set(
+        &mut self,
+        id: ObjectId,
+        set: &lampas_model::vulkan::IndirectExecutionSet,
+    ) -> Result<(), Error> {
+        let realm = self.owner(id)?;
+        let create = self.indirect_devices[realm]
+            .create_execution_set
+            .ok_or(Error::MissingExtension("VK_EXT_device_generated_commands"))?;
+        let mut handle = 0u64;
+        match set.kind {
+            lampas_model::vulkan::indirect::EXECUTION_SET_PIPELINES => {
+                let initial = set
+                    .pipelines
+                    .first()
+                    .copied()
+                    .filter(|pipeline| !pipeline.is_none())
+                    .ok_or(Error::MissingObject(id.raw()))?;
+                let pipeline = self
+                    .graphics_pipelines
+                    .get(&initial)
+                    .or_else(|| self.compute_pipelines.get(&initial))
+                    .or_else(|| self.ray_tracing_pipelines.get(&initial))
+                    .copied()
+                    .ok_or(Error::MissingObject(initial.raw()))?;
+                let pipeline_info = IndirectExecutionSetPipelineInfo {
+                    s_type: STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    initial_pipeline: pipeline.as_raw(),
+                    max_pipeline_count: set.max_count,
+                };
+                let info = lampas_model::vulkan::indirect::IndirectExecutionSetCreateInfo {
+                    s_type: lampas_model::vulkan::indirect::STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    kind: i32::try_from(set.kind).unwrap_or(i32::MAX),
+                    info: IndirectExecutionSetInfo {
+                        pipeline_info: &pipeline_info,
+                    },
+                };
+                let result = unsafe {
+                    create(
+                        self.devices[realm].handle().as_raw(),
+                        &info,
+                        std::ptr::null(),
+                        &mut handle,
+                    )
+                };
+                if result != vk::Result::SUCCESS.as_raw() {
+                    return Err(Error::Vulkan {
+                        call: "vkCreateIndirectExecutionSetEXT",
+                        source: vk::Result::from_raw(result),
+                    });
+                }
+                self.indirect_execution_sets.insert(id, handle);
+                self.update_indirect_pipelines(id, set, pipeline_info.max_pipeline_count)?;
+            }
+            lampas_model::vulkan::indirect::EXECUTION_SET_SHADERS => {
+                let initial = set
+                    .shaders
+                    .iter()
+                    .take(set.initial as usize)
+                    .map(|shader| self.shader_objects.get(shader).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Error::MissingObject(id.raw()))?;
+                let raw = initial
+                    .iter()
+                    .map(|shader| shader.as_raw())
+                    .collect::<Vec<_>>();
+                let mut layout_handles: Vec<Vec<u64>> = set
+                    .shader_layouts
+                    .iter()
+                    .take(set.initial as usize)
+                    .map(|layouts| {
+                        layouts
+                            .iter()
+                            .map(|layout| {
+                                self.set_layouts
+                                    .get(layout)
+                                    .copied()
+                                    .unwrap_or(vk::DescriptorSetLayout::null())
+                                    .as_raw()
+                            })
+                            .collect()
+                    })
+                    .collect();
+                while layout_handles.len() < raw.len() {
+                    layout_handles.push(Vec::new());
+                }
+                let layout_infos = layout_handles
+                    .iter_mut()
+                    .map(|layouts| IndirectExecutionSetShaderLayoutInfo {
+                        s_type: STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_SHADER_LAYOUT_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        set_layout_count: u32::try_from(layouts.len()).unwrap_or(u32::MAX),
+                        p_set_layouts: layouts.as_ptr(),
+                    })
+                    .collect::<Vec<_>>();
+                let ranges = set
+                    .push_ranges
+                    .iter()
+                    .map(|range| PushConstantRangeValue {
+                        stages: range.stages,
+                        offset: range.offset,
+                        size: range.size,
+                    })
+                    .collect::<Vec<_>>();
+                let shader_info = IndirectExecutionSetShaderInfo {
+                    s_type: STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_SHADER_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    shader_count: u32::try_from(raw.len()).unwrap_or(u32::MAX),
+                    p_initial_shaders: raw.as_ptr(),
+                    p_set_layout_infos: layout_infos.as_ptr(),
+                    max_shader_count: set.max_count,
+                    push_constant_range_count: u32::try_from(ranges.len()).unwrap_or(u32::MAX),
+                    p_push_constant_ranges: ranges.as_ptr(),
+                };
+                let info = lampas_model::vulkan::indirect::IndirectExecutionSetCreateInfo {
+                    s_type: lampas_model::vulkan::indirect::STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    kind: i32::try_from(set.kind).unwrap_or(i32::MAX),
+                    info: IndirectExecutionSetInfo {
+                        shader_info: &shader_info,
+                    },
+                };
+                let result = unsafe {
+                    create(
+                        self.devices[realm].handle().as_raw(),
+                        &info,
+                        std::ptr::null(),
+                        &mut handle,
+                    )
+                };
+                if result != vk::Result::SUCCESS.as_raw() {
+                    return Err(Error::Vulkan {
+                        call: "vkCreateIndirectExecutionSetEXT",
+                        source: vk::Result::from_raw(result),
+                    });
+                }
+                self.indirect_execution_sets.insert(id, handle);
+                self.update_indirect_shaders(id, set)?;
+            }
+            _ => {
+                return Err(Error::UnsupportedCommand("indirect execution set type"));
+            }
+        }
+        Ok(())
+    }
+
+    fn update_indirect_pipelines(
+        &mut self,
+        id: ObjectId,
+        set: &lampas_model::vulkan::IndirectExecutionSet,
+        max_count: u32,
+    ) -> Result<(), Error> {
+        let Some(update) = self.indirect_devices[self.owner(id)?].update_execution_set_pipeline
+        else {
+            return Ok(());
+        };
+        let realm = self.owner(id)?;
+        let handle = *self
+            .indirect_execution_sets
+            .get(&id)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        let writes = set
+            .pipelines
+            .iter()
+            .enumerate()
+            .skip(set.initial as usize)
+            .take(max_count.saturating_sub(set.initial) as usize)
+            .map(|(index, pipeline)| {
+                let pipeline = self
+                    .graphics_pipelines
+                    .get(pipeline)
+                    .or_else(|| self.compute_pipelines.get(pipeline))
+                    .or_else(|| self.ray_tracing_pipelines.get(pipeline))
+                    .copied()
+                    .ok_or(Error::MissingObject(pipeline.raw()))?;
+                Ok(WriteIndirectExecutionSetPipeline {
+                    s_type: STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT,
+                    p_next: std::ptr::null(),
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    pipeline: pipeline.as_raw(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if !writes.is_empty() {
+            unsafe {
+                update(
+                    self.devices[realm].handle().as_raw(),
+                    handle,
+                    u32::try_from(writes.len()).unwrap_or(u32::MAX),
+                    writes.as_ptr(),
+                )
+            };
+        }
+        Ok(())
+    }
+
+    fn update_indirect_shaders(
+        &mut self,
+        id: ObjectId,
+        set: &lampas_model::vulkan::IndirectExecutionSet,
+    ) -> Result<(), Error> {
+        let Some(update) = self.indirect_devices[self.owner(id)?].update_execution_set_shader
+        else {
+            return Ok(());
+        };
+        let realm = self.owner(id)?;
+        let handle = *self
+            .indirect_execution_sets
+            .get(&id)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        let writes = set
+            .shaders
+            .iter()
+            .enumerate()
+            .skip(set.initial as usize)
+            .map(|(index, shader)| {
+                let shader = self
+                    .shader_objects
+                    .get(shader)
+                    .copied()
+                    .ok_or(Error::MissingObject(shader.raw()))?;
+                Ok(WriteIndirectExecutionSetShader {
+                    s_type: STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT,
+                    p_next: std::ptr::null(),
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    shader: shader.as_raw(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if !writes.is_empty() {
+            unsafe {
+                update(
+                    self.devices[realm].handle().as_raw(),
+                    handle,
+                    u32::try_from(writes.len()).unwrap_or(u32::MAX),
+                    writes.as_ptr(),
+                )
+            };
+        }
+        Ok(())
     }
 
     fn create_micromap(
@@ -1275,12 +1689,23 @@ impl Scene {
         buffer: &lampas_model::vulkan::Buffer,
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(buffer.sharing_mode as i32);
-        let info = vk::BufferCreateInfo::default()
+        let wide = buffer.usage & 0x8000_0000 != 0;
+        let usage2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+            .usage(vk::BufferUsageFlags2KHR::from_raw(u64::from(buffer.usage)));
+        let mut info = vk::BufferCreateInfo::default()
             .flags(vk::BufferCreateFlags::from_raw(buffer.flags))
             .size(buffer.size)
-            .usage(vk::BufferUsageFlags::from_raw(buffer.usage))
+            .usage(if wide {
+                vk::BufferUsageFlags::empty()
+            } else {
+                vk::BufferUsageFlags::from_raw(buffer.usage)
+            })
             .sharing_mode(sharing)
             .queue_family_indices(&buffer.queue_families);
+        if wide {
+            info.p_next = (&usage2 as *const vk::BufferUsageFlags2CreateInfoKHR<'_>)
+                .cast::<std::ffi::c_void>();
+        }
         let handle = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
@@ -2874,9 +3299,22 @@ impl Scene {
         let devices = std::mem::take(&mut self.devices);
         let accelerations = std::mem::take(&mut self.accelerations);
         let _ = std::mem::take(&mut self.ray_tracings);
+        let indirect = std::mem::take(&mut self.indirect_devices);
         let owners = std::mem::take(&mut self.owners);
         let device_of = |id: ObjectId| &devices[owners.get(&id).copied().unwrap_or(0)];
         unsafe {
+            for (id, set) in std::mem::take(&mut self.indirect_execution_sets) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = indirect[realm].destroy_execution_set {
+                    destroy(devices[realm].handle().as_raw(), set, std::ptr::null());
+                }
+            }
+            for (id, layout) in std::mem::take(&mut self.indirect_layouts) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = indirect[realm].destroy_layout {
+                    destroy(devices[realm].handle().as_raw(), layout, std::ptr::null());
+                }
+            }
             for (id, shader) in std::mem::take(&mut self.shader_objects) {
                 let realm = owners.get(&id).copied().unwrap_or(0);
                 if let Some(destroy) = self.shader_object_destroys[realm] {

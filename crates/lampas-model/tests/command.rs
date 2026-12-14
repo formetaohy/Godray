@@ -1,8 +1,9 @@
 use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
 use lampas_model::vulkan::command::tag;
 use lampas_model::vulkan::{
-    BufferSlice, BuildRange, BuildRanges, Command, Indirect2Dispatch, IndirectBuild, SbtRegion,
-    SubresourceLayers, SubresourceRange,
+    BufferSlice, BuildRange, BuildRanges, Command, GeneratedCommandsInfo, Indirect2Dispatch,
+    IndirectBuild, SbtRegion, SubresourceLayers, SubresourceRange,
 };
 
 fn sample_range() -> SubresourceRange {
@@ -365,4 +366,59 @@ fn command_tags_are_sequential_from_zero() {
     assert_eq!(tag::WRITE_MICROMAPS_PROPERTIES, 83);
     assert_eq!(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY, 84);
     assert_eq!(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE, 85);
+    assert_eq!(tag::EXECUTE_GENERATED_COMMANDS, 86);
+}
+
+#[test]
+fn execute_generated_commands_round_trips_every_operand() {
+    let info = GeneratedCommandsInfo {
+        shader_stages: 0x20,
+        execution_set: ObjectId::from_raw(9),
+        layout: ObjectId::from_raw(10),
+        indirect: BufferSlice {
+            buffer: ObjectId::from_raw(11),
+            offset: 0x40,
+        },
+        indirect_size: 0x80,
+        preprocess: BufferSlice {
+            buffer: ObjectId::from_raw(12),
+            offset: 0x100,
+        },
+        preprocess_size: 0x200,
+        max_sequence_count: 3,
+        sequence_count: Some(BufferSlice {
+            buffer: ObjectId::from_raw(13),
+            offset: 0x300,
+        }),
+        max_draw_count: 4,
+        is_preprocessed: true,
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::EXECUTE_GENERATED_COMMANDS);
+    info.encode(&mut writer);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    match Command::decode(&mut reader).unwrap() {
+        Command::ExecuteGeneratedCommands { info: decoded } => {
+            assert_eq!(decoded.shader_stages, 0x20);
+            assert_eq!(decoded.execution_set, ObjectId::from_raw(9));
+            assert_eq!(decoded.layout, ObjectId::from_raw(10));
+            assert_eq!(decoded.indirect.buffer, ObjectId::from_raw(11));
+            assert_eq!(decoded.indirect.offset, 0x40);
+            assert_eq!(decoded.indirect_size, 0x80);
+            assert_eq!(decoded.preprocess.buffer, ObjectId::from_raw(12));
+            assert_eq!(decoded.preprocess_size, 0x200);
+            assert_eq!(decoded.max_sequence_count, 3);
+            assert_eq!(
+                decoded.sequence_count,
+                Some(BufferSlice {
+                    buffer: ObjectId::from_raw(13),
+                    offset: 0x300
+                })
+            );
+            assert_eq!(decoded.max_draw_count, 4);
+            assert!(decoded.is_preprocessed);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
 }

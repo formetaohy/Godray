@@ -3440,6 +3440,65 @@ pub unsafe extern "system" fn trace_rays_indirect2(
     );
 }
 
+pub unsafe extern "system" fn preprocess_generated_commands_ext(
+    command_buffer: vk::CommandBuffer,
+    info: *const lampas_model::vulkan::indirect::GeneratedCommandsInfoExt,
+    state_command_buffer: vk::CommandBuffer,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, _entry| {
+            let Some(call) = state::next_function(
+                next.cmd_preprocess_generated_commands_ext,
+                "vkCmdPreprocessGeneratedCommandsEXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info, state_command_buffer) };
+        },
+        || {
+            if let Some(next) = state::command_buffer_next(command_buffer)
+                && let Some(call) = next.cmd_preprocess_generated_commands_ext
+            {
+                unsafe { call(command_buffer, info, state_command_buffer) };
+            }
+        },
+    );
+}
+
+pub unsafe extern "system" fn execute_generated_commands_ext(
+    command_buffer: vk::CommandBuffer,
+    is_preprocessed: vk::Bool32,
+    info: *const lampas_model::vulkan::indirect::GeneratedCommandsInfoExt,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_execute_generated_commands_ext,
+                "vkCmdExecuteGeneratedCommandsEXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, is_preprocessed, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            let Some(info) = crate::dgc::generated_commands_info(info, is_preprocessed != 0) else {
+                return;
+            };
+            crate::emit::indirect::execute_generated_commands(entry, &info);
+        },
+        || {
+            if let Some(next) = state::command_buffer_next(command_buffer)
+                && let Some(call) = next.cmd_execute_generated_commands_ext
+            {
+                unsafe { call(command_buffer, is_preprocessed, info) };
+            }
+        },
+    );
+}
+
 pub unsafe extern "system" fn trace_rays_nv(
     command_buffer: vk::CommandBuffer,
     raygen: vk::Buffer,

@@ -176,6 +176,10 @@ pub enum DrawCall {
         max_draw_count: u32,
         stride: u32,
     },
+    Generated {
+        sequences: u32,
+        action: lampas_model::vulkan::GeneratedAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4695,6 +4699,86 @@ impl<'a> Walker<'a> {
                         .detailed(crate::access::TRANSFER_WRITE_DETAIL),
                     ],
                 );
+            }
+            Command::ExecuteGeneratedCommands { info } => {
+                let layout = match self
+                    .capture
+                    .objects
+                    .get(info.layout)
+                    .map(|entry| &entry.object)
+                {
+                    Some(Object::IndirectCommandsLayout(layout)) => layout,
+                    _ => {
+                        return Err(crate::Error::InvalidGeneratedCommands(info.layout));
+                    }
+                };
+                let action = layout
+                    .action()
+                    .ok_or(crate::Error::InvalidGeneratedCommands(info.layout))?;
+                let label = format!(
+                    "ExecuteGeneratedCommands({}, {}, {} sequences, {})",
+                    self.capture.object_label(info.layout),
+                    if info.execution_set.is_none() {
+                        "bound pipeline".to_owned()
+                    } else {
+                        self.capture.object_label(info.execution_set)
+                    },
+                    info.max_sequence_count,
+                    action.name()
+                );
+                let mut reads = Vec::new();
+                if !info.indirect.buffer.is_none() && info.indirect_size != 0 {
+                    reads.push(
+                        ResourceEdge::read_span(
+                            info.indirect.buffer,
+                            buffer_span(
+                                self.capture,
+                                info.indirect.buffer,
+                                info.indirect.offset,
+                                Some(info.indirect_size),
+                            )?,
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    );
+                }
+                if let Some(sequence_count) = info.sequence_count
+                    && !sequence_count.buffer.is_none()
+                {
+                    reads.push(
+                        ResourceEdge::read_span(
+                            sequence_count.buffer,
+                            buffer_span(
+                                self.capture,
+                                sequence_count.buffer,
+                                sequence_count.offset,
+                                Some(4),
+                            )?,
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    );
+                }
+                if action.is_dispatch() {
+                    let mut edges = self.dispatch_edges(COMPUTE_BIND_POINT)?;
+                    edges.extend(reads);
+                    let index = self.push_leaf_at(EventKind::Dispatch, label, COMPUTE_BIND_POINT);
+                    self.events[index].edges = merge_edges(edges);
+                } else if action.is_ray_tracing() {
+                    let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT)?;
+                    edges.extend(reads);
+                    let index =
+                        self.push_leaf_at(EventKind::Dispatch, label, RAY_TRACING_BIND_POINT);
+                    self.events[index].edges = merge_edges(edges);
+                } else {
+                    self.push_draw_with(
+                        label,
+                        action.indexed(),
+                        reads,
+                        DrawCall::Generated {
+                            sequences: info.max_sequence_count,
+                            action,
+                        },
+                    )?;
+                }
             }
         }
         Ok(())

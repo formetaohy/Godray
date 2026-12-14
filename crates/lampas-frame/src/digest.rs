@@ -532,6 +532,9 @@ impl Builder<'_> {
                 self.catalog.label(*buffer),
                 self.catalog.label(*count_buffer)
             ),
+            DrawCall::Generated { sequences, action } => {
+                format!("generated(sequences={sequences} action={})", action.name())
+            }
         }
     }
 

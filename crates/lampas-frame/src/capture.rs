@@ -69,6 +69,8 @@ pub enum Error {
     ExecutionDepth { depth: u32 },
     #[error("descriptor set {set} layout is missing from the capture")]
     MissingDescriptorLayout { set: ObjectId },
+    #[error("indirect commands layout #{0} is missing from the capture or carries no action token")]
+    InvalidGeneratedCommands(ObjectId),
     #[error("descriptor set {set} binding {binding} is not a declared dynamic binding")]
     UndeclaredDynamicBinding { set: ObjectId, binding: u32 },
     #[error(

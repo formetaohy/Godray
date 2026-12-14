@@ -8,6 +8,7 @@ use crate::codec::{
 };
 use crate::error::{Error, Result};
 use crate::vulkan::command::{Rect, Viewport};
+use crate::vulkan::indirect::{IndirectCommandsLayout, IndirectExecutionSet};
 use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
@@ -81,6 +82,8 @@ pub enum Object {
     Micromap(Micromap),
     RayTracingPipeline(RayTracingPipeline),
     ShaderObject(ShaderObject),
+    IndirectCommandsLayout(IndirectCommandsLayout),
+    IndirectExecutionSet(IndirectExecutionSet),
 }
 
 impl Object {
@@ -128,6 +131,8 @@ impl Object {
             Self::Micromap(_) => ObjectKind::Micromap,
             Self::RayTracingPipeline(_) => ObjectKind::RayTracingPipeline,
             Self::ShaderObject(_) => ObjectKind::ShaderObject,
+            Self::IndirectCommandsLayout(_) => ObjectKind::IndirectCommandsLayout,
+            Self::IndirectExecutionSet(_) => ObjectKind::IndirectExecutionSet,
         }
     }
 
@@ -242,6 +247,14 @@ impl Object {
                 value.encode(writer);
                 Ok(())
             }
+            Self::IndirectCommandsLayout(value) => {
+                writer.u8(26);
+                value.encode(writer)
+            }
+            Self::IndirectExecutionSet(value) => {
+                writer.u8(27);
+                value.encode(writer)
+            }
         }
     }
 
@@ -273,6 +286,8 @@ impl Object {
             23 => Self::ShaderObject(ShaderObject::decode(reader)?),
             24 => Self::Fence(crate::vulkan::query::FenceObject::decode(reader)?),
             25 => Self::Micromap(Micromap::decode(reader)?),
+            26 => Self::IndirectCommandsLayout(IndirectCommandsLayout::decode(reader)?),
+            27 => Self::IndirectExecutionSet(IndirectExecutionSet::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -1030,6 +1045,7 @@ pub struct GraphicsPipeline {
     pub line_stipple_factor: u32,
     pub line_stipple_pattern: u32,
     pub flags: u32,
+    pub flags2: u64,
     pub library_flags: u32,
     pub states: u32,
     pub libraries: Vec<ObjectId>,
@@ -1184,6 +1200,7 @@ impl GraphicsPipeline {
         writer.u32(self.line_stipple_factor);
         writer.u32(self.line_stipple_pattern);
         writer.u32(self.flags);
+        writer.u64(self.flags2);
         writer.u32(self.library_flags);
         writer.u32(self.states);
         put_vec(writer, &self.libraries, |writer, library| {
@@ -1427,6 +1444,7 @@ impl GraphicsPipeline {
         let line_stipple_factor = reader.u32()?;
         let line_stipple_pattern = reader.u32()?;
         let flags = reader.u32()?;
+        let flags2 = reader.u64()?;
         let library_flags = reader.u32()?;
         let states = reader.u32()?;
         let libraries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
@@ -1647,6 +1665,7 @@ impl GraphicsPipeline {
             line_stipple_factor,
             line_stipple_pattern,
             flags,
+            flags2,
             library_flags,
             states,
             libraries,
@@ -1674,6 +1693,7 @@ pub struct ComputePipeline {
     pub layout: ObjectId,
     pub stage: PipelineStage,
     pub flags: u32,
+    pub flags2: u64,
 }
 
 impl ComputePipeline {
@@ -1681,6 +1701,7 @@ impl ComputePipeline {
         writer.u32(self.layout.raw());
         self.stage.encode(writer)?;
         writer.u32(self.flags);
+        writer.u64(self.flags2);
         Ok(())
     }
 
@@ -1689,6 +1710,7 @@ impl ComputePipeline {
             layout: ObjectId::from_raw(reader.u32()?),
             stage: PipelineStage::decode(reader)?,
             flags: reader.u32()?,
+            flags2: reader.u64()?,
         })
     }
 }
@@ -1792,6 +1814,7 @@ pub struct RayTracingPipeline {
     pub stages: Vec<PipelineStage>,
     pub groups: Vec<ShaderGroup>,
     pub flags: u32,
+    pub flags2: u64,
     pub max_recursion_depth: u32,
     pub dynamic_states: Vec<u32>,
     pub libraries: Vec<ObjectId>,
@@ -1806,6 +1829,7 @@ impl RayTracingPipeline {
             Ok(())
         })?;
         writer.u32(self.flags);
+        writer.u64(self.flags2);
         writer.u32(self.max_recursion_depth);
         put_vec(writer, &self.dynamic_states, |writer, state| {
             writer.u32(*state);
@@ -1824,6 +1848,7 @@ impl RayTracingPipeline {
             stages: get_vec(reader, PipelineStage::decode)?,
             groups: get_vec(reader, ShaderGroup::decode)?,
             flags: reader.u32()?,
+            flags2: reader.u64()?,
             max_recursion_depth: reader.u32()?,
             dynamic_states: get_vec(reader, |reader| Ok(reader.u32()?))?,
             libraries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,

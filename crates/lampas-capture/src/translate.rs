@@ -1219,6 +1219,17 @@ pub fn pipeline_layout(info: &vk::PipelineLayoutCreateInfo<'_>) -> PipelineLayou
     }
 }
 
+fn pipeline_flags2(chain: *const std::ffi::c_void) -> u64 {
+    unsafe {
+        crate::ffi::chain_find::<vk::PipelineCreateFlags2CreateInfoKHR<'_>>(
+            chain,
+            vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+        )
+        .map(|info| (*info).flags.as_raw())
+        .unwrap_or(0)
+    }
+}
+
 pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
@@ -1256,6 +1267,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::PIPELINE_COVERAGE_REDUCTION_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_ENUM_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_REPRESENTATIVE_FRAGMENT_TEST_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -1721,6 +1733,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         line_stipple_factor: rasterization.line_stipple_factor,
         line_stipple_pattern: rasterization.line_stipple_pattern,
         flags: info.flags.as_raw(),
+        flags2: pipeline_flags2(info.p_next),
         library_flags: library_flags(info),
         states: pipeline_states(info),
         libraries,
@@ -2328,6 +2341,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
         &[
             vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
             vk::StructureType::PIPELINE_DYNAMIC_STATE_CREATE_INFO.as_raw(),
+            vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
         ],
     );
     let dynamic_states = unsafe {
@@ -2374,6 +2388,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
         stages,
         groups,
         flags: info.flags.as_raw(),
+        flags2: pipeline_flags2(info.p_next),
         max_recursion_depth: info.max_pipeline_ray_recursion_depth,
         dynamic_states,
         libraries,
@@ -2396,6 +2411,7 @@ pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipe
             specialization: specialization(info.stage.p_specialization_info),
         },
         flags: info.flags.as_raw(),
+        flags2: pipeline_flags2(info.p_next),
     }
 }
 

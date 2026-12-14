@@ -330,16 +330,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_execute_generated_commands_ext,
-    "vkCmdExecuteGeneratedCommandsEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        is_preprocessed: vk::Bool32,
-        p_generated_commands_info: *const c_void
-    ]
-);
-forwarded_command!(
     cmd_execute_generated_commands_nv,
     "vkCmdExecuteGeneratedCommandsNV",
     (),
@@ -368,16 +358,6 @@ forwarded_command!(
         command_buffer: vk::CommandBuffer,
         session: vk::OpticalFlowSessionNV,
         p_execute_info: *const vk::OpticalFlowExecuteInfoNV<'static>
-    ]
-);
-forwarded_command!(
-    cmd_preprocess_generated_commands_ext,
-    "vkCmdPreprocessGeneratedCommandsEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_generated_commands_info: *const c_void,
-        state_command_buffer: vk::CommandBuffer
     ]
 );
 forwarded_command!(
@@ -524,17 +504,11 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdEncodeVideoKHR" => entry(cmd_encode_video_khr as *const ()),
         "vkCmdEndPerTileExecutionQCOM" => entry(cmd_end_per_tile_execution_qcom as *const ()),
         "vkCmdEndVideoCodingKHR" => entry(cmd_end_video_coding_khr as *const ()),
-        "vkCmdExecuteGeneratedCommandsEXT" => {
-            entry(cmd_execute_generated_commands_ext as *const ())
-        }
         "vkCmdExecuteGeneratedCommandsNV" => entry(cmd_execute_generated_commands_nv as *const ()),
         "vkCmdInitializeGraphScratchMemoryAMDX" => {
             entry(cmd_initialize_graph_scratch_memory_amdx as *const ())
         }
         "vkCmdOpticalFlowExecuteNV" => entry(cmd_optical_flow_execute_nv as *const ()),
-        "vkCmdPreprocessGeneratedCommandsEXT" => {
-            entry(cmd_preprocess_generated_commands_ext as *const ())
-        }
         "vkCmdPreprocessGeneratedCommandsNV" => {
             entry(cmd_preprocess_generated_commands_nv as *const ())
         }
@@ -732,11 +706,9 @@ mod tests {
         "vkCmdEncodeVideoKHR",
         "vkCmdEndPerTileExecutionQCOM",
         "vkCmdEndVideoCodingKHR",
-        "vkCmdExecuteGeneratedCommandsEXT",
         "vkCmdExecuteGeneratedCommandsNV",
         "vkCmdInitializeGraphScratchMemoryAMDX",
         "vkCmdOpticalFlowExecuteNV",
-        "vkCmdPreprocessGeneratedCommandsEXT",
         "vkCmdPreprocessGeneratedCommandsNV",
         "vkCmdRefreshObjectsKHR",
         "vkCmdSetCheckpointNV",
@@ -751,7 +723,7 @@ mod tests {
 
     #[test]
     fn trap_returns_forwarders_for_every_typed_command() {
-        assert_eq!(TYPED.len(), 47);
+        assert_eq!(TYPED.len(), 45);
         for name in TYPED {
             assert!(trap(name.as_bytes()).is_some(), "{name}");
         }

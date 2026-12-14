@@ -1832,6 +1832,15 @@ pub struct DeviceNext {
     pub cmd_set_representative_fragment_test_enable: Option<FnCmdSetBool>,
     pub cmd_set_attachment_feedback_loop_enable: Option<FnCmdSetUint>,
     pub cmd_set_depth_clamp_range: Option<FnCmdSetDepthClampRange>,
+    pub cmd_preprocess_generated_commands_ext: Option<crate::dgc::FnCmdPreprocess>,
+    pub cmd_execute_generated_commands_ext: Option<crate::dgc::FnCmdExecute>,
+    pub create_indirect_commands_layout_ext: Option<crate::dgc::FnCreateLayout>,
+    pub destroy_indirect_commands_layout_ext: Option<crate::dgc::FnDestroyLayout>,
+    pub create_indirect_execution_set_ext: Option<crate::dgc::FnCreateExecutionSet>,
+    pub destroy_indirect_execution_set_ext: Option<crate::dgc::FnDestroyExecutionSet>,
+    pub update_indirect_execution_set_pipeline_ext:
+        Option<crate::dgc::FnUpdateExecutionSetPipeline>,
+    pub update_indirect_execution_set_shader_ext: Option<crate::dgc::FnUpdateExecutionSetShader>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -2432,6 +2441,30 @@ impl DeviceNext {
                     c"vkCmdSetAttachmentFeedbackLoopEnableEXT"
                 ),
                 cmd_set_depth_clamp_range: load_optional!(c"vkCmdSetDepthClampRangeEXT"),
+                cmd_preprocess_generated_commands_ext: load_optional!(
+                    c"vkCmdPreprocessGeneratedCommandsEXT"
+                ),
+                cmd_execute_generated_commands_ext: load_optional!(
+                    c"vkCmdExecuteGeneratedCommandsEXT"
+                ),
+                create_indirect_commands_layout_ext: load_optional!(
+                    c"vkCreateIndirectCommandsLayoutEXT"
+                ),
+                destroy_indirect_commands_layout_ext: load_optional!(
+                    c"vkDestroyIndirectCommandsLayoutEXT"
+                ),
+                create_indirect_execution_set_ext: load_optional!(
+                    c"vkCreateIndirectExecutionSetEXT"
+                ),
+                destroy_indirect_execution_set_ext: load_optional!(
+                    c"vkDestroyIndirectExecutionSetEXT"
+                ),
+                update_indirect_execution_set_pipeline_ext: load_optional!(
+                    c"vkUpdateIndirectExecutionSetPipelineEXT"
+                ),
+                update_indirect_execution_set_shader_ext: load_optional!(
+                    c"vkUpdateIndirectExecutionSetShaderEXT"
+                ),
                 get_calibrated_timestamps: load_alias!(
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetCalibratedTimestampsEXT"

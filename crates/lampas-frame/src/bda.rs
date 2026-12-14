@@ -416,6 +416,7 @@ mod tests {
                     specialization: Default::default(),
                 },
                 flags: 0,
+                flags2: 0,
             }),
         );
         (capture, pipeline)

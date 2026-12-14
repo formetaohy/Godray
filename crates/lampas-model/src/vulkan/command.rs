@@ -7,6 +7,7 @@ use crate::codec::{
     put_option_u64, put_uints, put_vec,
 };
 use crate::error::{Error, Result};
+use crate::vulkan::indirect::GeneratedCommandsInfo;
 use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
 
@@ -255,6 +256,7 @@ pub mod tag {
     pub const WRITE_MICROMAPS_PROPERTIES: u8 = 83;
     pub const COPY_ACCELERATION_STRUCTURE_TO_MEMORY: u8 = 84;
     pub const COPY_MEMORY_TO_ACCELERATION_STRUCTURE: u8 = 85;
+    pub const EXECUTE_GENERATED_COMMANDS: u8 = 86;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -303,7 +305,7 @@ pub struct VertexBufferBinding {
     pub stride: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferSlice {
     pub buffer: ObjectId,
     pub offset: u64,
@@ -975,6 +977,9 @@ pub enum Command {
         source: BufferSlice,
         destination: ObjectId,
         mode: u32,
+    },
+    ExecuteGeneratedCommands {
+        info: GeneratedCommandsInfo,
     },
 }
 
@@ -2142,7 +2147,8 @@ impl Command {
             | Self::DrawIndirectByteCount { .. }
             | Self::BindShadingRateImage { .. }
             | Self::CopyAccelerationStructureToMemory { .. }
-            | Self::CopyMemoryToAccelerationStructure { .. } => 0,
+            | Self::CopyMemoryToAccelerationStructure { .. }
+            | Self::ExecuteGeneratedCommands { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2195,6 +2201,7 @@ impl Command {
                 | Self::WriteMemoryMarker { .. }
                 | Self::CopyAccelerationStructureToMemory { .. }
                 | Self::CopyMemoryToAccelerationStructure { .. }
+                | Self::ExecuteGeneratedCommands { .. }
         )
     }
 
@@ -2729,6 +2736,9 @@ impl Command {
                 source: get_buffer_slice(reader)?,
                 destination: get_object(reader)?,
                 mode: reader.u32()?,
+            },
+            tag::EXECUTE_GENERATED_COMMANDS => Self::ExecuteGeneratedCommands {
+                info: GeneratedCommandsInfo::decode(reader)?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -3465,6 +3475,18 @@ impl std::fmt::Display for Command {
                     "BindShadingRateImage(view #{view}, layout {layout})"
                 )
             }
+            Self::ExecuteGeneratedCommands { info } => write!(
+                formatter,
+                "ExecuteGeneratedCommands(layout #{}, set #{}, {} sequences, indirect #{}+{}, preprocess #{}+{}, preprocessed {})",
+                info.layout,
+                info.execution_set,
+                info.max_sequence_count,
+                info.indirect.buffer,
+                info.indirect.offset,
+                info.preprocess.buffer,
+                info.preprocess.offset,
+                info.is_preprocessed
+            ),
         }
     }
 }

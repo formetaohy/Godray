@@ -112,35 +112,68 @@ pub unsafe extern "system" fn create_buffer(
         return unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
     }
     let original = unsafe { *create_info };
+    let usage2 = unsafe {
+        crate::ffi::chain_find::<vk::BufferUsageFlags2CreateInfoKHR<'static>>(
+            original.p_next,
+            vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+        )
+        .map(|info| *info)
+    };
+    let effective = usage2
+        .map(|info| info.usage.as_raw() as u32)
+        .unwrap_or(original.usage.as_raw());
+    if usage2.is_some_and(|info| info.usage.as_raw() > u64::from(u32::MAX)) {
+        state::blocker_now(
+            "vkCreateBuffer used VkBufferUsageFlags2 bits above the capture model's 32-bit usage, so replay cannot preserve every usage bit"
+                .to_owned(),
+        );
+    }
     let patches = with_usage(&original);
     let capturing = state::tables().capturing();
-    let patched = capturing && patches.usage != original.usage;
+    let patched = capturing && (usage2.is_some() || patches.usage != original.usage);
+    let mut patched_usage2 = usage2;
+    let mut patched_info = patches;
+    if let Some(info) = patched_usage2.as_mut() {
+        info.usage = vk::BufferUsageFlags2KHR::from_raw(
+            info.usage.as_raw() | u64::from(TRANSFER_USAGE.as_raw()),
+        );
+        patched_info.p_next =
+            info as *const vk::BufferUsageFlags2CreateInfoKHR<'_> as *const std::ffi::c_void;
+    }
     let mut info = create_info;
     if patched {
-        info = &patches;
+        info = &patched_info;
     }
     let mut result = unsafe { (next.create_buffer)(device, info, allocator, buffer) };
     if !capturing {
         return result;
     }
-    let mut used = patches;
+    let mut used = if usage2.is_some() {
+        effective | TRANSFER_USAGE.as_raw()
+    } else {
+        patches.usage.as_raw()
+    };
     if patched && result != vk::Result::SUCCESS {
         result = unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
-        used = original;
+        used = effective;
     }
     if result != vk::Result::SUCCESS {
         return result;
     }
-    let readable = used.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
+    let readable = used & vk::BufferUsageFlags::TRANSFER_SRC.as_raw() != 0;
     let created = unsafe { *buffer };
-    let sparse = used.flags.contains(vk::BufferCreateFlags::SPARSE_BINDING);
-    let object = Object::Buffer(translate::buffer(&used));
+    let sparse = original
+        .flags
+        .contains(vk::BufferCreateFlags::SPARSE_BINDING);
+    let mut model = original;
+    model.usage = vk::BufferUsageFlags::from_raw(used);
+    let object = Object::Buffer(translate::buffer(&model));
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
-        size: used.size,
+        size: original.size,
         sparse,
         readable,
-        owner: crate::state::Ownership::of(used.sharing_mode),
+        owner: crate::state::Ownership::of(original.sharing_mode),
     };
     state::register_object_shared(
         device,
@@ -3596,6 +3629,208 @@ pub unsafe extern "system" fn get_acceleration_structure_device_address(
     );
     state::set_acceleration_structure_address_shared(id, address);
     address
+}
+
+pub unsafe extern "system" fn create_indirect_commands_layout_ext(
+    device: vk::Device,
+    info: *const lampas_model::vulkan::indirect::IndirectCommandsLayoutCreateInfo,
+    allocator: *const std::ffi::c_void,
+    layout: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_indirect_commands_layout_ext,
+        "vkCreateIndirectCommandsLayoutEXT",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device.as_raw(), info, allocator, layout) };
+    if result != vk::Result::SUCCESS.as_raw() || layout.is_null() || info.is_null() {
+        return vk::Result::from_raw(result);
+    }
+    if !state::tables().capturing() {
+        return vk::Result::from_raw(result);
+    }
+    let Some(object) = crate::dgc::layout_create_info(unsafe { &*info }) else {
+        return vk::Result::from_raw(result);
+    };
+    let created = unsafe { *layout };
+    state::register_object_shared(
+        device,
+        ObjectKind::IndirectCommandsLayout,
+        usize::try_from(created).unwrap_or(usize::MAX),
+        object,
+        ResourceEntry::Other,
+    );
+    vk::Result::from_raw(result)
+}
+
+pub unsafe extern "system" fn destroy_indirect_commands_layout_ext(
+    device: vk::Device,
+    layout: u64,
+    allocator: *const std::ffi::c_void,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_indirect_commands_layout_ext,
+        "vkDestroyIndirectCommandsLayoutEXT",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device.as_raw(), layout, allocator) };
+    state::destroy_object_shared(
+        ObjectKind::IndirectCommandsLayout,
+        usize::try_from(layout).unwrap_or(usize::MAX),
+    );
+}
+
+pub unsafe extern "system" fn create_indirect_execution_set_ext(
+    device: vk::Device,
+    info: *const lampas_model::vulkan::indirect::IndirectExecutionSetCreateInfo,
+    allocator: *const std::ffi::c_void,
+    set: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_indirect_execution_set_ext,
+        "vkCreateIndirectExecutionSetEXT",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device.as_raw(), info, allocator, set) };
+    if result != vk::Result::SUCCESS.as_raw() || set.is_null() || info.is_null() {
+        return vk::Result::from_raw(result);
+    }
+    if !state::tables().capturing() {
+        return vk::Result::from_raw(result);
+    }
+    let Some(object) = crate::dgc::execution_set_create_info(unsafe { &*info }) else {
+        return vk::Result::from_raw(result);
+    };
+    let created = unsafe { *set };
+    state::register_object_shared(
+        device,
+        ObjectKind::IndirectExecutionSet,
+        usize::try_from(created).unwrap_or(usize::MAX),
+        object,
+        ResourceEntry::Other,
+    );
+    vk::Result::from_raw(result)
+}
+
+pub unsafe extern "system" fn destroy_indirect_execution_set_ext(
+    device: vk::Device,
+    set: u64,
+    allocator: *const std::ffi::c_void,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_indirect_execution_set_ext,
+        "vkDestroyIndirectExecutionSetEXT",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device.as_raw(), set, allocator) };
+    state::destroy_object_shared(
+        ObjectKind::IndirectExecutionSet,
+        usize::try_from(set).unwrap_or(usize::MAX),
+    );
+}
+
+pub unsafe extern "system" fn update_indirect_execution_set_pipeline_ext(
+    device: vk::Device,
+    set: u64,
+    count: u32,
+    writes: *const lampas_model::vulkan::indirect::WriteIndirectExecutionSetPipeline,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(update) = state::next_function(
+        next.update_indirect_execution_set_pipeline_ext,
+        "vkUpdateIndirectExecutionSetPipelineEXT",
+    ) else {
+        return;
+    };
+    unsafe { update(device.as_raw(), set, count, writes) };
+    if !state::tables().capturing() || (writes.is_null() && count != 0) {
+        return;
+    }
+    let handle = usize::try_from(set).unwrap_or(usize::MAX);
+    let id = if state::object_known_shared(ObjectKind::IndirectExecutionSet, handle) {
+        state::object_id_of(ObjectKind::IndirectExecutionSet, handle)
+    } else {
+        ObjectId::NONE
+    };
+    if id.is_none() {
+        state::blocker_now(
+            "vkUpdateIndirectExecutionSetPipelineEXT updated an indirect execution set the capture never created"
+                .to_owned(),
+        );
+        return;
+    }
+    let writes = if writes.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(writes, count as usize) }
+    };
+    state::update_object_shared(id, |object| {
+        if let Object::IndirectExecutionSet(set) = object {
+            crate::dgc::update_pipeline_writes(set, writes);
+        }
+    });
+}
+
+pub unsafe extern "system" fn update_indirect_execution_set_shader_ext(
+    device: vk::Device,
+    set: u64,
+    count: u32,
+    writes: *const lampas_model::vulkan::indirect::WriteIndirectExecutionSetShader,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(update) = state::next_function(
+        next.update_indirect_execution_set_shader_ext,
+        "vkUpdateIndirectExecutionSetShaderEXT",
+    ) else {
+        return;
+    };
+    unsafe { update(device.as_raw(), set, count, writes) };
+    if !state::tables().capturing() || (writes.is_null() && count != 0) {
+        return;
+    }
+    let handle = usize::try_from(set).unwrap_or(usize::MAX);
+    let id = if state::object_known_shared(ObjectKind::IndirectExecutionSet, handle) {
+        state::object_id_of(ObjectKind::IndirectExecutionSet, handle)
+    } else {
+        ObjectId::NONE
+    };
+    if id.is_none() {
+        state::blocker_now(
+            "vkUpdateIndirectExecutionSetShaderEXT updated an indirect execution set the capture never created"
+                .to_owned(),
+        );
+        return;
+    }
+    let writes = if writes.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(writes, count as usize) }
+    };
+    state::update_object_shared(id, |object| {
+        if let Object::IndirectExecutionSet(set) = object {
+            crate::dgc::update_shader_writes(set, writes);
+        }
+    });
 }
 
 pub unsafe extern "system" fn create_micromap(

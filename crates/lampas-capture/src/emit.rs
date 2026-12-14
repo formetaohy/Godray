@@ -8,6 +8,7 @@ use crate::state::{self, RecordingState, RecordingUpdate, tables};
 pub mod descriptor;
 pub mod draw;
 pub mod dynamic;
+pub mod indirect;
 pub mod marker;
 pub mod micromap;
 pub mod render;

@@ -1453,6 +1453,10 @@ pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
         ),
         "acceleration" => matches!(entry.object, Object::AccelerationStructure(_)),
         "micromap" => matches!(entry.object, Object::Micromap(_)),
+        "indirect" | "generated" => matches!(
+            entry.object,
+            Object::IndirectCommandsLayout(_) | Object::IndirectExecutionSet(_)
+        ),
         "descriptor" => matches!(
             entry.object,
             Object::DescriptorSet(_) | Object::DescriptorSetLayout(_)
@@ -1725,6 +1729,24 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             names::sampler_ycbcr_model(conversion.model),
             names::sampler_ycbcr_range(conversion.range),
             names::chroma_location(conversion.x_chroma_offset)
+        ),
+        Object::IndirectCommandsLayout(layout) => format!(
+            "flags={:#x} stages={} stride={} layout={} tokens={}",
+            layout.flags,
+            names::shader_stage(layout.shader_stages),
+            layout.stride,
+            label(capture, layout.pipeline_layout),
+            layout.tokens.len()
+        ),
+        Object::IndirectExecutionSet(set) => format!(
+            "type={} initial={} max={} pipelines={} shaders={} layouts={} pushRanges={}",
+            set.kind,
+            set.initial,
+            set.max_count,
+            set.pipelines.len(),
+            set.shaders.len(),
+            set.shader_layouts.len(),
+            set.push_ranges.len()
         ),
     }
 }

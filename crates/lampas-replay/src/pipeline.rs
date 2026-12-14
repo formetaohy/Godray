@@ -164,6 +164,11 @@ impl PipelineInputs {
                 }
             }
         }
+        for entry in capture.objects.iter() {
+            if let Object::IndirectExecutionSet(set) = &entry.object {
+                bound.extend(set.pipelines.iter().copied().filter(|id| !id.is_none()));
+            }
+        }
         include_libraries(capture, &mut bound);
         let mut graphics = Vec::new();
         let mut compute = Vec::new();
@@ -1502,6 +1507,12 @@ pub(crate) fn compile_graphics(
     if let Some(discard) = discard_rectangles.as_mut() {
         info = info.push_next(discard);
     }
+    let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
+    if pipeline.flags2 != 0 {
+        flags2.p_next = info.p_next;
+        info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
+    }
     let pipelines = unsafe {
         target.device.create_graphics_pipelines(
             target.pipeline_cache,
@@ -1614,6 +1625,12 @@ fn compile_ray_tracing(
         chain = (&library_chain as *const vk::PipelineLibraryCreateInfoKHR<'_>).cast();
     }
     info.p_next = chain;
+    let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
+    if pipeline.flags2 != 0 {
+        flags2.p_next = info.p_next;
+        info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
+    }
     let pipelines = unsafe {
         target.ray_tracing.create_ray_tracing_pipelines(
             vk::DeferredOperationKHR::null(),
@@ -1658,6 +1675,12 @@ fn compile_compute(
         .layout(layout);
     if let Some(specialization) = specialization_info.as_ref() {
         info = info.stage(info.stage.specialization_info(specialization));
+    }
+    let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
+    if pipeline.flags2 != 0 {
+        flags2.p_next = info.p_next;
+        info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
     let pipelines = unsafe {
         target.device.create_compute_pipelines(
@@ -1748,6 +1771,7 @@ mod tests {
             stages: Vec::new(),
             groups: Vec::new(),
             flags: 0,
+            flags2: 0,
             max_recursion_depth: 1,
             dynamic_states: Vec::new(),
             libraries,

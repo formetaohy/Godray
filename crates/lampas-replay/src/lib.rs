@@ -8,6 +8,7 @@ pub mod federation;
 pub mod history;
 pub mod hostdescriptor;
 pub mod hostimage;
+pub mod indirect;
 pub mod mesh;
 pub mod multisample;
 pub mod object;

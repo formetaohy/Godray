@@ -1,6 +1,7 @@
 pub mod command;
 pub mod content;
 pub mod host;
+pub mod indirect;
 pub mod layout;
 pub mod manifest;
 pub mod metadata;
@@ -30,6 +31,10 @@ pub use content::{
 pub use host::{
     HostDescriptorRange, HostDescriptorWrite, HostImageEvent, HostImageOp, HostWrite,
     ImageCopyRegion, ImageWrite, LayoutTransition as HostLayoutTransition, ResourceDescriptor,
+};
+pub use indirect::{
+    GeneratedAction, GeneratedCommandsInfo, IndirectCommandsLayout, IndirectCommandsToken,
+    IndirectExecutionSet, IndirectTokenData,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,
