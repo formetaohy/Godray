@@ -1,24 +1,23 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lampas_core::GraphicsApi;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::chunk::{END_PAYLOAD_LEN, ids};
+use crate::chunk::{END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
+use crate::header::DigestScheme;
 use crate::header::{HEADER_LEN, Header};
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
-use crate::spool::{ChunkSpool, DedupBlock, Encoded};
-use crate::stream::{CHUNK_HEADER_LEN, StreamStats};
+use crate::spool::{ChunkSpool, DEDUP_KEY_BYTES, DedupBlock, Encoded, chunk_header};
+use crate::stream::{CHUNK_HEADER_LEN, MAX_FRAGMENT_BYTES, StreamStats};
 use crate::writer::{
     Limits, Section, Sink, Written, chunk_record, dedup_index_payload, publish, temporary_path,
 };
-
-const HASH_BLOCK_BYTES: usize = 4 << 20;
 
 pub struct LiveWriter {
     core: Arc<Mutex<Core>>,
@@ -41,6 +40,7 @@ struct Core {
     position: u64,
     directory_len: usize,
     entries: BTreeMap<SectionKind, SectionEntry>,
+    section_digests: BTreeMap<SectionKind, [u8; 16]>,
     content: Option<ContentState>,
     stats: StreamStats,
     committed: bool,
@@ -53,6 +53,7 @@ struct ContentState {
     stats: StreamStats,
     dedup: Vec<([u8; 16], u64)>,
     seen: HashSet<[u8; 16]>,
+    hasher: Xxh3,
 }
 
 impl LiveWriter {
@@ -87,6 +88,7 @@ impl LiveWriter {
                 position: HEADER_LEN as u64,
                 directory_len: SectionDirectory::encoded_len(kinds.len()),
                 entries: BTreeMap::new(),
+                section_digests: BTreeMap::new(),
                 content: None,
                 stats: StreamStats::default(),
                 committed: false,
@@ -139,6 +141,109 @@ impl ContentStream {
         self.push_encoded_group(vec![encoded])
     }
 
+    pub fn push_dedup_run(
+        &self,
+        category: Category,
+        key: [u8; 16],
+        parts: &[&[u8]],
+    ) -> Result<(), Error> {
+        let data_len = parts.iter().map(|part| part.len()).sum::<usize>();
+        let raw_len = DEDUP_KEY_BYTES
+            .checked_add(data_len)
+            .and_then(|raw| u32::try_from(raw).ok())
+            .ok_or(Error::ChunkTooLarge {
+                id: ids::DEDUP_BLOCK,
+                size: data_len as u64,
+            })?;
+        if raw_len as usize > MAX_FRAGMENT_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id: ids::DEDUP_BLOCK,
+                size: raw_len as u64,
+            });
+        }
+        let compressed = crate::policy::compress_parts(category, parts)?;
+        let stored_data_len = compressed.as_ref().map_or(data_len, Vec::len);
+        let stored_len = DEDUP_KEY_BYTES
+            .checked_add(stored_data_len)
+            .and_then(|stored| u32::try_from(stored).ok())
+            .ok_or(Error::ChunkTooLarge {
+                id: ids::DEDUP_BLOCK,
+                size: stored_data_len as u64,
+            })?;
+        if u64::from(stored_len) > MAX_CHUNK_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id: ids::DEDUP_BLOCK,
+                size: u64::from(stored_len),
+            });
+        }
+        let mut hasher = Xxh3::new();
+        hasher.update(&key);
+        for part in parts {
+            hasher.update(part);
+        }
+        let header = chunk_header(
+            ids::DEDUP_BLOCK,
+            category,
+            0,
+            false,
+            false,
+            raw_len,
+            hasher.digest(),
+            stored_len,
+            compressed.is_some(),
+        );
+        let mut core = lock(&self.core);
+        core.ensure_open()?;
+        core.start_content()?;
+        let offset = core.position;
+        let write = |sink: &mut crate::writer::Sink| -> std::io::Result<()> {
+            sink.write_all(&header)?;
+            sink.write_all(&key)?;
+            match &compressed {
+                Some(stored) => sink.write_all(stored),
+                None => {
+                    for part in parts {
+                        sink.write_all(part)?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+        let outcome = write(core.sink.as_mut().expect("lampas live writer stays open"));
+        if let Err(error) = outcome {
+            core.failed = true;
+            return Err(error.into());
+        }
+        core.position = core
+            .position
+            .saturating_add((CHUNK_HEADER_LEN + DEDUP_KEY_BYTES + stored_data_len) as u64);
+        let content = core
+            .content
+            .as_mut()
+            .expect("lampas content writes begin after the content section opens");
+        content.chunks = content.chunks.saturating_add(1);
+        content.hasher.update(&header);
+        content.hasher.update(&key);
+        match &compressed {
+            Some(stored) => content.hasher.update(stored),
+            None => {
+                for part in parts {
+                    content.hasher.update(part);
+                }
+            }
+        }
+        content.stats.account(
+            category,
+            u64::from(raw_len),
+            u64::from(stored_len),
+            compressed.is_some(),
+        );
+        if content.seen.insert(key) {
+            content.dedup.push((key, offset));
+        }
+        Ok(())
+    }
+
     fn push_encoded_group(&self, encoded: Vec<Encoded>) -> Result<(), Error> {
         let mut core = lock(&self.core);
         core.ensure_open()?;
@@ -178,6 +283,7 @@ impl Core {
         let mut sink = Sink::new(file, limits);
         let header = Header {
             api: self.api,
+            digest: DigestScheme::Sections,
             directory_len: u32::try_from(self.directory_len)
                 .expect("lampas section directory fits the capture format"),
         };
@@ -219,6 +325,7 @@ impl Core {
             stats: StreamStats::default(),
             dedup: Vec::new(),
             seen: HashSet::new(),
+            hasher: Xxh3::new(),
         });
         Ok(())
     }
@@ -237,6 +344,7 @@ impl Core {
             return Err(error.into());
         }
         self.position = self.position.saturating_add(encoded.bytes.len() as u64);
+        content.hasher.update(&encoded.bytes);
         content.chunks = content.chunks.saturating_add(1);
         content.stats.account(
             encoded.category,
@@ -269,6 +377,7 @@ impl Core {
                 length: 0,
                 chunks: 0,
             });
+            self.section_digests.insert(kind, crate::digest::empty());
             return Ok(());
         }
         let mut dedup = content.dedup.clone();
@@ -288,6 +397,7 @@ impl Core {
                 .as_mut()
                 .expect("lampas content section stays open while it seals");
             content.chunks = content.chunks.saturating_add(1);
+            content.hasher.update(&record);
             content.stats.account(
                 Category::Metadata,
                 payload.len() as u64,
@@ -300,6 +410,7 @@ impl Core {
             .as_ref()
             .expect("lampas content section stays open while it seals");
         let length = self.position.saturating_sub(content.base);
+        let digest = content.hasher.digest128().to_le_bytes();
         self.entries.insert(
             kind,
             SectionEntry {
@@ -309,6 +420,7 @@ impl Core {
                 chunks: content.chunks,
             },
         );
+        self.section_digests.insert(kind, digest);
         let stats = content.stats;
         self.stats.merge(&stats);
         Ok(())
@@ -329,10 +441,12 @@ impl Core {
             return Err(Error::SectionOrder(section.kind.name()));
         }
         let offset = self.position;
-        let outcome = section.spool.write_to_unhashed(
+        let mut hasher = Xxh3::new();
+        let outcome = section.spool.write_to(
             self.sink
                 .as_mut()
                 .expect("lampas live writer opens before appending"),
+            &mut hasher,
         );
         if let Err(error) = outcome {
             self.failed = true;
@@ -355,6 +469,7 @@ impl Core {
                     self.failed = true;
                     return Err(error.into());
                 }
+                hasher.update(&record);
                 self.position = self.position.saturating_add(record.len() as u64);
                 chunks = chunks.saturating_add(1);
                 let mut stats = *section.spool.stats();
@@ -371,6 +486,8 @@ impl Core {
         } else {
             self.stats.merge(section.spool.stats());
         }
+        self.section_digests
+            .insert(section.kind, hasher.digest128().to_le_bytes());
         self.entries.insert(
             section.kind,
             SectionEntry {
@@ -448,13 +565,23 @@ impl Core {
             self.failed = true;
             return Err(error.into());
         }
-        let digest = match hash_file(&self.temporary, self.position) {
-            Ok(digest) => digest,
-            Err(error) => {
-                self.failed = true;
-                return Err(error);
-            }
+        let header = Header {
+            api: self.api,
+            digest: DigestScheme::Sections,
+            directory_len: u32::try_from(self.directory_len)
+                .expect("lampas section directory fits the capture format"),
         };
+        let mut prefix = header.encode().to_vec();
+        prefix.extend_from_slice(&chunk_record(ids::SECTION_DIRECTORY, &payload));
+        let mut digests = Vec::with_capacity(directory.entries().len());
+        for entry in directory.entries() {
+            let digest = *self
+                .section_digests
+                .get(&entry.kind)
+                .ok_or(Error::SectionMissing(entry.kind.name()))?;
+            digests.push((entry.kind, entry.chunks, entry.length, digest));
+        }
+        let digest = crate::digest::root(&prefix, digests);
         let declared = 1 + self.entries.values().map(|entry| entry.chunks).sum::<u64>();
         let mut end = lampas_core::binary::Writer::new();
         end.u64(declared);
@@ -492,21 +619,6 @@ impl Drop for Core {
             let _ = std::fs::remove_file(&self.temporary);
         }
     }
-}
-
-fn hash_file(path: &Path, len: u64) -> Result<[u8; 16], Error> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut hasher = Xxh3::new();
-    let mut buffer = vec![0u8; HASH_BLOCK_BYTES];
-    let mut remaining = len;
-    while remaining > 0 {
-        let want = remaining.min(HASH_BLOCK_BYTES as u64) as usize;
-        reader.read_exact(&mut buffer[..want])?;
-        hasher.update(&buffer[..want]);
-        remaining -= want as u64;
-    }
-    Ok(hasher.digest128().to_le_bytes())
 }
 
 fn lock(core: &Arc<Mutex<Core>>) -> MutexGuard<'_, Core> {
@@ -585,6 +697,42 @@ mod tests {
         );
         drop(reader);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn direct_dedup_run_matches_the_assembled_block_bytes() {
+        let data = b"lampas-direct-dedup-run".repeat(4);
+        let (head, tail) = data.split_at(37);
+        let parts = [head, tail];
+        let key = xxhash_rust::xxh3::xxh3_128(&data).to_le_bytes();
+        let block_path = unique_path("dedup-block");
+        let run_path = unique_path("dedup-run");
+        for path in [&block_path, &run_path] {
+            let writer = LiveWriter::new(
+                path,
+                GraphicsApi::Vulkan,
+                &[SectionKind::Contents],
+                Some(SectionKind::Contents),
+                None,
+            );
+            let content = writer.content();
+            if path == &block_path {
+                content
+                    .push_dedup_block(Category::Texture, DedupBlock::new(&data))
+                    .unwrap();
+            } else {
+                content
+                    .push_dedup_run(Category::Texture, key, &parts)
+                    .unwrap();
+            }
+            writer.finish(&[]).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&block_path).unwrap(),
+            std::fs::read(&run_path).unwrap()
+        );
+        let _ = std::fs::remove_file(&block_path);
+        let _ = std::fs::remove_file(&run_path);
     }
 
     #[test]

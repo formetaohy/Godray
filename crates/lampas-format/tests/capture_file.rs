@@ -77,6 +77,26 @@ fn write_fixture(fixture: &Fixture) -> u64 {
 }
 
 #[test]
+fn whole_digest_capture_remains_readable() {
+    let fixture = build_fixture("whole-digest");
+    write_fixture(&fixture);
+    let mut bytes = std::fs::read(&fixture.path).unwrap();
+    assert_eq!(bytes[9], 1);
+    let end =
+        bytes.len() - (lampas_format::CHUNK_HEADER_LEN + lampas_format::END_PAYLOAD_LEN as usize);
+    bytes[9] = 0;
+    let digest = xxhash_rust::xxh3::xxh3_128(&bytes[..end]).to_le_bytes();
+    let payload = end + lampas_format::CHUNK_HEADER_LEN;
+    bytes[payload + 8..payload + 24].copy_from_slice(&digest);
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload..payload + 24]).to_le_bytes();
+    bytes[end + 16..end + 24].copy_from_slice(&checksum);
+    std::fs::write(&fixture.path, &bytes).unwrap();
+    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
+    while reader.next_metadata_chunk().unwrap().is_some() {}
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
+#[test]
 fn write_then_read_complete_round_trip_preserves_every_chunk() {
     let fixture = build_fixture("roundtrip");
     let written = write_fixture(&fixture);
@@ -206,7 +226,7 @@ fn reader_rejects_bad_magic_padding_and_truncation() {
 
     let bad_padding = unique_path("bad-padding");
     let mut bytes = pristine.clone();
-    bytes[9] = 1;
+    bytes[10] = 1;
     std::fs::write(&bad_padding, &bytes).unwrap();
     assert!(matches!(
         CaptureReader::open(&bad_padding, Verification::Structural),
@@ -318,6 +338,7 @@ fn raw_file_open_rejects_section_directory_length_claim_beyond_format_limit() {
     let path = unique_path("raw-sd-claim");
     let mut bytes = Header {
         api: GraphicsApi::Vulkan,
+        digest: lampas_format::header::DigestScheme::Whole,
         directory_len: 1u32 << 28,
     }
     .encode()

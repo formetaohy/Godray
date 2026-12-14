@@ -645,16 +645,110 @@ fn middle_reader_between_two_ordered_readers_still_conflicts_with_cross_queue_wr
 }
 
 #[test]
+fn same_queue_submissions_without_a_barrier_leave_a_write_read_race() {
+    let mut capture = capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        0,
+        0,
+        2,
+        vec![Command::CopyBuffer {
+            source: buffer(),
+            destination: second_buffer(),
+            regions: vec![BufferCopy {
+                source_offset: 0,
+                destination_offset: 0,
+                size: 16,
+            }],
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 0).contains(&buffer()));
+}
+
+#[test]
+fn semaphore_signal_scope_orders_the_queue_work_before_it() {
+    let mut capture = capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture.frame_ops.push(FrameOp::Submit(Submission {
+        sequence: 2,
+        queue: 0,
+        frame_index: 0,
+        descriptor_sequence: 0,
+        kind: SubmissionKind::Submit,
+        command_buffers: Vec::new(),
+        waits: Vec::new(),
+        signals: vec![signal(semaphore())],
+        fence: ObjectId::NONE,
+    }));
+    submit(
+        &mut capture,
+        3,
+        1,
+        0,
+        3,
+        vec![Command::CopyBuffer {
+            source: buffer(),
+            destination: second_buffer(),
+            regions: vec![BufferCopy {
+                source_offset: 0,
+                destination_offset: 0,
+                size: 16,
+            }],
+        }],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    assert!(!unordered_resources(&capture, 0).contains(&buffer()));
+}
+
+#[test]
 fn frame_with_more_submissions_than_the_former_node_cap_stays_proven_on_one_queue() {
     let mut capture = capture();
     for sequence in 1..=20_000u64 {
+        let target = id(100_000 + sequence as u32);
+        capture.objects.insert(
+            target,
+            Some(0),
+            format!("buffer-{sequence}"),
+            Object::Buffer(Buffer {
+                size: 16,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
         submit(
             &mut capture,
             sequence,
             0,
             0,
             sequence as u32,
-            vec![fill(buffer())],
+            vec![fill(target)],
             Vec::new(),
             Vec::new(),
         );

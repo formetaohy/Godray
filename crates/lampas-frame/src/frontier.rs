@@ -383,8 +383,12 @@ fn convert_event(
     halves: &mut Vec<ReleaseHalf>,
     accesses: &mut Vec<FrontierAccess>,
 ) {
+    let presentation = matches!(
+        event.kind,
+        crate::frame::EventKind::Acquire | crate::frame::EventKind::Present
+    );
     for edge in &event.edges {
-        if edge.resource.is_none() {
+        if presentation || edge.resource.is_none() {
             continue;
         }
         let mut spans = space_of(capture, edge.resource).intervals(edge.span);

@@ -1,5 +1,6 @@
 pub mod chunk;
 pub mod cursor;
+mod digest;
 pub mod error;
 pub mod header;
 pub mod live;

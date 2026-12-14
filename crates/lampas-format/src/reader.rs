@@ -205,7 +205,11 @@ pub struct CaptureReader {
     api: GraphicsApi,
     directory: SectionDirectory,
     verification: Verification,
+    digest: crate::header::DigestScheme,
+    prefix: Vec<u8>,
     hasher: Option<Xxh3>,
+    section: Option<(SectionKind, Xxh3)>,
+    section_digests: BTreeMap<SectionKind, [u8; 16]>,
     position: u64,
     limit: u64,
     file_len: u64,
@@ -249,19 +253,44 @@ impl CaptureReader {
     ) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
+        let header = read_file_header(&mut reader, None)?;
+        let digest = header.digest;
+        let hashing =
+            verification == Verification::Complete && digest == crate::header::DigestScheme::Whole;
         let mut hasher = Xxh3::new();
-        let hashing = verification == Verification::Complete;
-        let header = read_file_header(&mut reader, hashing.then_some(&mut hasher))?;
+        if hashing {
+            hasher.update(&header.encode());
+        }
         let api = header.api;
         let (directory, cursor, file_len) =
             read_directory_checked(&mut reader, &mut hasher, hashing, &header)?;
+        let prefix = if digest == crate::header::DigestScheme::Sections {
+            let mut payload = lampas_core::binary::Writer::new();
+            directory.encode(&mut payload)?;
+            let payload = payload.finish();
+            if payload.len() != header.directory_len as usize {
+                return Err(Error::SectionCount(payload.len()));
+            }
+            let mut prefix = header.encode().to_vec();
+            prefix.extend_from_slice(&crate::writer::chunk_record(
+                ids::SECTION_DIRECTORY,
+                &payload,
+            ));
+            prefix
+        } else {
+            Vec::new()
+        };
         let end = directory.end();
         Ok(Self {
             file: reader,
             api,
             directory,
             verification,
+            digest,
+            prefix,
             hasher: hashing.then_some(hasher),
+            section: None,
+            section_digests: BTreeMap::new(),
             position: cursor,
             limit: end,
             file_len,
@@ -741,10 +770,20 @@ impl CaptureReader {
                 }
             }
         }
-        if let Some(hasher) = self.hasher.as_ref()
-            && hasher.digest128().to_le_bytes() != digest
-        {
-            return Err(Error::HashMismatch);
+        self.finish_section();
+        if self.verification == Verification::Complete {
+            let computed = match self.digest {
+                crate::header::DigestScheme::Whole => self
+                    .hasher
+                    .as_ref()
+                    .map(|hasher| hasher.digest128().to_le_bytes()),
+                crate::header::DigestScheme::Sections => Some(self.section_root()),
+            };
+            if let Some(computed) = computed
+                && computed != digest
+            {
+                return Err(Error::HashMismatch);
+            }
         }
         if let Some(section) = self.directory.find(SectionKind::Contents) {
             self.validate_dedup_index(
@@ -821,6 +860,9 @@ impl CaptureReader {
         self.position += CHUNK_HEADER_LEN as u64;
         let header = parse_raw_header(&raw_header)?;
         let id = header.id;
+        if id != ids::END {
+            self.hash_header(&raw_header, self.position - CHUNK_HEADER_LEN as u64);
+        }
         if let Some(hasher) = self.hasher.as_mut()
             && id != ids::END
         {
@@ -868,6 +910,7 @@ impl CaptureReader {
         if let Some(hasher) = self.hasher.as_mut() {
             hasher.update(&stored);
         }
+        self.hash_payload(&stored);
         let data = decode_payload(header, stored)?;
         self.check_section(start, header.id)?;
         Ok(data)
@@ -877,13 +920,19 @@ impl CaptureReader {
         let start = self.position - CHUNK_HEADER_LEN as u64;
         let length = u64::from(header.stored_len);
         self.position += length;
-        if let Some(hasher) = self.hasher.as_mut() {
+        let hashed = self.hasher.is_some()
+            || (self.digest == crate::header::DigestScheme::Sections
+                && self.verification == Verification::Complete);
+        if hashed {
             let mut remaining = length;
             let mut scratch = [0u8; 64 * 1024];
             while remaining > 0 {
                 let chunk = remaining.min(scratch.len() as u64) as usize;
                 read_exact(&mut self.file, &mut scratch[..chunk])?;
-                hasher.update(&scratch[..chunk]);
+                if let Some(hasher) = self.hasher.as_mut() {
+                    hasher.update(&scratch[..chunk]);
+                }
+                self.hash_payload(&scratch[..chunk]);
                 remaining -= chunk as u64;
             }
         } else {
@@ -891,6 +940,56 @@ impl CaptureReader {
         }
         self.check_section(start, header.id)?;
         Ok(())
+    }
+
+    fn hash_header(&mut self, raw: &[u8; CHUNK_HEADER_LEN], offset: u64) {
+        if self.digest != crate::header::DigestScheme::Sections
+            || self.verification != Verification::Complete
+        {
+            return;
+        }
+        let Some(section) = self.directory.section_of(offset) else {
+            return;
+        };
+        if self
+            .section
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind != section.kind)
+        {
+            self.finish_section();
+        }
+        let entry = self
+            .section
+            .get_or_insert_with(|| (section.kind, Xxh3::new()));
+        entry.1.update(raw);
+    }
+
+    fn hash_payload(&mut self, bytes: &[u8]) {
+        if let Some((_, hasher)) = self.section.as_mut() {
+            hasher.update(bytes);
+        }
+    }
+
+    fn finish_section(&mut self) {
+        if let Some((kind, hasher)) = self.section.take() {
+            self.section_digests
+                .insert(kind, hasher.digest128().to_le_bytes());
+        }
+    }
+
+    fn section_root(&self) -> [u8; 16] {
+        let sections = self.directory.entries().iter().map(|entry| {
+            (
+                entry.kind,
+                entry.chunks,
+                entry.length,
+                self.section_digests
+                    .get(&entry.kind)
+                    .copied()
+                    .unwrap_or_else(crate::digest::empty),
+            )
+        });
+        crate::digest::root(&self.prefix, sections)
     }
 
     fn check_section(&self, start: u64, id: ChunkId) -> Result<(), Error> {

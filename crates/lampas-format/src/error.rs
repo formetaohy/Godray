@@ -13,6 +13,8 @@ pub enum Error {
     Magic([u8; 8]),
     #[error("capture header carries non zero reserved bytes")]
     HeaderPadding,
+    #[error("unknown capture digest scheme {0}")]
+    DigestScheme(u8),
     #[error("capture header length {found} does not match the {expected} byte header")]
     HeaderLength { found: u64, expected: u64 },
     #[error("capture declares section {0} more than once")]

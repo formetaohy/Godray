@@ -1114,38 +1114,16 @@ impl<'a> RunReader<'a> {
         self.pieces.map_or(0, |set| set.size)
     }
 
-    fn read(&self, start: u64, len: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    fn parts(&self, start: u64, len: usize) -> Option<Vec<&'a [u8]>> {
+        let set = self.pieces?;
         let end = start + len as u64;
-        let Some(set) = self.pieces else {
-            scratch.clear();
-            scratch.resize(len, 0);
-            return scratch.as_slice();
-        };
-        let covering: Vec<&Piece> = set
+        let mut parts = Vec::new();
+        let mut cursor = start;
+        for piece in set
             .pieces
             .iter()
             .filter(|piece| piece.start < end && piece.start + piece.len > start)
-            .collect();
-        if covering.len() == 1 {
-            let piece = covering[0];
-            let within = start - piece.start;
-            return match &piece.source {
-                PieceSource::Bytes { bytes, offset } => {
-                    let at = (*offset + within) as usize;
-                    &bytes[at..at + len]
-                }
-                PieceSource::Device { block, offset } => {
-                    let prepared = self
-                        .prepared
-                        .expect("lampas dedup run reads a prepared staging block");
-                    prepared.bytes(*block, *offset + within, len as u64)
-                }
-            };
-        }
-        scratch.clear();
-        scratch.reserve(len);
-        let mut cursor = start;
-        for piece in covering {
+        {
             let overlap_start = cursor.max(piece.start);
             let overlap_end = end.min(piece.start + piece.len);
             if overlap_start >= overlap_end {
@@ -1156,26 +1134,22 @@ impl<'a> RunReader<'a> {
             match &piece.source {
                 PieceSource::Bytes { bytes, offset } => {
                     let at = (*offset + within) as usize;
-                    scratch.extend_from_slice(&bytes[at..at + take]);
+                    parts.push(&bytes[at..at + take]);
                 }
                 PieceSource::Device { block, offset } => {
                     let prepared = self
                         .prepared
                         .expect("lampas dedup run reads a prepared staging block");
-                    scratch.extend_from_slice(prepared.bytes(
-                        *block,
-                        *offset + within,
-                        take as u64,
-                    ));
+                    parts.push(prepared.bytes(*block, *offset + within, take as u64));
                 }
             }
             cursor = overlap_end;
         }
         assert!(
-            scratch.len() == len,
-            "lampas dedup run stitching must cover the full window its pieces claim"
+            cursor == end,
+            "lampas dedup run parts must cover the full window its pieces claim"
         );
-        scratch.as_slice()
+        Some(parts)
     }
 }
 
@@ -1189,16 +1163,26 @@ fn dedup_run(
     writer: &mut lampas_core::binary::Writer,
     claimed: &mut Vec<[u8; 16]>,
 ) -> Result<(), lampas_format::Error> {
-    let mut window: Vec<u8> = Vec::new();
+    let mut zeros = Vec::new();
     let mut position = 0u64;
     while position < len {
         let take = (len - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
-        let bytes = run.read(start + position, take, &mut window);
-        let block = lampas_format::DedupBlock::new(bytes);
-        let key = block.key();
+        let parts = match run.parts(start + position, take) {
+            Some(parts) => parts,
+            None => {
+                zeros.clear();
+                zeros.resize(take, 0);
+                vec![zeros.as_slice()]
+            }
+        };
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        for part in &parts {
+            hasher.update(part);
+        }
+        let key = hasher.digest128().to_le_bytes();
         if crate::dedup::dedup_table().insert_if_new(&key) {
             claimed.push(key);
-            content.push_dedup_block(category, block)?;
+            content.push_dedup_run(category, key, &parts)?;
         }
         keys.push(key);
         position += take as u64;

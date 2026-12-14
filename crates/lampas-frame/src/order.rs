@@ -1566,6 +1566,13 @@ impl Track {
         if Self::attachment_ordered(previous, current) {
             return false;
         }
+        if previous.pos.queue != HOST_QUEUE
+            && current.pos.queue != HOST_QUEUE
+            && (order.ordered_after_wait(previous.pos.sequence, current.pos.sequence)
+                || order.ordered_after_wait(current.pos.sequence, previous.pos.sequence))
+        {
+            return false;
+        }
         if previous.pos.queue == HOST_QUEUE || current.pos.queue == HOST_QUEUE {
             if previous.pos.queue == HOST_QUEUE && current.pos.queue == HOST_QUEUE {
                 return false;
@@ -1575,8 +1582,8 @@ impl Track {
             }
             return !order.ordered_after_wait(previous.pos.sequence, current.pos.sequence);
         }
-        if order.ordered(previous.pos.sequence, current.pos.sequence)
-            || order.ordered(current.pos.sequence, previous.pos.sequence)
+        if order.memory_ordered(previous.pos.sequence, current.pos.sequence)
+            || order.memory_ordered(current.pos.sequence, previous.pos.sequence)
         {
             return false;
         }
@@ -2023,10 +2030,13 @@ impl ReachScratch {
 struct SubmissionOrder {
     index_of: BTreeMap<u64, usize>,
     successors: Vec<Vec<usize>>,
+    memory: Vec<Vec<usize>>,
     rank: Vec<u32>,
+    memory_rank: Vec<u32>,
     acyclic: bool,
+    memory_acyclic: bool,
     scratch: std::cell::RefCell<ReachScratch>,
-    cache: std::cell::RefCell<BTreeMap<(usize, usize), bool>>,
+    cache: std::cell::RefCell<BTreeMap<(bool, usize, usize), bool>>,
     host_coverage: BTreeMap<u64, u64>,
 }
 
@@ -2090,32 +2100,36 @@ impl Lattice {
     }
 
     fn topological_order(&self) -> Option<Vec<usize>> {
-        let mut indegree: Vec<usize> = vec![0; self.successors.len()];
-        for row in &self.successors {
-            for &successor in row {
-                indegree[successor] += 1;
+        topological(&self.successors)
+    }
+}
+
+fn topological(successors: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let mut indegree: Vec<usize> = vec![0; successors.len()];
+    for row in successors {
+        for &successor in row {
+            indegree[successor] += 1;
+        }
+    }
+    let mut queue: std::collections::VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node, _)| node)
+        .collect();
+    let mut order = Vec::with_capacity(successors.len());
+    while let Some(node) = queue.pop_front() {
+        order.push(node);
+        for &successor in &successors[node] {
+            indegree[successor] -= 1;
+            if indegree[successor] == 0 {
+                queue.push_back(successor);
             }
         }
-        let mut queue: std::collections::VecDeque<usize> = indegree
-            .iter()
-            .enumerate()
-            .filter(|(_, degree)| **degree == 0)
-            .map(|(node, _)| node)
-            .collect();
-        let mut order = Vec::with_capacity(self.successors.len());
-        while let Some(node) = queue.pop_front() {
-            order.push(node);
-            for &successor in &self.successors[node] {
-                indegree[successor] -= 1;
-                if indegree[successor] == 0 {
-                    queue.push_back(successor);
-                }
-            }
-        }
-        match order.len() == self.successors.len() {
-            true => Some(order),
-            false => None,
-        }
+    }
+    match order.len() == successors.len() {
+        true => Some(order),
+        false => None,
     }
 }
 
@@ -2157,13 +2171,13 @@ impl SubmissionOrder {
         nodes.extend(frontier.accesses.iter().map(|access| access.sequence));
         nodes.sort_unstable();
         nodes.dedup();
-        let mut lattice = Lattice::new(
-            nodes
-                .iter()
-                .enumerate()
-                .map(|(index, sequence)| (*sequence, index))
-                .collect(),
-        );
+        let index_map: BTreeMap<u64, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, sequence)| (*sequence, index))
+            .collect();
+        let mut lattice = Lattice::new(index_map.clone());
+        let mut memory = Lattice::new(index_map.clone());
         let mut signals: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
         let mut waits: Vec<(u64, ObjectId, u64)> = Vec::new();
         for operation in capture.frame_ops_for(frame) {
@@ -2267,18 +2281,6 @@ impl SubmissionOrder {
                 .copied()
                 .filter(|queue| *queue != u32::MAX)
         };
-        let mut waits_with_queue: Vec<(u64, ObjectId, u64, Option<u32>)> = waits
-            .iter()
-            .map(|(consumer, semaphore, value)| {
-                (*consumer, *semaphore, *value, queue_of(*consumer))
-            })
-            .collect();
-        waits_with_queue.sort_unstable();
-
-        let frame_sequences: std::collections::BTreeSet<u64> = capture
-            .frame_ops_for(frame)
-            .map(FrameOp::sequence)
-            .collect();
         {
             let mut by_queue: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
             for (sequence, queue) in &submission_queue {
@@ -2293,24 +2295,47 @@ impl SubmissionOrder {
                     lattice.insert_forward(window[0], window[1]);
                 }
             }
-            let frontier_sequences: Vec<u64> = submission_queue
-                .keys()
-                .copied()
-                .filter(|sequence| !frame_sequences.contains(sequence))
-                .collect();
-            for frontier_sequence in frontier_sequences {
-                let Some(frontier_queue) = queue_of(frontier_sequence) else {
+            for operation in capture.frame_ops_for(frame) {
+                let signaled = match operation {
+                    FrameOp::Submit(submission) => (!submission.signals.is_empty()
+                        || !submission.fence.is_none())
+                    .then_some(submission.sequence),
+                    FrameOp::SparseBind(bind) => {
+                        (!bind.signals.is_empty()).then_some(bind.sequence)
+                    }
+                    _ => None,
+                };
+                let Some(sequence) = signaled else {
                     continue;
                 };
-                for frame_sequence in &frame_sequences {
-                    if frontier_sequence < *frame_sequence
-                        && queue_of(*frame_sequence) == Some(frontier_queue)
-                    {
-                        lattice.insert_forward(frontier_sequence, *frame_sequence);
+                let Some(queue) = queue_of(sequence) else {
+                    continue;
+                };
+                for (&candidate, &candidate_queue) in &submission_queue {
+                    if candidate_queue == queue && candidate < sequence {
+                        memory.insert(candidate, sequence);
+                    }
+                }
+            }
+            for signal in &frontier.signals {
+                let Some(queue) = signal.queue else {
+                    continue;
+                };
+                for (&candidate, &candidate_queue) in &submission_queue {
+                    if candidate_queue == queue && candidate < signal.sequence {
+                        memory.insert(candidate, signal.sequence);
                     }
                 }
             }
         }
+        let mut waits_with_queue: Vec<(u64, ObjectId, u64, Option<u32>)> = waits
+            .iter()
+            .map(|(consumer, semaphore, value)| {
+                (*consumer, *semaphore, *value, queue_of(*consumer))
+            })
+            .collect();
+        waits_with_queue.sort_unstable();
+
         struct WaitDemand {
             consumer: u64,
             consumer_queue: Option<u32>,
@@ -2333,7 +2358,7 @@ impl SubmissionOrder {
                 if is_timeline && *signal_value < value {
                     continue;
                 }
-                if lattice.has_edge(*producer, consumer) || trivial.contains(producer) {
+                if memory.has_edge(*producer, consumer) || trivial.contains(producer) {
                     continue;
                 }
                 if !is_timeline
@@ -2358,9 +2383,11 @@ impl SubmissionOrder {
             if is_timeline {
                 for producer in trivial {
                     lattice.insert(producer, consumer);
+                    memory.insert(producer, consumer);
                 }
             } else if let Some(earliest) = trivial.into_iter().min() {
                 lattice.insert(earliest, consumer);
+                memory.insert(earliest, consumer);
                 consumed.entry(semaphore).or_default().insert(earliest);
             }
             demands.push(WaitDemand {
@@ -2384,7 +2411,7 @@ impl SubmissionOrder {
                 if is_timeline && *signal_value < demand.value {
                     continue;
                 }
-                if lattice.has_edge(*producer, consumer) {
+                if memory.has_edge(*producer, consumer) {
                     continue;
                 }
                 if *producer == consumer {
@@ -2399,8 +2426,9 @@ impl SubmissionOrder {
                 if !cross {
                     continue;
                 }
-                if lattice.ordered(*producer, consumer) {
+                if memory.ordered(*producer, consumer) {
                     lattice.insert(*producer, consumer);
+                    memory.insert(*producer, consumer);
                     demand.satisfied = true;
                 }
             }
@@ -2411,6 +2439,7 @@ impl SubmissionOrder {
             }
             if demand.cross_fallback.len() == 1 {
                 lattice.insert(demand.cross_fallback[0], demand.consumer);
+                memory.insert(demand.cross_fallback[0], demand.consumer);
                 continue;
             }
             if !demand.latest_sound {
@@ -2426,6 +2455,7 @@ impl SubmissionOrder {
                     .collect();
                 if remaining.len() == 1 {
                     lattice.insert(remaining[0], demand.consumer);
+                    memory.insert(remaining[0], demand.consumer);
                 }
                 continue;
             }
@@ -2440,6 +2470,7 @@ impl SubmissionOrder {
                 == 1
             {
                 lattice.insert(latest, demand.consumer);
+                memory.insert(latest, demand.consumer);
             }
         }
         let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();
@@ -2485,6 +2516,13 @@ impl SubmissionOrder {
                         for fence in fences {
                             if let Some(armed) = fence_armed(*fence, event.sequence) {
                                 covers(armed, event.sequence);
+                                if let Some(queue) = queue_of(armed) {
+                                    for (&sequence, &submission_queue_id) in &submission_queue {
+                                        if submission_queue_id == queue && sequence <= armed {
+                                            covers(sequence, event.sequence);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2492,6 +2530,13 @@ impl SubmissionOrder {
                         for fence in fences {
                             if let Some(armed) = fence_armed(*fence, event.sequence) {
                                 covers(armed, event.sequence);
+                                if let Some(queue) = queue_of(armed) {
+                                    for (&sequence, &submission_queue_id) in &submission_queue {
+                                        if submission_queue_id == queue && sequence <= armed {
+                                            covers(sequence, event.sequence);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2668,11 +2713,25 @@ impl SubmissionOrder {
             }
         };
         let size = lattice.successors.len();
+        let memory_rank = match topological(&memory.successors) {
+            Some(order) => {
+                let mut rank = vec![0u32; order.len()];
+                for (position, node) in order.iter().enumerate() {
+                    rank[*node] = u32::try_from(position).unwrap_or(u32::MAX);
+                }
+                rank
+            }
+            None => vec![u32::MAX; size],
+        };
+        let memory_acyclic = memory_rank.iter().all(|rank| *rank != u32::MAX);
         Self {
             index_of: lattice.index_of,
             successors: lattice.successors,
+            memory: memory.successors,
             rank,
+            memory_rank,
             acyclic,
+            memory_acyclic,
             scratch: std::cell::RefCell::new(ReachScratch::new(size)),
             cache: std::cell::RefCell::new(BTreeMap::new()),
             host_coverage,
@@ -2686,28 +2745,55 @@ impl SubmissionOrder {
     }
 
     fn ordered(&self, producer: u64, consumer: u64) -> bool {
-        if producer == consumer || !self.acyclic {
+        self.reaches(
+            &self.successors,
+            &self.rank,
+            self.acyclic,
+            false,
+            producer,
+            consumer,
+        )
+    }
+
+    fn memory_ordered(&self, producer: u64, consumer: u64) -> bool {
+        self.reaches(
+            &self.memory,
+            &self.memory_rank,
+            self.memory_acyclic,
+            true,
+            producer,
+            consumer,
+        )
+    }
+
+    fn reaches(
+        &self,
+        successors: &[Vec<usize>],
+        rank: &[u32],
+        acyclic: bool,
+        memory: bool,
+        producer: u64,
+        consumer: u64,
+    ) -> bool {
+        if producer == consumer || !acyclic {
             return false;
         }
         let (Some(&from), Some(&to)) = (self.index_of.get(&producer), self.index_of.get(&consumer))
         else {
             return false;
         };
-        if from == to || self.rank[from] >= self.rank[to] {
+        if from == to || rank[from] >= rank[to] {
             return false;
         }
-        if let Some(&hit) = self.cache.borrow().get(&(from, to)) {
+        if let Some(&hit) = self.cache.borrow().get(&(memory, from, to)) {
             return hit;
         }
-        let reached = self
-            .scratch
-            .borrow_mut()
-            .reaches(&self.successors, from, to);
+        let reached = self.scratch.borrow_mut().reaches(successors, from, to);
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= ORDER_CACHE_LIMIT {
             cache.clear();
         }
-        cache.insert((from, to), reached);
+        cache.insert((memory, from, to), reached);
         reached
     }
 }

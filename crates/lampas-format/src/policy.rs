@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io::Write;
 
 pub const LONG_DISTANCE_MIN_BYTES: usize = 1 << 20;
 pub const WINDOW_LOG: u32 = 27;
@@ -157,4 +158,24 @@ pub fn compress(category: Category, payload: &[u8]) -> std::io::Result<Option<Ve
         inner.compress(payload)
     })?;
     Ok((compressed.len() < payload.len()).then_some(compressed))
+}
+
+pub fn compress_parts(category: Category, parts: &[&[u8]]) -> std::io::Result<Option<Vec<u8>>> {
+    let policy = category.policy();
+    let total = parts.iter().map(|part| part.len()).sum::<usize>();
+    if total < policy.threshold {
+        return Ok(None);
+    }
+    let long_distance = policy.long_distance && total >= LONG_DISTANCE_MIN_BYTES;
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), policy.level)?;
+    encoder.include_checksum(false)?;
+    if long_distance {
+        encoder.long_distance_matching(true)?;
+        encoder.window_log(window_log_for(total))?;
+    }
+    for part in parts {
+        encoder.write_all(part)?;
+    }
+    let compressed = encoder.finish()?;
+    Ok((compressed.len() < total).then_some(compressed))
 }

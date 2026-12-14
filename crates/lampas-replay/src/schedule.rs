@@ -104,14 +104,8 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
                                 .is_some_and(|used| used.contains(&candidate.operation))
                     });
                     available
-                        .clone()
                         .filter(|candidate| candidate.operation < index)
                         .min_by_key(|candidate| candidate.operation)
-                        .or_else(|| {
-                            available
-                                .filter(|candidate| candidate.operation > index)
-                                .min_by_key(|candidate| candidate.operation)
-                        })
                 }
             });
             match producer {
@@ -233,12 +227,12 @@ mod tests {
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
         let semaphore = ObjectId::from_raw(31);
         semaphore_object(&mut capture, semaphore, false);
-        let consumer = submission(1, 1, vec![signal(semaphore, 0)], Vec::new());
-        let producer = submission(2, 0, Vec::new(), vec![signal(semaphore, 0)]);
-        let operations = [Operation::Submit(&consumer), Operation::Submit(&producer)];
+        let producer = submission(1, 0, Vec::new(), vec![signal(semaphore, 0)]);
+        let consumer = submission(2, 1, vec![signal(semaphore, 0)], Vec::new());
+        let operations = [Operation::Submit(&producer), Operation::Submit(&consumer)];
         let plan = plan(&capture, 0, &operations).unwrap();
-        assert_eq!(plan.order, vec![1, 0]);
-        assert_eq!(plan.waits[0].len(), 1);
+        assert_eq!(plan.order, vec![0, 1]);
+        assert_eq!(plan.waits[1].len(), 1);
     }
 
     #[test]
@@ -345,7 +339,7 @@ mod extended_tests {
     }
 
     #[test]
-    fn mutual_waits_form_a_submission_cycle() {
+    fn binary_waits_bind_only_an_earlier_signal() {
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
         let first = ObjectId::from_raw(43);
         let second = ObjectId::from_raw(44);
@@ -354,9 +348,10 @@ mod extended_tests {
         let a = submission(1, 0, vec![signal(second, 0)], vec![signal(first, 0)]);
         let b = submission(2, 1, vec![signal(first, 0)], vec![signal(second, 0)]);
         let operations = [Operation::Submit(&a), Operation::Submit(&b)];
-        assert!(matches!(
-            plan(&capture, 0, &operations),
-            Err(Error::SubmissionCycle)
-        ));
+        let plan = plan(&capture, 0, &operations).unwrap();
+        assert!(plan.waits[0].is_empty());
+        assert_eq!(plan.waits[1].len(), 1);
+        assert_eq!(plan.external[0].len(), 1);
+        assert!(plan.external[1].is_empty());
     }
 }

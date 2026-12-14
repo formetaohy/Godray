@@ -151,6 +151,8 @@ pub(crate) struct JobState {
     poisoned: Mutex<Vec<SlotId>>,
     items: Mutex<Vec<Option<crate::readback::Item>>>,
     remaining: AtomicUsize,
+    reads: AtomicUsize,
+    assembled: AtomicBool,
     bytes: AtomicU64,
 }
 
@@ -160,11 +162,42 @@ impl JobState {
     }
 
     fn finish_item(&self, sequence: u64, lanes: &Lanes) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.assemble(sequence, lanes)
-            }))
+        if self
+            .remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_sub(1)
+            })
             .is_err()
+        {
+            return;
+        }
+        self.finish(sequence, lanes);
+    }
+
+    fn finish_read(&self, sequence: u64, lanes: &Lanes) {
+        if self
+            .reads
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_sub(1)
+            })
+            .is_err()
+        {
+            return;
+        }
+        self.finish(sequence, lanes);
+    }
+
+    fn finish(&self, sequence: u64, lanes: &Lanes) {
+        if self.remaining.load(Ordering::Acquire) != 0 || self.reads.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if self.assembled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.assemble(sequence, lanes)
+        }))
+        .is_err()
         {
             crate::state::capture_fault(format!(
                 "content snapshot {sequence} assembly panicked and its content was dropped"
@@ -322,6 +355,7 @@ fn prepare(task: PrepareTask, lanes: &Lanes) {
             countdown(&job, sequence, lanes, failure.items);
         }
     }
+    job.finish_read(sequence, lanes);
 }
 
 fn countdown(job: &JobState, sequence: u64, lanes: &Lanes, indices: Vec<usize>) {
@@ -423,6 +457,7 @@ fn prepare_once(task: PrepareTask, lanes: &Lanes) {
             "content snapshot {sequence} preparation panicked and the worker survived it"
         ));
         countdown(&job, sequence, lanes, indices);
+        job.finish_read(sequence, lanes);
     }
 }
 
@@ -529,6 +564,7 @@ impl Executor {
         pending.sequence = sequence;
         let total = pending.item_count();
         let reads = std::mem::take(&mut pending.reads);
+        let read_count = reads.len();
         let hosts = std::mem::take(&mut pending.hosts);
         let mut controls = Vec::new();
         for read in &reads {
@@ -553,6 +589,8 @@ impl Executor {
             poisoned: Mutex::new(Vec::new()),
             items: Mutex::new(std::mem::take(&mut pending.items)),
             remaining: AtomicUsize::new(total),
+            reads: AtomicUsize::new(read_count),
+            assembled: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
         });
         self.lanes.jobs.insert(sequence, Arc::clone(&job));
@@ -590,8 +628,8 @@ impl Executor {
                 prepared: None,
             });
         }
-        if total == 0 {
-            job.assemble(sequence, &self.lanes);
+        if total == 0 && read_count == 0 {
+            job.finish(sequence, &self.lanes);
         } else if self.prepare_workers.is_empty() || self.encode_workers.is_empty() {
             self.drain_inline(sequence);
         }
@@ -715,6 +753,8 @@ mod tests {
             poisoned: Mutex::new(Vec::new()),
             items: Mutex::new(items),
             remaining: AtomicUsize::new(remaining),
+            reads: AtomicUsize::new(0),
+            assembled: AtomicBool::new(false),
             bytes: AtomicU64::new(5),
         })
     }
@@ -782,6 +822,19 @@ mod tests {
         );
         let resolved = finished(&lanes, 4).expect("missing item still deposits a finished result");
         assert_eq!(resolved.bytes, 5);
+    }
+
+    #[test]
+    fn assembly_waits_for_every_device_read_to_finish() {
+        let state = job(Vec::new(), 0);
+        state.reads.store(1, Ordering::Release);
+        let lanes = lanes();
+        lanes.jobs.insert(5, Arc::clone(&state));
+        state.finish(5, &lanes);
+        assert!(finished(&lanes, 5).is_none());
+        state.finish_read(5, &lanes);
+        let resolved = finished(&lanes, 5).expect("the read completion finishes the job");
+        assert_eq!(resolved.sequence, 5);
     }
 
     #[test]

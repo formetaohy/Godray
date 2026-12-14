@@ -21,7 +21,7 @@ const COPY_BLOCK_BYTES: usize = 1 << 20;
 const PARALLEL_THRESHOLD_BYTES: usize = 4 << 20;
 const STREAM_BATCH_BYTES: usize = 64 << 20;
 const STREAM_FRAGMENT_BYTES: usize = MAX_FRAGMENT_BYTES;
-const DEDUP_KEY_BYTES: usize = 16;
+pub(crate) const DEDUP_KEY_BYTES: usize = 16;
 
 #[derive(Debug)]
 struct SpoolBudget {
@@ -870,7 +870,7 @@ fn dedup_key_of(payload: &[u8]) -> Result<[u8; 16], Error> {
     Ok(key)
 }
 
-fn chunk_header(
+pub(crate) fn chunk_header(
     id: ChunkId,
     category: Category,
     part: u16,
