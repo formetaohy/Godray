@@ -147,14 +147,18 @@ pub struct PipelineInputs {
 fn include_libraries(capture: &Capture, used: &mut std::collections::BTreeSet<ObjectId>) {
     let mut queue: Vec<ObjectId> = used.iter().copied().collect();
     while let Some(id) = queue.pop() {
-        let libraries = match capture.objects.get(id).map(|entry| &entry.object) {
-            Some(Object::GraphicsPipeline(pipeline)) => &pipeline.libraries,
-            Some(Object::RayTracingPipeline(pipeline)) => &pipeline.libraries,
+        let references = match capture.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::GraphicsPipeline(pipeline)) => {
+                let mut references = pipeline.libraries.clone();
+                references.extend(pipeline.referenced_pipelines.iter().copied());
+                references
+            }
+            Some(Object::RayTracingPipeline(pipeline)) => pipeline.libraries.clone(),
             _ => continue,
         };
-        for library in libraries {
-            if used.insert(*library) {
-                queue.push(*library);
+        for reference in references {
+            if used.insert(reference) {
+                queue.push(reference);
             }
         }
     }
@@ -171,6 +175,11 @@ impl PipelineInputs {
                     Command::BindPipeline { pipeline, .. }
                     | Command::BindPipelineShaderGroup { pipeline, .. } => {
                         bound.insert(*pipeline);
+                    }
+                    Command::ExecuteGeneratedCommands { info } => {
+                        if let Some(pipeline) = info.pipeline() {
+                            bound.insert(pipeline);
+                        }
                     }
                     _ => {}
                 }
@@ -211,6 +220,16 @@ impl PipelineInputs {
                     ray_tracing.push((entry.id, pipeline.clone()))
                 }
                 _ => {}
+            }
+        }
+        let referenced: std::collections::BTreeSet<ObjectId> = graphics
+            .iter()
+            .flat_map(|(_, pipeline)| pipeline.referenced_pipelines.iter().copied())
+            .collect();
+        let indirect = vk::PipelineCreateFlags::INDIRECT_BINDABLE_NV.as_raw();
+        for (id, pipeline) in graphics.iter_mut() {
+            if referenced.contains(id) && !bound.contains(id) {
+                pipeline.flags &= !indirect;
             }
         }
         if graphics.is_empty() && compute.is_empty() && ray_tracing.is_empty() {
@@ -343,7 +362,11 @@ fn schedule(inputs: &PipelineInputs) -> Vec<Vec<CompileTask>> {
     let graphics_libraries: Vec<Vec<ObjectId>> = inputs
         .graphics
         .iter()
-        .map(|(_, pipeline)| pipeline.libraries.clone())
+        .map(|(_, pipeline)| {
+            let mut references = pipeline.libraries.clone();
+            references.extend(pipeline.referenced_pipelines.iter().copied());
+            references
+        })
         .collect();
     for (position, depth) in depths(&graphics_ids, &graphics_libraries)
         .iter()
@@ -919,11 +942,12 @@ pub(crate) fn compile_graphics(
     for group in &pipeline.shader_groups {
         group_entry_points.push(
             group
+                .stages
                 .iter()
                 .map(|stage| c_string(&stage.entry_point))
                 .collect::<Result<Vec<_>, _>>()?,
         );
-        group_specializations.push(group.iter().map(SpecializationBuild::from).collect());
+        group_specializations.push(group.stages.iter().map(SpecializationBuild::from).collect());
     }
     let group_specialization_infos: Vec<Vec<Option<vk::SpecializationInfo<'_>>>> =
         group_specializations
@@ -936,6 +960,7 @@ pub(crate) fn compile_graphics(
         let entries = &group_entry_points[index];
         let specializations = &group_specialization_infos[index];
         let stages = group
+            .stages
             .iter()
             .zip(entries.iter())
             .zip(specializations.iter())
@@ -957,10 +982,108 @@ pub(crate) fn compile_graphics(
             .collect::<Result<Vec<_>, Error>>()?;
         group_stages.push(stages);
     }
-    let shader_group_infos: Vec<vk::GraphicsShaderGroupCreateInfoNV> = group_stages
+    let group_count = pipeline.shader_groups.len();
+    let mut group_bindings: Vec<Vec<vk::VertexInputBindingDescription>> =
+        Vec::with_capacity(group_count);
+    let mut group_attributes: Vec<Vec<vk::VertexInputAttributeDescription>> =
+        Vec::with_capacity(group_count);
+    let mut group_divisors: Vec<Vec<vk::VertexInputBindingDivisorDescriptionKHR>> =
+        Vec::with_capacity(group_count);
+    let mut group_divisor_states: Vec<Option<vk::PipelineVertexInputDivisorStateCreateInfoKHR>> =
+        Vec::with_capacity(group_count);
+    let mut group_inputs: Vec<Option<vk::PipelineVertexInputStateCreateInfo>> =
+        Vec::with_capacity(group_count);
+    for group in &pipeline.shader_groups {
+        let Some(bindings) = group.vertex_bindings.as_ref() else {
+            group_bindings.push(Vec::new());
+            group_attributes.push(Vec::new());
+            group_divisors.push(Vec::new());
+            group_divisor_states.push(None);
+            group_inputs.push(None);
+            continue;
+        };
+        let attributes = group
+            .vertex_attributes
+            .as_ref()
+            .ok_or(Error::UnsupportedCommand(
+                "shader group vertex bindings without attributes",
+            ))?;
+        group_bindings.push(
+            bindings
+                .iter()
+                .map(|binding| {
+                    vk::VertexInputBindingDescription::default()
+                        .binding(binding.binding)
+                        .stride(binding.stride)
+                        .input_rate(vk::VertexInputRate::from_raw(binding.input_rate as i32))
+                })
+                .collect(),
+        );
+        group_attributes.push(
+            attributes
+                .iter()
+                .map(|attribute| {
+                    vk::VertexInputAttributeDescription::default()
+                        .location(attribute.location)
+                        .binding(attribute.binding)
+                        .format(vk::Format::from_raw(attribute.format as i32))
+                        .offset(attribute.offset)
+                })
+                .collect(),
+        );
+        group_divisors.push(
+            bindings
+                .iter()
+                .filter(|binding| binding.divisor != 1)
+                .map(|binding| vk::VertexInputBindingDivisorDescriptionKHR {
+                    binding: binding.binding,
+                    divisor: binding.divisor,
+                })
+                .collect(),
+        );
+        group_divisor_states.push(None);
+        group_inputs.push(None);
+    }
+    for index in 0..group_count {
+        if pipeline.shader_groups[index].vertex_bindings.is_none() {
+            continue;
+        }
+        let mut info = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(group_bindings[index].as_slice())
+            .vertex_attribute_descriptions(group_attributes[index].as_slice());
+        if !group_divisors[index].is_empty() {
+            group_divisor_states[index] = Some(
+                vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+                    .vertex_binding_divisors(group_divisors[index].as_slice()),
+            );
+            info.p_next = group_divisor_states[index]
+                .as_ref()
+                .map(|state| state as *const vk::PipelineVertexInputDivisorStateCreateInfoKHR)
+                .unwrap_or(std::ptr::null())
+                .cast();
+        }
+        group_inputs[index] = Some(info);
+    }
+    let mut group_tessellations: Vec<Option<vk::PipelineTessellationStateCreateInfo>> = pipeline
+        .shader_groups
         .iter()
-        .map(|stages| vk::GraphicsShaderGroupCreateInfoNV::default().stages(stages))
+        .map(|group| {
+            group.patch_control_points.map(|points| {
+                vk::PipelineTessellationStateCreateInfo::default()
+                    .patch_control_points(points.max(1))
+            })
+        })
         .collect();
+    let referenced_pipelines: Vec<vk::Pipeline> = pipeline
+        .referenced_pipelines
+        .iter()
+        .map(|pipeline| {
+            linked
+                .get(pipeline)
+                .copied()
+                .ok_or(Error::MissingObject(pipeline.raw()))
+        })
+        .collect::<Result<_, _>>()?;
     let bindings: Vec<vk::VertexInputBindingDescription> = pipeline
         .vertex_bindings
         .iter()
@@ -1006,6 +1129,28 @@ pub(crate) fn compile_graphics(
         vk::PipelineTessellationStateCreateInfo::default()
             .patch_control_points(pipeline.patch_control_points.max(1))
     });
+    if group_count > 0 {
+        if group_inputs[0].is_none() && pipeline.has_state(pipeline_state::VERTEX_INPUT) {
+            group_inputs[0] = Some(vertex_input);
+        }
+        if group_tessellations[0].is_none() {
+            group_tessellations[0] = tessellation;
+        }
+    }
+    let shader_group_infos: Vec<vk::GraphicsShaderGroupCreateInfoNV> = group_stages
+        .iter()
+        .enumerate()
+        .map(|(index, stages)| {
+            let mut info = vk::GraphicsShaderGroupCreateInfoNV::default().stages(stages);
+            if let Some(input) = group_inputs[index].as_ref() {
+                info = info.vertex_input_state(input);
+            }
+            if let Some(tessellation) = group_tessellations[index].as_ref() {
+                info = info.tessellation_state(tessellation);
+            }
+            info
+        })
+        .collect();
     let viewports: Vec<vk::Viewport> = if pipeline.viewports.is_empty() {
         if pipeline
             .dynamic_states
@@ -1597,9 +1742,12 @@ pub(crate) fn compile_graphics(
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
-    let mut shader_groups = (!shader_group_infos.is_empty()).then(|| {
-        vk::GraphicsPipelineShaderGroupsCreateInfoNV::default().groups(&shader_group_infos)
-    });
+    let mut shader_groups = (!shader_group_infos.is_empty() || !referenced_pipelines.is_empty())
+        .then(|| {
+            vk::GraphicsPipelineShaderGroupsCreateInfoNV::default()
+                .groups(&shader_group_infos)
+                .pipelines(&referenced_pipelines)
+        });
     if let Some(groups) = shader_groups.as_mut() {
         groups.p_next = info.p_next;
         info.p_next = (groups as *const vk::GraphicsPipelineShaderGroupsCreateInfoNV<'_>).cast();

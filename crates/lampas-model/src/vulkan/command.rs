@@ -494,6 +494,7 @@ pub struct Attachment {
     pub resolve_mode: u32,
     pub resolve_layout: u32,
     pub layout: u32,
+    pub flags: u32,
     pub load_op: u32,
     pub store_op: u32,
     pub clear: ClearValue,
@@ -528,6 +529,13 @@ pub struct EventDependency {
     pub memory_barriers: Vec<MemoryBarrier>,
     pub buffer_barriers: Vec<BufferBarrier>,
     pub image_barriers: Vec<ImageBarrier>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResolveImageMode {
+    pub flags: u32,
+    pub resolve: u32,
+    pub stencil: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -689,6 +697,7 @@ pub enum Command {
         destination: ObjectId,
         source_layout: u32,
         destination_layout: u32,
+        mode: Option<ResolveImageMode>,
         regions: Vec<ImageResolve>,
     },
     ClearColorImage {
@@ -1159,6 +1168,7 @@ pub fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
     writer.u32(attachment.resolve_mode);
     writer.u32(attachment.resolve_layout);
     writer.u32(attachment.layout);
+    writer.u32(attachment.flags);
     writer.u32(attachment.load_op);
     writer.u32(attachment.store_op);
     put_clear(writer, attachment.clear);
@@ -1171,6 +1181,7 @@ fn get_attachment(reader: &mut Reader<'_>) -> Result<Attachment> {
         resolve_mode: reader.u32()?,
         resolve_layout: reader.u32()?,
         layout: reader.u32()?,
+        flags: reader.u32()?,
         load_op: reader.u32()?,
         store_op: reader.u32()?,
         clear: get_clear(reader)?,
@@ -2408,6 +2419,14 @@ impl Command {
                 destination: get_object(reader)?,
                 source_layout: reader.u32()?,
                 destination_layout: reader.u32()?,
+                mode: match reader.bool()? {
+                    true => Some(ResolveImageMode {
+                        flags: reader.u32()?,
+                        resolve: reader.u32()?,
+                        stencil: reader.u32()?,
+                    }),
+                    false => None,
+                },
                 regions: get_vec(reader, get_image_resolve)?,
             },
             tag::FILL_BUFFER => Self::FillBuffer {

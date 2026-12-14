@@ -1005,10 +1005,62 @@ fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
 }
 
 #[derive(Clone, Debug)]
+pub struct GraphicsShaderGroup {
+    pub stages: Vec<PipelineStage>,
+    pub vertex_bindings: Option<Vec<VertexBinding>>,
+    pub vertex_attributes: Option<Vec<VertexAttribute>>,
+    pub patch_control_points: Option<u32>,
+}
+
+impl GraphicsShaderGroup {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_vec(writer, &self.stages, |writer, stage| stage.encode(writer))?;
+        match &self.vertex_bindings {
+            Some(bindings) => {
+                writer.bool(true);
+                put_vec(writer, bindings, |writer, binding| {
+                    binding.encode(writer);
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
+        match &self.vertex_attributes {
+            Some(attributes) => {
+                writer.bool(true);
+                put_vec(writer, attributes, |writer, attribute| {
+                    attribute.encode(writer);
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
+        put_option_u32(writer, self.patch_control_points);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            stages: get_vec(reader, PipelineStage::decode)?,
+            vertex_bindings: match reader.bool()? {
+                true => Some(get_vec(reader, VertexBinding::decode)?),
+                false => None,
+            },
+            vertex_attributes: match reader.bool()? {
+                true => Some(get_vec(reader, VertexAttribute::decode)?),
+                false => None,
+            },
+            patch_control_points: get_option_u32(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct GraphicsPipeline {
     pub layout: ObjectId,
     pub stages: Vec<PipelineStage>,
-    pub shader_groups: Vec<Vec<PipelineStage>>,
+    pub shader_groups: Vec<GraphicsShaderGroup>,
+    pub referenced_pipelines: Vec<ObjectId>,
     pub render_pass: Option<ObjectId>,
     pub subpass: u32,
     pub rendering_color_formats: Vec<u32>,
@@ -1126,7 +1178,11 @@ impl GraphicsPipeline {
         writer.u32(self.layout.raw());
         put_vec(writer, &self.stages, |writer, stage| stage.encode(writer))?;
         put_vec(writer, &self.shader_groups, |writer, group| {
-            put_vec(writer, group, |writer, stage| stage.encode(writer))
+            group.encode(writer)
+        })?;
+        put_vec(writer, &self.referenced_pipelines, |writer, id| {
+            writer.u32(id.raw());
+            Ok(())
         })?;
         put_option_u32(writer, self.render_pass.map(|id| id.raw()));
         writer.u32(self.subpass);
@@ -1386,7 +1442,8 @@ impl GraphicsPipeline {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let layout = ObjectId::from_raw(reader.u32()?);
         let stages = get_vec(reader, PipelineStage::decode)?;
-        let shader_groups = get_vec(reader, |reader| get_vec(reader, PipelineStage::decode))?;
+        let shader_groups = get_vec(reader, GraphicsShaderGroup::decode)?;
+        let referenced_pipelines = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
         let render_pass = get_option_u32(reader)?.map(ObjectId::from_raw);
         let subpass = reader.u32()?;
         let rendering_color_formats = get_vec(reader, |reader| Ok(reader.u32()?))?;
@@ -1634,6 +1691,7 @@ impl GraphicsPipeline {
             layout,
             stages,
             shader_groups,
+            referenced_pipelines,
             render_pass,
             subpass,
             rendering_color_formats,
@@ -2951,6 +3009,43 @@ impl CommandPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_shader_group_round_trips_overrides() {
+        let group = GraphicsShaderGroup {
+            stages: vec![PipelineStage {
+                stage: 1,
+                module: ObjectId::from_raw(7),
+                entry_point: "main".to_owned(),
+                specialization: Specialization::default(),
+            }],
+            vertex_bindings: Some(vec![VertexBinding {
+                binding: 0,
+                stride: 24,
+                input_rate: 0,
+                divisor: 2,
+            }]),
+            vertex_attributes: Some(vec![VertexAttribute {
+                location: 1,
+                binding: 0,
+                format: 106,
+                offset: 4,
+            }]),
+            patch_control_points: Some(4),
+        };
+        let mut writer = Writer::new();
+        group.encode(&mut writer).expect("encode group");
+        let bytes = writer.finish();
+        let decoded = GraphicsShaderGroup::decode(&mut Reader::new(&bytes)).expect("decode group");
+        assert_eq!(decoded.stages.len(), 1);
+        assert_eq!(decoded.stages[0].module, ObjectId::from_raw(7));
+        assert_eq!(decoded.vertex_bindings.as_deref().map(|v| v.len()), Some(1));
+        assert_eq!(
+            decoded.vertex_attributes.as_deref().map(|v| v.len()),
+            Some(1)
+        );
+        assert_eq!(decoded.patch_control_points, Some(4));
+    }
 
     #[test]
     fn image_external_format_round_trips() {

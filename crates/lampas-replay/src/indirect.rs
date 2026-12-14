@@ -35,6 +35,13 @@ pub type FnExecute =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const GeneratedCommandsInfoExt);
 pub type FnExecuteNv =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::GeneratedCommandsInfoNV<'_>);
+pub type FnPreprocess = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const GeneratedCommandsInfoExt,
+    vk::CommandBuffer,
+);
+pub type FnPreprocessNv =
+    unsafe extern "system" fn(vk::CommandBuffer, *const vk::GeneratedCommandsInfoNV<'_>);
 
 #[derive(Clone, Copy, Default)]
 pub struct Device {
@@ -48,6 +55,8 @@ pub struct Device {
     pub update_execution_set_shader: Option<FnUpdateExecutionSetShader>,
     pub execute: Option<FnExecute>,
     pub execute_nv: Option<FnExecuteNv>,
+    pub preprocess: Option<FnPreprocess>,
+    pub preprocess_nv: Option<FnPreprocessNv>,
 }
 
 impl Device {
@@ -71,6 +80,8 @@ impl Device {
             ),
             execute: load(instance, device, c"vkCmdExecuteGeneratedCommandsEXT"),
             execute_nv: load(instance, device, c"vkCmdExecuteGeneratedCommandsNV"),
+            preprocess: load(instance, device, c"vkCmdPreprocessGeneratedCommandsEXT"),
+            preprocess_nv: load(instance, device, c"vkCmdPreprocessGeneratedCommandsNV"),
         }
     }
 }

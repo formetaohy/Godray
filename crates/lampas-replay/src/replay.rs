@@ -2932,6 +2932,7 @@ impl Replayer {
                 destination,
                 source_layout,
                 destination_layout,
+                mode,
                 regions,
             } => {
                 let source_id = *source;
@@ -2952,17 +2953,45 @@ impl Replayer {
                         *destination_layout,
                     )?;
                 }
-                let regions: Vec<vk::ImageResolve> = regions.iter().map(image_resolve).collect();
-                unsafe {
-                    self.realm().device.cmd_resolve_image(
-                        buffer,
-                        source,
-                        image_layout(*source_layout),
-                        destination,
-                        image_layout(*destination_layout),
-                        &regions,
-                    )
-                };
+                match mode {
+                    Some(mode) => {
+                        let Some(resolve) = self.realm().optional.cmd_resolve_image2 else {
+                            return Err(Error::UnsupportedCommand("resolve image modes"));
+                        };
+                        let regions: Vec<vk::ImageResolve2> =
+                            regions.iter().map(image_resolve_two).collect();
+                        let mut mode_info = ResolveImageModeInfo {
+                            s_type: 1_000_630_004,
+                            p_next: std::ptr::null(),
+                            flags: mode.flags,
+                            resolve: mode.resolve as i32,
+                            stencil: mode.stencil as i32,
+                        };
+                        let mut info = vk::ResolveImageInfo2::default()
+                            .src_image(source)
+                            .src_image_layout(image_layout(*source_layout))
+                            .dst_image(destination)
+                            .dst_image_layout(image_layout(*destination_layout))
+                            .regions(&regions);
+                        info.p_next = (&mode_info as *const ResolveImageModeInfo).cast();
+                        let _ = &mut mode_info;
+                        unsafe { resolve(buffer, &info) };
+                    }
+                    None => {
+                        let regions: Vec<vk::ImageResolve> =
+                            regions.iter().map(image_resolve).collect();
+                        unsafe {
+                            self.realm().device.cmd_resolve_image(
+                                buffer,
+                                source,
+                                image_layout(*source_layout),
+                                destination,
+                                image_layout(*destination_layout),
+                                &regions,
+                            )
+                        };
+                    }
+                }
             }
             Command::ClearColorImage {
                 image,
@@ -4026,7 +4055,24 @@ impl Replayer {
                     let Some(execute) = self.realm().indirect.execute else {
                         return Err(Error::MissingExtension("VK_EXT_device_generated_commands"));
                     };
-                    unsafe { execute(buffer, 0, &raw) };
+                    if info.is_preprocessed {
+                        let Some(preprocess) = self.realm().indirect.preprocess else {
+                            return Err(Error::MissingExtension(
+                                "VK_EXT_device_generated_commands",
+                            ));
+                        };
+                        let queue = self
+                            .realm()
+                            .family_queues
+                            .get(&family)
+                            .copied()
+                            .ok_or(Error::MissingQueueFamily(family))?;
+                        self.realm().one_shot(queue, family, |command| {
+                            unsafe { preprocess(command, &raw, buffer) };
+                            Ok::<(), Error>(())
+                        })??;
+                    }
+                    unsafe { execute(buffer, u32::from(info.is_preprocessed), &raw) };
                     if !info.preprocess.buffer.is_none() && info.preprocess_size != 0 {
                         self.nondeterministic
                             .entry(info.preprocess.buffer)
@@ -4095,7 +4141,13 @@ impl Replayer {
                     let Some(execute) = self.realm().indirect.execute_nv else {
                         return Err(Error::MissingExtension("VK_NV_device_generated_commands"));
                     };
-                    unsafe { execute(buffer, 0, &raw) };
+                    if info.is_preprocessed {
+                        let Some(preprocess) = self.realm().indirect.preprocess_nv else {
+                            return Err(Error::MissingExtension("VK_NV_device_generated_commands"));
+                        };
+                        unsafe { preprocess(buffer, &raw) };
+                    }
+                    unsafe { execute(buffer, u32::from(info.is_preprocessed), &raw) };
                     if !info.preprocess.buffer.is_none() && info.preprocess_size != 0 {
                         self.nondeterministic
                             .entry(info.preprocess.buffer)
@@ -4309,18 +4361,36 @@ impl Replayer {
             .flat_map(|attachment| [Some(attachment.view), attachment.resolve_view])
             .flatten()
             .collect();
-        let color_infos: Vec<vk::RenderingAttachmentInfo> = colors
+        let mut color_infos: Vec<vk::RenderingAttachmentInfo> = colors
             .iter()
             .map(|attachment| self.rendering_attachment(attachment))
             .collect::<Result<_, _>>()?;
+        let mut color_flags: Vec<Option<RenderingAttachmentFlagsInfo>> =
+            colors.iter().map(rendering_attachment_flags).collect();
+        for (info, flags) in color_infos.iter_mut().zip(color_flags.iter_mut()) {
+            if let Some(flags) = flags.as_mut() {
+                info.p_next =
+                    flags as *const RenderingAttachmentFlagsInfo as *const std::ffi::c_void;
+            }
+        }
         let depth_info = depth
             .as_ref()
             .map(|attachment| self.rendering_attachment(attachment))
             .transpose()?;
+        let mut depth_flags = depth.as_ref().and_then(rendering_attachment_flags);
         let stencil_info = stencil
             .as_ref()
             .map(|attachment| self.rendering_attachment(attachment))
             .transpose()?;
+        let mut stencil_flags = stencil.as_ref().and_then(rendering_attachment_flags);
+        let mut depth_info = depth_info;
+        if let (Some(info), Some(flags)) = (depth_info.as_mut(), depth_flags.as_mut()) {
+            info.p_next = flags as *const RenderingAttachmentFlagsInfo as *const std::ffi::c_void;
+        }
+        let mut stencil_info = stencil_info;
+        if let (Some(info), Some(flags)) = (stencil_info.as_mut(), stencil_flags.as_mut()) {
+            info.p_next = flags as *const RenderingAttachmentFlagsInfo as *const std::ffi::c_void;
+        }
         let mut shading_rate_info = shading_rate
             .map(|rate| {
                 let view = *self
@@ -8199,6 +8269,53 @@ fn image_blit(region: &lampas_model::vulkan::ImageBlit) -> vk::ImageBlit {
                 z: region.destination_offsets[1][2],
             },
         ],
+    }
+}
+
+fn rendering_attachment_flags(attachment: &Attachment) -> Option<RenderingAttachmentFlagsInfo> {
+    (attachment.flags != 0).then_some(RenderingAttachmentFlagsInfo {
+        s_type: 1_000_630_002,
+        p_next: std::ptr::null(),
+        flags: attachment.flags,
+    })
+}
+
+#[repr(C)]
+struct RenderingAttachmentFlagsInfo {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    flags: u32,
+}
+
+#[repr(C)]
+struct ResolveImageModeInfo {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    flags: u32,
+    resolve: i32,
+    stencil: i32,
+}
+
+fn image_resolve_two(region: &lampas_model::vulkan::ImageResolve) -> vk::ImageResolve2<'_> {
+    vk::ImageResolve2 {
+        src_subresource: subresource_layers(&region.source_subresource),
+        src_offset: vk::Offset3D {
+            x: region.source_offset[0],
+            y: region.source_offset[1],
+            z: region.source_offset[2],
+        },
+        dst_subresource: subresource_layers(&region.destination_subresource),
+        dst_offset: vk::Offset3D {
+            x: region.destination_offset[0],
+            y: region.destination_offset[1],
+            z: region.destination_offset[2],
+        },
+        extent: vk::Extent3D {
+            width: region.extent[0],
+            height: region.extent[1],
+            depth: region.extent[2],
+        },
+        ..Default::default()
     }
 }
 

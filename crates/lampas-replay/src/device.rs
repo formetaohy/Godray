@@ -508,18 +508,14 @@ impl Profile {
     }
 
     pub fn chain(&self) -> FeatureChain {
-        FeatureChain::build(&self.blocks)
-    }
-
-    pub fn core_features(&self) -> CoreFeatures {
-        let mut features = vk::PhysicalDeviceFeatures::default();
-        let target = std::ptr::from_mut(&mut features).cast::<u32>();
-        let count = size_of::<vk::PhysicalDeviceFeatures>() / 4;
-        let words = self.core.len().min(count);
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.core.as_ptr(), target, words);
-        }
-        CoreFeatures { features }
+        let mut blocks = Vec::with_capacity(self.blocks.len() + 1);
+        blocks.push(FeatureBlock::of(
+            CORE_TYPE,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2",
+            self.core.clone(),
+        ));
+        blocks.extend(self.blocks.iter().cloned());
+        FeatureChain::build(&blocks)
     }
 
     pub fn memory_requirements2(&self) -> bool {
@@ -618,16 +614,6 @@ fn compare_core(captured: &[u32], supported: &vk::PhysicalDeviceFeatures) -> Vec
         }
     }
     missing
-}
-
-pub struct CoreFeatures {
-    features: vk::PhysicalDeviceFeatures,
-}
-
-impl CoreFeatures {
-    pub fn as_ptr(&self) -> *const vk::PhysicalDeviceFeatures {
-        std::ptr::from_ref(&self.features)
-    }
 }
 
 pub struct FeatureChain {

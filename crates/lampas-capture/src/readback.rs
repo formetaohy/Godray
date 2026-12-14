@@ -2484,7 +2484,11 @@ impl Snapshot {
                     range_offset,
                     end,
                 );
-                let route = if host_written {
+                let device_written =
+                    crate::writerproof::write_overlaps(request.id, range_offset, end)
+                        .iter()
+                        .any(|(_, _, writer)| *writer != crate::writerproof::OverlapWriter::Host);
+                let route = if host_written && !device_written {
                     Route::Host
                 } else {
                     Route::Device

@@ -16,6 +16,7 @@ pub struct Realm {
     pub indirect: crate::indirect::Device,
     pub timeline_commands: Option<crate::transfer::TimelineCommands>,
     pub queues: BTreeMap<u32, vk::Queue>,
+    pub family_queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
     pub upload_family: Option<u32>,
     pub optional: crate::context::OptionalCommands,
@@ -145,12 +146,10 @@ impl Realm {
             });
         }
         let mut chain = profile.chain();
-        let core = profile.core_features();
         let mut create_info = vk::DeviceCreateInfo::default()
             .flags(vk::DeviceCreateFlags::from_raw(profile.device_flags()))
             .queue_create_infos(&create_infos)
             .enabled_extension_names(&enabled_extension_pointers);
-        create_info.p_enabled_features = core.as_ptr();
         create_info.p_next = chain.head();
         trace("creating device");
         let device =
@@ -205,9 +204,11 @@ impl Realm {
             }
         };
         let mut queues = BTreeMap::new();
+        let mut family_queues = BTreeMap::new();
         for (family, count) in families {
             for index in 0..*count {
                 let queue = unsafe { device.get_device_queue(*family, index) };
+                family_queues.entry(*family).or_insert(queue);
                 if let Some(id) = plan
                     .queues
                     .iter()
@@ -293,6 +294,7 @@ impl Realm {
             indirect,
             timeline_commands,
             queues,
+            family_queues,
             pools,
             upload_family,
             optional,
@@ -620,6 +622,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_copy_memory_to_image: None,
         cmd_copy_image_to_memory: None,
         cmd_write_marker_to_memory: None,
+        cmd_resolve_image2: None,
         cmd_bind_resource_heap: None,
         cmd_bind_sampler_heap: None,
         cmd_push_data: None,
@@ -785,6 +788,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR");
     extended!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR");
     extended!(cmd_write_marker_to_memory, c"vkCmdWriteMarkerToMemoryAMD");
+    extended!(cmd_resolve_image2, c"vkCmdResolveImage2");
     extended!(cmd_bind_resource_heap, c"vkCmdBindResourceHeapEXT");
     extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
     extended!(cmd_push_data, c"vkCmdPushDataEXT");

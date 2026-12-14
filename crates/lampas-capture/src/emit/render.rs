@@ -48,6 +48,21 @@ fn typed_color_clear(
 }
 
 pub fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -> Attachment {
+    #[repr(C)]
+    struct RenderingAttachmentFlagsInfo {
+        s_type: i32,
+        p_next: *const std::ffi::c_void,
+        flags: u32,
+    }
+    const STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO: i32 = 1_000_630_002;
+    let flags = unsafe {
+        crate::ffi::chain_find::<RenderingAttachmentFlagsInfo>(
+            info.p_next,
+            STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO,
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).flags })
+    .unwrap_or(0);
     let resolve_view = if info.resolve_image_view.is_null() {
         None
     } else {
@@ -72,6 +87,7 @@ pub fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -
         resolve_mode: info.resolve_mode.as_raw(),
         resolve_layout: info.resolve_image_layout.as_raw() as u32,
         layout: info.image_layout.as_raw() as u32,
+        flags,
         load_op: info.load_op.as_raw() as u32,
         store_op: info.store_op.as_raw() as u32,
         clear,

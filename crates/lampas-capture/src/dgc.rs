@@ -727,13 +727,6 @@ pub fn nv_generated_commands_info(
         return None;
     }
 
-    if is_preprocessed && info.pipeline_bind_point == 1 {
-        state::blocker_now(
-            "vkCmdExecuteGeneratedCommandsNV executed preprocessed compute sequences, whose preprocessing output holds captured pipeline metadata that replay cannot rebuild"
-                .to_owned(),
-        );
-        return None;
-    }
     let layout = object_id(
         ObjectKind::IndirectCommandsLayoutNv,
         info.indirect_commands_layout,

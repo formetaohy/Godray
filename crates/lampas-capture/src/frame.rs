@@ -1370,6 +1370,12 @@ impl Layer {
         if !overlaps {
             return None;
         }
+        let device_written = crate::writerproof::write_overlaps(memory, binding.offset, end)
+            .iter()
+            .any(|(_, _, writer)| *writer != crate::writerproof::OverlapWriter::Host);
+        if device_written {
+            return None;
+        }
         let handle = tables().handles().handle(memory)?;
         Some((vk::DeviceMemory::from_raw(handle as u64), binding.offset))
     }

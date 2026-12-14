@@ -238,6 +238,13 @@ impl GeneratedCommandsInfo {
         }
     }
 
+    pub fn pipeline(&self) -> Option<ObjectId> {
+        match self {
+            Self::Ext(_) => None,
+            Self::Nv(info) => (!info.pipeline.is_none()).then_some(info.pipeline),
+        }
+    }
+
     pub fn preprocess(&self) -> Option<(BufferSlice, u64)> {
         match self {
             Self::Ext(info) if !info.preprocess.buffer.is_none() => {

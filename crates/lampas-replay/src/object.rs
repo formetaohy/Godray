@@ -929,8 +929,7 @@ impl Scene {
         let info = lampas_model::vulkan::indirect::IndirectCommandsLayoutCreateInfo {
             s_type: lampas_model::vulkan::indirect::STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
             p_next: std::ptr::null(),
-            flags: layout.flags
-                & !lampas_model::vulkan::indirect::LAYOUT_EXPLICIT_PREPROCESS,
+            flags: layout.flags,
             shader_stages: layout.shader_stages,
             indirect_stride: layout.stride,
             pipeline_layout: pipeline_layout.as_raw(),
@@ -1035,7 +1034,7 @@ impl Scene {
         }
         let info = vk::IndirectCommandsLayoutCreateInfoNV::default()
             .flags(vk::IndirectCommandsLayoutUsageFlagsNV::from_raw(
-                layout.flags & !lampas_model::vulkan::indirect::LAYOUT_NV_EXPLICIT_PREPROCESS,
+                layout.flags,
             ))
             .pipeline_bind_point(vk::PipelineBindPoint::from_raw(
                 i32::try_from(layout.bind_point).unwrap_or(i32::MAX),

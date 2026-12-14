@@ -86,6 +86,7 @@ pub struct OptionalCommands {
     pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
     pub cmd_write_marker_to_memory: Option<crate::address::FnCmdWriteMarkerToMemoryAmd>,
+    pub cmd_resolve_image2: Option<FnCmdResolveImage2>,
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
@@ -240,6 +241,8 @@ pub struct PushDataInfo {
 }
 
 pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const BindHeapInfo);
+pub type FnCmdResolveImage2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const vk::ResolveImageInfo2<'_>);
 pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const PushDataInfo);
 
 pub type FnCmdBindTransformFeedbackBuffers = unsafe extern "system" fn(

@@ -7,12 +7,12 @@ use lampas_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
     ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
     DescriptorSetLayout, DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
-    GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineIndirectBuffer,
-    PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
-    SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
-    Specialization, SpecializationConstant, StencilOpState, SubpassDependency, Swapchain,
-    VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    GraphicsPipeline, GraphicsShaderGroup, Image, ImageView, MemoryHeap, MemoryType, Object,
+    PipelineIndirectBuffer, PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo,
+    RayTracingPipeline, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject,
+    ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
+    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 pub fn c_string(pointer: *const std::ffi::c_char) -> String {
@@ -1239,35 +1239,46 @@ fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStag
     }
 }
 
-fn pipeline_shader_groups(next: *const std::ffi::c_void) -> Vec<Vec<PipelineStage>> {
+fn pipeline_shader_groups(
+    next: *const std::ffi::c_void,
+) -> (Vec<GraphicsShaderGroup>, Vec<ObjectId>) {
     let Some(pointer) = (unsafe {
         crate::ffi::chain_find::<vk::GraphicsPipelineShaderGroupsCreateInfoNV<'_>>(
             next,
             vk::StructureType::GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV.as_raw(),
         )
     }) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let info = unsafe { &*pointer };
-    if info.pipeline_count != 0 {
+    let referenced = if info.p_pipelines.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_pipelines, info.pipeline_count as usize) }
+            .iter()
+            .map(|pipeline| crate::dgc::pipeline_id(pipeline.as_raw()))
+            .collect::<Vec<_>>()
+    };
+    if referenced.iter().any(|id| id.is_none()) {
         crate::state::blocker_now(
-            "vkCreateGraphicsPipelines referenced other pipelines through VkGraphicsPipelineShaderGroupsCreateInfoNV, whose pipeline handles replay cannot rebuild"
+            "vkCreateGraphicsPipelines referenced a pipeline the capture never created, so the groups cannot be replayed"
                 .to_owned(),
         );
+        return (Vec::new(), Vec::new());
     }
     if info.p_groups.is_null() && info.group_count != 0 {
         crate::state::blocker_now(
             "vkCreateGraphicsPipelines omitted its shader group list, so the groups cannot be replayed"
                 .to_owned(),
         );
-        return Vec::new();
+        return (Vec::new(), referenced);
     }
     let groups = if info.p_groups.is_null() {
         &[][..]
     } else {
         unsafe { std::slice::from_raw_parts(info.p_groups, info.group_count as usize) }
     };
-    groups
+    let groups = groups
         .iter()
         .map(|group| {
             if !group.p_next.is_null() {
@@ -1276,27 +1287,53 @@ fn pipeline_shader_groups(next: *const std::ffi::c_void) -> Vec<Vec<PipelineStag
                         .to_owned(),
                 );
             }
-            if !group.p_vertex_input_state.is_null() || !group.p_tessellation_state.is_null() {
-                crate::state::blocker_now(
-                    "a graphics shader group overrode vertex input or tessellation state, which lampas does not model"
-                        .to_owned(),
-                );
-            }
             if group.p_stages.is_null() && group.stage_count != 0 {
                 crate::state::blocker_now(
                     "a graphics shader group omitted its stages, so the group cannot be replayed"
                         .to_owned(),
                 );
-                return Vec::new();
+                return GraphicsShaderGroup {
+                    stages: Vec::new(),
+                    vertex_bindings: None,
+                    vertex_attributes: None,
+                    patch_control_points: None,
+                };
             }
             let stages = if group.p_stages.is_null() {
                 &[][..]
             } else {
                 unsafe { std::slice::from_raw_parts(group.p_stages, group.stage_count as usize) }
             };
-            stages.iter().map(pipeline_stage).collect()
+            let (vertex_bindings, vertex_attributes) = match unsafe {
+                group.p_vertex_input_state.as_ref()
+            } {
+                Some(state) => {
+                    let (bindings, attributes) = vertex_input_state(state);
+                    (Some(bindings), Some(attributes))
+                }
+                None => (None, None),
+            };
+            let patch_control_points = match unsafe { group.p_tessellation_state.as_ref() } {
+                Some(state) => {
+                    if !state.p_next.is_null() {
+                        crate::state::blocker_now(
+                            "a graphics shader group tessellation state carried pNext structures, which lampas does not model"
+                                .to_owned(),
+                        );
+                    }
+                    Some(state.patch_control_points)
+                }
+                None => None,
+            };
+            GraphicsShaderGroup {
+                stages: stages.iter().map(pipeline_stage).collect(),
+                vertex_bindings,
+                vertex_attributes,
+                patch_control_points,
+            }
         })
-        .collect()
+        .collect();
+    (groups, referenced)
 }
 
 pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsPipeline {
@@ -1743,13 +1780,15 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         )
     }
     .map(|pointer| unsafe { &*pointer }.representative_fragment_test_enable != 0);
+    let (shader_groups, referenced_pipelines) = pipeline_shader_groups(info.p_next);
     GraphicsPipeline {
         layout: crate::state::object_id_of(
             ObjectKind::PipelineLayout,
             info.layout.as_raw() as usize,
         ),
         stages,
-        shader_groups: pipeline_shader_groups(info.p_next),
+        shader_groups,
+        referenced_pipelines,
         render_pass,
         subpass: info.subpass,
         rendering_color_formats,
@@ -1920,12 +1959,9 @@ fn pipeline_states(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {
         .fold(0, |states, (state, _)| states | state)
 }
 
-fn vertex_input(
-    info: &vk::GraphicsPipelineCreateInfo<'_>,
+fn vertex_input_state(
+    state: &vk::PipelineVertexInputStateCreateInfo<'_>,
 ) -> (Vec<VertexBinding>, Vec<VertexAttribute>) {
-    let Some(state) = (unsafe { info.p_vertex_input_state.as_ref() }) else {
-        return (Vec::new(), Vec::new());
-    };
     let divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = unsafe {
         crate::ffi::chain_find::<vk::PipelineVertexInputDivisorStateCreateInfoKHR<'_>>(
             state.p_next,
@@ -1983,6 +2019,15 @@ fn vertex_input(
         .collect()
     };
     (bindings, attributes)
+}
+
+fn vertex_input(
+    info: &vk::GraphicsPipelineCreateInfo<'_>,
+) -> (Vec<VertexBinding>, Vec<VertexAttribute>) {
+    let Some(state) = (unsafe { info.p_vertex_input_state.as_ref() }) else {
+        return (Vec::new(), Vec::new());
+    };
+    vertex_input_state(state)
 }
 
 fn input_assembly(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (u32, bool) {

@@ -452,6 +452,7 @@ fn resolve_image_vk(
     destination: ObjectId,
     source_layout: u32,
     destination_layout: u32,
+    mode: Option<lampas_model::vulkan::ResolveImageMode>,
     regions: &[vk::ImageResolve],
 ) {
     emit_command(entry, |state, writer| {
@@ -460,6 +461,15 @@ fn resolve_image_vk(
         put_object(writer, destination);
         writer.u32(source_layout);
         writer.u32(destination_layout);
+        match mode {
+            Some(mode) => {
+                writer.bool(true);
+                writer.u32(mode.flags);
+                writer.u32(mode.resolve);
+                writer.u32(mode.stencil);
+            }
+            None => writer.bool(false),
+        }
         writer
             .count(regions.len())
             .expect("lampas region count fits the capture format");
@@ -483,6 +493,7 @@ fn resolve_image_two_vk(
     destination: ObjectId,
     source_layout: u32,
     destination_layout: u32,
+    mode: Option<lampas_model::vulkan::ResolveImageMode>,
     regions: &[vk::ImageResolve2<'_>],
 ) {
     emit_command(entry, |state, writer| {
@@ -491,6 +502,15 @@ fn resolve_image_two_vk(
         put_object(writer, destination);
         writer.u32(source_layout);
         writer.u32(destination_layout);
+        match mode {
+            Some(mode) => {
+                writer.bool(true);
+                writer.u32(mode.flags);
+                writer.u32(mode.resolve);
+                writer.u32(mode.stencil);
+            }
+            None => writer.bool(false),
+        }
         writer
             .count(regions.len())
             .expect("lampas region count fits the capture format");
@@ -533,6 +553,7 @@ pub fn resolve_image(
         destination,
         source_layout.as_raw() as u32,
         destination_layout.as_raw() as u32,
+        None,
         regions,
     );
 }
@@ -541,6 +562,29 @@ pub fn resolve_image2(entry: &crate::state::RecordingEntry, info: &vk::ResolveIm
     if !tables().capturing() {
         return;
     }
+    #[repr(C)]
+    struct ResolveImageModeInfo {
+        s_type: i32,
+        p_next: *const std::ffi::c_void,
+        flags: u32,
+        resolve: i32,
+        stencil: i32,
+    }
+    const STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO: i32 = 1_000_630_004;
+    let mode = unsafe {
+        crate::ffi::chain_find::<ResolveImageModeInfo>(
+            info.p_next,
+            STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO,
+        )
+    }
+    .map(|pointer| {
+        let mode = unsafe { &*pointer };
+        lampas_model::vulkan::ResolveImageMode {
+            flags: mode.flags,
+            resolve: mode.resolve as u32,
+            stencil: mode.stencil as u32,
+        }
+    });
     let source = state::object_id_of(ObjectKind::Image, handle_of(info.src_image));
     let destination = state::object_id_of(ObjectKind::Image, handle_of(info.dst_image));
     let regions: &[vk::ImageResolve2<'_>] = if info.p_regions.is_null() {
@@ -554,6 +598,7 @@ pub fn resolve_image2(entry: &crate::state::RecordingEntry, info: &vk::ResolveIm
         destination,
         info.src_image_layout.as_raw() as u32,
         info.dst_image_layout.as_raw() as u32,
+        mode,
         regions,
     );
 }
