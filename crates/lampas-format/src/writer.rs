@@ -10,14 +10,12 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{END_PAYLOAD_LEN, ids};
 use crate::error::Error;
+use crate::header::{HEADER_LEN, Header};
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
 use crate::spool::ChunkSpool;
 use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
-pub const MAGIC: [u8; 8] = *b"LAMPACAP";
-pub const FORMAT_VERSION: u8 = 56;
-pub const HEADER_LEN: usize = 28;
 pub const CAPTURE_MAX_BYTES_ENV: &str = "LAMPAS_CAPTURE_MAX_BYTES";
 const FAULT_WRITE_BYTES_ENV: &str = "LAMPAS_FAULT_WRITE_BYTES";
 
@@ -345,14 +343,12 @@ fn encode_refs<W: Write>(
     directory.require_layout(HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64)?;
 
     let mut hasher = Xxh3::new();
-    let mut header = Vec::with_capacity(HEADER_LEN);
-    header.extend_from_slice(&MAGIC);
-    header.push(api.code());
-    header.push(FORMAT_VERSION);
-    header.extend_from_slice(&[0, 0]);
-    header.extend_from_slice(&(HEADER_LEN as u64).to_le_bytes());
-    header.extend_from_slice(&(directory_len as u32).to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
+    let header = Header {
+        api,
+        directory_len: u32::try_from(directory_len)
+            .expect("lampas section directory fits the capture format"),
+    }
+    .encode();
     write_hashed(file, &mut hasher, &header)?;
 
     let mut payload = PayloadWriter::new();

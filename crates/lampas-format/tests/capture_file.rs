@@ -8,8 +8,7 @@ use lampas_format::reader::Verification;
 use lampas_format::section::SectionKind;
 use lampas_format::spool::{ChunkSpool, SpoolTarget};
 use lampas_format::{
-    CaptureReader, Error, FORMAT_VERSION, OwnedSection, RawFile, RecordCursor, Section, write,
-    write_owned,
+    CaptureReader, Error, Header, OwnedSection, RawFile, RecordCursor, Section, write, write_owned,
 };
 
 fn unique_path(name: &str) -> PathBuf {
@@ -191,7 +190,7 @@ fn write_reports_blocked_temporary_without_publishing() {
 }
 
 #[test]
-fn reader_rejects_bad_magic_version_and_truncation() {
+fn reader_rejects_bad_magic_padding_and_truncation() {
     let fixture = build_fixture("corrupt-header");
     write_fixture(&fixture);
     let pristine = std::fs::read(&fixture.path).unwrap();
@@ -205,20 +204,20 @@ fn reader_rejects_bad_magic_version_and_truncation() {
         Err(Error::Magic(_))
     ));
 
-    let bad_version = unique_path("bad-version");
+    let bad_padding = unique_path("bad-padding");
     let mut bytes = pristine.clone();
     bytes[9] = 1;
-    std::fs::write(&bad_version, &bytes).unwrap();
+    std::fs::write(&bad_padding, &bytes).unwrap();
     assert!(matches!(
-        CaptureReader::open(&bad_version, Verification::Structural),
-        Err(Error::Version { found: 1, .. })
+        CaptureReader::open(&bad_padding, Verification::Structural),
+        Err(Error::HeaderPadding)
     ));
 
     let truncated = unique_path("truncated");
     std::fs::write(&truncated, &pristine[..pristine.len() / 2]).unwrap();
     assert!(CaptureReader::open(&truncated, Verification::Complete).is_err());
 
-    for path in [&bad_magic, &bad_version, &truncated, &fixture.path] {
+    for path in [&bad_magic, &bad_padding, &truncated, &fixture.path] {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -317,14 +316,12 @@ fn mutate_chunk_lengths(
 #[test]
 fn raw_file_open_rejects_section_directory_length_claim_beyond_format_limit() {
     let path = unique_path("raw-sd-claim");
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"LAMPACAP");
-    bytes.push(0);
-    bytes.push(FORMAT_VERSION);
-    bytes.extend_from_slice(&[0, 0]);
-    bytes.extend_from_slice(&28u64.to_le_bytes());
-    bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
+    let mut bytes = Header {
+        api: GraphicsApi::Vulkan,
+        directory_len: 1u32 << 28,
+    }
+    .encode()
+    .to_vec();
     bytes.extend_from_slice(&999u32.to_le_bytes());
     bytes.push(0);
     bytes.extend_from_slice(&0u16.to_le_bytes());

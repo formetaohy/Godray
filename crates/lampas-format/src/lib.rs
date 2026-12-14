@@ -1,6 +1,7 @@
 pub mod chunk;
 pub mod cursor;
 pub mod error;
+pub mod header;
 pub mod policy;
 pub mod raw;
 pub mod reader;
@@ -14,6 +15,7 @@ pub mod writer;
 pub use chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, chunk_id, ids};
 pub use cursor::RecordCursor;
 pub use error::Error;
+pub use header::{HEADER_LEN, Header, MAGIC};
 pub use policy::{Category, Policy};
 pub use raw::{RawChunk, RawFile};
 pub use reader::{CaptureReader, Chunk, ContentLocation, ContentSink, Verification};
@@ -25,6 +27,5 @@ pub use stream::{
 pub use tail::{TailCursor, TailStatus};
 pub use validate::CaptureStats;
 pub use writer::{
-    CAPTURE_MAX_BYTES_ENV, FORMAT_VERSION, MAGIC, OwnedSection, Section, Written, write,
-    write_owned, write_owned_limited,
+    CAPTURE_MAX_BYTES_ENV, OwnedSection, Section, Written, write, write_owned, write_owned_limited,
 };

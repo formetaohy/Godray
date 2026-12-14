@@ -9,6 +9,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
+use crate::header::{HEADER_LEN, Header};
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionKind};
 use crate::stream::{
@@ -16,7 +17,6 @@ use crate::stream::{
     MAX_FRAGMENT_BYTES, MAX_RECORD_BYTES, StreamStats,
 };
 use crate::validate::CaptureStats;
-use crate::writer::{HEADER_LEN, MAGIC};
 
 const MAX_CHUNK_RAW_BYTES: u64 = MAX_FRAGMENT_BYTES as u64;
 
@@ -251,7 +251,8 @@ impl CaptureReader {
         let mut reader = BufReader::new(file);
         let mut hasher = Xxh3::new();
         let hashing = verification == Verification::Complete;
-        let (header, api) = read_file_header(&mut reader, hashing.then_some(&mut hasher))?;
+        let header = read_file_header(&mut reader, hashing.then_some(&mut hasher))?;
+        let api = header.api;
         let (directory, cursor, file_len) =
             read_directory_checked(&mut reader, &mut hasher, hashing, &header)?;
         let end = directory.end();
@@ -916,30 +917,21 @@ impl CaptureReader {
 pub(crate) fn read_file_header(
     reader: &mut BufReader<File>,
     hasher: Option<&mut Xxh3>,
-) -> Result<([u8; HEADER_LEN], GraphicsApi), Error> {
-    let mut header = [0u8; HEADER_LEN];
-    read_exact(reader, &mut header)?;
-    if header[..8] != MAGIC {
-        return Err(Error::Magic(header[..8].try_into().expect("magic")));
-    }
-    if header[9] != crate::writer::FORMAT_VERSION {
-        return Err(Error::Version {
-            expected: crate::writer::FORMAT_VERSION,
-            found: header[9],
-        });
-    }
-    let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
+) -> Result<Header, Error> {
+    let mut bytes = [0u8; HEADER_LEN];
+    read_exact(reader, &mut bytes)?;
+    let header = Header::decode(&bytes)?;
     if let Some(hasher) = hasher {
-        hasher.update(&header);
+        hasher.update(&bytes);
     }
-    Ok((header, api))
+    Ok(header)
 }
 
 pub(crate) fn read_directory_checked(
     reader: &mut BufReader<File>,
     hasher: &mut Xxh3,
     hashing: bool,
-    header: &[u8; HEADER_LEN],
+    header: &Header,
 ) -> Result<(SectionDirectory, u64, u64), Error> {
     let (directory, cursor) = read_directory(reader, hasher, hashing, header)?;
     directory.require_layout(cursor)?;
@@ -961,13 +953,9 @@ fn read_directory(
     reader: &mut BufReader<File>,
     hasher: &mut Xxh3,
     hashing: bool,
-    header: &[u8; HEADER_LEN],
+    header: &Header,
 ) -> Result<(SectionDirectory, u64), Error> {
-    let offset = u64::from_le_bytes(header[12..20].try_into().expect("offset"));
-    let length = u32::from_le_bytes(header[20..24].try_into().expect("length"));
-    if offset != HEADER_LEN as u64 {
-        return Err(Error::SectionOverlap);
-    }
+    let length = header.directory_len;
     if length as usize > SectionDirectory::encoded_len(SectionKind::ALL.len()) {
         return Err(Error::SectionCount(length as usize));
     }
@@ -1001,7 +989,7 @@ fn read_directory(
     body.finish()?;
     Ok((
         directory,
-        offset + (CHUNK_HEADER_LEN + length as usize) as u64,
+        HEADER_LEN as u64 + (CHUNK_HEADER_LEN + length as usize) as u64,
     ))
 }
 

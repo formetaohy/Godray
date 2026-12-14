@@ -60,7 +60,8 @@ impl RawFile {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let (header, api) = read_file_header(&mut reader, None)?;
+        let header = read_file_header(&mut reader, None)?;
+        let api = header.api;
         let mut hasher = Xxh3::new();
         let (directory, _, file_len) =
             read_directory_checked(&mut reader, &mut hasher, false, &header)?;
