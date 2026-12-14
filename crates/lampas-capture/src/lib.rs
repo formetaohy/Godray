@@ -18,6 +18,7 @@ mod event;
 mod executor;
 mod external;
 mod feature;
+mod feature_table;
 mod ffi;
 mod finalize;
 pub mod frame;

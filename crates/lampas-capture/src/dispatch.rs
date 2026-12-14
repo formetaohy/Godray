@@ -547,6 +547,18 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         }
         b"vkCmdBindIndexBuffer3KHR" => entry(crate::command::bind_index_buffer3 as *const ()),
         b"vkCmdBindVertexBuffers3KHR" => entry(crate::command::bind_vertex_buffers3 as *const ()),
+        b"vkCmdBindTransformFeedbackBuffers2EXT" => {
+            entry(crate::command::bind_transform_feedback_buffers2 as *const ())
+        }
+        b"vkCmdBeginTransformFeedback2EXT" => {
+            entry(crate::command::begin_transform_feedback2 as *const ())
+        }
+        b"vkCmdEndTransformFeedback2EXT" => {
+            entry(crate::command::end_transform_feedback2 as *const ())
+        }
+        b"vkCmdDrawIndirectByteCount2EXT" => {
+            entry(crate::command::draw_indirect_byte_count2 as *const ())
+        }
         b"vkCmdCopyMemoryKHR" => entry(crate::command::copy_memory as *const ()),
         b"vkCmdCopyMemoryToImageKHR" => entry(crate::command::copy_memory_to_image as *const ()),
         b"vkCmdCopyImageToMemoryKHR" => entry(crate::command::copy_image_to_memory as *const ()),

@@ -1588,6 +1588,11 @@ pub struct DeviceNext {
     pub cmd_begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,
     pub cmd_bind_index_buffer3: Option<crate::address::FnCmdBindIndexBuffer3>,
     pub cmd_bind_vertex_buffers3: Option<crate::address::FnCmdBindVertexBuffers3>,
+    pub cmd_bind_transform_feedback_buffers2:
+        Option<crate::address::FnCmdBindTransformFeedbackBuffers2>,
+    pub cmd_begin_transform_feedback2: Option<crate::address::FnCmdTransformFeedback2>,
+    pub cmd_end_transform_feedback2: Option<crate::address::FnCmdTransformFeedback2>,
+    pub cmd_draw_indirect_byte_count2: Option<crate::address::FnCmdDrawIndirectByteCount2>,
     pub cmd_copy_memory: Option<crate::address::FnCmdCopyMemory>,
     pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
@@ -2005,6 +2010,12 @@ impl DeviceNext {
                 ),
                 cmd_bind_index_buffer3: load_optional!(c"vkCmdBindIndexBuffer3KHR"),
                 cmd_bind_vertex_buffers3: load_optional!(c"vkCmdBindVertexBuffers3KHR"),
+                cmd_bind_transform_feedback_buffers2: load_optional!(
+                    c"vkCmdBindTransformFeedbackBuffers2EXT"
+                ),
+                cmd_begin_transform_feedback2: load_optional!(c"vkCmdBeginTransformFeedback2EXT"),
+                cmd_end_transform_feedback2: load_optional!(c"vkCmdEndTransformFeedback2EXT"),
+                cmd_draw_indirect_byte_count2: load_optional!(c"vkCmdDrawIndirectByteCount2EXT"),
                 cmd_copy_memory: load_optional!(c"vkCmdCopyMemoryKHR"),
                 cmd_copy_memory_to_image: load_optional!(c"vkCmdCopyMemoryToImageKHR"),
                 cmd_copy_image_to_memory: load_optional!(c"vkCmdCopyImageToMemoryKHR"),

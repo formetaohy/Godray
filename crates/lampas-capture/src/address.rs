@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use ash::vk;
 
 pub const STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO: i32 = 1_000_318_004;
+pub const STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT: i32 = 1_000_318_013;
 pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
 
 pub type DepthClampMode = i32;
@@ -176,10 +177,30 @@ pub struct AccelerationStructureCreateInfo2 {
     pub ty: vk::AccelerationStructureTypeKHR,
 }
 
+#[repr(C)]
+pub struct BindTransformFeedbackBuffer2Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: DeviceAddressRange,
+    pub address_flags: u32,
+}
+
 pub type FnCmdBindIndexBuffer3 =
     unsafe extern "system" fn(vk::CommandBuffer, *const BindIndexBuffer3Info);
 pub type FnCmdBindVertexBuffers3 =
     unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const BindVertexBuffer3Info);
+pub type FnCmdBindTransformFeedbackBuffers2 =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const BindTransformFeedbackBuffer2Info);
+pub type FnCmdTransformFeedback2 =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const BindTransformFeedbackBuffer2Info);
+pub type FnCmdDrawIndirectByteCount2 = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const BindTransformFeedbackBuffer2Info,
+    u32,
+    u32,
+);
 pub type FnCmdCopyMemory =
     unsafe extern "system" fn(vk::CommandBuffer, *const CopyDeviceMemoryInfo);
 pub type FnCmdCopyMemoryToImage =
@@ -230,3 +251,23 @@ pub type FnCreateAccelerationStructure2 = unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnCmdSetDepthClampRange =
     unsafe extern "system" fn(vk::CommandBuffer, DepthClampMode, *const DepthClampRange);
+
+#[cfg(test)]
+mod tests {
+    use std::mem::offset_of;
+
+    use super::*;
+
+    #[test]
+    fn transform_feedback_buffer2_info_matches_the_extension_layout() {
+        assert_eq!(size_of::<BindTransformFeedbackBuffer2Info>(), 40);
+        assert_eq!(
+            offset_of!(BindTransformFeedbackBuffer2Info, address_range),
+            16
+        );
+        assert_eq!(
+            offset_of!(BindTransformFeedbackBuffer2Info, address_flags),
+            32
+        );
+    }
+}

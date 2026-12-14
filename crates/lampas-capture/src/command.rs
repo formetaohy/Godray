@@ -2,9 +2,11 @@ use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 
 use crate::address::{
-    BindIndexBuffer3Info, BindVertexBuffer3Info, ConditionalRenderingBeginInfo2,
-    CopyDeviceMemoryImageInfo, CopyDeviceMemoryInfo, DeviceAddressRange, DispatchIndirect2Info,
-    DrawIndirect2Info, DrawIndirectCount2Info, MemoryMarkerInfoAmd, StridedDeviceAddressRange,
+    BindIndexBuffer3Info, BindTransformFeedbackBuffer2Info, BindVertexBuffer3Info,
+    ConditionalRenderingBeginInfo2, CopyDeviceMemoryImageInfo, CopyDeviceMemoryInfo,
+    DeviceAddressRange, DispatchIndirect2Info, DrawIndirect2Info, DrawIndirectCount2Info,
+    MemoryMarkerInfoAmd, STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+    StridedDeviceAddressRange,
 };
 use crate::state;
 
@@ -757,6 +759,247 @@ pub unsafe extern "system" fn end_transform_feedback(
                 counter_buffer_count,
                 buffers,
                 offsets,
+            );
+        },
+        || {},
+    );
+}
+
+fn transform_feedback2_ranges(
+    infos: *const BindTransformFeedbackBuffer2Info,
+    count: u32,
+    subject: &str,
+) -> Option<Vec<(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize)>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if infos.is_null() {
+        state::blocker_now(format!(
+            "{subject} omitted its address range list, so the command cannot be replayed"
+        ));
+        return None;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(infos, count as usize) };
+    for info in infos {
+        if info.s_type != STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT {
+            state::blocker_now(format!(
+                "{subject} carried structure type {} instead of VkBindTransformFeedbackBuffer2InfoEXT, so the command cannot be replayed",
+                info.s_type
+            ));
+            return None;
+        }
+    }
+    let mut ranges = Vec::with_capacity(infos.len());
+    for info in infos {
+        let slice = crate::emit::transfer::resolve_slice(info.address_range.address, subject)?;
+        if slice.buffer.is_none() {
+            return None;
+        }
+        ranges.push((slice.buffer, slice.offset, info.address_range.size));
+    }
+    Some(ranges)
+}
+
+fn transform_feedback2_handles(
+    ranges: &[(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize)],
+) -> (Vec<vk::Buffer>, Vec<vk::DeviceSize>, Vec<vk::DeviceSize>) {
+    let mut buffers = Vec::with_capacity(ranges.len());
+    let mut offsets = Vec::with_capacity(ranges.len());
+    let mut sizes = Vec::with_capacity(ranges.len());
+    for (buffer, offset, size) in ranges {
+        buffers.push(vk::Buffer::from_raw(
+            crate::state::tables()
+                .handles()
+                .handle(*buffer)
+                .unwrap_or(0) as u64,
+        ));
+        offsets.push(*offset);
+        sizes.push(*size);
+    }
+    (buffers, offsets, sizes)
+}
+
+pub unsafe extern "system" fn bind_transform_feedback_buffers2(
+    command_buffer: vk::CommandBuffer,
+    first_binding: u32,
+    binding_count: u32,
+    infos: *const BindTransformFeedbackBuffer2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_bind_transform_feedback_buffers2,
+                "vkCmdBindTransformFeedbackBuffers2EXT",
+            ) else {
+                return;
+            };
+            unsafe { bind(command_buffer, first_binding, binding_count, infos) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(ranges) = transform_feedback2_ranges(
+                infos,
+                binding_count,
+                "vkCmdBindTransformFeedbackBuffers2EXT",
+            ) else {
+                return;
+            };
+            let (buffers, offsets, sizes) = transform_feedback2_handles(&ranges);
+            crate::emit::transform::bind_transform_feedback_buffers(
+                entry,
+                first_binding,
+                binding_count,
+                buffers.as_ptr(),
+                offsets.as_ptr(),
+                sizes.as_ptr(),
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn begin_transform_feedback2(
+    command_buffer: vk::CommandBuffer,
+    first_counter: u32,
+    counter_count: u32,
+    infos: *const BindTransformFeedbackBuffer2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(begin) = state::next_function(
+                next.cmd_begin_transform_feedback2,
+                "vkCmdBeginTransformFeedback2EXT",
+            ) else {
+                return;
+            };
+            unsafe { begin(command_buffer, first_counter, counter_count, infos) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(ranges) =
+                transform_feedback2_ranges(infos, counter_count, "vkCmdBeginTransformFeedback2EXT")
+            else {
+                return;
+            };
+            let (buffers, offsets, _) = transform_feedback2_handles(&ranges);
+            crate::emit::transform::begin_transform_feedback(
+                entry,
+                first_counter,
+                counter_count,
+                buffers.as_ptr(),
+                offsets.as_ptr(),
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn end_transform_feedback2(
+    command_buffer: vk::CommandBuffer,
+    first_counter: u32,
+    counter_count: u32,
+    infos: *const BindTransformFeedbackBuffer2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(end) = state::next_function(
+                next.cmd_end_transform_feedback2,
+                "vkCmdEndTransformFeedback2EXT",
+            ) else {
+                return;
+            };
+            unsafe { end(command_buffer, first_counter, counter_count, infos) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(ranges) =
+                transform_feedback2_ranges(infos, counter_count, "vkCmdEndTransformFeedback2EXT")
+            else {
+                return;
+            };
+            let (buffers, offsets, _) = transform_feedback2_handles(&ranges);
+            crate::emit::transform::end_transform_feedback(
+                entry,
+                first_counter,
+                counter_count,
+                buffers.as_ptr(),
+                offsets.as_ptr(),
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_indirect_byte_count2(
+    command_buffer: vk::CommandBuffer,
+    instance_count: u32,
+    first_instance: u32,
+    counter_info: *const BindTransformFeedbackBuffer2Info,
+    counter_offset: u32,
+    vertex_stride: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(draw) = state::next_function(
+                next.cmd_draw_indirect_byte_count2,
+                "vkCmdDrawIndirectByteCount2EXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                draw(
+                    command_buffer,
+                    instance_count,
+                    first_instance,
+                    counter_info,
+                    counter_offset,
+                    vertex_stride,
+                )
+            };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(counter_info) = (unsafe { counter_info.as_ref() }) else {
+                state::blocker_now(
+                    "vkCmdDrawIndirectByteCount2EXT carried no counter address range, so the draw cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            };
+            if counter_info.s_type != STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT {
+                state::blocker_now(format!(
+                    "vkCmdDrawIndirectByteCount2EXT carried structure type {} instead of VkBindTransformFeedbackBuffer2InfoEXT, so the draw cannot be replayed",
+                    counter_info.s_type
+                ));
+                return;
+            }
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                counter_info.address_range.address,
+                "vkCmdDrawIndirectByteCount2EXT",
+            ) else {
+                return;
+            };
+            if slice.buffer.is_none() {
+                return;
+            }
+            let handle = vk::Buffer::from_raw(
+                crate::state::tables()
+                    .handles()
+                    .handle(slice.buffer)
+                    .unwrap_or(0) as u64,
+            );
+            crate::emit::transform::draw_indirect_byte_count(
+                entry,
+                instance_count,
+                first_instance,
+                handle,
+                slice.offset,
+                counter_offset,
+                vertex_stride,
             );
         },
         || {},
