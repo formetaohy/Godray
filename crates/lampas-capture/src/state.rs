@@ -2480,6 +2480,34 @@ pub fn note_acceleration_clone(source: ObjectId, destination: ObjectId) {
     builds.insert(destination, chain);
 }
 
+pub fn acceleration_kind(structure: ObjectId) -> Option<u32> {
+    let entry = tables().pending_read();
+    let object = entry.get(&structure)?;
+    let Object::AccelerationStructure(structure) = &object.object else {
+        return None;
+    };
+    Some(structure.kind)
+}
+
+pub fn acceleration_has_micromap(structure: ObjectId) -> bool {
+    tables()
+        .acceleration_builds_read()
+        .get(&structure)
+        .is_some_and(|chain| {
+            chain.iter().any(|build| {
+                build.geometries.iter().any(|geometry| {
+                    matches!(
+                        geometry,
+                        lampas_model::vulkan::BuildGeometry::Triangles {
+                            micromap: Some(_),
+                            ..
+                        }
+                    )
+                })
+            })
+        })
+}
+
 pub fn acceleration_backing(structure: ObjectId) -> Option<(ObjectId, u64)> {
     let entry = tables().pending_read();
     let object = entry.get(&structure)?;

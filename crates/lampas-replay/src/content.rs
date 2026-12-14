@@ -243,130 +243,139 @@ impl Plan {
             layouts: BTreeMap::new(),
         };
         let mut chunk = Chunk::new();
-        for (id, snapshot) in contents {
-            if !snapshot.is_complete() {
-                let reasons = snapshot
-                    .completeness
-                    .gaps
-                    .iter()
-                    .map(|gap| gap.describe())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                warnings.push(format!(
+        for memory_first in [true, false] {
+            for (id, snapshot) in contents {
+                let memory = matches!(snapshot.content, Content::Memory { .. });
+                if memory != memory_first {
+                    continue;
+                }
+                if !snapshot.is_complete() {
+                    let reasons = snapshot
+                        .completeness
+                        .gaps
+                        .iter()
+                        .map(|gap| gap.describe())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    warnings.push(format!(
                     "resource #{id} was captured with incomplete content because {reasons}, so replay starts without it"
                 ));
-                continue;
-            }
-            match &snapshot.content {
-                Content::Buffer { data, .. } => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    let size = scene
-                        .buffer_sizes
-                        .get(id)
-                        .copied()
-                        .ok_or(Error::MissingObject(id.raw()))?;
-                    if data.len() as u64 > size {
-                        return Err(Error::OverflowingContent {
-                            resource: id.raw(),
-                            captured: data.len() as u64,
-                            available: size,
-                        });
-                    }
-                    let mut offset = 0u64;
-                    while offset < data.len() as u64 {
-                        let size = (data.len() as u64 - offset).min(STAGING_CHUNK_BYTES);
-                        push(
-                            &mut plan,
-                            &mut chunk,
-                            scene,
-                            Job::Buffer {
-                                buffer: *id,
-                                offset,
-                                size,
-                            },
-                            size,
-                        )?;
-                        offset += size;
-                    }
+                    continue;
                 }
-                Content::Image {
-                    format,
-                    extent,
-                    source_samples,
-                    layers,
-                    ..
-                } => {
-                    if *source_samples > 1 {
-                        continue;
-                    }
-                    if layers.is_empty() {
-                        continue;
-                    }
-                    plan.remaining_layers.insert(*id, layers.len());
-                    if !snapshot.layouts.is_empty() {
-                        plan.layouts.insert(*id, snapshot.layouts.clone());
-                    }
-                    for layer in layers {
-                        push(
-                            &mut plan,
-                            &mut chunk,
-                            scene,
-                            Job::Image {
-                                image: *id,
-                                format: *format,
-                                extent: *extent,
-                                layer: layer.clone(),
-                            },
-                            layer.data.len() as u64,
-                        )?;
-                    }
-                }
-                Content::Memory { ranges, .. } => {
-                    let allocation = scene.memory_size(*id)?;
-                    for (index, range) in ranges.iter().enumerate() {
-                        if range.data.is_empty() {
+                match &snapshot.content {
+                    Content::Buffer { data, .. } => {
+                        if data.is_empty() {
                             continue;
                         }
-                        let end = range.offset.checked_add(range.data.len() as u64).ok_or(
-                            Error::MemoryContentOverflow {
-                                memory: id.raw(),
-                                end: u64::MAX,
-                                allocation,
-                            },
-                        )?;
-                        if end > allocation {
-                            return Err(Error::MemoryContentOverflow {
-                                memory: id.raw(),
-                                end,
-                                allocation,
+                        let size = scene
+                            .buffer_sizes
+                            .get(id)
+                            .copied()
+                            .ok_or(Error::MissingObject(id.raw()))?;
+                        if data.len() as u64 > size {
+                            return Err(Error::OverflowingContent {
+                                resource: id.raw(),
+                                captured: data.len() as u64,
+                                available: size,
                             });
                         }
-                        let mut written = 0u64;
-                        while written < range.data.len() as u64 {
-                            let size = (range.data.len() as u64 - written).min(STAGING_CHUNK_BYTES);
+                        let mut offset = 0u64;
+                        while offset < data.len() as u64 {
+                            let size = (data.len() as u64 - offset).min(STAGING_CHUNK_BYTES);
                             push(
                                 &mut plan,
                                 &mut chunk,
                                 scene,
-                                Job::Memory {
-                                    memory: *id,
-                                    range: index,
-                                    memory_offset: range.offset + written,
+                                Job::Buffer {
+                                    buffer: *id,
+                                    offset,
                                     size,
                                 },
                                 size,
                             )?;
-                            written += size;
+                            offset += size;
                         }
                     }
-                }
-                Content::Alias { .. } => {
-                    unreachable!("content aliases resolve to their source before replay planning")
-                }
-                Content::Sparse { .. } => {
-                    unreachable!("sparse content materializes before replay planning")
+                    Content::Image {
+                        format,
+                        extent,
+                        source_samples,
+                        layers,
+                        ..
+                    } => {
+                        if *source_samples > 1 {
+                            continue;
+                        }
+                        if layers.is_empty() {
+                            continue;
+                        }
+                        plan.remaining_layers.insert(*id, layers.len());
+                        if !snapshot.layouts.is_empty() {
+                            plan.layouts.insert(*id, snapshot.layouts.clone());
+                        }
+                        for layer in layers {
+                            push(
+                                &mut plan,
+                                &mut chunk,
+                                scene,
+                                Job::Image {
+                                    image: *id,
+                                    format: *format,
+                                    extent: *extent,
+                                    layer: layer.clone(),
+                                },
+                                layer.data.len() as u64,
+                            )?;
+                        }
+                    }
+                    Content::Memory { ranges, .. } => {
+                        let allocation = scene.memory_size(*id)?;
+                        for (index, range) in ranges.iter().enumerate() {
+                            if range.data.is_empty() {
+                                continue;
+                            }
+                            let end = range.offset.checked_add(range.data.len() as u64).ok_or(
+                                Error::MemoryContentOverflow {
+                                    memory: id.raw(),
+                                    end: u64::MAX,
+                                    allocation,
+                                },
+                            )?;
+                            if end > allocation {
+                                return Err(Error::MemoryContentOverflow {
+                                    memory: id.raw(),
+                                    end,
+                                    allocation,
+                                });
+                            }
+                            let mut written = 0u64;
+                            while written < range.data.len() as u64 {
+                                let size =
+                                    (range.data.len() as u64 - written).min(STAGING_CHUNK_BYTES);
+                                push(
+                                    &mut plan,
+                                    &mut chunk,
+                                    scene,
+                                    Job::Memory {
+                                        memory: *id,
+                                        range: index,
+                                        memory_offset: range.offset + written,
+                                        size,
+                                    },
+                                    size,
+                                )?;
+                                written += size;
+                            }
+                        }
+                    }
+                    Content::Alias { .. } => {
+                        unreachable!(
+                            "content aliases resolve to their source before replay planning"
+                        )
+                    }
+                    Content::Sparse { .. } => {
+                        unreachable!("sparse content materializes before replay planning")
+                    }
                 }
             }
         }

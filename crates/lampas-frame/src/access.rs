@@ -392,6 +392,16 @@ pub const AS_COPY_DETAIL: AccessDetail = AccessDetail::of(
     bits::ACCELERATION_STRUCTURE_READ,
     bits::ACCELERATION_STRUCTURE_WRITE,
 );
+pub const AS_TRANSFER_READ_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_BUILD,
+    bits::TRANSFER_READ,
+    bits::NONE,
+);
+pub const AS_TRANSFER_WRITE_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_BUILD,
+    bits::NONE,
+    bits::TRANSFER_WRITE,
+);
 pub const MICROMAP_BUILD_READ_DETAIL: AccessDetail =
     AccessDetail::of(stage::MICROMAP_BUILD, bits::MICROMAP_READ, bits::NONE);
 pub const AS_BUILD_MICROMAP_READ_DETAIL: AccessDetail = AccessDetail::of(

@@ -3299,6 +3299,59 @@ impl Replayer {
                         .cmd_copy_acceleration_structure(buffer, &info)
                 };
             }
+            Command::CopyAccelerationStructureToMemory {
+                source,
+                destination,
+                mode,
+            } => {
+                let resources = self.scene.acceleration_structure(*source)?;
+                let source = resources.handle;
+                let size = resources.size.max(1);
+                let info = vk::CopyAccelerationStructureToMemoryInfoKHR::default()
+                    .src(source)
+                    .dst(vk::DeviceOrHostAddressKHR {
+                        device_address: self.scene.slice_address(destination)?,
+                    })
+                    .mode(vk::CopyAccelerationStructureModeKHR::from_raw(*mode as i32));
+                unsafe {
+                    self.realm()
+                        .acceleration
+                        .cmd_copy_acceleration_structure_to_memory(buffer, &info)
+                };
+                if !destination.buffer.is_none() {
+                    let allocation = self
+                        .scene
+                        .buffer_sizes
+                        .get(&destination.buffer)
+                        .copied()
+                        .unwrap_or(size);
+                    self.nondeterministic
+                        .entry(destination.buffer)
+                        .or_default()
+                        .push(crate::patch::Span {
+                            offset: destination.offset,
+                            width: allocation.saturating_sub(destination.offset).max(1),
+                        });
+                }
+            }
+            Command::CopyMemoryToAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => {
+                let destination = self.scene.acceleration_structure(*destination)?.handle;
+                let info = vk::CopyMemoryToAccelerationStructureInfoKHR::default()
+                    .src(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.scene.slice_address(source)?,
+                    })
+                    .dst(destination)
+                    .mode(vk::CopyAccelerationStructureModeKHR::from_raw(*mode as i32));
+                unsafe {
+                    self.realm()
+                        .acceleration
+                        .cmd_copy_memory_to_acceleration_structure(buffer, &info)
+                };
+            }
             Command::BuildMicromaps { builds } => {
                 for build in builds {
                     self.build_micromap(buffer, build)?;
@@ -8266,6 +8319,11 @@ fn prestate_order(
             walking.push(*structure);
         }
     }
+    for structure in scan.referenced_structures() {
+        if reachable.insert(*structure) {
+            walking.push(*structure);
+        }
+    }
     while let Some(structure) = walking.pop() {
         let Some(needed) = dependencies.get(&structure) else {
             continue;
@@ -8348,7 +8406,11 @@ fn verify_acceleration_structures(
         .into_iter()
         .map(|(structure, _)| structure)
         .collect();
-    let available: BTreeSet<ObjectId> = built.union(&prestate).copied().collect();
+    let available: BTreeSet<ObjectId> = built
+        .union(&prestate)
+        .chain(scan.deserialized())
+        .copied()
+        .collect();
     for bindings in capture.descriptor_snapshots.values() {
         for binding in bindings {
             let DescriptorContent::AccelerationStructure {

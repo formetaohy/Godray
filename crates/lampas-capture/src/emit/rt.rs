@@ -494,6 +494,101 @@ pub fn copy_acceleration_structure(
     });
 }
 
+pub fn copy_acceleration_structure_to_memory(
+    entry: &crate::state::RecordingEntry,
+    info: &vk::CopyAccelerationStructureToMemoryInfoKHR<'_>,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let source = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(info.src));
+    if state::acceleration_kind(source)
+        != Some(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL.as_raw() as u32)
+    {
+        state::blocker_now(
+            "vkCmdCopyAccelerationStructureToMemoryKHR serialized a top-level acceleration structure, whose serialized handles replay cannot relocate inside the device copy"
+                .to_owned(),
+        );
+        return;
+    }
+    if state::acceleration_has_micromap(source) {
+        state::blocker_now(
+            "vkCmdCopyAccelerationStructureToMemoryKHR serialized a bottom-level acceleration structure that references an opacity micromap, whose serialized address replay cannot relocate inside the device copy"
+                .to_owned(),
+        );
+        return;
+    }
+    let destination = buffer_slice(
+        unsafe { info.dst.device_address },
+        "vkCmdCopyAccelerationStructureToMemoryKHR destination",
+    )
+    .unwrap_or(BufferSlice {
+        buffer: ObjectId::NONE,
+        offset: 0,
+    });
+    let mode = info.mode.as_raw() as u32;
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY);
+        put_object(writer, source);
+        put_buffer_slice(writer, &destination);
+        writer.u32(mode);
+        state.use_resource(source);
+        if !destination.buffer.is_none() {
+            state.use_resource(destination.buffer);
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                destination.buffer,
+                destination.offset,
+                u64::MAX,
+            ));
+        }
+    });
+}
+
+pub fn copy_memory_to_acceleration_structure(
+    entry: &crate::state::RecordingEntry,
+    info: &vk::CopyMemoryToAccelerationStructureInfoKHR<'_>,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let source = buffer_slice(
+        unsafe { info.src.device_address },
+        "vkCmdCopyMemoryToAccelerationStructureKHR source",
+    )
+    .unwrap_or(BufferSlice {
+        buffer: ObjectId::NONE,
+        offset: 0,
+    });
+    let destination = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(info.dst));
+    if state::acceleration_kind(destination)
+        != Some(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL.as_raw() as u32)
+    {
+        state::blocker_now(
+            "vkCmdCopyMemoryToAccelerationStructureKHR deserialized into a top-level acceleration structure, whose serialized handles replay cannot relocate inside the device copy"
+                .to_owned(),
+        );
+        return;
+    }
+    let mode = info.mode.as_raw() as u32;
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE);
+        put_buffer_slice(writer, &source);
+        put_object(writer, destination);
+        writer.u32(mode);
+        if !source.buffer.is_none() {
+            state.use_resource(source.buffer);
+        }
+        state.use_resource(destination);
+        if let Some((backing, backing_offset)) = crate::state::acceleration_backing(destination) {
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                backing,
+                backing_offset,
+                u64::MAX,
+            ));
+        }
+    });
+}
+
 pub fn trace_rays(
     entry: &crate::state::RecordingEntry,
     raygen: *const vk::StridedDeviceAddressRegionKHR,

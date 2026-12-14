@@ -3611,6 +3611,55 @@ impl<'a> Walker<'a> {
                     ],
                 );
             }
+            Command::CopyAccelerationStructureToMemory {
+                source,
+                destination,
+                mode,
+            } => {
+                let mut edges =
+                    vec![ResourceEdge::read(*source).detailed(crate::access::AS_COPY_DETAIL)];
+                if !destination.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::write_span(
+                            destination.buffer,
+                            buffer_span(
+                                self.capture,
+                                destination.buffer,
+                                destination.offset,
+                                None,
+                            )?,
+                        )
+                        .detailed(crate::access::AS_TRANSFER_WRITE_DETAIL),
+                    );
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("CopyAccelerationStructureToMemory(mode {mode})"),
+                    merge_edges(edges),
+                );
+            }
+            Command::CopyMemoryToAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => {
+                let mut edges =
+                    vec![ResourceEdge::write(*destination).detailed(crate::access::AS_COPY_DETAIL)];
+                if !source.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            source.buffer,
+                            buffer_span(self.capture, source.buffer, source.offset, None)?,
+                        )
+                        .detailed(crate::access::AS_TRANSFER_READ_DETAIL),
+                    );
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("CopyMemoryToAccelerationStructure(mode {mode})"),
+                    merge_edges(edges),
+                );
+            }
             Command::BuildMicromaps { builds } => {
                 let mut edges = Vec::new();
                 for build in builds {

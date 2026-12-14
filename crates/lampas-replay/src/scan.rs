@@ -26,6 +26,8 @@ pub struct FrameScan {
     write_positions: std::collections::BTreeMap<ObjectId, Vec<BuildPosition>>,
     positioned_builds: Vec<(BuildPosition, AccelerationStructureBuild)>,
     unpositioned_writers: BTreeSet<ObjectId>,
+    deserialized: BTreeSet<ObjectId>,
+    referenced_structures: BTreeSet<ObjectId>,
 }
 
 impl FrameScan {
@@ -80,6 +82,24 @@ impl FrameScan {
                             scan.positioned_builds.push((position, build.clone()));
                         }
                         events.push(BuildEvent::Build(builds.clone()));
+                    }
+                    Command::CopyMemoryToAccelerationStructure { destination, .. } => {
+                        scan.deserialized.insert(*destination);
+                    }
+                    Command::CopyAccelerationStructureToMemory { source, .. } => {
+                        scan.referenced_structures.insert(*source);
+                    }
+                    Command::CopyAccelerationStructure {
+                        source,
+                        destination,
+                        ..
+                    } => {
+                        scan.referenced_structures.insert(*source);
+                        scan.referenced_structures.insert(*destination);
+                    }
+                    Command::WriteAccelerationStructuresProperties { structures, .. } => {
+                        scan.referenced_structures
+                            .extend(structures.iter().copied());
                     }
                     Command::BuildMicromaps { .. } => {}
                     Command::Barrier {
@@ -185,6 +205,10 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
         Command::CopyQueryPoolResults { destination, .. } => vec![*destination],
         Command::WriteBufferMarker { buffer, .. } => vec![*buffer],
         Command::CopyAccelerationStructure { destination, .. } => vec![*destination],
+        Command::CopyAccelerationStructureToMemory { destination, .. } => {
+            vec![destination.buffer]
+        }
+        Command::CopyMemoryToAccelerationStructure { destination, .. } => vec![*destination],
         Command::WriteAccelerationStructuresProperties { pool, .. } => vec![*pool],
         Command::CopyMemory { regions } => regions
             .iter()
@@ -214,6 +238,14 @@ impl FrameScan {
 
     pub fn unpositioned_writers(&self) -> &BTreeSet<ObjectId> {
         &self.unpositioned_writers
+    }
+
+    pub fn deserialized(&self) -> &BTreeSet<ObjectId> {
+        &self.deserialized
+    }
+
+    pub fn referenced_structures(&self) -> &BTreeSet<ObjectId> {
+        &self.referenced_structures
     }
 }
 

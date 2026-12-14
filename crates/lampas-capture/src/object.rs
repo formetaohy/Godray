@@ -3775,7 +3775,7 @@ pub unsafe extern "system" fn get_buffer_device_address(
 
 pub unsafe extern "system" fn create_ray_tracing_pipelines(
     device: vk::Device,
-    deferred_operation: vk::DeferredOperationKHR,
+    _deferred_operation: vk::DeferredOperationKHR,
     pipeline_cache: vk::PipelineCache,
     count: u32,
     create_infos: *const vk::RayTracingPipelineCreateInfoKHR<'_>,
@@ -3794,7 +3794,7 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
     let result = unsafe {
         create(
             device,
-            deferred_operation,
+            vk::DeferredOperationKHR::null(),
             pipeline_cache,
             count,
             create_infos,
@@ -3811,12 +3811,6 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
     }
     if !state::tables().capturing() {
         return result;
-    }
-    if !deferred_operation.is_null() {
-        state::blocker_now(
-            "vkCreateRayTracingPipelinesKHR used a deferred operation, which lampas cannot replay"
-                .to_owned(),
-        );
     }
     let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
     let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };

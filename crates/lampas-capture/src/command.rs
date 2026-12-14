@@ -3358,7 +3358,7 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(copy) = state::next_function(
                 next.cmd_copy_acceleration_structure_to_memory,
                 "vkCmdCopyAccelerationStructureToMemoryKHR",
@@ -3366,13 +3366,10 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
                 return;
             };
             unsafe { copy(command_buffer, info) };
-            if !state::tables().capturing() {
+            let Some(info) = (unsafe { info.as_ref() }) else {
                 return;
-            }
-            state::blocker_now(
-        "vkCmdCopyAccelerationStructureToMemoryKHR serialized an acceleration structure, which lampas cannot rebuild"
-            .to_owned(),
-    );
+            };
+            crate::emit::rt::copy_acceleration_structure_to_memory(entry, info);
         },
         || {},
     );
@@ -3384,7 +3381,7 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(copy) = state::next_function(
                 next.cmd_copy_memory_to_acceleration_structure,
                 "vkCmdCopyMemoryToAccelerationStructureKHR",
@@ -3392,13 +3389,10 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
                 return;
             };
             unsafe { copy(command_buffer, info) };
-            if !state::tables().capturing() {
+            let Some(info) = (unsafe { info.as_ref() }) else {
                 return;
-            }
-            state::blocker_now(
-        "vkCmdCopyMemoryToAccelerationStructureKHR deserialized an acceleration structure, which lampas cannot rebuild"
-            .to_owned(),
-    );
+            };
+            crate::emit::rt::copy_memory_to_acceleration_structure(entry, info);
         },
         || {},
     );

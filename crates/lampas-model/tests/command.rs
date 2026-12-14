@@ -363,4 +363,6 @@ fn command_tags_are_sequential_from_zero() {
     assert_eq!(tag::WRITE_MEMORY_MARKER, 69);
     assert_eq!(tag::BIND_SHADING_RATE_IMAGE, 78);
     assert_eq!(tag::WRITE_MICROMAPS_PROPERTIES, 83);
+    assert_eq!(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY, 84);
+    assert_eq!(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE, 85);
 }

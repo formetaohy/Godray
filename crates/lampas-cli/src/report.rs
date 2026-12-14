@@ -2795,7 +2795,7 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     comparison.nondeterministic_bytes
                 ));
                 out.push_str(&format!(
-                    "w {} byte(s) hold timestamp or performance query results, which differ by construction between the captured run and replay, so those bytes were excluded from the comparison\n",
+                    "w {} byte(s) hold query results or implementation-defined acceleration structure serialization data, which differ by construction between the captured run and replay, so those bytes were excluded from the comparison\n",
                     comparison.nondeterministic_bytes
                 ));
             }

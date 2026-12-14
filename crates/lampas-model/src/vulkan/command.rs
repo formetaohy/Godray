@@ -253,6 +253,8 @@ pub mod tag {
     pub const COPY_MICROMAP_TO_MEMORY: u8 = 81;
     pub const COPY_MEMORY_TO_MICROMAP: u8 = 82;
     pub const WRITE_MICROMAPS_PROPERTIES: u8 = 83;
+    pub const COPY_ACCELERATION_STRUCTURE_TO_MEMORY: u8 = 84;
+    pub const COPY_MEMORY_TO_ACCELERATION_STRUCTURE: u8 = 85;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -963,6 +965,16 @@ pub enum Command {
     BindShadingRateImage {
         view: ObjectId,
         layout: u32,
+    },
+    CopyAccelerationStructureToMemory {
+        source: ObjectId,
+        destination: BufferSlice,
+        mode: u32,
+    },
+    CopyMemoryToAccelerationStructure {
+        source: BufferSlice,
+        destination: ObjectId,
+        mode: u32,
     },
 }
 
@@ -2128,7 +2140,9 @@ impl Command {
             | Self::BindSamplerHeap { .. }
             | Self::BindDescriptorBufferEmbeddedSamplers { .. }
             | Self::DrawIndirectByteCount { .. }
-            | Self::BindShadingRateImage { .. } => 0,
+            | Self::BindShadingRateImage { .. }
+            | Self::CopyAccelerationStructureToMemory { .. }
+            | Self::CopyMemoryToAccelerationStructure { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2179,6 +2193,8 @@ impl Command {
                 | Self::UpdateMemory { .. }
                 | Self::CopyQueryPoolResultsMemory { .. }
                 | Self::WriteMemoryMarker { .. }
+                | Self::CopyAccelerationStructureToMemory { .. }
+                | Self::CopyMemoryToAccelerationStructure { .. }
         )
     }
 
@@ -2704,6 +2720,16 @@ impl Command {
                 destination: get_buffer_slice(reader)?,
                 marker: reader.u32()?,
             },
+            tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY => Self::CopyAccelerationStructureToMemory {
+                source: get_object(reader)?,
+                destination: get_buffer_slice(reader)?,
+                mode: reader.u32()?,
+            },
+            tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE => Self::CopyMemoryToAccelerationStructure {
+                source: get_buffer_slice(reader)?,
+                destination: get_object(reader)?,
+                mode: reader.u32()?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "command",
@@ -3175,6 +3201,24 @@ impl std::fmt::Display for Command {
                 formatter,
                 "WriteMicromapsProperties({} micromaps, type {query_type}, #{pool} from {first})",
                 micromaps.len()
+            ),
+            Self::CopyAccelerationStructureToMemory {
+                source,
+                destination,
+                mode,
+            } => write!(
+                formatter,
+                "CopyAccelerationStructureToMemory(#{source} to #{} +{}, mode {mode})",
+                destination.buffer, destination.offset
+            ),
+            Self::CopyMemoryToAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => write!(
+                formatter,
+                "CopyMemoryToAccelerationStructure(#{} +{} to #{destination}, mode {mode})",
+                source.buffer, source.offset
             ),
             Self::PushDescriptorSet {
                 bind_point,
@@ -3785,6 +3829,59 @@ mod tests {
                 assert_eq!(query_type, 3);
                 assert_eq!(pool, ObjectId::from_raw(37));
                 assert_eq!(first, 5);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+    }
+
+    #[test]
+    fn acceleration_structure_serialization_commands_decode_their_operands() {
+        let mut writer = Writer::new();
+        writer.u8(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY);
+        put_object(&mut writer, ObjectId::from_raw(41));
+        put_buffer_slice(
+            &mut writer,
+            &BufferSlice {
+                buffer: ObjectId::from_raw(42),
+                offset: 24,
+            },
+        );
+        writer.u32(1);
+        writer.u8(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE);
+        put_buffer_slice(
+            &mut writer,
+            &BufferSlice {
+                buffer: ObjectId::from_raw(43),
+                offset: 48,
+            },
+        );
+        put_object(&mut writer, ObjectId::from_raw(44));
+        writer.u32(2);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        match Command::decode(&mut reader).unwrap() {
+            Command::CopyAccelerationStructureToMemory {
+                source,
+                destination,
+                mode,
+            } => {
+                assert_eq!(source, ObjectId::from_raw(41));
+                assert_eq!(destination.buffer, ObjectId::from_raw(42));
+                assert_eq!(destination.offset, 24);
+                assert_eq!(mode, 1);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+        match Command::decode(&mut reader).unwrap() {
+            Command::CopyMemoryToAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => {
+                assert_eq!(source.buffer, ObjectId::from_raw(43));
+                assert_eq!(source.offset, 48);
+                assert_eq!(destination, ObjectId::from_raw(44));
+                assert_eq!(mode, 2);
             }
             command => panic!("unexpected command {command:?}"),
         }
