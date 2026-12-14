@@ -1029,6 +1029,27 @@ struct ImageViewAstcDecodeModeRaw {
     decode_mode: i32,
 }
 
+#[repr(C)]
+struct Offset2D {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Extent2D {
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+struct ImageViewSampleWeightCreateInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    filter_center: Offset2D,
+    filter_size: Extent2D,
+    num_phases: u32,
+}
+
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
@@ -1037,6 +1058,7 @@ const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
 const SAMPLER_YCBCR_CONVERSION_INFO: i32 = 1_000_156_001;
 const IMAGE_VIEW_ASTC_DECODE_MODE: i32 = 1_000_067_000;
+const IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO: i32 = 1_000_440_002;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ImageViewChain {
@@ -1045,6 +1067,7 @@ struct ImageViewChain {
     slice: Option<(u32, u32)>,
     ycbcr: Option<usize>,
     astc: Option<u32>,
+    sample_weight: Option<(i32, i32, u32, u32, u32)>,
 }
 
 unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageViewChain> {
@@ -1053,6 +1076,7 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
     let mut slice = None;
     let mut ycbcr = None;
     let mut astc = None;
+    let mut sample_weight = None;
     while !next.is_null() {
         let header = unsafe { &*(next as *const StructureHeader) };
         match header.s_type {
@@ -1091,6 +1115,19 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
                 }
                 astc = Some(info.decode_mode as u32);
             }
+            IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO => {
+                let info = unsafe { &*(next as *const ImageViewSampleWeightCreateInfoRaw) };
+                if sample_weight.is_some() {
+                    return None;
+                }
+                sample_weight = Some((
+                    info.filter_center.x,
+                    info.filter_center.y,
+                    info.filter_size.width,
+                    info.filter_size.height,
+                    info.num_phases,
+                ));
+            }
             _ => return None,
         }
         next = header.p_next;
@@ -1101,6 +1138,7 @@ unsafe fn image_view_chain(mut next: *const std::ffi::c_void) -> Option<ImageVie
         slice,
         ycbcr,
         astc,
+        sample_weight,
     })
 }
 
@@ -1190,6 +1228,7 @@ unsafe fn capture_resource_descriptors(
                 slice,
                 ycbcr_conversion,
                 astc_decode: chain.astc,
+                sample_weight: chain.sample_weight,
                 layout: info.layout as u32,
             });
             continue;
@@ -3797,9 +3836,19 @@ mod tests {
 
     #[test]
     fn image_view_usage_chain_is_read() {
+        let sample_weight = ImageViewSampleWeightCreateInfoRaw {
+            s_type: IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            filter_center: Offset2D { x: 1, y: 2 },
+            filter_size: Extent2D {
+                width: 3,
+                height: 4,
+            },
+            num_phases: 5,
+        };
         let astc = ImageViewAstcDecodeModeRaw {
             s_type: IMAGE_VIEW_ASTC_DECODE_MODE,
-            p_next: std::ptr::null(),
+            p_next: std::ptr::from_ref(&sample_weight).cast(),
             decode_mode: 37,
         };
         let ycbcr = SamplerYcbcrConversionInfoRaw {
@@ -3831,6 +3880,7 @@ mod tests {
                 slice: Some((1, 2)),
                 ycbcr: Some(0x1234),
                 astc: Some(37),
+                sample_weight: Some((1, 2, 3, 4, 5)),
             })
         );
         assert_eq!(
@@ -3841,6 +3891,7 @@ mod tests {
                 slice: None,
                 ycbcr: None,
                 astc: None,
+                sample_weight: None,
             })
         );
     }

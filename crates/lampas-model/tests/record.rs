@@ -509,6 +509,7 @@ fn host_descriptor_image_round_trips() {
             slice: Some((1, 2)),
             ycbcr_conversion: Some(ObjectId::from_raw(13)),
             astc_decode: Some(37),
+            sample_weight: Some((1, 2, 3, 4, 5)),
             layout: 1,
         }],
         ranges: vec![HostDescriptorRange {
@@ -532,6 +533,7 @@ fn host_descriptor_image_round_trips() {
                 slice,
                 ycbcr_conversion,
                 astc_decode,
+                sample_weight,
                 layout,
             } => {
                 assert_eq!(write.sequence, 10);
@@ -549,6 +551,7 @@ fn host_descriptor_image_round_trips() {
                 assert_eq!(*slice, Some((1, 2)));
                 assert_eq!(*ycbcr_conversion, Some(ObjectId::from_raw(13)));
                 assert_eq!(*astc_decode, Some(37));
+                assert_eq!(*sample_weight, Some((1, 2, 3, 4, 5)));
                 assert_eq!(*layout, 1);
             }
             resource => panic!("unexpected resource {resource:?}"),

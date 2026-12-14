@@ -2,9 +2,9 @@ use ash::vk;
 use lampas_frame::Capture;
 
 use crate::context::{
-    DeviceAddressRange, HostAddressRangeMut, ImageDescriptorInfo, ImageViewAstcDecodeMode,
-    ImageViewMinLodCreateInfo, ImageViewSlicedCreateInfo, ResourceDescriptorInfo,
-    TexelBufferDescriptorInfo,
+    DeviceAddressRange, Extent2D, HostAddressRangeMut, ImageDescriptorInfo,
+    ImageViewAstcDecodeMode, ImageViewMinLodCreateInfo, ImageViewSampleWeightCreateInfo,
+    ImageViewSlicedCreateInfo, Offset2D, ResourceDescriptorInfo, TexelBufferDescriptorInfo,
 };
 use crate::error::Error;
 use crate::federation::Federation;
@@ -16,6 +16,7 @@ const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
 const IMAGE_VIEW_ASTC_DECODE_MODE: i32 = 1_000_067_000;
+const IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO: i32 = 1_000_440_002;
 
 pub fn apply_before(
     federation: &Federation,
@@ -102,6 +103,7 @@ pub fn apply_one(
         let mut view_slices = Vec::new();
         let mut view_ycbcr = Vec::new();
         let mut view_astc = Vec::new();
+        let mut view_sample_weight = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
@@ -162,6 +164,7 @@ pub fn apply_one(
                     slice,
                     ycbcr_conversion,
                     astc_decode,
+                    sample_weight,
                     layout,
                     ..
                 } => {
@@ -190,6 +193,7 @@ pub fn apply_one(
                     view_slices.push(*slice);
                     view_ycbcr.push(*ycbcr_conversion);
                     view_astc.push(*astc_decode);
+                    view_sample_weight.push(*sample_weight);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
                 }
@@ -265,10 +269,32 @@ pub fn apply_one(
                 astc_refs.push(None);
             }
         }
+        let mut sample_infos = Vec::new();
+        let mut sample_refs = Vec::with_capacity(views.len());
+        for weight in view_sample_weight {
+            if let Some((x, y, width, height, phases)) = weight {
+                sample_refs.push(Some(sample_infos.len()));
+                sample_infos.push(ImageViewSampleWeightCreateInfo {
+                    s_type: IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO,
+                    p_next: std::ptr::null(),
+                    filter_center: Offset2D { x, y },
+                    filter_size: Extent2D { width, height },
+                    num_phases: phases,
+                });
+            } else {
+                sample_refs.push(None);
+            }
+        }
         for (index, view) in views.iter_mut().enumerate() {
+            let sample = sample_refs[index]
+                .map(|index| &sample_infos[index] as *const ImageViewSampleWeightCreateInfo)
+                .map_or(std::ptr::null(), |pointer| pointer.cast());
+            if let Some(astc) = astc_refs[index] {
+                astc_infos[astc].p_next = sample;
+            }
             let astc = astc_refs[index]
                 .map(|index| &astc_infos[index] as *const ImageViewAstcDecodeMode)
-                .map_or(std::ptr::null(), |pointer| pointer.cast());
+                .map_or(sample, |pointer| pointer.cast());
             if let Some(ycbcr) = ycbcr_refs[index] {
                 ycbcr_infos[ycbcr].p_next = astc;
             }

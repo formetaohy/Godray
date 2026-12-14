@@ -134,6 +134,27 @@ pub struct ImageViewAstcDecodeMode {
 }
 
 #[repr(C)]
+pub struct Offset2D {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+pub struct Extent2D {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+pub struct ImageViewSampleWeightCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub filter_center: Offset2D,
+    pub filter_size: Extent2D,
+    pub num_phases: u32,
+}
+
+#[repr(C)]
 pub struct HostAddressRangeMut {
     pub address: *mut std::ffi::c_void,
     pub size: usize,

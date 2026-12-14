@@ -321,6 +321,7 @@ pub enum ResourceDescriptor {
         slice: Option<(u32, u32)>,
         ycbcr_conversion: Option<ObjectId>,
         astc_decode: Option<u32>,
+        sample_weight: Option<(i32, i32, u32, u32, u32)>,
         layout: u32,
     },
     AccelerationStructure {
@@ -360,6 +361,7 @@ impl ResourceDescriptor {
                 slice,
                 ycbcr_conversion,
                 astc_decode,
+                sample_weight,
                 layout,
             } => {
                 writer.u8(1);
@@ -393,6 +395,14 @@ impl ResourceDescriptor {
                 writer.bool(astc_decode.is_some());
                 if let Some(mode) = astc_decode {
                     writer.u32(*mode);
+                }
+                writer.bool(sample_weight.is_some());
+                if let Some((x, y, width, height, phases)) = sample_weight {
+                    writer.u32(*x as u32);
+                    writer.u32(*y as u32);
+                    writer.u32(*width);
+                    writer.u32(*height);
+                    writer.u32(*phases);
                 }
                 writer.u32(*layout);
             }
@@ -454,6 +464,17 @@ impl ResourceDescriptor {
                 },
                 astc_decode: if reader.bool()? {
                     Some(reader.u32()?)
+                } else {
+                    None
+                },
+                sample_weight: if reader.bool()? {
+                    Some((
+                        reader.u32()? as i32,
+                        reader.u32()? as i32,
+                        reader.u32()?,
+                        reader.u32()?,
+                        reader.u32()?,
+                    ))
                 } else {
                     None
                 },
