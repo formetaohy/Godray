@@ -1320,6 +1320,12 @@ pub struct Tables {
     pub overhead_record_nanos: std::sync::atomic::AtomicU64,
     pub copy_bytes: std::sync::atomic::AtomicU64,
     pub copy_bytes_full: std::sync::atomic::AtomicU64,
+    pub copy_buffer_bytes: std::sync::atomic::AtomicU64,
+    pub copy_buffer_full: std::sync::atomic::AtomicU64,
+    pub copy_memory_bytes: std::sync::atomic::AtomicU64,
+    pub copy_memory_full: std::sync::atomic::AtomicU64,
+    pub copy_image_bytes: std::sync::atomic::AtomicU64,
+    pub copy_image_full: std::sync::atomic::AtomicU64,
     pub stitch_bytes: std::sync::atomic::AtomicU64,
     pub overhead_drain_nanos: std::sync::atomic::AtomicU64,
     pub overhead_gate_nanos: std::sync::atomic::AtomicU64,
@@ -1399,6 +1405,12 @@ impl Tables {
             overhead_record_nanos: std::sync::atomic::AtomicU64::new(0),
             copy_bytes: std::sync::atomic::AtomicU64::new(0),
             copy_bytes_full: std::sync::atomic::AtomicU64::new(0),
+            copy_buffer_bytes: std::sync::atomic::AtomicU64::new(0),
+            copy_buffer_full: std::sync::atomic::AtomicU64::new(0),
+            copy_memory_bytes: std::sync::atomic::AtomicU64::new(0),
+            copy_memory_full: std::sync::atomic::AtomicU64::new(0),
+            copy_image_bytes: std::sync::atomic::AtomicU64::new(0),
+            copy_image_full: std::sync::atomic::AtomicU64::new(0),
             stitch_bytes: std::sync::atomic::AtomicU64::new(0),
             overhead_drain_nanos: std::sync::atomic::AtomicU64::new(0),
             overhead_gate_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -4951,6 +4963,32 @@ pub fn account_copy(bytes: u64, full: u64) {
         .fetch_add(full, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn account_copy_detail(buffers: (u64, u64), memories: (u64, u64), images: (u64, u64)) {
+    let table = tables();
+    table
+        .copy_buffer_bytes
+        .fetch_add(buffers.0, std::sync::atomic::Ordering::Relaxed);
+    table
+        .copy_buffer_full
+        .fetch_add(buffers.1, std::sync::atomic::Ordering::Relaxed);
+    table
+        .copy_memory_bytes
+        .fetch_add(memories.0, std::sync::atomic::Ordering::Relaxed);
+    table
+        .copy_memory_full
+        .fetch_add(memories.1, std::sync::atomic::Ordering::Relaxed);
+    table
+        .copy_image_bytes
+        .fetch_add(images.0, std::sync::atomic::Ordering::Relaxed);
+    table
+        .copy_image_full
+        .fetch_add(images.1, std::sync::atomic::Ordering::Relaxed);
+    account_copy(
+        buffers.0 + memories.0 + images.0,
+        buffers.1 + memories.1 + images.1,
+    );
+}
+
 pub fn account_stitch(bytes: u64) {
     tables()
         .stitch_bytes
@@ -4965,6 +5003,36 @@ pub fn copy_metering() -> (u64, u64) {
             .copy_bytes_full
             .load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+pub fn copy_detail() -> [(u64, u64); 3] {
+    let table = tables();
+    [
+        (
+            table
+                .copy_buffer_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            table
+                .copy_buffer_full
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ),
+        (
+            table
+                .copy_memory_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            table
+                .copy_memory_full
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ),
+        (
+            table
+                .copy_image_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            table
+                .copy_image_full
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    ]
 }
 
 pub fn stitch_metering() -> u64 {

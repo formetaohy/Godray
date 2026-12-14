@@ -2434,20 +2434,21 @@ impl Snapshot {
             return None;
         }
         Self::record_availability(device, command_buffer);
-        let mut copied_bytes = 0u64;
-        let mut full_bytes = 0u64;
+        let mut buffer_copied = 0u64;
+        let mut buffer_full = 0u64;
+        let mut memory_copied = 0u64;
+        let mut memory_full = 0u64;
         for placement in buffers {
             if placement.route == Route::Host {
                 continue;
             }
-            full_bytes = full_bytes.saturating_add(placement.size);
-            copied_bytes = copied_bytes.saturating_add(
-                placement
-                    .segments
-                    .iter()
-                    .map(|&(_, length)| length)
-                    .sum::<u64>(),
-            );
+            buffer_full = buffer_full.saturating_add(placement.size);
+            let segments = placement
+                .segments
+                .iter()
+                .map(|&(_, length)| length)
+                .sum::<u64>();
+            buffer_copied = buffer_copied.saturating_add(segments);
             for &(start, length) in &placement.segments {
                 let region = vk::BufferCopy::default()
                     .src_offset(start)
@@ -2472,17 +2473,16 @@ impl Snapshot {
             }
             if placement.segments.is_empty() {
                 memory_positions.insert((placement.request.id, placement.request.index));
-                full_bytes = full_bytes.saturating_add(placement.size);
+                memory_full = memory_full.saturating_add(placement.size);
                 continue;
             }
-            full_bytes = full_bytes.saturating_add(placement.size);
-            copied_bytes = copied_bytes.saturating_add(
-                placement
-                    .segments
-                    .iter()
-                    .map(|&(_, length)| length)
-                    .sum::<u64>(),
-            );
+            memory_full = memory_full.saturating_add(placement.size);
+            let segments = placement
+                .segments
+                .iter()
+                .map(|&(_, length)| length)
+                .sum::<u64>();
+            memory_copied = memory_copied.saturating_add(segments);
             let Some((alias, head)) = self.alias_buffer(
                 device,
                 placement.request.memory,
@@ -2599,9 +2599,10 @@ impl Snapshot {
                 }
             }
         }
-        crate::state::account_copy(
-            copied_bytes.saturating_add(copied_image_bytes),
-            full_bytes.saturating_add(image_full_bytes),
+        crate::state::account_copy_detail(
+            (buffer_copied, buffer_full),
+            (memory_copied, memory_full),
+            (copied_image_bytes, image_full_bytes),
         );
         Some(Recorded {
             positions: recorded,

@@ -54,6 +54,7 @@ impl CapturePayload {
         if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {
             let (drain, gate, join, finalize) = crate::state::overhead_segments();
             let (copied, copied_full) = crate::state::copy_metering();
+            let detail = crate::state::copy_detail();
             eprintln!(
                 "w capture overhead segments drain {} ms, gate {} ms, join {} ms, finalize {} ms, copies {} MiB of {} MiB full, stitched {} MiB",
                 drain as f64 / 1e6,
@@ -63,6 +64,15 @@ impl CapturePayload {
                 copied as f64 / 1048576.0,
                 copied_full as f64 / 1048576.0,
                 crate::state::stitch_metering() as f64 / 1048576.0
+            );
+            eprintln!(
+                "w capture copy sources buffers {} / {} MiB, memories {} / {} MiB, images {} / {} MiB",
+                detail[0].0 as f64 / 1048576.0,
+                detail[0].1 as f64 / 1048576.0,
+                detail[1].0 as f64 / 1048576.0,
+                detail[1].1 as f64 / 1048576.0,
+                detail[2].0 as f64 / 1048576.0,
+                detail[2].1 as f64 / 1048576.0
             );
         }
         written
