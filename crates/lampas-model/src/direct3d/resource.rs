@@ -226,6 +226,45 @@ impl ResourcePlacement {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtectedSessionDesc {
+    pub node_mask: u32,
+    pub flags: u32,
+    pub protection_type: Option<u128>,
+}
+
+impl ProtectedSessionDesc {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u32(self.node_mask);
+        writer.u32(self.flags);
+        match self.protection_type {
+            Some(value) => {
+                writer.bool(true);
+                writer.u64(value as u64);
+                writer.u64((value >> 64) as u64);
+            }
+            None => writer.bool(false),
+        }
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let node_mask = reader.u32()?;
+        let flags = reader.u32()?;
+        let protection_type = if reader.bool()? {
+            let low = reader.u64()?;
+            let high = reader.u64()?;
+            Some(u128::from(low) | (u128::from(high) << 64))
+        } else {
+            None
+        };
+        Ok(Self {
+            node_mask,
+            flags,
+            protection_type,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapDesc {
     pub size: u64,
     pub heap_type: u32,

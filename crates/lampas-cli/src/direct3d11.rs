@@ -354,10 +354,19 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             resource.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
         ),
         md::Command::SetPrimitiveTopology(topology) => format!("topology {topology}"),
-        md::Command::SetShader { stage, shader } => format!(
-            "{} {}",
+        md::Command::SetShader {
+            stage,
+            shader,
+            class_instances,
+        } => format!(
+            "{} {}{}",
             stage.name(),
-            shader.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            shader.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            if class_instances.is_empty() {
+                String::new()
+            } else {
+                format!(" classInstances {}", class_instances.len())
+            }
         ),
         md::Command::SetConstantBuffers {
             stage,
@@ -771,8 +780,12 @@ pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
         } => out.push(*resource),
         md::Command::SetShader {
             shader: Some(shader),
+            class_instances,
             ..
-        } => out.push(*shader),
+        } => {
+            out.push(*shader);
+            out.extend(class_instances.iter().flatten());
+        }
         md::Command::SetConstantBuffers { buffers, .. }
         | md::Command::SetShaderResources { views: buffers, .. }
         | md::Command::SetSamplers {

@@ -293,6 +293,7 @@ pub enum Command {
     SetShader {
         stage: ShaderStage,
         shader: Option<ObjectId>,
+        class_instances: Vec<Option<ObjectId>>,
     },
     SetConstantBuffers {
         stage: ShaderStage,
@@ -664,10 +665,15 @@ impl Command {
                 writer.u8(3);
                 writer.u32(*topology);
             }
-            Self::SetShader { stage, shader } => {
+            Self::SetShader {
+                stage,
+                shader,
+                class_instances,
+            } => {
                 writer.u8(4);
                 writer.u8(stage.code());
                 put_option_object(writer, *shader);
+                put_object_vec(writer, class_instances);
             }
             Self::SetConstantBuffers {
                 stage,
@@ -1202,6 +1208,7 @@ impl Command {
             4 => Ok(Self::SetShader {
                 stage: get_stage(reader)?,
                 shader: get_option_object(reader)?,
+                class_instances: get_object_vec(reader)?,
             }),
             5 => Ok(Self::SetConstantBuffers {
                 stage: get_stage(reader)?,

@@ -790,3 +790,106 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
     assert_eq!(decoded.flags, 2);
     assert_eq!(decoded.push_constants[0].size, 32);
 }
+
+#[test]
+fn resolve_image_preserves_command_variant_and_mode() {
+    let region = lampas_model::vulkan::ImageResolve {
+        source_subresource: SubresourceLayers {
+            aspect: 2,
+            mip_level: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        source_offset: [0, 0, 0],
+        destination_subresource: SubresourceLayers {
+            aspect: 2,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        destination_offset: [0, 0, 0],
+        extent: [4, 4, 1],
+    };
+    let mut writer = Writer::new();
+    for (resolve2, mode) in [
+        (false, None),
+        (true, None),
+        (
+            true,
+            Some(lampas_model::vulkan::ResolveImageMode {
+                flags: 1,
+                resolve: 2,
+                stencil: 4,
+            }),
+        ),
+    ] {
+        writer.u8(tag::RESOLVE_IMAGE);
+        writer.u32(1);
+        writer.u32(2);
+        writer.u32(3);
+        writer.u32(4);
+        writer.bool(resolve2);
+        match &mode {
+            Some(mode) => {
+                writer.bool(true);
+                writer.u32(mode.flags);
+                writer.u32(mode.resolve);
+                writer.u32(mode.stencil);
+            }
+            None => writer.bool(false),
+        }
+        writer.count(1).unwrap();
+        lampas_model::vulkan::command::put_image_resolve(&mut writer, &region);
+    }
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    for (resolve2, mode) in [
+        (false, None),
+        (true, None),
+        (
+            true,
+            Some(lampas_model::vulkan::ResolveImageMode {
+                flags: 1,
+                resolve: 2,
+                stencil: 4,
+            }),
+        ),
+    ] {
+        match Command::decode(&mut reader).unwrap() {
+            Command::ResolveImage {
+                source,
+                destination,
+                source_layout,
+                destination_layout,
+                resolve2: decoded_resolve2,
+                mode: decoded_mode,
+                regions,
+            } => {
+                assert_eq!(source, ObjectId::from_raw(1));
+                assert_eq!(destination, ObjectId::from_raw(2));
+                assert_eq!(source_layout, 3);
+                assert_eq!(destination_layout, 4);
+                assert_eq!(decoded_resolve2, resolve2);
+                assert_eq!(
+                    decoded_mode.map(|mode| mode.flags),
+                    mode.map(|mode| mode.flags)
+                );
+                assert_eq!(
+                    decoded_mode.map(|mode| mode.resolve),
+                    mode.map(|mode| mode.resolve)
+                );
+                assert_eq!(
+                    decoded_mode.map(|mode| mode.stencil),
+                    mode.map(|mode| mode.stencil)
+                );
+                assert_eq!(regions.len(), 1);
+                assert_eq!(regions[0].source_subresource.aspect, 2);
+                assert_eq!(regions[0].source_subresource.mip_level, 1);
+                assert_eq!(regions[0].destination_subresource.aspect, 2);
+                assert_eq!(regions[0].extent, [4, 4, 1]);
+            }
+            command => panic!("unexpected command {command:?}"),
+        }
+    }
+    reader.finish().unwrap();
+}

@@ -6,7 +6,9 @@ use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass}
 
 use crate::binding::{ArrayShape, Binding, BindingKind};
 use crate::error::{Error, Result};
-use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_module};
+use crate::rewrite::{
+    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_compatible_module,
+};
 
 const MAX_TYPE_DEPTH: u32 = 16;
 
@@ -107,7 +109,7 @@ impl Reflection {
         if words.is_empty() {
             return Err(Error::Empty);
         }
-        let module = load_module(words)?;
+        let module = load_compatible_module(words)?;
         if module.memory_model.is_none() {
             return Err(Error::NoMemoryModel);
         }
@@ -148,7 +150,7 @@ impl Disassembly {
         if words.is_empty() {
             return Err(Error::Empty);
         }
-        Ok(Self(load_module(words)?))
+        Ok(Self(load_compatible_module(words)?))
     }
 
     pub fn text(&self) -> String {

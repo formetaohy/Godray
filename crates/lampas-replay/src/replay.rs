@@ -2965,6 +2965,7 @@ impl Replayer {
                 destination,
                 source_layout,
                 destination_layout,
+                resolve2,
                 mode,
                 regions,
             } => {
@@ -2986,44 +2987,43 @@ impl Replayer {
                         *destination_layout,
                     )?;
                 }
-                match mode {
-                    Some(mode) => {
-                        let Some(resolve) = self.realm().optional.cmd_resolve_image2 else {
-                            return Err(Error::UnsupportedCommand("resolve image modes"));
-                        };
-                        let regions: Vec<vk::ImageResolve2> =
-                            regions.iter().map(image_resolve_two).collect();
-                        let mut mode_info = ResolveImageModeInfo {
-                            s_type: 1_000_630_004,
-                            p_next: std::ptr::null(),
-                            flags: mode.flags,
-                            resolve: mode.resolve as i32,
-                            stencil: mode.stencil as i32,
-                        };
-                        let mut info = vk::ResolveImageInfo2::default()
-                            .src_image(source)
-                            .src_image_layout(image_layout(*source_layout))
-                            .dst_image(destination)
-                            .dst_image_layout(image_layout(*destination_layout))
-                            .regions(&regions);
+                let mut mode_info = ResolveImageModeInfo {
+                    s_type: 1_000_630_004,
+                    p_next: std::ptr::null(),
+                    flags: mode.map_or(0, |mode| mode.flags),
+                    resolve: mode.map_or(0, |mode| mode.resolve as i32),
+                    stencil: mode.map_or(0, |mode| mode.stencil as i32),
+                };
+                if *resolve2 || mode.is_some() {
+                    let Some(resolve) = self.realm().optional.cmd_resolve_image2 else {
+                        return Err(Error::UnsupportedCommand("resolve image 2"));
+                    };
+                    let regions: Vec<vk::ImageResolve2> =
+                        regions.iter().map(image_resolve_two).collect();
+                    let mut info = vk::ResolveImageInfo2::default()
+                        .src_image(source)
+                        .src_image_layout(image_layout(*source_layout))
+                        .dst_image(destination)
+                        .dst_image_layout(image_layout(*destination_layout))
+                        .regions(&regions);
+                    if mode.is_some() {
                         info.p_next = (&mode_info as *const ResolveImageModeInfo).cast();
-                        let _ = &mut mode_info;
-                        unsafe { resolve(buffer, &info) };
                     }
-                    None => {
-                        let regions: Vec<vk::ImageResolve> =
-                            regions.iter().map(image_resolve).collect();
-                        unsafe {
-                            self.realm().device.cmd_resolve_image(
-                                buffer,
-                                source,
-                                image_layout(*source_layout),
-                                destination,
-                                image_layout(*destination_layout),
-                                &regions,
-                            )
-                        };
-                    }
+                    let _ = &mut mode_info;
+                    unsafe { resolve(buffer, &info) };
+                } else {
+                    let regions: Vec<vk::ImageResolve> =
+                        regions.iter().map(image_resolve).collect();
+                    unsafe {
+                        self.realm().device.cmd_resolve_image(
+                            buffer,
+                            source,
+                            image_layout(*source_layout),
+                            destination,
+                            image_layout(*destination_layout),
+                            &regions,
+                        )
+                    };
                 }
             }
             Command::ClearColorImage {

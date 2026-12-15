@@ -918,6 +918,26 @@ fn direct3d_records_round_trip() {
         resource: id(3),
         data: vec![1, 2, 3, 4],
     });
+    round_trip(md::Record::ProtectedSession {
+        id: id(30),
+        session: md::ProtectedSessionDesc {
+            node_mask: 1,
+            flags: 0,
+            protection_type: Some(0x1234_5678_9abc_def0_0123_4567_89ab_cdef),
+        },
+    });
+    round_trip(md::Record::ProtectedSession {
+        id: id(31),
+        session: md::ProtectedSessionDesc {
+            node_mask: 0,
+            flags: 1,
+            protection_type: None,
+        },
+    });
+    round_trip(md::Record::ProtectedObject {
+        object: id(3),
+        session: id(30),
+    });
     round_trip(md::Record::Blocker("blocked".to_owned()));
     round_trip(md::Record::Warning("warning".to_owned()));
 }

@@ -93,6 +93,7 @@ enum Kind {
     StateObject,
     StateObjectProperties,
     MetaCommand,
+    ProtectedSession,
 }
 
 impl Kind {
@@ -114,6 +115,7 @@ impl Kind {
             Self::StateObject => "state object",
             Self::StateObjectProperties => "state object properties",
             Self::MetaCommand => "meta command",
+            Self::ProtectedSession => "protected resource session",
         }
     }
 }
@@ -150,12 +152,14 @@ struct LiveResource {
     states: Vec<u32>,
     layouts: Vec<Option<u32>>,
     resident: bool,
+    protected: bool,
     mapped: Option<MappedBuffer>,
     _owned: ID3D12Resource,
 }
 
 struct LiveHeap {
     desc: md::HeapDesc,
+    protected_session: Option<ObjectId>,
 }
 
 struct LiveQueue {
@@ -835,7 +839,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
     };
     for slot in [
         std::mem::offset_of!(ID3D12Device1_Vtbl, CreatePipelineLibrary) / 8,
-        std::mem::offset_of!(ID3D12Device4_Vtbl, CreateProtectedResourceSession) / 8,
         std::mem::offset_of!(ID3D12Device4_Vtbl, GetResourceAllocationInfo1) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, CreateLifetimeTracker) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, RemoveDevice) / 8,
@@ -847,7 +850,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         ) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, CheckDriverMatchingIdentifier) / 8,
         std::mem::offset_of!(ID3D12Device6_Vtbl, SetBackgroundProcessingMode) / 8,
-        std::mem::offset_of!(ID3D12Device7_Vtbl, CreateProtectedResourceSession1) / 8,
         std::mem::offset_of!(ID3D12Device8_Vtbl, GetResourceAllocationInfo2) / 8,
         std::mem::offset_of!(ID3D12Device8_Vtbl, GetCopyableFootprints1) / 8,
         std::mem::offset_of!(ID3D12Device9_Vtbl, CreateShaderCacheSession) / 8,
@@ -860,6 +862,10 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         device_set_event_on_multiple_fence_completion as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device1_Vtbl, SetResidencyPriority) / 8] =
         device_set_residency_priority as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device4_Vtbl, CreateProtectedResourceSession) / 8] =
+        device_create_protected_resource_session as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device7_Vtbl, CreateProtectedResourceSession1) / 8] =
+        device_create_protected_resource_session1 as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device3_Vtbl, EnqueueMakeResident) / 8] =
         device_enqueue_make_resident as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device4_Vtbl, CreateCommandList1) / 8] =
@@ -1163,6 +1169,11 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::MetaCommand => {
             candidates.push(ID3D12Pageable::IID);
             candidates.push(ID3D12MetaCommand::IID);
+        }
+        Kind::ProtectedSession => {
+            candidates.push(ID3D12ProtectedSession::IID);
+            candidates.push(ID3D12ProtectedResourceSession::IID);
+            candidates.push(ID3D12ProtectedResourceSession1::IID);
         }
     }
     candidates
@@ -1509,6 +1520,17 @@ unsafe fn resolve_memory_heap(pointer: *mut c_void) -> (Option<ObjectId>, *mut c
     let wrapper = unsafe { &*(pointer as *const Wrapper) };
     if wrapper.kind != Kind::Heap {
         abort_capture("a Direct3D 12 call referenced an untracked heap");
+    }
+    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+}
+
+unsafe fn resolve_protected_session(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
+    if pointer.is_null() {
+        return (None, std::ptr::null_mut());
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::ProtectedSession {
+        abort_capture("a Direct3D 12 call referenced an untracked protected resource session");
     }
     (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
 }
@@ -2489,6 +2511,114 @@ unsafe extern "system" fn device_create_shared_handle(
     result
 }
 
+unsafe fn adopt_shared_handle(
+    guard: &mut State,
+    raw: *mut c_void,
+    riid: *const GUID,
+    description: &str,
+) -> *mut c_void {
+    if riid.is_null() {
+        abort_capture("Direct3D 12 shared handle open received a null interface id");
+    }
+    let iid = unsafe { *riid };
+    if iid == ID3D12Resource::IID {
+        let view = unsafe { ManuallyDrop::new(ID3D12Resource::from_raw(raw)) };
+        let windows_desc = unsafe { view.GetDesc() };
+        let mut properties = unsafe { std::mem::zeroed::<D3D12_HEAP_PROPERTIES>() };
+        let mut heap_flags = D3D12_HEAP_FLAGS::default();
+        if let Err(error) =
+            unsafe { view.GetHeapProperties(Some(&mut properties), Some(&mut heap_flags)) }
+        {
+            abort_capture(&format!(
+                "Direct3D 12 {description} could not read external shared resource heap properties: {error}"
+            ));
+        }
+        let model_desc = match resource::resource_from_windows(
+            &windows_desc,
+            &properties,
+            D3D12_HEAP_FLAGS(
+                heap_flags.0
+                    & !(D3D12_HEAP_FLAG_DENY_BUFFERS.0
+                        | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0
+                        | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0),
+            ),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            md::ResourcePlacement::Committed,
+        ) {
+            Ok(desc) => desc,
+            Err(message) => abort_capture(&message),
+        };
+        let (id, wrapped) =
+            unsafe { register_resource(guard, raw, model_desc, false, false, None) };
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 {description} opened external shared resource {id}; replay recreates it locally from captured content"
+        )));
+        return wrapped;
+    }
+    if iid == ID3D12Fence::IID {
+        let view = unsafe { ManuallyDrop::new(ID3D12Fence::from_raw(raw)) };
+        let initial_value = unsafe { view.GetCompletedValue() };
+        let id = guard.next_id;
+        guard.next_id += 1;
+        let object = ObjectId::from_raw(id);
+        guard.records.push(md::Record::Fence {
+            id: object,
+            fence: md::FenceDesc {
+                initial_value,
+                flags: 0,
+            },
+        });
+        unsafe { raw_add_ref(raw) };
+        let owned = unsafe { ID3D12Fence::from_raw(raw) };
+        guard.fences.insert(
+            id,
+            LiveFence {
+                id: object,
+                fence: owned,
+            },
+        );
+        let slots = std::mem::size_of::<ID3D12Fence_Vtbl>() / 8;
+        let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+        set_common(&mut table);
+        let wrapped = unsafe { wrap_object(raw, Kind::Fence, id, table) };
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 {description} opened external shared fence {id}; replay recreates it locally"
+        )));
+        return wrapped;
+    }
+    if iid == ID3D12Heap::IID {
+        let view = unsafe { ManuallyDrop::new(ID3D12Heap::from_raw(raw)) };
+        let windows_desc = unsafe { view.GetDesc() };
+        let model_desc = resource::heap_desc_from_windows(&windows_desc);
+        let id = guard.next_id;
+        guard.next_id += 1;
+        let object = ObjectId::from_raw(id);
+        guard.records.push(md::Record::Heap {
+            id: object,
+            heap: model_desc,
+        });
+        guard.heaps.insert(
+            id,
+            LiveHeap {
+                desc: model_desc,
+                protected_session: None,
+            },
+        );
+        let slots = std::mem::size_of::<ID3D12Heap_Vtbl>() / 8;
+        let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+        set_common(&mut table);
+        let wrapped = unsafe { wrap_object(raw, Kind::Heap, id, table) };
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 {description} opened external shared heap {id}; replay recreates it locally"
+        )));
+        return wrapped;
+    }
+    abort_capture(&format!(
+        "Direct3D 12 {description} opened an unsupported external shared object"
+    ));
+}
+
 unsafe extern "system" fn device_open_shared_handle(
     this: *mut c_void,
     handle: HANDLE,
@@ -2512,12 +2642,18 @@ unsafe extern "system" fn device_open_shared_handle(
     if raw.is_null() || finished {
         return result;
     }
-    let Some(target) = target else {
-        abort_capture(
-            "Direct3D 12 OpenSharedHandle opened a handle that was not created by the captured device",
-        );
+    let wrapped = if let Some(target) = target {
+        unsafe { wrap_shared_target(target, raw) }
+    } else {
+        let mut guard = state();
+        if guard.finished {
+            drop(guard);
+            return result;
+        }
+        let wrapped = unsafe { adopt_shared_handle(&mut guard, raw, riid, "OpenSharedHandle") };
+        drop(guard);
+        wrapped
     };
-    let wrapped = unsafe { wrap_shared_target(target, raw) };
     unsafe { *output = wrapped };
     result
 }
@@ -2540,10 +2676,7 @@ unsafe extern "system" fn device_open_shared_handle_by_name(
         return result;
     }
     let Some(target) = guard.shared_names.get(&units).copied() else {
-        drop(guard);
-        abort_capture(
-            "Direct3D 12 OpenSharedHandleByName opened a handle that was not created by the captured device",
-        );
+        return result;
     };
     let value = unsafe { *handle }.0 as usize;
     guard.shared_handles.insert(value, target);
@@ -2603,7 +2736,13 @@ unsafe fn finish_existing_heap(raw: *mut c_void) -> *mut c_void {
         id: ObjectId::from_raw(id),
         heap: model_desc,
     });
-    guard.heaps.insert(id, LiveHeap { desc: model_desc });
+    guard.heaps.insert(
+        id,
+        LiveHeap {
+            desc: model_desc,
+            protected_session: None,
+        },
+    );
     let slots = std::mem::size_of::<ID3D12Heap_Vtbl>() / 8;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
@@ -2693,11 +2832,8 @@ unsafe extern "system" fn device_create_committed_resource3(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    if !protected_session.is_null() {
-        abort_capture(
-            "Direct3D 12 CreateCommittedResource3 with a protected resource session is not supported",
-        );
-    }
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device10_Vtbl) };
     let result = unsafe {
         (vtable.CreateCommittedResource3)(
@@ -2707,7 +2843,7 @@ unsafe extern "system" fn device_create_committed_resource3(
             desc,
             initial_layout,
             clear,
-            std::ptr::null_mut(),
+            protected_session_inner,
             castable_count,
             castable_formats,
             riid,
@@ -2756,7 +2892,16 @@ unsafe extern "system" fn device_create_committed_resource3(
         return result;
     }
     let model_desc = extended_resource_desc(parsed, layout, castable_formats);
-    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    let (_, wrapped) = unsafe {
+        register_resource(
+            &mut guard,
+            raw,
+            model_desc,
+            false,
+            protected_session_id.is_some(),
+            protected_session_id,
+        )
+    };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -2808,10 +2953,12 @@ unsafe extern "system" fn device_create_placed_resource2(
         unsafe { *output = wrapped };
         return result;
     }
-    let Some(heap_desc) = guard.heaps.get(&heap_id.raw()).map(|entry| entry.desc) else {
+    let Some(heap) = guard.heaps.get(&heap_id.raw()) else {
         drop(guard);
         abort_capture("Direct3D 12 CreatePlacedResource2 referenced an unknown heap");
     };
+    let heap_desc = heap.desc;
+    let protected = heap.protected_session.is_some();
     let base = match desc1_to_desc(unsafe { &*desc }) {
         Ok(base) => base,
         Err(message) => {
@@ -2852,7 +2999,8 @@ unsafe extern "system" fn device_create_placed_resource2(
         }
     };
     let model_desc = extended_resource_desc(parsed, layout, castable_formats);
-    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    let (_, wrapped) =
+        unsafe { register_resource(&mut guard, raw, model_desc, false, protected, None) };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -2870,11 +3018,8 @@ unsafe extern "system" fn device_create_reserved_resource2(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    if !protected_session.is_null() {
-        abort_capture(
-            "Direct3D 12 CreateReservedResource2 with a protected resource session is not supported",
-        );
-    }
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device10_Vtbl) };
     let result = unsafe {
         (vtable.CreateReservedResource2)(
@@ -2882,7 +3027,7 @@ unsafe extern "system" fn device_create_reserved_resource2(
             desc,
             initial_layout,
             clear,
-            std::ptr::null_mut(),
+            protected_session_inner,
             castable_count,
             castable_formats,
             riid,
@@ -2943,7 +3088,16 @@ unsafe extern "system" fn device_create_reserved_resource2(
         }
     };
     let model_desc = extended_resource_desc(parsed, layout, castable_formats);
-    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    let (_, wrapped) = unsafe {
+        register_resource(
+            &mut guard,
+            raw,
+            model_desc,
+            false,
+            protected_session_id.is_some(),
+            protected_session_id,
+        )
+    };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -3557,7 +3711,8 @@ unsafe extern "system" fn device_create_committed_resource(
             abort_capture(&message);
         }
     };
-    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    let (_, wrapped) =
+        unsafe { register_resource(&mut guard, raw, model_desc, false, false, None) };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -3568,6 +3723,8 @@ unsafe fn register_resource(
     raw: *mut c_void,
     model_desc: md::ResourceDesc,
     resident: bool,
+    protected: bool,
+    binding: Option<ObjectId>,
 ) -> (u32, *mut c_void) {
     let id = guard.next_id;
     guard.next_id += 1;
@@ -3589,6 +3746,17 @@ unsafe fn register_resource(
         resource: model_desc.clone(),
         created,
     });
+    if let Some(session) = binding {
+        guard
+            .records
+            .push(md::Record::ProtectedObject { object, session });
+    }
+    if protected {
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 protected resource {} content is not captured; replay recreates it without initial contents",
+            id
+        )));
+    }
     if model_desc.is_buffer() {
         guard.records.push(md::Record::BufferAddress {
             resource: object,
@@ -3607,6 +3775,7 @@ unsafe fn register_resource(
             states: states.clone(),
             layouts: layouts.clone(),
             resident,
+            protected,
             mapped: None,
             _owned: owned,
         },
@@ -3622,6 +3791,7 @@ unsafe fn register_resource(
             desc: model_desc,
             states,
             layouts,
+            protected,
             _owned: owned,
         });
     }
@@ -3820,7 +3990,13 @@ unsafe extern "system" fn device_create_heap(
         id: object,
         heap: model_desc,
     });
-    guard.heaps.insert(id, LiveHeap { desc: model_desc });
+    guard.heaps.insert(
+        id,
+        LiveHeap {
+            desc: model_desc,
+            protected_session: None,
+        },
+    );
     let slots = std::mem::size_of::<ID3D12Heap_Vtbl>() / 8;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
@@ -3845,15 +4021,15 @@ unsafe extern "system" fn device_create_placed_resource(
     let Some(heap_id) = heap_id else {
         abort_capture("Direct3D 12 CreatePlacedResource received a null heap");
     };
-    let heap_desc = {
+    let heap_info = {
         let guard = state();
         guard
             .heaps
             .get(&heap_id.raw())
-            .map(|entry| entry.desc)
+            .map(|entry| (entry.desc, entry.protected_session.is_some()))
             .ok_or_else(|| "Direct3D 12 CreatePlacedResource referenced an unknown heap".to_owned())
     };
-    let heap_desc = match heap_desc {
+    let (heap_desc, protected) = match heap_info {
         Ok(desc) => desc,
         Err(message) => abort_capture(&message),
     };
@@ -3906,7 +4082,8 @@ unsafe extern "system" fn device_create_placed_resource(
             abort_capture(&message);
         }
     };
-    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    let (_, wrapped) =
+        unsafe { register_resource(&mut guard, raw, model_desc, false, protected, None) };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -3968,7 +4145,8 @@ unsafe extern "system" fn device_create_reserved_resource(
             abort_capture(&message);
         }
     };
-    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    let (_, wrapped) =
+        unsafe { register_resource(&mut guard, raw, model_desc, false, false, None) };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -4004,6 +4182,7 @@ unsafe fn finish_committed_resource(
     heap_flags: D3D12_HEAP_FLAGS,
     initial_state: D3D12_RESOURCE_STATES,
     clear: Option<&D3D12_CLEAR_VALUE>,
+    protected_session: Option<ObjectId>,
 ) -> *mut c_void {
     let model_desc = match resource::resource_from_windows(
         desc,
@@ -4016,7 +4195,16 @@ unsafe fn finish_committed_resource(
         Ok(desc) => desc,
         Err(message) => abort_capture(&message),
     };
-    let (_, wrapped) = unsafe { register_resource(guard, raw, model_desc, false) };
+    let (_, wrapped) = unsafe {
+        register_resource(
+            guard,
+            raw,
+            model_desc,
+            false,
+            protected_session.is_some(),
+            protected_session,
+        )
+    };
     wrapped
 }
 
@@ -4032,6 +4220,10 @@ unsafe fn finish_placed_resource(
     let Some(heap_desc) = guard.heaps.get(&heap_id.raw()).map(|entry| entry.desc) else {
         abort_capture("Direct3D 12 CreatePlacedResource referenced an unknown heap");
     };
+    let protected = guard
+        .heaps
+        .get(&heap_id.raw())
+        .is_some_and(|entry| entry.protected_session.is_some());
     let model_desc = match resource::resource_from_heap_placement(
         desc,
         &heap_desc,
@@ -4046,7 +4238,7 @@ unsafe fn finish_placed_resource(
         Ok(desc) => desc,
         Err(message) => abort_capture(&message),
     };
-    let (_, wrapped) = unsafe { register_resource(guard, raw, model_desc, false) };
+    let (_, wrapped) = unsafe { register_resource(guard, raw, model_desc, false, protected, None) };
     wrapped
 }
 
@@ -4056,6 +4248,7 @@ unsafe fn finish_reserved_resource(
     desc: &D3D12_RESOURCE_DESC,
     initial_state: D3D12_RESOURCE_STATES,
     clear: Option<&D3D12_CLEAR_VALUE>,
+    protected_session: Option<ObjectId>,
 ) -> *mut c_void {
     let heap = md::HeapDesc {
         size: 0,
@@ -4078,11 +4271,25 @@ unsafe fn finish_reserved_resource(
         Ok(desc) => desc,
         Err(message) => abort_capture(&message),
     };
-    let (_, wrapped) = unsafe { register_resource(guard, raw, model_desc, false) };
+    let (_, wrapped) = unsafe {
+        register_resource(
+            guard,
+            raw,
+            model_desc,
+            false,
+            protected_session.is_some(),
+            protected_session,
+        )
+    };
     wrapped
 }
 
-unsafe fn finish_heap(guard: &mut State, raw: *mut c_void, desc: &D3D12_HEAP_DESC) -> *mut c_void {
+unsafe fn finish_heap(
+    guard: &mut State,
+    raw: *mut c_void,
+    desc: &D3D12_HEAP_DESC,
+    protected_session: Option<ObjectId>,
+) -> *mut c_void {
     let model_desc = resource::heap_desc_from_windows(desc);
     let id = guard.next_id;
     guard.next_id += 1;
@@ -4091,11 +4298,117 @@ unsafe fn finish_heap(guard: &mut State, raw: *mut c_void, desc: &D3D12_HEAP_DES
         id: object,
         heap: model_desc,
     });
-    guard.heaps.insert(id, LiveHeap { desc: model_desc });
+    if let Some(session) = protected_session {
+        guard
+            .records
+            .push(md::Record::ProtectedObject { object, session });
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 protected heap {} content is not captured; replay recreates it without initial contents",
+            id
+        )));
+    }
+    guard.heaps.insert(
+        id,
+        LiveHeap {
+            desc: model_desc,
+            protected_session,
+        },
+    );
     let slots = std::mem::size_of::<ID3D12Heap_Vtbl>() / 8;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
     unsafe { wrap_object(raw, Kind::Heap, id, table) }
+}
+
+unsafe fn wrap_protected_session(raw: *mut c_void, id: u32) -> *mut c_void {
+    let slots = std::mem::size_of::<ID3D12ProtectedResourceSession1_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    unsafe { wrap_object(raw, Kind::ProtectedSession, id, table) }
+}
+
+unsafe extern "system" fn device_create_protected_resource_session(
+    this: *mut c_void,
+    desc: *const D3D12_PROTECTED_RESOURCE_SESSION_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device4_Vtbl) };
+    let result =
+        unsafe { (vtable.CreateProtectedResourceSession)(wrapper.inner, desc, riid, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let source = unsafe { &*desc };
+    let model_desc = md::ProtectedSessionDesc {
+        node_mask: source.NodeMask,
+        flags: source.Flags.0 as u32,
+        protection_type: None,
+    };
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let wrapped = unsafe { wrap_passthrough(raw, Kind::ProtectedSession, 16) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.records.push(md::Record::ProtectedSession {
+        id: ObjectId::from_raw(id),
+        session: model_desc,
+    });
+    drop(guard);
+    let wrapped = unsafe { wrap_protected_session(raw, id) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_protected_resource_session1(
+    this: *mut c_void,
+    desc: *const D3D12_PROTECTED_RESOURCE_SESSION_DESC1,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device7_Vtbl) };
+    let result =
+        unsafe { (vtable.CreateProtectedResourceSession1)(wrapper.inner, desc, riid, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let source = unsafe { &*desc };
+    let model_desc = md::ProtectedSessionDesc {
+        node_mask: source.NodeMask,
+        flags: source.Flags.0 as u32,
+        protection_type: Some(source.ProtectionType.to_u128()),
+    };
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let wrapped = unsafe { wrap_passthrough(raw, Kind::ProtectedSession, 16) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.records.push(md::Record::ProtectedSession {
+        id: ObjectId::from_raw(id),
+        session: model_desc,
+    });
+    drop(guard);
+    let wrapped = unsafe { wrap_protected_session(raw, id) };
+    unsafe { *output = wrapped };
+    result
 }
 
 unsafe extern "system" fn device_create_committed_resource1(
@@ -4110,6 +4423,8 @@ unsafe extern "system" fn device_create_committed_resource1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device4_Vtbl) };
     let result = unsafe {
         (vtable.CreateCommittedResource1)(
@@ -4119,7 +4434,7 @@ unsafe extern "system" fn device_create_committed_resource1(
             desc,
             initial_state,
             clear,
-            protected_session,
+            protected_session_inner,
             riid,
             output,
         )
@@ -4147,6 +4462,7 @@ unsafe extern "system" fn device_create_committed_resource1(
             heap_flags,
             initial_state,
             if clear.is_null() { None } else { Some(&*clear) },
+            protected_session_id,
         )
     };
     drop(guard);
@@ -4166,6 +4482,8 @@ unsafe extern "system" fn device_create_committed_resource2(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device8_Vtbl) };
     let result = unsafe {
         (vtable.CreateCommittedResource2)(
@@ -4175,7 +4493,7 @@ unsafe extern "system" fn device_create_committed_resource2(
             desc,
             initial_state,
             clear,
-            protected_session,
+            protected_session_inner,
             riid,
             output,
         )
@@ -4207,6 +4525,7 @@ unsafe extern "system" fn device_create_committed_resource2(
             heap_flags,
             initial_state,
             if clear.is_null() { None } else { Some(&*clear) },
+            protected_session_id,
         )
     };
     drop(guard);
@@ -4286,6 +4605,8 @@ unsafe extern "system" fn device_create_reserved_resource1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device4_Vtbl) };
     let result = unsafe {
         (vtable.CreateReservedResource1)(
@@ -4293,7 +4614,7 @@ unsafe extern "system" fn device_create_reserved_resource1(
             desc,
             initial_state,
             clear,
-            protected_session,
+            protected_session_inner,
             riid,
             output,
         )
@@ -4319,6 +4640,7 @@ unsafe extern "system" fn device_create_reserved_resource1(
             &*desc,
             initial_state,
             if clear.is_null() { None } else { Some(&*clear) },
+            protected_session_id,
         )
     };
     drop(guard);
@@ -4334,9 +4656,11 @@ unsafe extern "system" fn device_create_heap1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device4_Vtbl) };
     let result =
-        unsafe { (vtable.CreateHeap1)(wrapper.inner, desc, protected_session, riid, output) };
+        unsafe { (vtable.CreateHeap1)(wrapper.inner, desc, protected_session_inner, riid, output) };
     if result.0 < 0 || output.is_null() || desc.is_null() {
         return result;
     }
@@ -4353,7 +4677,7 @@ unsafe extern "system" fn device_create_heap1(
         unsafe { *output = wrapped };
         return result;
     }
-    let wrapped = unsafe { finish_heap(&mut guard, raw, &*desc) };
+    let wrapped = unsafe { finish_heap(&mut guard, raw, &*desc, protected_session_id) };
     drop(guard);
     unsafe { *output = wrapped };
     result
@@ -8462,6 +8786,7 @@ struct LiveSnapshot {
     desc: md::ResourceDesc,
     states: Vec<u32>,
     layouts: Vec<Option<u32>>,
+    protected: bool,
     _owned: ID3D12Resource,
 }
 
@@ -8471,6 +8796,7 @@ struct ReadRequest {
     desc: md::ResourceDesc,
     states: Vec<u32>,
     layouts: Vec<Option<u32>>,
+    protected: bool,
 }
 
 impl ReadRequest {
@@ -8481,6 +8807,7 @@ impl ReadRequest {
             desc: snapshot.desc.clone(),
             states: snapshot.states.clone(),
             layouts: snapshot.layouts.clone(),
+            protected: snapshot.protected,
         }
     }
 }
@@ -8555,6 +8882,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
                 desc: resource.desc.clone(),
                 states: resource.states.clone(),
                 layouts: resource.layouts.clone(),
+                protected: resource.protected,
                 _owned: owned,
             }
         })
@@ -9152,6 +9480,9 @@ fn read_live(
     let mut pending = Vec::new();
     let mut needs_list = false;
     for request in requests {
+        if request.protected {
+            continue;
+        }
         if request.desc.is_acceleration_structure_buffer() {
             continue;
         }

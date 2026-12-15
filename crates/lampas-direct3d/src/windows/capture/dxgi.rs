@@ -370,7 +370,7 @@ unsafe fn ensure_swapchain_buffer(
         ));
     }
     let desc = unsafe { swapchain_buffer_desc(raw) }?;
-    let (id, wrapped) = unsafe { register_resource(guard, raw, desc, true) };
+    let (id, wrapped) = unsafe { register_resource(guard, raw, desc, true, false, None) };
     unsafe { raw_release(wrapped) };
     if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
         swapchain.buffers.insert(index, id);
@@ -414,7 +414,8 @@ unsafe extern "system" fn swapchain_get_buffer(
                         abort_capture(&message);
                     }
                 };
-                let (id, wrapped) = unsafe { register_resource(&mut guard, raw, desc, true) };
+                let (id, wrapped) =
+                    unsafe { register_resource(&mut guard, raw, desc, true, false, None) };
                 if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
                     swapchain.buffers.insert(index, id);
                 }

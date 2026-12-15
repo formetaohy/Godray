@@ -138,6 +138,8 @@ struct Scene {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     resources: BTreeMap<ObjectId, (md::ResourceDesc, ResourceHandle)>,
+    class_linkages: BTreeMap<ObjectId, ID3D11ClassLinkage>,
+    class_instances: BTreeMap<ObjectId, ID3D11ClassInstance>,
     shaders: BTreeMap<ObjectId, ShaderHandle>,
     input_layouts: BTreeMap<ObjectId, ID3D11InputLayout>,
     views: BTreeMap<ObjectId, ViewHandle>,
@@ -198,6 +200,8 @@ impl Scene {
             device,
             context,
             resources: BTreeMap::new(),
+            class_linkages: BTreeMap::new(),
+            class_instances: BTreeMap::new(),
             shaders: BTreeMap::new(),
             input_layouts: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -211,6 +215,7 @@ impl Scene {
             info_queue,
         };
         scene.create_resources(capture)?;
+        scene.create_class_linkages(capture)?;
         scene.create_shaders(capture)?;
         scene.create_input_layouts(capture)?;
         scene.create_states(capture)?;
@@ -401,18 +406,112 @@ impl Scene {
         Ok(())
     }
 
+    fn create_class_linkages(&mut self, capture: &Capture) -> Result<(), Error> {
+        for &id in &capture.class_linkages {
+            let linkage = unsafe { self.device.CreateClassLinkage() }.map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 CreateClassLinkage for linkage {} failed: {error}",
+                    id.raw()
+                ))
+            })?;
+            self.class_linkages.insert(id, linkage);
+        }
+        for (&id, (linkage_id, desc)) in &capture.class_instances {
+            let linkage = self.class_linkages.get(linkage_id).ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 class instance {} names missing linkage {}",
+                    id.raw(),
+                    linkage_id.raw()
+                ))
+            })?;
+            let instance = match desc {
+                md::ClassInstanceDesc::Named { name, index } => {
+                    let name = CString::new(name.as_str()).map_err(|_| {
+                        windows_error(format!(
+                            "Direct3D 11 class instance {} has an embedded NUL in its name",
+                            id.raw()
+                        ))
+                    })?;
+                    unsafe {
+                        linkage
+                            .GetClassInstance(PCSTR(name.as_ptr().cast()), *index)
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 GetClassInstance for instance {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?
+                    }
+                }
+                md::ClassInstanceDesc::Created {
+                    name,
+                    constant_buffer_offset,
+                    constant_vector_offset,
+                    texture_offset,
+                    sampler_offset,
+                } => {
+                    let name = CString::new(name.as_str()).map_err(|_| {
+                        windows_error(format!(
+                            "Direct3D 11 class instance {} has an embedded NUL in its name",
+                            id.raw()
+                        ))
+                    })?;
+                    unsafe {
+                        linkage
+                            .CreateClassInstance(
+                                PCSTR(name.as_ptr().cast()),
+                                *constant_buffer_offset,
+                                *constant_vector_offset,
+                                *texture_offset,
+                                *sampler_offset,
+                            )
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateClassInstance for instance {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?
+                    }
+                }
+            };
+            self.class_instances.insert(id, instance);
+        }
+        Ok(())
+    }
+
+    fn class_linkage(&self, id: ObjectId) -> Result<ID3D11ClassLinkage, Error> {
+        self.class_linkages.get(&id).cloned().ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 class linkage {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn class_instance_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        self.class_instances
+            .get(&id)
+            .map(Interface::as_raw)
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 class instance {} is missing in replay",
+                    id.raw()
+                ))
+            })
+    }
+
     fn create_shaders(&mut self, capture: &Capture) -> Result<(), Error> {
         for (&id, shader) in &capture.shaders {
+            let linkage = match shader.class_linkage {
+                Some(linkage) => Some(self.class_linkage(linkage)?),
+                None => None,
+            };
             let handle = match shader.stage {
                 md::ShaderStage::Vertex => {
                     let mut out: Option<ID3D11VertexShader> = None;
                     unsafe {
                         self.device
-                            .CreateVertexShader(
-                                &shader.bytecode,
-                                None::<&ID3D11ClassLinkage>,
-                                Some(&mut out),
-                            )
+                            .CreateVertexShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateVertexShader for shader {} failed: {error}",
@@ -467,7 +566,7 @@ impl Scene {
                                         Some(&declaration.strides)
                                     },
                                     declaration.rasterized_stream,
-                                    None::<&ID3D11ClassLinkage>,
+                                    linkage.as_ref(),
                                     Some(&mut out),
                                 )
                                 .map_err(|error| {
@@ -482,7 +581,7 @@ impl Scene {
                             self.device
                                 .CreateGeometryShader(
                                     &shader.bytecode,
-                                    None::<&ID3D11ClassLinkage>,
+                                    linkage.as_ref(),
                                     Some(&mut out),
                                 )
                                 .map_err(|error| {
@@ -504,11 +603,7 @@ impl Scene {
                     let mut out: Option<ID3D11HullShader> = None;
                     unsafe {
                         self.device
-                            .CreateHullShader(
-                                &shader.bytecode,
-                                None::<&ID3D11ClassLinkage>,
-                                Some(&mut out),
-                            )
+                            .CreateHullShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateHullShader for shader {} failed: {error}",
@@ -524,11 +619,7 @@ impl Scene {
                     let mut out: Option<ID3D11DomainShader> = None;
                     unsafe {
                         self.device
-                            .CreateDomainShader(
-                                &shader.bytecode,
-                                None::<&ID3D11ClassLinkage>,
-                                Some(&mut out),
-                            )
+                            .CreateDomainShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateDomainShader for shader {} failed: {error}",
@@ -544,11 +635,7 @@ impl Scene {
                     let mut out: Option<ID3D11PixelShader> = None;
                     unsafe {
                         self.device
-                            .CreatePixelShader(
-                                &shader.bytecode,
-                                None::<&ID3D11ClassLinkage>,
-                                Some(&mut out),
-                            )
+                            .CreatePixelShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreatePixelShader for shader {} failed: {error}",
@@ -564,11 +651,7 @@ impl Scene {
                     let mut out: Option<ID3D11ComputeShader> = None;
                     unsafe {
                         self.device
-                            .CreateComputeShader(
-                                &shader.bytecode,
-                                None::<&ID3D11ClassLinkage>,
-                                Some(&mut out),
-                            )
+                            .CreateComputeShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateComputeShader for shader {} failed: {error}",
@@ -1349,6 +1432,99 @@ impl Scene {
             let resource = ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(resource_raw) });
             let windows = translate::view_to_windows(view).map_err(windows_error)?;
             let handle = match windows {
+                translate::WindowsViewDesc::RenderTarget1(desc) => {
+                    let device = self.device.cast::<ID3D11Device3>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 view {} with plane slice requires ID3D11Device3: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    let mut out: Option<ID3D11RenderTargetView1> = None;
+                    unsafe {
+                        device
+                            .CreateRenderTargetView1(&*resource, Some(&desc), Some(&mut out))
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateRenderTargetView1 for view {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
+                    }
+                    let view = out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no render target view {}",
+                            id.raw()
+                        ))
+                    })?;
+                    ViewHandle::RenderTarget(view.cast().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 render target view {} cast failed: {error}",
+                            id.raw()
+                        ))
+                    })?)
+                }
+                translate::WindowsViewDesc::ShaderResource1(desc) => {
+                    let device = self.device.cast::<ID3D11Device3>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 view {} with plane slice requires ID3D11Device3: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    let mut out: Option<ID3D11ShaderResourceView1> = None;
+                    unsafe {
+                        device
+                            .CreateShaderResourceView1(&*resource, Some(&desc), Some(&mut out))
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateShaderResourceView1 for view {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
+                    }
+                    let view = out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no shader resource view {}",
+                            id.raw()
+                        ))
+                    })?;
+                    ViewHandle::ShaderResource(view.cast().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 shader resource view {} cast failed: {error}",
+                            id.raw()
+                        ))
+                    })?)
+                }
+                translate::WindowsViewDesc::UnorderedAccess1(desc) => {
+                    let device = self.device.cast::<ID3D11Device3>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 view {} with plane slice requires ID3D11Device3: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    let mut out: Option<ID3D11UnorderedAccessView1> = None;
+                    unsafe {
+                        device
+                            .CreateUnorderedAccessView1(&*resource, Some(&desc), Some(&mut out))
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateUnorderedAccessView1 for view {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
+                    }
+                    let view = out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no unordered access view {}",
+                            id.raw()
+                        ))
+                    })?;
+                    ViewHandle::UnorderedAccess(view.cast().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 unordered access view {} cast failed: {error}",
+                            id.raw()
+                        ))
+                    })?)
+                }
                 translate::WindowsViewDesc::RenderTarget(desc) => {
                     let mut out: Option<ID3D11RenderTargetView> = None;
                     unsafe {
@@ -1605,30 +1781,47 @@ impl Scene {
                         D3D_PRIMITIVE_TOPOLOGY(*topology as i32),
                     );
                 },
-                md::Command::SetShader { stage, shader } => {
+                md::Command::SetShader {
+                    stage,
+                    shader,
+                    class_instances,
+                } => {
                     let raw = match shader {
                         Some(id) => self.shader_raw(*id, *stage)?,
                         None => std::ptr::null_mut(),
                     };
+                    let mut instance_pointers = Vec::with_capacity(class_instances.len());
+                    for instance in class_instances {
+                        instance_pointers.push(match instance {
+                            Some(id) => self.class_instance_raw(*id)?,
+                            None => std::ptr::null_mut(),
+                        });
+                    }
+                    let instances = if instance_pointers.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        instance_pointers.as_ptr()
+                    };
+                    let count = instance_pointers.len() as u32;
                     unsafe {
                         match stage {
                             md::ShaderStage::Vertex => {
-                                (vtable.VSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                                (vtable.VSSetShader)(context_raw, raw, instances, count)
                             }
                             md::ShaderStage::Pixel => {
-                                (vtable.PSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                                (vtable.PSSetShader)(context_raw, raw, instances, count)
                             }
                             md::ShaderStage::Compute => {
-                                (vtable.CSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                                (vtable.CSSetShader)(context_raw, raw, instances, count)
                             }
                             md::ShaderStage::Geometry => {
-                                (vtable.GSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                                (vtable.GSSetShader)(context_raw, raw, instances, count)
                             }
                             md::ShaderStage::Hull => {
-                                (vtable.HSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                                (vtable.HSSetShader)(context_raw, raw, instances, count)
                             }
                             md::ShaderStage::Domain => {
-                                (vtable.DSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                                (vtable.DSSetShader)(context_raw, raw, instances, count)
                             }
                         }
                     }

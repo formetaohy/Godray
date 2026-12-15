@@ -1,3 +1,4 @@
+use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use crate::error::{Error, Result};
@@ -118,6 +119,7 @@ pub struct Shader {
     pub stage: ShaderStage,
     pub bytecode: Vec<u8>,
     pub stream_output: Option<StreamOutputDeclaration>,
+    pub class_linkage: Option<ObjectId>,
 }
 
 impl Shader {
@@ -129,6 +131,13 @@ impl Shader {
             Some(declaration) => {
                 writer.bool(true);
                 declaration.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        match self.class_linkage {
+            Some(linkage) => {
+                writer.bool(true);
+                writer.u32(linkage.raw());
             }
             None => writer.bool(false),
         }
@@ -147,11 +156,79 @@ impl Shader {
         } else {
             None
         };
+        let class_linkage = if reader.bool()? {
+            Some(ObjectId::from_raw(reader.u32()?))
+        } else {
+            None
+        };
         Ok(Self {
             stage,
             bytecode,
             stream_output,
+            class_linkage,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassInstanceDesc {
+    Named {
+        name: String,
+        index: u32,
+    },
+    Created {
+        name: String,
+        constant_buffer_offset: u32,
+        constant_vector_offset: u32,
+        texture_offset: u32,
+        sampler_offset: u32,
+    },
+}
+
+impl ClassInstanceDesc {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Named { name, index } => {
+                writer.u8(0);
+                writer.string(name)?;
+                writer.u32(*index);
+            }
+            Self::Created {
+                name,
+                constant_buffer_offset,
+                constant_vector_offset,
+                texture_offset,
+                sampler_offset,
+            } => {
+                writer.u8(1);
+                writer.string(name)?;
+                writer.u32(*constant_buffer_offset);
+                writer.u32(*constant_vector_offset);
+                writer.u32(*texture_offset);
+                writer.u32(*sampler_offset);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Named {
+                name: reader.string()?,
+                index: reader.u32()?,
+            }),
+            1 => Ok(Self::Created {
+                name: reader.string()?,
+                constant_buffer_offset: reader.u32()?,
+                constant_vector_offset: reader.u32()?,
+                texture_offset: reader.u32()?,
+                sampler_offset: reader.u32()?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d11 class instance",
+                value: u32::from(value),
+            }),
+        }
     }
 }
 

@@ -452,3 +452,51 @@ fn reflection_classifies_resource_bindings_and_comparison_samplers() {
         .collect();
     assert_eq!(order, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5)]);
 }
+
+fn raw_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+    words.extend_from_slice(operands);
+    words
+}
+
+#[test]
+fn reflection_and_disassembly_accept_newer_spirv_instructions_and_enumerants() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[5454]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![5, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(Op::ExecutionMode, &[1, 4507]));
+    words.extend(inst(Op::Decorate, &[4, 5440]));
+    words.extend(inst(Op::Decorate, &[4, Decoration::BuiltIn as u32, 5190]));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFunction, &[3, 2]));
+    words.extend(inst(Op::TypeInt, &[4, 32, 0]));
+    words.extend(inst(Op::Constant, &[4, 5, 1]));
+    words.extend(raw_inst(5387, &[6, 4, 5, 5, 5]));
+    words.extend(raw_inst(5147, &[4, 7, 0x1234]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 3]));
+    words.extend(inst(Op::Label, &[8]));
+    words.extend(raw_inst(5451, &[4, 9, 5, 5, 7]));
+    words.extend(raw_inst(5454, &[5, 5, 5, 5]));
+    words.extend(raw_inst(5121, &[5, 5]));
+    words.extend(inst(Op::Label, &[10]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.entry_points.len(), 1);
+    assert_eq!(reflection.entry_points[0].stage, ShaderStage::Compute);
+    assert_eq!(reflection.entry_points[0].workgroup_size, [1, 1, 1]);
+
+    let text = Disassembly::parse(&words).unwrap().text();
+    assert!(text.contains("OpEntryPoint"));
+    assert!(text.contains("OpFunction"));
+    assert!(text.contains("OpUnreachable"));
+}

@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1_Vtbl, IDXGISwapChain3, IDXGISwapChain3_Vtbl,
 };
 
-use windows::core::{BOOL, GUID, HRESULT, Interface, PCWSTR};
+use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 use super::content;
 use super::msaa;
@@ -141,6 +141,8 @@ enum Kind {
     DxgiResource,
     DxgiResource1,
     DxgiKeyedMutex,
+    ClassLinkage,
+    ClassInstance,
 }
 
 impl Kind {
@@ -177,6 +179,8 @@ impl Kind {
             Self::DxgiResource => "DXGI resource",
             Self::DxgiResource1 => "DXGI resource1",
             Self::DxgiKeyedMutex => "DXGI keyed mutex",
+            Self::ClassLinkage => "class linkage",
+            Self::ClassInstance => "class instance",
         }
     }
 }
@@ -227,6 +231,7 @@ struct ActiveFrame {
 }
 
 struct LiveSwapchain {
+    desc: md::SwapchainDesc,
     buffers: BTreeMap<u32, u32>,
 }
 
@@ -625,6 +630,7 @@ unsafe fn wrap_swapchain(inner: *mut c_void, desc: md::SwapchainDesc) -> *mut c_
     guard.swapchains.insert(
         id,
         LiveSwapchain {
+            desc,
             buffers: BTreeMap::new(),
         },
     );
@@ -691,6 +697,7 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             ID3D11DeviceChild::IID,
             ID3D11View::IID,
             ID3D11RenderTargetView::IID,
+            ID3D11RenderTargetView1::IID,
         ],
         Kind::DepthStencilView => vec![
             unknown,
@@ -703,12 +710,14 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             ID3D11DeviceChild::IID,
             ID3D11View::IID,
             ID3D11ShaderResourceView::IID,
+            ID3D11ShaderResourceView1::IID,
         ],
         Kind::UnorderedAccessView => vec![
             unknown,
             ID3D11DeviceChild::IID,
             ID3D11View::IID,
             ID3D11UnorderedAccessView::IID,
+            ID3D11UnorderedAccessView1::IID,
         ],
         Kind::VertexShader => vec![unknown, ID3D11DeviceChild::IID, ID3D11VertexShader::IID],
         Kind::GeometryShader => vec![unknown, ID3D11DeviceChild::IID, ID3D11GeometryShader::IID],
@@ -767,6 +776,8 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             IDXGIDeviceSubObject::IID,
             IDXGIKeyedMutex::IID,
         ],
+        Kind::ClassLinkage => vec![unknown, ID3D11DeviceChild::IID, ID3D11ClassLinkage::IID],
+        Kind::ClassInstance => vec![unknown, ID3D11DeviceChild::IID, ID3D11ClassInstance::IID],
         Kind::Swapchain => vec![
             unknown,
             windows::Win32::Graphics::Dxgi::IDXGIObject::IID,
@@ -1203,6 +1214,8 @@ fn device_table() -> Vec<usize> {
         device_create_pixel_shader as *const () as usize;
     table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateComputeShader) / 8] =
         device_create_compute_shader as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateClassLinkage) / 8] =
+        device_create_class_linkage as *const () as usize;
     table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateBlendState) / 8] =
         device_create_blend_state as *const () as usize;
     table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateDepthStencilState) / 8] =
@@ -1752,16 +1765,20 @@ fn table_for(kind: Kind) -> Vec<usize> {
         Kind::Texture2D => texture2d_table(),
         Kind::Texture3D => forward_all_table(std::mem::size_of::<ID3D11Texture3D_Vtbl>() / 8),
         Kind::RenderTargetView => {
-            forward_all_table(std::mem::size_of::<ID3D11RenderTargetView_Vtbl>() / 8)
+            forward_all_table(std::mem::size_of::<ID3D11RenderTargetView1_Vtbl>() / 8)
         }
         Kind::DepthStencilView => {
             forward_all_table(std::mem::size_of::<ID3D11DepthStencilView_Vtbl>() / 8)
         }
         Kind::ShaderResourceView => {
-            forward_all_table(std::mem::size_of::<ID3D11ShaderResourceView_Vtbl>() / 8)
+            forward_all_table(std::mem::size_of::<ID3D11ShaderResourceView1_Vtbl>() / 8)
         }
         Kind::UnorderedAccessView => {
-            forward_all_table(std::mem::size_of::<ID3D11UnorderedAccessView_Vtbl>() / 8)
+            forward_all_table(std::mem::size_of::<ID3D11UnorderedAccessView1_Vtbl>() / 8)
+        }
+        Kind::ClassLinkage => class_linkage_table(),
+        Kind::ClassInstance => {
+            forward_all_table(std::mem::size_of::<ID3D11ClassInstance_Vtbl>() / 8)
         }
         Kind::VertexShader => forward_all_table(std::mem::size_of::<ID3D11VertexShader_Vtbl>() / 8),
         Kind::GeometryShader => {
@@ -1875,9 +1892,9 @@ fn swapchain_table() -> Vec<usize> {
     let present1 = std::mem::offset_of!(IDXGISwapChain1_Vtbl, Present1) / 8;
     table[present1] = swapchain_present1 as *const () as usize;
     let resize = std::mem::offset_of!(IDXGISwapChain_Vtbl, ResizeBuffers) / 8;
-    table[resize] = blocker(resize);
+    table[resize] = swapchain_resize_buffers as *const () as usize;
     let resize1 = std::mem::offset_of!(IDXGISwapChain3_Vtbl, ResizeBuffers1) / 8;
-    table[resize1] = blocker(resize1);
+    table[resize1] = swapchain_resize_buffers1 as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -2248,6 +2265,182 @@ unsafe extern "system" fn swapchain_get_buffer(
     }
     drop(guard);
     unsafe { *output = wrapped };
+    result
+}
+
+unsafe fn release_swapchain_buffers(wrapper: &Wrapper) {
+    let removed: Vec<u32> = {
+        let guard = state();
+        if guard.finished {
+            return;
+        }
+        guard
+            .swapchains
+            .get(&wrapper.object_id)
+            .map(|swapchain| swapchain.buffers.values().copied().collect())
+            .unwrap_or_default()
+    };
+    if removed.is_empty() {
+        return;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    for id in &removed {
+        guard.resources.remove(id);
+    }
+    guard.objects.retain(|_, id| !removed.contains(id));
+    if let Some(swapchain) = guard.swapchains.get_mut(&wrapper.object_id) {
+        swapchain.buffers.clear();
+    }
+}
+
+unsafe fn record_swapchain_resize(wrapper: &Wrapper, desc: md::SwapchainDesc) {
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    let Some(swapchain) = guard.swapchains.get_mut(&wrapper.object_id) else {
+        return;
+    };
+    swapchain.desc = desc;
+    swapchain.buffers.clear();
+    guard.records.push(md::Record::SwapchainResized {
+        id: ObjectId::from_raw(wrapper.object_id),
+        swapchain: desc,
+    });
+}
+
+unsafe extern "system" fn swapchain_resize_buffers(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    flags: u32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if state().finished {
+        let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+        return unsafe {
+            (vtable.ResizeBuffers)(wrapper.inner, buffer_count, width, height, format, flags)
+        };
+    }
+    unsafe { release_swapchain_buffers(wrapper) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+    let result = unsafe {
+        (vtable.ResizeBuffers)(wrapper.inner, buffer_count, width, height, format, flags)
+    };
+    if result.0 >= 0 {
+        let current = state()
+            .swapchains
+            .get(&wrapper.object_id)
+            .map(|swapchain| swapchain.desc)
+            .unwrap_or(md::SwapchainDesc {
+                width,
+                height,
+                format: format.0 as u32,
+                stereo: false,
+                sample_count: 1,
+                sample_quality: 0,
+                buffer_usage: 0,
+                buffer_count,
+                scaling: 0,
+                swap_effect: 0,
+                alpha_mode: 0,
+                flags,
+            });
+        let mut desc = current;
+        desc.width = width;
+        desc.height = height;
+        desc.format = format.0 as u32;
+        if buffer_count != 0 {
+            desc.buffer_count = buffer_count;
+        }
+        unsafe { record_swapchain_resize(wrapper, desc) };
+    }
+    result
+}
+
+unsafe extern "system" fn swapchain_resize_buffers1(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    flags: u32,
+    creation_node_mask: *const u32,
+    present_queues: *const *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if state().finished {
+        let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain3_Vtbl) };
+        return unsafe {
+            (vtable.ResizeBuffers1)(
+                wrapper.inner,
+                buffer_count,
+                width,
+                height,
+                format,
+                flags,
+                creation_node_mask,
+                present_queues,
+            )
+        };
+    }
+    unsafe { release_swapchain_buffers(wrapper) };
+    let mut unwrapped = Vec::new();
+    let unwrapped_pointer = if buffer_count != 0 && !present_queues.is_null() {
+        for index in 0..buffer_count as usize {
+            let pointer = unsafe { *present_queues.add(index) };
+            unwrapped.push(unwrap_object_pointer(pointer));
+        }
+        unwrapped.as_ptr()
+    } else {
+        present_queues
+    };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain3_Vtbl) };
+    let result = unsafe {
+        (vtable.ResizeBuffers1)(
+            wrapper.inner,
+            buffer_count,
+            width,
+            height,
+            format,
+            flags,
+            creation_node_mask,
+            unwrapped_pointer,
+        )
+    };
+    if result.0 >= 0 {
+        let current = state()
+            .swapchains
+            .get(&wrapper.object_id)
+            .map(|swapchain| swapchain.desc)
+            .unwrap_or(md::SwapchainDesc {
+                width,
+                height,
+                format: format.0 as u32,
+                stereo: false,
+                sample_count: 1,
+                sample_quality: 0,
+                buffer_usage: 0,
+                buffer_count,
+                scaling: 0,
+                swap_effect: 0,
+                alpha_mode: 0,
+                flags,
+            });
+        let mut desc = current;
+        desc.width = width;
+        desc.height = height;
+        desc.format = format.0 as u32;
+        if buffer_count != 0 {
+            desc.buffer_count = buffer_count;
+        }
+        unsafe { record_swapchain_resize(wrapper, desc) };
+    }
     result
 }
 
@@ -2894,6 +3087,149 @@ unsafe fn copy_bytecode(pointer: *const c_void, length: usize) -> Vec<u8> {
     }
 }
 
+unsafe fn resolve_linkage(
+    linkage: *mut c_void,
+) -> Result<(Option<*mut c_void>, Option<ObjectId>), String> {
+    if linkage.is_null() {
+        return Ok((None, None));
+    }
+    let (inner, id) = resolve_object(linkage, "class linkage")?;
+    Ok((Some(inner as *mut c_void), Some(ObjectId::from_raw(id))))
+}
+
+fn class_linkage_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D11ClassLinkage_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(ID3D11ClassLinkage_Vtbl, GetClassInstance) / 8] =
+        class_linkage_get_class_instance as *const () as usize;
+    table[std::mem::offset_of!(ID3D11ClassLinkage_Vtbl, CreateClassInstance) / 8] =
+        class_linkage_create_class_instance as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn device_create_class_linkage(
+    this: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateClassLinkage)(wrapper.inner, output) };
+    }
+    let result = unsafe { (vtable.CreateClassLinkage)(wrapper.inner, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::ClassLinkage, |id| md::Record::ClassLinkage {
+            id,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn class_linkage_get_class_instance(
+    this: *mut c_void,
+    name: PCSTR,
+    index: u32,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11ClassLinkage_Vtbl) };
+    if state().finished {
+        return unsafe { (vtable.GetClassInstance)(wrapper.inner, name, index, output) };
+    }
+    let result = unsafe { (vtable.GetClassInstance)(wrapper.inner, name, index, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let linkage = ObjectId::from_raw(wrapper.object_id);
+    let desc = md::ClassInstanceDesc::Named {
+        name: translate::read_cstr(name),
+        index,
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::ClassInstance, |id| md::Record::ClassInstance {
+            id,
+            linkage,
+            desc,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn class_linkage_create_class_instance(
+    this: *mut c_void,
+    name: PCSTR,
+    constant_buffer_offset: u32,
+    constant_vector_offset: u32,
+    texture_offset: u32,
+    sampler_offset: u32,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11ClassLinkage_Vtbl) };
+    if state().finished {
+        return unsafe {
+            (vtable.CreateClassInstance)(
+                wrapper.inner,
+                name,
+                constant_buffer_offset,
+                constant_vector_offset,
+                texture_offset,
+                sampler_offset,
+                output,
+            )
+        };
+    }
+    let result = unsafe {
+        (vtable.CreateClassInstance)(
+            wrapper.inner,
+            name,
+            constant_buffer_offset,
+            constant_vector_offset,
+            texture_offset,
+            sampler_offset,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let linkage = ObjectId::from_raw(wrapper.object_id);
+    let desc = md::ClassInstanceDesc::Created {
+        name: translate::read_cstr(name),
+        constant_buffer_offset,
+        constant_vector_offset,
+        texture_offset,
+        sampler_offset,
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::ClassInstance, |id| md::Record::ClassInstance {
+            id,
+            linkage,
+            desc,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
 unsafe extern "system" fn device_create_vertex_shader(
     this: *mut c_void,
     bytecode: *const c_void,
@@ -2905,11 +3241,28 @@ unsafe extern "system" fn device_create_vertex_shader(
     let vtable = unsafe { device_vtable(wrapper.inner) };
     if state().finished {
         return unsafe {
-            (vtable.CreateVertexShader)(wrapper.inner, bytecode, length, linkage, output)
+            (vtable.CreateVertexShader)(
+                wrapper.inner,
+                bytecode,
+                length,
+                unwrap_object_pointer(linkage),
+                output,
+            )
         };
     }
-    let result =
-        unsafe { (vtable.CreateVertexShader)(wrapper.inner, bytecode, length, linkage, output) };
+    let (linkage_inner, class_linkage) = match unsafe { resolve_linkage(linkage) } {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe {
+        (vtable.CreateVertexShader)(
+            wrapper.inner,
+            bytecode,
+            length,
+            linkage_inner.unwrap_or(std::ptr::null_mut()),
+            output,
+        )
+    };
     if result.0 < 0 || output.is_null() {
         return result;
     }
@@ -2921,6 +3274,7 @@ unsafe extern "system" fn device_create_vertex_shader(
         stage: md::ShaderStage::Vertex,
         bytecode: unsafe { copy_bytecode(bytecode, length) },
         stream_output: None,
+        class_linkage,
     };
     let wrapped = unsafe {
         wrap_recorded_object(raw, Kind::VertexShader, |id| md::Record::Shader {
@@ -2943,11 +3297,28 @@ unsafe extern "system" fn device_create_pixel_shader(
     let vtable = unsafe { device_vtable(wrapper.inner) };
     if state().finished {
         return unsafe {
-            (vtable.CreatePixelShader)(wrapper.inner, bytecode, length, linkage, output)
+            (vtable.CreatePixelShader)(
+                wrapper.inner,
+                bytecode,
+                length,
+                unwrap_object_pointer(linkage),
+                output,
+            )
         };
     }
-    let result =
-        unsafe { (vtable.CreatePixelShader)(wrapper.inner, bytecode, length, linkage, output) };
+    let (linkage_inner, class_linkage) = match unsafe { resolve_linkage(linkage) } {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe {
+        (vtable.CreatePixelShader)(
+            wrapper.inner,
+            bytecode,
+            length,
+            linkage_inner.unwrap_or(std::ptr::null_mut()),
+            output,
+        )
+    };
     if result.0 < 0 || output.is_null() {
         return result;
     }
@@ -2959,6 +3330,7 @@ unsafe extern "system" fn device_create_pixel_shader(
         stage: md::ShaderStage::Pixel,
         bytecode: unsafe { copy_bytecode(bytecode, length) },
         stream_output: None,
+        class_linkage,
     };
     let wrapped = unsafe {
         wrap_recorded_object(raw, Kind::PixelShader, |id| md::Record::Shader {
@@ -2981,11 +3353,28 @@ unsafe extern "system" fn device_create_compute_shader(
     let vtable = unsafe { device_vtable(wrapper.inner) };
     if state().finished {
         return unsafe {
-            (vtable.CreateComputeShader)(wrapper.inner, bytecode, length, linkage, output)
+            (vtable.CreateComputeShader)(
+                wrapper.inner,
+                bytecode,
+                length,
+                unwrap_object_pointer(linkage),
+                output,
+            )
         };
     }
-    let result =
-        unsafe { (vtable.CreateComputeShader)(wrapper.inner, bytecode, length, linkage, output) };
+    let (linkage_inner, class_linkage) = match unsafe { resolve_linkage(linkage) } {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe {
+        (vtable.CreateComputeShader)(
+            wrapper.inner,
+            bytecode,
+            length,
+            linkage_inner.unwrap_or(std::ptr::null_mut()),
+            output,
+        )
+    };
     if result.0 < 0 || output.is_null() {
         return result;
     }
@@ -2997,6 +3386,7 @@ unsafe extern "system" fn device_create_compute_shader(
         stage: md::ShaderStage::Compute,
         bytecode: unsafe { copy_bytecode(bytecode, length) },
         stream_output: None,
+        class_linkage,
     };
     let wrapped = unsafe {
         wrap_recorded_object(raw, Kind::ComputeShader, |id| md::Record::Shader {
@@ -3025,9 +3415,29 @@ unsafe fn create_simple_shader(
         _ => abort_capture("Direct3D 11 simple shader creation expects a pipeline stage"),
     };
     if state().finished {
-        return unsafe { call(wrapper.inner, bytecode, length, linkage, output) };
+        return unsafe {
+            call(
+                wrapper.inner,
+                bytecode,
+                length,
+                unwrap_object_pointer(linkage),
+                output,
+            )
+        };
     }
-    let result = unsafe { call(wrapper.inner, bytecode, length, linkage, output) };
+    let (linkage_inner, class_linkage) = match unsafe { resolve_linkage(linkage) } {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe {
+        call(
+            wrapper.inner,
+            bytecode,
+            length,
+            linkage_inner.unwrap_or(std::ptr::null_mut()),
+            output,
+        )
+    };
     if result.0 < 0 || output.is_null() {
         return result;
     }
@@ -3039,6 +3449,7 @@ unsafe fn create_simple_shader(
         stage,
         bytecode: unsafe { copy_bytecode(bytecode, length) },
         stream_output: None,
+        class_linkage,
     };
     let kind = match stage {
         md::ShaderStage::Geometry => Kind::GeometryShader,
@@ -3134,11 +3545,15 @@ unsafe extern "system" fn device_create_geometry_shader_with_stream_output(
                 strides,
                 stride_count,
                 rasterized_stream,
-                linkage,
+                unwrap_object_pointer(linkage),
                 output,
             )
         };
     }
+    let (linkage_inner, class_linkage) = match unsafe { resolve_linkage(linkage) } {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
     let result = unsafe {
         (vtable.CreateGeometryShaderWithStreamOutput)(
             wrapper.inner,
@@ -3149,7 +3564,7 @@ unsafe extern "system" fn device_create_geometry_shader_with_stream_output(
             strides,
             stride_count,
             rasterized_stream,
-            linkage,
+            linkage_inner.unwrap_or(std::ptr::null_mut()),
             output,
         )
     };
@@ -3171,6 +3586,7 @@ unsafe extern "system" fn device_create_geometry_shader_with_stream_output(
         stage: md::ShaderStage::Geometry,
         bytecode: unsafe { copy_bytecode(bytecode, length) },
         stream_output: Some(stream_output),
+        class_linkage,
     };
     let wrapped = unsafe {
         wrap_recorded_object(raw, Kind::GeometryShader, |id| md::Record::Shader {
@@ -3766,14 +4182,15 @@ unsafe fn apply_set_shader(
     let vtable = unsafe { context_vtable(wrapper.inner) };
     if state().finished {
         let shader = unwrap_object_pointer(shader);
+        let inners = inner_pointer_array(num_class_instances, class_instances);
         unsafe {
             invoke_set_shader(
                 vtable,
                 wrapper.inner,
                 stage,
                 shader,
-                class_instances,
-                num_class_instances,
+                inners.as_ptr(),
+                inners.len() as u32,
             );
         }
         return;
@@ -3783,6 +4200,24 @@ unsafe fn apply_set_shader(
         Ok(None) => (std::ptr::null_mut(), None),
         Err(message) => abort_capture(&message),
     };
+    let mut instance_ids = Vec::with_capacity(num_class_instances as usize);
+    let mut instance_inners = Vec::with_capacity(num_class_instances as usize);
+    if !class_instances.is_null() {
+        for index in 0..num_class_instances as usize {
+            let pointer = unsafe { *class_instances.add(index) };
+            match resolve_optional_object(pointer, "class instance") {
+                Ok(Some((inner, id))) => {
+                    instance_ids.push(Some(ObjectId::from_raw(id)));
+                    instance_inners.push(inner as *mut c_void);
+                }
+                Ok(None) => {
+                    instance_ids.push(None);
+                    instance_inners.push(std::ptr::null_mut());
+                }
+                Err(message) => abort_capture(&message),
+            }
+        }
+    }
     prepare_context(wrapper);
     unsafe {
         invoke_set_shader(
@@ -3790,8 +4225,12 @@ unsafe fn apply_set_shader(
             wrapper.inner,
             stage,
             shader_inner,
-            class_instances,
-            num_class_instances,
+            if instance_inners.is_empty() {
+                std::ptr::null()
+            } else {
+                instance_inners.as_ptr()
+            },
+            instance_inners.len() as u32,
         );
     }
     append_context_command(
@@ -3799,6 +4238,7 @@ unsafe fn apply_set_shader(
         md::Command::SetShader {
             stage,
             shader: shader_id,
+            class_instances: instance_ids,
         },
     );
 }
@@ -6750,12 +7190,16 @@ unsafe extern "system" fn device_create_shader_resource_view1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
     if state().finished {
         let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
         return unsafe {
             (vtable.CreateShaderResourceView1)(
                 wrapper.inner,
-                unwrap_object_pointer(resource),
+                resource_inner as *mut c_void,
                 desc,
                 output,
             )
@@ -6766,11 +7210,37 @@ unsafe extern "system" fn device_create_shader_resource_view1(
             device_create_shader_resource_view(this, resource, std::ptr::null(), output)
         };
     }
-    let legacy = match translate::shader_resource_view1_to_windows(unsafe { &*desc }) {
-        Ok(legacy) => legacy,
+    let view = match translate::shader_resource_view1_from_windows(
+        ObjectId::from_raw(resource_id),
+        unsafe { &*desc },
+    ) {
+        Ok(view) => view,
         Err(message) => abort_capture(&message),
     };
-    unsafe { device_create_shader_resource_view(this, resource, &legacy, output) }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    let result = unsafe {
+        (vtable.CreateShaderResourceView1)(
+            wrapper.inner,
+            resource_inner as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::ShaderResourceView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
 }
 
 unsafe extern "system" fn device_create_unordered_access_view1(
@@ -6780,12 +7250,16 @@ unsafe extern "system" fn device_create_unordered_access_view1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
     if state().finished {
         let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
         return unsafe {
             (vtable.CreateUnorderedAccessView1)(
                 wrapper.inner,
-                unwrap_object_pointer(resource),
+                resource_inner as *mut c_void,
                 desc,
                 output,
             )
@@ -6796,11 +7270,37 @@ unsafe extern "system" fn device_create_unordered_access_view1(
             device_create_unordered_access_view(this, resource, std::ptr::null(), output)
         };
     }
-    let legacy = match translate::unordered_access_view1_to_windows(unsafe { &*desc }) {
-        Ok(legacy) => legacy,
+    let view = match translate::unordered_access_view1_from_windows(
+        ObjectId::from_raw(resource_id),
+        unsafe { &*desc },
+    ) {
+        Ok(view) => view,
         Err(message) => abort_capture(&message),
     };
-    unsafe { device_create_unordered_access_view(this, resource, &legacy, output) }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    let result = unsafe {
+        (vtable.CreateUnorderedAccessView1)(
+            wrapper.inner,
+            resource_inner as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::UnorderedAccessView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
 }
 
 unsafe extern "system" fn device_create_render_target_view1(
@@ -6810,12 +7310,16 @@ unsafe extern "system" fn device_create_render_target_view1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
     if state().finished {
         let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
         return unsafe {
             (vtable.CreateRenderTargetView1)(
                 wrapper.inner,
-                unwrap_object_pointer(resource),
+                resource_inner as *mut c_void,
                 desc,
                 output,
             )
@@ -6826,11 +7330,32 @@ unsafe extern "system" fn device_create_render_target_view1(
             device_create_render_target_view(this, resource, std::ptr::null(), output)
         };
     }
-    let legacy = match translate::render_target_view1_to_windows(unsafe { &*desc }) {
-        Ok(legacy) => legacy,
-        Err(message) => abort_capture(&message),
+    let view =
+        match translate::render_target_view1_from_windows(ObjectId::from_raw(resource_id), unsafe {
+            &*desc
+        }) {
+            Ok(view) => view,
+            Err(message) => abort_capture(&message),
+        };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    let result = unsafe {
+        (vtable.CreateRenderTargetView1)(wrapper.inner, resource_inner as *mut c_void, desc, output)
     };
-    unsafe { device_create_render_target_view(this, resource, &legacy, output) }
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::RenderTargetView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
 }
 
 unsafe extern "system" fn device_create_texture2d1(

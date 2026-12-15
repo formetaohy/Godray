@@ -55,6 +55,7 @@ pub struct ViewDesc {
     pub array_size: u32,
     pub first_w_slice: u32,
     pub w_size: u32,
+    pub plane_slice: u32,
 }
 
 impl ViewDesc {
@@ -71,6 +72,7 @@ impl ViewDesc {
         writer.u32(self.array_size);
         writer.u32(self.first_w_slice);
         writer.u32(self.w_size);
+        writer.u32(self.plane_slice);
     }
 
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -87,6 +89,7 @@ impl ViewDesc {
             array_size: reader.u32()?,
             first_w_slice: reader.u32()?,
             w_size: reader.u32()?,
+            plane_slice: reader.u32()?,
         })
     }
 }

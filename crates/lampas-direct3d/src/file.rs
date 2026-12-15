@@ -84,6 +84,10 @@ pub enum Error {
     MissingMetaCommand { meta_command: u32 },
     #[error("direct3d capture duplicates meta command {meta_command}")]
     DuplicateMetaCommand { meta_command: u32 },
+    #[error("direct3d capture duplicates protected session {session}")]
+    DuplicateProtectedSession { session: u32 },
+    #[error("direct3d capture duplicates protected object binding for {object}")]
+    DuplicateProtectedObject { object: u32 },
     #[error("direct3d capture frame {frame} duplicates its {part}")]
     DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
@@ -144,6 +148,8 @@ pub struct Capture {
     pub swapchains: BTreeMap<ObjectId, md::SwapchainDesc>,
     pub state_objects: BTreeMap<ObjectId, md::StateObject>,
     pub meta_commands: BTreeMap<ObjectId, md::MetaCommand>,
+    pub protected_sessions: BTreeMap<ObjectId, md::ProtectedSessionDesc>,
+    pub protected_objects: BTreeMap<ObjectId, ObjectId>,
     pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
@@ -181,6 +187,8 @@ impl Capture {
             swapchains: BTreeMap::new(),
             state_objects: BTreeMap::new(),
             meta_commands: BTreeMap::new(),
+            protected_sessions: BTreeMap::new(),
+            protected_objects: BTreeMap::new(),
             state_object_identifiers: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
             tile_mappings: Vec::new(),
@@ -320,6 +328,18 @@ impl Capture {
                         return Err(Error::DuplicateStateObjectIdentifier {
                             state_object: identifier.state_object.raw(),
                             name: identifier.name,
+                        });
+                    }
+                }
+                md::Record::ProtectedSession { id, session } => {
+                    if capture.protected_sessions.insert(id, session).is_some() {
+                        return Err(Error::DuplicateProtectedSession { session: id.raw() });
+                    }
+                }
+                md::Record::ProtectedObject { object, session } => {
+                    if capture.protected_objects.insert(object, session).is_some() {
+                        return Err(Error::DuplicateProtectedObject {
+                            object: object.raw(),
                         });
                     }
                 }

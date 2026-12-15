@@ -49,7 +49,7 @@ pub use raytracing::{
     TrianglesGeometry,
 };
 pub use resource::{
-    HeapDesc, HeapType, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    HeapDesc, HeapType, ProtectedSessionDesc, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, ResourceClear, ResourceDesc, ResourceKind,
     ResourcePlacement, TextureDesc, TextureDimension,
 };
@@ -263,6 +263,14 @@ pub enum Record {
         id: ObjectId,
         meta_command: MetaCommand,
     },
+    ProtectedSession {
+        id: ObjectId,
+        session: ProtectedSessionDesc,
+    },
+    ProtectedObject {
+        object: ObjectId,
+        session: ObjectId,
+    },
     Blocker(String),
     Warning(String),
 }
@@ -297,6 +305,8 @@ impl Record {
             Self::StateObjectIdentifier(_) => ids::D3D_STATE_IDENTIFIER,
             Self::BufferAddress { .. } => ids::D3D_BUFFER_ADDRESS,
             Self::MetaCommand { .. } => ids::D3D_META_COMMAND,
+            Self::ProtectedSession { .. } => ids::D3D_PROTECTED_SESSION,
+            Self::ProtectedObject { .. } => ids::D3D_PROTECTED_OBJECT,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -465,6 +475,14 @@ impl Record {
                 writer.u32(id.raw());
                 meta_command.encode(&mut writer)?;
             }
+            Self::ProtectedSession { id, session } => {
+                writer.u32(id.raw());
+                session.encode(&mut writer);
+            }
+            Self::ProtectedObject { object, session } => {
+                writer.u32(object.raw());
+                writer.u32(session.raw());
+            }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -632,6 +650,16 @@ impl Record {
             Self::MetaCommand {
                 id: ObjectId::from_raw(reader.u32()?),
                 meta_command: MetaCommand::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_PROTECTED_SESSION {
+            Self::ProtectedSession {
+                id: ObjectId::from_raw(reader.u32()?),
+                session: ProtectedSessionDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_PROTECTED_OBJECT {
+            Self::ProtectedObject {
+                object: ObjectId::from_raw(reader.u32()?),
+                session: ObjectId::from_raw(reader.u32()?),
             }
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)

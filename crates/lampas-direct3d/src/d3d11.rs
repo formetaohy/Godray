@@ -35,6 +35,8 @@ pub struct Capture {
     pub input_layouts: BTreeMap<ObjectId, md::InputLayout>,
     pub views: BTreeMap<ObjectId, md::View>,
     pub states: BTreeMap<ObjectId, md::StateObject>,
+    pub class_linkages: BTreeSet<ObjectId>,
+    pub class_instances: BTreeMap<ObjectId, (ObjectId, md::ClassInstanceDesc)>,
     pub queries: BTreeMap<ObjectId, (md::QueryDesc, bool)>,
     pub counters: BTreeMap<ObjectId, md::CounterDesc>,
     pub context_states: BTreeMap<ObjectId, md::ContextStateDesc>,
@@ -71,6 +73,8 @@ impl Capture {
             input_layouts: BTreeMap::new(),
             views: BTreeMap::new(),
             states: BTreeMap::new(),
+            class_linkages: BTreeSet::new(),
+            class_instances: BTreeMap::new(),
             queries: BTreeMap::new(),
             counters: BTreeMap::new(),
             context_states: BTreeMap::new(),
@@ -142,6 +146,26 @@ impl Capture {
                         });
                     }
                 }
+                md::Record::ClassLinkage { id } => {
+                    if !capture.class_linkages.insert(id) {
+                        return Err(Error::DuplicateObject {
+                            kind: "class linkage",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::ClassInstance { id, linkage, desc } => {
+                    if capture
+                        .class_instances
+                        .insert(id, (linkage, desc))
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "class instance",
+                            id: id.raw(),
+                        });
+                    }
+                }
                 md::Record::Query {
                     id,
                     desc,
@@ -196,6 +220,15 @@ impl Capture {
                             id: id.raw(),
                         });
                     }
+                }
+                md::Record::SwapchainResized { id, swapchain } => {
+                    let Some(existing) = capture.swapchains.get_mut(&id) else {
+                        return Err(Error::MissingObject {
+                            kind: "swapchain",
+                            id: id.raw(),
+                        });
+                    };
+                    *existing = swapchain;
                 }
                 md::Record::FrameBegin(frame) => {
                     let entry = capture.frames.entry(frame).or_default();

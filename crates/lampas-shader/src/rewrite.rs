@@ -416,6 +416,253 @@ impl Consumer for ModuleLoader {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnsupportedKind {
+    Result,
+    Type,
+    None,
+    Terminator,
+}
+
+fn unsupported_kind(opcode: u16) -> Option<UnsupportedKind> {
+    match opcode {
+        5121 => Some(UnsupportedKind::Terminator),
+        5387 => Some(UnsupportedKind::Type),
+        4195
+        | 4505
+        | 4537
+        | 4545
+        | 5147
+        | 5148
+        | 5158
+        | 5159
+        | 5193..=5201
+        | 5363
+        | 5450
+        | 5451
+        | 5452
+        | 5453
+        | 6208
+        | 6217
+        | 6219
+        | 6258
+        | 6424
+        | 6916..=6918 => Some(UnsupportedKind::Result),
+        4538 | 5454 | 6259 | 6267 => Some(UnsupportedKind::None),
+        _ => None,
+    }
+}
+
+enum KnownRewrite {
+    Keep,
+    Drop,
+    Replace(Vec<u32>),
+}
+
+fn code_in(total: usize, opcode: u32) -> u32 {
+    ((total as u32) << 16) | opcode
+}
+
+fn literal_string_words(text: &str) -> Vec<u32> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn rewrite_known(opcode: u16, instruction: &[u32]) -> KnownRewrite {
+    use rspirv::spirv::{
+        BuiltIn, Capability, Decoration, ExecutionMode, ImageFormat, LinkageType, Op,
+        SourceLanguage,
+    };
+    let op = opcode as u32;
+    if instruction.is_empty() {
+        return KnownRewrite::Keep;
+    }
+    if op == Op::Capability as u32 {
+        if let Some(value) = instruction.get(1)
+            && Capability::from_u32(*value).is_none()
+        {
+            return KnownRewrite::Drop;
+        }
+        return KnownRewrite::Keep;
+    }
+    if op == Op::Source as u32 {
+        if let Some(value) = instruction.get(1)
+            && SourceLanguage::from_u32(*value).is_none()
+        {
+            let mut replaced = instruction.to_vec();
+            replaced[1] = SourceLanguage::Unknown as u32;
+            return KnownRewrite::Replace(replaced);
+        }
+        return KnownRewrite::Keep;
+    }
+    if op == Op::TypeFloat as u32 && instruction.len() > 3 {
+        let mut replaced = instruction[..3].to_vec();
+        replaced[0] = code_in(3, op);
+        return KnownRewrite::Replace(replaced);
+    }
+    if op == Op::TypeImage as u32
+        && let Some(value) = instruction.get(8)
+        && ImageFormat::from_u32(*value).is_none()
+    {
+        let mut replaced = instruction.to_vec();
+        replaced[8] = ImageFormat::Unknown as u32;
+        return KnownRewrite::Replace(replaced);
+    }
+    if (op == Op::ExecutionMode as u32 || op == Op::ExecutionModeId as u32)
+        && let Some(value) = instruction.get(2)
+        && ExecutionMode::from_u32(*value).is_none()
+    {
+        return KnownRewrite::Drop;
+    }
+    let decoration_index = match op {
+        value
+            if value == Op::Decorate as u32
+                || value == Op::DecorateId as u32
+                || value == Op::DecorateString as u32 =>
+        {
+            Some(2)
+        }
+        value if value == Op::MemberDecorate as u32 || value == Op::MemberDecorateString as u32 => {
+            Some(3)
+        }
+        _ => None,
+    };
+    if let Some(index) = decoration_index
+        && let Some(value) = instruction.get(index)
+    {
+        let Some(decoration) = Decoration::from_u32(*value) else {
+            return KnownRewrite::Drop;
+        };
+        if decoration == Decoration::BuiltIn
+            && let Some(built_in) = instruction.get(index + 1)
+            && BuiltIn::from_u32(*built_in).is_none()
+        {
+            return KnownRewrite::Drop;
+        }
+        if decoration == Decoration::LinkageAttributes {
+            let mut cursor = index + 1;
+            while let Some(word) = instruction.get(cursor) {
+                if word.to_le_bytes().contains(&0) {
+                    if let Some(linkage) = instruction.get(cursor + 1)
+                        && LinkageType::from_u32(*linkage).is_none()
+                    {
+                        return KnownRewrite::Drop;
+                    }
+                    break;
+                }
+                cursor += 1;
+            }
+        }
+    }
+    KnownRewrite::Keep
+}
+
+fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut raw = Vec::new();
+    let mut cursor = 5usize;
+    while cursor < words.len() {
+        let header = words[cursor];
+        let length = (header >> 16) as usize;
+        let opcode = (header & 0xffff) as u16;
+        if length == 0 || cursor + length > words.len() {
+            return None;
+        }
+        raw.push((opcode, &words[cursor..cursor + length]));
+        cursor += length;
+    }
+    let mut output = words[..5].to_vec();
+    let mut in_function = false;
+    let mut rewritten = false;
+    for (index, &(opcode, instruction)) in raw.iter().enumerate() {
+        let known = rspirv::grammar::INSTRUCTION_TABLE.lookup_opcode(u32::from(opcode));
+        if known.is_some() {
+            match rewrite_known(opcode, instruction) {
+                KnownRewrite::Keep => output.extend_from_slice(instruction),
+                KnownRewrite::Drop => rewritten = true,
+                KnownRewrite::Replace(replacement) => {
+                    rewritten = true;
+                    output.extend_from_slice(&replacement);
+                }
+            }
+        } else {
+            rewritten = true;
+            match unsupported_kind(opcode) {
+                Some(UnsupportedKind::Type) => {
+                    let result = instruction.get(1).copied().unwrap_or(0);
+                    let string = literal_string_words("LampasUnknownType");
+                    let total = 2 + string.len();
+                    output.push(code_in(total, rspirv::spirv::Op::TypeOpaque as u32));
+                    output.push(result);
+                    output.extend_from_slice(&string);
+                }
+                Some(UnsupportedKind::Result) => {
+                    if let (Some(result_type), Some(result_id)) =
+                        (instruction.get(1), instruction.get(2))
+                    {
+                        output.extend_from_slice(&[
+                            code_in(3, rspirv::spirv::Op::Undef as u32),
+                            *result_type,
+                            *result_id,
+                        ]);
+                    }
+                }
+                Some(UnsupportedKind::None) => {
+                    if in_function {
+                        output.push(code_in(1, rspirv::spirv::Op::Nop as u32));
+                    }
+                }
+                Some(UnsupportedKind::Terminator) => {
+                    output.push(code_in(1, rspirv::spirv::Op::Unreachable as u32));
+                }
+                None => {
+                    if in_function {
+                        let next = raw.get(index + 1).map(|entry| entry.0);
+                        let terminator = next.is_none()
+                            || next == Some(rspirv::spirv::Op::FunctionEnd as u16)
+                            || next == Some(rspirv::spirv::Op::Label as u16);
+                        let replacement = if terminator {
+                            rspirv::spirv::Op::Unreachable as u32
+                        } else {
+                            rspirv::spirv::Op::Nop as u32
+                        };
+                        output.push(code_in(1, replacement));
+                    }
+                }
+            }
+        }
+        if opcode == rspirv::spirv::Op::Function as u16 {
+            in_function = true;
+        } else if opcode == rspirv::spirv::Op::FunctionEnd as u16 {
+            in_function = false;
+        }
+    }
+    rewritten.then_some(output)
+}
+
+pub fn load_compatible_module(words: &[u32]) -> Result<Module> {
+    match load_module(words) {
+        Ok(module) => Ok(module),
+        Err(original) => {
+            let Some(sanitized) = sanitize_words(words) else {
+                return Err(original);
+            };
+            load_module(&sanitized)
+        }
+    }
+}
+
 pub fn load_module(words: &[u32]) -> Result<Module> {
     if words.is_empty() {
         return Err(Error::Empty);

@@ -18,9 +18,9 @@ pub use command::{
     TileMappingRange, TileMappingRegion, TileMappingUpdate, TileRegionSize, VertexBufferSlot,
 };
 pub use pipeline::{
-    BlendDesc, DepthStencilDesc, InputElement, InputLayout, RasterizerDesc, RenderTargetBlendDesc,
-    SamplerDesc, Shader, ShaderStage, StateObject, StencilOpDesc, StreamOutputDeclaration,
-    StreamOutputElement,
+    BlendDesc, ClassInstanceDesc, DepthStencilDesc, InputElement, InputLayout, RasterizerDesc,
+    RenderTargetBlendDesc, SamplerDesc, Shader, ShaderStage, StateObject, StencilOpDesc,
+    StreamOutputDeclaration, StreamOutputElement,
 };
 pub use resource::{
     BufferDesc, ResourceDesc, ResourceKind, Texture1DDesc, Texture2DDesc, Texture3DDesc,
@@ -250,6 +250,14 @@ pub enum Record {
         id: ObjectId,
         state: StateObject,
     },
+    ClassLinkage {
+        id: ObjectId,
+    },
+    ClassInstance {
+        id: ObjectId,
+        linkage: ObjectId,
+        desc: ClassInstanceDesc,
+    },
     Query {
         id: ObjectId,
         desc: QueryDesc,
@@ -276,6 +284,10 @@ pub enum Record {
         list: CommandList,
     },
     Swapchain {
+        id: ObjectId,
+        swapchain: SwapchainDesc,
+    },
+    SwapchainResized {
         id: ObjectId,
         swapchain: SwapchainDesc,
     },
@@ -309,6 +321,8 @@ impl Record {
             Self::InputLayout { .. } => ids::D3D11_INPUT_LAYOUT,
             Self::View { .. } => ids::D3D11_VIEW,
             Self::State { .. } => ids::D3D11_STATE,
+            Self::ClassLinkage { .. } => ids::D3D11_CLASS_LINKAGE,
+            Self::ClassInstance { .. } => ids::D3D11_CLASS_INSTANCE,
             Self::Query { .. } => ids::D3D11_QUERY,
             Self::Counter { .. } => ids::D3D11_COUNTER,
             Self::ContextState { .. } => ids::D3D11_CONTEXT_STATE,
@@ -316,6 +330,7 @@ impl Record {
             Self::TileMapping { .. } => ids::D3D11_TILE_MAPPING,
             Self::CommandList { .. } => ids::D3D11_COMMAND_LIST,
             Self::Swapchain { .. } => ids::D3D11_SWAPCHAIN,
+            Self::SwapchainResized { .. } => ids::D3D11_SWAPCHAIN_RESIZE,
             Self::FrameBegin(_) => ids::D3D11_FRAME_BEGIN,
             Self::FrameEnd(_) => ids::D3D11_FRAME_END,
             Self::Commands { .. } => ids::D3D11_COMMANDS,
@@ -365,6 +380,12 @@ impl Record {
                 writer.u32(id.raw());
                 state.encode(&mut writer);
             }
+            Self::ClassLinkage { id } => writer.u32(id.raw()),
+            Self::ClassInstance { id, linkage, desc } => {
+                writer.u32(id.raw());
+                writer.u32(linkage.raw());
+                desc.encode(&mut writer)?;
+            }
             Self::Query {
                 id,
                 desc,
@@ -394,7 +415,7 @@ impl Record {
                 writer.u32(id.raw());
                 list.encode(&mut writer)?;
             }
-            Self::Swapchain { id, swapchain } => {
+            Self::Swapchain { id, swapchain } | Self::SwapchainResized { id, swapchain } => {
                 writer.u32(id.raw());
                 swapchain.encode(&mut writer);
             }
@@ -457,6 +478,16 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 state: StateObject::decode(&mut reader)?,
             }
+        } else if id == ids::D3D11_CLASS_LINKAGE {
+            Self::ClassLinkage {
+                id: ObjectId::from_raw(reader.u32()?),
+            }
+        } else if id == ids::D3D11_CLASS_INSTANCE {
+            Self::ClassInstance {
+                id: ObjectId::from_raw(reader.u32()?),
+                linkage: ObjectId::from_raw(reader.u32()?),
+                desc: ClassInstanceDesc::decode(&mut reader)?,
+            }
         } else if id == ids::D3D11_QUERY {
             Self::Query {
                 id: ObjectId::from_raw(reader.u32()?),
@@ -490,6 +521,11 @@ impl Record {
             }
         } else if id == ids::D3D11_SWAPCHAIN {
             Self::Swapchain {
+                id: ObjectId::from_raw(reader.u32()?),
+                swapchain: SwapchainDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D11_SWAPCHAIN_RESIZE {
+            Self::SwapchainResized {
                 id: ObjectId::from_raw(reader.u32()?),
                 swapchain: SwapchainDesc::decode(&mut reader)?,
             }

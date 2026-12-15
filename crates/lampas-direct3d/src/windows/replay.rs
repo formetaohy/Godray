@@ -320,6 +320,7 @@ struct ReplayState {
     queues: BTreeMap<ObjectId, ReplayQueue>,
     idle: BTreeMap<ObjectId, IdleFence>,
     fences: BTreeMap<ObjectId, ID3D12Fence>,
+    protected_sessions: BTreeMap<ObjectId, ID3D12ProtectedResourceSession>,
     resources: BTreeMap<ObjectId, ReplayResource>,
     roots: BTreeMap<ObjectId, ID3D12RootSignature>,
     pipelines: BTreeMap<ObjectId, ID3D12PipelineState>,
@@ -588,6 +589,7 @@ impl ReplayState {
             queues: BTreeMap::new(),
             idle: BTreeMap::new(),
             fences: BTreeMap::new(),
+            protected_sessions: BTreeMap::new(),
             resources: BTreeMap::new(),
             roots: BTreeMap::new(),
             pipelines: BTreeMap::new(),
@@ -647,13 +649,73 @@ impl ReplayState {
             .map_err(windows_error("CreateFence"))?;
             state.fences.insert(id, fence);
         }
+        for (&id, desc) in &capture.protected_sessions {
+            let raw_device = Interface::as_raw(&state.device);
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let flags = D3D12_PROTECTED_RESOURCE_SESSION_FLAGS(desc.flags as i32);
+            let result = if let Some(protection_type) = desc.protection_type {
+                let windows_desc = D3D12_PROTECTED_RESOURCE_SESSION_DESC1 {
+                    NodeMask: desc.node_mask,
+                    Flags: flags,
+                    ProtectionType: windows::core::GUID::from_u128(protection_type),
+                };
+                let vtable = unsafe { &**(raw_device as *const *const ID3D12Device7_Vtbl) };
+                unsafe {
+                    (vtable.CreateProtectedResourceSession1)(
+                        raw_device,
+                        &windows_desc,
+                        &ID3D12ProtectedResourceSession::IID,
+                        &mut raw,
+                    )
+                }
+            } else {
+                let windows_desc = D3D12_PROTECTED_RESOURCE_SESSION_DESC {
+                    NodeMask: desc.node_mask,
+                    Flags: flags,
+                };
+                let vtable = unsafe { &**(raw_device as *const *const ID3D12Device4_Vtbl) };
+                unsafe {
+                    (vtable.CreateProtectedResourceSession)(
+                        raw_device,
+                        &windows_desc,
+                        &ID3D12ProtectedResourceSession::IID,
+                        &mut raw,
+                    )
+                }
+            };
+            if result.0 < 0 || raw.is_null() {
+                return Err(Error::Windows(format!(
+                    "CreateProtectedResourceSession failed: 0x{:08x}",
+                    result.0
+                )));
+            }
+            state
+                .protected_sessions
+                .insert(id, unsafe { ID3D12ProtectedResourceSession::from_raw(raw) });
+        }
         for (&id, heap_desc) in &capture.heaps {
             let desc = resource::heap_desc_to_windows(heap_desc);
             let raw_device = Interface::as_raw(&state.device);
             let vtable = device_vtable(&state.device);
             let mut raw: *mut c_void = std::ptr::null_mut();
-            let result =
-                unsafe { (vtable.CreateHeap)(raw_device, &desc, &ID3D12Heap::IID, &mut raw) };
+            let protected = capture
+                .protected_objects
+                .get(&id)
+                .and_then(|session| state.protected_sessions.get(session));
+            let result = if let Some(session) = protected {
+                let vtable = unsafe { &**(raw_device as *const *const ID3D12Device4_Vtbl) };
+                unsafe {
+                    (vtable.CreateHeap1)(
+                        raw_device,
+                        &desc,
+                        Interface::as_raw(session),
+                        &ID3D12Heap::IID,
+                        &mut raw,
+                    )
+                }
+            } else {
+                unsafe { (vtable.CreateHeap)(raw_device, &desc, &ID3D12Heap::IID, &mut raw) }
+            };
             if result.0 < 0 || raw.is_null() {
                 return Err(Error::Windows(format!(
                     "CreateHeap failed: 0x{:08x}",
@@ -667,7 +729,11 @@ impl ReplayState {
             if resource.created > frame {
                 continue;
             }
-            let replay = create_resource(&state, &resource.resource)?;
+            let protected = capture
+                .protected_objects
+                .get(&id)
+                .and_then(|session| state.protected_sessions.get(session));
+            let replay = create_resource(&state, &resource.resource, protected)?;
             state.resources.insert(id, replay);
         }
         for (&id, root) in &capture.root_signatures {
@@ -1109,13 +1175,18 @@ fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation
     Ok(relocation)
 }
 
-fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<ReplayResource, Error> {
+fn create_resource(
+    state: &ReplayState,
+    desc: &md::ResourceDesc,
+    protected: Option<&ID3D12ProtectedResourceSession>,
+) -> Result<ReplayResource, Error> {
     let windows_desc = resource::resource_to_windows(desc);
     let windows_desc1 = resource::resource_to_windows1(desc);
     let clear = desc.clear.map(resource::clear_to_windows);
     let clear_pointer = clear.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let raw_device = Interface::as_raw(&state.device);
     let vtable = device_vtable(&state.device);
+    let session_pointer = protected.map_or(std::ptr::null_mut(), Interface::as_raw);
     let mut raw: *mut c_void = std::ptr::null_mut();
     let result = if let Some(layout) = desc.initial_layout {
         let castable: Vec<DXGI_FORMAT> = desc
@@ -1141,7 +1212,7 @@ fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<Repla
                         &windows_desc1,
                         D3D12_BARRIER_LAYOUT(layout as i32),
                         clear_pointer,
-                        std::ptr::null_mut(),
+                        session_pointer,
                         castable_count,
                         castable_pointer,
                         &ID3D12Resource::IID,
@@ -1175,7 +1246,7 @@ fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<Repla
                     &windows_desc,
                     D3D12_BARRIER_LAYOUT(layout as i32),
                     clear_pointer,
-                    std::ptr::null_mut(),
+                    session_pointer,
                     castable_count,
                     castable_pointer,
                     &ID3D12Resource::IID,
@@ -1187,17 +1258,34 @@ fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<Repla
         match desc.placement {
             md::ResourcePlacement::Committed => {
                 let properties = resource::heap_properties(desc.heap);
-                unsafe {
-                    (vtable.CreateCommittedResource)(
-                        raw_device,
-                        &properties,
-                        D3D12_HEAP_FLAGS(desc.heap_flags as i32),
-                        &windows_desc,
-                        D3D12_RESOURCE_STATES(desc.initial_state as i32),
-                        clear_pointer,
-                        &ID3D12Resource::IID,
-                        &mut raw,
-                    )
+                if protected.is_some() {
+                    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device4_Vtbl) };
+                    unsafe {
+                        (vtable.CreateCommittedResource1)(
+                            raw_device,
+                            &properties,
+                            D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                            &windows_desc,
+                            D3D12_RESOURCE_STATES(desc.initial_state as i32),
+                            clear_pointer,
+                            session_pointer,
+                            &ID3D12Resource::IID,
+                            &mut raw,
+                        )
+                    }
+                } else {
+                    unsafe {
+                        (vtable.CreateCommittedResource)(
+                            raw_device,
+                            &properties,
+                            D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                            &windows_desc,
+                            D3D12_RESOURCE_STATES(desc.initial_state as i32),
+                            clear_pointer,
+                            &ID3D12Resource::IID,
+                            &mut raw,
+                        )
+                    }
                 }
             }
             md::ResourcePlacement::Placed { heap, offset } => {
@@ -1218,16 +1306,33 @@ fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<Repla
                     )
                 }
             }
-            md::ResourcePlacement::Reserved => unsafe {
-                (vtable.CreateReservedResource)(
-                    raw_device,
-                    &windows_desc,
-                    D3D12_RESOURCE_STATES(desc.initial_state as i32),
-                    clear_pointer,
-                    &ID3D12Resource::IID,
-                    &mut raw,
-                )
-            },
+            md::ResourcePlacement::Reserved => {
+                if protected.is_some() {
+                    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device4_Vtbl) };
+                    unsafe {
+                        (vtable.CreateReservedResource1)(
+                            raw_device,
+                            &windows_desc,
+                            D3D12_RESOURCE_STATES(desc.initial_state as i32),
+                            clear_pointer,
+                            session_pointer,
+                            &ID3D12Resource::IID,
+                            &mut raw,
+                        )
+                    }
+                } else {
+                    unsafe {
+                        (vtable.CreateReservedResource)(
+                            raw_device,
+                            &windows_desc,
+                            D3D12_RESOURCE_STATES(desc.initial_state as i32),
+                            clear_pointer,
+                            &ID3D12Resource::IID,
+                            &mut raw,
+                        )
+                    }
+                }
+            }
         }
     };
     if result.0 < 0 || raw.is_null() {

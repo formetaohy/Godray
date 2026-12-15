@@ -698,6 +698,7 @@ pub enum Command {
         destination: ObjectId,
         source_layout: u32,
         destination_layout: u32,
+        resolve2: bool,
         mode: Option<ResolveImageMode>,
         regions: Vec<ImageResolve>,
     },
@@ -2426,6 +2427,7 @@ impl Command {
                 destination: get_object(reader)?,
                 source_layout: reader.u32()?,
                 destination_layout: reader.u32()?,
+                resolve2: reader.bool()?,
                 mode: match reader.bool()? {
                     true => Some(ResolveImageMode {
                         flags: reader.u32()?,

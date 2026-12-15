@@ -455,36 +455,16 @@ fn resolve_image_vk(
     mode: Option<lampas_model::vulkan::ResolveImageMode>,
     regions: &[vk::ImageResolve],
 ) {
-    emit_command(entry, |state, writer| {
-        writer.u8(tag::RESOLVE_IMAGE);
-        put_object(writer, source);
-        put_object(writer, destination);
-        writer.u32(source_layout);
-        writer.u32(destination_layout);
-        match mode {
-            Some(mode) => {
-                writer.bool(true);
-                writer.u32(mode.flags);
-                writer.u32(mode.resolve);
-                writer.u32(mode.stencil);
-            }
-            None => writer.bool(false),
-        }
-        writer
-            .count(regions.len())
-            .expect("lampas region count fits the capture format");
-        for region in regions {
-            put_image_resolve(writer, &image_resolve(region));
-        }
-        note_image_copy(
-            state,
-            source,
-            destination,
-            regions
-                .iter()
-                .map(|region| copy_destination_range(&region.dst_subresource)),
-        );
-    });
+    resolve_command(
+        entry,
+        source,
+        destination,
+        source_layout,
+        destination_layout,
+        false,
+        mode,
+        regions.iter().map(image_resolve).collect(),
+    );
 }
 
 fn resolve_image_two_vk(
@@ -496,12 +476,35 @@ fn resolve_image_two_vk(
     mode: Option<lampas_model::vulkan::ResolveImageMode>,
     regions: &[vk::ImageResolve2<'_>],
 ) {
+    resolve_command(
+        entry,
+        source,
+        destination,
+        source_layout,
+        destination_layout,
+        true,
+        mode,
+        regions.iter().map(image_resolve_two).collect(),
+    );
+}
+
+fn resolve_command(
+    entry: &crate::state::RecordingEntry,
+    source: ObjectId,
+    destination: ObjectId,
+    source_layout: u32,
+    destination_layout: u32,
+    resolve2: bool,
+    mode: Option<lampas_model::vulkan::ResolveImageMode>,
+    regions: Vec<ImageResolve>,
+) {
     emit_command(entry, |state, writer| {
         writer.u8(tag::RESOLVE_IMAGE);
         put_object(writer, source);
         put_object(writer, destination);
         writer.u32(source_layout);
         writer.u32(destination_layout);
+        writer.bool(resolve2);
         match mode {
             Some(mode) => {
                 writer.bool(true);
@@ -514,8 +517,8 @@ fn resolve_image_two_vk(
         writer
             .count(regions.len())
             .expect("lampas region count fits the capture format");
-        for region in regions {
-            put_image_resolve(writer, &image_resolve_two(region));
+        for region in &regions {
+            put_image_resolve(writer, region);
         }
         note_image_copy(
             state,
@@ -523,7 +526,13 @@ fn resolve_image_two_vk(
             destination,
             regions
                 .iter()
-                .map(|region| copy_destination_range(&region.dst_subresource)),
+                .map(|region| lampas_model::vulkan::SubresourceRange {
+                    aspect: region.destination_subresource.aspect,
+                    base_mip_level: region.destination_subresource.mip_level,
+                    level_count: 1,
+                    base_array_layer: region.destination_subresource.base_array_layer,
+                    layer_count: region.destination_subresource.layer_count,
+                }),
         );
     });
 }

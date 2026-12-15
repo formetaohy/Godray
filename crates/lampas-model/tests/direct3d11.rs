@@ -37,6 +37,7 @@ fn sample_commands() -> Vec<md::Command> {
         md::Command::SetShader {
             stage: md::ShaderStage::Vertex,
             shader: Some(id(6)),
+            class_instances: vec![Some(id(60)), None],
         },
         md::Command::SetConstantBuffers {
             stage: md::ShaderStage::Pixel,
@@ -621,6 +622,7 @@ fn direct3d11_records_round_trip_every_variant() {
             stage: md::ShaderStage::Pixel,
             bytecode: vec![4, 5, 6],
             stream_output: None,
+            class_linkage: None,
         },
     });
     round_trip(md::Record::Shader {
@@ -640,6 +642,7 @@ fn direct3d11_records_round_trip_every_variant() {
                 strides: vec![16],
                 rasterized_stream: 0xffff_ffff,
             }),
+            class_linkage: Some(id(50)),
         },
     });
     round_trip(md::Record::Shader {
@@ -648,6 +651,7 @@ fn direct3d11_records_round_trip_every_variant() {
             stage: md::ShaderStage::Hull,
             bytecode: vec![1, 2],
             stream_output: None,
+            class_linkage: None,
         },
     });
     round_trip(md::Record::Shader {
@@ -656,6 +660,7 @@ fn direct3d11_records_round_trip_every_variant() {
             stage: md::ShaderStage::Domain,
             bytecode: vec![3, 4],
             stream_output: None,
+            class_linkage: None,
         },
     });
     round_trip(md::Record::Query {
@@ -780,6 +785,7 @@ fn direct3d11_records_round_trip_every_variant() {
                 mip_levels: 1,
                 first_array_slice: 0,
                 array_size: 1,
+                plane_slice: 1,
                 ..Default::default()
             },
         },
@@ -790,6 +796,26 @@ fn direct3d11_records_round_trip_every_variant() {
             state,
         });
     }
+    round_trip(md::Record::ClassLinkage { id: id(50) });
+    round_trip(md::Record::ClassInstance {
+        id: id(51),
+        linkage: id(50),
+        desc: md::ClassInstanceDesc::Named {
+            name: "MyClass".to_owned(),
+            index: 2,
+        },
+    });
+    round_trip(md::Record::ClassInstance {
+        id: id(52),
+        linkage: id(50),
+        desc: md::ClassInstanceDesc::Created {
+            name: "MyType".to_owned(),
+            constant_buffer_offset: 1,
+            constant_vector_offset: 2,
+            texture_offset: 3,
+            sampler_offset: 4,
+        },
+    });
     round_trip(md::Record::Swapchain {
         id: id(20),
         swapchain: SwapchainDesc {
@@ -801,6 +827,23 @@ fn direct3d11_records_round_trip_every_variant() {
             sample_quality: 0,
             buffer_usage: 32,
             buffer_count: 2,
+            scaling: 0,
+            swap_effect: 0,
+            alpha_mode: 0,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::SwapchainResized {
+        id: id(20),
+        swapchain: SwapchainDesc {
+            width: 128,
+            height: 96,
+            format: 28,
+            stereo: false,
+            sample_count: 1,
+            sample_quality: 0,
+            buffer_usage: 32,
+            buffer_count: 3,
             scaling: 0,
             swap_effect: 0,
             alpha_mode: 0,
