@@ -21,7 +21,7 @@ struct ImageRestore {
 
 impl ImageRestore {
     fn layer_extent(&self, layer: &lampas_model::vulkan::ContentLayer) -> [u32; 2] {
-        let mip = lampas_image::mip_extent(self.extent, layer.mip_level);
+        let mip = self.pixel.level_extent(self.extent, layer.mip_level);
         [mip[0].max(1), mip[1].max(1)]
     }
 }

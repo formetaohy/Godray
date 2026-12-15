@@ -260,6 +260,7 @@ pub mod tag {
     pub const WRITE_BUFFER_MARKER2: u8 = 87;
     pub const UPDATE_PIPELINE_INDIRECT_BUFFER: u8 = 88;
     pub const BIND_PIPELINE_SHADER_GROUP: u8 = 89;
+    pub const CONVERT_COOPERATIVE_VECTOR_MATRIX: u8 = 90;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1009,6 +1010,25 @@ pub enum Command {
     ExecuteGeneratedCommands {
         info: GeneratedCommandsInfo,
     },
+    ConvertCooperativeVectorMatrix {
+        conversions: Vec<CooperativeVectorConversion>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CooperativeVectorConversion {
+    pub source: BufferSlice,
+    pub source_size: u64,
+    pub destination: BufferSlice,
+    pub destination_size: u64,
+    pub source_component_type: u32,
+    pub destination_component_type: u32,
+    pub num_rows: u32,
+    pub num_columns: u32,
+    pub source_layout: u32,
+    pub source_stride: u64,
+    pub destination_layout: u32,
+    pub destination_stride: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1571,6 +1591,43 @@ fn transform_feedback_counters(counters: &[TransformFeedbackCounter]) -> String 
         .join(", ")
 }
 
+pub fn put_cooperative_vector_conversion(
+    writer: &mut Writer,
+    conversion: &CooperativeVectorConversion,
+) {
+    put_buffer_slice(writer, &conversion.source);
+    writer.u64(conversion.source_size);
+    put_buffer_slice(writer, &conversion.destination);
+    writer.u64(conversion.destination_size);
+    writer.u32(conversion.source_component_type);
+    writer.u32(conversion.destination_component_type);
+    writer.u32(conversion.num_rows);
+    writer.u32(conversion.num_columns);
+    writer.u32(conversion.source_layout);
+    writer.u64(conversion.source_stride);
+    writer.u32(conversion.destination_layout);
+    writer.u64(conversion.destination_stride);
+}
+
+fn get_cooperative_vector_conversion(
+    reader: &mut Reader<'_>,
+) -> Result<CooperativeVectorConversion> {
+    Ok(CooperativeVectorConversion {
+        source: get_buffer_slice(reader)?,
+        source_size: reader.u64()?,
+        destination: get_buffer_slice(reader)?,
+        destination_size: reader.u64()?,
+        source_component_type: reader.u32()?,
+        destination_component_type: reader.u32()?,
+        num_rows: reader.u32()?,
+        num_columns: reader.u32()?,
+        source_layout: reader.u32()?,
+        source_stride: reader.u64()?,
+        destination_layout: reader.u32()?,
+        destination_stride: reader.u64()?,
+    })
+}
+
 pub fn put_buffer_slice(writer: &mut Writer, slice: &BufferSlice) {
     put_object(writer, slice.buffer);
     writer.u64(slice.offset);
@@ -1998,6 +2055,7 @@ impl DynamicState {
             | Self::FrontFace(_)
             | Self::PrimitiveTopology(_)
             | Self::PrimitiveRestartEnable(_)
+            | Self::PrimitiveRestartIndex(_)
             | Self::DepthTestEnable(_)
             | Self::DepthWriteEnable(_)
             | Self::DepthCompareOp(_)
@@ -2138,6 +2196,7 @@ impl Command {
             Self::CopyMemory { regions } => heap_vec(regions),
             Self::CopyMemoryImage { regions, .. } => heap_vec(regions),
             Self::UpdateMemory { data, .. } => heap_vec(data),
+            Self::ConvertCooperativeVectorMatrix { conversions } => heap_vec(conversions),
             Self::NextSubpass { .. }
             | Self::EndRenderPass
             | Self::EndRendering
@@ -2242,6 +2301,7 @@ impl Command {
                 | Self::CopyAccelerationStructureToMemory { .. }
                 | Self::CopyMemoryToAccelerationStructure { .. }
                 | Self::ExecuteGeneratedCommands { .. }
+                | Self::ConvertCooperativeVectorMatrix { .. }
                 | Self::UpdatePipelineIndirectBuffer { .. }
         )
     }
@@ -2803,6 +2863,9 @@ impl Command {
             },
             tag::EXECUTE_GENERATED_COMMANDS => Self::ExecuteGeneratedCommands {
                 info: GeneratedCommandsInfo::decode(reader)?,
+            },
+            tag::CONVERT_COOPERATIVE_VECTOR_MATRIX => Self::ConvertCooperativeVectorMatrix {
+                conversions: get_vec(reader, get_cooperative_vector_conversion)?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -3561,6 +3624,11 @@ impl std::fmt::Display for Command {
                     "BindShadingRateImage(view #{view}, layout {layout})"
                 )
             }
+            Self::ConvertCooperativeVectorMatrix { conversions } => write!(
+                formatter,
+                "ConvertCooperativeVectorMatrix({} conversions)",
+                conversions.len()
+            ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(
                     formatter,

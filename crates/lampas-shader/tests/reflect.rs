@@ -500,3 +500,22 @@ fn reflection_and_disassembly_accept_newer_spirv_instructions_and_enumerants() {
     assert!(text.contains("OpFunction"));
     assert!(text.contains("OpUnreachable"));
 }
+
+#[test]
+fn reflection_and_disassembly_accept_early_and_late_fragment_tests() {
+    let mut words = entry_module(4, "main", &[]);
+    words.extend(inst(Op::Capability, &[5453]));
+    words.extend(inst(Op::ExecutionMode, &[1, 5452]));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFunction, &[3, 2]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 3]));
+    words.extend(inst(Op::Label, &[4]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.entry_points.len(), 1);
+    assert_eq!(reflection.entry_points[0].stage, ShaderStage::Fragment);
+    let text = Disassembly::parse(&words).unwrap().text();
+    assert!(text.contains("OpEntryPoint"));
+    assert!(text.contains("Fragment"));
+}

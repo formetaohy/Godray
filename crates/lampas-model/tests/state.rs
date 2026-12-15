@@ -57,6 +57,7 @@ fn dynamic_states_round_trip_and_reject_invalid_values() {
                 ShadingRatePalette { entries: vec![] },
             ],
         },
+        DynamicState::PrimitiveRestartIndex(0x1234),
         DynamicState::DepthTestEnable(true),
         DynamicState::DepthBias {
             constant: 0.5,

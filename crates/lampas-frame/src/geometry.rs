@@ -394,6 +394,10 @@ impl Plan {
                         return Err(Error::UnsupportedIndexType { event, kind });
                     }
                 };
+                let restart = match state.dynamic(DynamicKind::PrimitiveRestartIndex) {
+                    Some(DynamicState::PrimitiveRestartIndex(value)) => *value,
+                    _ => restart,
+                };
                 note(binding.buffer)?;
                 Some(IndexPlan {
                     buffer: binding.buffer,

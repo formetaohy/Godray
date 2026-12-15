@@ -1522,6 +1522,80 @@ pub unsafe extern "system" fn bind_vertex_buffers3(
     );
 }
 
+pub unsafe extern "system" fn convert_cooperative_vector_matrix(
+    command_buffer: vk::CommandBuffer,
+    info_count: u32,
+    infos: *const crate::address::ConvertCooperativeVectorMatrixInfo,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_convert_cooperative_vector_matrix,
+                "vkCmdConvertCooperativeVectorMatrixEXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info_count, infos) };
+            if !state::tables().capturing() || info_count == 0 || infos.is_null() {
+                return;
+            }
+            let infos = unsafe { std::slice::from_raw_parts(infos, info_count as usize) };
+            let mut conversions = Vec::with_capacity(infos.len());
+            for info in infos {
+                if info.s_type
+                    != crate::address::STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO
+                {
+                    state::blocker_now(format!(
+                        "vkCmdConvertCooperativeVectorMatrixEXT carried structure type {} instead of VkConvertCooperativeVectorMatrixInfoEXT, so the command cannot be replayed",
+                        info.s_type
+                    ));
+                    return;
+                }
+                let Some(source) = crate::emit::transfer::resolve_slice(
+                    info.src_data,
+                    "vkCmdConvertCooperativeVectorMatrixEXT",
+                ) else {
+                    return;
+                };
+                let Some(destination) = crate::emit::transfer::resolve_slice(
+                    info.dst_data,
+                    "vkCmdConvertCooperativeVectorMatrixEXT",
+                ) else {
+                    return;
+                };
+                if source.buffer.is_none() || destination.buffer.is_none() {
+                    return;
+                }
+                if info.p_dst_size.is_null() {
+                    state::blocker_now(
+                        "vkCmdConvertCooperativeVectorMatrixEXT carried a null destination size pointer, so the conversion cannot be replayed"
+                            .to_owned(),
+                    );
+                    return;
+                }
+                let destination_size = unsafe { *info.p_dst_size } as u64;
+                conversions.push(lampas_model::vulkan::CooperativeVectorConversion {
+                    source,
+                    source_size: info.src_size as u64,
+                    destination,
+                    destination_size,
+                    source_component_type: info.src_component_type as u32,
+                    destination_component_type: info.dst_component_type as u32,
+                    num_rows: info.num_rows,
+                    num_columns: info.num_columns,
+                    source_layout: info.src_layout as u32,
+                    source_stride: info.src_stride as u64,
+                    destination_layout: info.dst_layout as u32,
+                    destination_stride: info.dst_stride as u64,
+                });
+            }
+            crate::emit::cooperative::convert_cooperative_vector_matrix(entry, conversions);
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn push_constants(
     command_buffer: vk::CommandBuffer,
     layout: vk::PipelineLayout,
@@ -2897,6 +2971,26 @@ pub unsafe extern "system" fn set_primitive_restart_enable(
             };
             unsafe { set(command_buffer, enable) };
             crate::emit::dynamic::set_primitive_restart_enable(entry, enable);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_primitive_restart_index(
+    command_buffer: vk::CommandBuffer,
+    primitive_restart_index: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) = state::next_function(
+                next.cmd_set_primitive_restart_index,
+                "vkCmdSetPrimitiveRestartIndexEXT",
+            ) else {
+                return;
+            };
+            unsafe { set(command_buffer, primitive_restart_index) };
+            crate::emit::dynamic::set_primitive_restart_index(entry, primitive_restart_index);
         },
         || {},
     );

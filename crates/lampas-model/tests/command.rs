@@ -190,6 +190,9 @@ fn commands_classify_actions_and_expose_sbt_regions() {
         Command::CopyMemory {
             regions: Vec::new(),
         },
+        Command::ConvertCooperativeVectorMatrix {
+            conversions: Vec::new(),
+        },
     ];
     assert!(actions.iter().all(Command::is_action));
     let states = [
@@ -892,4 +895,45 @@ fn resolve_image_preserves_command_variant_and_mode() {
         }
     }
     reader.finish().unwrap();
+}
+
+#[test]
+fn cooperative_vector_conversion_commands_round_trip_all_fields() {
+    let conversion = lampas_model::vulkan::CooperativeVectorConversion {
+        source: BufferSlice {
+            buffer: ObjectId::from_raw(3),
+            offset: 64,
+        },
+        source_size: 4096,
+        destination: BufferSlice {
+            buffer: ObjectId::from_raw(4),
+            offset: 128,
+        },
+        destination_size: 8192,
+        source_component_type: 0,
+        destination_component_type: 1_000_491_002,
+        num_rows: 16,
+        num_columns: 32,
+        source_layout: 0,
+        source_stride: 64,
+        destination_layout: 2,
+        destination_stride: 0,
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::CONVERT_COOPERATIVE_VECTOR_MATRIX);
+    writer.count(1).unwrap();
+    lampas_model::vulkan::command::put_cooperative_vector_conversion(&mut writer, &conversion);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::ConvertCooperativeVectorMatrix { conversions } = &command else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(conversions, &vec![conversion]);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "ConvertCooperativeVectorMatrix(1 conversions)"
+    );
 }

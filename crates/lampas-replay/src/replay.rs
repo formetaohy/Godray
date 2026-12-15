@@ -2568,6 +2568,57 @@ impl Replayer {
                     )
                 };
             }
+            Command::ConvertCooperativeVectorMatrix { conversions } => {
+                let Some(call) = self.realm().optional.cmd_convert_cooperative_vector_matrix else {
+                    return Err(Error::MissingExtension(
+                        "VK_EXT_cooperative_vector or VK_NV_cooperative_vector",
+                    ));
+                };
+                let mut dst_sizes = Vec::with_capacity(conversions.len());
+                for conversion in conversions {
+                    let dst_size = usize::try_from(conversion.destination_size)
+                        .map_err(|_| Error::UnsupportedCapture(
+                            "a cooperative vector conversion destination size exceeds this host's address space".to_owned(),
+                        ))?;
+                    dst_sizes.push(dst_size);
+                }
+                let mut built = Vec::with_capacity(conversions.len());
+                for (conversion, dst_size) in conversions.iter().zip(dst_sizes.iter_mut()) {
+                    let source = self.scene.buffer_address(conversion.source.buffer)?
+                        + conversion.source.offset;
+                    let destination = self.scene.buffer_address(conversion.destination.buffer)?
+                        + conversion.destination.offset;
+                    let src_size = usize::try_from(conversion.source_size)
+                        .map_err(|_| Error::UnsupportedCapture(
+                            "a cooperative vector conversion source size exceeds this host's address space".to_owned(),
+                        ))?;
+                    built.push(crate::address::ConvertCooperativeVectorMatrixInfo {
+                        s_type: crate::address::STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO,
+                        p_next: std::ptr::null(),
+                        src_size,
+                        src_data: source,
+                        p_dst_size: dst_size,
+                        dst_data: destination,
+                        src_component_type: conversion.source_component_type as i32,
+                        dst_component_type: conversion.destination_component_type as i32,
+                        num_rows: conversion.num_rows,
+                        num_columns: conversion.num_columns,
+                        src_layout: conversion.source_layout as i32,
+                        src_stride: usize::try_from(conversion.source_stride).map_err(|_| {
+                            Error::UnsupportedCapture(
+                                "a cooperative vector conversion source stride exceeds this host's address space".to_owned(),
+                            )
+                        })?,
+                        dst_layout: conversion.destination_layout as i32,
+                        dst_stride: usize::try_from(conversion.destination_stride).map_err(|_| {
+                            Error::UnsupportedCapture(
+                                "a cooperative vector conversion destination stride exceeds this host's address space".to_owned(),
+                            )
+                        })?,
+                    });
+                }
+                unsafe { call(buffer, built.len() as u32, built.as_ptr()) };
+            }
             Command::CopyMemory { regions } => {
                 let Some(call) = self.realm().optional.cmd_copy_memory else {
                     return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
@@ -4643,6 +4694,12 @@ impl Replayer {
                 ),
                 DynamicState::PrimitiveRestartEnable(value) => {
                     device.cmd_set_primitive_restart_enable(buffer, value)
+                }
+                DynamicState::PrimitiveRestartIndex(value) => {
+                    let Some(set) = self.realm().optional.set_primitive_restart_index else {
+                        return Err(Error::MissingExtension("VK_EXT_primitive_restart_index"));
+                    };
+                    set(buffer, value);
                 }
                 DynamicState::DepthTestEnable(value) => {
                     device.cmd_set_depth_test_enable(buffer, value)
@@ -7479,7 +7536,7 @@ impl Replayer {
             let layout = format
                 .aspect_layout(probe.aspect)
                 .ok_or(Error::UnreadablePixel(probe.image))?;
-            let extent = lampas_image::mip_extent(image.extent, probe.mip_level);
+            let extent = format.level_extent(image.extent, probe.mip_level);
             let window = layout
                 .texel_window(probe.aspect, extent, probe.x, probe.y)
                 .ok_or(Error::UnreadablePixel(probe.image))?;
@@ -7923,7 +7980,7 @@ impl Replayer {
             readback.device.free_memory(buffer.memory, None);
         }
         let first = layers.first().ok_or(Error::MissingContent(image))?;
-        let mip = lampas_image::mip_extent(*extent, first.mip_level);
+        let mip = format.level_extent(*extent, first.mip_level);
         Ok(Readback {
             image,
             width: mip[0],
@@ -8161,7 +8218,7 @@ impl Replayer {
                         &mut buffer_info,
                     );
                     device.update_descriptor_sets(&writes, &[]);
-                    let mip = lampas_image::mip_extent(*extent, layer.mip_level);
+                    let mip = format.level_extent(*extent, layer.mip_level);
                     extractor
                         .record(
                             device,

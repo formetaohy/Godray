@@ -65,6 +65,7 @@ fn state_name(state: DynamicState) -> (&'static str, String) {
             names::primitive_topology(value).unwrap_or("?").to_owned(),
         ),
         DynamicState::PrimitiveRestartEnable(value) => ("restart", flag(value).to_string()),
+        DynamicState::PrimitiveRestartIndex(value) => ("restartIndex", value.to_string()),
         DynamicState::DepthTestEnable(value) => ("depthTest", flag(value).to_string()),
         DynamicState::DepthWriteEnable(value) => ("depthWrite", flag(value).to_string()),
         DynamicState::DepthCompareOp(value) => (

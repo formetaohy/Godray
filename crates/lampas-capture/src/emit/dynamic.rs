@@ -51,6 +51,12 @@ pub fn set_primitive_restart_enable(entry: &crate::state::RecordingEntry, enable
     });
 }
 
+pub fn set_primitive_restart_index(entry: &crate::state::RecordingEntry, index: u32) {
+    emit_scalar(entry, DynamicKind::PrimitiveRestartIndex, |writer| {
+        writer.u32(index);
+    });
+}
+
 pub fn set_depth_test_enable(entry: &crate::state::RecordingEntry, enable: vk::Bool32) {
     emit_scalar(entry, DynamicKind::DepthTestEnable, |writer| {
         writer.bool(enable != 0);

@@ -93,16 +93,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_convert_cooperative_vector_matrix_nv,
-    "vkCmdConvertCooperativeVectorMatrixNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        info_count: u32,
-        p_infos: *const c_void
-    ]
-);
-forwarded_command!(
     cmd_copy_memory_indirect_khr,
     "vkCmdCopyMemoryIndirectKHR",
     (),
@@ -429,9 +419,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
             entry(cmd_build_partitioned_acceleration_structures_nv as *const ())
         }
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
-        "vkCmdConvertCooperativeVectorMatrixNV" => {
-            entry(cmd_convert_cooperative_vector_matrix_nv as *const ())
-        }
         "vkCmdCopyMemoryIndirectKHR" => entry(cmd_copy_memory_indirect_khr as *const ()),
         "vkCmdCopyMemoryIndirectNV" => entry(cmd_copy_memory_indirect_nv as *const ()),
         "vkCmdCopyMemoryToImageIndirectKHR" => {

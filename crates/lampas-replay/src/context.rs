@@ -33,6 +33,7 @@ pub struct OptionalCommands {
     pub set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
     pub set_color_blend_equation: Option<FnCmdSetColorBlendEquation>,
     pub set_logic_op_enable: Option<FnCmdSetBool>,
+    pub set_primitive_restart_index: Option<FnCmdSetUint>,
     pub set_patch_control_points: Option<FnCmdSetUint>,
     pub set_tessellation_domain_origin: Option<FnCmdSetTessellationDomainOrigin>,
     pub set_depth_clip_enable: Option<FnCmdSetBool>,
@@ -96,6 +97,8 @@ pub struct OptionalCommands {
     pub cmd_copy_memory: Option<crate::address::FnCmdCopyMemory>,
     pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
+    pub cmd_convert_cooperative_vector_matrix:
+        Option<crate::address::FnCmdConvertCooperativeVectorMatrix>,
     pub cmd_write_marker_to_memory: Option<crate::address::FnCmdWriteMarkerToMemoryAmd>,
     pub cmd_resolve_image2: Option<FnCmdResolveImage2>,
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,

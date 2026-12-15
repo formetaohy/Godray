@@ -801,6 +801,33 @@ impl PixelFormat {
         self.plane_count().is_some()
     }
 
+    pub fn ycbcr_level_divisor(self) -> Option<[u32; 2]> {
+        match *self.kind() {
+            FormatKind::Planar(format) => Some([
+                u32::from(format.subsample_width.max(1)),
+                u32::from(format.subsample_height.max(1)),
+            ]),
+            FormatKind::Block(format)
+                if matches!(
+                    format.codec,
+                    Some(BlockCodec::Grid(GridCodec::Deinterleave422 { .. }))
+                ) =>
+            {
+                Some([format.block.width.max(1), format.block.height.max(1)])
+            }
+            _ => None,
+        }
+    }
+
+    pub fn level_extent(self, extent: [u32; 3], mip_level: u32) -> [u32; 3] {
+        match self.ycbcr_level_divisor() {
+            Some([width_divisor, height_divisor]) => {
+                crate::pixel::ycbcr_mip_extent(extent, mip_level, width_divisor, height_divisor)
+            }
+            None => crate::pixel::mip_extent(extent, mip_level),
+        }
+    }
+
     pub fn plane_count(self) -> Option<u32> {
         match *self.kind() {
             FormatKind::Planar(format) => Some(u32::from(format.plane_count)),

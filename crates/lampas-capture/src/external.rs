@@ -4,6 +4,16 @@ use lampas_core::ObjectKind;
 use crate::capability::{self, ExternalSync};
 use crate::state;
 
+fn unmodeled_handle_type(handle_type: u32, function: &str) -> bool {
+    if lampas_model::vulkan::SemaphoreExternal::handle_kind(handle_type).is_some() {
+        return false;
+    }
+    state::blocker_now(format!(
+        "{function} used external semaphore handle type {handle_type:#x}, whose handle lineage lampas cannot tell apart from other external semaphore backends, so the capture is marked unsupported"
+    ));
+    true
+}
+
 fn note(effect: ExternalSync, kind: ObjectKind, handle: usize, function: &str) {
     if !state::tables().capturing() || handle == 0 {
         return;
@@ -39,16 +49,23 @@ pub unsafe extern "system" fn get_semaphore_win32_handle(
             false
         } else {
             let handle = unsafe { *handle } as usize;
-            let recorded = state::note_semaphore_export(0, handle, id);
-            if recorded {
-                state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
-                    exported: state::resolve_semaphore_alias(id),
-                    imported: None,
-                    handle_kind: 0,
-                    handle: handle as u64,
-                });
+            let handle_type = unsafe { (*info).handle_type.as_raw() };
+            if unmodeled_handle_type(handle_type, "vkGetSemaphoreWin32HandleKHR") {
+                false
+            } else {
+                let kind = lampas_model::vulkan::SemaphoreExternal::handle_kind(handle_type)
+                    .expect("checked handle type");
+                let recorded = state::note_semaphore_export(kind, handle, id);
+                if recorded {
+                    state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                        exported: state::resolve_semaphore_alias(id),
+                        imported: None,
+                        handle_kind: kind,
+                        handle: handle as u64,
+                    });
+                }
+                recorded
             }
-            recorded
         };
         if !exported {
             note(
@@ -82,16 +99,25 @@ pub unsafe extern "system" fn get_semaphore_fd(
         } else {
             let value = unsafe { *fd };
             let handle = value as usize;
-            let recorded = value >= 0 && state::note_semaphore_export(1, handle, id);
-            if recorded {
-                state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
-                    exported: state::resolve_semaphore_alias(id),
-                    imported: None,
-                    handle_kind: 1,
-                    handle: handle as u64,
-                });
+            let handle_type = unsafe { (*info).handle_type.as_raw() };
+            if unmodeled_handle_type(handle_type, "vkGetSemaphoreFdKHR") {
+                false
+            } else if value >= 0 {
+                let kind = lampas_model::vulkan::SemaphoreExternal::handle_kind(handle_type)
+                    .expect("checked handle type");
+                let recorded = state::note_semaphore_export(kind, handle, id);
+                if recorded {
+                    state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                        exported: state::resolve_semaphore_alias(id),
+                        imported: None,
+                        handle_kind: kind,
+                        handle: handle as u64,
+                    });
+                }
+                recorded
+            } else {
+                false
             }
-            recorded
         };
         if !exported {
             note(
@@ -123,14 +149,25 @@ pub unsafe extern "system" fn import_semaphore_win32_handle(
         let semaphore = unsafe { (*info).semaphore };
         let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
         let handle = unsafe { (*info).handle } as usize;
-        if state::note_semaphore_import(0, handle, id) {
-            state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
-                exported: state::resolve_semaphore_alias(id),
-                imported: Some(id),
-                handle_kind: 0,
-                handle: handle as u64,
-            });
+        let handle_type = unsafe { (*info).handle_type.as_raw() };
+        let paired = if unmodeled_handle_type(handle_type, "vkImportSemaphoreWin32HandleKHR") {
+            false
         } else {
+            let kind = lampas_model::vulkan::SemaphoreExternal::handle_kind(handle_type)
+                .expect("checked handle type");
+            if state::note_semaphore_import(kind, handle, id) {
+                state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                    exported: state::resolve_semaphore_alias(id),
+                    imported: Some(id),
+                    handle_kind: kind,
+                    handle: handle as u64,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if !paired {
             note(
                 ExternalSync::Import,
                 ObjectKind::Semaphore,
@@ -158,14 +195,27 @@ pub unsafe extern "system" fn import_semaphore_fd(
         let semaphore = unsafe { (*info).semaphore };
         let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
         let fd = unsafe { (*info).fd };
-        if fd >= 0 && state::note_semaphore_import(1, fd as usize, id) {
-            state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
-                exported: state::resolve_semaphore_alias(id),
-                imported: Some(id),
-                handle_kind: 1,
-                handle: fd as u64,
-            });
+        let handle_type = unsafe { (*info).handle_type.as_raw() };
+        let paired = if unmodeled_handle_type(handle_type, "vkImportSemaphoreFdKHR") {
+            false
+        } else if fd >= 0 {
+            let kind = lampas_model::vulkan::SemaphoreExternal::handle_kind(handle_type)
+                .expect("checked handle type");
+            if state::note_semaphore_import(kind, fd as usize, id) {
+                state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                    exported: state::resolve_semaphore_alias(id),
+                    imported: Some(id),
+                    handle_kind: kind,
+                    handle: fd as u64,
+                });
+                true
+            } else {
+                false
+            }
         } else {
+            false
+        };
+        if !paired {
             note(
                 ExternalSync::Import,
                 ObjectKind::Semaphore,
@@ -273,4 +323,39 @@ pub unsafe extern "system" fn import_fence_fd(
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use lampas_model::vulkan::SemaphoreExternal;
+
+    #[test]
+    fn external_semaphore_handle_types_keep_distinct_lineages() {
+        assert_eq!(
+            SemaphoreExternal::handle_kind(1),
+            Some(SemaphoreExternal::HANDLE_OPAQUE_FD)
+        );
+        assert_eq!(
+            SemaphoreExternal::handle_kind(2),
+            Some(SemaphoreExternal::HANDLE_WIN32)
+        );
+        assert_eq!(
+            SemaphoreExternal::handle_kind(4),
+            Some(SemaphoreExternal::HANDLE_WIN32_KMT)
+        );
+        assert_eq!(
+            SemaphoreExternal::handle_kind(8),
+            Some(SemaphoreExternal::HANDLE_D3D12_FENCE)
+        );
+        assert_eq!(
+            SemaphoreExternal::handle_kind(16),
+            Some(SemaphoreExternal::HANDLE_SYNC_FD)
+        );
+        assert_eq!(
+            SemaphoreExternal::handle_kind(256),
+            Some(SemaphoreExternal::HANDLE_DRM_SYNCOBJ)
+        );
+        assert_eq!(SemaphoreExternal::handle_kind(32), None);
+        assert_eq!(SemaphoreExternal::handle_kind(128), None);
+    }
 }

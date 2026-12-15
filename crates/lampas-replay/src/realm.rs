@@ -840,6 +840,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_color_blend_enable: None,
         set_color_blend_equation: None,
         set_logic_op_enable: None,
+        set_primitive_restart_index: None,
         set_patch_control_points: None,
         set_tessellation_domain_origin: None,
         set_depth_clip_enable: None,
@@ -904,6 +905,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_copy_memory: None,
         cmd_copy_memory_to_image: None,
         cmd_copy_image_to_memory: None,
+        cmd_convert_cooperative_vector_matrix: None,
         cmd_write_marker_to_memory: None,
         cmd_resolve_image2: None,
         cmd_bind_resource_heap: None,
@@ -949,6 +951,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(set_color_blend_enable, c"vkCmdSetColorBlendEnableEXT");
     extended!(set_color_blend_equation, c"vkCmdSetColorBlendEquationEXT");
     extended!(set_logic_op_enable, c"vkCmdSetLogicOpEnableEXT");
+    extended!(
+        set_primitive_restart_index,
+        c"vkCmdSetPrimitiveRestartIndexEXT"
+    );
     extended!(set_patch_control_points, c"vkCmdSetPatchControlPointsEXT");
     extended!(
         set_tessellation_domain_origin,
@@ -1073,6 +1079,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_copy_memory, c"vkCmdCopyMemoryKHR");
     extended!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR");
     extended!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR");
+    optional.cmd_convert_cooperative_vector_matrix =
+        command_pointer(instance, handle, c"vkCmdConvertCooperativeVectorMatrixEXT")
+            .or_else(|| command_pointer(instance, handle, c"vkCmdConvertCooperativeVectorMatrixNV"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
     extended!(cmd_write_marker_to_memory, c"vkCmdWriteMarkerToMemoryAMD");
     extended!(cmd_resolve_image2, c"vkCmdResolveImage2");
     extended!(cmd_bind_resource_heap, c"vkCmdBindResourceHeapEXT");

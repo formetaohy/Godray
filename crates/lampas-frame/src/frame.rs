@@ -3013,7 +3013,10 @@ impl<'a> Walker<'a> {
                     offset: *offset,
                     index_type: *index_type,
                     size: *size,
-                })
+                });
+                self.state
+                    .dynamic
+                    .retain(|state| state.kind() != DynamicKind::PrimitiveRestartIndex);
             }
             Command::BindTransformFeedbackBuffers {
                 first_binding,
@@ -4655,6 +4658,46 @@ impl<'a> Walker<'a> {
             }
             Command::SetDeviceMask { mask } => {
                 self.push_leaf(EventKind::Label, format!("SetDeviceMask({mask:#x})"));
+            }
+            Command::ConvertCooperativeVectorMatrix { conversions } => {
+                let label = format!(
+                    "ConvertCooperativeVectorMatrix({} conversions)",
+                    conversions.len()
+                );
+                let mut edges = Vec::new();
+                let mut flows = Vec::new();
+                for conversion in conversions {
+                    let source = conversion.source.buffer;
+                    let source_span = buffer_span(
+                        self.capture,
+                        source,
+                        conversion.source.offset,
+                        Some(conversion.source_size),
+                    )?;
+                    let destination = conversion.destination.buffer;
+                    let destination_span = buffer_span(
+                        self.capture,
+                        destination,
+                        conversion.destination.offset,
+                        Some(conversion.destination_size),
+                    )?;
+                    edges.push(
+                        ResourceEdge::read_span(source, source_span)
+                            .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(destination, destination_span)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                    flows.push(DataFlow::mixing(
+                        source,
+                        source_span,
+                        destination,
+                        destination_span,
+                    ));
+                }
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
             }
             Command::CopyMemory { regions } => {
                 let label = format!("CopyMemory({} regions)", regions.len());

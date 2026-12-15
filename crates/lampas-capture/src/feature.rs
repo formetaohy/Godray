@@ -171,6 +171,36 @@ mod tests {
             feature_size(VULKAN_1_4),
             Some(("PHYSICAL_DEVICE_VULKAN_1_4_FEATURES", 84))
         );
+        assert_eq!(
+            feature_size(1_000_491_000),
+            Some(("PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV", 8))
+        );
+        assert_eq!(
+            feature_size(1_000_699_000),
+            Some(("PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT", 12))
+        );
+        assert_eq!(
+            feature_size(1_000_677_000),
+            Some((
+                "PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_DRM_SYNCOBJ_FEATURES_EXT",
+                4
+            ))
+        );
+        assert_eq!(
+            feature_size(1_000_678_000),
+            Some(("PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT", 4))
+        );
+        assert_eq!(
+            feature_size(1_000_705_000),
+            Some((
+                "PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT",
+                4
+            ))
+        );
+        assert_eq!(
+            feature_size(1_000_714_000),
+            Some(("PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV", 4))
+        );
         let mut types: Vec<i32> = FEATURE_STRUCTS.iter().map(|row| row.0).collect();
         types.sort_unstable();
         types.dedup();

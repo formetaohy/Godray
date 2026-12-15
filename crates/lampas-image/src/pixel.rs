@@ -101,6 +101,7 @@ pub struct AspectLayout {
     pub element_depth: u32,
     pub grid_minimum: u32,
     pub plane: Option<PlaneLayout>,
+    pub ycbcr_level_divisor: Option<[u32; 2]>,
 }
 
 impl SubresourceGeometry {
@@ -157,6 +158,7 @@ impl AspectLayout {
                 element_depth: 1,
                 grid_minimum: 0,
                 plane: Some(plane),
+                ycbcr_level_divisor: format.ycbcr_level_divisor(),
             });
         }
         let element_bytes = format.element_bytes(aspect)?;
@@ -170,6 +172,7 @@ impl AspectLayout {
             element_depth: block.depth,
             grid_minimum: if compressed && surface { 2 } else { 0 },
             plane: None,
+            ycbcr_level_divisor: format.ycbcr_level_divisor(),
         })
     }
 
@@ -185,10 +188,23 @@ impl AspectLayout {
         ]
     }
 
+    pub fn pixel_level_extent(self, pixel_extent: [u32; 3], mip_level: u32) -> [u32; 3] {
+        match self.ycbcr_level_divisor {
+            Some([width_divisor, height_divisor]) => {
+                ycbcr_mip_extent(pixel_extent, mip_level, width_divisor, height_divisor)
+            }
+            None => mip_extent(pixel_extent, mip_level),
+        }
+    }
+
+    pub fn level_extent(self, pixel_extent: [u32; 3], mip_level: u32) -> [u32; 3] {
+        self.extent(self.pixel_level_extent(pixel_extent, mip_level))
+    }
+
     pub fn size_of_extent(self, pixel_extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
         let mut level_bytes: u64 = 0;
         for mip in 0..mip_levels {
-            let extent = self.extent(mip_extent(pixel_extent, mip));
+            let extent = self.level_extent(pixel_extent, mip);
             level_bytes = level_bytes.saturating_add(
                 u64::from(extent[0])
                     .saturating_mul(u64::from(extent[1]))
@@ -257,7 +273,7 @@ impl AspectLayout {
     }
 
     pub fn geometry(self, pixel_extent: [u32; 3], mip_level: u32) -> SubresourceGeometry {
-        let extent = mip_extent(pixel_extent, mip_level);
+        let extent = self.pixel_level_extent(pixel_extent, mip_level);
         let element = self.extent(extent);
         let copy = if self.plane.is_some() {
             element
@@ -507,6 +523,29 @@ pub fn mip_extent(extent: [u32; 3], mip: u32) -> [u32; 3] {
     [
         mip_extent_dimension(extent[0], mip),
         mip_extent_dimension(extent[1], mip),
+        mip_extent_dimension(extent[2], mip),
+    ]
+}
+
+fn ycbcr_mip_extent_dimension(value: u32, mip: u32, divisor: u32) -> u32 {
+    let divisor = divisor.max(1);
+    let mut value = value;
+    for _ in 0..mip {
+        let half = value / 2;
+        value = (half / divisor * divisor).max(divisor);
+    }
+    value.max(1)
+}
+
+pub(crate) fn ycbcr_mip_extent(
+    extent: [u32; 3],
+    mip: u32,
+    width_divisor: u32,
+    height_divisor: u32,
+) -> [u32; 3] {
+    [
+        ycbcr_mip_extent_dimension(extent[0], mip, width_divisor),
+        ycbcr_mip_extent_dimension(extent[1], mip, height_divisor),
         mip_extent_dimension(extent[2], mip),
     ]
 }

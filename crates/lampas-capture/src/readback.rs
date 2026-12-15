@@ -2624,8 +2624,9 @@ impl Snapshot {
                         REMAINING_ARRAY_LAYERS,
                     );
                     for mip_level in layout.range.base_mip_level..mip_end {
-                        let extent = mip_extent(request.extent, mip_level);
                         let size = if request.samples > 1 {
+                            let extent =
+                                request.layout.pixel_level_extent(request.extent, mip_level);
                             match lampas_multisample::SamplePacking::of(
                                 request.format,
                                 request.aspect,
@@ -2634,7 +2635,7 @@ impl Snapshot {
                                 None => request.layout.size_of_extent(extent, 1, 1),
                             }
                         } else {
-                            request.layout.size_of_extent(extent, 1, 1)
+                            request.layout.geometry(request.extent, mip_level).bytes()
                         };
                         for array_layer in layout.range.base_array_layer..layer_end {
                             for sample in 0..samples {
@@ -3094,7 +3095,9 @@ impl Snapshot {
                 continue;
             };
             let view_format = vk::Format::from_raw(view_format as i32);
-            let extent = mip_extent(request.extent, placement.mip_level);
+            let extent = request
+                .layout
+                .pixel_level_extent(request.extent, placement.mip_level);
             let view = unsafe {
                 device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -3752,10 +3755,11 @@ fn read_host_placement(
         placement.array_layer,
     )?;
     let layout = request.layout;
-    let extent = mip_extent(request.extent, placement.mip_level);
-    let pitch = u64::from(layout.row_bytes(extent));
-    let rows = u64::from(layout.element_rows(extent));
-    let slices = u64::from(extent[2]);
+    let level = layout.pixel_level_extent(request.extent, placement.mip_level);
+    let element = layout.extent(level);
+    let pitch = u64::from(element[0].saturating_mul(layout.element_bytes));
+    let rows = u64::from(element[1]);
+    let slices = u64::from(element[2]);
     let mut data = Vec::with_capacity(usize::try_from(pitch * rows * slices).ok()?);
     for slice in 0..slices {
         for row in 0..rows {
@@ -4175,10 +4179,6 @@ fn group_images<'a>(
         group.host.sort_by_key(layout_key);
     }
     groups
-}
-
-pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
-    lampas_image::mip_extent(extent, mip_level)
 }
 
 fn resolve_count(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {

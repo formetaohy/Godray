@@ -1603,6 +1603,8 @@ pub struct DeviceNext {
     pub cmd_copy_memory: Option<crate::address::FnCmdCopyMemory>,
     pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
+    pub cmd_convert_cooperative_vector_matrix:
+        Option<crate::address::FnCmdConvertCooperativeVectorMatrix>,
     pub cmd_copy_query_pool_results_to_memory:
         Option<crate::address::FnCmdCopyQueryPoolResultsToMemory>,
     pub cmd_dispatch_indirect2: Option<crate::address::FnCmdDispatchIndirect2>,
@@ -1690,6 +1692,7 @@ pub struct DeviceNext {
     pub cmd_set_front_face: Option<FnCmdSetFrontFace>,
     pub cmd_set_primitive_topology: Option<FnCmdSetPrimitiveTopology>,
     pub cmd_set_primitive_restart_enable: Option<FnCmdSetBool>,
+    pub cmd_set_primitive_restart_index: Option<FnCmdSetUint>,
     pub cmd_set_depth_test_enable: Option<FnCmdSetBool>,
     pub cmd_set_depth_write_enable: Option<FnCmdSetBool>,
     pub cmd_set_depth_compare_op: Option<FnCmdSetDepthCompareOp>,
@@ -2028,6 +2031,10 @@ impl DeviceNext {
                 cmd_copy_memory: load_optional!(c"vkCmdCopyMemoryKHR"),
                 cmd_copy_memory_to_image: load_optional!(c"vkCmdCopyMemoryToImageKHR"),
                 cmd_copy_image_to_memory: load_optional!(c"vkCmdCopyImageToMemoryKHR"),
+                cmd_convert_cooperative_vector_matrix: load_alias!(
+                    c"vkCmdConvertCooperativeVectorMatrixEXT",
+                    c"vkCmdConvertCooperativeVectorMatrixNV"
+                ),
                 cmd_copy_query_pool_results_to_memory: load_optional!(
                     c"vkCmdCopyQueryPoolResultsToMemoryKHR"
                 ),
@@ -2160,6 +2167,9 @@ impl DeviceNext {
                 cmd_set_primitive_restart_enable: load_alias!(
                     c"vkCmdSetPrimitiveRestartEnable",
                     c"vkCmdSetPrimitiveRestartEnableEXT"
+                ),
+                cmd_set_primitive_restart_index: load_optional!(
+                    c"vkCmdSetPrimitiveRestartIndexEXT"
                 ),
                 cmd_set_depth_test_enable: load_alias!(
                     c"vkCmdSetDepthTestEnable",

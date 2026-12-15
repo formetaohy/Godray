@@ -4,6 +4,52 @@ use lampas_image::{
 };
 
 #[test]
+fn ycbcr_image_mipmaps_align_largest_plane_levels_to_subsampling() {
+    let format = PixelFormat::G8B8R82Plane420Unorm;
+    let expected = [
+        [1920, 1080, 1],
+        [960, 540, 1],
+        [480, 270, 1],
+        [240, 134, 1],
+        [120, 66, 1],
+        [60, 32, 1],
+        [30, 16, 1],
+        [14, 8, 1],
+        [6, 4, 1],
+        [2, 2, 1],
+        [2, 2, 1],
+    ];
+    for (mip, extent) in expected.into_iter().enumerate() {
+        assert_eq!(format.level_extent([1920, 1080, 1], mip as u32), extent);
+    }
+    let luma = format.aspect_layout(ImageAspect::Plane0).unwrap();
+    assert_eq!(luma.geometry([1920, 1080, 1], 3).copy_extent, [240, 134, 1]);
+    let chroma = format.aspect_layout(ImageAspect::Plane1).unwrap();
+    let geometry = chroma.geometry([1920, 1080, 1], 3);
+    assert_eq!(geometry.copy_extent, [120, 67, 1]);
+    assert_eq!(geometry.row_bytes, 240);
+    assert_eq!(geometry.bytes(), 240 * 67);
+
+    let planar_422 = PixelFormat::G8B8R82Plane422Unorm;
+    assert_eq!(planar_422.level_extent([13, 7, 1], 1), [6, 3, 1]);
+    assert_eq!(planar_422.level_extent([13, 7, 1], 2), [2, 1, 1]);
+    let single = PixelFormat::G8B8G8R8422Unorm;
+    assert_eq!(single.ycbcr_level_divisor(), Some([2, 1]));
+    assert_eq!(single.level_extent([13, 7, 1], 1), [6, 3, 1]);
+    assert_eq!(single.level_extent([13, 7, 1], 2), [2, 1, 1]);
+    let single_color = single.aspect_layout(ImageAspect::Color).unwrap();
+    let geometry = single_color.geometry([13, 7, 1], 1);
+    assert_eq!(geometry.copy_extent, [6, 3, 1]);
+    assert_eq!(geometry.row_bytes, 12);
+    assert_eq!(geometry.bytes(), 36);
+    assert_eq!(PixelFormat::R8G8B8A8Unorm.ycbcr_level_divisor(), None);
+    assert_eq!(
+        PixelFormat::G8B8R83Plane444Unorm.level_extent([13, 7, 1], 1),
+        [6, 3, 1]
+    );
+}
+
+#[test]
 fn mip_extent_dimension_and_extent_floor_to_one_across_levels() {
     let cases = [
         (8_u32, 0_u32, 8_u32),

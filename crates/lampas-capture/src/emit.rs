@@ -5,6 +5,7 @@ use lampas_model::vulkan::{Object, SubresourceRange};
 
 use crate::state::{self, RecordingState, RecordingUpdate, tables};
 
+pub mod cooperative;
 pub mod descriptor;
 pub mod draw;
 pub mod dynamic;

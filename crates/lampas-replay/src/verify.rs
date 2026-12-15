@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, ResourceSpan, UnorderedSpan};
-use lampas_image::{ImageAspect, PixelFormat, mip_extent};
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, SubresourceRange};
 
 use crate::context::{Context, image_layout};
@@ -259,7 +259,10 @@ fn resolve_covers(
     let lampas_model::vulkan::Object::Image(target) = &entry.object else {
         return false;
     };
-    let extent = mip_extent(target.extent, subresource.base_mip_level);
+    let extent = PixelFormat::from_vulkan_raw(target.format).map_or_else(
+        || lampas_image::mip_extent(target.extent, subresource.base_mip_level),
+        |format| format.level_extent(target.extent, subresource.base_mip_level),
+    );
     render_area[2] >= extent[0].max(1) && render_area[3] >= extent[1].max(1)
 }
 
@@ -777,7 +780,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                 aspect: layer.aspect.name(),
             },
         )?;
-        let mip = mip_extent(extent, layer.mip_level);
+        let mip = format.level_extent(extent, layer.mip_level);
         let size = packing.padded_plane_bytes(mip[0], mip[1]);
         if size == 0 {
             self.push(

@@ -238,6 +238,10 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
         Command::UpdateMemory { destination, .. } => vec![destination.buffer],
         Command::CopyQueryPoolResultsMemory { destination, .. } => vec![destination.buffer],
         Command::WriteMemoryMarker { destination, .. } => vec![destination.buffer],
+        Command::ConvertCooperativeVectorMatrix { conversions } => conversions
+            .iter()
+            .map(|conversion| conversion.destination.buffer)
+            .collect(),
         _ => Vec::new(),
     }
 }

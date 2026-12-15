@@ -243,6 +243,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetPrimitiveRestartEnable" | b"vkCmdSetPrimitiveRestartEnableEXT" => {
             entry(crate::command::set_primitive_restart_enable as *const ())
         }
+        b"vkCmdSetPrimitiveRestartIndexEXT" => {
+            entry(crate::command::set_primitive_restart_index as *const ())
+        }
         b"vkCmdSetDepthTestEnable" | b"vkCmdSetDepthTestEnableEXT" => {
             entry(crate::command::set_depth_test_enable as *const ())
         }
@@ -562,6 +565,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdCopyMemoryKHR" => entry(crate::command::copy_memory as *const ()),
         b"vkCmdCopyMemoryToImageKHR" => entry(crate::command::copy_memory_to_image as *const ()),
         b"vkCmdCopyImageToMemoryKHR" => entry(crate::command::copy_image_to_memory as *const ()),
+        b"vkCmdConvertCooperativeVectorMatrixEXT" | b"vkCmdConvertCooperativeVectorMatrixNV" => {
+            entry(crate::command::convert_cooperative_vector_matrix as *const ())
+        }
         b"vkCmdCopyQueryPoolResultsToMemoryKHR" => {
             entry(crate::command::copy_query_pool_results_to_memory as *const ())
         }

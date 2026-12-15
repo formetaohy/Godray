@@ -5,6 +5,7 @@ use ash::vk;
 pub const STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO: i32 = 1_000_318_004;
 pub const STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT: i32 = 1_000_318_013;
 pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
+pub const STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO: i32 = 1_000_491_004;
 
 pub type DepthClampMode = i32;
 
@@ -251,3 +252,24 @@ pub type FnCreateAccelerationStructure2 = unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnCmdSetDepthClampRange =
     unsafe extern "system" fn(vk::CommandBuffer, DepthClampMode, *const DepthClampRange);
+
+#[repr(C)]
+pub struct ConvertCooperativeVectorMatrixInfo {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub src_size: usize,
+    pub src_data: u64,
+    pub p_dst_size: *mut usize,
+    pub dst_data: u64,
+    pub src_component_type: i32,
+    pub dst_component_type: i32,
+    pub num_rows: u32,
+    pub num_columns: u32,
+    pub src_layout: i32,
+    pub src_stride: usize,
+    pub dst_layout: i32,
+    pub dst_stride: usize,
+}
+
+pub type FnCmdConvertCooperativeVectorMatrix =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const ConvertCooperativeVectorMatrixInfo);

@@ -92,6 +92,7 @@ pub enum DynamicKind {
     FrontFace,
     PrimitiveTopology,
     PrimitiveRestartEnable,
+    PrimitiveRestartIndex,
     DepthTestEnable,
     DepthWriteEnable,
     DepthCompareOp,
@@ -235,6 +236,7 @@ impl DynamicKind {
             Self::FragmentShadingRateEnum => 68,
             Self::RepresentativeFragmentTestEnable => 69,
             Self::AttachmentFeedbackLoopEnable => 70,
+            Self::PrimitiveRestartIndex => 71,
         }
     }
 
@@ -309,6 +311,7 @@ impl DynamicKind {
             Self::FragmentShadingRateEnum => Some(1_000_226_000),
             Self::RepresentativeFragmentTestEnable => Some(1_000_455_031),
             Self::AttachmentFeedbackLoopEnable => Some(1_000_524_000),
+            Self::PrimitiveRestartIndex => None,
         }
     }
 
@@ -385,6 +388,7 @@ impl DynamicKind {
             Self::FragmentShadingRateEnum => "fragment shading rate enum",
             Self::RepresentativeFragmentTestEnable => "representative fragment test enable",
             Self::AttachmentFeedbackLoopEnable => "attachment feedback loop enable",
+            Self::PrimitiveRestartIndex => "primitive restart index",
         }
     }
 }
@@ -395,6 +399,7 @@ pub enum DynamicState {
     FrontFace(u32),
     PrimitiveTopology(u32),
     PrimitiveRestartEnable(bool),
+    PrimitiveRestartIndex(u32),
     DepthTestEnable(bool),
     DepthWriteEnable(bool),
     DepthCompareOp(u32),
@@ -618,6 +623,7 @@ impl DynamicState {
             Self::FrontFace(_) => DynamicKind::FrontFace,
             Self::PrimitiveTopology(_) => DynamicKind::PrimitiveTopology,
             Self::PrimitiveRestartEnable(_) => DynamicKind::PrimitiveRestartEnable,
+            Self::PrimitiveRestartIndex(_) => DynamicKind::PrimitiveRestartIndex,
             Self::DepthTestEnable(_) => DynamicKind::DepthTestEnable,
             Self::DepthWriteEnable(_) => DynamicKind::DepthWriteEnable,
             Self::DepthCompareOp(_) => DynamicKind::DepthCompareOp,
@@ -1041,6 +1047,10 @@ impl DynamicState {
                     writer.u32(*operation);
                 }
             }
+            Self::PrimitiveRestartIndex(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
         }
         Ok(())
     }
@@ -1400,6 +1410,7 @@ impl DynamicState {
             },
             69 => Self::RepresentativeFragmentTestEnable(reader.bool()?),
             70 => Self::AttachmentFeedbackLoopEnable(reader.u32()?),
+            71 => Self::PrimitiveRestartIndex(reader.u32()?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",

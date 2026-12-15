@@ -165,8 +165,12 @@ pub fn export_all(
         {
             continue;
         }
-        let subresource =
-            Subresource::build(*image, *format, layer, mip_extent(*extent, layer.mip_level))?;
+        let subresource = Subresource::build(
+            *image,
+            *format,
+            layer,
+            format.level_extent(*extent, layer.mip_level),
+        )?;
         let stem = subresource.stem();
         let depth = subresource.depth();
         let view = subresource.view()?;
@@ -318,7 +322,7 @@ fn write_recombined(
     if selection.depth_slice.is_some() {
         return Err(Error::NotImage);
     }
-    let extent = mip_extent(extent, selection.mip_level);
+    let extent = format.level_extent(extent, selection.mip_level);
     let luma = plane_view(
         content,
         image,
@@ -401,11 +405,10 @@ fn plane_view<'a>(
             layer: selection.array_layer,
             aspect: name,
         })?;
-    let plane_extent = mip_extent(extent, selection.mip_level);
     Ok(ImageView::new(
         format,
         aspect,
-        plane_extent,
+        extent,
         layer.row_pitch,
         &layer.data,
     )?)
@@ -512,10 +515,6 @@ pub(crate) fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Err
     };
     file.write_all(data)?;
     Ok(())
-}
-
-fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
-    lampas_image::mip_extent(extent, mip_level)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -643,7 +642,12 @@ impl<'a> Subresource<'a> {
                     }
                 }
             })?;
-        Self::build(id, format, layer, mip_extent(extent, selection.mip_level))
+        Self::build(
+            id,
+            format,
+            layer,
+            format.level_extent(extent, selection.mip_level),
+        )
     }
 
     const fn depth(&self) -> u32 {

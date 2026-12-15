@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_image::ClearValue;
-use lampas_image::{ImageAspect, PixelFormat, TexelWindow, mip_extent};
+use lampas_image::{ImageAspect, PixelFormat, TexelWindow};
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     ClearAttachment, Command, ContentStage, DynamicState, Object, SubresourceRange,
@@ -768,7 +768,7 @@ pub fn plan(
         format: format.name(),
         aspect: aspect.name(),
     })?;
-    let extent = mip_extent(image.extent, request.mip_level);
+    let extent = format.level_extent(image.extent, request.mip_level);
     let window = layout
         .texel_window(aspect, extent, request.x, request.y)
         .ok_or(Error::PixelOutside {

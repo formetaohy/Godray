@@ -3098,6 +3098,25 @@ pub struct SemaphoreExternal {
 }
 
 impl SemaphoreExternal {
+    pub const HANDLE_WIN32: u8 = 0;
+    pub const HANDLE_OPAQUE_FD: u8 = 1;
+    pub const HANDLE_SYNC_FD: u8 = 2;
+    pub const HANDLE_DRM_SYNCOBJ: u8 = 3;
+    pub const HANDLE_WIN32_KMT: u8 = 4;
+    pub const HANDLE_D3D12_FENCE: u8 = 8;
+
+    pub fn handle_kind(handle_type: u32) -> Option<u8> {
+        match handle_type {
+            1 => Some(Self::HANDLE_OPAQUE_FD),
+            2 => Some(Self::HANDLE_WIN32),
+            4 => Some(Self::HANDLE_WIN32_KMT),
+            8 => Some(Self::HANDLE_D3D12_FENCE),
+            16 => Some(Self::HANDLE_SYNC_FD),
+            256 => Some(Self::HANDLE_DRM_SYNCOBJ),
+            _ => None,
+        }
+    }
+
     pub fn encode(&self, writer: &mut Writer) {
         writer.u32(self.exported.raw());
         put_option_u32(writer, self.imported.map(|id| id.raw()));
