@@ -20,6 +20,8 @@ mod shader;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod trace;
+#[cfg(windows)]
 mod translate;
 #[cfg(windows)]
 mod write;
@@ -34,7 +36,9 @@ pub use d3d11::{
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
-pub use replay::{Comparison, Profile, ProfilePhase, ValidationReport, profile, replay};
+pub use replay::{
+    Comparison, Profile, ProfilePhase, ValidationReport, profile, replay, shader_trace,
+};
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
 
@@ -213,5 +217,20 @@ pub fn shader_trace_d3d11(
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 11 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn shader_trace(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: lampas_shader::trace::TraceStage,
+    _invocation: lampas_shader::trace::Invocation,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 shader trace is only available on Windows".to_owned(),
     ))
 }

@@ -1962,7 +1962,20 @@ impl Scene {
             {
                 let uav_raw = Interface::as_raw(&trace.uav);
                 match trace.stage {
-                    md::ShaderStage::Pixel => unsafe {
+                    md::ShaderStage::Compute => unsafe {
+                        (vtable.CSSetUnorderedAccessViews)(
+                            context_raw,
+                            trace.slot,
+                            1,
+                            &uav_raw,
+                            std::ptr::null(),
+                        );
+                    },
+                    md::ShaderStage::Vertex
+                    | md::ShaderStage::Geometry
+                    | md::ShaderStage::Hull
+                    | md::ShaderStage::Domain
+                    | md::ShaderStage::Pixel => unsafe {
                         (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
                             context_raw,
                             D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
@@ -1974,16 +1987,6 @@ impl Scene {
                             std::ptr::null(),
                         );
                     },
-                    md::ShaderStage::Compute => unsafe {
-                        (vtable.CSSetUnorderedAccessViews)(
-                            context_raw,
-                            trace.slot,
-                            1,
-                            &uav_raw,
-                            std::ptr::null(),
-                        );
-                    },
-                    _ => {}
                 }
             }
             let active_variant = variant.filter(|target| target.event == event);

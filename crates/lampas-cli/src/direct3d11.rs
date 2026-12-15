@@ -540,9 +540,13 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let shader_stage = match stage {
                 crate::ShaderTraceArg::Fragment => md::ShaderStage::Pixel,
                 crate::ShaderTraceArg::Compute => md::ShaderStage::Compute,
+                crate::ShaderTraceArg::Vertex => md::ShaderStage::Vertex,
+                crate::ShaderTraceArg::Geometry => md::ShaderStage::Geometry,
+                crate::ShaderTraceArg::TessellationControl => md::ShaderStage::Hull,
+                crate::ShaderTraceArg::TessellationEvaluation => md::ShaderStage::Domain,
                 _ => {
                     return Err(d3d_error(
-                        "Direct3D 11 shader trace supports only fragment and compute stages",
+                        "Direct3D 11 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages",
                     ));
                 }
             };

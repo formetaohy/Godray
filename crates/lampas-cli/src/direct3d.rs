@@ -518,7 +518,62 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
-        Command::ShaderTrace { capture, .. } => unsupported_if_direct3d(capture, "shader-trace"),
+        Command::ShaderTrace {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
+            records,
+            validate,
+            frame,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let trace_stage = match stage {
+                crate::ShaderTraceArg::Fragment => lampas_shader::trace::TraceStage::Fragment,
+                crate::ShaderTraceArg::Compute => lampas_shader::trace::TraceStage::Compute,
+                _ => {
+                    return Err(Error::Direct3D(FileError::Windows(
+                        "Direct3D 12 shader trace supports only fragment and compute stages"
+                            .to_owned(),
+                    )));
+                }
+            };
+            if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
+                return Err(Error::ShaderTraceRecords {
+                    max: lampas_shader::trace::MAX_CAPACITY,
+                });
+            }
+            let invocation = crate::trace_invocation(
+                *stage,
+                pixel.as_deref(),
+                *vertex,
+                *instance,
+                invocation.as_deref(),
+                *primitive,
+                *invocation_index,
+                tess_coord.as_deref(),
+            )?;
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            let trace = lampas_direct3d::windows::shader_trace(
+                &data,
+                index,
+                *event,
+                trace_stage,
+                invocation,
+                *validate,
+                *records,
+            )?;
+            Ok(Some(crate::report::shader_trace(&trace)))
+        }
         Command::History {
             capture,
             x,

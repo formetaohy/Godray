@@ -1553,13 +1553,13 @@ fn shader_trace_rejects_unsupported_direct3d11_stage() {
     write_capture(&capture);
     let quoted_capture = quoted(&capture);
     let reply = run_command(format!(
-        "shader-trace {quoted_capture} 1 --stage vertex --vertex 0"
+        "shader-trace {quoted_capture} 1 --stage task --invocation 0 0 0"
     ));
     assert_eq!(reply.code, 1, "{}", reply.text);
     assert!(
-        reply
-            .text
-            .contains("Direct3D 11 shader trace supports only fragment and compute stages"),
+        reply.text.contains(
+            "Direct3D 11 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages"
+        ),
         "{}",
         reply.text
     );

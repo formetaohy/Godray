@@ -6,6 +6,7 @@ use std::mem::ManuallyDrop;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
+use lampas_shader::trace::{Invocation, TraceStage};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -20,6 +21,7 @@ use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
 };
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
+use crate::windows::trace as d3d_trace;
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
 use crate::windows::{ReplayOptions, ReplayOutcome, ReplayVariantKind};
 
@@ -368,6 +370,23 @@ struct GraphicsState {
     in_render_pass: bool,
 }
 
+#[derive(Clone, Default)]
+struct ComputeState {
+    root_signature: Option<ObjectId>,
+    root_arguments: Vec<RootArgument>,
+}
+
+struct TraceState {
+    event: u32,
+    compute: bool,
+    root_parameter: u32,
+    pipeline: ID3D12PipelineState,
+    root_signature: ID3D12RootSignature,
+    buffer: ID3D12Resource,
+    upload: ID3D12Resource,
+    size: u64,
+}
+
 struct ReplayState {
     device: ID3D12Device,
     internal: Internal,
@@ -383,6 +402,8 @@ struct ReplayState {
     bound_state_object: Option<ObjectId>,
     bound_program: Option<u8>,
     graphics: GraphicsState,
+    compute: ComputeState,
+    trace: Option<TraceState>,
     relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
@@ -834,6 +855,8 @@ impl ReplayState {
             bound_state_object: None,
             bound_program: None,
             graphics: GraphicsState::default(),
+            compute: ComputeState::default(),
+            trace: None,
             relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
             memory_heaps: BTreeMap::new(),
@@ -3341,6 +3364,262 @@ fn restore_graphics_state(
     Ok(())
 }
 
+fn apply_graphics_root_arguments(list: &ID3D12GraphicsCommandList, arguments: &[RootArgument]) {
+    for argument in arguments {
+        match argument {
+            RootArgument::Table { parameter, handle } => unsafe {
+                list.SetGraphicsRootDescriptorTable(*parameter, *handle);
+            },
+            RootArgument::Constant {
+                parameter,
+                value,
+                offset,
+            } => unsafe {
+                list.SetGraphicsRoot32BitConstant(*parameter, *value, *offset);
+            },
+            RootArgument::Constants {
+                parameter,
+                values,
+                offset,
+            } => unsafe {
+                list.SetGraphicsRoot32BitConstants(
+                    *parameter,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    *offset,
+                );
+            },
+            RootArgument::BufferView {
+                parameter,
+                kind,
+                address,
+            } => unsafe {
+                match kind {
+                    md::RootBufferViewKind::ConstantBuffer => {
+                        list.SetGraphicsRootConstantBufferView(*parameter, *address)
+                    }
+                    md::RootBufferViewKind::ShaderResource => {
+                        list.SetGraphicsRootShaderResourceView(*parameter, *address)
+                    }
+                    md::RootBufferViewKind::UnorderedAccess => {
+                        list.SetGraphicsRootUnorderedAccessView(*parameter, *address)
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn apply_compute_root_arguments(list: &ID3D12GraphicsCommandList, arguments: &[RootArgument]) {
+    for argument in arguments {
+        match argument {
+            RootArgument::Table { parameter, handle } => unsafe {
+                list.SetComputeRootDescriptorTable(*parameter, *handle);
+            },
+            RootArgument::Constant {
+                parameter,
+                value,
+                offset,
+            } => unsafe {
+                list.SetComputeRoot32BitConstant(*parameter, *value, *offset);
+            },
+            RootArgument::Constants {
+                parameter,
+                values,
+                offset,
+            } => unsafe {
+                list.SetComputeRoot32BitConstants(
+                    *parameter,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    *offset,
+                );
+            },
+            RootArgument::BufferView {
+                parameter,
+                kind,
+                address,
+            } => unsafe {
+                match kind {
+                    md::RootBufferViewKind::ConstantBuffer => {
+                        list.SetComputeRootConstantBufferView(*parameter, *address)
+                    }
+                    md::RootBufferViewKind::ShaderResource => {
+                        list.SetComputeRootShaderResourceView(*parameter, *address)
+                    }
+                    md::RootBufferViewKind::UnorderedAccess => {
+                        list.SetComputeRootUnorderedAccessView(*parameter, *address)
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn apply_trace(state: &ReplayState, list: &ID3D12GraphicsCommandList, trace: &TraceState) {
+    let raw = Interface::as_raw(&trace.buffer);
+    unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, trace.size) };
+    let barrier = transition_barrier(
+        raw,
+        0,
+        D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+        0,
+    );
+    unsafe { list.ResourceBarrier(&[barrier]) };
+    let address = unsafe { trace.buffer.GetGPUVirtualAddress() };
+    unsafe { list.SetPipelineState(&trace.pipeline) };
+    if trace.compute {
+        unsafe { list.SetComputeRootSignature(&trace.root_signature) };
+        apply_compute_root_arguments(list, &state.compute.root_arguments);
+        unsafe { list.SetComputeRootUnorderedAccessView(trace.root_parameter, address) };
+    } else {
+        unsafe { list.SetGraphicsRootSignature(&trace.root_signature) };
+        apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+        unsafe { list.SetGraphicsRootUnorderedAccessView(trace.root_parameter, address) };
+    }
+}
+
+fn prepare_trace(
+    state: &mut ReplayState,
+    capture: &Capture,
+    plan: &d3d_trace::TracePlan,
+) -> Result<(), Error> {
+    let root =
+        capture
+            .root_signatures
+            .get(&plan.root_signature)
+            .ok_or(Error::MissingRootSignature {
+                root_signature: plan.root_signature.raw(),
+            })?;
+    let root_signature =
+        d3d_trace::create_traced_root_signature(&state.device, root, plan.instrumented.uav_slot)?;
+    apply_default_psdb(
+        state,
+        capture.psdb_bindings.get(&plan.pipeline).copied().flatten(),
+    )?;
+    let description = capture
+        .pipelines
+        .get(&plan.pipeline)
+        .ok_or(Error::MissingPipeline {
+            pipeline: plan.pipeline.raw(),
+        })?;
+    let (traced, compute) = match (plan.stage, description) {
+        (TraceStage::Fragment, md::PipelineDesc::Graphics(graphics)) => {
+            let mut traced = graphics.as_ref().clone();
+            traced.ps = plan.instrumented.bytecode.clone();
+            traced.cached_pso.clear();
+            (md::PipelineDesc::Graphics(Box::new(traced)), false)
+        }
+        (TraceStage::Compute, md::PipelineDesc::Compute(compute)) => {
+            let mut traced = compute.as_ref().clone();
+            traced.cs = plan.instrumented.bytecode.clone();
+            traced.cached_pso.clear();
+            (md::PipelineDesc::Compute(Box::new(traced)), true)
+        }
+        _ => {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 pipeline {} cannot run a {} shader trace",
+                plan.pipeline.raw(),
+                plan.stage.name()
+            )));
+        }
+    };
+    let root_raw = Interface::as_raw(&root_signature);
+    let pipeline = if compute {
+        let built =
+            pipeline::BuiltComputePipeline::build(&traced, root_raw).map_err(Error::Windows)?;
+        unsafe { state.device.CreateComputePipelineState(&built.desc) }
+            .map_err(windows_error("CreateComputePipelineState"))?
+    } else {
+        let built =
+            pipeline::BuiltGraphicsPipeline::build(&traced, root_raw).map_err(Error::Windows)?;
+        unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
+            .map_err(windows_error("CreateGraphicsPipelineState"))?
+    };
+    let size = (u64::from(plan.capacity) + 1) * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES);
+    let properties = resource::heap_properties(md::HeapType::Default);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    unsafe {
+        state.device.CreateCommittedResource(
+            &properties,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut buffer,
+        )
+    }
+    .map_err(windows_error("CreateCommittedResource"))?;
+    let buffer = buffer.ok_or_else(|| {
+        Error::Windows("Direct3D 12 trace buffer creation returned no resource".to_owned())
+    })?;
+    let upload = create_buffer(
+        &state.device,
+        md::HeapType::Upload,
+        size,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    let length = usize::try_from(size).map_err(|_| {
+        Error::Windows("Direct3D 12 trace buffer size does not fit this host".to_owned())
+    })?;
+    map_write(&upload, &vec![0xffu8; length])?;
+    state.trace = Some(TraceState {
+        event: plan.event,
+        compute,
+        root_parameter: plan.root_parameter,
+        pipeline,
+        root_signature,
+        buffer,
+        upload,
+        size,
+    });
+    Ok(())
+}
+
+fn read_trace(state: &mut ReplayState) -> Result<Vec<u8>, Error> {
+    let trace = state
+        .trace
+        .take()
+        .ok_or_else(|| Error::Windows("Direct3D 12 shader trace state is missing".to_owned()))?;
+    let readback = create_buffer(
+        &state.device,
+        md::HeapType::Readback,
+        trace.size,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    let raw = Interface::as_raw(&trace.buffer);
+    let barrier = transition_barrier(
+        raw,
+        0,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+        0,
+    );
+    unsafe { list.ResourceBarrier(&[barrier]) };
+    unsafe { list.CopyBufferRegion(&readback, 0, &trace.buffer, 0, trace.size) };
+    state.internal.close()?;
+    state.internal.finish()?;
+    map_read(&readback, trace.size)
+}
+
 fn record_event_edit(
     state: &mut ReplayState,
     list: &ID3D12GraphicsCommandList,
@@ -3776,6 +4055,7 @@ fn record_command(
                 pipeline: *pipeline,
                 ..GraphicsState::default()
             };
+            state.compute = ComputeState::default();
             match pipeline {
                 Some(id) => {
                     let pipeline = state
@@ -3811,15 +4091,19 @@ fn record_command(
                 None => unsafe { list.SetGraphicsRootSignature(None::<&ID3D12RootSignature>) },
             }
         }
-        md::Command::SetComputeRootSignature { root_signature } => match root_signature {
-            Some(id) => {
-                let root = state.roots.get(id).ok_or(Error::MissingRootSignature {
-                    root_signature: id.raw(),
-                })?;
-                unsafe { list.SetComputeRootSignature(root) };
+        md::Command::SetComputeRootSignature { root_signature } => {
+            state.compute.root_signature = *root_signature;
+            state.compute.root_arguments.clear();
+            match root_signature {
+                Some(id) => {
+                    let root = state.roots.get(id).ok_or(Error::MissingRootSignature {
+                        root_signature: id.raw(),
+                    })?;
+                    unsafe { list.SetComputeRootSignature(root) };
+                }
+                None => unsafe { list.SetComputeRootSignature(None::<&ID3D12RootSignature>) },
             }
-            None => unsafe { list.SetComputeRootSignature(None::<&ID3D12RootSignature>) },
-        },
+        }
         md::Command::SetGraphicsRootDescriptorTable {
             root_parameter,
             base,
@@ -3836,6 +4120,10 @@ fn record_command(
             base,
         } => {
             let handle = state.gpu_handle(*base)?;
+            state.compute.root_arguments.push(RootArgument::Table {
+                parameter: *root_parameter,
+                handle,
+            });
             unsafe { list.SetComputeRootDescriptorTable(*root_parameter, handle) };
         }
         md::Command::SetGraphicsRoot32BitConstant {
@@ -3854,7 +4142,14 @@ fn record_command(
             root_parameter,
             value,
             offset,
-        } => unsafe { list.SetComputeRoot32BitConstant(*root_parameter, *value, *offset) },
+        } => {
+            state.compute.root_arguments.push(RootArgument::Constant {
+                parameter: *root_parameter,
+                value: *value,
+                offset: *offset,
+            });
+            unsafe { list.SetComputeRoot32BitConstant(*root_parameter, *value, *offset) }
+        }
         md::Command::SetGraphicsRoot32BitConstants {
             root_parameter,
             values,
@@ -3878,14 +4173,21 @@ fn record_command(
             root_parameter,
             values,
             offset,
-        } => unsafe {
-            list.SetComputeRoot32BitConstants(
-                *root_parameter,
-                values.len() as u32,
-                values.as_ptr().cast(),
-                *offset,
-            )
-        },
+        } => {
+            state.compute.root_arguments.push(RootArgument::Constants {
+                parameter: *root_parameter,
+                values: values.clone(),
+                offset: *offset,
+            });
+            unsafe {
+                list.SetComputeRoot32BitConstants(
+                    *root_parameter,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    *offset,
+                )
+            }
+        }
         md::Command::SetGraphicsRootBufferView {
             root_parameter,
             kind,
@@ -3915,6 +4217,12 @@ fn record_command(
                         kind: *kind,
                         address,
                     });
+            } else {
+                state.compute.root_arguments.push(RootArgument::BufferView {
+                    parameter: *root_parameter,
+                    kind: *kind,
+                    address,
+                });
             }
             match (graphics, kind) {
                 (true, md::RootBufferViewKind::ConstantBuffer) => unsafe {
@@ -6282,6 +6590,15 @@ fn run_commands_until(
                 .map_err(windows_error("CreateCommandList"))?;
                 for command in commands.iter().take(allowed) {
                     event += 1;
+                    if state
+                        .trace
+                        .as_ref()
+                        .is_some_and(|trace| trace.event == event)
+                    {
+                        let trace = state.trace.take().expect("checked trace event");
+                        apply_trace(state, &list, &trace);
+                        state.trace = Some(trace);
+                    }
                     apply_event_edits(state, capture, frame, event, &list)?;
                     let applied = match variant.filter(|target| target.event == event) {
                         Some(target) => {
@@ -6810,6 +7127,37 @@ pub fn replay(
         comparison,
         readback,
     })
+}
+
+pub fn shader_trace(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    invocation: Invocation,
+    validate: bool,
+    capacity: u32,
+) -> Result<lampas_shader::trace::Trace, Error> {
+    let plan = d3d_trace::plan_trace(capture, frame, event, stage, invocation, capacity)?;
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    upload_start(&mut state, capture, frame)?;
+    prepare_trace(&mut state, capture, &plan)?;
+    run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+    let bytes = read_trace(&mut state)?;
+    if let Some(info) = &state.info_queue {
+        let report = collect_validation(info)?;
+        if report.errors > 0 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 shader trace raised {} validation error(s): {}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
+    d3d_trace::conclude_trace(&plan, &bytes)
 }
 
 pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {

@@ -2452,6 +2452,21 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
 }
 
 #[test]
+fn shader_trace_rejects_unsupported_direct3d_stage() {
+    let dir = TempDir::new("trace-stage");
+    let capture = dir.path().join("capture.lmp");
+    write_direct3d_capture(&capture, None);
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!(
+        "shader-trace {quoted_capture} 1 --stage vertex --vertex 0"
+    ));
+    assert_failure(
+        &reply,
+        "Direct3D 12 shader trace supports only fragment and compute stages",
+    );
+}
+
+#[test]
 fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas() {
     let dir = TempDir::new("preview-commands");
     let capture = dir.path().join("preview.lcap");

@@ -17,6 +17,10 @@ fn windows_error(message: impl Into<String>) -> Error {
 }
 
 enum TraceShader {
+    Vertex(ID3D11VertexShader),
+    Geometry(ID3D11GeometryShader),
+    Hull(ID3D11HullShader),
+    Domain(ID3D11DomainShader),
     Pixel(ID3D11PixelShader),
     Compute(ID3D11ComputeShader),
 }
@@ -24,6 +28,10 @@ enum TraceShader {
 impl TraceShader {
     fn raw(&self) -> *mut c_void {
         match self {
+            Self::Vertex(shader) => Interface::as_raw(shader),
+            Self::Geometry(shader) => Interface::as_raw(shader),
+            Self::Hull(shader) => Interface::as_raw(shader),
+            Self::Domain(shader) => Interface::as_raw(shader),
             Self::Pixel(shader) => Interface::as_raw(shader),
             Self::Compute(shader) => Interface::as_raw(shader),
         }
@@ -100,14 +108,22 @@ fn resolve_bound_shader(
         .ok_or_else(|| windows_error(format!("Direct3D 11 frame {frame} has no event {event}")))?;
     let command = &frame_entry.commands[index];
     match stage {
-        md::ShaderStage::Pixel if !is_draw_command(command) => {
-            return Err(windows_error(format!(
-                "Direct3D 11 pixel shader trace requires a draw event, but event {event} is not a draw"
-            )));
-        }
         md::ShaderStage::Compute if !is_compute_dispatch(command) => {
             return Err(windows_error(format!(
-                "Direct3D 11 compute shader trace requires a dispatch event, but event {event} is not a dispatch"
+                "Direct3D 11 {} shader trace requires a dispatch event, but event {event} is not a dispatch",
+                stage.name()
+            )));
+        }
+        md::ShaderStage::Pixel
+        | md::ShaderStage::Vertex
+        | md::ShaderStage::Geometry
+        | md::ShaderStage::Hull
+        | md::ShaderStage::Domain
+            if !is_draw_command(command) =>
+        {
+            return Err(windows_error(format!(
+                "Direct3D 11 {} shader trace requires a draw event, but event {event} is not a draw",
+                stage.name()
             )));
         }
         _ => {}
@@ -124,10 +140,122 @@ fn resolve_bound_shader(
 
 fn create_trace_shader(
     device: &ID3D11Device,
-    stage: md::ShaderStage,
+    shader: &md::Shader,
     bytecode: &[u8],
 ) -> Result<TraceShader, Error> {
+    let stage = shader.stage;
     match stage {
+        md::ShaderStage::Vertex => {
+            let mut out: Option<ID3D11VertexShader> = None;
+            unsafe {
+                device
+                    .CreateVertexShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 instrumented vertex shader creation failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(TraceShader::Vertex(out.ok_or_else(|| {
+                windows_error("Direct3D 11 created no instrumented vertex shader")
+            })?))
+        }
+        md::ShaderStage::Geometry => {
+            let mut out: Option<ID3D11GeometryShader> = None;
+            if let Some(declaration) = &shader.stream_output {
+                let names: Vec<std::ffi::CString> = declaration
+                    .elements
+                    .iter()
+                    .map(|element| {
+                        std::ffi::CString::new(element.semantic_name.as_str()).map_err(|_| {
+                            windows_error(
+                                "Direct3D 11 trace geometry shader has an embedded NUL in a stream output semantic",
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                let elements: Vec<D3D11_SO_DECLARATION_ENTRY> = declaration
+                    .elements
+                    .iter()
+                    .zip(names.iter())
+                    .map(|(element, name)| D3D11_SO_DECLARATION_ENTRY {
+                        Stream: element.stream,
+                        SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+                        SemanticIndex: element.semantic_index,
+                        StartComponent: element.start_component,
+                        ComponentCount: element.component_count,
+                        OutputSlot: element.output_slot,
+                    })
+                    .collect();
+                unsafe {
+                    device
+                        .CreateGeometryShaderWithStreamOutput(
+                            bytecode,
+                            if elements.is_empty() {
+                                None
+                            } else {
+                                Some(&elements)
+                            },
+                            if declaration.strides.is_empty() {
+                                None
+                            } else {
+                                Some(&declaration.strides)
+                            },
+                            declaration.rasterized_stream,
+                            None::<&ID3D11ClassLinkage>,
+                            Some(&mut out),
+                        )
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 instrumented geometry shader creation failed: {error}"
+                            ))
+                        })?;
+                }
+            } else {
+                unsafe {
+                    device
+                        .CreateGeometryShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 instrumented geometry shader creation failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            Ok(TraceShader::Geometry(out.ok_or_else(|| {
+                windows_error("Direct3D 11 created no instrumented geometry shader")
+            })?))
+        }
+        md::ShaderStage::Hull => {
+            let mut out: Option<ID3D11HullShader> = None;
+            unsafe {
+                device
+                    .CreateHullShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 instrumented hull shader creation failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(TraceShader::Hull(out.ok_or_else(|| {
+                windows_error("Direct3D 11 created no instrumented hull shader")
+            })?))
+        }
+        md::ShaderStage::Domain => {
+            let mut out: Option<ID3D11DomainShader> = None;
+            unsafe {
+                device
+                    .CreateDomainShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 instrumented domain shader creation failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(TraceShader::Domain(out.ok_or_else(|| {
+                windows_error("Direct3D 11 created no instrumented domain shader")
+            })?))
+        }
         md::ShaderStage::Pixel => {
             let mut shader: Option<ID3D11PixelShader> = None;
             unsafe {
@@ -158,10 +286,6 @@ fn create_trace_shader(
                 windows_error("Direct3D 11 created no instrumented compute shader")
             })?))
         }
-        other => Err(windows_error(format!(
-            "Direct3D 11 shader trace does not support {} shaders",
-            other.name()
-        ))),
     }
 }
 
@@ -269,16 +393,13 @@ pub fn shader_trace(
     validate: bool,
     capacity: u32,
 ) -> Result<Trace, Error> {
-    if !matches!(stage, md::ShaderStage::Pixel | md::ShaderStage::Compute) {
-        return Err(windows_error(format!(
-            "Direct3D 11 shader trace supports only pixel and compute stages, not {}",
-            stage.name()
-        )));
-    }
     let expected = match stage {
+        md::ShaderStage::Vertex => TraceStage::Vertex,
+        md::ShaderStage::Geometry => TraceStage::Geometry,
+        md::ShaderStage::Hull => TraceStage::TessellationControl,
+        md::ShaderStage::Domain => TraceStage::TessellationEvaluation,
         md::ShaderStage::Pixel => TraceStage::Fragment,
         md::ShaderStage::Compute => TraceStage::Compute,
-        _ => unreachable!("validated shader stage"),
     };
     if invocation.stage() != expected {
         return Err(windows_error(
@@ -314,7 +435,7 @@ pub fn shader_trace(
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
-    let alternate = create_trace_shader(&scene.device, stage, &instrumented.bytecode)?;
+    let alternate = create_trace_shader(&scene.device, shader, &instrumented.bytecode)?;
     let (buffer, uav, staging) = create_trace_buffer(&scene.device, total_bytes)?;
     scene.trace = Some(SceneTrace {
         stage,
