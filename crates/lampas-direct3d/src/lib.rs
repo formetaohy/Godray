@@ -1,8 +1,9 @@
+pub mod d3d11;
 pub mod file;
 pub mod layout;
 pub mod windows;
 
-pub const LIBRARY_ENV: &str = "LAMPAS_D3D12_LIBRARY";
+pub const LIBRARY_ENV: &str = "LAMPAS_DIRECT3D_LIBRARY";
 
 pub fn library_file_name() -> &'static str {
     if cfg!(target_os = "windows") {

@@ -1,0 +1,4192 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, c_void};
+use std::mem::ManuallyDrop;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use lampas_core::ObjectId;
+use lampas_model::ContentStage;
+use lampas_model::direct3d::{Box3D, Rect, Viewport};
+use lampas_model::direct3d11 as md;
+
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
+};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGISwapChain_Vtbl, IDXGISwapChain1_Vtbl, IDXGISwapChain3, IDXGISwapChain3_Vtbl,
+};
+
+use windows::core::{GUID, HRESULT, Interface};
+
+use super::content;
+use super::translate;
+use crate::d3d11::texture2d_layout;
+
+const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
+const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
+const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static FAILURE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static DEVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct WrapperEntry {
+    inner: usize,
+    object_id: u32,
+}
+
+static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
+
+fn wrapper_registry() -> MutexGuard<'static, BTreeMap<usize, WrapperEntry>> {
+    WRAPPERS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn device_active() -> bool {
+    DEVICE_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn unwrap_pointer(pointer: *mut c_void) -> Option<*mut c_void> {
+    if pointer.is_null() {
+        return None;
+    }
+    wrapper_registry()
+        .get(&(pointer as usize))
+        .map(|entry| entry.inner as *mut c_void)
+}
+
+fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
+    unwrap_pointer(pointer).unwrap_or(pointer)
+}
+
+unsafe fn raw_add_ref(inner: *mut c_void) -> u32 {
+    let original = unsafe { *(inner as *const *const usize) };
+    let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*original.add(1)) };
+    unsafe { add_ref(inner) }
+}
+
+unsafe fn raw_release(inner: *mut c_void) -> u32 {
+    let original = unsafe { *(inner as *const *const usize) };
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*original.add(2)) };
+    unsafe { release(inner) }
+}
+
+unsafe fn raw_query_interface(inner: *mut c_void, iid: &GUID) -> bool {
+    let output = unsafe { raw_query_interface_object(inner, iid) };
+    if let Some(output) = output {
+        unsafe { raw_release(output) };
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn raw_query_interface_object(inner: *mut c_void, iid: &GUID) -> Option<*mut c_void> {
+    let original = unsafe { *(inner as *const *const usize) };
+    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(*original) };
+    let mut output: *mut c_void = std::ptr::null_mut();
+    let result = unsafe { query(inner, iid, &mut output) };
+    if result.0 < 0 || output.is_null() {
+        None
+    } else {
+        Some(output)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Device,
+    Context,
+    Buffer,
+    Texture2D,
+    RenderTargetView,
+    DepthStencilView,
+    ShaderResourceView,
+    UnorderedAccessView,
+    VertexShader,
+    PixelShader,
+    ComputeShader,
+    InputLayout,
+    RasterizerState,
+    DepthStencilState,
+    BlendState,
+    SamplerState,
+    Swapchain,
+}
+
+impl Kind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Context => "immediate context",
+            Self::Buffer => "buffer",
+            Self::Texture2D => "texture2d",
+            Self::RenderTargetView => "render target view",
+            Self::DepthStencilView => "depth stencil view",
+            Self::ShaderResourceView => "shader resource view",
+            Self::UnorderedAccessView => "unordered access view",
+            Self::VertexShader => "vertex shader",
+            Self::PixelShader => "pixel shader",
+            Self::ComputeShader => "compute shader",
+            Self::InputLayout => "input layout",
+            Self::RasterizerState => "rasterizer state",
+            Self::DepthStencilState => "depth stencil state",
+            Self::BlendState => "blend state",
+            Self::SamplerState => "sampler state",
+            Self::Swapchain => "swapchain",
+        }
+    }
+}
+
+#[repr(C)]
+struct Wrapper {
+    vtable: *const usize,
+    kind: Kind,
+    inner: *mut c_void,
+    refs: AtomicU32,
+    object_id: u32,
+    interfaces: Vec<GUID>,
+    _storage: Box<[usize]>,
+}
+
+struct LiveResource {
+    id: u32,
+    desc: md::ResourceDesc,
+    inner: usize,
+    _owned: ID3D11Resource,
+}
+
+struct MappedWrite {
+    resource: u32,
+    subresource: u32,
+    map_type: u32,
+    p_data: usize,
+    row_pitch: u32,
+    depth_pitch: u32,
+    inner: usize,
+}
+
+struct ActiveFrame {
+    frame: u32,
+    start: BTreeMap<u32, Vec<u8>>,
+    commands: Vec<md::Command>,
+}
+
+struct LiveSwapchain {
+    buffers: BTreeMap<u32, u32>,
+}
+
+struct Settings {
+    path: PathBuf,
+    first: u32,
+    last: u32,
+}
+
+struct State {
+    settings: Settings,
+    device_inner: usize,
+    context_inner: usize,
+    next_id: u32,
+    frames: u32,
+    finished: bool,
+    records: Vec<md::Record>,
+    resources: BTreeMap<u32, LiveResource>,
+    objects: BTreeMap<usize, u32>,
+    swapchains: BTreeMap<u32, LiveSwapchain>,
+    mapped: Vec<MappedWrite>,
+    active: Option<ActiveFrame>,
+}
+
+fn state() -> MutexGuard<'static, State> {
+    STATE
+        .get()
+        .expect("direct3d11 capture state exists")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn failure_message(message: &str) {
+    eprintln!("w {message}");
+    let Some(path) = FAILURE_PATH.get() else {
+        return;
+    };
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".part");
+    let temporary = PathBuf::from(temporary);
+    let _ = std::fs::write(&temporary, message);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::rename(&temporary, path);
+}
+
+fn abort_capture(message: &str) -> ! {
+    failure_message(message);
+    std::process::abort()
+}
+
+fn parse_frame_range(text: &str) -> Option<(u32, u32)> {
+    if let Some((first, last)) = text.split_once("..") {
+        let first: u32 = first.parse().ok()?;
+        let last: u32 = last.parse().ok()?;
+        (first > 0 && last >= first).then_some((first, last))
+    } else {
+        let frame: u32 = text.parse().ok()?;
+        (frame > 0).then_some((frame, frame))
+    }
+}
+
+fn settings_from_environment() -> Option<Settings> {
+    if std::env::var_os(CAPTURE_ACTIVE_ENV).as_deref() != Some(OsStr::new("1")) {
+        return None;
+    }
+    let path = std::env::var_os(CAPTURE_PATH_ENV)?;
+    let path = PathBuf::from(path);
+    let (first, last) = std::env::var(CAPTURE_FRAME_ENV)
+        .ok()
+        .and_then(|text| parse_frame_range(&text))
+        .unwrap_or((1, 1));
+    Some(Settings { path, first, last })
+}
+
+pub(crate) fn attach() -> Result<(), String> {
+    let Some(settings) = settings_from_environment() else {
+        return Ok(());
+    };
+    let mut failure = settings.path.as_os_str().to_owned();
+    failure.push(".failure");
+    let _ = FAILURE_PATH.set(PathBuf::from(failure));
+    let initial = State {
+        settings,
+        device_inner: 0,
+        context_inner: 0,
+        next_id: 1,
+        frames: 0,
+        finished: false,
+        records: Vec::new(),
+        resources: BTreeMap::new(),
+        objects: BTreeMap::new(),
+        swapchains: BTreeMap::new(),
+        mapped: Vec::new(),
+        active: None,
+    };
+    STATE
+        .set(Mutex::new(initial))
+        .map_err(|_| "Direct3D 11 capture state was already set".to_owned())
+}
+
+pub(crate) unsafe extern "system" fn create_device_hook(
+    adapter: *mut c_void,
+    driver_type: D3D_DRIVER_TYPE,
+    software: windows::Win32::Foundation::HMODULE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+    feature_levels: *const D3D_FEATURE_LEVEL,
+    feature_levels_count: u32,
+    sdk_version: u32,
+    device: *mut *mut c_void,
+    feature_level: *mut D3D_FEATURE_LEVEL,
+    immediate_context: *mut *mut c_void,
+) -> HRESULT {
+    let original = ORIGINAL_CREATE_DEVICE.load(Ordering::Acquire);
+    if original == 0 {
+        abort_capture("D3D11CreateDevice was called without a captured entry point");
+    }
+    let original: unsafe extern "system" fn(
+        *mut c_void,
+        D3D_DRIVER_TYPE,
+        windows::Win32::Foundation::HMODULE,
+        D3D11_CREATE_DEVICE_FLAG,
+        *const D3D_FEATURE_LEVEL,
+        u32,
+        u32,
+        *mut *mut c_void,
+        *mut D3D_FEATURE_LEVEL,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(original) };
+    let result = unsafe {
+        original(
+            adapter,
+            driver_type,
+            software,
+            flags,
+            feature_levels,
+            feature_levels_count,
+            sdk_version,
+            device,
+            feature_level,
+            immediate_context,
+        )
+    };
+    if result.0 < 0 || device.is_null() {
+        return result;
+    }
+    let raw_device = unsafe { *device };
+    if raw_device.is_null() {
+        return result;
+    }
+    let level = if feature_level.is_null() {
+        D3D_FEATURE_LEVEL(0)
+    } else {
+        unsafe { *feature_level }
+    };
+    let wrapped_device = unsafe { wrap_device(raw_device, level) };
+    unsafe { *device = wrapped_device };
+    if !immediate_context.is_null() {
+        let raw_context = unsafe { *immediate_context };
+        if !raw_context.is_null() {
+            let wrapped_context = unsafe { wrap_context(raw_context) };
+            unsafe { *immediate_context = wrapped_context };
+        }
+    }
+    result
+}
+
+pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
+    adapter: *mut c_void,
+    driver_type: D3D_DRIVER_TYPE,
+    software: windows::Win32::Foundation::HMODULE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+    feature_levels: *const D3D_FEATURE_LEVEL,
+    feature_levels_count: u32,
+    sdk_version: u32,
+    swapchain_desc: *const windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC,
+    swapchain: *mut *mut c_void,
+    device: *mut *mut c_void,
+    feature_level: *mut D3D_FEATURE_LEVEL,
+    immediate_context: *mut *mut c_void,
+) -> HRESULT {
+    let original = ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN.load(Ordering::Acquire);
+    if original == 0 {
+        abort_capture("D3D11CreateDeviceAndSwapChain was called without a captured entry point");
+    }
+    let original: unsafe extern "system" fn(
+        *mut c_void,
+        D3D_DRIVER_TYPE,
+        windows::Win32::Foundation::HMODULE,
+        D3D11_CREATE_DEVICE_FLAG,
+        *const D3D_FEATURE_LEVEL,
+        u32,
+        u32,
+        *const windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC,
+        *mut *mut c_void,
+        *mut *mut c_void,
+        *mut D3D_FEATURE_LEVEL,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(original) };
+    let result = unsafe {
+        original(
+            adapter,
+            driver_type,
+            software,
+            flags,
+            feature_levels,
+            feature_levels_count,
+            sdk_version,
+            swapchain_desc,
+            swapchain,
+            device,
+            feature_level,
+            immediate_context,
+        )
+    };
+    if result.0 < 0 || device.is_null() {
+        return result;
+    }
+    let raw_device = unsafe { *device };
+    if raw_device.is_null() {
+        return result;
+    }
+    let level = if feature_level.is_null() {
+        D3D_FEATURE_LEVEL(0)
+    } else {
+        unsafe { *feature_level }
+    };
+    let wrapped_device = unsafe { wrap_device(raw_device, level) };
+    unsafe { *device = wrapped_device };
+    if !immediate_context.is_null() {
+        let raw_context = unsafe { *immediate_context };
+        if !raw_context.is_null() {
+            let wrapped_context = unsafe { wrap_context(raw_context) };
+            unsafe { *immediate_context = wrapped_context };
+        }
+    }
+    if !swapchain.is_null() {
+        let raw_swapchain = unsafe { *swapchain };
+        if !raw_swapchain.is_null() && !swapchain_desc.is_null() {
+            let desc = unsafe { *swapchain_desc };
+            let model = md::SwapchainDesc {
+                width: desc.BufferDesc.Width,
+                height: desc.BufferDesc.Height,
+                format: desc.BufferDesc.Format.0 as u32,
+                stereo: false,
+                sample_count: desc.SampleDesc.Count,
+                sample_quality: desc.SampleDesc.Quality,
+                buffer_usage: desc.BufferUsage.0,
+                buffer_count: desc.BufferCount,
+                scaling: 0,
+                swap_effect: desc.SwapEffect.0 as u32,
+                alpha_mode: 0,
+                flags: desc.Flags,
+            };
+            let wrapped = unsafe { wrap_swapchain(raw_swapchain, model) };
+            unsafe { *swapchain = wrapped };
+        }
+    }
+    result
+}
+
+unsafe fn raw_query_interface_iid(inner: *mut c_void, iid: &GUID) -> *mut c_void {
+    unsafe { raw_query_interface_object(inner, iid).unwrap_or(std::ptr::null_mut()) }
+}
+
+unsafe fn device_feature_level(inner: *mut c_void) -> u32 {
+    let vtable = unsafe { &**(inner as *const *const ID3D11Device_Vtbl) };
+    unsafe { (vtable.GetFeatureLevel)(inner).0 as u32 }
+}
+
+unsafe fn adapter_information(inner: *mut c_void) -> (String, u64) {
+    let dxgi_device_ptr = unsafe { raw_query_interface_iid(inner, &IDXGIDevice::IID) };
+    if dxgi_device_ptr.is_null() {
+        return ("Direct3D 11 adapter".to_owned(), 0);
+    }
+    let dxgi_device = unsafe { IDXGIDevice::from_raw(dxgi_device_ptr) };
+    let adapter = unsafe { dxgi_device.GetAdapter() };
+    let (name, luid) = match adapter {
+        Ok(adapter) => match unsafe { adapter.GetDesc() } {
+            Ok(desc) => {
+                let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+                    | u64::from(desc.AdapterLuid.LowPart);
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end]);
+                (name, luid)
+            }
+            Err(_) => ("Direct3D 11 adapter".to_owned(), 0),
+        },
+        Err(_) => ("Direct3D 11 adapter".to_owned(), 0),
+    };
+    (name, luid)
+}
+
+unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_void {
+    let mut guard = state();
+    if guard.device_inner != 0 {
+        drop(guard);
+        abort_capture("the captured program created more than one Direct3D 11 device");
+    }
+    guard.device_inner = inner as usize;
+    DEVICE_ACTIVE.store(true, Ordering::Release);
+    let feature_level = if level.0 != 0 {
+        level.0 as u32
+    } else {
+        unsafe { device_feature_level(inner) }
+    };
+    let (name, adapter_luid) = unsafe { adapter_information(inner) };
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    guard.records.push(md::Record::CaptureInfo(md::CaptureInfo {
+        tool_version: lampas_core::VERSION.to_owned(),
+        feature_level,
+        executable: std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        started_unix_seconds: started,
+        process_id: std::process::id(),
+    }));
+    guard.records.push(md::Record::Device(md::DeviceInfo {
+        name,
+        adapter_luid,
+        feature_level,
+    }));
+    drop(guard);
+    let mut table = device_table();
+    set_common(&mut table);
+    unsafe { wrap_object(inner, Kind::Device, 0, table) }
+}
+
+unsafe fn wrap_context(inner: *mut c_void) -> *mut c_void {
+    {
+        let mut guard = state();
+        guard.context_inner = inner as usize;
+    }
+    let mut table = context_table();
+    set_common(&mut table);
+    unsafe { wrap_object(inner, Kind::Context, 0, table) }
+}
+
+unsafe fn wrap_swapchain(inner: *mut c_void, desc: md::SwapchainDesc) -> *mut c_void {
+    if state().finished {
+        return inner;
+    }
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        return inner;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.records.push(md::Record::Swapchain {
+        id: ObjectId::from_raw(id),
+        swapchain: desc,
+    });
+    guard.swapchains.insert(
+        id,
+        LiveSwapchain {
+            buffers: BTreeMap::new(),
+        },
+    );
+    drop(guard);
+    let mut table = swapchain_table();
+    set_common(&mut table);
+    unsafe { wrap_object(inner, Kind::Swapchain, id, table) }
+}
+
+pub(crate) unsafe fn wrap_factory_swapchain(
+    inner: *mut c_void,
+    desc: md::SwapchainDesc,
+) -> *mut c_void {
+    unsafe { wrap_swapchain(inner, desc) }
+}
+
+fn interface_candidates(kind: Kind) -> Vec<GUID> {
+    let unknown = windows::core::IUnknown::IID;
+    match kind {
+        Kind::Device => vec![
+            unknown,
+            ID3D11Device::IID,
+            ID3D11Device1::IID,
+            ID3D11Device2::IID,
+            ID3D11Device3::IID,
+            ID3D11Device4::IID,
+            ID3D11Device5::IID,
+        ],
+        Kind::Context => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11DeviceContext::IID,
+            ID3D11DeviceContext1::IID,
+            ID3D11DeviceContext2::IID,
+            ID3D11DeviceContext3::IID,
+            ID3D11DeviceContext4::IID,
+        ],
+        Kind::Buffer => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11Resource::IID,
+            ID3D11Buffer::IID,
+        ],
+        Kind::Texture2D => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11Resource::IID,
+            ID3D11Texture2D::IID,
+        ],
+        Kind::RenderTargetView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11RenderTargetView::IID,
+        ],
+        Kind::DepthStencilView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11DepthStencilView::IID,
+        ],
+        Kind::ShaderResourceView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11ShaderResourceView::IID,
+        ],
+        Kind::UnorderedAccessView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11UnorderedAccessView::IID,
+        ],
+        Kind::VertexShader => vec![unknown, ID3D11DeviceChild::IID, ID3D11VertexShader::IID],
+        Kind::PixelShader => vec![unknown, ID3D11DeviceChild::IID, ID3D11PixelShader::IID],
+        Kind::ComputeShader => vec![unknown, ID3D11DeviceChild::IID, ID3D11ComputeShader::IID],
+        Kind::InputLayout => vec![unknown, ID3D11DeviceChild::IID, ID3D11InputLayout::IID],
+        Kind::RasterizerState => vec![unknown, ID3D11DeviceChild::IID, ID3D11RasterizerState::IID],
+        Kind::DepthStencilState => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11DepthStencilState::IID,
+        ],
+        Kind::BlendState => vec![unknown, ID3D11DeviceChild::IID, ID3D11BlendState::IID],
+        Kind::SamplerState => vec![unknown, ID3D11DeviceChild::IID, ID3D11SamplerState::IID],
+        Kind::Swapchain => vec![
+            unknown,
+            windows::Win32::Graphics::Dxgi::IDXGIObject::IID,
+            windows::Win32::Graphics::Dxgi::IDXGIDeviceSubObject::IID,
+            windows::Win32::Graphics::Dxgi::IDXGISwapChain::IID,
+            windows::Win32::Graphics::Dxgi::IDXGISwapChain1::IID,
+            windows::Win32::Graphics::Dxgi::IDXGISwapChain2::IID,
+            windows::Win32::Graphics::Dxgi::IDXGISwapChain3::IID,
+            windows::Win32::Graphics::Dxgi::IDXGISwapChain4::IID,
+        ],
+    }
+}
+
+unsafe fn wrap_object(
+    inner: *mut c_void,
+    kind: Kind,
+    object_id: u32,
+    table: Vec<usize>,
+) -> *mut c_void {
+    let interfaces = interface_candidates(kind)
+        .into_iter()
+        .filter(|iid| unsafe { raw_query_interface(inner, iid) })
+        .collect();
+    let storage = table.into_boxed_slice();
+    let vtable = storage.as_ptr();
+    let wrapper = Box::new(Wrapper {
+        vtable,
+        kind,
+        inner,
+        refs: AtomicU32::new(1),
+        object_id,
+        interfaces,
+        _storage: storage,
+    });
+    let pointer = Box::into_raw(wrapper).cast::<c_void>();
+    wrapper_registry().insert(
+        pointer as usize,
+        WrapperEntry {
+            inner: inner as usize,
+            object_id,
+        },
+    );
+    pointer
+}
+
+fn set_common(table: &mut [usize]) {
+    table[0] = wrapper_query_interface as *const () as usize;
+    table[1] = wrapper_add_ref as *const () as usize;
+    table[2] = wrapper_release as *const () as usize;
+}
+
+unsafe fn wrapper_from(this: *mut c_void) -> &'static Wrapper {
+    unsafe { &*(this as *const Wrapper) }
+}
+
+unsafe extern "system" fn wrapper_add_ref(this: *mut c_void) -> u32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    wrapper.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let previous = wrapper.refs.fetch_sub(1, Ordering::AcqRel);
+    if previous > 1 {
+        return previous - 1;
+    }
+    let inner = wrapper.inner;
+    wrapper_registry().remove(&(this as usize));
+    let original = unsafe { *(inner as *const *const usize) };
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*original.add(2)) };
+    let remaining = unsafe { release(inner) };
+    drop(unsafe { Box::from_raw(this as *mut Wrapper) });
+    remaining
+}
+
+unsafe extern "system" fn wrapper_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    if riid.is_null() || output.is_null() {
+        return HRESULT(-2147467261);
+    }
+    let wrapper = unsafe { wrapper_from(this) };
+    let iid = unsafe { &*riid };
+    if wrapper.interfaces.contains(iid) {
+        wrapper.refs.fetch_add(1, Ordering::AcqRel);
+        unsafe { *output = this };
+        return HRESULT(0);
+    }
+    let raw = unsafe { raw_query_interface_iid(wrapper.inner, iid) };
+    if raw.is_null() {
+        HRESULT(-2147467262)
+    } else {
+        unsafe { *output = raw };
+        HRESULT(0)
+    }
+}
+
+fn resolve_object(pointer: *mut c_void, what: &str) -> Result<(usize, u32), String> {
+    if pointer.is_null() {
+        return Err(format!("Direct3D 11 {what} pointer is null"));
+    }
+    let registry = wrapper_registry();
+    if let Some(entry) = registry.get(&(pointer as usize)) {
+        if entry.object_id == 0 {
+            return Err(format!(
+                "Direct3D 11 {what} wrapper 0x{:x} was not recorded by the capture",
+                pointer as usize
+            ));
+        }
+        return Ok((entry.inner, entry.object_id));
+    }
+    drop(registry);
+    let guard = state();
+    if let Some(id) = guard.objects.get(&(pointer as usize)) {
+        return Ok((pointer as usize, *id));
+    }
+    Err(format!(
+        "Direct3D 11 {what} pointer 0x{:x} is not tracked by the capture",
+        pointer as usize
+    ))
+}
+
+fn resolve_optional_object(
+    pointer: *mut c_void,
+    what: &str,
+) -> Result<Option<(usize, u32)>, String> {
+    if pointer.is_null() {
+        Ok(None)
+    } else {
+        resolve_object(pointer, what).map(Some)
+    }
+}
+
+fn resolve_resource(pointer: *mut c_void) -> Result<(usize, u32, md::ResourceDesc), String> {
+    let (inner, id) = resolve_object(pointer, "resource")?;
+    let guard = state();
+    let resource = guard
+        .resources
+        .get(&id)
+        .ok_or_else(|| format!("Direct3D 11 resource {id} is not tracked by the capture"))?;
+    Ok((inner, id, resource.desc.clone()))
+}
+
+type ResolvedObject = (Option<usize>, Option<u32>);
+
+fn resolve_object_list(
+    start_slot: u32,
+    count: u32,
+    pointers: *const *mut c_void,
+    what: &str,
+) -> Result<Vec<ResolvedObject>, String> {
+    if count != 0 && pointers.is_null() {
+        return Err(format!("Direct3D 11 {what} pointer array is null"));
+    }
+    let mut result = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let pointer = unsafe { *pointers.add(index) };
+        match resolve_optional_object(pointer, what)? {
+            Some((inner, id)) => result.push((Some(inner), Some(id))),
+            None => result.push((None, None)),
+        }
+    }
+    let _ = start_slot;
+    Ok(result)
+}
+
+unsafe fn device_vtable(inner: *mut c_void) -> &'static ID3D11Device_Vtbl {
+    unsafe { &**(inner as *const *const ID3D11Device_Vtbl) }
+}
+
+unsafe fn context_vtable(inner: *mut c_void) -> &'static ID3D11DeviceContext_Vtbl {
+    unsafe { &**(inner as *const *const ID3D11DeviceContext_Vtbl) }
+}
+
+fn device_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D11Device5_Vtbl>() / 8;
+    let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateBuffer) / 8] =
+        device_create_buffer as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateTexture2D) / 8] =
+        device_create_texture2d as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateShaderResourceView) / 8] =
+        device_create_shader_resource_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateUnorderedAccessView) / 8] =
+        device_create_unordered_access_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateRenderTargetView) / 8] =
+        device_create_render_target_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateDepthStencilView) / 8] =
+        device_create_depth_stencil_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateInputLayout) / 8] =
+        device_create_input_layout as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateVertexShader) / 8] =
+        device_create_vertex_shader as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreatePixelShader) / 8] =
+        device_create_pixel_shader as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateComputeShader) / 8] =
+        device_create_compute_shader as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateBlendState) / 8] =
+        device_create_blend_state as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateDepthStencilState) / 8] =
+        device_create_depth_stencil_state as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateRasterizerState) / 8] =
+        device_create_rasterizer_state as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, CreateSamplerState) / 8] =
+        device_create_sampler_state as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, GetImmediateContext) / 8] =
+        device_get_immediate_context as *const () as usize;
+    for slot in [
+        std::mem::offset_of!(ID3D11Device_Vtbl, CheckFormatSupport) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, CheckMultisampleQualityLevels) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, CheckCounterInfo) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, CheckCounter) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, CheckFeatureSupport) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, GetPrivateData) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, SetPrivateData) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, SetPrivateDataInterface) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, GetFeatureLevel) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, GetCreationFlags) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, GetDeviceRemovedReason) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, GetExceptionMode) / 8,
+        std::mem::offset_of!(ID3D11Device_Vtbl, SetExceptionMode) / 8,
+    ] {
+        table[slot] = forwarder(slot);
+    }
+    set_common(&mut table);
+    table
+}
+
+fn context_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D11DeviceContext4_Vtbl>() / 8;
+    let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
+    for (offset, entry) in table[3..=6].iter_mut().enumerate() {
+        *entry = forwarder(offset + 3);
+    }
+    for (field, handler) in [
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSSetConstantBuffers) / 8,
+            context_vs_set_constant_buffers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSSetShaderResources) / 8,
+            context_ps_set_shader_resources as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSSetShader) / 8,
+            context_ps_set_shader as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSSetSamplers) / 8,
+            context_ps_set_samplers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSSetShader) / 8,
+            context_vs_set_shader as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DrawIndexed) / 8,
+            context_draw_indexed as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, Draw) / 8,
+            context_draw as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, Map) / 8,
+            context_map as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, Unmap) / 8,
+            context_unmap as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSSetConstantBuffers) / 8,
+            context_ps_set_constant_buffers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IASetInputLayout) / 8,
+            context_set_input_layout as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IASetVertexBuffers) / 8,
+            context_set_vertex_buffers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IASetIndexBuffer) / 8,
+            context_set_index_buffer as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DrawIndexedInstanced) / 8,
+            context_draw_indexed_instanced as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DrawInstanced) / 8,
+            context_draw_instanced as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IASetPrimitiveTopology) / 8,
+            context_set_primitive_topology as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSSetShaderResources) / 8,
+            context_vs_set_shader_resources as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSSetSamplers) / 8,
+            context_vs_set_samplers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMSetRenderTargets) / 8,
+            context_set_render_targets as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(
+                ID3D11DeviceContext_Vtbl,
+                OMSetRenderTargetsAndUnorderedAccessViews
+            ) / 8,
+            context_set_render_targets_and_unordered_access_views as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMSetBlendState) / 8,
+            context_set_blend_state as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMSetDepthStencilState) / 8,
+            context_set_depth_stencil_state as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, Dispatch) / 8,
+            context_dispatch as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, RSSetState) / 8,
+            context_set_rasterizer_state as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, RSSetViewports) / 8,
+            context_set_viewports as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, RSSetScissorRects) / 8,
+            context_set_scissor_rects as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CopySubresourceRegion) / 8,
+            context_copy_subresource_region as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CopyResource) / 8,
+            context_copy_resource as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, UpdateSubresource) / 8,
+            context_update_subresource as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, ClearRenderTargetView) / 8,
+            context_clear_render_target_view as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, ClearUnorderedAccessViewUint) / 8,
+            context_clear_unordered_access_view_uint as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, ClearUnorderedAccessViewFloat) / 8,
+            context_clear_unordered_access_view_float as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, ClearDepthStencilView) / 8,
+            context_clear_depth_stencil_view as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GenerateMips) / 8,
+            context_generate_mips as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, SetResourceMinLOD) / 8,
+            context_set_resource_min_lod as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetResourceMinLOD) / 8,
+            context_get_resource_min_lod as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, ResolveSubresource) / 8,
+            context_resolve_subresource as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSSetShaderResources) / 8,
+            context_cs_set_shader_resources as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSSetUnorderedAccessViews) / 8,
+            context_set_unordered_access_views as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSSetShader) / 8,
+            context_cs_set_shader as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSSetSamplers) / 8,
+            context_cs_set_samplers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSSetConstantBuffers) / 8,
+            context_cs_set_constant_buffers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, ClearState) / 8,
+            context_clear_state as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, Flush) / 8,
+            context_flush as *const () as usize,
+        ),
+    ] {
+        table[field] = handler;
+    }
+    for slot in [
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSGetConstantBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSGetShaderResources) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSGetShader) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSGetSamplers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSGetShader) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, PSGetConstantBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IAGetInputLayout) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IAGetVertexBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IAGetIndexBuffer) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GSGetConstantBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GSGetShader) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, IAGetPrimitiveTopology) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSGetShaderResources) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSGetSamplers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetPredication) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GSGetShaderResources) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GSGetSamplers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMGetRenderTargets) / 8,
+        std::mem::offset_of!(
+            ID3D11DeviceContext_Vtbl,
+            OMGetRenderTargetsAndUnorderedAccessViews
+        ) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMGetBlendState) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMGetDepthStencilState) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, SOGetTargets) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, RSGetState) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, RSGetViewports) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, RSGetScissorRects) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, HSGetShaderResources) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, HSGetShader) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, HSGetSamplers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, HSGetConstantBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DSGetShaderResources) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DSGetShader) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DSGetSamplers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, DSGetConstantBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSGetShaderResources) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSGetUnorderedAccessViews) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSGetShader) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSGetSamplers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, CSGetConstantBuffers) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetType) / 8,
+        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetContextFlags) / 8,
+    ] {
+        table[slot] = forwarder(slot);
+    }
+    set_common(&mut table);
+    table
+}
+
+fn forward_all_table(slots: usize) -> Vec<usize> {
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    table
+}
+
+fn table_for(kind: Kind) -> Vec<usize> {
+    match kind {
+        Kind::Device => device_table(),
+        Kind::Context => context_table(),
+        Kind::Buffer => forward_all_table(std::mem::size_of::<ID3D11Buffer_Vtbl>() / 8),
+        Kind::Texture2D => forward_all_table(std::mem::size_of::<ID3D11Texture2D_Vtbl>() / 8),
+        Kind::RenderTargetView => {
+            forward_all_table(std::mem::size_of::<ID3D11RenderTargetView_Vtbl>() / 8)
+        }
+        Kind::DepthStencilView => {
+            forward_all_table(std::mem::size_of::<ID3D11DepthStencilView_Vtbl>() / 8)
+        }
+        Kind::ShaderResourceView => {
+            forward_all_table(std::mem::size_of::<ID3D11ShaderResourceView_Vtbl>() / 8)
+        }
+        Kind::UnorderedAccessView => {
+            forward_all_table(std::mem::size_of::<ID3D11UnorderedAccessView_Vtbl>() / 8)
+        }
+        Kind::VertexShader => forward_all_table(std::mem::size_of::<ID3D11VertexShader_Vtbl>() / 8),
+        Kind::PixelShader => forward_all_table(std::mem::size_of::<ID3D11PixelShader_Vtbl>() / 8),
+        Kind::ComputeShader => {
+            forward_all_table(std::mem::size_of::<ID3D11ComputeShader_Vtbl>() / 8)
+        }
+        Kind::InputLayout => forward_all_table(std::mem::size_of::<ID3D11InputLayout_Vtbl>() / 8),
+        Kind::RasterizerState => {
+            forward_all_table(std::mem::size_of::<ID3D11RasterizerState_Vtbl>() / 8)
+        }
+        Kind::DepthStencilState => {
+            forward_all_table(std::mem::size_of::<ID3D11DepthStencilState_Vtbl>() / 8)
+        }
+        Kind::BlendState => forward_all_table(std::mem::size_of::<ID3D11BlendState_Vtbl>() / 8),
+        Kind::SamplerState => forward_all_table(std::mem::size_of::<ID3D11SamplerState_Vtbl>() / 8),
+        Kind::Swapchain => swapchain_table(),
+    }
+}
+
+fn swapchain_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<windows::Win32::Graphics::Dxgi::IDXGISwapChain4_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    let present = std::mem::offset_of!(IDXGISwapChain_Vtbl, Present) / 8;
+    table[present] = swapchain_present as *const () as usize;
+    let get_buffer = std::mem::offset_of!(IDXGISwapChain_Vtbl, GetBuffer) / 8;
+    table[get_buffer] = swapchain_get_buffer as *const () as usize;
+    let present1 = std::mem::offset_of!(IDXGISwapChain1_Vtbl, Present1) / 8;
+    table[present1] = swapchain_present1 as *const () as usize;
+    let resize = std::mem::offset_of!(IDXGISwapChain_Vtbl, ResizeBuffers) / 8;
+    table[resize] = blocker(resize);
+    let resize1 = std::mem::offset_of!(IDXGISwapChain3_Vtbl, ResizeBuffers1) / 8;
+    table[resize1] = blocker(resize1);
+    set_common(&mut table);
+    table
+}
+
+fn register_resource_locked(
+    guard: &mut State,
+    raw: *mut c_void,
+    desc: md::ResourceDesc,
+    kind: Kind,
+) -> (u32, *mut c_void) {
+    let id = guard.next_id;
+    guard.next_id += 1;
+    unsafe { raw_add_ref(raw) };
+    let owned = unsafe { ID3D11Resource::from_raw(raw) };
+    guard.resources.insert(
+        id,
+        LiveResource {
+            id,
+            desc: desc.clone(),
+            inner: raw as usize,
+            _owned: owned,
+        },
+    );
+    guard.objects.insert(raw as usize, id);
+    guard.records.push(md::Record::Resource {
+        id: ObjectId::from_raw(id),
+        resource: desc,
+    });
+    let wrapped = unsafe { wrap_object(raw, kind, id, table_for(kind)) };
+    (id, wrapped)
+}
+
+unsafe fn wrap_recorded_object(
+    raw: *mut c_void,
+    kind: Kind,
+    build: impl FnOnce(ObjectId) -> md::Record,
+) -> *mut c_void {
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        return raw;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.objects.insert(raw as usize, id);
+    guard.records.push(build(object));
+    drop(guard);
+    unsafe { wrap_object(raw, kind, id, table_for(kind)) }
+}
+
+unsafe fn buffer_desc_of(raw: *mut c_void) -> md::BufferDesc {
+    let vtable = unsafe { &**(raw as *const *const ID3D11Buffer_Vtbl) };
+    let mut desc = D3D11_BUFFER_DESC::default();
+    unsafe { (vtable.GetDesc)(raw, &mut desc) };
+    translate::buffer_desc_from_windows(&desc)
+}
+
+unsafe fn texture_desc_of(raw: *mut c_void) -> Result<md::Texture2DDesc, String> {
+    let texture_ptr = unsafe { raw_query_interface_iid(raw, &ID3D11Texture2D::IID) };
+    if texture_ptr.is_null() {
+        return Err("Direct3D 11 swapchain buffer does not expose ID3D11Texture2D".to_owned());
+    }
+    let texture = unsafe { ID3D11Texture2D::from_raw(texture_ptr) };
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    let vtable = unsafe { &**(texture_ptr as *const *const ID3D11Texture2D_Vtbl) };
+    unsafe { (vtable.GetDesc)(texture_ptr, &mut desc) };
+    drop(texture);
+    Ok(translate::texture_desc_from_windows(&desc))
+}
+
+unsafe fn render_target_view_desc(raw: *mut c_void) -> D3D11_RENDER_TARGET_VIEW_DESC {
+    let vtable = unsafe { &**(raw as *const *const ID3D11RenderTargetView_Vtbl) };
+    let mut desc = D3D11_RENDER_TARGET_VIEW_DESC::default();
+    unsafe { (vtable.GetDesc)(raw, &mut desc) };
+    desc
+}
+
+unsafe fn depth_stencil_view_desc(raw: *mut c_void) -> D3D11_DEPTH_STENCIL_VIEW_DESC {
+    let vtable = unsafe { &**(raw as *const *const ID3D11DepthStencilView_Vtbl) };
+    let mut desc = D3D11_DEPTH_STENCIL_VIEW_DESC::default();
+    unsafe { (vtable.GetDesc)(raw, &mut desc) };
+    desc
+}
+
+unsafe fn shader_resource_view_desc(raw: *mut c_void) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
+    let vtable = unsafe { &**(raw as *const *const ID3D11ShaderResourceView_Vtbl) };
+    let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+    unsafe { (vtable.GetDesc)(raw, &mut desc) };
+    desc
+}
+
+unsafe fn unordered_access_view_desc(raw: *mut c_void) -> D3D11_UNORDERED_ACCESS_VIEW_DESC {
+    let vtable = unsafe { &**(raw as *const *const ID3D11UnorderedAccessView_Vtbl) };
+    let mut desc = D3D11_UNORDERED_ACCESS_VIEW_DESC::default();
+    unsafe { (vtable.GetDesc)(raw, &mut desc) };
+    desc
+}
+
+fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
+    let device =
+        ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
+    let context = ManuallyDrop::new(unsafe {
+        ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
+    });
+    let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
+        .resources
+        .values()
+        .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
+        .collect();
+    let mut start = BTreeMap::new();
+    for (id, inner, desc) in resources {
+        let data =
+            unsafe { content::read_contents(&device, &context, inner as *mut c_void, &desc) }
+                .map_err(|message| {
+                    format!(
+                        "Direct3D 11 capture could not read resource {id} start content: {message}"
+                    )
+                })?;
+        start.insert(id, data);
+    }
+    guard.records.push(md::Record::FrameBegin(frame));
+    guard.active = Some(ActiveFrame {
+        frame,
+        start,
+        commands: Vec::new(),
+    });
+    Ok(())
+}
+
+fn finish_frame(
+    guard: &mut State,
+    present: md::Present,
+) -> Result<Option<(PathBuf, Vec<md::Record>)>, String> {
+    let Some(active) = guard.active.take() else {
+        return Ok(None);
+    };
+    let frame = active.frame;
+    let device =
+        ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
+    let context = ManuallyDrop::new(unsafe {
+        ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
+    });
+    let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
+        .resources
+        .values()
+        .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
+        .collect();
+    let mut end = BTreeMap::new();
+    for (id, inner, desc) in &resources {
+        let data =
+            unsafe { content::read_contents(&device, &context, *inner as *mut c_void, desc) }
+                .map_err(|message| {
+                    format!(
+                        "Direct3D 11 capture could not read resource {id} end content: {message}"
+                    )
+                })?;
+        end.insert(*id, data);
+    }
+    if !active.commands.is_empty() {
+        guard.records.push(md::Record::Commands {
+            frame,
+            commands: active.commands,
+        });
+    }
+    guard.records.push(md::Record::Present { frame, present });
+    guard.records.push(md::Record::FrameEnd(frame));
+    for (id, data) in active.start {
+        guard.records.push(md::Record::Content {
+            frame,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(id),
+            data,
+        });
+    }
+    for (id, data) in end {
+        guard.records.push(md::Record::Content {
+            frame,
+            stage: ContentStage::End,
+            resource: ObjectId::from_raw(id),
+            data,
+        });
+    }
+    guard.frames = frame;
+    if frame != guard.settings.last {
+        return Ok(None);
+    }
+    guard.finished = true;
+    let path = guard.settings.path.clone();
+    let records = std::mem::take(&mut guard.records);
+    guard.resources.clear();
+    guard.objects.clear();
+    guard.swapchains.clear();
+    guard.mapped.clear();
+    Ok(Some((path, records)))
+}
+
+fn publish_records(path: PathBuf, records: Vec<md::Record>) {
+    if let Err(error) = crate::d3d11::write(&path, &records) {
+        failure_message(&format!(
+            "Direct3D 11 capture could not be written: {error}"
+        ));
+    }
+}
+
+fn prepare_frame() {
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    let frame = guard.frames + 1;
+    if frame < guard.settings.first || frame > guard.settings.last {
+        return;
+    }
+    if guard.active.is_none()
+        && let Err(message) = begin_frame(&mut guard, frame)
+    {
+        drop(guard);
+        abort_capture(&message);
+    }
+}
+
+fn append_command(command: md::Command) {
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    let frame = guard.frames + 1;
+    if let Some(active) = guard.active.as_mut()
+        && active.frame == frame
+    {
+        active.commands.push(command);
+    }
+}
+
+unsafe fn current_buffer_index(swapchain: *mut c_void) -> u32 {
+    let pointer = unsafe { raw_query_interface_iid(swapchain, &IDXGISwapChain3::IID) };
+    if pointer.is_null() {
+        return 0;
+    }
+    let swapchain3 = unsafe { IDXGISwapChain3::from_raw(pointer) };
+    let index = unsafe { swapchain3.GetCurrentBackBufferIndex() };
+    drop(swapchain3);
+    index
+}
+
+unsafe fn ensure_swapchain_buffer(
+    guard: &mut State,
+    wrapper: &Wrapper,
+    index: u32,
+) -> Result<u32, String> {
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+    let mut raw = std::ptr::null_mut();
+    let result =
+        unsafe { (vtable.GetBuffer)(wrapper.inner, index, &ID3D11Texture2D::IID, &mut raw) };
+    if result.0 < 0 || raw.is_null() {
+        return Err(format!(
+            "Direct3D 11 swap chain GetBuffer({index}) failed with 0x{:08x}",
+            result.0
+        ));
+    }
+    let desc = unsafe { texture_desc_of(raw)? };
+    let (id, wrapped) = register_resource_locked(
+        guard,
+        raw,
+        md::ResourceDesc {
+            kind: md::ResourceKind::Texture2D(desc),
+            initial: None,
+        },
+        Kind::Texture2D,
+    );
+    unsafe { raw_release(wrapped) };
+    if let Some(swapchain) = guard.swapchains.get_mut(&wrapper.object_id) {
+        swapchain.buffers.insert(index, id);
+    }
+    Ok(id)
+}
+
+unsafe extern "system" fn swapchain_get_buffer(
+    this: *mut c_void,
+    index: u32,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+    let result = unsafe { (vtable.GetBuffer)(wrapper.inner, index, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    if state().finished {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let existing = guard
+        .swapchains
+        .get(&wrapper.object_id)
+        .and_then(|swapchain| swapchain.buffers.get(&index).copied())
+        .or_else(|| {
+            guard
+                .resources
+                .values()
+                .find(|resource| resource.inner == raw as usize)
+                .map(|resource| resource.id)
+        });
+    let wrapped = match existing {
+        Some(id) => unsafe { wrap_object(raw, Kind::Texture2D, id, table_for(Kind::Texture2D)) },
+        None => {
+            let desc = match unsafe { texture_desc_of(raw) } {
+                Ok(desc) => desc,
+                Err(message) => {
+                    drop(guard);
+                    abort_capture(&message);
+                }
+            };
+            let (id, wrapped) = register_resource_locked(
+                &mut guard,
+                raw,
+                md::ResourceDesc {
+                    kind: md::ResourceKind::Texture2D(desc),
+                    initial: None,
+                },
+                Kind::Texture2D,
+            );
+            if let Some(swapchain) = guard.swapchains.get_mut(&wrapper.object_id) {
+                swapchain.buffers.insert(index, id);
+            }
+            wrapped
+        }
+    };
+    if let Some(swapchain) = guard.swapchains.get_mut(&wrapper.object_id)
+        && let Some(id) = existing
+    {
+        swapchain.buffers.insert(index, id);
+    }
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn swapchain_present(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: windows::Win32::Graphics::Dxgi::DXGI_PRESENT,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe {
+        perform_present(wrapper, sync_interval, flags.0, || {
+            let vtable = &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl);
+            (vtable.Present)(wrapper.inner, sync_interval, flags)
+        })
+    }
+}
+
+unsafe extern "system" fn swapchain_present1(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: windows::Win32::Graphics::Dxgi::DXGI_PRESENT,
+    parameters: *const windows::Win32::Graphics::Dxgi::DXGI_PRESENT_PARAMETERS,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe {
+        perform_present(wrapper, sync_interval, flags.0, || {
+            let vtable = &**(wrapper.inner as *const *const IDXGISwapChain1_Vtbl);
+            (vtable.Present1)(wrapper.inner, sync_interval, flags, parameters)
+        })
+    }
+}
+
+unsafe fn perform_present(
+    wrapper: &Wrapper,
+    sync_interval: u32,
+    flags: u32,
+    original: impl FnOnce() -> HRESULT,
+) -> HRESULT {
+    if state().finished {
+        return original();
+    }
+    let mut pending = None;
+    {
+        let mut guard = state();
+        if guard.finished {
+            drop(guard);
+            return original();
+        }
+        let frame = guard.frames + 1;
+        if frame >= guard.settings.first && frame <= guard.settings.last {
+            if guard.active.is_none()
+                && let Err(message) = begin_frame(&mut guard, frame)
+            {
+                drop(guard);
+                abort_capture(&message);
+            }
+            let index = unsafe { current_buffer_index(wrapper.inner) };
+            let existing = guard
+                .swapchains
+                .get(&wrapper.object_id)
+                .and_then(|swapchain| swapchain.buffers.get(&index).copied());
+            let image = match existing {
+                Some(id) => id,
+                None => match unsafe { ensure_swapchain_buffer(&mut guard, wrapper, index) } {
+                    Ok(id) => id,
+                    Err(message) => {
+                        drop(guard);
+                        abort_capture(&message);
+                    }
+                },
+            };
+            let present = md::Present {
+                swapchain: ObjectId::from_raw(wrapper.object_id),
+                image_index: index,
+                image: ObjectId::from_raw(image),
+                sync_interval,
+                flags,
+            };
+            pending = match finish_frame(&mut guard, present) {
+                Ok(pending) => pending,
+                Err(message) => {
+                    drop(guard);
+                    abort_capture(&message);
+                }
+            };
+        } else {
+            guard.frames = frame;
+        }
+    }
+    if let Some((path, records)) = pending {
+        publish_records(path, records);
+    }
+    original()
+}
+
+const UNSUPPORTED_MISC_FLAGS: u32 = 2 | 256 | 2048 | 131072 | 262144 | 524288;
+
+unsafe fn buffer_initial_data(
+    desc: &md::BufferDesc,
+    initial: *const D3D11_SUBRESOURCE_DATA,
+) -> Option<Vec<u8>> {
+    if initial.is_null() || desc.byte_width == 0 {
+        return None;
+    }
+    let pointer = unsafe { (*initial).pSysMem };
+    if pointer.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), desc.byte_width as usize) }
+            .to_vec(),
+    )
+}
+
+unsafe fn texture_initial_data(
+    desc: &md::Texture2DDesc,
+    initial: *const D3D11_SUBRESOURCE_DATA,
+) -> Result<Option<Vec<u8>>, String> {
+    if initial.is_null() {
+        return Ok(None);
+    }
+    let layouts = texture2d_layout(desc)?;
+    let total = layouts
+        .last()
+        .map_or(0usize, |slice| (slice.offset + slice.len) as usize);
+    let mut data = vec![0u8; total];
+    for (index, slice) in layouts.iter().enumerate() {
+        let source = unsafe { &*initial.add(index) };
+        if source.pSysMem.is_null() {
+            return Err(format!(
+                "Direct3D 11 texture initial data for subresource {index} has a null pointer"
+            ));
+        }
+        for row in 0..slice.rows as usize {
+            let source_row = unsafe {
+                source
+                    .pSysMem
+                    .cast::<u8>()
+                    .add(row * source.SysMemPitch as usize)
+            };
+            let destination = slice.offset as usize + row * slice.row_bytes as usize;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    source_row,
+                    data.as_mut_ptr().add(destination),
+                    slice.row_bytes as usize,
+                );
+            }
+        }
+    }
+    Ok(Some(data))
+}
+
+unsafe extern "system" fn device_create_buffer(
+    this: *mut c_void,
+    desc: *const D3D11_BUFFER_DESC,
+    initial: *const D3D11_SUBRESOURCE_DATA,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateBuffer)(wrapper.inner, desc, initial, output) };
+    }
+    let result = unsafe { (vtable.CreateBuffer)(wrapper.inner, desc, initial, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let model = unsafe { buffer_desc_of(raw) };
+    if model.misc_flags & UNSUPPORTED_MISC_FLAGS != 0 {
+        abort_capture(&format!(
+            "Direct3D 11 buffer misc flags 0x{:x} are not supported yet",
+            model.misc_flags
+        ));
+    }
+    let initial = unsafe { buffer_initial_data(&model, initial) };
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let (_, wrapped) = register_resource_locked(
+        &mut guard,
+        raw,
+        md::ResourceDesc {
+            kind: md::ResourceKind::Buffer(model),
+            initial,
+        },
+        Kind::Buffer,
+    );
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_texture2d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE2D_DESC,
+    initial: *const D3D11_SUBRESOURCE_DATA,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateTexture2D)(wrapper.inner, desc, initial, output) };
+    }
+    let result = unsafe { (vtable.CreateTexture2D)(wrapper.inner, desc, initial, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let model = unsafe {
+        let texture_ptr = raw_query_interface_iid(raw, &ID3D11Texture2D::IID);
+        if texture_ptr.is_null() {
+            abort_capture("Direct3D 11 CreateTexture2D returned a non-texture object");
+        }
+        let texture = ID3D11Texture2D::from_raw(texture_ptr);
+        let mut raw_desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut raw_desc);
+        drop(texture);
+        translate::texture_desc_from_windows(&raw_desc)
+    };
+    if model.sample_count > 1 {
+        abort_capture(&format!(
+            "Direct3D 11 multisampled texture with {} samples is not supported yet",
+            model.sample_count
+        ));
+    }
+    if model.misc_flags & UNSUPPORTED_MISC_FLAGS != 0 {
+        abort_capture(&format!(
+            "Direct3D 11 texture misc flags 0x{:x} are not supported yet",
+            model.misc_flags
+        ));
+    }
+    if lampas_image::PixelFormat::dxgi_code_is_typeless(model.format) {
+        abort_capture(&format!(
+            "Direct3D 11 typeless texture format 0x{:x} is not supported yet",
+            model.format
+        ));
+    }
+    let Some(format) = lampas_image::PixelFormat::from_dxgi_code(model.format) else {
+        abort_capture(&format!(
+            "Direct3D 11 texture format 0x{:x} has no pixel layout",
+            model.format
+        ));
+    };
+    if format.is_multiplanar() {
+        abort_capture(&format!(
+            "Direct3D 11 multiplanar texture format {format} is not supported yet"
+        ));
+    }
+    let initial = match unsafe { texture_initial_data(&model, initial) } {
+        Ok(initial) => initial,
+        Err(message) => abort_capture(&message),
+    };
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let (_, wrapped) = register_resource_locked(
+        &mut guard,
+        raw,
+        md::ResourceDesc {
+            kind: md::ResourceKind::Texture2D(model),
+            initial,
+        },
+        Kind::Texture2D,
+    );
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_render_target_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D11_RENDER_TARGET_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe {
+        (vtable.CreateRenderTargetView)(wrapper.inner, resource_inner as *mut c_void, desc, output)
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe { render_target_view_desc(raw) };
+    let view = match translate::render_target_view_from_windows(
+        ObjectId::from_raw(resource_id),
+        &raw_desc,
+    ) {
+        Ok(view) => view,
+        Err(message) => abort_capture(&message),
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::RenderTargetView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_depth_stencil_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D11_DEPTH_STENCIL_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe {
+        (vtable.CreateDepthStencilView)(wrapper.inner, resource_inner as *mut c_void, desc, output)
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe { depth_stencil_view_desc(raw) };
+    let view = match translate::depth_stencil_view_from_windows(
+        ObjectId::from_raw(resource_id),
+        &raw_desc,
+    ) {
+        Ok(view) => view,
+        Err(message) => abort_capture(&message),
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::DepthStencilView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_shader_resource_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D11_SHADER_RESOURCE_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe {
+        (vtable.CreateShaderResourceView)(
+            wrapper.inner,
+            resource_inner as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe { shader_resource_view_desc(raw) };
+    let view = match translate::shader_resource_view_from_windows(
+        ObjectId::from_raw(resource_id),
+        &raw_desc,
+    ) {
+        Ok(view) => view,
+        Err(message) => abort_capture(&message),
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::ShaderResourceView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_unordered_access_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D11_UNORDERED_ACCESS_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe {
+        (vtable.CreateUnorderedAccessView)(
+            wrapper.inner,
+            resource_inner as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe { unordered_access_view_desc(raw) };
+    let view = match translate::unordered_access_view_from_windows(
+        ObjectId::from_raw(resource_id),
+        &raw_desc,
+    ) {
+        Ok(view) => view,
+        Err(message) => abort_capture(&message),
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::UnorderedAccessView, |id| md::Record::View {
+            id,
+            view,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe fn copy_bytecode(pointer: *const c_void, length: usize) -> Vec<u8> {
+    if pointer.is_null() || length == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) }.to_vec()
+    }
+}
+
+unsafe extern "system" fn device_create_vertex_shader(
+    this: *mut c_void,
+    bytecode: *const c_void,
+    length: usize,
+    linkage: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe {
+            (vtable.CreateVertexShader)(wrapper.inner, bytecode, length, linkage, output)
+        };
+    }
+    let result =
+        unsafe { (vtable.CreateVertexShader)(wrapper.inner, bytecode, length, linkage, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let shader = md::Shader {
+        stage: md::ShaderStage::Vertex,
+        bytecode: unsafe { copy_bytecode(bytecode, length) },
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::VertexShader, |id| md::Record::Shader {
+            id,
+            shader,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_pixel_shader(
+    this: *mut c_void,
+    bytecode: *const c_void,
+    length: usize,
+    linkage: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe {
+            (vtable.CreatePixelShader)(wrapper.inner, bytecode, length, linkage, output)
+        };
+    }
+    let result =
+        unsafe { (vtable.CreatePixelShader)(wrapper.inner, bytecode, length, linkage, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let shader = md::Shader {
+        stage: md::ShaderStage::Pixel,
+        bytecode: unsafe { copy_bytecode(bytecode, length) },
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::PixelShader, |id| md::Record::Shader {
+            id,
+            shader,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_compute_shader(
+    this: *mut c_void,
+    bytecode: *const c_void,
+    length: usize,
+    linkage: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe {
+            (vtable.CreateComputeShader)(wrapper.inner, bytecode, length, linkage, output)
+        };
+    }
+    let result =
+        unsafe { (vtable.CreateComputeShader)(wrapper.inner, bytecode, length, linkage, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let shader = md::Shader {
+        stage: md::ShaderStage::Compute,
+        bytecode: unsafe { copy_bytecode(bytecode, length) },
+    };
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::ComputeShader, |id| md::Record::Shader {
+            id,
+            shader,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_input_layout(
+    this: *mut c_void,
+    elements: *const D3D11_INPUT_ELEMENT_DESC,
+    count: u32,
+    bytecode: *const c_void,
+    bytecode_length: usize,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe {
+            (vtable.CreateInputLayout)(
+                wrapper.inner,
+                elements,
+                count,
+                bytecode,
+                bytecode_length,
+                output,
+            )
+        };
+    }
+    let result = unsafe {
+        (vtable.CreateInputLayout)(
+            wrapper.inner,
+            elements,
+            count,
+            bytecode,
+            bytecode_length,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let layout = translate::input_layout_from_windows(elements, count, bytecode, bytecode_length);
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::InputLayout, |id| md::Record::InputLayout {
+            id,
+            layout,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_blend_state(
+    this: *mut c_void,
+    desc: *const D3D11_BLEND_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateBlendState)(wrapper.inner, desc, output) };
+    }
+    let result = unsafe { (vtable.CreateBlendState)(wrapper.inner, desc, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe {
+        let state_vtable = &**(raw as *const *const ID3D11BlendState_Vtbl);
+        let mut raw_desc = D3D11_BLEND_DESC::default();
+        (state_vtable.GetDesc)(raw, &mut raw_desc);
+        raw_desc
+    };
+    let state = md::StateObject::Blend(translate::blend_from_windows(&raw_desc));
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::BlendState, |id| md::Record::State { id, state })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_depth_stencil_state(
+    this: *mut c_void,
+    desc: *const D3D11_DEPTH_STENCIL_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateDepthStencilState)(wrapper.inner, desc, output) };
+    }
+    let result = unsafe { (vtable.CreateDepthStencilState)(wrapper.inner, desc, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe {
+        let state_vtable = &**(raw as *const *const ID3D11DepthStencilState_Vtbl);
+        let mut raw_desc = D3D11_DEPTH_STENCIL_DESC::default();
+        (state_vtable.GetDesc)(raw, &mut raw_desc);
+        raw_desc
+    };
+    let state =
+        md::StateObject::DepthStencil(translate::depth_stencil_state_from_windows(&raw_desc));
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::DepthStencilState, |id| md::Record::State {
+            id,
+            state,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_rasterizer_state(
+    this: *mut c_void,
+    desc: *const D3D11_RASTERIZER_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateRasterizerState)(wrapper.inner, desc, output) };
+    }
+    let result = unsafe { (vtable.CreateRasterizerState)(wrapper.inner, desc, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe {
+        let state_vtable = &**(raw as *const *const ID3D11RasterizerState_Vtbl);
+        let mut raw_desc = D3D11_RASTERIZER_DESC::default();
+        (state_vtable.GetDesc)(raw, &mut raw_desc);
+        raw_desc
+    };
+    let state = md::StateObject::Rasterizer(translate::rasterizer_from_windows(&raw_desc));
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::RasterizerState, |id| md::Record::State {
+            id,
+            state,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_sampler_state(
+    this: *mut c_void,
+    desc: *const D3D11_SAMPLER_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe { (vtable.CreateSamplerState)(wrapper.inner, desc, output) };
+    }
+    let result = unsafe { (vtable.CreateSamplerState)(wrapper.inner, desc, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let raw_desc = unsafe {
+        let state_vtable = &**(raw as *const *const ID3D11SamplerState_Vtbl);
+        let mut raw_desc = D3D11_SAMPLER_DESC::default();
+        (state_vtable.GetDesc)(raw, &mut raw_desc);
+        raw_desc
+    };
+    let state = md::StateObject::Sampler(translate::sampler_from_windows(&raw_desc));
+    let wrapped = unsafe {
+        wrap_recorded_object(raw, Kind::SamplerState, |id| md::Record::State {
+            id,
+            state,
+        })
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_get_immediate_context(
+    this: *mut c_void,
+    output: *mut *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    unsafe { (vtable.GetImmediateContext)(wrapper.inner, output) };
+    if output.is_null() {
+        return;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return;
+    }
+    let wrapped = unsafe { wrap_context(raw) };
+    unsafe { *output = wrapped };
+}
+
+fn inner_pointer_array(count: u32, pointers: *const *mut c_void) -> Vec<*mut c_void> {
+    if count == 0 || pointers.is_null() {
+        return Vec::new();
+    }
+    (0..count as usize)
+        .map(|index| unwrap_object_pointer(unsafe { *pointers.add(index) }))
+        .collect()
+}
+
+unsafe fn apply_set_shader(
+    this: *mut c_void,
+    shader: *mut c_void,
+    class_instances: *const *mut c_void,
+    num_class_instances: u32,
+    stage: md::ShaderStage,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        let shader = unwrap_object_pointer(shader);
+        unsafe {
+            match stage {
+                md::ShaderStage::Vertex => (vtable.VSSetShader)(
+                    wrapper.inner,
+                    shader,
+                    class_instances,
+                    num_class_instances,
+                ),
+                md::ShaderStage::Pixel => (vtable.PSSetShader)(
+                    wrapper.inner,
+                    shader,
+                    class_instances,
+                    num_class_instances,
+                ),
+                md::ShaderStage::Compute => (vtable.CSSetShader)(
+                    wrapper.inner,
+                    shader,
+                    class_instances,
+                    num_class_instances,
+                ),
+            }
+        }
+        return;
+    }
+    let (shader_inner, shader_id) = match resolve_optional_object(shader, "shader") {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe {
+        match stage {
+            md::ShaderStage::Vertex => (vtable.VSSetShader)(
+                wrapper.inner,
+                shader_inner,
+                class_instances,
+                num_class_instances,
+            ),
+            md::ShaderStage::Pixel => (vtable.PSSetShader)(
+                wrapper.inner,
+                shader_inner,
+                class_instances,
+                num_class_instances,
+            ),
+            md::ShaderStage::Compute => (vtable.CSSetShader)(
+                wrapper.inner,
+                shader_inner,
+                class_instances,
+                num_class_instances,
+            ),
+        }
+    }
+    append_command(md::Command::SetShader {
+        stage,
+        shader: shader_id,
+    });
+}
+
+unsafe fn apply_set_constant_buffers(
+    this: *mut c_void,
+    start_slot: u32,
+    count: u32,
+    pointers: *const *mut c_void,
+    stage: md::ShaderStage,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    let inners = inner_pointer_array(count, pointers);
+    if state().finished {
+        unsafe {
+            match stage {
+                md::ShaderStage::Vertex => {
+                    (vtable.VSSetConstantBuffers)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+                md::ShaderStage::Pixel => {
+                    (vtable.PSSetConstantBuffers)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+                md::ShaderStage::Compute => {
+                    (vtable.CSSetConstantBuffers)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+            }
+        }
+        return;
+    }
+    let resolved = match resolve_object_list(start_slot, count, pointers, "constant buffer") {
+        Ok(resolved) => resolved,
+        Err(message) => abort_capture(&message),
+    };
+    let ids = resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    prepare_frame();
+    unsafe {
+        match stage {
+            md::ShaderStage::Vertex => {
+                (vtable.VSSetConstantBuffers)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+            md::ShaderStage::Pixel => {
+                (vtable.PSSetConstantBuffers)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+            md::ShaderStage::Compute => {
+                (vtable.CSSetConstantBuffers)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+        }
+    }
+    append_command(md::Command::SetConstantBuffers {
+        stage,
+        start_slot,
+        buffers: ids,
+    });
+}
+
+unsafe fn apply_set_shader_resources(
+    this: *mut c_void,
+    start_slot: u32,
+    count: u32,
+    pointers: *const *mut c_void,
+    stage: md::ShaderStage,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    let inners = inner_pointer_array(count, pointers);
+    if state().finished {
+        unsafe {
+            match stage {
+                md::ShaderStage::Vertex => {
+                    (vtable.VSSetShaderResources)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+                md::ShaderStage::Pixel => {
+                    (vtable.PSSetShaderResources)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+                md::ShaderStage::Compute => {
+                    (vtable.CSSetShaderResources)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+            }
+        }
+        return;
+    }
+    let resolved = match resolve_object_list(start_slot, count, pointers, "shader resource view") {
+        Ok(resolved) => resolved,
+        Err(message) => abort_capture(&message),
+    };
+    let ids = resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    prepare_frame();
+    unsafe {
+        match stage {
+            md::ShaderStage::Vertex => {
+                (vtable.VSSetShaderResources)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+            md::ShaderStage::Pixel => {
+                (vtable.PSSetShaderResources)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+            md::ShaderStage::Compute => {
+                (vtable.CSSetShaderResources)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+        }
+    }
+    append_command(md::Command::SetShaderResources {
+        stage,
+        start_slot,
+        views: ids,
+    });
+}
+
+unsafe fn apply_set_samplers(
+    this: *mut c_void,
+    start_slot: u32,
+    count: u32,
+    pointers: *const *mut c_void,
+    stage: md::ShaderStage,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    let inners = inner_pointer_array(count, pointers);
+    if state().finished {
+        unsafe {
+            match stage {
+                md::ShaderStage::Vertex => {
+                    (vtable.VSSetSamplers)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+                md::ShaderStage::Pixel => {
+                    (vtable.PSSetSamplers)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+                md::ShaderStage::Compute => {
+                    (vtable.CSSetSamplers)(wrapper.inner, start_slot, count, inners.as_ptr())
+                }
+            }
+        }
+        return;
+    }
+    let resolved = match resolve_object_list(start_slot, count, pointers, "sampler") {
+        Ok(resolved) => resolved,
+        Err(message) => abort_capture(&message),
+    };
+    let ids = resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    prepare_frame();
+    unsafe {
+        match stage {
+            md::ShaderStage::Vertex => {
+                (vtable.VSSetSamplers)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+            md::ShaderStage::Pixel => {
+                (vtable.PSSetSamplers)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+            md::ShaderStage::Compute => {
+                (vtable.CSSetSamplers)(wrapper.inner, start_slot, count, inners.as_ptr())
+            }
+        }
+    }
+    append_command(md::Command::SetSamplers {
+        stage,
+        start_slot,
+        samplers: ids,
+    });
+}
+
+macro_rules! shader_setter {
+    ($name:ident, $stage:ident) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            shader: *mut c_void,
+            class_instances: *const *mut c_void,
+            num_class_instances: u32,
+        ) {
+            unsafe {
+                apply_set_shader(
+                    this,
+                    shader,
+                    class_instances,
+                    num_class_instances,
+                    md::ShaderStage::$stage,
+                );
+            }
+        }
+    };
+}
+
+shader_setter!(context_vs_set_shader, Vertex);
+shader_setter!(context_ps_set_shader, Pixel);
+shader_setter!(context_cs_set_shader, Compute);
+
+macro_rules! stage_array_setter {
+    ($name:ident, $apply:ident, $stage:ident) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            start_slot: u32,
+            count: u32,
+            pointers: *const *mut c_void,
+        ) {
+            unsafe { $apply(this, start_slot, count, pointers, md::ShaderStage::$stage) };
+        }
+    };
+}
+
+stage_array_setter!(
+    context_vs_set_constant_buffers,
+    apply_set_constant_buffers,
+    Vertex
+);
+stage_array_setter!(
+    context_ps_set_constant_buffers,
+    apply_set_constant_buffers,
+    Pixel
+);
+stage_array_setter!(
+    context_cs_set_constant_buffers,
+    apply_set_constant_buffers,
+    Compute
+);
+stage_array_setter!(
+    context_vs_set_shader_resources,
+    apply_set_shader_resources,
+    Vertex
+);
+stage_array_setter!(
+    context_ps_set_shader_resources,
+    apply_set_shader_resources,
+    Pixel
+);
+stage_array_setter!(
+    context_cs_set_shader_resources,
+    apply_set_shader_resources,
+    Compute
+);
+stage_array_setter!(context_vs_set_samplers, apply_set_samplers, Vertex);
+stage_array_setter!(context_ps_set_samplers, apply_set_samplers, Pixel);
+stage_array_setter!(context_cs_set_samplers, apply_set_samplers, Compute);
+
+unsafe extern "system" fn context_set_input_layout(this: *mut c_void, layout: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.IASetInputLayout)(wrapper.inner, unwrap_object_pointer(layout));
+        }
+        return;
+    }
+    let (inner, id) = match resolve_optional_object(layout, "input layout") {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe { (vtable.IASetInputLayout)(wrapper.inner, inner) };
+    append_command(md::Command::SetInputLayout(id));
+}
+
+unsafe extern "system" fn context_set_vertex_buffers(
+    this: *mut c_void,
+    start_slot: u32,
+    count: u32,
+    buffers: *const *mut c_void,
+    strides: *const u32,
+    offsets: *const u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    let inners = inner_pointer_array(count, buffers);
+    if state().finished {
+        unsafe {
+            (vtable.IASetVertexBuffers)(
+                wrapper.inner,
+                start_slot,
+                count,
+                inners.as_ptr(),
+                strides,
+                offsets,
+            );
+        }
+        return;
+    }
+    let resolved = match resolve_object_list(start_slot, count, buffers, "vertex buffer") {
+        Ok(resolved) => resolved,
+        Err(message) => abort_capture(&message),
+    };
+    let mut slots = Vec::with_capacity(count as usize);
+    for (index, (_, id)) in resolved.into_iter().enumerate() {
+        let Some(id) = id else {
+            slots.push(None);
+            continue;
+        };
+        let stride = if strides.is_null() {
+            0
+        } else {
+            unsafe { *strides.add(index) }
+        };
+        let offset = if offsets.is_null() {
+            0
+        } else {
+            unsafe { *offsets.add(index) }
+        };
+        slots.push(Some(md::VertexBufferSlot {
+            resource: ObjectId::from_raw(id),
+            offset,
+            stride,
+        }));
+    }
+    prepare_frame();
+    unsafe {
+        (vtable.IASetVertexBuffers)(
+            wrapper.inner,
+            start_slot,
+            count,
+            inners.as_ptr(),
+            strides,
+            offsets,
+        );
+    }
+    append_command(md::Command::SetVertexBuffers { start_slot, slots });
+}
+
+unsafe extern "system" fn context_set_index_buffer(
+    this: *mut c_void,
+    buffer: *mut c_void,
+    format: DXGI_FORMAT,
+    offset: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.IASetIndexBuffer)(wrapper.inner, unwrap_object_pointer(buffer), format, offset);
+        }
+        return;
+    }
+    let (inner, id) = match resolve_optional_object(buffer, "index buffer") {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe { (vtable.IASetIndexBuffer)(wrapper.inner, inner, format, offset) };
+    append_command(md::Command::SetIndexBuffer {
+        resource: id,
+        format: format.0 as u32,
+        offset,
+    });
+}
+
+unsafe extern "system" fn context_set_primitive_topology(
+    this: *mut c_void,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.IASetPrimitiveTopology)(wrapper.inner, topology) };
+        return;
+    }
+    prepare_frame();
+    unsafe { (vtable.IASetPrimitiveTopology)(wrapper.inner, topology) };
+    append_command(md::Command::SetPrimitiveTopology(topology.0 as u32));
+}
+
+unsafe extern "system" fn context_set_unordered_access_views(
+    this: *mut c_void,
+    start_slot: u32,
+    count: u32,
+    views: *const *mut c_void,
+    initial_counts: *const u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    let inners = inner_pointer_array(count, views);
+    if state().finished {
+        unsafe {
+            (vtable.CSSetUnorderedAccessViews)(
+                wrapper.inner,
+                start_slot,
+                count,
+                inners.as_ptr(),
+                initial_counts,
+            );
+        }
+        return;
+    }
+    let resolved = match resolve_object_list(start_slot, count, views, "unordered access view") {
+        Ok(resolved) => resolved,
+        Err(message) => abort_capture(&message),
+    };
+    let ids = resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    let counts = if initial_counts.is_null() {
+        vec![u32::MAX; count as usize]
+    } else {
+        (0..count as usize)
+            .map(|index| unsafe { *initial_counts.add(index) })
+            .collect()
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.CSSetUnorderedAccessViews)(
+            wrapper.inner,
+            start_slot,
+            count,
+            inners.as_ptr(),
+            if initial_counts.is_null() {
+                std::ptr::null()
+            } else {
+                counts.as_ptr()
+            },
+        );
+    }
+    append_command(md::Command::SetUnorderedAccessViews {
+        start_slot,
+        views: ids,
+        initial_counts: counts,
+    });
+}
+
+unsafe extern "system" fn context_set_render_targets(
+    this: *mut c_void,
+    count: u32,
+    render_targets: *const *mut c_void,
+    depth_stencil: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        let inners = inner_pointer_array(count, render_targets);
+        unsafe {
+            (vtable.OMSetRenderTargets)(
+                wrapper.inner,
+                count,
+                inners.as_ptr(),
+                unwrap_object_pointer(depth_stencil),
+            );
+        }
+        return;
+    }
+    if count == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL {
+        abort_capture(
+            "Direct3D 11 OMSetRenderTargets keep-render-targets mode is not supported yet",
+        );
+    }
+    let inners = inner_pointer_array(count, render_targets);
+    let resolved = match resolve_object_list(0, count, render_targets, "render target view") {
+        Ok(resolved) => resolved,
+        Err(message) => abort_capture(&message),
+    };
+    let ids = resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    let (depth_inner, depth_id) = match resolve_optional_object(depth_stencil, "depth stencil view")
+    {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe { (vtable.OMSetRenderTargets)(wrapper.inner, count, inners.as_ptr(), depth_inner) };
+    append_command(md::Command::SetRenderTargets {
+        render_targets: ids,
+        depth_stencil: depth_id,
+    });
+}
+
+unsafe extern "system" fn context_set_render_targets_and_unordered_access_views(
+    this: *mut c_void,
+    render_target_count: u32,
+    render_targets: *const *mut c_void,
+    depth_stencil: *mut c_void,
+    uav_start_slot: u32,
+    uav_count: u32,
+    uavs: *const *mut c_void,
+    initial_counts: *const u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    let rtv_inners = inner_pointer_array(render_target_count, render_targets);
+    let uav_inners = inner_pointer_array(uav_count, uavs);
+    if state().finished {
+        unsafe {
+            (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                wrapper.inner,
+                render_target_count,
+                rtv_inners.as_ptr(),
+                unwrap_object_pointer(depth_stencil),
+                uav_start_slot,
+                uav_count,
+                uav_inners.as_ptr(),
+                initial_counts,
+            );
+        }
+        return;
+    }
+    if render_target_count == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL {
+        abort_capture(
+            "Direct3D 11 OMSetRenderTargetsAndUnorderedAccessViews keep-render-targets mode is not supported yet",
+        );
+    }
+    if uav_count == D3D11_KEEP_UNORDERED_ACCESS_VIEWS {
+        abort_capture(
+            "Direct3D 11 OMSetRenderTargetsAndUnorderedAccessViews keep-unordered-access-views mode is not supported yet",
+        );
+    }
+    let rtv_resolved =
+        match resolve_object_list(0, render_target_count, render_targets, "render target view") {
+            Ok(resolved) => resolved,
+            Err(message) => abort_capture(&message),
+        };
+    let rtv_ids = rtv_resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    let (depth_inner, depth_id) = match resolve_optional_object(depth_stencil, "depth stencil view")
+    {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    let uav_resolved =
+        match resolve_object_list(uav_start_slot, uav_count, uavs, "unordered access view") {
+            Ok(resolved) => resolved,
+            Err(message) => abort_capture(&message),
+        };
+    let uav_ids = uav_resolved
+        .into_iter()
+        .map(|(_, id)| id.map(ObjectId::from_raw))
+        .collect();
+    let counts = if initial_counts.is_null() {
+        vec![u32::MAX; uav_count as usize]
+    } else {
+        (0..uav_count as usize)
+            .map(|index| unsafe { *initial_counts.add(index) })
+            .collect()
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+            wrapper.inner,
+            render_target_count,
+            rtv_inners.as_ptr(),
+            depth_inner,
+            uav_start_slot,
+            uav_count,
+            uav_inners.as_ptr(),
+            if initial_counts.is_null() {
+                std::ptr::null()
+            } else {
+                counts.as_ptr()
+            },
+        );
+    }
+    append_command(md::Command::SetRenderTargetsAndUnorderedAccessViews {
+        render_targets: rtv_ids,
+        depth_stencil: depth_id,
+        uav_start_slot,
+        uavs: uav_ids,
+        initial_counts: counts,
+    });
+}
+
+unsafe extern "system" fn context_set_blend_state(
+    this: *mut c_void,
+    state_pointer: *mut c_void,
+    factor: *const f32,
+    sample_mask: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.OMSetBlendState)(
+                wrapper.inner,
+                unwrap_object_pointer(state_pointer),
+                factor,
+                sample_mask,
+            );
+        }
+        return;
+    }
+    let (inner, id) = match resolve_optional_object(state_pointer, "blend state") {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    let blend_factor = if factor.is_null() {
+        [0.0f32; 4]
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(factor, 4) };
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+    prepare_frame();
+    unsafe { (vtable.OMSetBlendState)(wrapper.inner, inner, factor, sample_mask) };
+    append_command(md::Command::SetBlendState {
+        state: id,
+        factor: blend_factor,
+        sample_mask,
+    });
+}
+
+unsafe extern "system" fn context_set_depth_stencil_state(
+    this: *mut c_void,
+    state_pointer: *mut c_void,
+    stencil_ref: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.OMSetDepthStencilState)(
+                wrapper.inner,
+                unwrap_object_pointer(state_pointer),
+                stencil_ref,
+            );
+        }
+        return;
+    }
+    let (inner, id) = match resolve_optional_object(state_pointer, "depth stencil state") {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe { (vtable.OMSetDepthStencilState)(wrapper.inner, inner, stencil_ref) };
+    append_command(md::Command::SetDepthStencilState {
+        state: id,
+        stencil_ref,
+    });
+}
+
+unsafe extern "system" fn context_set_rasterizer_state(
+    this: *mut c_void,
+    state_pointer: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.RSSetState)(wrapper.inner, unwrap_object_pointer(state_pointer)) };
+        return;
+    }
+    let (inner, id) = match resolve_optional_object(state_pointer, "rasterizer state") {
+        Ok(Some((inner, id))) => (inner as *mut c_void, Some(ObjectId::from_raw(id))),
+        Ok(None) => (std::ptr::null_mut(), None),
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe { (vtable.RSSetState)(wrapper.inner, inner) };
+    append_command(md::Command::SetRasterizerState(id));
+}
+
+unsafe extern "system" fn context_set_viewports(
+    this: *mut c_void,
+    count: u32,
+    viewports: *const D3D11_VIEWPORT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.RSSetViewports)(wrapper.inner, count, viewports) };
+        return;
+    }
+    let mut converted = Vec::with_capacity(count as usize);
+    if !viewports.is_null() {
+        for index in 0..count as usize {
+            let viewport = unsafe { &*viewports.add(index) };
+            converted.push(Viewport {
+                top_left_x: viewport.TopLeftX,
+                top_left_y: viewport.TopLeftY,
+                width: viewport.Width,
+                height: viewport.Height,
+                min_depth: viewport.MinDepth,
+                max_depth: viewport.MaxDepth,
+            });
+        }
+    }
+    prepare_frame();
+    unsafe { (vtable.RSSetViewports)(wrapper.inner, count, viewports) };
+    append_command(md::Command::SetViewports(converted));
+}
+
+unsafe extern "system" fn context_set_scissor_rects(
+    this: *mut c_void,
+    count: u32,
+    rects: *const windows::Win32::Foundation::RECT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.RSSetScissorRects)(wrapper.inner, count, rects) };
+        return;
+    }
+    let mut converted = Vec::with_capacity(count as usize);
+    if !rects.is_null() {
+        for index in 0..count as usize {
+            let rect = unsafe { &*rects.add(index) };
+            converted.push(Rect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            });
+        }
+    }
+    prepare_frame();
+    unsafe { (vtable.RSSetScissorRects)(wrapper.inner, count, rects) };
+    append_command(md::Command::SetScissorRects(converted));
+}
+
+unsafe extern "system" fn context_clear_render_target_view(
+    this: *mut c_void,
+    view: *mut c_void,
+    color: *const f32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.ClearRenderTargetView)(wrapper.inner, unwrap_object_pointer(view), color);
+        }
+        return;
+    }
+    let (inner, id) = match resolve_object(view, "render target view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if color.is_null() {
+        abort_capture("Direct3D 11 ClearRenderTargetView received a null color");
+    }
+    let values = unsafe {
+        let slice = std::slice::from_raw_parts(color, 4);
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+    prepare_frame();
+    unsafe { (vtable.ClearRenderTargetView)(wrapper.inner, inner as *mut c_void, color) };
+    append_command(md::Command::ClearRenderTargetView {
+        view: ObjectId::from_raw(id),
+        color: values,
+    });
+}
+
+unsafe extern "system" fn context_clear_depth_stencil_view(
+    this: *mut c_void,
+    view: *mut c_void,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.ClearDepthStencilView)(
+                wrapper.inner,
+                unwrap_object_pointer(view),
+                flags,
+                depth,
+                stencil,
+            );
+        }
+        return;
+    }
+    let (inner, id) = match resolve_object(view, "depth stencil view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.ClearDepthStencilView)(wrapper.inner, inner as *mut c_void, flags, depth, stencil)
+    };
+    append_command(md::Command::ClearDepthStencilView {
+        view: ObjectId::from_raw(id),
+        flags,
+        depth,
+        stencil,
+    });
+}
+
+unsafe extern "system" fn context_clear_unordered_access_view_uint(
+    this: *mut c_void,
+    view: *mut c_void,
+    values: *const u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.ClearUnorderedAccessViewUint)(
+                wrapper.inner,
+                unwrap_object_pointer(view),
+                values,
+            );
+        }
+        return;
+    }
+    let (inner, id) = match resolve_object(view, "unordered access view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if values.is_null() {
+        abort_capture("Direct3D 11 ClearUnorderedAccessViewUint received null values");
+    }
+    let array = unsafe {
+        let slice = std::slice::from_raw_parts(values, 4);
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+    prepare_frame();
+    unsafe { (vtable.ClearUnorderedAccessViewUint)(wrapper.inner, inner as *mut c_void, values) };
+    append_command(md::Command::ClearUnorderedAccessViewUint {
+        view: ObjectId::from_raw(id),
+        values: array,
+    });
+}
+
+unsafe extern "system" fn context_clear_unordered_access_view_float(
+    this: *mut c_void,
+    view: *mut c_void,
+    values: *const f32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.ClearUnorderedAccessViewFloat)(
+                wrapper.inner,
+                unwrap_object_pointer(view),
+                values,
+            );
+        }
+        return;
+    }
+    let (inner, id) = match resolve_object(view, "unordered access view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if values.is_null() {
+        abort_capture("Direct3D 11 ClearUnorderedAccessViewFloat received null values");
+    }
+    let array = unsafe {
+        let slice = std::slice::from_raw_parts(values, 4);
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+    prepare_frame();
+    unsafe { (vtable.ClearUnorderedAccessViewFloat)(wrapper.inner, inner as *mut c_void, values) };
+    append_command(md::Command::ClearUnorderedAccessViewFloat {
+        view: ObjectId::from_raw(id),
+        values: array,
+    });
+}
+
+unsafe extern "system" fn context_draw(this: *mut c_void, vertex_count: u32, start_vertex: u32) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.Draw)(wrapper.inner, vertex_count, start_vertex) };
+        return;
+    }
+    prepare_frame();
+    unsafe { (vtable.Draw)(wrapper.inner, vertex_count, start_vertex) };
+    append_command(md::Command::Draw {
+        vertex_count,
+        start_vertex,
+    });
+}
+
+unsafe extern "system" fn context_draw_indexed(
+    this: *mut c_void,
+    index_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.DrawIndexed)(wrapper.inner, index_count, start_index, base_vertex) };
+        return;
+    }
+    prepare_frame();
+    unsafe { (vtable.DrawIndexed)(wrapper.inner, index_count, start_index, base_vertex) };
+    append_command(md::Command::DrawIndexed {
+        index_count,
+        start_index,
+        base_vertex,
+    });
+}
+
+unsafe extern "system" fn context_draw_instanced(
+    this: *mut c_void,
+    vertex_count_per_instance: u32,
+    instance_count: u32,
+    start_vertex: u32,
+    start_instance: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.DrawInstanced)(
+                wrapper.inner,
+                vertex_count_per_instance,
+                instance_count,
+                start_vertex,
+                start_instance,
+            );
+        }
+        return;
+    }
+    prepare_frame();
+    unsafe {
+        (vtable.DrawInstanced)(
+            wrapper.inner,
+            vertex_count_per_instance,
+            instance_count,
+            start_vertex,
+            start_instance,
+        );
+    }
+    append_command(md::Command::DrawInstanced {
+        vertex_count_per_instance,
+        instance_count,
+        start_vertex,
+        start_instance,
+    });
+}
+
+unsafe extern "system" fn context_draw_indexed_instanced(
+    this: *mut c_void,
+    index_count_per_instance: u32,
+    instance_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.DrawIndexedInstanced)(
+                wrapper.inner,
+                index_count_per_instance,
+                instance_count,
+                start_index,
+                base_vertex,
+                start_instance,
+            );
+        }
+        return;
+    }
+    prepare_frame();
+    unsafe {
+        (vtable.DrawIndexedInstanced)(
+            wrapper.inner,
+            index_count_per_instance,
+            instance_count,
+            start_index,
+            base_vertex,
+            start_instance,
+        );
+    }
+    append_command(md::Command::DrawIndexedInstanced {
+        index_count_per_instance,
+        instance_count,
+        start_index,
+        base_vertex,
+        start_instance,
+    });
+}
+
+unsafe extern "system" fn context_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.Dispatch)(wrapper.inner, x, y, z) };
+        return;
+    }
+    prepare_frame();
+    unsafe { (vtable.Dispatch)(wrapper.inner, x, y, z) };
+    append_command(md::Command::Dispatch { x, y, z });
+}
+
+unsafe extern "system" fn context_copy_resource(
+    this: *mut c_void,
+    destination: *mut c_void,
+    source: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.CopyResource)(
+                wrapper.inner,
+                unwrap_object_pointer(destination),
+                unwrap_object_pointer(source),
+            );
+        }
+        return;
+    }
+    let (destination_inner, destination_id) = match resolve_object(destination, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (source_inner, source_id) = match resolve_object(source, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.CopyResource)(
+            wrapper.inner,
+            destination_inner as *mut c_void,
+            source_inner as *mut c_void,
+        );
+    }
+    append_command(md::Command::CopyResource {
+        destination: ObjectId::from_raw(destination_id),
+        source: ObjectId::from_raw(source_id),
+    });
+}
+
+unsafe extern "system" fn context_copy_subresource_region(
+    this: *mut c_void,
+    destination: *mut c_void,
+    destination_subresource: u32,
+    destination_x: u32,
+    destination_y: u32,
+    destination_z: u32,
+    source: *mut c_void,
+    source_subresource: u32,
+    source_box: *const D3D11_BOX,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.CopySubresourceRegion)(
+                wrapper.inner,
+                unwrap_object_pointer(destination),
+                destination_subresource,
+                destination_x,
+                destination_y,
+                destination_z,
+                unwrap_object_pointer(source),
+                source_subresource,
+                source_box,
+            );
+        }
+        return;
+    }
+    let (destination_inner, destination_id) = match resolve_object(destination, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (source_inner, source_id) = match resolve_object(source, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_box = if source_box.is_null() {
+        None
+    } else {
+        let rect = unsafe { &*source_box };
+        Some(Box3D {
+            left: rect.left,
+            top: rect.top,
+            front: rect.front,
+            right: rect.right,
+            bottom: rect.bottom,
+            back: rect.back,
+        })
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.CopySubresourceRegion)(
+            wrapper.inner,
+            destination_inner as *mut c_void,
+            destination_subresource,
+            destination_x,
+            destination_y,
+            destination_z,
+            source_inner as *mut c_void,
+            source_subresource,
+            source_box,
+        );
+    }
+    append_command(md::Command::CopySubresourceRegion {
+        destination: ObjectId::from_raw(destination_id),
+        destination_subresource,
+        destination_x,
+        destination_y,
+        destination_z,
+        source: ObjectId::from_raw(source_id),
+        source_subresource,
+        source_box: model_box,
+    });
+}
+
+const UNSUPPORTED_COPY_BOX_ERROR: &str =
+    "Direct3D 11 UpdateSubresource sub-box capture requires another update";
+
+unsafe fn canonical_update_data(
+    desc: &md::ResourceDesc,
+    subresource: u32,
+    destination_box: Option<&Box3D>,
+    source: *const c_void,
+    source_row_pitch: u32,
+    source_depth_pitch: u32,
+) -> Result<Vec<u8>, String> {
+    match &desc.kind {
+        md::ResourceKind::Buffer(buffer) => {
+            if destination_box.is_some() {
+                return Err(UNSUPPORTED_COPY_BOX_ERROR.to_owned());
+            }
+            if buffer.byte_width == 0 {
+                return Ok(Vec::new());
+            }
+            if source.is_null() {
+                return Err("Direct3D 11 buffer UpdateSubresource has a null source".to_owned());
+            }
+            Ok(unsafe {
+                std::slice::from_raw_parts(source.cast::<u8>(), buffer.byte_width as usize)
+            }
+            .to_vec())
+        }
+        md::ResourceKind::Texture2D(texture) => {
+            let (_, extent, _) = content::box_for_subresource(desc, subresource, destination_box)?;
+            let row_bytes = content::format_row_bytes(texture.format, extent[0])?;
+            let rows = content::format_rows(texture.format, extent[1])?;
+            let depth = extent[2];
+            let row_pitch = if source_row_pitch == 0 {
+                row_bytes
+            } else {
+                source_row_pitch
+            };
+            let depth_pitch = if source_depth_pitch == 0 {
+                row_pitch
+                    .checked_mul(rows)
+                    .ok_or_else(|| "Direct3D 11 depth pitch overflow".to_owned())?
+            } else {
+                source_depth_pitch
+            };
+            let expected = row_bytes as usize * rows as usize * depth as usize;
+            if source.is_null() && expected != 0 {
+                return Err("Direct3D 11 texture UpdateSubresource has a null source".to_owned());
+            }
+            let mut data = vec![0u8; expected];
+            for slice in 0..depth as usize {
+                for row in 0..rows as usize {
+                    let source_row = unsafe {
+                        source
+                            .cast::<u8>()
+                            .add(slice * depth_pitch as usize + row * row_pitch as usize)
+                    };
+                    let destination =
+                        slice * rows as usize * row_bytes as usize + row * row_bytes as usize;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            source_row,
+                            data.as_mut_ptr().add(destination),
+                            row_bytes as usize,
+                        );
+                    }
+                }
+            }
+            Ok(data)
+        }
+    }
+}
+
+unsafe extern "system" fn context_update_subresource(
+    this: *mut c_void,
+    destination: *mut c_void,
+    destination_subresource: u32,
+    destination_box: *const D3D11_BOX,
+    source: *const c_void,
+    source_row_pitch: u32,
+    source_depth_pitch: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.UpdateSubresource)(
+                wrapper.inner,
+                unwrap_object_pointer(destination),
+                destination_subresource,
+                destination_box,
+                source,
+                source_row_pitch,
+                source_depth_pitch,
+            );
+        }
+        return;
+    }
+    let (inner, id, desc) = match resolve_resource(destination) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_box = if destination_box.is_null() {
+        None
+    } else {
+        let rect = unsafe { &*destination_box };
+        Some(Box3D {
+            left: rect.left,
+            top: rect.top,
+            front: rect.front,
+            right: rect.right,
+            bottom: rect.bottom,
+            back: rect.back,
+        })
+    };
+    let data = match unsafe {
+        canonical_update_data(
+            &desc,
+            destination_subresource,
+            model_box.as_ref(),
+            source,
+            source_row_pitch,
+            source_depth_pitch,
+        )
+    } {
+        Ok(data) => data,
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.UpdateSubresource)(
+            wrapper.inner,
+            inner as *mut c_void,
+            destination_subresource,
+            destination_box,
+            source,
+            source_row_pitch,
+            source_depth_pitch,
+        );
+    }
+    append_command(md::Command::UpdateSubresource {
+        destination: ObjectId::from_raw(id),
+        destination_subresource,
+        destination_box: model_box,
+        data,
+    });
+}
+
+unsafe fn capture_mapped_data(
+    desc: &md::ResourceDesc,
+    subresource: u32,
+    pointer: usize,
+    row_pitch: u32,
+) -> Result<Vec<u8>, String> {
+    let source = pointer as *const c_void;
+    if source.is_null() {
+        return Err("Direct3D 11 mapped pointer is null".to_owned());
+    }
+    match &desc.kind {
+        md::ResourceKind::Buffer(buffer) => Ok(unsafe {
+            std::slice::from_raw_parts(source.cast::<u8>(), buffer.byte_width as usize)
+        }
+        .to_vec()),
+        md::ResourceKind::Texture2D(texture) => {
+            let layouts = texture2d_layout(texture)?;
+            let slice = layouts
+                .iter()
+                .find(|slice| slice.subresource == subresource)
+                .ok_or_else(|| format!("Direct3D 11 subresource {subresource} is out of range"))?;
+            let pitch = if row_pitch == 0 {
+                slice.row_bytes
+            } else {
+                row_pitch
+            };
+            let mut data = vec![0u8; slice.len as usize];
+            for row in 0..slice.rows as usize {
+                let source_row = unsafe { source.cast::<u8>().add(row * pitch as usize) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source_row,
+                        data.as_mut_ptr().add(row * slice.row_bytes as usize),
+                        slice.row_bytes as usize,
+                    );
+                }
+            }
+            Ok(data)
+        }
+    }
+}
+
+unsafe extern "system" fn context_map(
+    this: *mut c_void,
+    resource: *mut c_void,
+    subresource: u32,
+    map_type: D3D11_MAP,
+    map_flags: u32,
+    mapped: *mut D3D11_MAPPED_SUBRESOURCE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        return unsafe {
+            (vtable.Map)(
+                wrapper.inner,
+                unwrap_object_pointer(resource),
+                subresource,
+                map_type,
+                map_flags,
+                mapped,
+            )
+        };
+    }
+    let (inner, id) = match resolve_object(resource, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if map_type.0 != D3D11_MAP_READ.0 {
+        prepare_frame();
+    }
+    let result = unsafe {
+        (vtable.Map)(
+            wrapper.inner,
+            inner as *mut c_void,
+            subresource,
+            map_type,
+            map_flags,
+            mapped,
+        )
+    };
+    if result.0 >= 0 && !mapped.is_null() && map_type.0 != D3D11_MAP_READ.0 {
+        let mapped = unsafe { &*mapped };
+        state().mapped.push(MappedWrite {
+            resource: id,
+            subresource,
+            map_type: map_type.0 as u32,
+            p_data: mapped.pData as usize,
+            row_pitch: mapped.RowPitch,
+            depth_pitch: mapped.DepthPitch,
+            inner,
+        });
+    }
+    result
+}
+
+unsafe extern "system" fn context_unmap(
+    this: *mut c_void,
+    resource: *mut c_void,
+    subresource: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.Unmap)(wrapper.inner, unwrap_object_pointer(resource), subresource) };
+        return;
+    }
+    let inner = unwrap_object_pointer(resource);
+    let mut guard = state();
+    let position = guard
+        .mapped
+        .iter()
+        .position(|mapped| mapped.inner == inner as usize && mapped.subresource == subresource);
+    let Some(position) = position else {
+        unsafe { (vtable.Unmap)(wrapper.inner, inner, subresource) };
+        return;
+    };
+    let mapped = guard.mapped.remove(position);
+    let desc = guard
+        .resources
+        .get(&mapped.resource)
+        .map(|resource| resource.desc.clone());
+    let data = match desc {
+        Some(desc) => match unsafe {
+            capture_mapped_data(&desc, mapped.subresource, mapped.p_data, mapped.row_pitch)
+        } {
+            Ok(data) => Some(data),
+            Err(message) => {
+                drop(guard);
+                abort_capture(&message);
+            }
+        },
+        None => None,
+    };
+    unsafe { (vtable.Unmap)(wrapper.inner, inner, subresource) };
+    let _ = mapped.depth_pitch;
+    if let Some(data) = data
+        && let Some(active) = guard.active.as_mut()
+    {
+        active.commands.push(md::Command::MapWrite {
+            resource: ObjectId::from_raw(mapped.resource),
+            subresource: mapped.subresource,
+            map_type: mapped.map_type,
+            data,
+        });
+    }
+}
+
+unsafe extern "system" fn context_resolve_subresource(
+    this: *mut c_void,
+    destination: *mut c_void,
+    destination_subresource: u32,
+    source: *mut c_void,
+    source_subresource: u32,
+    format: DXGI_FORMAT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.ResolveSubresource)(
+                wrapper.inner,
+                unwrap_object_pointer(destination),
+                destination_subresource,
+                unwrap_object_pointer(source),
+                source_subresource,
+                format,
+            );
+        }
+        return;
+    }
+    let (destination_inner, destination_id) = match resolve_object(destination, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (source_inner, source_id) = match resolve_object(source, "resource") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe {
+        (vtable.ResolveSubresource)(
+            wrapper.inner,
+            destination_inner as *mut c_void,
+            destination_subresource,
+            source_inner as *mut c_void,
+            source_subresource,
+            format,
+        );
+    }
+    append_command(md::Command::ResolveSubresource {
+        destination: ObjectId::from_raw(destination_id),
+        destination_subresource,
+        source: ObjectId::from_raw(source_id),
+        source_subresource,
+        format: format.0 as u32,
+    });
+}
+
+unsafe extern "system" fn context_generate_mips(this: *mut c_void, view: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.GenerateMips)(wrapper.inner, unwrap_object_pointer(view)) };
+        return;
+    }
+    let (inner, id) = match resolve_object(view, "shader resource view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    prepare_frame();
+    unsafe { (vtable.GenerateMips)(wrapper.inner, inner as *mut c_void) };
+    append_command(md::Command::GenerateMips(ObjectId::from_raw(id)));
+}
+
+unsafe extern "system" fn context_clear_state(this: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.ClearState)(wrapper.inner) };
+        return;
+    }
+    prepare_frame();
+    unsafe { (vtable.ClearState)(wrapper.inner) };
+    append_command(md::Command::ClearState);
+}
+
+unsafe extern "system" fn context_flush(this: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe { (vtable.Flush)(wrapper.inner) };
+        return;
+    }
+    prepare_frame();
+    unsafe { (vtable.Flush)(wrapper.inner) };
+    append_command(md::Command::Flush);
+}
+
+unsafe extern "system" fn context_set_resource_min_lod(
+    this: *mut c_void,
+    resource: *mut c_void,
+    min_lod: f32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if state().finished {
+        unsafe {
+            (vtable.SetResourceMinLOD)(wrapper.inner, unwrap_object_pointer(resource), min_lod)
+        };
+        return;
+    }
+    abort_capture("Direct3D 11 SetResourceMinLOD is not supported yet");
+}
+
+unsafe extern "system" fn context_get_resource_min_lod(
+    this: *mut c_void,
+    resource: *mut c_void,
+) -> f32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    unsafe { (vtable.GetResourceMinLOD)(wrapper.inner, unwrap_object_pointer(resource)) }
+}
+
+fn blocked_slot_table(slot: usize) -> usize {
+    abort_capture(&format!(
+        "Direct3D 11 vtable slot {slot} exceeds the supported table"
+    ))
+}
+
+unsafe fn forward_slot(slot: usize, this: *mut c_void, args: [usize; 12]) -> usize {
+    let wrapper = unsafe { wrapper_from(this) };
+    let inner = wrapper.inner;
+    let original = unsafe { *(inner as *const *const usize) };
+    let function = unsafe { *original.add(slot) };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> usize = unsafe { std::mem::transmute(function) };
+    unsafe {
+        call(
+            inner, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
+            args[9], args[10], args[11],
+        )
+    }
+}
+
+unsafe fn blocked_slot(slot: usize, this: *mut c_void, args: [usize; 12]) -> usize {
+    if state().finished {
+        return unsafe { forward_slot(slot, this, args) };
+    }
+    let wrapper = unsafe { wrapper_from(this) };
+    abort_capture(&format!(
+        "the captured program called an unsupported Direct3D 11 {} method (vtable slot {slot}), so this capture cannot record it",
+        wrapper.kind.name()
+    ))
+}
+
+macro_rules! define_slot_functions {
+    ($($forward:ident => $blocked:ident => $slot:literal),* $(,)?) => {
+        $(
+            unsafe extern "system" fn $forward(this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize, a12: usize) -> usize {
+                unsafe { forward_slot($slot, this, [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12]) }
+            }
+            unsafe extern "system" fn $blocked(this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize, a12: usize) -> usize {
+                unsafe { blocked_slot($slot, this, [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12]) }
+            }
+        )*
+        fn forwarder(slot: usize) -> usize {
+            match slot {
+                $($slot => $forward as *const () as usize,)*
+                _ => blocked_slot_table(slot),
+            }
+        }
+        fn blocker(slot: usize) -> usize {
+            match slot {
+                $($slot => $blocked as *const () as usize,)*
+                _ => abort_capture("Direct3D 11 vtable slot exceeds the supported table"),
+            }
+        }
+    };
+}
+
+define_slot_functions! {
+    forward_0 => blocked_0 => 0,
+    forward_1 => blocked_1 => 1,
+    forward_2 => blocked_2 => 2,
+    forward_3 => blocked_3 => 3,
+    forward_4 => blocked_4 => 4,
+    forward_5 => blocked_5 => 5,
+    forward_6 => blocked_6 => 6,
+    forward_7 => blocked_7 => 7,
+    forward_8 => blocked_8 => 8,
+    forward_9 => blocked_9 => 9,
+    forward_10 => blocked_10 => 10,
+    forward_11 => blocked_11 => 11,
+    forward_12 => blocked_12 => 12,
+    forward_13 => blocked_13 => 13,
+    forward_14 => blocked_14 => 14,
+    forward_15 => blocked_15 => 15,
+    forward_16 => blocked_16 => 16,
+    forward_17 => blocked_17 => 17,
+    forward_18 => blocked_18 => 18,
+    forward_19 => blocked_19 => 19,
+    forward_20 => blocked_20 => 20,
+    forward_21 => blocked_21 => 21,
+    forward_22 => blocked_22 => 22,
+    forward_23 => blocked_23 => 23,
+    forward_24 => blocked_24 => 24,
+    forward_25 => blocked_25 => 25,
+    forward_26 => blocked_26 => 26,
+    forward_27 => blocked_27 => 27,
+    forward_28 => blocked_28 => 28,
+    forward_29 => blocked_29 => 29,
+    forward_30 => blocked_30 => 30,
+    forward_31 => blocked_31 => 31,
+    forward_32 => blocked_32 => 32,
+    forward_33 => blocked_33 => 33,
+    forward_34 => blocked_34 => 34,
+    forward_35 => blocked_35 => 35,
+    forward_36 => blocked_36 => 36,
+    forward_37 => blocked_37 => 37,
+    forward_38 => blocked_38 => 38,
+    forward_39 => blocked_39 => 39,
+    forward_40 => blocked_40 => 40,
+    forward_41 => blocked_41 => 41,
+    forward_42 => blocked_42 => 42,
+    forward_43 => blocked_43 => 43,
+    forward_44 => blocked_44 => 44,
+    forward_45 => blocked_45 => 45,
+    forward_46 => blocked_46 => 46,
+    forward_47 => blocked_47 => 47,
+    forward_48 => blocked_48 => 48,
+    forward_49 => blocked_49 => 49,
+    forward_50 => blocked_50 => 50,
+    forward_51 => blocked_51 => 51,
+    forward_52 => blocked_52 => 52,
+    forward_53 => blocked_53 => 53,
+    forward_54 => blocked_54 => 54,
+    forward_55 => blocked_55 => 55,
+    forward_56 => blocked_56 => 56,
+    forward_57 => blocked_57 => 57,
+    forward_58 => blocked_58 => 58,
+    forward_59 => blocked_59 => 59,
+    forward_60 => blocked_60 => 60,
+    forward_61 => blocked_61 => 61,
+    forward_62 => blocked_62 => 62,
+    forward_63 => blocked_63 => 63,
+    forward_64 => blocked_64 => 64,
+    forward_65 => blocked_65 => 65,
+    forward_66 => blocked_66 => 66,
+    forward_67 => blocked_67 => 67,
+    forward_68 => blocked_68 => 68,
+    forward_69 => blocked_69 => 69,
+    forward_70 => blocked_70 => 70,
+    forward_71 => blocked_71 => 71,
+    forward_72 => blocked_72 => 72,
+    forward_73 => blocked_73 => 73,
+    forward_74 => blocked_74 => 74,
+    forward_75 => blocked_75 => 75,
+    forward_76 => blocked_76 => 76,
+    forward_77 => blocked_77 => 77,
+    forward_78 => blocked_78 => 78,
+    forward_79 => blocked_79 => 79,
+    forward_80 => blocked_80 => 80,
+    forward_81 => blocked_81 => 81,
+    forward_82 => blocked_82 => 82,
+    forward_83 => blocked_83 => 83,
+    forward_84 => blocked_84 => 84,
+    forward_85 => blocked_85 => 85,
+    forward_86 => blocked_86 => 86,
+    forward_87 => blocked_87 => 87,
+    forward_88 => blocked_88 => 88,
+    forward_89 => blocked_89 => 89,
+    forward_90 => blocked_90 => 90,
+    forward_91 => blocked_91 => 91,
+    forward_92 => blocked_92 => 92,
+    forward_93 => blocked_93 => 93,
+    forward_94 => blocked_94 => 94,
+    forward_95 => blocked_95 => 95,
+    forward_96 => blocked_96 => 96,
+    forward_97 => blocked_97 => 97,
+    forward_98 => blocked_98 => 98,
+    forward_99 => blocked_99 => 99,
+    forward_100 => blocked_100 => 100,
+    forward_101 => blocked_101 => 101,
+    forward_102 => blocked_102 => 102,
+    forward_103 => blocked_103 => 103,
+    forward_104 => blocked_104 => 104,
+    forward_105 => blocked_105 => 105,
+    forward_106 => blocked_106 => 106,
+    forward_107 => blocked_107 => 107,
+    forward_108 => blocked_108 => 108,
+    forward_109 => blocked_109 => 109,
+    forward_110 => blocked_110 => 110,
+    forward_111 => blocked_111 => 111,
+    forward_112 => blocked_112 => 112,
+    forward_113 => blocked_113 => 113,
+    forward_114 => blocked_114 => 114,
+    forward_115 => blocked_115 => 115,
+    forward_116 => blocked_116 => 116,
+    forward_117 => blocked_117 => 117,
+    forward_118 => blocked_118 => 118,
+    forward_119 => blocked_119 => 119,
+    forward_120 => blocked_120 => 120,
+    forward_121 => blocked_121 => 121,
+    forward_122 => blocked_122 => 122,
+    forward_123 => blocked_123 => 123,
+    forward_124 => blocked_124 => 124,
+    forward_125 => blocked_125 => 125,
+    forward_126 => blocked_126 => 126,
+    forward_127 => blocked_127 => 127,
+    forward_128 => blocked_128 => 128,
+    forward_129 => blocked_129 => 129,
+    forward_130 => blocked_130 => 130,
+    forward_131 => blocked_131 => 131,
+    forward_132 => blocked_132 => 132,
+    forward_133 => blocked_133 => 133,
+    forward_134 => blocked_134 => 134,
+    forward_135 => blocked_135 => 135,
+    forward_136 => blocked_136 => 136,
+    forward_137 => blocked_137 => 137,
+    forward_138 => blocked_138 => 138,
+    forward_139 => blocked_139 => 139,
+    forward_140 => blocked_140 => 140,
+    forward_141 => blocked_141 => 141,
+    forward_142 => blocked_142 => 142,
+    forward_143 => blocked_143 => 143,
+    forward_144 => blocked_144 => 144,
+    forward_145 => blocked_145 => 145,
+    forward_146 => blocked_146 => 146,
+    forward_147 => blocked_147 => 147,
+    forward_148 => blocked_148 => 148,
+    forward_149 => blocked_149 => 149,
+    forward_150 => blocked_150 => 150,
+    forward_151 => blocked_151 => 151,
+    forward_152 => blocked_152 => 152,
+    forward_153 => blocked_153 => 153,
+    forward_154 => blocked_154 => 154,
+    forward_155 => blocked_155 => 155,
+    forward_156 => blocked_156 => 156,
+    forward_157 => blocked_157 => 157,
+    forward_158 => blocked_158 => 158,
+    forward_159 => blocked_159 => 159,
+    forward_160 => blocked_160 => 160,
+    forward_161 => blocked_161 => 161,
+    forward_162 => blocked_162 => 162,
+    forward_163 => blocked_163 => 163,
+    forward_164 => blocked_164 => 164,
+    forward_165 => blocked_165 => 165,
+    forward_166 => blocked_166 => 166,
+    forward_167 => blocked_167 => 167,
+    forward_168 => blocked_168 => 168,
+    forward_169 => blocked_169 => 169,
+    forward_170 => blocked_170 => 170,
+    forward_171 => blocked_171 => 171,
+    forward_172 => blocked_172 => 172,
+    forward_173 => blocked_173 => 173,
+    forward_174 => blocked_174 => 174,
+    forward_175 => blocked_175 => 175,
+    forward_176 => blocked_176 => 176,
+    forward_177 => blocked_177 => 177,
+    forward_178 => blocked_178 => 178,
+    forward_179 => blocked_179 => 179,
+    forward_180 => blocked_180 => 180,
+    forward_181 => blocked_181 => 181,
+    forward_182 => blocked_182 => 182,
+    forward_183 => blocked_183 => 183,
+    forward_184 => blocked_184 => 184,
+    forward_185 => blocked_185 => 185,
+    forward_186 => blocked_186 => 186,
+    forward_187 => blocked_187 => 187,
+    forward_188 => blocked_188 => 188,
+    forward_189 => blocked_189 => 189,
+    forward_190 => blocked_190 => 190,
+    forward_191 => blocked_191 => 191,
+    forward_192 => blocked_192 => 192,
+    forward_193 => blocked_193 => 193,
+    forward_194 => blocked_194 => 194,
+    forward_195 => blocked_195 => 195,
+    forward_196 => blocked_196 => 196,
+    forward_197 => blocked_197 => 197,
+    forward_198 => blocked_198 => 198,
+    forward_199 => blocked_199 => 199,
+    forward_200 => blocked_200 => 200,
+    forward_201 => blocked_201 => 201,
+    forward_202 => blocked_202 => 202,
+    forward_203 => blocked_203 => 203,
+    forward_204 => blocked_204 => 204,
+    forward_205 => blocked_205 => 205,
+    forward_206 => blocked_206 => 206,
+    forward_207 => blocked_207 => 207,
+    forward_208 => blocked_208 => 208,
+    forward_209 => blocked_209 => 209,
+    forward_210 => blocked_210 => 210,
+    forward_211 => blocked_211 => 211,
+    forward_212 => blocked_212 => 212,
+    forward_213 => blocked_213 => 213,
+    forward_214 => blocked_214 => 214,
+    forward_215 => blocked_215 => 215,
+    forward_216 => blocked_216 => 216,
+    forward_217 => blocked_217 => 217,
+    forward_218 => blocked_218 => 218,
+    forward_219 => blocked_219 => 219,
+    forward_220 => blocked_220 => 220,
+    forward_221 => blocked_221 => 221,
+    forward_222 => blocked_222 => 222,
+    forward_223 => blocked_223 => 223,
+    forward_224 => blocked_224 => 224,
+    forward_225 => blocked_225 => 225,
+    forward_226 => blocked_226 => 226,
+    forward_227 => blocked_227 => 227,
+    forward_228 => blocked_228 => 228,
+    forward_229 => blocked_229 => 229,
+    forward_230 => blocked_230 => 230,
+    forward_231 => blocked_231 => 231,
+    forward_232 => blocked_232 => 232,
+    forward_233 => blocked_233 => 233,
+    forward_234 => blocked_234 => 234,
+    forward_235 => blocked_235 => 235,
+    forward_236 => blocked_236 => 236,
+    forward_237 => blocked_237 => 237,
+    forward_238 => blocked_238 => 238,
+    forward_239 => blocked_239 => 239,
+    forward_240 => blocked_240 => 240,
+    forward_241 => blocked_241 => 241,
+    forward_242 => blocked_242 => 242,
+    forward_243 => blocked_243 => 243,
+    forward_244 => blocked_244 => 244,
+    forward_245 => blocked_245 => 245,
+    forward_246 => blocked_246 => 246,
+    forward_247 => blocked_247 => 247,
+    forward_248 => blocked_248 => 248,
+    forward_249 => blocked_249 => 249,
+    forward_250 => blocked_250 => 250,
+    forward_251 => blocked_251 => 251,
+    forward_252 => blocked_252 => 252,
+    forward_253 => blocked_253 => 253,
+    forward_254 => blocked_254 => 254,
+    forward_255 => blocked_255 => 255,
+}

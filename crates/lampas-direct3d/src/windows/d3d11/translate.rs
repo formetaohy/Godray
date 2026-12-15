@@ -1,0 +1,576 @@
+use std::ffi::c_void;
+
+use lampas_core::ObjectId;
+use lampas_model::direct3d11 as md;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_SRV_DIMENSION, D3D_SRV_DIMENSION_BUFFER, D3D_SRV_DIMENSION_BUFFEREX,
+    D3D_SRV_DIMENSION_TEXTURE2D, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::{BOOL, PCSTR};
+
+pub(super) fn buffer_desc_from_windows(desc: &D3D11_BUFFER_DESC) -> md::BufferDesc {
+    md::BufferDesc {
+        byte_width: desc.ByteWidth,
+        usage: desc.Usage.0 as u32,
+        bind_flags: desc.BindFlags,
+        cpu_access_flags: desc.CPUAccessFlags,
+        misc_flags: desc.MiscFlags,
+        structure_byte_stride: desc.StructureByteStride,
+    }
+}
+
+pub(super) fn buffer_desc_to_windows(desc: &md::BufferDesc) -> D3D11_BUFFER_DESC {
+    D3D11_BUFFER_DESC {
+        ByteWidth: desc.byte_width,
+        Usage: D3D11_USAGE(desc.usage as i32),
+        BindFlags: desc.bind_flags,
+        CPUAccessFlags: desc.cpu_access_flags,
+        MiscFlags: desc.misc_flags,
+        StructureByteStride: desc.structure_byte_stride,
+    }
+}
+
+pub(super) fn texture_desc_from_windows(desc: &D3D11_TEXTURE2D_DESC) -> md::Texture2DDesc {
+    md::Texture2DDesc {
+        width: desc.Width,
+        height: desc.Height,
+        mip_levels: desc.MipLevels,
+        array_size: desc.ArraySize,
+        format: desc.Format.0 as u32,
+        sample_count: desc.SampleDesc.Count,
+        sample_quality: desc.SampleDesc.Quality,
+        usage: desc.Usage.0 as u32,
+        bind_flags: desc.BindFlags,
+        cpu_access_flags: desc.CPUAccessFlags,
+        misc_flags: desc.MiscFlags,
+    }
+}
+
+pub(super) fn texture_desc_to_windows(desc: &md::Texture2DDesc) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: desc.width,
+        Height: desc.height,
+        MipLevels: desc.mip_levels,
+        ArraySize: desc.array_size,
+        Format: DXGI_FORMAT(desc.format as i32),
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: desc.sample_count,
+            Quality: desc.sample_quality,
+        },
+        Usage: D3D11_USAGE(desc.usage as i32),
+        BindFlags: desc.bind_flags,
+        CPUAccessFlags: desc.cpu_access_flags,
+        MiscFlags: desc.misc_flags,
+    }
+}
+
+pub(super) fn render_target_view_from_windows(
+    resource: ObjectId,
+    desc: &D3D11_RENDER_TARGET_VIEW_DESC,
+) -> Result<md::View, String> {
+    let mut view = md::ViewDesc {
+        format: desc.Format.0 as u32,
+        dimension: desc.ViewDimension.0 as u32,
+        ..Default::default()
+    };
+    match desc.ViewDimension {
+        D3D11_RTV_DIMENSION_BUFFER => unsafe {
+            let buffer = desc.Anonymous.Buffer;
+            view.first_element = buffer.Anonymous1.FirstElement;
+            view.num_elements = buffer.Anonymous2.NumElements;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE2D => unsafe {
+            view.mip_slice = desc.Anonymous.Texture2D.MipSlice;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE2DARRAY => unsafe {
+            let array = desc.Anonymous.Texture2DArray;
+            view.mip_slice = array.MipSlice;
+            view.first_array_slice = array.FirstArraySlice;
+            view.array_size = array.ArraySize;
+        },
+        other => {
+            return Err(format!(
+                "Direct3D 11 render target view dimension {} is not supported yet",
+                other.0
+            ));
+        }
+    };
+    Ok(md::View {
+        resource,
+        kind: md::ViewKind::RenderTarget,
+        desc: view,
+    })
+}
+
+pub(super) fn depth_stencil_view_from_windows(
+    resource: ObjectId,
+    desc: &D3D11_DEPTH_STENCIL_VIEW_DESC,
+) -> Result<md::View, String> {
+    let mut view = md::ViewDesc {
+        format: desc.Format.0 as u32,
+        dimension: desc.ViewDimension.0 as u32,
+        flags: desc.Flags,
+        ..Default::default()
+    };
+    match desc.ViewDimension {
+        D3D11_DSV_DIMENSION_TEXTURE2D => unsafe {
+            view.mip_slice = desc.Anonymous.Texture2D.MipSlice;
+        },
+        D3D11_DSV_DIMENSION_TEXTURE2DARRAY => unsafe {
+            let array = desc.Anonymous.Texture2DArray;
+            view.mip_slice = array.MipSlice;
+            view.first_array_slice = array.FirstArraySlice;
+            view.array_size = array.ArraySize;
+        },
+        other => {
+            return Err(format!(
+                "Direct3D 11 depth stencil view dimension {} is not supported yet",
+                other.0
+            ));
+        }
+    };
+    Ok(md::View {
+        resource,
+        kind: md::ViewKind::DepthStencil,
+        desc: view,
+    })
+}
+
+pub(super) fn shader_resource_view_from_windows(
+    resource: ObjectId,
+    desc: &D3D11_SHADER_RESOURCE_VIEW_DESC,
+) -> Result<md::View, String> {
+    let mut view = md::ViewDesc {
+        format: desc.Format.0 as u32,
+        dimension: desc.ViewDimension.0 as u32,
+        ..Default::default()
+    };
+    if desc.ViewDimension == D3D_SRV_DIMENSION_TEXTURE2D {
+        unsafe {
+            let texture = desc.Anonymous.Texture2D;
+            view.most_detailed_mip = texture.MostDetailedMip;
+            view.mip_levels = texture.MipLevels;
+        }
+    } else if desc.ViewDimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY {
+        unsafe {
+            let array = desc.Anonymous.Texture2DArray;
+            view.most_detailed_mip = array.MostDetailedMip;
+            view.mip_levels = array.MipLevels;
+            view.first_array_slice = array.FirstArraySlice;
+            view.array_size = array.ArraySize;
+        }
+    } else if desc.ViewDimension == D3D_SRV_DIMENSION_BUFFER
+        || desc.ViewDimension == D3D_SRV_DIMENSION_BUFFEREX
+    {
+        unsafe {
+            let buffer = desc.Anonymous.Buffer;
+            view.first_element = buffer.Anonymous1.FirstElement;
+            view.num_elements = buffer.Anonymous2.NumElements;
+            if desc.ViewDimension == D3D_SRV_DIMENSION_BUFFEREX {
+                view.flags = desc.Anonymous.BufferEx.Flags;
+            }
+        }
+    } else if desc.ViewDimension == D3D_SRV_DIMENSION(0) {
+    } else {
+        return Err(format!(
+            "Direct3D 11 shader resource view dimension {} is not supported yet",
+            desc.ViewDimension.0
+        ));
+    }
+    Ok(md::View {
+        resource,
+        kind: md::ViewKind::ShaderResource,
+        desc: view,
+    })
+}
+
+pub(super) fn unordered_access_view_from_windows(
+    resource: ObjectId,
+    desc: &D3D11_UNORDERED_ACCESS_VIEW_DESC,
+) -> Result<md::View, String> {
+    let mut view = md::ViewDesc {
+        format: desc.Format.0 as u32,
+        dimension: desc.ViewDimension.0 as u32,
+        ..Default::default()
+    };
+    match desc.ViewDimension {
+        D3D11_UAV_DIMENSION_BUFFER => unsafe {
+            let buffer = desc.Anonymous.Buffer;
+            view.first_element = buffer.FirstElement;
+            view.num_elements = buffer.NumElements;
+            view.flags = buffer.Flags;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE2D => unsafe {
+            view.mip_slice = desc.Anonymous.Texture2D.MipSlice;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE2DARRAY => unsafe {
+            let array = desc.Anonymous.Texture2DArray;
+            view.mip_slice = array.MipSlice;
+            view.first_array_slice = array.FirstArraySlice;
+            view.array_size = array.ArraySize;
+        },
+        other => {
+            return Err(format!(
+                "Direct3D 11 unordered access view dimension {} is not supported yet",
+                other.0
+            ));
+        }
+    }
+    Ok(md::View {
+        resource,
+        kind: md::ViewKind::UnorderedAccess,
+        desc: view,
+    })
+}
+
+pub(super) enum WindowsViewDesc {
+    RenderTarget(D3D11_RENDER_TARGET_VIEW_DESC),
+    DepthStencil(D3D11_DEPTH_STENCIL_VIEW_DESC),
+    ShaderResource(D3D11_SHADER_RESOURCE_VIEW_DESC),
+    UnorderedAccess(D3D11_UNORDERED_ACCESS_VIEW_DESC),
+}
+
+pub(super) fn render_target_view_to_windows(
+    desc: &md::ViewDesc,
+) -> Result<D3D11_RENDER_TARGET_VIEW_DESC, String> {
+    let mut result = D3D11_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT(desc.format as i32),
+        ViewDimension: D3D11_RTV_DIMENSION(desc.dimension as i32),
+        ..Default::default()
+    };
+    match desc.dimension {
+        value if value == D3D11_RTV_DIMENSION_TEXTURE2D.0 as u32 => {
+            result.Anonymous.Texture2D.MipSlice = desc.mip_slice;
+        }
+        value if value == D3D11_RTV_DIMENSION_TEXTURE2DARRAY.0 as u32 => {
+            result.Anonymous.Texture2DArray.MipSlice = desc.mip_slice;
+            result.Anonymous.Texture2DArray.FirstArraySlice = desc.first_array_slice;
+            result.Anonymous.Texture2DArray.ArraySize = desc.array_size;
+        }
+        value => {
+            return Err(format!(
+                "Direct3D 11 render target view dimension {value} is not supported yet"
+            ));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn depth_stencil_view_to_windows(
+    desc: &md::ViewDesc,
+) -> Result<D3D11_DEPTH_STENCIL_VIEW_DESC, String> {
+    let mut result = D3D11_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT(desc.format as i32),
+        ViewDimension: D3D11_DSV_DIMENSION(desc.dimension as i32),
+        Flags: desc.flags,
+        ..Default::default()
+    };
+    match desc.dimension {
+        value if value == D3D11_DSV_DIMENSION_TEXTURE2D.0 as u32 => {
+            result.Anonymous.Texture2D.MipSlice = desc.mip_slice;
+        }
+        value if value == D3D11_DSV_DIMENSION_TEXTURE2DARRAY.0 as u32 => {
+            result.Anonymous.Texture2DArray.MipSlice = desc.mip_slice;
+            result.Anonymous.Texture2DArray.FirstArraySlice = desc.first_array_slice;
+            result.Anonymous.Texture2DArray.ArraySize = desc.array_size;
+        }
+        value => {
+            return Err(format!(
+                "Direct3D 11 depth stencil view dimension {value} is not supported yet"
+            ));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn shader_resource_view_to_windows(
+    desc: &md::ViewDesc,
+) -> Result<D3D11_SHADER_RESOURCE_VIEW_DESC, String> {
+    let dimension = D3D_SRV_DIMENSION(desc.dimension as i32);
+    let mut result = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(desc.format as i32),
+        ViewDimension: dimension,
+        ..Default::default()
+    };
+    if dimension == D3D_SRV_DIMENSION_TEXTURE2D {
+        result.Anonymous.Texture2D.MostDetailedMip = desc.most_detailed_mip;
+        result.Anonymous.Texture2D.MipLevels = desc.mip_levels;
+    } else if dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY {
+        result.Anonymous.Texture2DArray.MostDetailedMip = desc.most_detailed_mip;
+        result.Anonymous.Texture2DArray.MipLevels = desc.mip_levels;
+        result.Anonymous.Texture2DArray.FirstArraySlice = desc.first_array_slice;
+        result.Anonymous.Texture2DArray.ArraySize = desc.array_size;
+    } else if dimension == D3D_SRV_DIMENSION_BUFFER {
+        result.Anonymous.Buffer.Anonymous1.FirstElement = desc.first_element;
+        result.Anonymous.Buffer.Anonymous2.NumElements = desc.num_elements;
+    } else if dimension == D3D_SRV_DIMENSION_BUFFEREX {
+        result.Anonymous.BufferEx.FirstElement = desc.first_element;
+        result.Anonymous.BufferEx.NumElements = desc.num_elements;
+        result.Anonymous.BufferEx.Flags = desc.flags;
+    } else if dimension == D3D_SRV_DIMENSION(0) {
+    } else {
+        return Err(format!(
+            "Direct3D 11 shader resource view dimension {} is not supported yet",
+            desc.dimension
+        ));
+    }
+    Ok(result)
+}
+
+pub(super) fn unordered_access_view_to_windows(
+    desc: &md::ViewDesc,
+) -> Result<D3D11_UNORDERED_ACCESS_VIEW_DESC, String> {
+    let mut result = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT(desc.format as i32),
+        ViewDimension: D3D11_UAV_DIMENSION(desc.dimension as i32),
+        ..Default::default()
+    };
+    match desc.dimension {
+        value if value == D3D11_UAV_DIMENSION_BUFFER.0 as u32 => {
+            result.Anonymous.Buffer.FirstElement = desc.first_element;
+            result.Anonymous.Buffer.NumElements = desc.num_elements;
+            result.Anonymous.Buffer.Flags = desc.flags;
+        }
+        value if value == D3D11_UAV_DIMENSION_TEXTURE2D.0 as u32 => {
+            result.Anonymous.Texture2D.MipSlice = desc.mip_slice;
+        }
+        value if value == D3D11_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32 => {
+            result.Anonymous.Texture2DArray.MipSlice = desc.mip_slice;
+            result.Anonymous.Texture2DArray.FirstArraySlice = desc.first_array_slice;
+            result.Anonymous.Texture2DArray.ArraySize = desc.array_size;
+        }
+        value => {
+            return Err(format!(
+                "Direct3D 11 unordered access view dimension {value} is not supported yet"
+            ));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn view_to_windows(view: &md::View) -> Result<WindowsViewDesc, String> {
+    match view.kind {
+        md::ViewKind::RenderTarget => Ok(WindowsViewDesc::RenderTarget(
+            render_target_view_to_windows(&view.desc)?,
+        )),
+        md::ViewKind::DepthStencil => Ok(WindowsViewDesc::DepthStencil(
+            depth_stencil_view_to_windows(&view.desc)?,
+        )),
+        md::ViewKind::ShaderResource => Ok(WindowsViewDesc::ShaderResource(
+            shader_resource_view_to_windows(&view.desc)?,
+        )),
+        md::ViewKind::UnorderedAccess => Ok(WindowsViewDesc::UnorderedAccess(
+            unordered_access_view_to_windows(&view.desc)?,
+        )),
+    }
+}
+
+pub(super) fn read_cstr(pointer: PCSTR) -> String {
+    if pointer.0.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *pointer.0.add(length) != 0 {
+            length += 1;
+        }
+        String::from_utf8_lossy(std::slice::from_raw_parts(pointer.0, length)).into_owned()
+    }
+}
+
+pub(super) fn input_layout_from_windows(
+    elements: *const D3D11_INPUT_ELEMENT_DESC,
+    count: u32,
+    bytecode: *const c_void,
+    bytecode_length: usize,
+) -> md::InputLayout {
+    let mut converted = Vec::with_capacity(count as usize);
+    if !elements.is_null() {
+        for index in 0..count as usize {
+            let element = unsafe { &*elements.add(index) };
+            converted.push(md::InputElement {
+                semantic_name: read_cstr(element.SemanticName),
+                semantic_index: element.SemanticIndex,
+                format: element.Format.0 as u32,
+                input_slot: element.InputSlot,
+                aligned_byte_offset: element.AlignedByteOffset,
+                input_slot_class: element.InputSlotClass.0 as u32,
+                instance_data_step_rate: element.InstanceDataStepRate,
+            });
+        }
+    }
+    let shader_bytecode = if bytecode.is_null() || bytecode_length == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(bytecode.cast::<u8>(), bytecode_length) }.to_vec()
+    };
+    md::InputLayout {
+        elements: converted,
+        shader_bytecode,
+    }
+}
+
+pub(super) fn rasterizer_from_windows(desc: &D3D11_RASTERIZER_DESC) -> md::RasterizerDesc {
+    md::RasterizerDesc {
+        fill_mode: desc.FillMode.0 as u32,
+        cull_mode: desc.CullMode.0 as u32,
+        front_counter_clockwise: desc.FrontCounterClockwise.as_bool(),
+        depth_bias: desc.DepthBias,
+        depth_bias_clamp: desc.DepthBiasClamp,
+        slope_scaled_depth_bias: desc.SlopeScaledDepthBias,
+        depth_clip_enable: desc.DepthClipEnable.as_bool(),
+        scissor_enable: desc.ScissorEnable.as_bool(),
+        multisample_enable: desc.MultisampleEnable.as_bool(),
+        antialiased_line_enable: desc.AntialiasedLineEnable.as_bool(),
+    }
+}
+
+pub(super) fn rasterizer_to_windows(desc: &md::RasterizerDesc) -> D3D11_RASTERIZER_DESC {
+    D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_MODE(desc.fill_mode as i32),
+        CullMode: D3D11_CULL_MODE(desc.cull_mode as i32),
+        FrontCounterClockwise: BOOL::from(desc.front_counter_clockwise),
+        DepthBias: desc.depth_bias,
+        DepthBiasClamp: desc.depth_bias_clamp,
+        SlopeScaledDepthBias: desc.slope_scaled_depth_bias,
+        DepthClipEnable: BOOL::from(desc.depth_clip_enable),
+        ScissorEnable: BOOL::from(desc.scissor_enable),
+        MultisampleEnable: BOOL::from(desc.multisample_enable),
+        AntialiasedLineEnable: BOOL::from(desc.antialiased_line_enable),
+    }
+}
+
+pub(super) fn depth_stencil_state_from_windows(
+    desc: &D3D11_DEPTH_STENCIL_DESC,
+) -> md::DepthStencilDesc {
+    md::DepthStencilDesc {
+        depth_enable: desc.DepthEnable.as_bool(),
+        depth_write_mask: desc.DepthWriteMask.0 as u32,
+        depth_func: desc.DepthFunc.0 as u32,
+        stencil_enable: desc.StencilEnable.as_bool(),
+        stencil_read_mask: desc.StencilReadMask,
+        stencil_write_mask: desc.StencilWriteMask,
+        front_face: stencil_op_from_windows(&desc.FrontFace),
+        back_face: stencil_op_from_windows(&desc.BackFace),
+    }
+}
+
+fn stencil_op_from_windows(desc: &D3D11_DEPTH_STENCILOP_DESC) -> md::StencilOpDesc {
+    md::StencilOpDesc {
+        stencil_fail_op: desc.StencilFailOp.0 as u32,
+        stencil_depth_fail_op: desc.StencilDepthFailOp.0 as u32,
+        stencil_pass_op: desc.StencilPassOp.0 as u32,
+        stencil_func: desc.StencilFunc.0 as u32,
+    }
+}
+
+fn stencil_op_to_windows(desc: &md::StencilOpDesc) -> D3D11_DEPTH_STENCILOP_DESC {
+    D3D11_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D11_STENCIL_OP(desc.stencil_fail_op as i32),
+        StencilDepthFailOp: D3D11_STENCIL_OP(desc.stencil_depth_fail_op as i32),
+        StencilPassOp: D3D11_STENCIL_OP(desc.stencil_pass_op as i32),
+        StencilFunc: D3D11_COMPARISON_FUNC(desc.stencil_func as i32),
+    }
+}
+
+pub(super) fn depth_stencil_state_to_windows(
+    desc: &md::DepthStencilDesc,
+) -> D3D11_DEPTH_STENCIL_DESC {
+    D3D11_DEPTH_STENCIL_DESC {
+        DepthEnable: BOOL::from(desc.depth_enable),
+        DepthWriteMask: D3D11_DEPTH_WRITE_MASK(desc.depth_write_mask as i32),
+        DepthFunc: D3D11_COMPARISON_FUNC(desc.depth_func as i32),
+        StencilEnable: BOOL::from(desc.stencil_enable),
+        StencilReadMask: desc.stencil_read_mask,
+        StencilWriteMask: desc.stencil_write_mask,
+        FrontFace: stencil_op_to_windows(&desc.front_face),
+        BackFace: stencil_op_to_windows(&desc.back_face),
+    }
+}
+
+pub(super) fn blend_from_windows(desc: &D3D11_BLEND_DESC) -> md::BlendDesc {
+    let mut render_targets = [md::RenderTargetBlendDesc {
+        blend_enable: false,
+        src_blend: 0,
+        dest_blend: 0,
+        blend_op: 0,
+        src_blend_alpha: 0,
+        dest_blend_alpha: 0,
+        blend_op_alpha: 0,
+        render_target_write_mask: 0,
+    }; 8];
+    for (target, source) in render_targets.iter_mut().zip(desc.RenderTarget.iter()) {
+        *target = md::RenderTargetBlendDesc {
+            blend_enable: source.BlendEnable.as_bool(),
+            src_blend: source.SrcBlend.0 as u32,
+            dest_blend: source.DestBlend.0 as u32,
+            blend_op: source.BlendOp.0 as u32,
+            src_blend_alpha: source.SrcBlendAlpha.0 as u32,
+            dest_blend_alpha: source.DestBlendAlpha.0 as u32,
+            blend_op_alpha: source.BlendOpAlpha.0 as u32,
+            render_target_write_mask: source.RenderTargetWriteMask,
+        };
+    }
+    md::BlendDesc {
+        alpha_to_coverage_enable: desc.AlphaToCoverageEnable.as_bool(),
+        independent_blend_enable: desc.IndependentBlendEnable.as_bool(),
+        render_targets,
+    }
+}
+
+pub(super) fn blend_to_windows(desc: &md::BlendDesc) -> D3D11_BLEND_DESC {
+    let mut result = D3D11_BLEND_DESC {
+        AlphaToCoverageEnable: BOOL::from(desc.alpha_to_coverage_enable),
+        IndependentBlendEnable: BOOL::from(desc.independent_blend_enable),
+        ..Default::default()
+    };
+    for (target, source) in result
+        .RenderTarget
+        .iter_mut()
+        .zip(desc.render_targets.iter())
+    {
+        *target = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: BOOL::from(source.blend_enable),
+            SrcBlend: D3D11_BLEND(source.src_blend as i32),
+            DestBlend: D3D11_BLEND(source.dest_blend as i32),
+            BlendOp: D3D11_BLEND_OP(source.blend_op as i32),
+            SrcBlendAlpha: D3D11_BLEND(source.src_blend_alpha as i32),
+            DestBlendAlpha: D3D11_BLEND(source.dest_blend_alpha as i32),
+            BlendOpAlpha: D3D11_BLEND_OP(source.blend_op_alpha as i32),
+            RenderTargetWriteMask: source.render_target_write_mask,
+        };
+    }
+    result
+}
+
+pub(super) fn sampler_from_windows(desc: &D3D11_SAMPLER_DESC) -> md::SamplerDesc {
+    md::SamplerDesc {
+        filter: desc.Filter.0 as u32,
+        address_u: desc.AddressU.0 as u32,
+        address_v: desc.AddressV.0 as u32,
+        address_w: desc.AddressW.0 as u32,
+        mip_lod_bias: desc.MipLODBias,
+        max_anisotropy: desc.MaxAnisotropy,
+        comparison_func: desc.ComparisonFunc.0 as u32,
+        border_color: desc.BorderColor,
+        min_lod: desc.MinLOD,
+        max_lod: desc.MaxLOD,
+    }
+}
+
+pub(super) fn sampler_to_windows(desc: &md::SamplerDesc) -> D3D11_SAMPLER_DESC {
+    D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER(desc.filter as i32),
+        AddressU: D3D11_TEXTURE_ADDRESS_MODE(desc.address_u as i32),
+        AddressV: D3D11_TEXTURE_ADDRESS_MODE(desc.address_v as i32),
+        AddressW: D3D11_TEXTURE_ADDRESS_MODE(desc.address_w as i32),
+        MipLODBias: desc.mip_lod_bias,
+        MaxAnisotropy: desc.max_anisotropy,
+        ComparisonFunc: D3D11_COMPARISON_FUNC(desc.comparison_func as i32),
+        BorderColor: desc.border_color,
+        MinLOD: desc.min_lod,
+        MaxLOD: desc.max_lod,
+    }
+}

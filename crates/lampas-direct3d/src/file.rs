@@ -19,6 +19,15 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("capture names graphics API {0}, expected Direct3D 12")]
     WrongApi(GraphicsApi),
+    #[error("capture names graphics API {actual}, expected {expected}")]
+    UnexpectedApi {
+        actual: GraphicsApi,
+        expected: GraphicsApi,
+    },
+    #[error("direct3d capture has duplicate {kind} {id}")]
+    DuplicateObject { kind: &'static str, id: u32 },
+    #[error("direct3d capture {kind} {id} is missing")]
+    MissingObject { kind: &'static str, id: u32 },
     #[error("direct3d capture frame {frame} is missing")]
     MissingFrame { frame: u32 },
     #[error("direct3d capture resource {resource} is missing")]

@@ -54,9 +54,11 @@ fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
         return pointer;
     }
     let registry = wrapper_registry();
-    registry
-        .get(&(pointer as usize))
-        .map_or(pointer, |entry| entry.0 as *mut c_void)
+    if let Some(entry) = registry.get(&(pointer as usize)) {
+        return entry.0 as *mut c_void;
+    }
+    drop(registry);
+    crate::windows::d3d11::unwrap_pointer(pointer).unwrap_or(pointer)
 }
 
 unsafe fn raw_add_ref(inner: *mut c_void) -> u32 {
@@ -424,6 +426,10 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
     if STATE.set(Mutex::new(initial)).is_err() {
         return 0;
     }
+    if let Err(message) = crate::windows::d3d11::attach() {
+        failure_message(&message);
+        return 1;
+    }
     let iat = unsafe { install_iat_hook() };
     if let Err(message) = iat {
         failure_message(&message);
@@ -446,6 +452,19 @@ unsafe fn install_export_hooks() -> Result<(), String> {
             name: b"D3D12CreateDevice",
             replacement: create_device_hook as *const () as usize,
             original: &ORIGINAL_CREATE_DEVICE,
+        },
+        ExportHook {
+            library: "d3d11.dll",
+            name: b"D3D11CreateDevice",
+            replacement: crate::windows::d3d11::create_device_hook as *const () as usize,
+            original: &crate::windows::d3d11::ORIGINAL_CREATE_DEVICE,
+        },
+        ExportHook {
+            library: "d3d11.dll",
+            name: b"D3D11CreateDeviceAndSwapChain",
+            replacement: crate::windows::d3d11::create_device_and_swap_chain_hook as *const ()
+                as usize,
+            original: &crate::windows::d3d11::ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN,
         },
         ExportHook {
             library: "dxgi.dll",
@@ -507,7 +526,8 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
             module_name.push(byte.to_ascii_lowercase());
             cursor = unsafe { cursor.add(1) };
         }
-        if module_name == b"d3d12.dll" || module_name == b"dxgi.dll" {
+        if module_name == b"d3d12.dll" || module_name == b"dxgi.dll" || module_name == b"d3d11.dll"
+        {
             let thunk_table = if original_thunk != 0 {
                 original_thunk
             } else {
@@ -679,6 +699,16 @@ fn import_hook_target(module: &[u8], name: &[u8]) -> Option<(usize, &'static Ato
         Some((
             create_device_hook as *const () as usize,
             &ORIGINAL_CREATE_DEVICE,
+        ))
+    } else if module == b"d3d11.dll" && name == b"D3D11CreateDevice" {
+        Some((
+            crate::windows::d3d11::create_device_hook as *const () as usize,
+            &crate::windows::d3d11::ORIGINAL_CREATE_DEVICE,
+        ))
+    } else if module == b"d3d11.dll" && name == b"D3D11CreateDeviceAndSwapChain" {
+        Some((
+            crate::windows::d3d11::create_device_and_swap_chain_hook as *const () as usize,
+            &crate::windows::d3d11::ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN,
         ))
     } else if module == b"dxgi.dll" && name == b"CreateDXGIFactory" {
         Some((

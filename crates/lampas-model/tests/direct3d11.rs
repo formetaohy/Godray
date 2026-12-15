@@ -1,0 +1,380 @@
+use lampas_core::ObjectId;
+use lampas_model::ContentStage;
+use lampas_model::direct3d::{Box3D, Present, Rect, SwapchainDesc, Viewport};
+use lampas_model::direct3d11 as md;
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn round_trip(record: md::Record) {
+    let encoded = record.encode().unwrap();
+    let decoded = md::Record::decode(record.chunk_id(), &encoded).unwrap();
+    assert_eq!(decoded, record);
+}
+
+fn sample_commands() -> Vec<md::Command> {
+    vec![
+        md::Command::SetInputLayout(Some(id(5))),
+        md::Command::SetInputLayout(None),
+        md::Command::SetVertexBuffers {
+            start_slot: 1,
+            slots: vec![
+                Some(md::VertexBufferSlot {
+                    resource: id(2),
+                    offset: 4,
+                    stride: 16,
+                }),
+                None,
+            ],
+        },
+        md::Command::SetIndexBuffer {
+            resource: Some(id(3)),
+            format: 57,
+            offset: 2,
+        },
+        md::Command::SetPrimitiveTopology(4),
+        md::Command::SetShader {
+            stage: md::ShaderStage::Vertex,
+            shader: Some(id(6)),
+        },
+        md::Command::SetConstantBuffers {
+            stage: md::ShaderStage::Pixel,
+            start_slot: 0,
+            buffers: vec![Some(id(4)), None],
+        },
+        md::Command::SetShaderResources {
+            stage: md::ShaderStage::Compute,
+            start_slot: 0,
+            views: vec![Some(id(7))],
+        },
+        md::Command::SetSamplers {
+            stage: md::ShaderStage::Vertex,
+            start_slot: 1,
+            samplers: vec![None, Some(id(8))],
+        },
+        md::Command::SetUnorderedAccessViews {
+            start_slot: 0,
+            views: vec![Some(id(9))],
+            initial_counts: vec![u32::MAX],
+        },
+        md::Command::SetRenderTargets {
+            render_targets: vec![Some(id(10)), None],
+            depth_stencil: Some(id(11)),
+        },
+        md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            render_targets: vec![Some(id(10))],
+            depth_stencil: None,
+            uav_start_slot: 2,
+            uavs: vec![Some(id(9))],
+            initial_counts: vec![5],
+        },
+        md::Command::SetBlendState {
+            state: Some(id(12)),
+            factor: [0.1, 0.2, 0.3, 0.4],
+            sample_mask: 0xffff_ffff,
+        },
+        md::Command::SetDepthStencilState {
+            state: Some(id(13)),
+            stencil_ref: 7,
+        },
+        md::Command::SetRasterizerState(Some(id(14))),
+        md::Command::SetViewports(vec![Viewport {
+            top_left_x: 1.0,
+            top_left_y: 2.0,
+            width: 64.0,
+            height: 32.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }]),
+        md::Command::SetScissorRects(vec![Rect {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        }]),
+        md::Command::ClearRenderTargetView {
+            view: id(10),
+            color: [0.25, 0.5, 0.75, 1.0],
+        },
+        md::Command::ClearDepthStencilView {
+            view: id(11),
+            flags: 1,
+            depth: 0.5,
+            stencil: 3,
+        },
+        md::Command::ClearUnorderedAccessViewUint {
+            view: id(9),
+            values: [1, 2, 3, 4],
+        },
+        md::Command::ClearUnorderedAccessViewFloat {
+            view: id(9),
+            values: [0.5, 0.25, 0.125, 1.0],
+        },
+        md::Command::Draw {
+            vertex_count: 3,
+            start_vertex: 0,
+        },
+        md::Command::DrawIndexed {
+            index_count: 3,
+            start_index: 0,
+            base_vertex: -1,
+        },
+        md::Command::DrawInstanced {
+            vertex_count_per_instance: 3,
+            instance_count: 2,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+        md::Command::DrawIndexedInstanced {
+            index_count_per_instance: 3,
+            instance_count: 2,
+            start_index: 1,
+            base_vertex: 2,
+            start_instance: 3,
+        },
+        md::Command::Dispatch { x: 4, y: 2, z: 1 },
+        md::Command::CopyResource {
+            destination: id(2),
+            source: id(3),
+        },
+        md::Command::CopySubresourceRegion {
+            destination: id(2),
+            destination_subresource: 0,
+            destination_x: 1,
+            destination_y: 2,
+            destination_z: 0,
+            source: id(3),
+            source_subresource: 1,
+            source_box: Some(Box3D {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: 4,
+                bottom: 4,
+                back: 1,
+            }),
+        },
+        md::Command::UpdateSubresource {
+            destination: id(2),
+            destination_subresource: 0,
+            destination_box: None,
+            data: vec![1, 2, 3, 4],
+        },
+        md::Command::MapWrite {
+            resource: id(2),
+            subresource: 0,
+            map_type: 4,
+            data: vec![5, 6, 7, 8],
+        },
+        md::Command::ResolveSubresource {
+            destination: id(2),
+            destination_subresource: 0,
+            source: id(3),
+            source_subresource: 0,
+            format: 28,
+        },
+        md::Command::GenerateMips(id(7)),
+        md::Command::ClearState,
+        md::Command::Flush,
+    ]
+}
+
+#[test]
+fn direct3d11_records_round_trip_every_variant() {
+    let buffer = md::ResourceDesc {
+        kind: md::ResourceKind::Buffer(md::BufferDesc {
+            byte_width: 64,
+            usage: 0,
+            bind_flags: 1,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            structure_byte_stride: 0,
+        }),
+        initial: Some(vec![1, 2, 3, 4]),
+    };
+    let texture = md::ResourceDesc {
+        kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+            width: 16,
+            height: 8,
+            mip_levels: 3,
+            array_size: 2,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 0,
+            bind_flags: 0x28,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        }),
+        initial: None,
+    };
+    let input_layout = md::InputLayout {
+        elements: vec![md::InputElement {
+            semantic_name: "POSITION".to_owned(),
+            semantic_index: 0,
+            format: 6,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }],
+        shader_bytecode: vec![9, 8, 7],
+    };
+    let states = [
+        md::StateObject::Rasterizer(md::RasterizerDesc {
+            fill_mode: 3,
+            cull_mode: 3,
+            front_counter_clockwise: false,
+            depth_bias: 1,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: true,
+            scissor_enable: false,
+            multisample_enable: false,
+            antialiased_line_enable: false,
+        }),
+        md::StateObject::DepthStencil(md::DepthStencilDesc {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 4,
+            stencil_enable: false,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            front_face: md::StencilOpDesc {
+                stencil_fail_op: 1,
+                stencil_depth_fail_op: 1,
+                stencil_pass_op: 1,
+                stencil_func: 8,
+            },
+            back_face: md::StencilOpDesc {
+                stencil_fail_op: 1,
+                stencil_depth_fail_op: 1,
+                stencil_pass_op: 1,
+                stencil_func: 8,
+            },
+        }),
+        md::StateObject::Blend(md::BlendDesc {
+            alpha_to_coverage_enable: false,
+            independent_blend_enable: false,
+            render_targets: [md::RenderTargetBlendDesc {
+                blend_enable: false,
+                src_blend: 1,
+                dest_blend: 1,
+                blend_op: 1,
+                src_blend_alpha: 1,
+                dest_blend_alpha: 1,
+                blend_op_alpha: 1,
+                render_target_write_mask: 15,
+            }; 8],
+        }),
+        md::StateObject::Sampler(md::SamplerDesc {
+            filter: 21,
+            address_u: 1,
+            address_v: 1,
+            address_w: 2,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 4,
+            comparison_func: 8,
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            min_lod: 0.0,
+            max_lod: 16.0,
+        }),
+    ];
+    round_trip(md::Record::CaptureInfo(md::CaptureInfo {
+        tool_version: "0.1.0".to_owned(),
+        feature_level: 0xb000,
+        executable: "probe.exe".to_owned(),
+        started_unix_seconds: 10,
+        process_id: 20,
+    }));
+    round_trip(md::Record::Device(md::DeviceInfo {
+        name: "GPU".to_owned(),
+        adapter_luid: 0x1234,
+        feature_level: 0xb000,
+    }));
+    round_trip(md::Record::Resource {
+        id: id(1),
+        resource: buffer,
+    });
+    round_trip(md::Record::Resource {
+        id: id(2),
+        resource: texture,
+    });
+    round_trip(md::Record::Shader {
+        id: id(3),
+        shader: md::Shader {
+            stage: md::ShaderStage::Pixel,
+            bytecode: vec![4, 5, 6],
+        },
+    });
+    round_trip(md::Record::InputLayout {
+        id: id(4),
+        layout: input_layout,
+    });
+    round_trip(md::Record::View {
+        id: id(5),
+        view: md::View {
+            resource: id(2),
+            kind: md::ViewKind::ShaderResource,
+            desc: md::ViewDesc {
+                format: 28,
+                dimension: 5,
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                first_array_slice: 0,
+                array_size: 1,
+                ..Default::default()
+            },
+        },
+    });
+    for (index, state) in states.into_iter().enumerate() {
+        round_trip(md::Record::State {
+            id: id(10 + index as u32),
+            state,
+        });
+    }
+    round_trip(md::Record::Swapchain {
+        id: id(20),
+        swapchain: SwapchainDesc {
+            width: 64,
+            height: 64,
+            format: 28,
+            stereo: false,
+            sample_count: 1,
+            sample_quality: 0,
+            buffer_usage: 32,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 0,
+            alpha_mode: 0,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::FrameBegin(1));
+    for command in sample_commands() {
+        round_trip(md::Record::Commands {
+            frame: 1,
+            commands: vec![command],
+        });
+    }
+    round_trip(md::Record::Present {
+        frame: 1,
+        present: Present {
+            swapchain: id(20),
+            image_index: 0,
+            image: id(2),
+            sync_interval: 0,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::FrameEnd(1));
+    round_trip(md::Record::Content {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: id(2),
+        data: vec![1, 2, 3],
+    });
+    round_trip(md::Record::Blocker("blocked".to_owned()));
+    round_trip(md::Record::Warning("warning".to_owned()));
+}

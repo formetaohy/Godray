@@ -11,6 +11,7 @@ pub mod calls;
 pub mod capture;
 pub mod content;
 mod direct3d;
+mod direct3d11;
 mod direct3d_content;
 mod direct3d_report;
 pub mod format;
@@ -34,6 +35,8 @@ pub enum Error {
     Direct3D(#[from] lampas_direct3d::file::Error),
     #[error("Direct3D 12 captures do not support {command} yet")]
     Direct3DUnsupported { command: &'static str },
+    #[error("Direct3D 11 captures do not support {command} yet")]
+    Direct3D11Unsupported { command: &'static str },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -109,6 +112,8 @@ pub enum Error {
     ReplayValidation { count: usize },
     #[error("replay raised {count} Direct3D 12 validation error(s):\n{messages}")]
     Direct3DValidation { count: usize, messages: String },
+    #[error("replay raised {count} Direct3D 11 validation error(s):\n{messages}")]
+    Direct3D11Validation { count: usize, messages: String },
     #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
     #[error("replay could not read {bytes} byte(s), so equality is unproven")]
@@ -659,6 +664,9 @@ pub fn run() -> Result<(), Error> {
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
     if let Some(output) = direct3d::dispatch(&command)? {
+        return Ok(output);
+    }
+    if let Some(output) = direct3d11::dispatch(&command)? {
         return Ok(output);
     }
     let output = match command {

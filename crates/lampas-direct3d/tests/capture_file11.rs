@@ -1,0 +1,286 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::{GraphicsApi, ObjectId};
+use lampas_direct3d::d3d11::{self, Capture};
+use lampas_direct3d::file::{Error, write as write12};
+use lampas_format::Verification;
+use lampas_model::ContentStage;
+use lampas_model::direct3d as md12;
+use lampas_model::direct3d11 as md;
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lampas-direct3d11-file-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.lcap"))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn records() -> Vec<md::Record> {
+    vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xb000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 16,
+                    usage: 0,
+                    bind_flags: 4,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: Some(vec![1, 2, 3, 4]),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 2,
+                    array_size: 2,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 0x28,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::View {
+            id: id(3),
+            view: md::View {
+                resource: id(2),
+                kind: md::ViewKind::RenderTarget,
+                desc: md::ViewDesc {
+                    format: 28,
+                    dimension: 4,
+                    mip_slice: 0,
+                    ..Default::default()
+                },
+            },
+        },
+        md::Record::Swapchain {
+            id: id(4),
+            swapchain: md::SwapchainDesc {
+                width: 4,
+                height: 4,
+                format: 28,
+                stereo: false,
+                sample_count: 1,
+                sample_quality: 0,
+                buffer_usage: 32,
+                buffer_count: 2,
+                scaling: 0,
+                swap_effect: 0,
+                alpha_mode: 0,
+                flags: 0,
+            },
+        },
+        md::Record::FrameBegin(2),
+        md::Record::Commands {
+            frame: 2,
+            commands: vec![
+                md::Command::ClearRenderTargetView {
+                    view: id(3),
+                    color: [0.5, 0.25, 0.125, 1.0],
+                },
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+            ],
+        },
+        md::Record::Present {
+            frame: 2,
+            present: md::Present {
+                swapchain: id(4),
+                image_index: 0,
+                image: id(2),
+                sync_interval: 0,
+                flags: 0,
+            },
+        },
+        md::Record::FrameEnd(2),
+        md::Record::Content {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: id(2),
+            data: vec![1; 4 * 4 * 4 * 2 + 2 * 2 * 4 * 2],
+        },
+        md::Record::Content {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: vec![2; 4 * 4 * 4 * 2 + 2 * 2 * 4 * 2],
+        },
+    ]
+}
+
+#[test]
+fn direct3d11_capture_file_round_trips_and_summarizes() {
+    let scratch = Scratch::new("roundtrip");
+    let path = scratch.file("capture");
+    d3d11::write(&path, &records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.info.as_ref().unwrap().feature_level, 0xb000);
+    assert_eq!(capture.device.as_ref().unwrap().adapter_luid, 3);
+    assert_eq!(capture.resources.len(), 2);
+    assert_eq!(capture.views.len(), 1);
+    assert_eq!(capture.swapchains.len(), 1);
+    assert_eq!(capture.frame_indices(), vec![2]);
+    assert_eq!(capture.select_frame(None).unwrap(), 2);
+    assert_eq!(capture.select_frame(Some(2)).unwrap(), 2);
+    assert!(matches!(
+        capture.select_frame(Some(9)),
+        Err(Error::MissingFrame { frame: 9 })
+    ));
+    assert_eq!(capture.presented_image(2), Some(id(2)));
+    let entry = capture.frames.get(&2).unwrap();
+    assert_eq!(entry.commands.len(), 2);
+    assert_eq!(capture.content(2, id(2), ContentStage::End).unwrap()[0], 2);
+    assert_eq!(
+        d3d11::canonical_size(&capture.resource(id(2)).unwrap().resource).unwrap(),
+        (4 * 4 * 4 + 2 * 2 * 4) * 2
+    );
+    let summary = d3d11::summary(&capture);
+    assert!(summary.contains("graphics Direct3D 11"));
+    assert!(summary.contains("frame 2 commands 2"));
+    assert!(summary.contains("present 4 image 2"));
+    let valid = d3d11::validate_text(&capture);
+    assert!(valid.contains("api Direct3D 11"));
+    assert!(valid.contains("resources 2"));
+}
+
+#[test]
+fn direct3d11_capture_file_rejects_other_api() {
+    let scratch = Scratch::new("wrongapi");
+    let path = scratch.file("d3d12");
+    write12(
+        &path,
+        &[md12::Record::CaptureInfo(md12::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        })],
+    )
+    .unwrap();
+    assert!(matches!(
+        Capture::load(&path, Verification::Complete),
+        Err(Error::UnexpectedApi {
+            actual: GraphicsApi::Direct3D12,
+            expected: GraphicsApi::Direct3D11
+        })
+    ));
+}
+
+#[test]
+fn direct3d11_texture_layout_orders_layers_then_mips() {
+    let desc = md::Texture2DDesc {
+        width: 4,
+        height: 4,
+        mip_levels: 2,
+        array_size: 2,
+        format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 0x28,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    };
+    let slices = d3d11::texture2d_layout(&desc).unwrap();
+    assert_eq!(slices.len(), 4);
+    assert_eq!(slices[0].subresource, 0);
+    assert_eq!(slices[0].mip, 0);
+    assert_eq!(slices[0].layer, 0);
+    assert_eq!(slices[0].len, 64);
+    assert_eq!(slices[1].subresource, 1);
+    assert_eq!(slices[1].mip, 1);
+    assert_eq!(slices[1].len, 16);
+    assert_eq!(slices[2].subresource, 2);
+    assert_eq!(slices[2].layer, 1);
+    assert_eq!(slices[2].offset, 80);
+    assert_eq!(slices[3].offset, 144);
+    assert_eq!(slices[3].offset + slices[3].len, 160);
+    let mut data = vec![0u8; 160];
+    data[5] = 7;
+    let content = d3d11::texture_slices(&desc, &data).unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[0].1[5], 7);
+    assert!(d3d11::texture_slices(&desc, &data[..159]).is_err());
+    let multidimensional = md::ResourceDesc {
+        kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+            mip_levels: 1,
+            ..desc
+        }),
+        initial: None,
+    };
+    assert_eq!(d3d11::canonical_size(&multidimensional).unwrap(), 128);
+}
+
+#[test]
+fn direct3d11_texture_layout_rejects_multisampling_and_typeless() {
+    let msaa = md::Texture2DDesc {
+        width: 4,
+        height: 4,
+        mip_levels: 1,
+        array_size: 1,
+        format: 28,
+        sample_count: 4,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 0x20,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    };
+    assert!(d3d11::texture2d_layout(&msaa).is_err());
+    let unknown = md::Texture2DDesc {
+        format: 9999,
+        sample_count: 1,
+        ..msaa
+    };
+    assert!(d3d11::texture2d_layout(&unknown).is_err());
+}

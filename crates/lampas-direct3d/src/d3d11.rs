@@ -1,0 +1,519 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use lampas_core::{GraphicsApi, ObjectId};
+use lampas_format::{
+    CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
+};
+use lampas_image::PixelFormat;
+use lampas_model::ContentStage;
+use lampas_model::direct3d::{Present, SwapchainDesc};
+use lampas_model::direct3d11 as md;
+
+use crate::file::Error;
+
+#[derive(Clone, Debug)]
+pub struct Resource {
+    pub id: ObjectId,
+    pub resource: md::ResourceDesc,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub commands: Vec<md::Command>,
+    pub present: Option<Present>,
+    pub begun: bool,
+    pub ended: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub info: Option<md::CaptureInfo>,
+    pub device: Option<md::DeviceInfo>,
+    pub resources: BTreeMap<ObjectId, Resource>,
+    pub shaders: BTreeMap<ObjectId, md::Shader>,
+    pub input_layouts: BTreeMap<ObjectId, md::InputLayout>,
+    pub views: BTreeMap<ObjectId, md::View>,
+    pub states: BTreeMap<ObjectId, md::StateObject>,
+    pub swapchains: BTreeMap<ObjectId, SwapchainDesc>,
+    pub frames: BTreeMap<u32, Frame>,
+    pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub stats: CaptureStats,
+    pub file_bytes: u64,
+    pub stored_bytes: u64,
+    pub chunks: u64,
+    pub path: PathBuf,
+}
+
+impl Capture {
+    pub fn load(path: &Path, verification: Verification) -> Result<Self, Error> {
+        let mut reader = CaptureReader::open(path, verification)?;
+        let api = reader.api();
+        if api != GraphicsApi::Direct3D11 {
+            return Err(Error::UnexpectedApi {
+                actual: api,
+                expected: GraphicsApi::Direct3D11,
+            });
+        }
+        let mut capture = Self {
+            info: None,
+            device: None,
+            resources: BTreeMap::new(),
+            shaders: BTreeMap::new(),
+            input_layouts: BTreeMap::new(),
+            views: BTreeMap::new(),
+            states: BTreeMap::new(),
+            swapchains: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            contents: BTreeMap::new(),
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            stats: CaptureStats {
+                api,
+                chunks: 0,
+                stream: lampas_format::StreamStats::default(),
+            },
+            file_bytes: 0,
+            stored_bytes: 0,
+            chunks: 0,
+            path: path.to_owned(),
+        };
+        while let Some(chunk) = reader.next_metadata_chunk()? {
+            capture.chunks += 1;
+            let record = md::Record::decode(chunk.id, &chunk.data)?;
+            match record {
+                md::Record::CaptureInfo(info) => capture.info = Some(info),
+                md::Record::Device(info) => capture.device = Some(info),
+                md::Record::Resource { id, resource } => {
+                    if capture
+                        .resources
+                        .insert(id, Resource { id, resource })
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "resource",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Shader { id, shader } => {
+                    if capture.shaders.insert(id, shader).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "shader",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::InputLayout { id, layout } => {
+                    if capture.input_layouts.insert(id, layout).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "input layout",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::View { id, view } => {
+                    if capture.views.insert(id, view).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "view",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::State { id, state } => {
+                    if capture.states.insert(id, state).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "state",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Swapchain { id, swapchain } => {
+                    if capture.swapchains.insert(id, swapchain).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "swapchain",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::FrameBegin(frame) => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.begun {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "frame begin",
+                        });
+                    }
+                    entry.begun = true;
+                }
+                md::Record::Commands { frame, commands } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if !entry.commands.is_empty() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "commands",
+                        });
+                    }
+                    entry.commands = commands;
+                }
+                md::Record::Present { frame, present } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.present.is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "present",
+                        });
+                    }
+                    entry.present = Some(present);
+                }
+                md::Record::FrameEnd(frame) => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.ended {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "frame end",
+                        });
+                    }
+                    entry.ended = true;
+                }
+                md::Record::Content {
+                    frame,
+                    stage,
+                    resource,
+                    data,
+                } => {
+                    if !capture.resources.contains_key(&resource) {
+                        return Err(Error::MissingObject {
+                            kind: "resource",
+                            id: resource.raw(),
+                        });
+                    }
+                    if capture
+                        .contents
+                        .insert((frame, resource, stage), data)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "content",
+                            id: resource.raw(),
+                        });
+                    }
+                }
+                md::Record::Blocker(reason) => capture.blockers.push(reason),
+                md::Record::Warning(message) => capture.warnings.push(message),
+            }
+        }
+        let stats = reader.stats();
+        capture.stats = stats;
+        capture.file_bytes = reader.file_len();
+        capture.stored_bytes = stats.stream.stored_bytes;
+        capture.chunks = stats.chunks;
+        for (&frame, entry) in &capture.frames {
+            if !entry.begun {
+                return Err(Error::IncompleteFrame {
+                    frame,
+                    part: "frame begin",
+                });
+            }
+            if !entry.ended {
+                return Err(Error::IncompleteFrame {
+                    frame,
+                    part: "frame end",
+                });
+            }
+        }
+        Ok(capture)
+    }
+
+    pub fn frame_indices(&self) -> Vec<u32> {
+        self.frames.keys().copied().collect()
+    }
+
+    pub fn select_frame(&self, requested: Option<u32>) -> Result<u32, Error> {
+        match requested {
+            Some(frame) => {
+                if self.frames.contains_key(&frame) {
+                    Ok(frame)
+                } else {
+                    Err(Error::MissingFrame { frame })
+                }
+            }
+            None => self
+                .frames
+                .keys()
+                .next_back()
+                .copied()
+                .ok_or(Error::MissingFrame { frame: 0 }),
+        }
+    }
+
+    pub fn content(&self, frame: u32, resource: ObjectId, stage: ContentStage) -> Option<&[u8]> {
+        self.contents
+            .get(&(frame, resource, stage))
+            .map(Vec::as_slice)
+    }
+
+    pub fn resource(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        self.resources.get(&resource).ok_or(Error::MissingObject {
+            kind: "resource",
+            id: resource.raw(),
+        })
+    }
+
+    pub fn presented_image(&self, frame: u32) -> Option<ObjectId> {
+        self.frames
+            .get(&frame)
+            .and_then(|entry| entry.present)
+            .map(|present| present.image)
+    }
+
+    pub fn check_replayable(&self, frame: u32) -> Result<&Frame, Error> {
+        if let Some(blocker) = self.blockers.first() {
+            return Err(Error::Blocker(blocker.clone()));
+        }
+        self.frames.get(&frame).ok_or(Error::MissingFrame { frame })
+    }
+}
+
+pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Written, Error> {
+    let target = SpoolTarget::temporary();
+    let mut objects = ChunkSpool::new(&target);
+    let mut contents = ChunkSpool::new(&target);
+    let mut recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    for record in records {
+        let payload = record.encode()?;
+        let spool = match record {
+            md::Record::Content { .. } => &mut contents,
+            md::Record::Commands { .. } | md::Record::Present { .. } => &mut recordings,
+            md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
+            _ => &mut objects,
+        };
+        spool.push(record.chunk_id(), record.category(), &payload)?;
+    }
+    lampas_format::write(
+        path,
+        GraphicsApi::Direct3D11,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .map_err(Error::from)
+}
+
+pub fn summary(capture: &Capture) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "capture {}\n", capture.path.display());
+    let _ = writeln!(out, "graphics {}\n", GraphicsApi::Direct3D11);
+    if let Some(info) = &capture.info {
+        let _ = writeln!(out, "executable {}\n", info.executable);
+        let _ = writeln!(out, "featureLevel 0x{:x}\n", info.feature_level);
+    }
+    if let Some(device) = &capture.device {
+        let _ = writeln!(out, "device {}\n", device.name);
+        let _ = writeln!(out, "adapterLuid 0x{:016x}\n", device.adapter_luid);
+    }
+    let _ = writeln!(out, "resources {}\n", capture.resources.len());
+    let _ = writeln!(out, "shaders {}\n", capture.shaders.len());
+    let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
+    let _ = writeln!(out, "views {}\n", capture.views.len());
+    let _ = writeln!(out, "states {}\n", capture.states.len());
+    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    for (&frame, entry) in &capture.frames {
+        let _ = writeln!(out, "frame {frame} commands {}\n", entry.commands.len());
+        if let Some(present) = entry.present {
+            let _ = writeln!(
+                out,
+                "frame {frame} present {} image {}\n",
+                present.swapchain.raw(),
+                present.image.raw()
+            );
+        }
+    }
+    let content_bytes: u64 = capture
+        .contents
+        .values()
+        .map(|data| data.len() as u64)
+        .sum();
+    let _ = writeln!(out, "contentBytes {content_bytes}\n");
+    for warning in &capture.warnings {
+        let _ = writeln!(out, "warning {warning}\n");
+    }
+    for blocker in &capture.blockers {
+        let _ = writeln!(out, "blocker {blocker}\n");
+    }
+    out
+}
+
+pub fn validate_text(capture: &Capture) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "valid {}\n", capture.path.display());
+    let _ = writeln!(out, "api {}\n", GraphicsApi::Direct3D11);
+    let _ = writeln!(out, "chunks {}\n", capture.chunks);
+    let _ = writeln!(
+        out,
+        "raw {} stored {}\n",
+        capture.stats.stream.raw_bytes, capture.stored_bytes
+    );
+    let _ = writeln!(out, "resources {}\n", capture.resources.len());
+    let _ = writeln!(out, "shaders {}\n", capture.shaders.len());
+    let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
+    let _ = writeln!(out, "views {}\n", capture.views.len());
+    let _ = writeln!(out, "states {}\n", capture.states.len());
+    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    if !capture.blockers.is_empty() {
+        let _ = writeln!(out, "blockers {}\n", capture.blockers.len());
+        for blocker in &capture.blockers {
+            let _ = writeln!(out, "blocker {blocker}\n");
+        }
+    }
+    if !capture.warnings.is_empty() {
+        let _ = writeln!(out, "warnings {}\n", capture.warnings.len());
+        for warning in &capture.warnings {
+            let _ = writeln!(out, "warning {warning}\n");
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubresourceLayout {
+    pub subresource: u32,
+    pub mip: u32,
+    pub layer: u32,
+    pub width: u32,
+    pub height: u32,
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub fn texture2d_layout(desc: &md::Texture2DDesc) -> Result<Vec<SubresourceLayout>, String> {
+    let format = PixelFormat::from_dxgi_code(desc.format).ok_or_else(|| {
+        format!(
+            "Direct3D 11 texture format 0x{:x} has no pixel layout",
+            desc.format
+        )
+    })?;
+    if format.is_multiplanar() {
+        return Err(format!(
+            "Direct3D 11 multiplanar format {format} is not supported yet"
+        ));
+    }
+    if desc.sample_count > 1 {
+        return Err(format!(
+            "Direct3D 11 multisampled texture format {format} with {} samples is not supported yet",
+            desc.sample_count
+        ));
+    }
+    let block = format.block();
+    let mips = desc.mip_levels.max(1);
+    let layers = desc.array_size.max(1);
+    let mut slices = Vec::with_capacity((mips * layers) as usize);
+    let mut offset = 0u64;
+    for layer in 0..layers {
+        for mip in 0..mips {
+            let width = (desc.width >> mip).max(1);
+            let height = (desc.height >> mip).max(1);
+            let blocks_x = width.div_ceil(block.width);
+            let blocks_y = height.div_ceil(block.height);
+            let row_bytes = blocks_x
+                .checked_mul(block.bytes)
+                .ok_or_else(|| "Direct3D 11 texture row size overflow".to_owned())?;
+            let len = u64::from(row_bytes)
+                .checked_mul(u64::from(blocks_y))
+                .ok_or_else(|| "Direct3D 11 texture slice size overflow".to_owned())?;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| "Direct3D 11 texture content size overflow".to_owned())?;
+            slices.push(SubresourceLayout {
+                subresource: mip + layer * mips,
+                mip,
+                layer,
+                width,
+                height,
+                row_bytes,
+                rows: blocks_y,
+                offset,
+                len,
+            });
+            offset = end;
+        }
+    }
+    Ok(slices)
+}
+
+pub fn canonical_size(resource: &md::ResourceDesc) -> Result<u64, String> {
+    match &resource.kind {
+        md::ResourceKind::Buffer(desc) => Ok(u64::from(desc.byte_width)),
+        md::ResourceKind::Texture2D(desc) => {
+            let slices = texture2d_layout(desc)?;
+            Ok(slices.last().map_or(0, |slice| slice.offset + slice.len))
+        }
+    }
+}
+
+pub fn texture_slices<'a>(
+    desc: &md::Texture2DDesc,
+    data: &'a [u8],
+) -> Result<Vec<(SubresourceLayout, &'a [u8])>, String> {
+    let layouts = texture2d_layout(desc)?;
+    let mut slices = Vec::with_capacity(layouts.len());
+    for layout in layouts {
+        let start = usize::try_from(layout.offset)
+            .map_err(|_| "Direct3D 11 texture slice offset overflow".to_owned())?;
+        let len = usize::try_from(layout.len)
+            .map_err(|_| "Direct3D 11 texture slice size overflow".to_owned())?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| "Direct3D 11 texture slice end overflow".to_owned())?;
+        let slice = data.get(start..end).ok_or_else(|| {
+            format!(
+                "Direct3D 11 texture content has {} bytes and is truncated at subresource {}",
+                data.len(),
+                layout.subresource
+            )
+        })?;
+        slices.push((layout, slice));
+    }
+    if let Some(last) = slices.last() {
+        let expected = usize::try_from(last.0.offset + last.0.len).unwrap_or(usize::MAX);
+        if expected != data.len() {
+            return Err(format!(
+                "Direct3D 11 texture content has {} bytes, expected {expected}",
+                data.len()
+            ));
+        }
+    }
+    Ok(slices)
+}
+
+pub fn frame_resource_ids(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
+    capture
+        .contents
+        .keys()
+        .filter_map(|&(candidate, resource, _)| (candidate == frame).then_some(resource))
+        .collect()
+}

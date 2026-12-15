@@ -214,7 +214,7 @@ fn direct3d_library(executable_dir: &Path) -> Result<Option<PathBuf>, Error> {
         }
         return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
             format!(
-                "Direct3D 12 capture library override does not exist: {}",
+                "Direct3D capture library override does not exist: {}",
                 path.display()
             ),
         )));

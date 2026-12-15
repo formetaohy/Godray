@@ -1,0 +1,154 @@
+use lampas_core::binary::{Reader, Writer};
+
+use crate::error::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferDesc {
+    pub byte_width: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+    pub structure_byte_stride: u32,
+}
+
+impl BufferDesc {
+    pub(crate) fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.byte_width);
+        writer.u32(self.usage);
+        writer.u32(self.bind_flags);
+        writer.u32(self.cpu_access_flags);
+        writer.u32(self.misc_flags);
+        writer.u32(self.structure_byte_stride);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            byte_width: reader.u32()?,
+            usage: reader.u32()?,
+            bind_flags: reader.u32()?,
+            cpu_access_flags: reader.u32()?,
+            misc_flags: reader.u32()?,
+            structure_byte_stride: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture2DDesc {
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: u32,
+    pub array_size: u32,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+}
+
+impl Texture2DDesc {
+    pub(crate) fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.width);
+        writer.u32(self.height);
+        writer.u32(self.mip_levels);
+        writer.u32(self.array_size);
+        writer.u32(self.format);
+        writer.u32(self.sample_count);
+        writer.u32(self.sample_quality);
+        writer.u32(self.usage);
+        writer.u32(self.bind_flags);
+        writer.u32(self.cpu_access_flags);
+        writer.u32(self.misc_flags);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            width: reader.u32()?,
+            height: reader.u32()?,
+            mip_levels: reader.u32()?,
+            array_size: reader.u32()?,
+            format: reader.u32()?,
+            sample_count: reader.u32()?,
+            sample_quality: reader.u32()?,
+            usage: reader.u32()?,
+            bind_flags: reader.u32()?,
+            cpu_access_flags: reader.u32()?,
+            misc_flags: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourceKind {
+    Buffer(BufferDesc),
+    Texture2D(Texture2DDesc),
+}
+
+impl ResourceKind {
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Buffer(_) => "buffer",
+            Self::Texture2D(_) => "texture2d",
+        }
+    }
+}
+
+impl ResourceKind {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Buffer(desc) => {
+                writer.u8(0);
+                desc.encode(writer);
+            }
+            Self::Texture2D(desc) => {
+                writer.u8(1);
+                desc.encode(writer);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Buffer(BufferDesc::decode(reader)?)),
+            1 => Ok(Self::Texture2D(Texture2DDesc::decode(reader)?)),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d11 resource kind",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceDesc {
+    pub kind: ResourceKind,
+    pub initial: Option<Vec<u8>>,
+}
+
+impl ResourceDesc {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.kind.encode(writer);
+        match &self.initial {
+            Some(data) => {
+                writer.bool(true);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let kind = ResourceKind::decode(reader)?;
+        let initial = if reader.bool()? {
+            Some(reader.bytes()?)
+        } else {
+            None
+        };
+        Ok(Self { kind, initial })
+    }
+}

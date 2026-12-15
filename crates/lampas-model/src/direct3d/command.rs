@@ -111,7 +111,7 @@ pub struct Box3D {
 }
 
 impl Box3D {
-    fn encode(self, writer: &mut Writer) {
+    pub(crate) fn encode(self, writer: &mut Writer) {
         writer.u32(self.left);
         writer.u32(self.top);
         writer.u32(self.front);
@@ -120,7 +120,7 @@ impl Box3D {
         writer.u32(self.back);
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             left: reader.u32()?,
             top: reader.u32()?,
@@ -490,7 +490,7 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    fn encode(self, writer: &mut Writer) {
+    pub(crate) fn encode(self, writer: &mut Writer) {
         writer.f32(self.top_left_x);
         writer.f32(self.top_left_y);
         writer.f32(self.width);
@@ -499,7 +499,7 @@ impl Viewport {
         writer.f32(self.max_depth);
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             top_left_x: reader.f32()?,
             top_left_y: reader.f32()?,
@@ -520,14 +520,14 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn encode(self, writer: &mut Writer) {
+    pub(crate) fn encode(self, writer: &mut Writer) {
         writer.i32(self.left);
         writer.i32(self.top);
         writer.i32(self.right);
         writer.i32(self.bottom);
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             left: reader.i32()?,
             top: reader.i32()?,

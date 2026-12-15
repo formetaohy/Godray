@@ -121,8 +121,23 @@ pub mod ids {
     pub const D3D_STATE_IDENTIFIER: ChunkId = chunk_id(b"D3SI");
     pub const D3D_BUFFER_ADDRESS: ChunkId = chunk_id(b"D3BA");
     pub const D3D_META_COMMAND: ChunkId = chunk_id(b"D3MC");
+    pub const D3D11_CAPTURE_INFO: ChunkId = chunk_id(b"D1CI");
+    pub const D3D11_DEVICE: ChunkId = chunk_id(b"D1DV");
+    pub const D3D11_RESOURCE: ChunkId = chunk_id(b"D1DR");
+    pub const D3D11_SHADER: ChunkId = chunk_id(b"D1SH");
+    pub const D3D11_INPUT_LAYOUT: ChunkId = chunk_id(b"D1IL");
+    pub const D3D11_VIEW: ChunkId = chunk_id(b"D1VW");
+    pub const D3D11_STATE: ChunkId = chunk_id(b"D1ST");
+    pub const D3D11_SWAPCHAIN: ChunkId = chunk_id(b"D1SC");
+    pub const D3D11_COMMANDS: ChunkId = chunk_id(b"D1CM");
+    pub const D3D11_FRAME_BEGIN: ChunkId = chunk_id(b"D1FB");
+    pub const D3D11_FRAME_END: ChunkId = chunk_id(b"D1FE");
+    pub const D3D11_CONTENT: ChunkId = chunk_id(b"D1DC");
+    pub const D3D11_PRESENT: ChunkId = chunk_id(b"D1PR");
+    pub const D3D11_BLOCKER: ChunkId = chunk_id(b"D1DB");
+    pub const D3D11_WARNING: ChunkId = chunk_id(b"D1DW");
 
-    pub const KNOWN: [ChunkId; 80] = [
+    pub const KNOWN: [ChunkId; 95] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -203,5 +218,20 @@ pub mod ids {
         D3D_STATE_IDENTIFIER,
         D3D_BUFFER_ADDRESS,
         D3D_META_COMMAND,
+        D3D11_CAPTURE_INFO,
+        D3D11_DEVICE,
+        D3D11_RESOURCE,
+        D3D11_SHADER,
+        D3D11_INPUT_LAYOUT,
+        D3D11_VIEW,
+        D3D11_STATE,
+        D3D11_SWAPCHAIN,
+        D3D11_COMMANDS,
+        D3D11_FRAME_BEGIN,
+        D3D11_FRAME_END,
+        D3D11_CONTENT,
+        D3D11_PRESENT,
+        D3D11_BLOCKER,
+        D3D11_WARNING,
     ];
 }

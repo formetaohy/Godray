@@ -238,6 +238,11 @@ unsafe fn finish_swapchain(
     if raw.is_null() {
         return result;
     }
+    if crate::windows::d3d11::device_active() {
+        let wrapped = unsafe { crate::windows::d3d11::wrap_factory_swapchain(raw, desc) };
+        unsafe { *output = wrapped };
+        return result;
+    }
     let wrapped = {
         let mut guard = state();
         if guard.finished {
