@@ -377,6 +377,32 @@ impl Capture {
             .map(Vec::as_slice)
     }
 
+    pub fn override_start_content(
+        &mut self,
+        frame: u32,
+        resource: ObjectId,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        if !self.frames.contains_key(&frame) {
+            return Err(Error::MissingFrame { frame });
+        }
+        let entry = self.resources.get(&resource).ok_or(Error::MissingObject {
+            kind: "resource",
+            id: resource.raw(),
+        })?;
+        let expected = crate::d3d11::canonical_size(&entry.resource).map_err(Error::Windows)?;
+        if data.len() as u64 != expected {
+            return Err(Error::Windows(format!(
+                "start content override for resource {} has {} bytes, expected {expected}",
+                resource.raw(),
+                data.len()
+            )));
+        }
+        self.contents
+            .insert((frame, resource, ContentStage::Start), data);
+        Ok(())
+    }
+
     pub fn resource(&self, resource: ObjectId) -> Result<&Resource, Error> {
         self.resources.get(&resource).ok_or(Error::MissingObject {
             kind: "resource",

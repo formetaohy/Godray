@@ -7,12 +7,15 @@ use crate::error::Error;
 use crate::instrument::InstrumentedModule;
 use crate::replay::{Boundary, Options};
 
+const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
+
 pub struct TraceInstrumentation {
     pub pipeline: ObjectId,
     pub alternate: ObjectId,
     pub bind_point: u32,
     pub start: u32,
     pub end: u32,
+    pub command: (u32, u32),
     pub instrumentation: crate::instrument::Instrumentation,
 }
 
@@ -57,7 +60,9 @@ pub fn trace(
     let stage = invocation.stage();
     let flag = stage.shader_stage().vulkan_flag();
     let (original_module, code, stage_flag) = match (&object_entry.object, stage) {
-        (Object::GraphicsPipeline(pipeline), stage) if stage != TraceStage::Compute => {
+        (Object::GraphicsPipeline(pipeline), stage)
+            if !stage.is_ray_tracing() && stage != TraceStage::Compute =>
+        {
             let stage_entry = pipeline
                 .stages
                 .iter()
@@ -86,6 +91,24 @@ pub fn trace(
                 pipeline.stage.module,
                 shader_code(capture, pipeline.stage.module)?,
                 pipeline.stage.stage,
+            )
+        }
+        (Object::RayTracingPipeline(pipeline), stage) if stage.is_ray_tracing() => {
+            let stage_entry = pipeline
+                .stages
+                .iter()
+                .find(|entry| entry.stage == flag)
+                .ok_or_else(|| {
+                    Error::UnsupportedCapture(format!(
+                        "ray tracing pipeline {} has no {} shader stage",
+                        pipeline_id.raw(),
+                        stage.name()
+                    ))
+                })?;
+            (
+                stage_entry.module,
+                shader_code(capture, stage_entry.module)?,
+                stage_entry.stage,
             )
         }
         _ => {
@@ -117,7 +140,18 @@ pub fn trace(
             "shader trace of an event whose commands the frame model does not cover",
         ));
     }
-    let bind_point = if stage == TraceStage::Compute { 1 } else { 0 };
+    let command = event.command.ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "event {event_id} does not map to a recorded command"
+        ))
+    })?;
+    let bind_point = if stage == TraceStage::Compute {
+        1
+    } else if stage.is_ray_tracing() {
+        RAY_TRACING_BIND_POINT
+    } else {
+        0
+    };
     let alternate = ObjectId::from_raw(0x7fff_3000 + pipeline_id.raw());
     let points = instrumented.points;
     let instrumentation = crate::instrument::Instrumentation {
@@ -143,6 +177,7 @@ pub fn trace(
         bind_point,
         start,
         end,
+        command,
         instrumentation,
     };
     let options = Options {

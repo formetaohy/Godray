@@ -424,6 +424,20 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
     }
     let reply = run_command(format!("replay {quoted_capture} --frame 9 --skip-compare"));
     assert_failure(&reply, "direct3d capture frame 9 is missing");
+    let bad = dir.path().join("bad.raw");
+    std::fs::write(&bad, vec![0u8; 63]).unwrap();
+    let reply = run_command(format!(
+        "replay {quoted_capture} --content 1={}",
+        quoted(&bad)
+    ));
+    assert_failure(&reply, "expected 64");
+    let shader = dir.path().join("shader.spv");
+    std::fs::write(&shader, [0u8; 4]).unwrap();
+    let reply = run_command(format!(
+        "replay {quoted_capture} --shader 1={}",
+        quoted(&shader)
+    ));
+    assert_failure(&reply, "does not support --shader overrides yet");
     let reply = run_command(format!("replay {} --frame 1", quoted(&blocked)));
     assert_eq!(reply.code, 1, "{}", reply.text);
     if cfg!(windows) {

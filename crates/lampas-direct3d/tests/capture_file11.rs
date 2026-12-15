@@ -216,6 +216,33 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
 }
 
 #[test]
+fn direct3d11_capture_overrides_start_content_and_checks_shape() {
+    let scratch = Scratch::new("override");
+    let path = scratch.file("override");
+    d3d11::write(&path, &records()).unwrap();
+    let mut capture = Capture::load(&path, Verification::Complete).unwrap();
+    capture
+        .override_start_content(2, id(1), vec![9; 16])
+        .unwrap();
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::Start).unwrap(),
+        &vec![9; 16][..]
+    );
+    let error = capture
+        .override_start_content(2, id(1), vec![9; 15])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 16"), "{error}");
+    let error = capture
+        .override_start_content(2, id(99), vec![0; 16])
+        .unwrap_err();
+    assert!(error.to_string().contains("resource 99"), "{error}");
+    let error = capture
+        .override_start_content(9, id(1), vec![0; 16])
+        .unwrap_err();
+    assert!(matches!(error, Error::MissingFrame { frame: 9 }));
+}
+
+#[test]
 fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_mappings() {
     let scratch = Scratch::new("extended");
     let path = scratch.file("capture");

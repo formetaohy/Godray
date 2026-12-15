@@ -280,6 +280,27 @@ fn metal_capture_file_round_trips_and_validates() {
     let validation = file::validate_text(&capture);
     assert!(validation.contains("api Metal"));
     assert!(validation.contains("valid "));
+
+    let mut capture = capture;
+    capture
+        .override_start_content(1, id(1), vec![9; 8])
+        .unwrap();
+    assert_eq!(
+        capture.content(1, id(1), ContentStage::Start).unwrap(),
+        &[9u8; 8]
+    );
+    let error = capture
+        .override_start_content(1, id(1), vec![9; 7])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 8"), "{error}");
+    let error = capture
+        .override_start_content(1, id(99), vec![9; 8])
+        .unwrap_err();
+    assert!(error.to_string().contains("resource 99"), "{error}");
+    let error = capture
+        .override_start_content(9, id(1), vec![9; 8])
+        .unwrap_err();
+    assert!(error.to_string().contains("frame 9"), "{error}");
 }
 
 #[test]

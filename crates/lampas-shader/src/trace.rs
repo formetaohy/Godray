@@ -27,6 +27,12 @@ pub enum TraceStage {
     Compute,
     Task,
     Mesh,
+    RayGeneration,
+    Intersection,
+    AnyHit,
+    ClosestHit,
+    Miss,
+    Callable,
 }
 
 impl TraceStage {
@@ -40,6 +46,12 @@ impl TraceStage {
             Self::Compute => "compute",
             Self::Task => "task",
             Self::Mesh => "mesh",
+            Self::RayGeneration => "ray-generation",
+            Self::Intersection => "intersection",
+            Self::AnyHit => "any-hit",
+            Self::ClosestHit => "closest-hit",
+            Self::Miss => "miss",
+            Self::Callable => "callable",
         }
     }
 
@@ -53,7 +65,25 @@ impl TraceStage {
             Self::Compute => crate::reflect::ShaderStage::Compute,
             Self::Task => crate::reflect::ShaderStage::Task,
             Self::Mesh => crate::reflect::ShaderStage::Mesh,
+            Self::RayGeneration => crate::reflect::ShaderStage::RayGeneration,
+            Self::Intersection => crate::reflect::ShaderStage::Intersection,
+            Self::AnyHit => crate::reflect::ShaderStage::AnyHit,
+            Self::ClosestHit => crate::reflect::ShaderStage::ClosestHit,
+            Self::Miss => crate::reflect::ShaderStage::Miss,
+            Self::Callable => crate::reflect::ShaderStage::Callable,
         }
+    }
+
+    pub const fn is_ray_tracing(self) -> bool {
+        matches!(
+            self,
+            Self::RayGeneration
+                | Self::Intersection
+                | Self::AnyHit
+                | Self::ClosestHit
+                | Self::Miss
+                | Self::Callable
+        )
     }
 
     const fn execution_models(self) -> &'static [ExecutionModel] {
@@ -66,20 +96,59 @@ impl TraceStage {
             Self::Compute => &[ExecutionModel::GLCompute],
             Self::Task => &[ExecutionModel::TaskNV, ExecutionModel::TaskEXT],
             Self::Mesh => &[ExecutionModel::MeshNV, ExecutionModel::MeshEXT],
+            Self::RayGeneration => &[ExecutionModel::RayGenerationKHR],
+            Self::Intersection => &[ExecutionModel::IntersectionKHR],
+            Self::AnyHit => &[ExecutionModel::AnyHitKHR],
+            Self::ClosestHit => &[ExecutionModel::ClosestHitKHR],
+            Self::Miss => &[ExecutionModel::MissKHR],
+            Self::Callable => &[ExecutionModel::CallableKHR],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Invocation {
-    Vertex { vertex: u32, instance: u32 },
-    TessellationControl { patch: u32, vertex: u32 },
-    TessellationEvaluation { patch: u32, coord: [f32; 3] },
-    Geometry { primitive: u32, invocation: u32 },
-    Fragment { x: u32, y: u32 },
-    Compute { x: u32, y: u32, z: u32 },
-    Task { x: u32, y: u32, z: u32 },
-    Mesh { x: u32, y: u32, z: u32 },
+    Vertex {
+        vertex: u32,
+        instance: u32,
+    },
+    TessellationControl {
+        patch: u32,
+        vertex: u32,
+    },
+    TessellationEvaluation {
+        patch: u32,
+        coord: [f32; 3],
+    },
+    Geometry {
+        primitive: u32,
+        invocation: u32,
+    },
+    Fragment {
+        x: u32,
+        y: u32,
+    },
+    Compute {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    Task {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    Mesh {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    Ray {
+        stage: TraceStage,
+        x: u32,
+        y: u32,
+        z: u32,
+    },
 }
 
 impl Invocation {
@@ -93,6 +162,7 @@ impl Invocation {
             Self::Compute { .. } => TraceStage::Compute,
             Self::Task { .. } => TraceStage::Task,
             Self::Mesh { .. } => TraceStage::Mesh,
+            Self::Ray { stage, .. } => stage,
         }
     }
 
@@ -118,6 +188,7 @@ impl Invocation {
             Self::Compute { x, y, z } | Self::Task { x, y, z } | Self::Mesh { x, y, z } => {
                 format!("global {x},{y},{z}")
             }
+            Self::Ray { stage, x, y, z, .. } => format!("{} launch {x},{y},{z}", stage.name()),
         }
     }
 }
@@ -310,7 +381,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
         }
     }
 
-    let mut emitter = TraceEmitter::new(&mut edit, base, config.capacity);
+    let mut emitter = TraceEmitter::new(&mut edit, base, config.capacity, entry);
     let mut insertions = Insertions::default();
     for (target, info, result_id, point) in pending {
         let mut instructions = Vec::new();
@@ -371,7 +442,7 @@ struct TraceEmitter<'a> {
 }
 
 impl<'a> TraceEmitter<'a> {
-    fn new(edit: &'a mut EditModule, base: Word, capacity: u32) -> Self {
+    fn new(edit: &'a mut EditModule, base: Word, capacity: u32, entry: Word) -> Self {
         let uint = edit.type_int(32, false);
         let ulong = edit.type_int(64, false);
         let boolean = edit.type_bool();
@@ -390,6 +461,9 @@ impl<'a> TraceEmitter<'a> {
                 Operand::IdRef(zero),
             ],
         ));
+        if edit.version_at_least(1, 4) {
+            edit.append_entry_point_interface(entry, counter);
+        }
         let pointer = edit.type_pointer(StorageClass::PhysicalStorageBuffer, uint);
         Self {
             edit,
@@ -683,16 +757,10 @@ fn compare_point(
     decorations: &DecorationIndex,
     entry: Word,
     boolean: Word,
+    built_in: BuiltIn,
     points: [u32; 3],
 ) -> Result<Word> {
-    let (value, type_id) = load_input(
-        edit,
-        out,
-        types,
-        decorations,
-        entry,
-        BuiltIn::GlobalInvocationId,
-    )?;
+    let (value, type_id) = load_input(edit, out, types, decorations, entry, built_in)?;
     let component_type = match types.node(type_id) {
         Some(TypeNode::Vector { component, .. }) => *component,
         _ => edit.type_int(32, false),
@@ -997,6 +1065,17 @@ fn build_guard(
             decorations,
             entry,
             boolean,
+            BuiltIn::GlobalInvocationId,
+            [x, y, z],
+        )?,
+        Invocation::Ray { x, y, z, .. } => compare_point(
+            edit,
+            &mut out,
+            types,
+            decorations,
+            entry,
+            boolean,
+            BuiltIn::LaunchIdKHR,
             [x, y, z],
         )?,
     };
@@ -1112,7 +1191,7 @@ fn acquire_input(
             let float = edit.type_float(32);
             edit.type_vector(float, 3)
         }
-        BuiltIn::GlobalInvocationId => {
+        BuiltIn::GlobalInvocationId | BuiltIn::LaunchIdKHR => {
             let uint = edit.type_int(32, false);
             edit.type_vector(uint, 3)
         }
@@ -1129,13 +1208,7 @@ fn acquire_input(
         Decoration::BuiltIn,
         vec![Operand::BuiltIn(built_in)],
     );
-    if let Some(operands) = edit.entry_point_interface_mut(entry)
-        && !operands
-            .iter()
-            .any(|operand| matches!(operand, Operand::IdRef(id) if *id == variable))
-    {
-        operands.push(Operand::IdRef(variable));
-    }
+    edit.append_entry_point_interface(entry, variable);
     Ok((variable, pointee))
 }
 

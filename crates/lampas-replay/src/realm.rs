@@ -32,6 +32,7 @@ pub struct Realm {
     pub optional: crate::context::OptionalCommands,
     pub pipeline_cache: vk::PipelineCache,
     pub host_pointer_alignment: Option<u64>,
+    pub ray_tracing_base_alignment: u64,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
     pub timestamp_period: f32,
@@ -162,6 +163,14 @@ impl Realm {
         } else {
             0
         };
+        let ray_tracing_base_alignment = if enabled_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_ray_tracing_pipeline")
+        {
+            query_ray_tracing_base_alignment(entry, instance, physical)?
+        } else {
+            1
+        };
         let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
             .iter()
             .map(|name| crate::context::c_string(name))
@@ -205,6 +214,7 @@ impl Realm {
             name,
             host_pointer_alignment,
             custom_border_color_limit,
+            ray_tracing_base_alignment,
         ) {
             Ok(realm) => Ok(realm),
             Err(error) => Err(error),
@@ -225,6 +235,7 @@ impl Realm {
         name: String,
         host_pointer_alignment: Option<u64>,
         custom_border_color_limit: u32,
+        ray_tracing_base_alignment: u64,
     ) -> Result<Self, Error> {
         let cleanup = |device: &ash::Device| unsafe {
             device.destroy_device(None);
@@ -335,6 +346,7 @@ impl Realm {
             optional,
             pipeline_cache,
             host_pointer_alignment,
+            ray_tracing_base_alignment,
             memory_properties,
             buffer_image_granularity,
             timestamp_period,
@@ -815,6 +827,30 @@ fn query_host_pointer_alignment(
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
     unsafe { query(physical, &mut properties) };
     Ok(host.min_imported_host_pointer_alignment.max(1))
+}
+
+fn query_ray_tracing_base_alignment(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<u64, Error> {
+    let pointer = unsafe {
+        entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceProperties2".as_ptr())
+    }
+    .or_else(|| unsafe {
+        entry.get_instance_proc_addr(
+            instance.handle(),
+            c"vkGetPhysicalDeviceProperties2KHR".as_ptr(),
+        )
+    })
+    .ok_or(Error::MissingExtension(
+        "VK_KHR_get_physical_device_properties2, which replay needs to query ray tracing shader group alignment",
+    ))?;
+    let query: vk::PFN_vkGetPhysicalDeviceProperties2 = unsafe { std::mem::transmute(pointer) };
+    let mut ray = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ray);
+    unsafe { query(physical, &mut properties) };
+    Ok(u64::from(ray.shader_group_base_alignment).max(1))
 }
 
 fn query_custom_border_color_limit(

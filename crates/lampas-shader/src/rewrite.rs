@@ -1256,6 +1256,24 @@ impl EditModule {
             })
             .map(|instruction| &mut instruction.operands)
     }
+
+    pub fn version_at_least(&self, major: u32, minor: u32) -> bool {
+        let wanted = (major << 16) | (minor << 8);
+        self.module
+            .header
+            .as_ref()
+            .is_some_and(|header| header.version >= wanted)
+    }
+
+    pub fn append_entry_point_interface(&mut self, entry_function: Word, variable: Word) {
+        if let Some(operands) = self.entry_point_interface_mut(entry_function)
+            && !operands
+                .iter()
+                .any(|operand| matches!(operand, Operand::IdRef(id) if *id == variable))
+        {
+            operands.push(Operand::IdRef(variable));
+        }
+    }
 }
 
 #[derive(Default)]

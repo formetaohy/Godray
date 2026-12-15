@@ -2,10 +2,12 @@ use lampas_shader::Error;
 use lampas_shader::rewrite::load_module;
 use lampas_shader::trace::{
     Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_BYTES, ScalarKind, ScalarValue, TraceConfig,
-    TracePoint, decode_records, instrument,
+    TracePoint, TraceStage, decode_records, instrument,
 };
 use rspirv::dr::Operand;
-use rspirv::spirv::{AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, Op};
+use rspirv::spirv::{
+    AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, Op, StorageClass,
+};
 
 const HEADER: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 100, 0];
 
@@ -733,4 +735,114 @@ fn instrument_guards_mesh_and_task_stages_and_describes_invocations() {
         .vulkan_flag(),
         0x4
     );
+}
+
+#[test]
+fn instrument_guards_ray_tracing_stages_by_launch_id() {
+    let stages = [
+        (
+            TraceStage::RayGeneration,
+            ExecutionModel::RayGenerationKHR,
+            0x100,
+        ),
+        (
+            TraceStage::Intersection,
+            ExecutionModel::IntersectionKHR,
+            0x1000,
+        ),
+        (TraceStage::AnyHit, ExecutionModel::AnyHitKHR, 0x200),
+        (TraceStage::ClosestHit, ExecutionModel::ClosestHitKHR, 0x400),
+        (TraceStage::Miss, ExecutionModel::MissKHR, 0x800),
+        (TraceStage::Callable, ExecutionModel::CallableKHR, 0x2000),
+    ];
+    for (stage, model, flag) in stages {
+        let mut source = stage_module(
+            model,
+            Capability::RayTracingKHR,
+            Some("SPV_KHR_ray_tracing"),
+            &[],
+        );
+        source[1] = 0x0001_0400;
+        let invocation = Invocation::Ray {
+            stage,
+            x: 2,
+            y: 3,
+            z: 4,
+        };
+        assert_eq!(invocation.stage(), stage);
+        assert_eq!(
+            invocation.describe(),
+            format!("{} launch 2,3,4", stage.name())
+        );
+        assert_eq!(stage.shader_stage().vulkan_flag(), flag);
+        let instrumented = instrument(
+            &source,
+            &TraceConfig {
+                invocation,
+                capacity: 4,
+                spec_id: None,
+            },
+        )
+        .unwrap();
+        let module = load_module(&instrumented.spirv).unwrap();
+        assert_guard(&module, &[BuiltIn::LaunchIdKHR], Some(Op::LogicalAnd));
+        assert!(module.entry_points.iter().any(|instruction| {
+            matches!(
+                instruction.operands.first(),
+                Some(Operand::ExecutionModel(entry)) if *entry == model
+            )
+        }));
+        let interface: Vec<u32> = module
+            .entry_points
+            .iter()
+            .find(|instruction| {
+                matches!(
+                    instruction.operands.first(),
+                    Some(Operand::ExecutionModel(entry)) if *entry == model
+                )
+            })
+            .unwrap()
+            .operands
+            .iter()
+            .filter_map(|operand| match operand {
+                Operand::IdRef(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for variable in &module.types_global_values {
+            if variable.class.opcode == Op::Variable
+                && matches!(
+                    variable.operands.first(),
+                    Some(Operand::StorageClass(StorageClass::Private))
+                )
+            {
+                let id = variable.result_id.unwrap();
+                assert!(
+                    interface.contains(&id),
+                    "spir-v 1.4 interface misses private counter %{id}"
+                );
+            }
+        }
+    }
+    let wrong = stage_module(
+        ExecutionModel::RayGenerationKHR,
+        Capability::RayTracingKHR,
+        Some("SPV_KHR_ray_tracing"),
+        &[],
+    );
+    let error = instrument(
+        &wrong,
+        &TraceConfig {
+            invocation: Invocation::Ray {
+                stage: TraceStage::Miss,
+                x: 0,
+                y: 0,
+                z: 0,
+            },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::NoStageEntry { stage: "miss" }));
 }

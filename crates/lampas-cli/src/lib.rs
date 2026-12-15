@@ -189,6 +189,12 @@ enum ShaderTraceArg {
     Compute,
     Task,
     Mesh,
+    RayGeneration,
+    Intersection,
+    AnyHit,
+    ClosestHit,
+    Miss,
+    Callable,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -486,6 +492,12 @@ enum Command {
         content: Vec<String>,
         #[arg(
             long,
+            value_name = "EVENT:ID=FILE",
+            help = "Inject raw buffer or image content before a captured event executes; may be repeated"
+        )]
+        edit: Vec<String>,
+        #[arg(
+            long,
             help = "Frame index to replay; defaults to the last captured frame"
         )]
         frame: Option<u32>,
@@ -584,7 +596,7 @@ enum Command {
             long,
             num_args = 3,
             value_names = ["X", "Y", "Z"],
-            help = "Compute, mesh or task invocation global id"
+            help = "Compute, mesh, task or ray tracing invocation global id or launch id"
         )]
         invocation: Option<Vec<u32>>,
         #[arg(long, help = "Geometry primitive or tessellation patch index to trace")]
@@ -977,9 +989,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             image,
             shader,
             content,
+            edit,
             frame: frame_index,
         } => {
-            let overrides = parse_overrides(&shader, &content)?;
+            let overrides = parse_overrides(&shader, &content, &edit)?;
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame_index)?;
             let frame = session.frame(&capture, index)?;
@@ -1358,9 +1371,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let mut data = entry.borrow_mut();
-            data.attach_content(&capture, |frame_id, _, content_stage| {
-                frame_id == index && content_stage == ContentStage::Start
-            })?;
+            data.attach_content(&capture, |frame_id, _, _| frame_id == index)?;
             let trace =
                 lampas_replay::trace::trace(&data, index, event, invocation, validate, records)?;
             report::shader_trace(&trace)
@@ -1554,9 +1565,59 @@ fn parse_override_spec(
     ))
 }
 
+fn parse_edit_spec(spec: &str) -> Result<(u32, lampas_core::ObjectId, std::path::PathBuf), Error> {
+    let (prefix, path) = spec.split_once('=').ok_or_else(|| {
+        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+            "--edit expects EVENT:ID=FILE, got {spec:?}"
+        )))
+    })?;
+    let (event, id) = prefix.split_once(':').ok_or_else(|| {
+        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+            "--edit expects EVENT:ID=FILE, got {spec:?}"
+        )))
+    })?;
+    let event = event.parse::<u32>().map_err(|_| {
+        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+            "--edit event {event:?} is not a number"
+        )))
+    })?;
+    let id = id.parse::<u32>().map_err(|_| {
+        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+            "--edit object id {id:?} is not a number"
+        )))
+    })?;
+    if path.is_empty() {
+        return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
+            format!("--edit override for event {event} resource {id} has no file path"),
+        )));
+    }
+    Ok((
+        event,
+        lampas_core::ObjectId::from_raw(id),
+        std::path::PathBuf::from(path),
+    ))
+}
+
+pub(crate) fn parse_content_files(
+    contents: &[String],
+) -> Result<Vec<(lampas_core::ObjectId, Vec<u8>)>, Error> {
+    let mut parsed = std::collections::BTreeMap::new();
+    for spec in contents {
+        let (id, path) = parse_override_spec("--content", spec)?;
+        let bytes = std::fs::read(&path)?;
+        if parsed.insert(id, bytes).is_some() {
+            return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
+                format!("resource {} content is replaced more than once", id.raw()),
+            )));
+        }
+    }
+    Ok(parsed.into_iter().collect())
+}
+
 fn parse_overrides(
     shaders: &[String],
     contents: &[String],
+    edits: &[String],
 ) -> Result<lampas_replay::Overrides, Error> {
     let mut overrides = lampas_replay::Overrides::default();
     for spec in shaders {
@@ -1586,10 +1647,13 @@ fn parse_overrides(
             .collect();
         overrides.insert_shader(id, words)?;
     }
-    for spec in contents {
-        let (id, path) = parse_override_spec("--content", spec)?;
-        let bytes = std::fs::read(&path)?;
+    for (id, bytes) in parse_content_files(contents)? {
         overrides.insert_content(id, bytes)?;
+    }
+    for spec in edits {
+        let (event, id, path) = parse_edit_spec(spec)?;
+        let bytes = std::fs::read(&path)?;
+        overrides.insert_edit(event, id, bytes)?;
     }
     Ok(overrides)
 }
@@ -1742,6 +1806,33 @@ fn trace_invocation(
                 patch,
                 coord: [*u, *v, *w],
             })
+        }
+        ShaderTraceArg::RayGeneration
+        | ShaderTraceArg::Intersection
+        | ShaderTraceArg::AnyHit
+        | ShaderTraceArg::ClosestHit
+        | ShaderTraceArg::Miss
+        | ShaderTraceArg::Callable => {
+            use lampas_shader::trace::TraceStage;
+            let stage = match stage {
+                ShaderTraceArg::RayGeneration => TraceStage::RayGeneration,
+                ShaderTraceArg::Intersection => TraceStage::Intersection,
+                ShaderTraceArg::AnyHit => TraceStage::AnyHit,
+                ShaderTraceArg::ClosestHit => TraceStage::ClosestHit,
+                ShaderTraceArg::Miss => TraceStage::Miss,
+                ShaderTraceArg::Callable => TraceStage::Callable,
+                _ => unreachable!("ray tracing stage arm"),
+            };
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "ray tracing stages select their invocation with --invocation X Y Z",
+            )?;
+            let [x, y, z] = point(invocation)?;
+            Ok(Invocation::Ray { stage, x, y, z })
         }
     }
 }
@@ -1947,6 +2038,7 @@ mod tests {
         let overrides = parse_overrides(
             &[format!("15={}", shader.display())],
             &[format!("7={}", content.display())],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -1957,7 +2049,7 @@ mod tests {
         assert_eq!(overrides.contents().next().unwrap().1, &[1, 2, 3, 4]);
 
         std::fs::write(&shader, [0u8; 5]).unwrap();
-        let error = parse_overrides(&[format!("15={}", shader.display())], &[]).unwrap_err();
+        let error = parse_overrides(&[format!("15={}", shader.display())], &[], &[]).unwrap_err();
         assert!(error.to_string().contains("not a multiple of 4"));
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -1967,14 +2059,95 @@ mod tests {
         let directory = temp_dir("bad");
         let content = directory.join("content.raw");
         std::fs::write(&content, [9u8; 2]).unwrap();
-        let error = parse_overrides(&["15".to_owned()], &[]).unwrap_err();
+        let error = parse_overrides(&["15".to_owned()], &[], &[]).unwrap_err();
         assert!(error.to_string().contains("expects ID=FILE"));
-        let error = parse_overrides(&["x=file".to_owned()], &[]).unwrap_err();
+        let error = parse_overrides(&["x=file".to_owned()], &[], &[]).unwrap_err();
         assert!(error.to_string().contains("is not a number"));
-        let error = parse_overrides(&[], &["7=".to_owned()]).unwrap_err();
+        let error = parse_overrides(&[], &["7=".to_owned()], &[]).unwrap_err();
         assert!(error.to_string().contains("has no file path"));
         let spec = format!("7={}", content.display());
-        let error = parse_overrides(&[], &[spec.clone(), spec]).unwrap_err();
+        let error = parse_overrides(&[], &[spec.clone(), spec], &[]).unwrap_err();
+        assert!(error.to_string().contains("more than once"));
+        let error = parse_overrides(&[], &[], &["12:7".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("expects EVENT:ID=FILE"));
+        let error = parse_overrides(&[], &[], &["x:7=file".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("not a number"));
+        let error = parse_overrides(&[], &[], &["12:x=file".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("not a number"));
+        let error = parse_overrides(&[], &[], &["12:7=".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("has no file path"));
+        let edit = format!("12:7={}", content.display());
+        let overrides = parse_overrides(&[], &[], std::slice::from_ref(&edit)).unwrap();
+        assert_eq!(
+            overrides.summary(),
+            vec!["edit event 12 resource 7 bytes=2"]
+        );
+        let error = parse_overrides(&[], &[], &[edit.clone(), edit]).unwrap_err();
+        assert!(error.to_string().contains("more than once"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn trace_invocation_selects_ray_stages_and_launch_ids() {
+        let invocation = trace_invocation(
+            ShaderTraceArg::ClosestHit,
+            None,
+            None,
+            0,
+            Some(&[4, 5, 6]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            invocation,
+            lampas_shader::trace::Invocation::Ray {
+                stage: lampas_shader::trace::TraceStage::ClosestHit,
+                x: 4,
+                y: 5,
+                z: 6,
+            }
+        );
+        assert_eq!(invocation.describe(), "closest-hit launch 4,5,6");
+        let error = trace_invocation(
+            ShaderTraceArg::RayGeneration,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--invocation X Y Z"));
+        let error = trace_invocation(
+            ShaderTraceArg::Miss,
+            Some(&[1, 2]),
+            None,
+            0,
+            Some(&[0, 0, 0]),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("ray tracing stages"));
+    }
+
+    #[test]
+    fn content_override_files_parse_once_per_resource() {
+        let directory = temp_dir("content");
+        let content = directory.join("content.raw");
+        std::fs::write(&content, [1u8, 2, 3, 4]).unwrap();
+        let spec = format!("7={}", content.display());
+        let parsed =
+            parse_content_files(&[spec.clone(), format!("8={}", content.display())]).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0.raw(), 7);
+        assert_eq!(parsed[0].1, vec![1, 2, 3, 4]);
+        let error = parse_content_files(&[spec.clone(), spec]).unwrap_err();
         assert!(error.to_string().contains("more than once"));
         let _ = std::fs::remove_dir_all(&directory);
     }

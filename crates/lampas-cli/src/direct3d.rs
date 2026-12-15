@@ -223,16 +223,21 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             image,
             shader,
             content,
+            edit,
             frame,
             ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            if !shader.is_empty() || !content.is_empty() {
+            if !edit.is_empty() {
                 return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 replay does not support --shader or --content overrides"
-                        .to_owned(),
+                    "Direct3D 12 replay does not support --edit overrides yet".to_owned(),
+                )));
+            }
+            if !shader.is_empty() {
+                return Err(Error::Direct3D(FileError::Windows(
+                    "Direct3D 12 replay does not support --shader overrides yet".to_owned(),
                 )));
             }
             if out.is_some() || event.is_some() || image.is_some() {
@@ -241,11 +246,18 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                         .to_owned(),
                 )));
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let content_overrides = crate::parse_content_files(content)?;
+            let mut data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            let comparison =
-                lampas_direct3d::windows::replay(&data, index, !*skip_compare, *validate)?;
-            if !*skip_compare && !comparison.identical {
+            let mut override_lines = Vec::with_capacity(content_overrides.len());
+            for (id, bytes) in content_overrides {
+                let length = bytes.len();
+                data.override_start_content(index, id, bytes)?;
+                override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
+            }
+            let compare = !*skip_compare && override_lines.is_empty();
+            let comparison = lampas_direct3d::windows::replay(&data, index, compare, *validate)?;
+            if compare && !comparison.identical {
                 return Err(Error::ReplayMismatch {
                     differing: comparison.differing,
                     total: comparison.bytes,
@@ -260,6 +272,11 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             );
             if *skip_compare {
                 text.push_str("compare skipped\n");
+            } else if !override_lines.is_empty() {
+                text.push_str("compare skipped\n");
+                text.push_str(
+                    "warning content comparison skipped because replay overrides replace captured data\n",
+                );
             } else if comparison.identical {
                 text.push_str("compare identical\n");
             } else {
@@ -268,6 +285,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     comparison.differing,
                     comparison.differing_resources.len()
                 ));
+            }
+            for line in &override_lines {
+                text.push_str(line);
             }
             if let Some(validation) = &comparison.validation {
                 text.push_str(&format!("validation errors {}\n", validation.errors));

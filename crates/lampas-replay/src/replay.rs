@@ -767,6 +767,10 @@ fn execute_core_with(
         cross_joined: BTreeSet::new(),
         cross_signals: BTreeMap::new(),
         trace_window: None,
+        trace_sbt: None,
+        temporary_buffers: Vec::new(),
+        edits: BTreeMap::new(),
+        edits_active: false,
     };
     replayer.mark_host_descriptor_spans(capture, frame);
     let instrumentation_realm = match probe {
@@ -794,11 +798,21 @@ fn execute_core_with(
                     end: trace.end,
                     active: false,
                 });
+                replayer.prepare_trace_sbt(capture, trace)?;
             }
             (Some(instrumentation), Some(state))
         }
         None => (None, None),
     };
+    if !options.overrides.is_empty()
+        && options.boundary.is_some()
+        && options.overrides.edits().next().is_some()
+    {
+        return Err(Error::InvalidOverride(
+            "content edits by event cannot be combined with a replay boundary".to_owned(),
+        ));
+    }
+    replayer.prepare_edits(capture, frame, &model, &options.overrides)?;
     trace("micromap prestate");
     replayer.execute_micromap_prestate(capture, frame)?;
     trace("acceleration prestate");
@@ -1139,11 +1153,826 @@ struct Replayer {
     host_joined: BTreeSet<usize>,
     cross_joined: BTreeSet<usize>,
     cross_signals: BTreeMap<ObjectId, BTreeSet<usize>>,
+    trace_sbt: Option<TraceSbt>,
+    temporary_buffers: Vec<TemporaryBuffer>,
+    edits: BTreeMap<u32, Vec<PreparedEdit>>,
+    edits_active: bool,
+}
+
+enum PreparedEditKind {
+    Buffer { size: u64 },
+    Image { layers: Vec<PreparedEditLayer> },
+}
+
+struct PreparedEditLayer {
+    meta: lampas_model::vulkan::ContentLayer,
+    geometry: lampas_image::SubresourceGeometry,
+    staging_offset: u64,
+}
+
+struct PreparedEdit {
+    event: u32,
+    resource: ObjectId,
+    realm: usize,
+    staging: vk::Buffer,
+    kind: PreparedEditKind,
+}
+
+struct TemporaryBuffer {
+    realm: usize,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+struct TraceSbt {
+    regions: [vk::StridedDeviceAddressRegionKHR; 4],
+    indirect2: Option<vk::DeviceAddress>,
 }
 
 impl Replayer {
     fn realm(&self) -> &crate::realm::Realm {
         self.federation.realm(self.recording_realm)
+    }
+
+    fn prepare_edits(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        model: &lampas_frame::Frame,
+        overrides: &crate::overrides::Overrides,
+    ) -> Result<(), Error> {
+        for (event, resource, bytes) in overrides.edits() {
+            let index = model
+                .events
+                .iter()
+                .position(|candidate| candidate.id.raw() == event)
+                .ok_or(Error::MissingEvent(event))?;
+            let ordinal = edit_ordinal(&model.events, index, resource, event)?;
+            let entry = capture
+                .objects
+                .get(resource)
+                .ok_or(Error::MissingObject(resource.raw()))?;
+            let realm = self.scene.owner(resource)?;
+            let context = self.federation.realm(realm);
+            let (kind, staging_buffer) = match &entry.object {
+                Object::Buffer(buffer) => {
+                    if bytes.len() as u64 != buffer.size {
+                        return Err(Error::InvalidOverride(format!(
+                            "buffer {} edit at event {event} carries {} bytes, but the buffer holds {} bytes",
+                            resource.raw(),
+                            bytes.len(),
+                            buffer.size
+                        )));
+                    }
+                    if !buffer
+                        .contains_usage(u64::from(vk::BufferUsageFlags::TRANSFER_DST.as_raw()))
+                    {
+                        return Err(Error::InvalidOverride(format!(
+                            "buffer {} lacks TRANSFER_DST usage, so replay cannot inject content at event {event}",
+                            resource.raw()
+                        )));
+                    }
+                    let staging =
+                        crate::content::create_staging(context, (bytes.len() as u64).max(1))?;
+                    write_mapped(context, staging.memory, &[(0, bytes)])?;
+                    let kind = PreparedEditKind::Buffer {
+                        size: bytes.len() as u64,
+                    };
+                    self.temporary_buffers.push(TemporaryBuffer {
+                        realm,
+                        buffer: staging.buffer,
+                        memory: staging.memory,
+                    });
+                    (kind, staging.buffer)
+                }
+                Object::Image(image) => {
+                    if image.usage & vk::ImageUsageFlags::TRANSFER_DST.as_raw() == 0 {
+                        return Err(Error::InvalidOverride(format!(
+                            "image {} lacks TRANSFER_DST usage, so replay cannot inject content at event {event}",
+                            resource.raw()
+                        )));
+                    }
+                    let base = capture
+                        .resource_content(frame, resource)
+                        .and_then(|content| {
+                            content
+                                .at(lampas_model::vulkan::ContentStage::Start)
+                                .or_else(|| content.at(lampas_model::vulkan::ContentStage::End))
+                        });
+                    let snapshot = crate::overrides::override_content(
+                        resource,
+                        &entry.object,
+                        base,
+                        bytes.to_vec(),
+                    )?;
+                    let lampas_model::vulkan::Content::Image {
+                        format,
+                        extent,
+                        layers,
+                        ..
+                    } = snapshot.content
+                    else {
+                        return Err(Error::InvalidOverride(format!(
+                            "image {} edit carries no image content",
+                            resource.raw()
+                        )));
+                    };
+                    let mut total = 0u64;
+                    let mut prepared = Vec::with_capacity(layers.len());
+                    let mut writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(layers.len());
+                    for mut layer in layers {
+                        let geometry =
+                            crate::content::layer_geometry(resource, format, extent, &layer)?;
+                        let offset = crate::content::align(total);
+                        total = offset
+                            .checked_add(layer.data.len() as u64)
+                            .ok_or(Error::MemoryType)?;
+                        let data = std::mem::take(&mut layer.data);
+                        writes.push((offset, data));
+                        prepared.push(PreparedEditLayer {
+                            meta: layer,
+                            geometry,
+                            staging_offset: offset,
+                        });
+                    }
+                    let staging = crate::content::create_staging(context, total.max(1))?;
+                    let mapped: Vec<(u64, &[u8])> = writes
+                        .iter()
+                        .map(|(offset, data)| (*offset, data.as_slice()))
+                        .collect();
+                    write_mapped(context, staging.memory, &mapped)?;
+                    self.temporary_buffers.push(TemporaryBuffer {
+                        realm,
+                        buffer: staging.buffer,
+                        memory: staging.memory,
+                    });
+                    (PreparedEditKind::Image { layers: prepared }, staging.buffer)
+                }
+                _ => {
+                    return Err(Error::InvalidOverride(format!(
+                        "resource {} is not a buffer or image",
+                        resource.raw()
+                    )));
+                }
+            };
+            self.edits_active = true;
+            self.edits.entry(ordinal).or_default().push(PreparedEdit {
+                event,
+                resource,
+                realm,
+                staging: staging_buffer,
+                kind,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_edits(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        ordinal: u32,
+        inside_pass: bool,
+    ) -> Result<(), Error> {
+        let Some(items) = self.edits.remove(&ordinal) else {
+            return Ok(());
+        };
+        if inside_pass {
+            return Err(Error::UnsupportedCapture(format!(
+                "content edit at command {ordinal} lies inside a render pass instance"
+            )));
+        }
+        for edit in items {
+            if edit.realm != self.recording_realm {
+                return Err(Error::UnsupportedCapture(format!(
+                    "content edit of resource {} at event {} targets a resource on another device realm",
+                    edit.resource.raw(),
+                    edit.event
+                )));
+            }
+            match edit.kind {
+                PreparedEditKind::Buffer { size } => {
+                    if size == 0 {
+                        continue;
+                    }
+                    let target = self.scene.buffer(edit.resource)?;
+                    let device = &self.federation.realm(edit.realm).device;
+                    let before = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            buffer,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[before],
+                            &[],
+                            &[],
+                        );
+                    }
+                    let region = vk::BufferCopy::default()
+                        .src_offset(0)
+                        .dst_offset(0)
+                        .size(size);
+                    unsafe {
+                        device.cmd_copy_buffer(buffer, edit.staging, target, &[region]);
+                    }
+                    let after = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        );
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            buffer,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::DependencyFlags::empty(),
+                            &[after],
+                            &[],
+                            &[],
+                        );
+                    }
+                }
+                PreparedEditKind::Image { layers } => {
+                    let image = *self
+                        .scene
+                        .images
+                        .get(&edit.resource)
+                        .ok_or(Error::MissingObject(edit.resource.raw()))?;
+                    let device = &self.federation.realm(edit.realm).device;
+                    for layer in layers {
+                        let range = SubresourceRange {
+                            aspect: aspect_flag(layer.meta.aspect),
+                            base_mip_level: layer.meta.mip_level,
+                            level_count: 1,
+                            base_array_layer: layer.meta.array_layer,
+                            layer_count: 1,
+                        };
+                        let original = self.scene.layout_of(edit.resource, &range);
+                        self.scene.ensure_layout(
+                            device,
+                            buffer,
+                            edit.resource,
+                            &range,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
+                        )?;
+                        let region = crate::content::upload_region(
+                            &layer.meta,
+                            layer.staging_offset,
+                            layer.geometry,
+                        );
+                        unsafe {
+                            device.cmd_copy_buffer_to_image(
+                                buffer,
+                                edit.staging,
+                                image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &[region],
+                            );
+                        }
+                        if original != vk::ImageLayout::UNDEFINED.as_raw() as u32
+                            && original != vk::ImageLayout::PREINITIALIZED.as_raw() as u32
+                        {
+                            self.scene.ensure_layout(
+                                device,
+                                buffer,
+                                edit.resource,
+                                &range,
+                                original,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_trace_sbt(
+        &mut self,
+        capture: &Capture,
+        trace: &crate::trace::TraceInstrumentation,
+    ) -> Result<(), Error> {
+        if trace.bind_point != RAY_TRACING_BIND_POINT {
+            return Ok(());
+        }
+        let Some(Object::RayTracingPipeline(pipeline)) = capture
+            .objects
+            .get(trace.pipeline)
+            .map(|entry| &entry.object)
+        else {
+            return Err(Error::MissingObject(trace.pipeline.raw()));
+        };
+        let original = self
+            .scene
+            .ray_tracing_handles
+            .get(&trace.pipeline)
+            .cloned()
+            .ok_or(Error::MissingShaderGroupHandles(trace.pipeline))?;
+        let alternate = self
+            .scene
+            .ray_tracing_handles
+            .get(&trace.alternate)
+            .cloned()
+            .ok_or(Error::MissingShaderGroupHandles(trace.alternate))?;
+        let expected = pipeline.groups.len() * original.handle_size;
+        if pipeline.groups.is_empty()
+            || original.handle_size == 0
+            || alternate.handle_size != original.handle_size
+            || original.captured.len() != expected
+            || original.replay.len() != expected
+            || alternate.captured.len() != expected
+            || alternate.replay.len() != expected
+        {
+            return Err(Error::MissingShaderGroupHandles(trace.pipeline));
+        }
+        let target = trace_command_target(capture, trace.command)?;
+        let mut regions = [empty_sbt_region(); 4];
+        for (index, region) in target.regions.iter().enumerate() {
+            if region.buffer.is_none() || region.size == 0 {
+                continue;
+            }
+            let data = {
+                let snapshot = self
+                    .scene
+                    .start_contents
+                    .get(&region.buffer)
+                    .ok_or(Error::IncompleteContent(region.buffer))?;
+                let Content::Buffer { data, .. } = &snapshot.content else {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "shader binding table buffer #{} holds no buffer start content",
+                        region.buffer.raw()
+                    )));
+                };
+                data.clone()
+            };
+            let patched = self.patcher.patched_content(region.buffer, &data)?;
+            let slice = alternate_sbt_region(region, &data, &patched, &original, &alternate)?;
+            let realm = self.scene.owner(region.buffer)?;
+            let context = self.federation.realm(realm);
+            let alignment = context.ray_tracing_base_alignment.max(1);
+            let (buffer, memory, address) = create_host_device_buffer(
+                context,
+                &slice,
+                alignment,
+                vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR,
+            )?;
+            self.temporary_buffers.push(TemporaryBuffer {
+                realm,
+                buffer,
+                memory,
+            });
+            regions[index] = vk::StridedDeviceAddressRegionKHR {
+                device_address: address,
+                stride: region.stride,
+                size: region.size,
+            };
+        }
+        let indirect2 = if let Some(dispatch) = target.indirect2 {
+            let declaration = capture
+                .indirect2_layouts
+                .get(&trace.command)
+                .ok_or_else(|| {
+                    Error::UnsupportedCapture(
+                        "the traced indirect ray dispatch carries no captured shader binding table declaration"
+                            .to_owned(),
+                    )
+                })?;
+            let data = {
+                let snapshot = self
+                    .scene
+                    .start_contents
+                    .get(&dispatch.buffer)
+                    .ok_or(Error::IncompleteContent(dispatch.buffer))?;
+                let Content::Buffer { data, .. } = &snapshot.content else {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "indirect ray dispatch buffer #{} holds no buffer start content",
+                        dispatch.buffer.raw()
+                    )));
+                };
+                data.clone()
+            };
+            let patched = self.patcher.patched_content(dispatch.buffer, &data)?;
+            let start = usize::try_from(dispatch.offset).map_err(|_| {
+                Error::UnsupportedCapture(
+                    "indirect ray dispatch offset exceeds this host".to_owned(),
+                )
+            })?;
+            let end = start
+                .checked_add(lampas_model::vulkan::INDIRECT2_BYTES as usize)
+                .ok_or_else(|| {
+                    Error::UnsupportedCapture(
+                        "indirect ray dispatch range overflows its buffer".to_owned(),
+                    )
+                })?;
+            let mut bytes = patched
+                .get(start..end)
+                .ok_or_else(|| {
+                    Error::UnsupportedCapture(format!(
+                        "indirect ray dispatch buffer #{} holds no complete {}-byte dispatch structure",
+                        dispatch.buffer.raw(),
+                        lampas_model::vulkan::INDIRECT2_BYTES
+                    ))
+                })?
+                .to_vec();
+            for (index, declared) in declaration.regions().iter().enumerate() {
+                if declared.buffer.is_none() || declared.size == 0 {
+                    continue;
+                }
+                let offset = INDIRECT2_ADDRESS_OFFSETS[index];
+                if offset + 8 > bytes.len() {
+                    return Err(Error::UnsupportedCapture(
+                        "indirect ray dispatch structure is shorter than its region addresses"
+                            .to_owned(),
+                    ));
+                }
+                bytes[offset..offset + 8]
+                    .copy_from_slice(&regions[index].device_address.to_le_bytes());
+            }
+            let realm = self.scene.owner(dispatch.buffer)?;
+            let context = self.federation.realm(realm);
+            let (buffer, memory, address) =
+                create_host_device_buffer(context, &bytes, 8, vk::BufferUsageFlags::empty())?;
+            self.temporary_buffers.push(TemporaryBuffer {
+                realm,
+                buffer,
+                memory,
+            });
+            Some(address)
+        } else {
+            None
+        };
+        self.trace_sbt = Some(TraceSbt { regions, indirect2 });
+        Ok(())
+    }
+
+    fn trace_regions(
+        &self,
+        raygen: &SbtRegion,
+        miss: &SbtRegion,
+        hit: &SbtRegion,
+        callable: &SbtRegion,
+    ) -> Result<[vk::StridedDeviceAddressRegionKHR; 4], Error> {
+        if self
+            .trace_window
+            .as_ref()
+            .is_some_and(|window| window.active)
+            && let Some(sbt) = &self.trace_sbt
+        {
+            return Ok(sbt.regions);
+        }
+        Ok([
+            self.stride_region(raygen)?,
+            self.stride_region(miss)?,
+            self.stride_region(hit)?,
+            self.stride_region(callable)?,
+        ])
+    }
+
+    fn trace_indirect2_address(
+        &self,
+        dispatch: lampas_model::vulkan::BufferSlice,
+    ) -> Result<vk::DeviceAddress, Error> {
+        if self
+            .trace_window
+            .as_ref()
+            .is_some_and(|window| window.active)
+            && let Some(sbt) = &self.trace_sbt
+        {
+            return sbt.indirect2.ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "ray tracing shader trace lost its indirect dispatch buffer".to_owned(),
+                )
+            });
+        }
+        Ok(self.scene.buffer_address(dispatch.buffer)? + dispatch.offset)
+    }
+}
+
+const INDIRECT2_ADDRESS_OFFSETS: [usize; 4] = [0, 16, 40, 64];
+
+struct TraceTarget {
+    regions: [SbtRegion; 4],
+    indirect2: Option<lampas_model::vulkan::BufferSlice>,
+}
+
+fn empty_sbt_region() -> vk::StridedDeviceAddressRegionKHR {
+    vk::StridedDeviceAddressRegionKHR {
+        device_address: 0,
+        stride: 0,
+        size: 0,
+    }
+}
+
+fn trace_command_target(capture: &Capture, key: (u32, u32)) -> Result<TraceTarget, Error> {
+    let mut stream = capture.command_stream(key.0)?;
+    let mut index = 0u32;
+    while let Some(command) = stream.next_command() {
+        let command = command?;
+        if index == key.1 {
+            return match &*command {
+                Command::TraceRays {
+                    raygen,
+                    miss,
+                    hit,
+                    callable,
+                    ..
+                }
+                | Command::TraceRaysIndirect {
+                    raygen,
+                    miss,
+                    hit,
+                    callable,
+                    ..
+                } => Ok(TraceTarget {
+                    regions: [*raygen, *miss, *hit, *callable],
+                    indirect2: None,
+                }),
+                Command::TraceRaysIndirect2 { dispatch } => {
+                    let declaration = capture
+                        .indirect2_layouts
+                        .get(&key)
+                        .ok_or_else(|| {
+                            Error::UnsupportedCapture(
+                                "the traced indirect ray dispatch carries no captured shader binding table declaration"
+                                    .to_owned(),
+                            )
+                        })?;
+                    if dispatch.buffer.is_none() {
+                        return Err(Error::UnsupportedCapture(
+                            "the traced indirect ray dispatch reads a null dispatch address"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(TraceTarget {
+                        regions: declaration.regions(),
+                        indirect2: Some(*dispatch),
+                    })
+                }
+                _ => Err(Error::UnsupportedCapture(
+                    "shader trace of a ray tracing event whose command is not vkCmdTraceRaysKHR, vkCmdTraceRaysIndirectKHR or vkCmdTraceRaysIndirect2KHR"
+                        .to_owned(),
+                )),
+            };
+        }
+        index = index.saturating_add(1);
+    }
+    Err(Error::UnsupportedCapture(format!(
+        "recording {} does not hold command {} traced by the shader trace",
+        key.0, key.1
+    )))
+}
+
+fn alternate_sbt_region(
+    region: &SbtRegion,
+    captured: &[u8],
+    patched: &[u8],
+    original: &crate::object::RayTracingHandles,
+    alternate: &crate::object::RayTracingHandles,
+) -> Result<Vec<u8>, Error> {
+    let offset = usize::try_from(region.offset).map_err(|_| {
+        Error::UnsupportedCapture(format!(
+            "shader binding table region of buffer #{} starts beyond this host",
+            region.buffer.raw()
+        ))
+    })?;
+    let size = usize::try_from(region.size).map_err(|_| {
+        Error::UnsupportedCapture(format!(
+            "shader binding table region of buffer #{} is larger than this host",
+            region.buffer.raw()
+        ))
+    })?;
+    let end = offset.checked_add(size).ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "shader binding table region of buffer #{} overflows its own byte space",
+            region.buffer.raw()
+        ))
+    })?;
+    if end > patched.len() || end > captured.len() {
+        return Err(Error::UnsupportedCapture(format!(
+            "shader binding table region of buffer #{} reaches byte {end}, beyond the {} captured bytes",
+            region.buffer.raw(),
+            captured.len()
+        )));
+    }
+    let handle_size = original.handle_size;
+    let mut slice = patched[offset..end].to_vec();
+    let mut record = 0u64;
+    loop {
+        let local = usize::try_from(record).map_err(|_| {
+            Error::UnsupportedCapture(format!(
+                "shader binding table region of buffer #{} reaches beyond this host",
+                region.buffer.raw()
+            ))
+        })?;
+        if local >= size || local + handle_size > slice.len() {
+            break;
+        }
+        let absolute = offset + local;
+        let handle = &captured[absolute..absolute + handle_size];
+        if let Some(group) = original
+            .captured
+            .chunks_exact(handle_size)
+            .position(|chunk| chunk == handle)
+        {
+            let start = group * handle_size;
+            let replacement = &alternate.replay[start..start + handle_size];
+            slice[local..local + handle_size].copy_from_slice(replacement);
+        }
+        if region.stride == 0 {
+            break;
+        }
+        record = record.checked_add(region.stride).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "shader binding table region of buffer #{} overflows its own stride",
+                region.buffer.raw()
+            ))
+        })?;
+    }
+    Ok(slice)
+}
+
+fn edit_ordinal(
+    events: &[lampas_frame::Event],
+    index: usize,
+    resource: ObjectId,
+    event_id: u32,
+) -> Result<u32, Error> {
+    let event = &events[index];
+    if event.command.is_none() {
+        return Err(Error::UnsupportedCapture(format!(
+            "event {event_id} has no recorded command that replay could inject content before"
+        )));
+    }
+    let target = event.command_end.checked_sub(1).ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "event {event_id} has no command ordinal that replay could inject content before"
+        ))
+    })?;
+    let mut pass = None;
+    let mut current = Some(index);
+    while let Some(candidate) = current {
+        if events[candidate].kind == lampas_frame::EventKind::Pass {
+            pass = Some(candidate);
+        }
+        current = events[candidate].parent;
+    }
+    let injection = match pass {
+        Some(candidate) => events[candidate]
+            .command_end
+            .checked_sub(1)
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "the render pass enclosing event {event_id} has no command ordinal"
+                ))
+            })?,
+        None => target,
+    };
+    if injection == target
+        && event.kind == lampas_frame::EventKind::Pass
+        && event_writes_resource(event, resource)
+    {
+        return Err(Error::UnsupportedCapture(format!(
+            "resource {} is an attachment of the render pass event {event_id}, so replay cannot inject its content outside the pass",
+            resource.raw()
+        )));
+    }
+    if injection < target {
+        for candidate in events {
+            let Some(ordinal) = candidate.command_end.checked_sub(1) else {
+                continue;
+            };
+            if ordinal < injection || ordinal >= target {
+                continue;
+            }
+            if event_writes_resource(candidate, resource) {
+                if candidate.kind == lampas_frame::EventKind::Pass {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "resource {} is an attachment of the render pass containing event {event_id}, so replay cannot inject its content outside the pass",
+                        resource.raw()
+                    )));
+                }
+                return Err(Error::UnsupportedCapture(format!(
+                    "resource {} is written between the injection point and event {event_id}, so replay cannot inject its content at that event",
+                    resource.raw()
+                )));
+            }
+        }
+    }
+    Ok(injection)
+}
+
+fn event_writes_resource(event: &lampas_frame::Event, resource: ObjectId) -> bool {
+    event
+        .edges
+        .iter()
+        .any(|edge| edge.resource == resource && edge.access.writes())
+        || event
+            .attachments
+            .iter()
+            .any(|attachment| attachment.image == resource || attachment.resolve == Some(resource))
+        || event.targets.contains(&resource)
+        || event.depth_target == Some(resource)
+}
+
+fn write_mapped(
+    context: &crate::context::Context,
+    memory: vk::DeviceMemory,
+    writes: &[(u64, &[u8])],
+) -> Result<(), Error> {
+    let pointer = check("vkMapMemory", unsafe {
+        context
+            .device
+            .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+    })?;
+    for (offset, data) in writes {
+        if data.is_empty() {
+            continue;
+        }
+        let offset = usize::try_from(*offset).map_err(|_| Error::MemoryType)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                pointer.cast::<u8>().add(offset),
+                data.len(),
+            );
+        }
+    }
+    unsafe { context.device.unmap_memory(memory) };
+    Ok(())
+}
+
+fn create_host_device_buffer(
+    context: &crate::context::Context,
+    data: &[u8],
+    alignment: u64,
+    extra_usage: vk::BufferUsageFlags,
+) -> Result<(vk::Buffer, vk::DeviceMemory, vk::DeviceAddress), Error> {
+    let alignment = alignment.max(1);
+    let size = (data.len() as u64)
+        .checked_add(alignment)
+        .ok_or(Error::MemoryType)?;
+    let create = vk::BufferCreateInfo::default()
+        .size(size.max(1))
+        .usage(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | extra_usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = check("vkCreateBuffer", unsafe {
+        context.device.create_buffer(&create, None)
+    })?;
+    let mut allocated = None;
+    let result = (|| -> Result<(vk::DeviceMemory, vk::DeviceAddress), Error> {
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let memory = context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
+        allocated = Some(memory);
+        check("vkBindBufferMemory", unsafe {
+            context.device.bind_buffer_memory(buffer, memory, 0)
+        })?;
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let base = context.buffer_address(&info)?;
+        let aligned = base
+            .checked_add(alignment - 1)
+            .map(|value| value / alignment * alignment)
+            .ok_or(Error::MemoryType)?;
+        let padding = aligned - base;
+        let pointer = check("vkMapMemory", unsafe {
+            context.device.map_memory(
+                memory,
+                0,
+                requirements.size.max(1),
+                vk::MemoryMapFlags::empty(),
+            )
+        })?;
+        if !data.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    pointer.cast::<u8>().add(padding as usize),
+                    data.len(),
+                );
+            }
+        }
+        unsafe { context.device.unmap_memory(memory) };
+        Ok((memory, aligned))
+    })();
+    match result {
+        Ok((memory, address)) => Ok((buffer, memory, address)),
+        Err(error) => {
+            unsafe {
+                context.device.destroy_buffer(buffer, None);
+                if let Some(memory) = allocated {
+                    context.device.free_memory(memory, None);
+                }
+            }
+            Err(error)
+        }
     }
 }
 
@@ -1532,6 +2361,8 @@ impl Replayer {
             let command = command?;
             let ordinal = self.ordinal;
             self.ordinal = self.ordinal.saturating_add(1);
+            let inside_pass = !passes.is_empty();
+            self.record_edits(buffer, ordinal, inside_pass)?;
             let opened = self.open_profile(buffer, ordinal, family)?;
             self.record_command(
                 capture, buffer, recording, &command, visited, passes, family, ordinal,
@@ -1685,6 +2516,7 @@ impl Replayer {
                 self.profilers.iter().all(|profiler| profiler.is_none())
                     && self.variant.is_none()
                     && self.remaining.is_none()
+                    && !self.edits_active
             })
             .map(|_| SecondaryKey {
                 recording,
@@ -1991,6 +2823,11 @@ impl Replayer {
                 .compute_pipelines
                 .get(&window.alternate)
                 .ok_or(Error::MissingObject(window.alternate.raw()))?,
+            raw if raw == RAY_TRACING_BIND_POINT => *self
+                .scene
+                .ray_tracing_pipelines
+                .get(&window.alternate)
+                .ok_or(Error::MissingObject(window.alternate.raw()))?,
             _ => return Err(Error::UnsupportedCommand("shader trace bind point")),
         };
         unsafe {
@@ -2136,6 +2973,9 @@ impl Replayer {
                     })
                     .map(|window| window.alternate);
                 let handle = if let Some(alternate) = trace_handle {
+                    if let Some(window) = self.trace_window.as_mut() {
+                        window.active = true;
+                    }
                     match *bind_point {
                         raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => *self
                             .scene
@@ -2147,6 +2987,13 @@ impl Replayer {
                             .compute_pipelines
                             .get(&alternate)
                             .ok_or(Error::MissingObject(alternate.raw()))?,
+                        raw if raw == vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32 => {
+                            *self
+                                .scene
+                                .ray_tracing_pipelines
+                                .get(&alternate)
+                                .ok_or(Error::MissingObject(alternate.raw()))?
+                        }
                         _ => return Err(Error::UnsupportedCommand("shader trace bind point")),
                     }
                 } else if *bind_point == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 {
@@ -4398,10 +5245,8 @@ impl Replayer {
                 height,
                 depth,
             } => {
-                let raygen = self.stride_region(raygen)?;
-                let miss = self.stride_region(miss)?;
-                let hit = self.stride_region(hit)?;
-                let callable = self.stride_region(callable)?;
+                let [raygen, miss, hit, callable] =
+                    self.trace_regions(raygen, miss, hit, callable)?;
                 if let Some(pipeline) = self.bound_pipelines.get(&(
                     buffer,
                     vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32,
@@ -4422,10 +5267,8 @@ impl Replayer {
                 callable,
                 dispatch,
             } => {
-                let raygen = self.stride_region(raygen)?;
-                let miss = self.stride_region(miss)?;
-                let hit = self.stride_region(hit)?;
-                let callable = self.stride_region(callable)?;
+                let [raygen, miss, hit, callable] =
+                    self.trace_regions(raygen, miss, hit, callable)?;
                 if let Some(pipeline) = self.bound_pipelines.get(&(
                     buffer,
                     vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32,
@@ -4453,7 +5296,7 @@ impl Replayer {
                     .optional
                     .cmd_trace_rays_indirect2
                     .ok_or(Error::MissingExtension("VK_KHR_ray_tracing_maintenance1"))?;
-                let address = self.scene.buffer_address(dispatch.buffer)? + dispatch.offset;
+                let address = self.trace_indirect2_address(*dispatch)?;
                 unsafe { trace(buffer, address) };
             }
             Command::BuildAccelerationStructures { builds } => {
@@ -7992,6 +8835,13 @@ impl Replayer {
             self.apply_trailing_host_writes(capture, frame, &batch)?;
         }
         self.federation.wait_idle()?;
+        for item in std::mem::take(&mut self.temporary_buffers) {
+            let device = &self.federation.realm(item.realm).device;
+            unsafe {
+                device.destroy_buffer(item.buffer, None);
+                device.free_memory(item.memory, None);
+            }
+        }
         drop(std::mem::take(&mut self.transfers));
         for staging in std::mem::take(&mut self.host_write_staging) {
             let device = &self.federation.realm(staging.realm).device;
@@ -10818,5 +11668,210 @@ mod tests {
         let route = route_semaphores(&capture, 0, &[signal(imported)], &[], &exported);
         assert!(route.waits.is_empty());
         assert_eq!(route.producers, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn alternate_sbt_region_rewrites_handles_to_instrumented_pipeline() {
+        let buffer = ObjectId::from_raw(9);
+        let region = SbtRegion {
+            buffer,
+            offset: 4,
+            stride: 8,
+            size: 16,
+        };
+        let original = crate::object::RayTracingHandles {
+            captured: b"AAAABBBB".to_vec(),
+            replay: b"aaaabbbb".to_vec(),
+            handle_size: 4,
+        };
+        let alternate = crate::object::RayTracingHandles {
+            captured: original.captured.clone(),
+            replay: b"xxxxyyyy".to_vec(),
+            handle_size: 4,
+        };
+        let mut captured = vec![0u8; 24];
+        captured[4..8].copy_from_slice(b"AAAA");
+        captured[8..12].copy_from_slice(b"data");
+        captured[12..16].copy_from_slice(b"BBBB");
+        captured[16..20].copy_from_slice(b"more");
+        let mut patched = vec![0u8; 24];
+        patched[4..8].copy_from_slice(b"aaaa");
+        patched[8..12].copy_from_slice(b"data");
+        patched[12..16].copy_from_slice(b"bbbb");
+        patched[16..20].copy_from_slice(b"more");
+        let rewritten =
+            alternate_sbt_region(&region, &captured, &patched, &original, &alternate).unwrap();
+        assert_eq!(&rewritten[0..4], b"xxxx");
+        assert_eq!(&rewritten[4..8], b"data");
+        assert_eq!(&rewritten[8..12], b"yyyy");
+        assert_eq!(&rewritten[12..16], b"more");
+
+        let single = SbtRegion {
+            buffer,
+            offset: 0,
+            stride: 0,
+            size: 4,
+        };
+        let mut short = vec![0u8; 4];
+        short.copy_from_slice(b"AAAA");
+        let rewritten =
+            alternate_sbt_region(&single, &short, &short, &original, &alternate).unwrap();
+        assert_eq!(rewritten, b"xxxx");
+        let error = alternate_sbt_region(
+            &SbtRegion {
+                buffer,
+                offset: 20,
+                stride: 8,
+                size: 8,
+            },
+            &short,
+            &short,
+            &original,
+            &alternate,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::UnsupportedCapture(_)));
+    }
+
+    fn edit_event(
+        id: u32,
+        kind: lampas_frame::EventKind,
+        parent: Option<usize>,
+        command_end: u32,
+        edges: Vec<lampas_frame::ResourceEdge>,
+        attachments: Vec<lampas_frame::EventAttachment>,
+        targets: Vec<ObjectId>,
+    ) -> lampas_frame::Event {
+        lampas_frame::Event {
+            id: lampas_core::EventId::from_raw(id),
+            parent,
+            depth: 0,
+            kind,
+            label: String::new(),
+            queue: 0,
+            submission: 0,
+            command: Some((0, 0)),
+            pipeline: None,
+            bind_point: 0,
+            targets,
+            depth_target: None,
+            attachments,
+            render_area: [0; 4],
+            view_mask: 0,
+            layer_count: 0,
+            edges,
+            syncs: Vec::new(),
+            flows: Vec::new(),
+            state: None,
+            query: None,
+            draw: None,
+            pass: None,
+            render_pass: None,
+            device_event: None,
+            optical_flow_regions: None,
+            command_end,
+            close_command_end: command_end,
+            in_secondary: false,
+        }
+    }
+
+    fn attachment(image: ObjectId) -> lampas_frame::EventAttachment {
+        lampas_frame::EventAttachment {
+            index: 0,
+            color_index: Some(0),
+            view: ObjectId::from_raw(0),
+            image,
+            subresource: None,
+            resolve: None,
+            resolve_subresource: None,
+            resolve_mode: None,
+            format: None,
+            usage: lampas_frame::AttachmentUsage::COLOR,
+            layout: 0,
+            initial_layout: 0,
+            final_layout: 0,
+            load_op: 0,
+            store_op: 0,
+            stencil_load_op: 0,
+            stencil_store_op: 0,
+            clear: lampas_image::ClearValue::Float([0.0; 4]),
+            first_use: 0,
+            last_use: 0,
+            resolve_use: None,
+        }
+    }
+
+    #[test]
+    fn edit_ordinal_hoists_out_of_render_passes_and_rejects_conflicts() {
+        let data = ObjectId::from_raw(30);
+        let target = ObjectId::from_raw(31);
+        let events = vec![
+            edit_event(
+                1,
+                lampas_frame::EventKind::Queue,
+                None,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            edit_event(
+                2,
+                lampas_frame::EventKind::Pass,
+                Some(0),
+                2,
+                Vec::new(),
+                vec![attachment(target)],
+                vec![target],
+            ),
+            edit_event(
+                3,
+                lampas_frame::EventKind::Draw,
+                Some(1),
+                3,
+                vec![lampas_frame::ResourceEdge::read(data)],
+                Vec::new(),
+                Vec::new(),
+            ),
+            edit_event(
+                4,
+                lampas_frame::EventKind::Dispatch,
+                None,
+                5,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+        assert_eq!(edit_ordinal(&events, 2, data, 3).unwrap(), 1);
+        assert_eq!(edit_ordinal(&events, 3, data, 4).unwrap(), 4);
+        let error = edit_ordinal(&events, 2, target, 3).unwrap_err();
+        assert!(error.to_string().contains("attachment"), "{error}");
+
+        let mut conflict = events.clone();
+        conflict[1].edges.clear();
+        conflict.insert(
+            2,
+            edit_event(
+                5,
+                lampas_frame::EventKind::Copy,
+                Some(1),
+                3,
+                vec![lampas_frame::ResourceEdge::write(data)],
+                Vec::new(),
+                Vec::new(),
+            ),
+        );
+        // The draw now lies at ordinal 3 with command_end 4, after the copy at
+        // ordinal 2 with command_end 3.
+        conflict[3].command_end = 4;
+        conflict[3].close_command_end = 4;
+        let error = edit_ordinal(&conflict, 3, data, 3).unwrap_err();
+        assert!(error.to_string().contains("written between"), "{error}");
+
+        let mut host = events[0].clone();
+        host.command = None;
+        let error = edit_ordinal(&[host], 0, data, 1).unwrap_err();
+        assert!(error.to_string().contains("no recorded command"), "{error}");
     }
 }

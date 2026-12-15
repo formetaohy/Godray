@@ -266,6 +266,31 @@ fn capture_file_round_trips_records_and_exposes_queries() {
 }
 
 #[test]
+fn direct3d12_capture_overrides_start_content_and_checks_shape() {
+    let scratch = Scratch::new("override");
+    let mut capture = load_records(&scratch.dir, "override", &sample_records()).unwrap();
+    capture
+        .override_start_content(1, id(1), vec![5; 64])
+        .unwrap();
+    assert_eq!(
+        capture.content(1, id(1), ContentStage::Start).unwrap(),
+        &vec![5; 64][..]
+    );
+    let error = capture
+        .override_start_content(1, id(1), vec![1; 63])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 64"), "{error}");
+    let error = capture
+        .override_start_content(1, id(99), vec![0; 64])
+        .unwrap_err();
+    assert!(matches!(error, Error::MissingResource { resource: 99 }));
+    let error = capture
+        .override_start_content(2, id(1), vec![0; 64])
+        .unwrap_err();
+    assert!(matches!(error, Error::MissingFrame { frame: 2 }));
+}
+
+#[test]
 fn capture_rejects_non_direct3d_api() {
     let scratch = Scratch::new("wrong-api");
     let path = scratch.file("vulkan");

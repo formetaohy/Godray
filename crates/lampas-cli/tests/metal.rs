@@ -683,4 +683,30 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
     let event = run_command(format!("replay {quoted_capture} --event 4"));
     assert_eq!(event.code, 1);
     assert!(event.text.contains("does not support --event"));
+    let bad = dir.path().join("bad.raw");
+    std::fs::write(&bad, vec![0u8; 7]).unwrap();
+    let override_content = run_command(format!(
+        "replay {quoted_capture} --content 1={}",
+        quoted(&bad)
+    ));
+    assert_eq!(override_content.code, 1);
+    assert!(
+        override_content.text.contains("expected 8"),
+        "{}",
+        override_content.text
+    );
+    let shader = dir.path().join("shader.metallib");
+    std::fs::write(&shader, vec![0u8; 4]).unwrap();
+    let override_shader = run_command(format!(
+        "replay {quoted_capture} --shader 1={}",
+        quoted(&shader)
+    ));
+    assert_eq!(override_shader.code, 1);
+    assert!(
+        override_shader
+            .text
+            .contains("does not support --shader overrides yet"),
+        "{}",
+        override_shader.text
+    );
 }

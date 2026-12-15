@@ -14,11 +14,12 @@ use crate::object::Scene;
 pub struct Overrides {
     shaders: BTreeMap<ObjectId, Vec<u32>>,
     contents: BTreeMap<ObjectId, Vec<u8>>,
+    edits: BTreeMap<(u32, ObjectId), Vec<u8>>,
 }
 
 impl Overrides {
     pub fn is_empty(&self) -> bool {
-        self.shaders.is_empty() && self.contents.is_empty()
+        self.shaders.is_empty() && self.contents.is_empty() && self.edits.is_empty()
     }
 
     pub fn insert_shader(&mut self, id: ObjectId, words: Vec<u32>) -> Result<(), Error> {
@@ -49,6 +50,17 @@ impl Overrides {
         Ok(())
     }
 
+    pub fn insert_edit(&mut self, event: u32, id: ObjectId, bytes: Vec<u8>) -> Result<(), Error> {
+        if self.edits.contains_key(&(event, id)) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} content is replaced more than once at event {event}",
+                id.raw()
+            )));
+        }
+        self.edits.insert((event, id), bytes);
+        Ok(())
+    }
+
     pub fn shaders(&self) -> impl Iterator<Item = (ObjectId, &[u32])> {
         self.shaders
             .iter()
@@ -61,6 +73,12 @@ impl Overrides {
             .map(|(id, bytes)| (*id, bytes.as_slice()))
     }
 
+    pub fn edits(&self) -> impl Iterator<Item = (u32, ObjectId, &[u8])> {
+        self.edits
+            .iter()
+            .map(|((event, id), bytes)| (*event, *id, bytes.as_slice()))
+    }
+
     pub fn summary(&self) -> Vec<String> {
         self.shaders
             .iter()
@@ -70,6 +88,13 @@ impl Overrides {
                     .iter()
                     .map(|(id, bytes)| format!("content {} bytes={}", id.raw(), bytes.len())),
             )
+            .chain(self.edits.iter().map(|((event, id), bytes)| {
+                format!(
+                    "edit event {event} resource {} bytes={}",
+                    id.raw(),
+                    bytes.len()
+                )
+            }))
             .collect()
     }
 }
@@ -141,7 +166,7 @@ fn shader_object_replacement(
     Ok(replacement)
 }
 
-fn override_content(
+pub(crate) fn override_content(
     id: ObjectId,
     resource: &Object,
     base: Option<&ContentSnapshot>,
@@ -273,10 +298,26 @@ mod tests {
             overrides.insert_content(ObjectId::from_raw(7), vec![1]),
             Err(Error::InvalidOverride(_))
         ));
+        overrides
+            .insert_edit(12, ObjectId::from_raw(8), vec![5, 6])
+            .unwrap();
+        assert!(matches!(
+            overrides.insert_edit(12, ObjectId::from_raw(8), vec![1]),
+            Err(Error::InvalidOverride(_))
+        ));
+        overrides
+            .insert_edit(13, ObjectId::from_raw(8), vec![7])
+            .unwrap();
         assert_eq!(
             overrides.summary(),
-            vec!["shader 5 words=5", "content 7 bytes=4"]
+            vec![
+                "shader 5 words=5",
+                "content 7 bytes=4",
+                "edit event 12 resource 8 bytes=2",
+                "edit event 13 resource 8 bytes=1",
+            ]
         );
+        assert!(!overrides.is_empty());
     }
 
     #[test]

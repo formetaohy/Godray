@@ -1068,6 +1068,50 @@ impl Scene {
         Ok(())
     }
 
+    pub fn create_ray_tracing_pipeline(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        pipeline: &lampas_model::vulkan::RayTracingPipeline,
+        captured: &[u8],
+    ) -> Result<(), Error> {
+        let group_count = pipeline.groups.len();
+        if group_count == 0 || captured.is_empty() || !captured.len().is_multiple_of(group_count) {
+            return Err(Error::MissingShaderGroupHandles(id));
+        }
+        let handle_size = captured.len() / group_count;
+        let tables = self.tables_view();
+        let linked = self
+            .ray_tracing_pipelines
+            .iter()
+            .map(|(id, handle)| (*id, *handle))
+            .collect();
+        let handle =
+            compile_ray_tracing(&tables, &linked, &CompileTarget::of(context), id, pipeline)?;
+        let replay = unsafe {
+            self.ray_tracing_loader(self.owner(id)?)
+                .get_ray_tracing_shader_group_handles(handle, 0, group_count as u32, captured.len())
+        }
+        .map_err(|source| Error::Vulkan {
+            call: "vkGetRayTracingShaderGroupHandlesKHR",
+            source,
+        })?;
+        if replay.len() != captured.len() {
+            unsafe { context.device.destroy_pipeline(handle, None) };
+            return Err(Error::MissingShaderGroupHandles(id));
+        }
+        self.ray_tracing_pipelines.insert(id, handle);
+        self.ray_tracing_handles.insert(
+            id,
+            crate::object::RayTracingHandles {
+                captured: captured.to_vec(),
+                replay,
+                handle_size,
+            },
+        );
+        Ok(())
+    }
+
     pub fn create_graphics_pipeline_variant(
         &mut self,
         context: &Context,

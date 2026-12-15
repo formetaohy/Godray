@@ -143,6 +143,32 @@ pub(crate) fn apply_instrumentation(
                     unsafe { context.device.destroy_pipeline(previous, None) };
                 }
             }
+            Object::RayTracingPipeline(pipeline) => {
+                let mut patched: lampas_model::vulkan::RayTracingPipeline = pipeline.clone();
+                for module in &modules {
+                    for stage in patched.stages.iter_mut() {
+                        if stage.stage == module.stage && stage.module == module.original {
+                            stage.module = module.module;
+                            merge_spec_constant(stage, module.spec_id, address);
+                        }
+                    }
+                }
+                let captured = capture
+                    .shader_group_handles(pipeline_id)
+                    .ok_or(Error::MissingShaderGroupHandles(pipeline_id))?;
+                let previous = scene.ray_tracing_pipelines.get(&destination).copied();
+                scene.register_owner(destination, scene.owner(pipeline_id)?);
+                scene.create_ray_tracing_pipeline(context, destination, &patched, &captured)?;
+                let handle = *scene
+                    .ray_tracing_pipelines
+                    .get(&destination)
+                    .expect("instrumented ray tracing pipeline was created");
+                if let Some(previous) = previous
+                    && previous != handle
+                {
+                    unsafe { context.device.destroy_pipeline(previous, None) };
+                }
+            }
             _ => return Err(Error::MissingObject(pipeline_id.raw())),
         }
     }

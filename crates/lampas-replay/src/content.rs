@@ -753,7 +753,7 @@ pub(crate) fn full_range(aspect: ImageAspect) -> SubresourceRange {
     }
 }
 
-fn layer_geometry(
+pub(crate) fn layer_geometry(
     image: ObjectId,
     format: lampas_image::PixelFormat,
     extent: [u32; 3],
@@ -777,7 +777,7 @@ fn layer_geometry(
     Ok(geometry)
 }
 
-fn upload_region(
+pub(crate) fn upload_region(
     layer: &ContentLayer,
     offset: u64,
     geometry: lampas_image::SubresourceGeometry,
@@ -801,7 +801,7 @@ fn upload_region(
         })
 }
 
-fn align(value: u64) -> u64 {
+pub(crate) fn align(value: u64) -> u64 {
     value.div_ceil(ALIGNMENT) * ALIGNMENT
 }
 

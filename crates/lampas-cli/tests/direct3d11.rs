@@ -736,3 +736,33 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
         validate.text
     );
 }
+
+#[test]
+fn direct3d11_replay_validates_content_override_shape() {
+    let dir = TempDir::new("replay-override");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let bad = dir.path().join("bad.raw");
+    std::fs::write(&bad, vec![0u8; 15]).unwrap();
+    let reply = run_command(format!(
+        "replay {quoted_capture} --content 4={}",
+        quoted(&bad)
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(reply.text.contains("expected 16"), "{}", reply.text);
+    let shader = dir.path().join("shader.dxil");
+    std::fs::write(&shader, vec![0u8; 4]).unwrap();
+    let reply = run_command(format!(
+        "replay {quoted_capture} --shader 1={}",
+        quoted(&shader)
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("does not support --shader overrides yet"),
+        "{}",
+        reply.text
+    );
+}
