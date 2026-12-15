@@ -179,6 +179,8 @@ pub enum Error {
     UnsupportedCommand(&'static str),
     #[error("this capture cannot be replayed: {0}")]
     UnsupportedCapture(String),
+    #[error("invalid replay override: {0}")]
+    InvalidOverride(String),
     #[error("buffer {0} has no device address because the capture did not record one")]
     MissingBufferAddress(ObjectId),
     #[error(

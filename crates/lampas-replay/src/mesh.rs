@@ -378,6 +378,7 @@ fn run_pass(
         target: None,
         frame: Some(frame),
         variant: None,
+        overrides: Default::default(),
     };
     crate::replay::execute_instrumented(capture, &options, instrumentation, patch)
 }

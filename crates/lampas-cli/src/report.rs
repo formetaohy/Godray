@@ -3103,6 +3103,9 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
             report.content.total()
         ));
     }
+    for line in &report.overrides {
+        out.push_str(&format!("override {line}\n"));
+    }
     match &report.comparison {
         Some(comparison) => {
             if comparison.differing_bytes > 0 {

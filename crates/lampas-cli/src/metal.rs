@@ -384,10 +384,18 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             validate,
             event,
             image,
+            shader,
+            content,
             frame,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
+            }
+            if !shader.is_empty() || !content.is_empty() {
+                return Err(metal_error(
+                    "Metal replay does not support --shader or --content overrides",
+                ));
             }
             if event.is_some() {
                 return Err(metal_error("Metal replay does not support --event yet"));

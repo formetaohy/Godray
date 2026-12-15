@@ -221,11 +221,19 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             skip_compare,
             event,
             image,
+            shader,
+            content,
             frame,
             ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
+            }
+            if !shader.is_empty() || !content.is_empty() {
+                return Err(Error::Direct3D(FileError::Windows(
+                    "Direct3D 12 replay does not support --shader or --content overrides"
+                        .to_owned(),
+                )));
             }
             if out.is_some() || event.is_some() || image.is_some() {
                 return Err(Error::Direct3D(FileError::Windows(

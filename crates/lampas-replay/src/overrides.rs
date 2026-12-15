@@ -1,0 +1,343 @@
+use std::collections::BTreeMap;
+
+use ash::vk;
+use lampas_core::ObjectId;
+use lampas_frame::Capture;
+use lampas_model::vulkan::{
+    Completeness, Content, ContentLayer, ContentSnapshot, ContentStage, Object,
+};
+
+use crate::error::{Error, check};
+use crate::object::Scene;
+
+#[derive(Clone, Debug, Default)]
+pub struct Overrides {
+    shaders: BTreeMap<ObjectId, Vec<u32>>,
+    contents: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+impl Overrides {
+    pub fn is_empty(&self) -> bool {
+        self.shaders.is_empty() && self.contents.is_empty()
+    }
+
+    pub fn insert_shader(&mut self, id: ObjectId, words: Vec<u32>) -> Result<(), Error> {
+        if self.shaders.contains_key(&id) {
+            return Err(Error::InvalidOverride(format!(
+                "shader {} is replaced more than once",
+                id.raw()
+            )));
+        }
+        if let Err(error) = lampas_shader::rewrite::load_compatible_module(&words) {
+            return Err(Error::InvalidOverride(format!(
+                "shader {} replacement is not valid SPIR-V: {error}",
+                id.raw()
+            )));
+        }
+        self.shaders.insert(id, words);
+        Ok(())
+    }
+
+    pub fn insert_content(&mut self, id: ObjectId, bytes: Vec<u8>) -> Result<(), Error> {
+        if self.contents.contains_key(&id) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} content is replaced more than once",
+                id.raw()
+            )));
+        }
+        self.contents.insert(id, bytes);
+        Ok(())
+    }
+
+    pub fn shaders(&self) -> impl Iterator<Item = (ObjectId, &[u32])> {
+        self.shaders
+            .iter()
+            .map(|(id, words)| (*id, words.as_slice()))
+    }
+
+    pub fn contents(&self) -> impl Iterator<Item = (ObjectId, &[u8])> {
+        self.contents
+            .iter()
+            .map(|(id, bytes)| (*id, bytes.as_slice()))
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        self.shaders
+            .iter()
+            .map(|(id, words)| format!("shader {} words={}", id.raw(), words.len()))
+            .chain(
+                self.contents
+                    .iter()
+                    .map(|(id, bytes)| format!("content {} bytes={}", id.raw(), bytes.len())),
+            )
+            .collect()
+    }
+}
+
+pub(crate) fn apply_scene(
+    scene: &mut Scene,
+    federation: &crate::federation::Federation,
+    capture: &Capture,
+    frame: u32,
+    overrides: &Overrides,
+) -> Result<(), Error> {
+    for (id, words) in overrides.shaders() {
+        let entry = capture
+            .objects
+            .get(id)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        if !matches!(entry.object, Object::Shader(_)) {
+            return Err(Error::InvalidOverride(format!(
+                "object {} is not a shader module",
+                id.raw()
+            )));
+        }
+        let context = federation.object_realm(capture, id)?;
+        if let Some(handle) = scene.shaders.remove(&id) {
+            unsafe { context.device.destroy_shader_module(handle, None) };
+        }
+        let info = vk::ShaderModuleCreateInfo::default().code(words);
+        let handle = check("vkCreateShaderModule", unsafe {
+            context.device.create_shader_module(&info, None)
+        })?;
+        scene.shaders.insert(id, handle);
+    }
+    for (id, bytes) in overrides.contents() {
+        let entry = capture
+            .objects
+            .get(id)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        let base = capture
+            .resource_content(frame, id)
+            .and_then(|content| content.at(ContentStage::Start));
+        let snapshot = override_content(id, &entry.object, base, bytes.to_vec())?;
+        scene.start_contents.insert(id, snapshot);
+    }
+    Ok(())
+}
+
+fn override_content(
+    id: ObjectId,
+    resource: &Object,
+    base: Option<&ContentSnapshot>,
+    bytes: Vec<u8>,
+) -> Result<ContentSnapshot, Error> {
+    let layouts = base
+        .map(|snapshot| snapshot.layouts.clone())
+        .unwrap_or_default();
+    let content = match resource {
+        Object::Buffer(buffer) => {
+            if bytes.len() as u64 != buffer.size {
+                return Err(Error::InvalidOverride(format!(
+                    "buffer {} replacement carries {} bytes, but the buffer holds {} bytes",
+                    id.raw(),
+                    bytes.len(),
+                    buffer.size
+                )));
+            }
+            Content::Buffer {
+                buffer: id,
+                data: bytes,
+            }
+        }
+        Object::Image(_) => {
+            let Some(base) = base else {
+                return Err(Error::InvalidOverride(format!(
+                    "image {} has no captured content shape to replace",
+                    id.raw()
+                )));
+            };
+            let Content::Image {
+                image,
+                format,
+                extent,
+                source_samples,
+                samples,
+                layers,
+            } = &base.content
+            else {
+                return Err(Error::InvalidOverride(format!(
+                    "image {} captured content is not image data",
+                    id.raw()
+                )));
+            };
+            let expected: usize = layers.iter().map(|layer| layer.data.len()).sum();
+            if bytes.len() != expected {
+                return Err(Error::InvalidOverride(format!(
+                    "image {} replacement carries {} bytes, but the captured image content holds {expected} bytes",
+                    id.raw(),
+                    bytes.len()
+                )));
+            }
+            let mut cursor = 0usize;
+            let mut replaced = Vec::with_capacity(layers.len());
+            for layer in layers {
+                let end = cursor + layer.data.len();
+                replaced.push(ContentLayer {
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    sample: layer.sample,
+                    aspect: layer.aspect,
+                    row_pitch: layer.row_pitch,
+                    data: bytes[cursor..end].to_vec(),
+                });
+                cursor = end;
+            }
+            Content::Image {
+                image: *image,
+                format: *format,
+                extent: *extent,
+                source_samples: *source_samples,
+                samples: *samples,
+                layers: replaced,
+            }
+        }
+        _ => {
+            return Err(Error::InvalidOverride(format!(
+                "object {} is not a buffer or image",
+                id.raw()
+            )));
+        }
+    };
+    Ok(ContentSnapshot {
+        stage: ContentStage::Start,
+        layouts,
+        content,
+        completeness: Completeness::complete(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_model::vulkan::{Buffer, MemoryBinding};
+
+    fn buffer(size: u64) -> Object {
+        Object::Buffer(Buffer {
+            size,
+            usage: 0,
+            usage_flags2: false,
+            flags: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            external_handle_types: 0,
+            memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn overrides_validate_and_summarize_replacements() {
+        let mut overrides = Overrides::default();
+        assert!(overrides.is_empty());
+        let id = ObjectId::from_raw(5);
+        let header = vec![0x0723_0203, 0x0001_0000, 0, 4, 0];
+        overrides.insert_shader(id, header.clone()).unwrap();
+        assert!(matches!(
+            overrides.insert_shader(id, header),
+            Err(Error::InvalidOverride(_))
+        ));
+        assert!(matches!(
+            overrides.insert_shader(ObjectId::from_raw(6), vec![]),
+            Err(Error::InvalidOverride(_))
+        ));
+        overrides
+            .insert_content(ObjectId::from_raw(7), vec![1, 2, 3, 4])
+            .unwrap();
+        assert!(matches!(
+            overrides.insert_content(ObjectId::from_raw(7), vec![1]),
+            Err(Error::InvalidOverride(_))
+        ));
+        assert_eq!(
+            overrides.summary(),
+            vec!["shader 5 words=5", "content 7 bytes=4"]
+        );
+    }
+
+    #[test]
+    fn content_override_checks_shape_and_replaces_buffer_bytes() {
+        let id = ObjectId::from_raw(8);
+        let snapshot = override_content(id, &buffer(4), None, vec![9, 8, 7, 6]).unwrap();
+        assert_eq!(snapshot.stage, ContentStage::Start);
+        assert!(snapshot.is_complete());
+        assert!(matches!(
+            snapshot.content,
+            Content::Buffer { buffer, data } if buffer == id && data == vec![9, 8, 7, 6]
+        ));
+        let error = override_content(id, &buffer(4), None, vec![1, 2]).unwrap_err();
+        assert!(error.to_string().contains("carries 2 bytes"));
+        let error = override_content(
+            id,
+            &Object::Semaphore(lampas_model::vulkan::Semaphore {
+                timeline: false,
+                initial_value: 0,
+            }),
+            None,
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not a buffer or image"));
+    }
+
+    #[test]
+    fn content_override_distributes_image_layers_and_checks_total_size() {
+        let id = ObjectId::from_raw(9);
+        let layer = |mip_level: u32, array_layer: u32, data: Vec<u8>| ContentLayer {
+            mip_level,
+            array_layer,
+            sample: 0,
+            aspect: lampas_image::ImageAspect::Color,
+            row_pitch: 8,
+            data,
+        };
+        let snapshot = ContentSnapshot {
+            stage: ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Image {
+                image: id,
+                format: lampas_image::PixelFormat::R8G8B8A8Unorm,
+                extent: [2, 2, 1],
+                source_samples: 1,
+                samples: lampas_model::vulkan::ContentSamples::Single,
+                layers: vec![layer(0, 0, vec![1; 16]), layer(1, 0, vec![2; 4])],
+            },
+            completeness: Completeness::complete(),
+        };
+        let image = Object::Image(lampas_model::vulkan::Image {
+            extent: [2, 2, 1],
+            format: 37,
+            external_format: None,
+            external_properties: None,
+            migration_format: None,
+            mip_levels: 2,
+            array_layers: 1,
+            samples: 1,
+            usage: 0,
+            flags: 0,
+            tiling: 0,
+            image_type: 1,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            downsample_factors: None,
+            optical_flow_usage: None,
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
+        });
+        let replacement: Vec<u8> = (0..20).collect();
+        let result = override_content(id, &image, Some(&snapshot), replacement).unwrap();
+        let Content::Image { layers, .. } = result.content else {
+            panic!("expected image content");
+        };
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].row_pitch, 8);
+        assert_eq!(layers[0].data, (0..16).collect::<Vec<u8>>());
+        assert_eq!(layers[1].mip_level, 1);
+        assert_eq!(layers[1].data, (16..20).collect::<Vec<u8>>());
+        let error = override_content(id, &image, Some(&snapshot), vec![0; 19]).unwrap_err();
+        assert!(error.to_string().contains("holds 20 bytes"));
+    }
+}

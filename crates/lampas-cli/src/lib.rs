@@ -182,8 +182,13 @@ enum ContentStageArg {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ShaderTraceArg {
     Vertex,
+    TessellationControl,
+    TessellationEvaluation,
+    Geometry,
     Fragment,
     Compute,
+    Task,
+    Mesh,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -469,6 +474,18 @@ enum Command {
         image: Option<u32>,
         #[arg(
             long,
+            value_name = "ID=FILE",
+            help = "Replace a captured SPIR-V shader module with a SPIR-V file; may be repeated"
+        )]
+        shader: Vec<String>,
+        #[arg(
+            long,
+            value_name = "ID=FILE",
+            help = "Replace a captured buffer or image start content with a raw file of the same size; may be repeated"
+        )]
+        content: Vec<String>,
+        #[arg(
+            long,
             help = "Frame index to replay; defaults to the last captured frame"
         )]
         frame: Option<u32>,
@@ -567,9 +584,23 @@ enum Command {
             long,
             num_args = 3,
             value_names = ["X", "Y", "Z"],
-            help = "Compute invocation global id"
+            help = "Compute, mesh or task invocation global id"
         )]
         invocation: Option<Vec<u32>>,
+        #[arg(long, help = "Geometry primitive or tessellation patch index to trace")]
+        primitive: Option<u32>,
+        #[arg(
+            long,
+            help = "Geometry or tessellation control invocation index to trace; defaults to 0"
+        )]
+        invocation_index: Option<u32>,
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["U", "V", "W"],
+            help = "Tessellation evaluation vertex coordinates to trace"
+        )]
+        tess_coord: Option<Vec<f32>>,
         #[arg(
             long,
             default_value_t = 4096,
@@ -944,8 +975,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             validate,
             event,
             image,
+            shader,
+            content,
             frame: frame_index,
         } => {
+            let overrides = parse_overrides(&shader, &content)?;
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame_index)?;
             let frame = session.frame(&capture, index)?;
@@ -995,6 +1029,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 target: Some(readback),
                 frame: Some(index),
                 variant: None,
+                overrides,
             };
             let federation =
                 std::thread::scope(|scope| -> Result<lampas_replay::Federation, Error> {
@@ -1111,6 +1146,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     target: None,
                     frame: Some(index),
                     variant: None,
+                    overrides: Default::default(),
                 },
             )?;
             let mut out = report::profile(&profile);
@@ -1185,6 +1221,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         target: None,
                         frame: Some(index),
                         variant: None,
+                        overrides: Default::default(),
                     },
                     &ranges,
                 )?;
@@ -1296,6 +1333,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             vertex,
             instance,
             invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
             records,
             validate,
             frame,
@@ -1306,6 +1346,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 vertex,
                 instance,
                 invocation.as_deref(),
+                primitive,
+                invocation_index,
+                tess_coord.as_deref(),
             )?;
             if records == 0 || records > lampas_shader::trace::MAX_CAPACITY {
                 return Err(Error::ShaderTraceRecords {
@@ -1486,31 +1529,124 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     Ok(output)
 }
 
+fn parse_override_spec(
+    option: &'static str,
+    spec: &str,
+) -> Result<(lampas_core::ObjectId, std::path::PathBuf), Error> {
+    let (id, path) = spec.split_once('=').ok_or_else(|| {
+        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+            "{option} expects ID=FILE, got {spec:?}"
+        )))
+    })?;
+    let id = id.parse::<u32>().map_err(|_| {
+        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+            "{option} object id {id:?} is not a number"
+        )))
+    })?;
+    if path.is_empty() {
+        return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
+            format!("{option} override for object {id} has no file path"),
+        )));
+    }
+    Ok((
+        lampas_core::ObjectId::from_raw(id),
+        std::path::PathBuf::from(path),
+    ))
+}
+
+fn parse_overrides(
+    shaders: &[String],
+    contents: &[String],
+) -> Result<lampas_replay::Overrides, Error> {
+    let mut overrides = lampas_replay::Overrides::default();
+    for spec in shaders {
+        let (id, path) = parse_override_spec("--shader", spec)?;
+        let bytes = std::fs::read(&path)?;
+        let length = u32::try_from(bytes.len()).map_err(|_| {
+            Error::Replay(lampas_replay::Error::InvalidOverride(format!(
+                "--shader {} file {} is too large",
+                id.raw(),
+                path.display()
+            )))
+        })?;
+        if bytes.len() % 4 != 0 {
+            return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
+                format!(
+                    "--shader {} file {} carries {length} bytes, which is not a multiple of 4",
+                    id.raw(),
+                    path.display()
+                ),
+            )));
+        }
+        let words = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        overrides.insert_shader(id, words)?;
+    }
+    for spec in contents {
+        let (id, path) = parse_override_spec("--content", spec)?;
+        let bytes = std::fs::read(&path)?;
+        overrides.insert_content(id, bytes)?;
+    }
+    Ok(overrides)
+}
+
 fn trace_invocation(
     stage: ShaderTraceArg,
     pixel: Option<&[u32]>,
     vertex: Option<u32>,
     instance: u32,
     invocation: Option<&[u32]>,
+    primitive: Option<u32>,
+    invocation_index: Option<u32>,
+    tess_coord: Option<&[f32]>,
 ) -> Result<lampas_shader::trace::Invocation, Error> {
+    use lampas_shader::trace::Invocation;
+    let reject = |unexpected: bool, message: &'static str| -> Result<(), Error> {
+        if unexpected {
+            Err(Error::ShaderTraceSelection(message))
+        } else {
+            Ok(())
+        }
+    };
+    let point = |invocation: Option<&[u32]>| -> Result<[u32; 3], Error> {
+        let invocation = invocation.ok_or(Error::ShaderTraceSelection(
+            "this stage requires --invocation X Y Z",
+        ))?;
+        let [x, y, z] = invocation else {
+            return Err(Error::ShaderTraceSelection(
+                "this stage requires three invocation coordinates",
+            ));
+        };
+        Ok([*x, *y, *z])
+    };
     match stage {
         ShaderTraceArg::Vertex => {
-            if pixel.is_some() || invocation.is_some() {
-                return Err(Error::ShaderTraceSelection(
-                    "vertex tracing selects its invocation with --vertex and --instance",
-                ));
-            }
+            reject(
+                pixel.is_some()
+                    || invocation.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "vertex tracing selects its invocation with --vertex and --instance",
+            )?;
             let vertex = vertex.ok_or(Error::ShaderTraceSelection(
                 "vertex tracing requires --vertex",
             ))?;
-            Ok(lampas_shader::trace::Invocation::Vertex { vertex, instance })
+            Ok(Invocation::Vertex { vertex, instance })
         }
         ShaderTraceArg::Fragment => {
-            if vertex.is_some() || invocation.is_some() {
-                return Err(Error::ShaderTraceSelection(
-                    "fragment tracing selects its invocation with --pixel",
-                ));
-            }
+            reject(
+                vertex.is_some()
+                    || invocation.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "fragment tracing selects its invocation with --pixel",
+            )?;
             let pixel = pixel.ok_or(Error::ShaderTraceSelection(
                 "fragment tracing requires --pixel X Y",
             ))?;
@@ -1519,26 +1655,92 @@ fn trace_invocation(
                     "fragment tracing requires two pixel coordinates",
                 ));
             };
-            Ok(lampas_shader::trace::Invocation::Fragment { x: *x, y: *y })
+            Ok(Invocation::Fragment { x: *x, y: *y })
         }
         ShaderTraceArg::Compute => {
-            if pixel.is_some() || vertex.is_some() {
-                return Err(Error::ShaderTraceSelection(
-                    "compute tracing selects its invocation with --invocation X Y Z",
-                ));
-            }
-            let invocation = invocation.ok_or(Error::ShaderTraceSelection(
-                "compute tracing requires --invocation X Y Z",
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "compute tracing selects its invocation with --invocation X Y Z",
+            )?;
+            let [x, y, z] = point(invocation)?;
+            Ok(Invocation::Compute { x, y, z })
+        }
+        ShaderTraceArg::Task => {
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "task tracing selects its invocation with --invocation X Y Z",
+            )?;
+            let [x, y, z] = point(invocation)?;
+            Ok(Invocation::Task { x, y, z })
+        }
+        ShaderTraceArg::Mesh => {
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "mesh tracing selects its invocation with --invocation X Y Z",
+            )?;
+            let [x, y, z] = point(invocation)?;
+            Ok(Invocation::Mesh { x, y, z })
+        }
+        ShaderTraceArg::Geometry => {
+            reject(
+                pixel.is_some() || vertex.is_some() || invocation.is_some() || tess_coord.is_some(),
+                "geometry tracing selects its invocation with --primitive and --invocation-index",
+            )?;
+            let primitive = primitive.ok_or(Error::ShaderTraceSelection(
+                "geometry tracing requires --primitive",
             ))?;
-            let [x, y, z] = invocation else {
+            Ok(Invocation::Geometry {
+                primitive,
+                invocation: invocation_index.unwrap_or(0),
+            })
+        }
+        ShaderTraceArg::TessellationControl => {
+            reject(
+                pixel.is_some() || vertex.is_some() || invocation.is_some() || tess_coord.is_some(),
+                "tessellation control tracing selects its invocation with --primitive and --invocation-index",
+            )?;
+            let patch = primitive.ok_or(Error::ShaderTraceSelection(
+                "tessellation control tracing requires --primitive",
+            ))?;
+            Ok(Invocation::TessellationControl {
+                patch,
+                vertex: invocation_index.unwrap_or(0),
+            })
+        }
+        ShaderTraceArg::TessellationEvaluation => {
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || invocation.is_some()
+                    || invocation_index.is_some(),
+                "tessellation evaluation tracing selects its invocation with --primitive and --tess-coord U V W",
+            )?;
+            let patch = primitive.ok_or(Error::ShaderTraceSelection(
+                "tessellation evaluation tracing requires --primitive",
+            ))?;
+            let coord = tess_coord.ok_or(Error::ShaderTraceSelection(
+                "tessellation evaluation tracing requires --tess-coord U V W",
+            ))?;
+            let [u, v, w] = coord else {
                 return Err(Error::ShaderTraceSelection(
-                    "compute tracing requires three invocation coordinates",
+                    "tessellation evaluation tracing requires three tessellation coordinates",
                 ));
             };
-            Ok(lampas_shader::trace::Invocation::Compute {
-                x: *x,
-                y: *y,
-                z: *z,
+            Ok(Invocation::TessellationEvaluation {
+                patch,
+                coord: [*u, *v, *w],
             })
         }
     }
@@ -1711,4 +1913,69 @@ fn mesh_indirect_patch(
         return Ok(None);
     }
     Ok(Some(lampas_replay::mesh::MeshPatch { writes }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "lampas-cli-override-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn parse_overrides_reads_shader_words_and_content_bytes() {
+        let directory = temp_dir("ok");
+        let shader = directory.join("shader.spv");
+        let content = directory.join("content.raw");
+        let header: Vec<u32> = vec![0x0723_0203, 0x0001_0000, 0, 4, 0];
+        let mut shader_bytes = Vec::new();
+        for word in &header {
+            shader_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        std::fs::write(&shader, &shader_bytes).unwrap();
+        std::fs::write(&content, [1u8, 2, 3, 4]).unwrap();
+        let overrides = parse_overrides(
+            &[format!("15={}", shader.display())],
+            &[format!("7={}", content.display())],
+        )
+        .unwrap();
+        assert_eq!(
+            overrides.summary(),
+            vec!["shader 15 words=5", "content 7 bytes=4"]
+        );
+        assert_eq!(overrides.shaders().next().unwrap().0.raw(), 15);
+        assert_eq!(overrides.contents().next().unwrap().1, &[1, 2, 3, 4]);
+
+        std::fs::write(&shader, [0u8; 5]).unwrap();
+        let error = parse_overrides(&[format!("15={}", shader.display())], &[]).unwrap_err();
+        assert!(error.to_string().contains("not a multiple of 4"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parse_overrides_rejects_malformed_and_duplicate_specifications() {
+        let directory = temp_dir("bad");
+        let content = directory.join("content.raw");
+        std::fs::write(&content, [9u8; 2]).unwrap();
+        let error = parse_overrides(&["15".to_owned()], &[]).unwrap_err();
+        assert!(error.to_string().contains("expects ID=FILE"));
+        let error = parse_overrides(&["x=file".to_owned()], &[]).unwrap_err();
+        assert!(error.to_string().contains("is not a number"));
+        let error = parse_overrides(&[], &["7=".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("has no file path"));
+        let spec = format!("7={}", content.display());
+        let error = parse_overrides(&[], &[spec.clone(), spec]).unwrap_err();
+        assert!(error.to_string().contains("more than once"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

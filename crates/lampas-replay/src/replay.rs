@@ -40,6 +40,7 @@ pub struct Options {
     pub target: Option<ObjectId>,
     pub frame: Option<u32>,
     pub variant: Option<Variant>,
+    pub overrides: crate::overrides::Overrides,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +67,7 @@ impl Default for Options {
             target: None,
             frame: None,
             variant: None,
+            overrides: crate::overrides::Overrides::default(),
         }
     }
 }
@@ -192,6 +194,7 @@ pub struct Report {
     pub boundary: Option<u32>,
     pub validation: Option<ValidationReport>,
     pub profile: Option<Profile>,
+    pub overrides: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -256,7 +259,14 @@ fn finish_replay(
         .target
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
     let readback = replayer.readback(capture, frame, target)?;
-    let mut comparison = match options.compare && replayer.remaining.is_none() {
+    let overrides_active = !options.overrides.is_empty();
+    if overrides_active && options.compare {
+        replayer.warnings.push(
+            "content comparison skipped because replay overrides replace captured data".to_owned(),
+        );
+    }
+    let mut comparison = match options.compare && !overrides_active && replayer.remaining.is_none()
+    {
         true => Some(replayer.verify_resources(capture, frame, &model, &unordered)?),
         false => None,
     };
@@ -323,6 +333,7 @@ fn finish_replay(
         boundary: options.boundary.map(|boundary| boundary.event),
         validation,
         profile,
+        overrides: options.overrides.summary(),
     };
     Ok(report)
 }
@@ -614,6 +625,7 @@ fn execute_core_with(
         start.stage = lampas_model::vulkan::ContentStage::Start;
         scene.start_contents.insert(entry.id, start);
     }
+    crate::overrides::apply_scene(&mut scene, &federation, capture, frame, &options.overrides)?;
     let pipeline_inputs = crate::pipeline::PipelineInputs::collect(&scene, capture)?;
     let mut compiling: Vec<(
         usize,

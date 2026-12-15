@@ -20,41 +20,79 @@ const SENTINEL: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceStage {
     Vertex,
+    TessellationControl,
+    TessellationEvaluation,
+    Geometry,
     Fragment,
     Compute,
+    Task,
+    Mesh,
 }
 
 impl TraceStage {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Vertex => "vertex",
+            Self::TessellationControl => "tessellation-control",
+            Self::TessellationEvaluation => "tessellation-evaluation",
+            Self::Geometry => "geometry",
             Self::Fragment => "fragment",
             Self::Compute => "compute",
+            Self::Task => "task",
+            Self::Mesh => "mesh",
         }
     }
 
-    const fn execution_model(self) -> ExecutionModel {
+    pub const fn shader_stage(self) -> crate::reflect::ShaderStage {
         match self {
-            Self::Vertex => ExecutionModel::Vertex,
-            Self::Fragment => ExecutionModel::Fragment,
-            Self::Compute => ExecutionModel::GLCompute,
+            Self::Vertex => crate::reflect::ShaderStage::Vertex,
+            Self::TessellationControl => crate::reflect::ShaderStage::TessellationControl,
+            Self::TessellationEvaluation => crate::reflect::ShaderStage::TessellationEvaluation,
+            Self::Geometry => crate::reflect::ShaderStage::Geometry,
+            Self::Fragment => crate::reflect::ShaderStage::Fragment,
+            Self::Compute => crate::reflect::ShaderStage::Compute,
+            Self::Task => crate::reflect::ShaderStage::Task,
+            Self::Mesh => crate::reflect::ShaderStage::Mesh,
+        }
+    }
+
+    const fn execution_models(self) -> &'static [ExecutionModel] {
+        match self {
+            Self::Vertex => &[ExecutionModel::Vertex],
+            Self::TessellationControl => &[ExecutionModel::TessellationControl],
+            Self::TessellationEvaluation => &[ExecutionModel::TessellationEvaluation],
+            Self::Geometry => &[ExecutionModel::Geometry],
+            Self::Fragment => &[ExecutionModel::Fragment],
+            Self::Compute => &[ExecutionModel::GLCompute],
+            Self::Task => &[ExecutionModel::TaskNV, ExecutionModel::TaskEXT],
+            Self::Mesh => &[ExecutionModel::MeshNV, ExecutionModel::MeshEXT],
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Invocation {
     Vertex { vertex: u32, instance: u32 },
+    TessellationControl { patch: u32, vertex: u32 },
+    TessellationEvaluation { patch: u32, coord: [f32; 3] },
+    Geometry { primitive: u32, invocation: u32 },
     Fragment { x: u32, y: u32 },
     Compute { x: u32, y: u32, z: u32 },
+    Task { x: u32, y: u32, z: u32 },
+    Mesh { x: u32, y: u32, z: u32 },
 }
 
 impl Invocation {
     pub const fn stage(self) -> TraceStage {
         match self {
             Self::Vertex { .. } => TraceStage::Vertex,
+            Self::TessellationControl { .. } => TraceStage::TessellationControl,
+            Self::TessellationEvaluation { .. } => TraceStage::TessellationEvaluation,
+            Self::Geometry { .. } => TraceStage::Geometry,
             Self::Fragment { .. } => TraceStage::Fragment,
             Self::Compute { .. } => TraceStage::Compute,
+            Self::Task { .. } => TraceStage::Task,
+            Self::Mesh { .. } => TraceStage::Mesh,
         }
     }
 
@@ -63,8 +101,23 @@ impl Invocation {
             Self::Vertex { vertex, instance } => {
                 format!("vertex {vertex} instance {instance}")
             }
+            Self::TessellationControl { patch, vertex } => {
+                format!("patch {patch} vertex {vertex}")
+            }
+            Self::TessellationEvaluation { patch, coord } => {
+                format!(
+                    "patch {patch} tess {}, {}, {}",
+                    coord[0], coord[1], coord[2]
+                )
+            }
+            Self::Geometry {
+                primitive,
+                invocation,
+            } => format!("primitive {primitive} invocation {invocation}"),
             Self::Fragment { x, y } => format!("pixel {x},{y}"),
-            Self::Compute { x, y, z } => format!("global {x},{y},{z}"),
+            Self::Compute { x, y, z } | Self::Task { x, y, z } | Self::Mesh { x, y, z } => {
+                format!("global {x},{y},{z}")
+            }
         }
     }
 }
@@ -286,7 +339,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
 }
 
 fn find_entry(edit: &EditModule, stage: TraceStage) -> Result<Word> {
-    let model = stage.execution_model();
+    let models = stage.execution_models();
     edit.module
         .entry_points
         .iter()
@@ -295,7 +348,7 @@ fn find_entry(edit: &EditModule, stage: TraceStage) -> Result<Word> {
                 Operand::ExecutionModel(entry_model),
                 Operand::IdRef(function),
                 ..,
-            ] if *entry_model == model => Some(*function),
+            ] if models.contains(entry_model) => Some(*function),
             _ => None,
         })
         .ok_or(Error::NoStageEntry {
@@ -541,6 +594,144 @@ fn entry_label(edit: &EditModule, entry: Word) -> Result<Word> {
         .ok_or(Error::TraceEntry { function: entry })
 }
 
+fn load_input(
+    edit: &mut EditModule,
+    out: &mut Vec<Instruction>,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    entry: Word,
+    built_in: BuiltIn,
+) -> Result<(Word, Word)> {
+    let (variable, type_id) = acquire_input(edit, types, decorations, entry, built_in)?;
+    let value = emit(
+        edit,
+        out,
+        Op::Load,
+        Some(type_id),
+        vec![Operand::IdRef(variable)],
+    );
+    Ok((value, type_id))
+}
+
+fn as_u32(
+    edit: &mut EditModule,
+    out: &mut Vec<Instruction>,
+    types: &TypeIndex,
+    value: Word,
+    type_id: Word,
+) -> Word {
+    if matches!(
+        types.node(type_id),
+        Some(TypeNode::Int {
+            width: 32,
+            signed: true
+        })
+    ) {
+        let uint = edit.type_int(32, false);
+        emit(
+            edit,
+            out,
+            Op::Bitcast,
+            Some(uint),
+            vec![Operand::IdRef(value)],
+        )
+    } else {
+        value
+    }
+}
+
+fn compare_u32(
+    edit: &mut EditModule,
+    out: &mut Vec<Instruction>,
+    types: &TypeIndex,
+    boolean: Word,
+    value: Word,
+    type_id: Word,
+    target: u32,
+) -> Word {
+    let value = as_u32(edit, out, types, value, type_id);
+    let constant = edit.constant_u32(target);
+    emit(
+        edit,
+        out,
+        Op::IEqual,
+        Some(boolean),
+        vec![Operand::IdRef(value), Operand::IdRef(constant)],
+    )
+}
+
+fn compare_input_u32(
+    edit: &mut EditModule,
+    out: &mut Vec<Instruction>,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    entry: Word,
+    boolean: Word,
+    built_in: BuiltIn,
+    target: u32,
+) -> Result<Word> {
+    let (value, type_id) = load_input(edit, out, types, decorations, entry, built_in)?;
+    Ok(compare_u32(
+        edit, out, types, boolean, value, type_id, target,
+    ))
+}
+
+fn compare_point(
+    edit: &mut EditModule,
+    out: &mut Vec<Instruction>,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    entry: Word,
+    boolean: Word,
+    points: [u32; 3],
+) -> Result<Word> {
+    let (value, type_id) = load_input(
+        edit,
+        out,
+        types,
+        decorations,
+        entry,
+        BuiltIn::GlobalInvocationId,
+    )?;
+    let component_type = match types.node(type_id) {
+        Some(TypeNode::Vector { component, .. }) => *component,
+        _ => edit.type_int(32, false),
+    };
+    let mut combined: Option<Word> = None;
+    for (component, target) in points.into_iter().enumerate() {
+        let component_value = emit(
+            edit,
+            out,
+            Op::CompositeExtract,
+            Some(component_type),
+            vec![
+                Operand::IdRef(value),
+                Operand::LiteralBit32(component as u32),
+            ],
+        );
+        let matches = compare_u32(
+            edit,
+            out,
+            types,
+            boolean,
+            component_value,
+            component_type,
+            target,
+        );
+        combined = Some(match combined {
+            None => matches,
+            Some(previous) => emit(
+                edit,
+                out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![Operand::IdRef(previous), Operand::IdRef(matches)],
+            ),
+        });
+    }
+    Ok(combined.expect("invocation point compares three components"))
+}
+
 fn build_guard(
     edit: &mut EditModule,
     types: &TypeIndex,
@@ -553,52 +744,169 @@ fn build_guard(
     let boolean = edit.type_bool();
     let condition = match invocation {
         Invocation::Vertex { vertex, instance } => {
-            let (vertex_var, vertex_type) =
-                acquire_input(edit, types, decorations, entry, BuiltIn::VertexIndex)?;
-            let (instance_var, instance_type) =
-                acquire_input(edit, types, decorations, entry, BuiltIn::InstanceIndex)?;
-            let vertex_value = emit(
+            let vertex_match = compare_input_u32(
                 edit,
                 &mut out,
-                Op::Load,
-                Some(vertex_type),
-                vec![Operand::IdRef(vertex_var)],
-            );
-            let instance_value = emit(
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::VertexIndex,
+                vertex,
+            )?;
+            let instance_match = compare_input_u32(
                 edit,
                 &mut out,
-                Op::Load,
-                Some(instance_type),
-                vec![Operand::IdRef(instance_var)],
-            );
-            let vertex_constant = edit.constant_u32(vertex);
-            let instance_constant = edit.constant_u32(instance);
-            let vertex_match = emit(
-                edit,
-                &mut out,
-                Op::IEqual,
-                Some(boolean),
-                vec![
-                    Operand::IdRef(vertex_value),
-                    Operand::IdRef(vertex_constant),
-                ],
-            );
-            let instance_match = emit(
-                edit,
-                &mut out,
-                Op::IEqual,
-                Some(boolean),
-                vec![
-                    Operand::IdRef(instance_value),
-                    Operand::IdRef(instance_constant),
-                ],
-            );
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::InstanceIndex,
+                instance,
+            )?;
             emit(
                 edit,
                 &mut out,
                 Op::LogicalAnd,
                 Some(boolean),
                 vec![Operand::IdRef(vertex_match), Operand::IdRef(instance_match)],
+            )
+        }
+        Invocation::TessellationControl { patch, vertex } => {
+            let patch_match = compare_input_u32(
+                edit,
+                &mut out,
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::PrimitiveId,
+                patch,
+            )?;
+            let vertex_match = compare_input_u32(
+                edit,
+                &mut out,
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::InvocationId,
+                vertex,
+            )?;
+            emit(
+                edit,
+                &mut out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![Operand::IdRef(patch_match), Operand::IdRef(vertex_match)],
+            )
+        }
+        Invocation::TessellationEvaluation { patch, coord } => {
+            let patch_match = compare_input_u32(
+                edit,
+                &mut out,
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::PrimitiveId,
+                patch,
+            )?;
+            let (coord_value, _) = load_input(
+                edit,
+                &mut out,
+                types,
+                decorations,
+                entry,
+                BuiltIn::TessCoord,
+            )?;
+            let component_type = edit.type_float(32);
+            let epsilon = edit.constant_f32(1e-6);
+            let negative_epsilon = edit.constant_f32(-1e-6);
+            let mut combined = patch_match;
+            for (component, target) in coord.into_iter().enumerate() {
+                let value = emit(
+                    edit,
+                    &mut out,
+                    Op::CompositeExtract,
+                    Some(component_type),
+                    vec![
+                        Operand::IdRef(coord_value),
+                        Operand::LiteralBit32(component as u32),
+                    ],
+                );
+                let expected = edit.constant_f32(target);
+                let difference = emit(
+                    edit,
+                    &mut out,
+                    Op::FSub,
+                    Some(component_type),
+                    vec![Operand::IdRef(value), Operand::IdRef(expected)],
+                );
+                let upper = emit(
+                    edit,
+                    &mut out,
+                    Op::FOrdLessThanEqual,
+                    Some(boolean),
+                    vec![Operand::IdRef(difference), Operand::IdRef(epsilon)],
+                );
+                let lower = emit(
+                    edit,
+                    &mut out,
+                    Op::FOrdGreaterThanEqual,
+                    Some(boolean),
+                    vec![Operand::IdRef(difference), Operand::IdRef(negative_epsilon)],
+                );
+                let matches = emit(
+                    edit,
+                    &mut out,
+                    Op::LogicalAnd,
+                    Some(boolean),
+                    vec![Operand::IdRef(upper), Operand::IdRef(lower)],
+                );
+                combined = emit(
+                    edit,
+                    &mut out,
+                    Op::LogicalAnd,
+                    Some(boolean),
+                    vec![Operand::IdRef(combined), Operand::IdRef(matches)],
+                );
+            }
+            combined
+        }
+        Invocation::Geometry {
+            primitive,
+            invocation,
+        } => {
+            let primitive_match = compare_input_u32(
+                edit,
+                &mut out,
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::PrimitiveId,
+                primitive,
+            )?;
+            let invocation_match = compare_input_u32(
+                edit,
+                &mut out,
+                types,
+                decorations,
+                entry,
+                boolean,
+                BuiltIn::InvocationId,
+                invocation,
+            )?;
+            emit(
+                edit,
+                &mut out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![
+                    Operand::IdRef(primitive_match),
+                    Operand::IdRef(invocation_match),
+                ],
             )
         }
         Invocation::Fragment { x, y } => {
@@ -680,53 +988,17 @@ fn build_guard(
                 vec![Operand::IdRef(x_match), Operand::IdRef(y_match)],
             )
         }
-        Invocation::Compute { x, y, z } => {
-            let (id_var, id_type) =
-                acquire_input(edit, types, decorations, entry, BuiltIn::GlobalInvocationId)?;
-            let value = emit(
-                edit,
-                &mut out,
-                Op::Load,
-                Some(id_type),
-                vec![Operand::IdRef(id_var)],
-            );
-            let uint = edit.type_int(32, false);
-            let mut combined: Option<Word> = None;
-            for (component, target) in [x, y, z].into_iter().enumerate() {
-                let component_value = emit(
-                    edit,
-                    &mut out,
-                    Op::CompositeExtract,
-                    Some(uint),
-                    vec![
-                        Operand::IdRef(value),
-                        Operand::LiteralBit32(component as u32),
-                    ],
-                );
-                let target_constant = edit.constant_u32(target);
-                let matches = emit(
-                    edit,
-                    &mut out,
-                    Op::IEqual,
-                    Some(boolean),
-                    vec![
-                        Operand::IdRef(component_value),
-                        Operand::IdRef(target_constant),
-                    ],
-                );
-                combined = Some(match combined {
-                    None => matches,
-                    Some(previous) => emit(
-                        edit,
-                        &mut out,
-                        Op::LogicalAnd,
-                        Some(boolean),
-                        vec![Operand::IdRef(previous), Operand::IdRef(matches)],
-                    ),
-                });
-            }
-            combined.expect("compute invocation compares three components")
-        }
+        Invocation::Compute { x, y, z }
+        | Invocation::Task { x, y, z }
+        | Invocation::Mesh { x, y, z } => compare_point(
+            edit,
+            &mut out,
+            types,
+            decorations,
+            entry,
+            boolean,
+            [x, y, z],
+        )?,
     };
     let merge_label = edit.fresh_id();
     out.push(inst(
@@ -836,11 +1108,18 @@ fn acquire_input(
             let float = edit.type_float(32);
             edit.type_vector(float, 4)
         }
+        BuiltIn::TessCoord => {
+            let float = edit.type_float(32);
+            edit.type_vector(float, 3)
+        }
         BuiltIn::GlobalInvocationId => {
             let uint = edit.type_int(32, false);
             edit.type_vector(uint, 3)
         }
-        BuiltIn::VertexIndex | BuiltIn::InstanceIndex => edit.type_int(32, false),
+        BuiltIn::VertexIndex
+        | BuiltIn::InstanceIndex
+        | BuiltIn::PrimitiveId
+        | BuiltIn::InvocationId => edit.type_int(32, false),
         _ => unreachable!("trace guard only requests fixed builtins"),
     };
     let pointer = edit.type_pointer(StorageClass::Input, pointee);

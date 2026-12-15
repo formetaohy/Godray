@@ -399,4 +399,23 @@ trace pipeline 16 shader 15 stage fragment invocation pixel 3,4 records 2 capaci
 2 %8 = OpCompositeConstruct %uint => 7,-2
 ";
     assert_eq!(text, expected);
+
+    let trace = lampas_replay::trace::Trace {
+        pipeline: ObjectId::from_raw(16),
+        shader: ObjectId::from_raw(15),
+        stage: lampas_shader::trace::TraceStage::Geometry,
+        invocation: lampas_shader::trace::Invocation::Geometry {
+            primitive: 2,
+            invocation: 1,
+        },
+        points: Vec::new(),
+        records: Vec::new(),
+        capacity: 8,
+        truncated: false,
+    };
+    let text = lampas_cli::report::shader_trace(&trace);
+    assert_eq!(
+        text,
+        "trace pipeline 16 shader 15 stage geometry invocation primitive 2 invocation 1 records 0 capacity 8 truncated 0\n"
+    );
 }

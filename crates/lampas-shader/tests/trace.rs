@@ -423,3 +423,314 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
     let error = decode_records(&points, &bytes, capacity + 1).unwrap_err();
     assert!(matches!(error, Error::TraceBuffer { .. }));
 }
+
+fn stage_module(
+    model: ExecutionModel,
+    capability: Capability,
+    extension: Option<&str>,
+    execution_modes: &[&[u32]],
+) -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[capability as u32]));
+    if let Some(extension) = extension {
+        let name = pack_name(extension);
+        let mut instruction = vec![((name.len() as u32 + 1) << 16) | Op::Extension as u32];
+        instruction.extend_from_slice(&name);
+        words.extend(instruction);
+    }
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![model as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    for mode in execution_modes {
+        words.extend(inst(Op::ExecutionMode, mode));
+    }
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFloat, &[3, 32]));
+    words.extend(inst(Op::TypeFunction, &[4, 2]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 4]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+fn builtins_of(module: &rspirv::dr::Module) -> Vec<BuiltIn> {
+    module
+        .annotations
+        .iter()
+        .filter_map(|instruction| match instruction.operands.as_slice() {
+            [
+                Operand::IdRef(_),
+                Operand::Decoration(Decoration::BuiltIn),
+                Operand::BuiltIn(built_in),
+            ] => Some(*built_in),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_guard(module: &rspirv::dr::Module, expected: &[BuiltIn], extra_op: Option<Op>) {
+    let builtins = builtins_of(module);
+    for built_in in expected {
+        assert_eq!(
+            builtins.iter().filter(|value| *value == built_in).count(),
+            1,
+            "{built_in:?} in {builtins:?}"
+        );
+    }
+    let entry = module
+        .entry_points
+        .iter()
+        .find(|instruction| {
+            matches!(
+                instruction.operands.first(),
+                Some(Operand::ExecutionModel(model)) if *model != ExecutionModel::GLCompute
+            )
+        })
+        .expect("stage entry point");
+    let interface: Vec<u32> = entry
+        .operands
+        .iter()
+        .filter_map(|operand| match operand {
+            Operand::IdRef(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let variables: Vec<u32> = module
+        .annotations
+        .iter()
+        .filter_map(|instruction| match instruction.operands.as_slice() {
+            [
+                Operand::IdRef(variable),
+                Operand::Decoration(Decoration::BuiltIn),
+                Operand::BuiltIn(built_in),
+            ] if expected.contains(built_in) => Some(*variable),
+            _ => None,
+        })
+        .collect();
+    for variable in variables {
+        assert!(interface.contains(&variable), "interface misses {variable}");
+    }
+    let function = module
+        .functions
+        .iter()
+        .find(|function| function.def_id() == Some(1))
+        .unwrap();
+    assert_eq!(function.blocks.len(), 3);
+    let guard = &function.blocks[0];
+    assert!(
+        guard
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::SelectionMerge)
+    );
+    assert!(
+        guard
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::BranchConditional)
+    );
+    if let Some(op) = extra_op {
+        assert!(
+            guard
+                .instructions
+                .iter()
+                .any(|instruction| instruction.class.opcode == op),
+            "guard misses {op:?}"
+        );
+    }
+}
+
+#[test]
+fn instrument_guards_geometry_and_tessellation_stages() {
+    let geometry = stage_module(
+        ExecutionModel::Geometry,
+        Capability::Geometry,
+        None,
+        &[
+            &[1, rspirv::spirv::ExecutionMode::InputPoints as u32],
+            &[1, rspirv::spirv::ExecutionMode::OutputPoints as u32],
+            &[1, rspirv::spirv::ExecutionMode::OutputVertices as u32, 1],
+            &[1, rspirv::spirv::ExecutionMode::Invocations as u32, 1],
+        ],
+    );
+    let instrumented = instrument(
+        &geometry,
+        &TraceConfig {
+            invocation: Invocation::Geometry {
+                primitive: 2,
+                invocation: 1,
+            },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_guard(
+        &load_module(&instrumented.spirv).unwrap(),
+        &[BuiltIn::PrimitiveId, BuiltIn::InvocationId],
+        Some(Op::IEqual),
+    );
+
+    let control = stage_module(
+        ExecutionModel::TessellationControl,
+        Capability::Tessellation,
+        None,
+        &[
+            &[1, rspirv::spirv::ExecutionMode::OutputVertices as u32, 1],
+            &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+        ],
+    );
+    let instrumented = instrument(
+        &control,
+        &TraceConfig {
+            invocation: Invocation::TessellationControl {
+                patch: 3,
+                vertex: 0,
+            },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_guard(
+        &load_module(&instrumented.spirv).unwrap(),
+        &[BuiltIn::PrimitiveId, BuiltIn::InvocationId],
+        Some(Op::IEqual),
+    );
+
+    let evaluation = stage_module(
+        ExecutionModel::TessellationEvaluation,
+        Capability::Tessellation,
+        None,
+        &[
+            &[1, rspirv::spirv::ExecutionMode::Triangles as u32],
+            &[1, rspirv::spirv::ExecutionMode::SpacingEqual as u32],
+            &[1, rspirv::spirv::ExecutionMode::VertexOrderCcw as u32],
+        ],
+    );
+    let instrumented = instrument(
+        &evaluation,
+        &TraceConfig {
+            invocation: Invocation::TessellationEvaluation {
+                patch: 4,
+                coord: [0.25, 0.5, 0.25],
+            },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_guard(
+        &load_module(&instrumented.spirv).unwrap(),
+        &[BuiltIn::PrimitiveId, BuiltIn::TessCoord],
+        Some(Op::FOrdLessThanEqual),
+    );
+
+    let error = instrument(
+        &geometry,
+        &TraceConfig {
+            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::NoStageEntry { stage: "compute" }));
+}
+
+#[test]
+fn instrument_guards_mesh_and_task_stages_and_describes_invocations() {
+    let mesh = stage_module(
+        ExecutionModel::MeshEXT,
+        Capability::MeshShadingEXT,
+        Some("SPV_EXT_mesh_shader"),
+        &[
+            &[1, rspirv::spirv::ExecutionMode::OutputTrianglesEXT as u32],
+            &[1, rspirv::spirv::ExecutionMode::OutputVertices as u32, 1],
+            &[
+                1,
+                rspirv::spirv::ExecutionMode::OutputPrimitivesEXT as u32,
+                1,
+            ],
+            &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+        ],
+    );
+    let instrumented = instrument(
+        &mesh,
+        &TraceConfig {
+            invocation: Invocation::Mesh { x: 1, y: 2, z: 3 },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_guard(
+        &load_module(&instrumented.spirv).unwrap(),
+        &[BuiltIn::GlobalInvocationId],
+        Some(Op::CompositeExtract),
+    );
+
+    let task = stage_module(
+        ExecutionModel::TaskEXT,
+        Capability::MeshShadingEXT,
+        Some("SPV_EXT_mesh_shader"),
+        &[&[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1]],
+    );
+    let instrumented = instrument(
+        &task,
+        &TraceConfig {
+            invocation: Invocation::Task { x: 4, y: 5, z: 6 },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_guard(
+        &load_module(&instrumented.spirv).unwrap(),
+        &[BuiltIn::GlobalInvocationId],
+        Some(Op::LogicalAnd),
+    );
+
+    assert_eq!(
+        Invocation::Geometry {
+            primitive: 2,
+            invocation: 1
+        }
+        .describe(),
+        "primitive 2 invocation 1"
+    );
+    assert_eq!(
+        Invocation::TessellationControl {
+            patch: 3,
+            vertex: 2
+        }
+        .describe(),
+        "patch 3 vertex 2"
+    );
+    assert_eq!(
+        Invocation::TessellationEvaluation {
+            patch: 4,
+            coord: [0.25, 0.5, 0.25]
+        }
+        .describe(),
+        "patch 4 tess 0.25, 0.5, 0.25"
+    );
+    assert_eq!(
+        Invocation::Task { x: 1, y: 2, z: 3 }.describe(),
+        "global 1,2,3"
+    );
+    assert_eq!(Invocation::Mesh { x: 1, y: 2, z: 3 }.stage().name(), "mesh");
+    assert_eq!(
+        Invocation::TessellationEvaluation {
+            patch: 0,
+            coord: [0.0; 3]
+        }
+        .stage()
+        .shader_stage()
+        .vulkan_flag(),
+        0x4
+    );
+}

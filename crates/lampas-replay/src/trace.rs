@@ -55,17 +55,13 @@ pub fn trace(
         .get(pipeline_id)
         .ok_or(Error::MissingObject(pipeline_id.raw()))?;
     let stage = invocation.stage();
-    let flag = match stage {
-        TraceStage::Vertex => 0x1,
-        TraceStage::Fragment => 0x10,
-        TraceStage::Compute => 0x20,
-    };
+    let flag = stage.shader_stage().vulkan_flag();
     let (original_module, code, stage_flag) = match (&object_entry.object, stage) {
-        (Object::GraphicsPipeline(pipeline), TraceStage::Vertex | TraceStage::Fragment) => {
-            let stage = pipeline
+        (Object::GraphicsPipeline(pipeline), stage) if stage != TraceStage::Compute => {
+            let stage_entry = pipeline
                 .stages
                 .iter()
-                .find(|stage| stage.stage == flag)
+                .find(|entry| entry.stage == flag)
                 .ok_or_else(|| {
                     Error::UnsupportedCapture(format!(
                         "pipeline {} has no {} shader stage",
@@ -74,9 +70,9 @@ pub fn trace(
                     ))
                 })?;
             (
-                stage.module,
-                shader_code(capture, stage.module)?,
-                stage.stage,
+                stage_entry.module,
+                shader_code(capture, stage_entry.module)?,
+                stage_entry.stage,
             )
         }
         (Object::ComputePipeline(pipeline), TraceStage::Compute) => {
@@ -162,6 +158,7 @@ pub fn trace(
         target: None,
         frame: Some(frame),
         variant: None,
+        overrides: Default::default(),
     };
     let bytes = crate::replay::execute_traced(capture, &options, &trace_instrumentation)?;
     let (records, truncated) = trace::decode_records(&points, &bytes, capacity)
