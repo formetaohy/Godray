@@ -4822,6 +4822,301 @@ pub unsafe extern "system" fn optical_flow_execute(
     );
 }
 
+const CU_MODULE_TEXTURING_MODE_CREATE_INFO_NVX: i32 = 1_000_029_004;
+
+#[repr(C)]
+struct CuModuleTexturingModeCreateInfoNvx {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    use64bit_texturing: vk::Bool32,
+}
+
+fn c_string(pointer: *const std::ffi::c_char) -> Option<String> {
+    if pointer.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(pointer) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+pub unsafe extern "system" fn create_cuda_module(
+    device: vk::Device,
+    create_info: *const vk::CudaModuleCreateInfoNV<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    module: *mut vk::CudaModuleNV,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_cuda_module, "vkCreateCudaModuleNV") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, module) };
+    if result != vk::Result::SUCCESS || module.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    if !info.p_next.is_null() {
+        state::blocker_now(
+            "vkCreateCudaModuleNV carried pNext structures, which lampas does not model".to_owned(),
+        );
+    }
+    if info.data_size == 0 || info.p_data.is_null() {
+        state::blocker_now(
+            "vkCreateCudaModuleNV created a module without module code, so replay cannot recreate it"
+                .to_owned(),
+        );
+        return result;
+    }
+    let code =
+        unsafe { std::slice::from_raw_parts(info.p_data.cast::<u8>(), info.data_size).to_vec() };
+    state::register_object_shared(
+        device,
+        ObjectKind::CudaModule,
+        handle_of(unsafe { *module }),
+        Object::CudaModule(lampas_model::vulkan::CudaModule { code }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_cuda_module(
+    device: vk::Device,
+    module: vk::CudaModuleNV,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(next.destroy_cuda_module, "vkDestroyCudaModuleNV")
+    else {
+        return;
+    };
+    unsafe { destroy(device, module, allocator) };
+    state::destroy_object_shared(ObjectKind::CudaModule, handle_of(module));
+}
+
+pub unsafe extern "system" fn create_cuda_function(
+    device: vk::Device,
+    create_info: *const vk::CudaFunctionCreateInfoNV<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    function: *mut vk::CudaFunctionNV,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_cuda_function, "vkCreateCudaFunctionNV")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, function) };
+    if result != vk::Result::SUCCESS || function.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    if !info.p_next.is_null() {
+        state::blocker_now(
+            "vkCreateCudaFunctionNV carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    let Some(name) = c_string(info.p_name) else {
+        state::blocker_now(
+            "vkCreateCudaFunctionNV named a function with an invalid entry point string".to_owned(),
+        );
+        return result;
+    };
+    let module = state::object_id_of(ObjectKind::CudaModule, handle_of(info.module));
+    if module.is_none() {
+        state::blocker_now(
+            "vkCreateCudaFunctionNV referenced a module whose creation the capture did not record"
+                .to_owned(),
+        );
+    }
+    state::register_object_shared(
+        device,
+        ObjectKind::CudaFunction,
+        handle_of(unsafe { *function }),
+        Object::CudaFunction(lampas_model::vulkan::CudaFunction { module, name }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_cuda_function(
+    device: vk::Device,
+    function: vk::CudaFunctionNV,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(next.destroy_cuda_function, "vkDestroyCudaFunctionNV")
+    else {
+        return;
+    };
+    unsafe { destroy(device, function, allocator) };
+    state::destroy_object_shared(ObjectKind::CudaFunction, handle_of(function));
+}
+
+pub unsafe extern "system" fn create_cu_module_nvx(
+    device: vk::Device,
+    create_info: *const vk::CuModuleCreateInfoNVX<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    module: *mut vk::CuModuleNVX,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_cu_module_nvx, "vkCreateCuModuleNVX")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, module) };
+    if result != vk::Result::SUCCESS || module.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    let mut use64bit_texturing = None;
+    if !info.p_next.is_null() {
+        let pointer = unsafe {
+            crate::ffi::chain_find::<CuModuleTexturingModeCreateInfoNvx>(
+                info.p_next,
+                CU_MODULE_TEXTURING_MODE_CREATE_INFO_NVX,
+            )
+        };
+        if let Some(pointer) = pointer {
+            let raw = unsafe { &*pointer };
+            if !raw.p_next.is_null() {
+                state::blocker_now(
+                    "vkCreateCuModuleNVX carried pNext structures beyond texturing mode, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            use64bit_texturing = Some(raw.use64bit_texturing != 0);
+        } else {
+            state::blocker_now(
+                "vkCreateCuModuleNVX carried pNext structures, which lampas does not model"
+                    .to_owned(),
+            );
+        }
+    }
+    if info.data_size == 0 || info.p_data.is_null() {
+        state::blocker_now(
+            "vkCreateCuModuleNVX created a module without module code, so replay cannot recreate it"
+                .to_owned(),
+        );
+        return result;
+    }
+    let code =
+        unsafe { std::slice::from_raw_parts(info.p_data.cast::<u8>(), info.data_size).to_vec() };
+    state::register_object_shared(
+        device,
+        ObjectKind::CuModule,
+        handle_of(unsafe { *module }),
+        Object::CuModule(lampas_model::vulkan::CuModule {
+            code,
+            use64bit_texturing,
+        }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_cu_module_nvx(
+    device: vk::Device,
+    module: vk::CuModuleNVX,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(next.destroy_cu_module_nvx, "vkDestroyCuModuleNVX")
+    else {
+        return;
+    };
+    unsafe { destroy(device, module, allocator) };
+    state::destroy_object_shared(ObjectKind::CuModule, handle_of(module));
+}
+
+pub unsafe extern "system" fn create_cu_function_nvx(
+    device: vk::Device,
+    create_info: *const vk::CuFunctionCreateInfoNVX<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    function: *mut vk::CuFunctionNVX,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_cu_function_nvx, "vkCreateCuFunctionNVX")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, function) };
+    if result != vk::Result::SUCCESS || function.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    if !info.p_next.is_null() {
+        state::blocker_now(
+            "vkCreateCuFunctionNVX carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    let Some(name) = c_string(info.p_name) else {
+        state::blocker_now(
+            "vkCreateCuFunctionNVX named a function with an invalid entry point string".to_owned(),
+        );
+        return result;
+    };
+    let module = state::object_id_of(ObjectKind::CuModule, handle_of(info.module));
+    if module.is_none() {
+        state::blocker_now(
+            "vkCreateCuFunctionNVX referenced a module whose creation the capture did not record"
+                .to_owned(),
+        );
+    }
+    state::register_object_shared(
+        device,
+        ObjectKind::CuFunction,
+        handle_of(unsafe { *function }),
+        Object::CuFunction(lampas_model::vulkan::CuFunction { module, name }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_cu_function_nvx(
+    device: vk::Device,
+    function: vk::CuFunctionNVX,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) =
+        state::next_function(next.destroy_cu_function_nvx, "vkDestroyCuFunctionNVX")
+    else {
+        return;
+    };
+    unsafe { destroy(device, function, allocator) };
+    state::destroy_object_shared(ObjectKind::CuFunction, handle_of(function));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

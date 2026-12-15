@@ -89,6 +89,10 @@ pub enum Object {
     IndirectCommandsLayoutNv(NvIndirectCommandsLayout),
     IndirectExecutionSet(IndirectExecutionSet),
     OpticalFlowSession(OpticalFlowSession),
+    CudaModule(CudaModule),
+    CudaFunction(CudaFunction),
+    CuModule(CuModule),
+    CuFunction(CuFunction),
 }
 
 impl Object {
@@ -140,6 +144,10 @@ impl Object {
             Self::IndirectCommandsLayoutNv(_) => ObjectKind::IndirectCommandsLayoutNv,
             Self::IndirectExecutionSet(_) => ObjectKind::IndirectExecutionSet,
             Self::OpticalFlowSession(_) => ObjectKind::OpticalFlowSession,
+            Self::CudaModule(_) => ObjectKind::CudaModule,
+            Self::CudaFunction(_) => ObjectKind::CudaFunction,
+            Self::CuModule(_) => ObjectKind::CuModule,
+            Self::CuFunction(_) => ObjectKind::CuFunction,
         }
     }
 
@@ -271,6 +279,22 @@ impl Object {
                 value.encode(writer);
                 Ok(())
             }
+            Self::CudaModule(value) => {
+                writer.u8(30);
+                value.encode(writer)
+            }
+            Self::CudaFunction(value) => {
+                writer.u8(31);
+                value.encode(writer)
+            }
+            Self::CuModule(value) => {
+                writer.u8(32);
+                value.encode(writer)
+            }
+            Self::CuFunction(value) => {
+                writer.u8(33);
+                value.encode(writer)
+            }
         }
     }
 
@@ -306,6 +330,10 @@ impl Object {
             27 => Self::IndirectExecutionSet(IndirectExecutionSet::decode(reader)?),
             28 => Self::IndirectCommandsLayoutNv(NvIndirectCommandsLayout::decode(reader)?),
             29 => Self::OpticalFlowSession(OpticalFlowSession::decode(reader)?),
+            30 => Self::CudaModule(CudaModule::decode(reader)?),
+            31 => Self::CudaFunction(CudaFunction::decode(reader)?),
+            32 => Self::CuModule(CuModule::decode(reader)?),
+            33 => Self::CuFunction(CuFunction::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -3218,6 +3246,96 @@ impl SemaphoreExternal {
             imported: get_option_u32(reader)?.map(ObjectId::from_raw),
             handle_kind: reader.u8()?,
             handle: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaModule {
+    pub code: Vec<u8>,
+}
+
+impl CudaModule {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_bytes(writer, &self.code)
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            code: get_bytes(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaFunction {
+    pub module: ObjectId,
+    pub name: String,
+}
+
+impl CudaFunction {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.module.raw());
+        writer.string(&self.name)?;
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            module: ObjectId::from_raw(reader.u32()?),
+            name: reader.string()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuModule {
+    pub code: Vec<u8>,
+    pub use64bit_texturing: Option<bool>,
+}
+
+impl CuModule {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_bytes(writer, &self.code)?;
+        match self.use64bit_texturing {
+            Some(value) => {
+                writer.bool(true);
+                writer.bool(value);
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            code: get_bytes(reader)?,
+            use64bit_texturing: if reader.bool()? {
+                Some(reader.bool()?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuFunction {
+    pub module: ObjectId,
+    pub name: String,
+}
+
+impl CuFunction {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.module.raw());
+        writer.string(&self.name)?;
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            module: ObjectId::from_raw(reader.u32()?),
+            name: reader.string()?,
         })
     }
 }

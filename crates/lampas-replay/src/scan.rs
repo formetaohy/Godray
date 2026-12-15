@@ -225,6 +225,9 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
             .iter()
             .map(|conversion| conversion.destination.buffer)
             .collect(),
+        Command::CudaLaunchKernel { resources, .. } | Command::CuLaunchKernel { resources, .. } => {
+            resources.clone()
+        }
         Command::BuildClusterAccelerationStructure { build } => build
             .dst_implicit
             .map(|slice| slice.buffer)

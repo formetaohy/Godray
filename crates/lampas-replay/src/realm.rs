@@ -962,6 +962,16 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_tile_memory_qcom: None,
         cmd_build_cluster_acceleration_structure_indirect_nv: None,
         cmd_build_partitioned_acceleration_structures_nv: None,
+        create_cuda_module: None,
+        destroy_cuda_module: None,
+        create_cuda_function: None,
+        destroy_cuda_function: None,
+        cmd_cuda_launch_kernel_nv: None,
+        create_cu_module_nvx: None,
+        destroy_cu_module_nvx: None,
+        create_cu_function_nvx: None,
+        destroy_cu_function_nvx: None,
+        cmd_cu_launch_kernel_nvx: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1290,5 +1300,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_build_partitioned_acceleration_structures_nv,
         c"vkCmdBuildPartitionedAccelerationStructuresNV"
     );
+    extended!(create_cuda_module, c"vkCreateCudaModuleNV");
+    extended!(destroy_cuda_module, c"vkDestroyCudaModuleNV");
+    extended!(create_cuda_function, c"vkCreateCudaFunctionNV");
+    extended!(destroy_cuda_function, c"vkDestroyCudaFunctionNV");
+    extended!(cmd_cuda_launch_kernel_nv, c"vkCmdCudaLaunchKernelNV");
+    extended!(create_cu_module_nvx, c"vkCreateCuModuleNVX");
+    extended!(destroy_cu_module_nvx, c"vkDestroyCuModuleNVX");
+    extended!(create_cu_function_nvx, c"vkCreateCuFunctionNVX");
+    extended!(destroy_cu_function_nvx, c"vkDestroyCuFunctionNVX");
+    extended!(cmd_cu_launch_kernel_nvx, c"vkCmdCuLaunchKernelNVX");
     optional
 }

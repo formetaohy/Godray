@@ -2643,6 +2643,90 @@ impl Replayer {
                 }
                 unsafe { call(buffer, session_handle, &info) };
             }
+            Command::CudaLaunchKernel {
+                function,
+                grid,
+                block,
+                shared_mem_bytes,
+                params,
+                ..
+            } => {
+                let Some(call) = self.realm().optional.cmd_cuda_launch_kernel_nv else {
+                    return Err(Error::MissingExtension("VK_NV_cuda_kernel_launch"));
+                };
+                let handle = self.scene.cuda_function(*function)?;
+                let mut patched = params.clone();
+                for param in &mut patched {
+                    self.patcher
+                        .relocate_addresses(param, self.recording_realm)?;
+                }
+                let pointers: Vec<*const std::ffi::c_void> = patched
+                    .iter()
+                    .map(|param| param.as_ptr().cast::<std::ffi::c_void>())
+                    .collect();
+                let info = vk::CudaLaunchInfoNV {
+                    function: handle,
+                    grid_dim_x: grid[0],
+                    grid_dim_y: grid[1],
+                    grid_dim_z: grid[2],
+                    block_dim_x: block[0],
+                    block_dim_y: block[1],
+                    block_dim_z: block[2],
+                    shared_mem_bytes: *shared_mem_bytes,
+                    param_count: pointers.len(),
+                    p_params: if pointers.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        pointers.as_ptr()
+                    },
+                    extra_count: 0,
+                    p_extras: std::ptr::null(),
+                    ..Default::default()
+                };
+                unsafe { call(buffer, &info) };
+            }
+            Command::CuLaunchKernel {
+                function,
+                grid,
+                block,
+                shared_mem_bytes,
+                params,
+                ..
+            } => {
+                let Some(call) = self.realm().optional.cmd_cu_launch_kernel_nvx else {
+                    return Err(Error::MissingExtension("VK_NVX_binary_import"));
+                };
+                let handle = self.scene.cu_function(*function)?;
+                let mut patched = params.clone();
+                for param in &mut patched {
+                    self.patcher
+                        .relocate_addresses(param, self.recording_realm)?;
+                }
+                let pointers: Vec<*const std::ffi::c_void> = patched
+                    .iter()
+                    .map(|param| param.as_ptr().cast::<std::ffi::c_void>())
+                    .collect();
+                let info = vk::CuLaunchInfoNVX {
+                    function: handle,
+                    grid_dim_x: grid[0],
+                    grid_dim_y: grid[1],
+                    grid_dim_z: grid[2],
+                    block_dim_x: block[0],
+                    block_dim_y: block[1],
+                    block_dim_z: block[2],
+                    shared_mem_bytes: *shared_mem_bytes,
+                    param_count: pointers.len(),
+                    p_params: if pointers.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        pointers.as_ptr()
+                    },
+                    extra_count: 0,
+                    p_extras: std::ptr::null(),
+                    ..Default::default()
+                };
+                unsafe { call(buffer, &info) };
+            }
             Command::ConvertCooperativeVectorMatrix { conversions } => {
                 let Some(call) = self.realm().optional.cmd_convert_cooperative_vector_matrix else {
                     return Err(Error::MissingExtension(

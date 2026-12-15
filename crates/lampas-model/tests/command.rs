@@ -1000,6 +1000,90 @@ fn cooperative_vector_conversion_commands_round_trip_all_fields() {
 }
 
 #[test]
+fn cuda_and_cu_launch_commands_round_trip_and_report_actions() {
+    let decode = |bytes: Vec<u8>| {
+        let mut reader = Reader::new(&bytes);
+        let command = Command::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        command
+    };
+    for (tag, name) in [
+        (tag::CUDA_LAUNCH_KERNEL, "CudaLaunchKernel"),
+        (tag::CU_LAUNCH_KERNEL, "CuLaunchKernel"),
+    ] {
+        let mut writer = Writer::new();
+        writer.u8(tag);
+        writer.u32(9);
+        for value in [2u32, 1, 1, 32, 4, 1] {
+            writer.u32(value);
+        }
+        writer.u32(1024);
+        writer.count(2).unwrap();
+        writer.count(8).unwrap();
+        writer.bytes(&0x1122_3344_5566_7788u64.to_le_bytes());
+        writer.count(4).unwrap();
+        writer.bytes(&7u32.to_le_bytes());
+        writer.count(1).unwrap();
+        writer.u32(21);
+        let command = decode(writer.finish());
+        let Command::CudaLaunchKernel {
+            function,
+            grid,
+            block,
+            shared_mem_bytes,
+            params,
+            resources,
+        } = &command
+        else {
+            if name == "CudaLaunchKernel" {
+                panic!("expected CUDA launch command, got {command:?}");
+            }
+            let Command::CuLaunchKernel {
+                function,
+                grid,
+                block,
+                shared_mem_bytes,
+                params,
+                resources,
+            } = &command
+            else {
+                panic!("expected CU launch command, got {command:?}");
+            };
+            assert_eq!(function, &ObjectId::from_raw(9));
+            assert_eq!(grid, &[2, 1, 1]);
+            assert_eq!(block, &[32, 4, 1]);
+            assert_eq!(*shared_mem_bytes, 1024);
+            assert_eq!(params.len(), 2);
+            assert_eq!(params[0], 0x1122_3344_5566_7788u64.to_le_bytes());
+            assert_eq!(params[1], 7u32.to_le_bytes());
+            assert_eq!(resources, &vec![ObjectId::from_raw(21)]);
+            assert!(command.is_action());
+            assert!(
+                command.to_string().starts_with(
+                    "CuLaunchKernel(#9, grid 2x1x1, block 32x4x1, 2 params, 1 buffers)"
+                )
+            );
+            assert!(command.deep_bytes() > std::mem::size_of::<Command>() as u64);
+            continue;
+        };
+        assert_eq!(function, &ObjectId::from_raw(9));
+        assert_eq!(grid, &[2, 1, 1]);
+        assert_eq!(block, &[32, 4, 1]);
+        assert_eq!(*shared_mem_bytes, 1024);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0], 0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(params[1], 7u32.to_le_bytes());
+        assert_eq!(resources, &vec![ObjectId::from_raw(21)]);
+        assert!(command.is_action());
+        assert_eq!(
+            command.to_string(),
+            "CudaLaunchKernel(#9, grid 2x1x1, block 32x4x1, 2 params, 1 buffers)"
+        );
+        assert!(command.deep_bytes() > std::mem::size_of::<Command>() as u64);
+    }
+}
+
+#[test]
 fn memory_indirect_decompression_and_intel_marker_commands_round_trip() {
     let decode = |bytes: Vec<u8>| {
         let mut reader = Reader::new(&bytes);

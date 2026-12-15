@@ -1088,6 +1088,95 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
 }
 
 #[test]
+fn cuda_and_cu_kernel_launches_record_read_write_buffer_edges() {
+    use lampas_model::vulkan::{CuFunction, CuModule, CudaFunction, CudaModule};
+    let mut capture = base_capture();
+    capture.objects.insert(
+        id(90),
+        Some(0),
+        "cuda module".to_owned(),
+        Object::CudaModule(CudaModule {
+            code: b".entry write_value(.param .u64 out_ptr, .param .u32 value) { ret; }".to_vec(),
+        }),
+    );
+    capture.objects.insert(
+        id(91),
+        Some(0),
+        "cuda function".to_owned(),
+        Object::CudaFunction(CudaFunction {
+            module: id(90),
+            name: "write_value".to_owned(),
+        }),
+    );
+    capture.objects.insert(
+        id(92),
+        Some(0),
+        "cu module".to_owned(),
+        Object::CuModule(CuModule {
+            code: vec![0x7f, b'E', b'L', b'F'],
+            use64bit_texturing: None,
+        }),
+    );
+    capture.objects.insert(
+        id(93),
+        Some(0),
+        "cu function".to_owned(),
+        Object::CuFunction(CuFunction {
+            module: id(92),
+            name: "kernel".to_owned(),
+        }),
+    );
+    let params = vec![
+        0x1234u64.to_le_bytes().to_vec(),
+        7u32.to_le_bytes().to_vec(),
+    ];
+    submit(
+        &mut capture,
+        vec![
+            Command::CudaLaunchKernel {
+                function: id(91),
+                grid: [2, 1, 1],
+                block: [32, 4, 1],
+                shared_mem_bytes: 1024,
+                params: params.clone(),
+                resources: vec![buffer()],
+            },
+            Command::CuLaunchKernel {
+                function: id(93),
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                shared_mem_bytes: 0,
+                params,
+                resources: vec![buffer()],
+            },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    for label in [
+        "CudaLaunchKernel(2 x 1 x 1, block 32 x 4 x 1, 2 params, 1 buffers)",
+        "CuLaunchKernel(1 x 1 x 1, block 1 x 1 x 1, 2 params, 1 buffers)",
+    ] {
+        let event = frame
+            .events
+            .iter()
+            .find(|event| event.label == label)
+            .expect("CUDA launch event");
+        assert_eq!(event.kind, EventKind::Dispatch);
+        let edge = event
+            .edges
+            .iter()
+            .find(|edge| edge.resource == buffer())
+            .expect("CUDA launch buffer edge");
+        assert_eq!(edge.access, ResourceAccess::ReadWrite);
+        assert_eq!(edge.span, ResourceSpan::Whole);
+        assert_eq!(
+            edge.detail.stage,
+            lampas_frame::access::stage::COMPUTE_SHADER
+        );
+    }
+}
+
+#[test]
 fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
     use lampas_model::vulkan::{
         AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,

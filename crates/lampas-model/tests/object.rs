@@ -3,9 +3,10 @@ use lampas_core::ObjectKind;
 use lampas_core::binary::{Reader, Writer};
 use lampas_model::Error;
 use lampas_model::vulkan::{
-    Buffer, DedicatedMemory, DescriptorBinding, DescriptorBufferLayout, DescriptorCounts,
-    DescriptorSetLayout, ExternalFormatProperties, ExternalHandle, ExternalHandleKind,
-    ExternalMemory, Image, Memory, MemoryBinding, Object, OpticalFlowSession,
+    Buffer, CuFunction, CuModule, CudaFunction, CudaModule, DedicatedMemory, DescriptorBinding,
+    DescriptorBufferLayout, DescriptorCounts, DescriptorSetLayout, ExternalFormatProperties,
+    ExternalHandle, ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, Object,
+    OpticalFlowSession,
 };
 
 fn round_trip_object(object: Object) -> Object {
@@ -239,6 +240,52 @@ fn optical_flow_session_object_round_trips() {
         Object::OpticalFlowSession(decoded).kind(),
         ObjectKind::OpticalFlowSession
     );
+}
+
+#[test]
+fn cuda_and_cu_module_and_function_objects_round_trip() {
+    let objects = [
+        (
+            Object::CudaModule(CudaModule {
+                code: b".version 8.0\n.entry write_value() { ret; }\n".to_vec(),
+            }),
+            ObjectKind::CudaModule,
+        ),
+        (
+            Object::CudaFunction(CudaFunction {
+                module: ObjectId::from_raw(7),
+                name: "write_value".to_owned(),
+            }),
+            ObjectKind::CudaFunction,
+        ),
+        (
+            Object::CuModule(CuModule {
+                code: vec![0x7f, b'E', b'L', b'F', 0, 1, 2, 3],
+                use64bit_texturing: Some(true),
+            }),
+            ObjectKind::CuModule,
+        ),
+        (
+            Object::CuModule(CuModule {
+                code: vec![1, 2, 3],
+                use64bit_texturing: None,
+            }),
+            ObjectKind::CuModule,
+        ),
+        (
+            Object::CuFunction(CuFunction {
+                module: ObjectId::from_raw(8),
+                name: "kernel".to_owned(),
+            }),
+            ObjectKind::CuFunction,
+        ),
+    ];
+    for (object, kind) in objects {
+        let debug = format!("{object:?}");
+        let decoded = round_trip_object(object);
+        assert_eq!(format!("{decoded:?}"), debug);
+        assert_eq!(decoded.kind(), kind);
+    }
 }
 
 #[test]

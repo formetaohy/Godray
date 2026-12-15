@@ -5571,6 +5571,54 @@ impl<'a> Walker<'a> {
                 let index = self.push_leaf_with(EventKind::Dispatch, label, edges);
                 self.events[index].optical_flow_regions = Some(regions.clone());
             }
+            Command::CudaLaunchKernel {
+                grid,
+                block,
+                params,
+                resources,
+                ..
+            }
+            | Command::CuLaunchKernel {
+                grid,
+                block,
+                params,
+                resources,
+                ..
+            } => {
+                let api = if matches!(command, Command::CuLaunchKernel { .. }) {
+                    "CuLaunchKernel"
+                } else {
+                    "CudaLaunchKernel"
+                };
+                let mut edges = Vec::new();
+                for resource in resources {
+                    if resource.is_none() {
+                        continue;
+                    }
+                    edges.push(
+                        ResourceEdge::accessed_span(
+                            *resource,
+                            ResourceAccess::ReadWrite,
+                            ResourceSpan::Whole,
+                        )
+                        .detailed(crate::access::storage_readwrite_detail(
+                            crate::access::stage::COMPUTE_SHADER,
+                        )),
+                    );
+                }
+                let label = format!(
+                    "{api}({} x {} x {}, block {} x {} x {}, {} params, {} buffers)",
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    params.len(),
+                    resources.len()
+                );
+                self.push_leaf_with(EventKind::Dispatch, label, merge_edges(edges));
+            }
             Command::ExecuteGeneratedCommands { info } => {
                 let layout_id = info.layout();
                 let layout = self

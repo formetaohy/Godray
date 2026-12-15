@@ -33,6 +33,15 @@ const STORE_OP_STORE: u32 = 0;
 const STORE_OP_DONT_CARE: u32 = 1;
 const STORE_OP_NONE: u32 = 1_000_400_000;
 
+const CU_MODULE_TEXTURING_MODE_CREATE_INFO_NVX: i32 = 1_000_029_004;
+
+#[repr(C)]
+struct CuModuleTexturingModeCreateInfoNvx {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    use64bit_texturing: vk::Bool32,
+}
+
 const STRUCTURE_TYPE_VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
 
 #[repr(C)]
@@ -421,6 +430,10 @@ pub struct Scene {
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
     micromap_destroys: Vec<Option<vk::PFN_vkDestroyMicromapEXT>>,
     optical_flow_session_destroys: Vec<Option<vk::PFN_vkDestroyOpticalFlowSessionNV>>,
+    cuda_module_destroys: Vec<Option<vk::PFN_vkDestroyCudaModuleNV>>,
+    cuda_function_destroys: Vec<Option<vk::PFN_vkDestroyCudaFunctionNV>>,
+    cu_module_destroys: Vec<Option<vk::PFN_vkDestroyCuModuleNVX>>,
+    cu_function_destroys: Vec<Option<vk::PFN_vkDestroyCuFunctionNVX>>,
     pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
     scratch: Vec<Option<ScratchBuffer>>,
     scratch_generation: u64,
@@ -434,6 +447,10 @@ pub struct Scene {
     pub acceleration_structures: HashMap<ObjectId, AccelerationStructureResources>,
     pub micromaps: HashMap<ObjectId, MicromapResources>,
     pub optical_flow_sessions: HashMap<ObjectId, vk::OpticalFlowSessionNV>,
+    pub cuda_modules: HashMap<ObjectId, vk::CudaModuleNV>,
+    pub cuda_functions: HashMap<ObjectId, vk::CudaFunctionNV>,
+    pub cu_modules: HashMap<ObjectId, vk::CuModuleNVX>,
+    pub cu_functions: HashMap<ObjectId, vk::CuFunctionNVX>,
     pub micromap_pnext:
         std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
@@ -564,6 +581,26 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_optical_flow_session)
                 .collect(),
+            cuda_module_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_cuda_module)
+                .collect(),
+            cuda_function_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_cuda_function)
+                .collect(),
+            cu_module_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_cu_module_nvx)
+                .collect(),
+            cu_function_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_cu_function_nvx)
+                .collect(),
             descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
             scratch: (0..realm_count).map(|_| None).collect(),
             scratch_generation: 0,
@@ -582,6 +619,10 @@ impl Scene {
             acceleration_structures: HashMap::new(),
             micromaps: HashMap::new(),
             optical_flow_sessions: HashMap::new(),
+            cuda_modules: HashMap::new(),
+            cuda_functions: HashMap::new(),
+            cu_modules: HashMap::new(),
+            cu_functions: HashMap::new(),
             micromap_pnext: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
@@ -770,6 +811,30 @@ impl Scene {
                     entry.id,
                     session,
                 )?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id)?;
+            match &entry.object {
+                Object::CudaModule(module) => {
+                    scene.create_cuda_module(context, entry.id, module)?;
+                }
+                Object::CuModule(module) => {
+                    scene.create_cu_module(context, entry.id, module)?;
+                }
+                _ => {}
+            }
+        }
+        for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id)?;
+            match &entry.object {
+                Object::CudaFunction(function) => {
+                    scene.create_cuda_function(context, entry.id, function)?;
+                }
+                Object::CuFunction(function) => {
+                    scene.create_cu_function(context, entry.id, function)?;
+                }
+                _ => {}
             }
         }
         for entry in capture.objects.iter() {
@@ -3494,6 +3559,178 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn cuda_function(&self, id: ObjectId) -> Result<vk::CudaFunctionNV, Error> {
+        self.cuda_functions
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn cu_function(&self, id: ObjectId) -> Result<vk::CuFunctionNVX, Error> {
+        self.cu_functions
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    fn create_cuda_module(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        module: &lampas_model::vulkan::CudaModule,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_cuda_module
+            .ok_or(Error::MissingExtension("VK_NV_cuda_kernel_launch"))?;
+        let info = vk::CudaModuleCreateInfoNV {
+            data_size: module.code.len(),
+            p_data: module.code.as_ptr().cast(),
+            ..Default::default()
+        };
+        let mut handle = vk::CudaModuleNV::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateCudaModuleNV",
+                source: result,
+            });
+        }
+        self.cuda_modules.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_cuda_function(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        function: &lampas_model::vulkan::CudaFunction,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_cuda_function
+            .ok_or(Error::MissingExtension("VK_NV_cuda_kernel_launch"))?;
+        let module = *self
+            .cuda_modules
+            .get(&function.module)
+            .ok_or(Error::MissingObject(function.module.raw()))?;
+        let name = std::ffi::CString::new(function.name.as_bytes())
+            .map_err(|_| Error::InvalidName(function.name.clone()))?;
+        let info = vk::CudaFunctionCreateInfoNV {
+            module,
+            p_name: name.as_ptr(),
+            ..Default::default()
+        };
+        let mut handle = vk::CudaFunctionNV::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateCudaFunctionNV",
+                source: result,
+            });
+        }
+        self.cuda_functions.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_cu_module(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        module: &lampas_model::vulkan::CuModule,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_cu_module_nvx
+            .ok_or(Error::MissingExtension("VK_NVX_binary_import"))?;
+        let texturing = module.use64bit_texturing.map(|use64bit_texturing| {
+            CuModuleTexturingModeCreateInfoNvx {
+                s_type: CU_MODULE_TEXTURING_MODE_CREATE_INFO_NVX,
+                p_next: std::ptr::null(),
+                use64bit_texturing: vk::Bool32::from(use64bit_texturing),
+            }
+        });
+        let info = vk::CuModuleCreateInfoNVX {
+            data_size: module.code.len(),
+            p_data: module.code.as_ptr().cast(),
+            p_next: texturing.as_ref().map_or(std::ptr::null(), |info| {
+                std::ptr::from_ref(info).cast::<std::ffi::c_void>()
+            }),
+            ..Default::default()
+        };
+        let mut handle = vk::CuModuleNVX::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateCuModuleNVX",
+                source: result,
+            });
+        }
+        self.cu_modules.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_cu_function(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        function: &lampas_model::vulkan::CuFunction,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_cu_function_nvx
+            .ok_or(Error::MissingExtension("VK_NVX_binary_import"))?;
+        let module = *self
+            .cu_modules
+            .get(&function.module)
+            .ok_or(Error::MissingObject(function.module.raw()))?;
+        let name = std::ffi::CString::new(function.name.as_bytes())
+            .map_err(|_| Error::InvalidName(function.name.clone()))?;
+        let info = vk::CuFunctionCreateInfoNVX {
+            module,
+            p_name: name.as_ptr(),
+            ..Default::default()
+        };
+        let mut handle = vk::CuFunctionNVX::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateCuFunctionNVX",
+                source: result,
+            });
+        }
+        self.cu_functions.insert(id, handle);
+        Ok(())
+    }
+
     pub fn optical_flow_session(&self, id: ObjectId) -> Result<vk::OpticalFlowSessionNV, Error> {
         self.optical_flow_sessions
             .get(&id)
@@ -3976,6 +4213,30 @@ impl Scene {
             }
             for ((set, _, _, _), view) in std::mem::take(&mut self.descriptor_views) {
                 device_of(set).destroy_buffer_view(view, None);
+            }
+            for (id, function) in std::mem::take(&mut self.cuda_functions) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.cuda_function_destroys[realm] {
+                    destroy(devices[realm].handle(), function, std::ptr::null());
+                }
+            }
+            for (id, function) in std::mem::take(&mut self.cu_functions) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.cu_function_destroys[realm] {
+                    destroy(devices[realm].handle(), function, std::ptr::null());
+                }
+            }
+            for (id, module) in std::mem::take(&mut self.cuda_modules) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.cuda_module_destroys[realm] {
+                    destroy(devices[realm].handle(), module, std::ptr::null());
+                }
+            }
+            for (id, module) in std::mem::take(&mut self.cu_modules) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.cu_module_destroys[realm] {
+                    destroy(devices[realm].handle(), module, std::ptr::null());
+                }
             }
             for (id, session) in std::mem::take(&mut self.optical_flow_sessions) {
                 let realm = owners.get(&id).copied().unwrap_or(0);

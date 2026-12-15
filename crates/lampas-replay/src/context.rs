@@ -163,6 +163,16 @@ pub struct OptionalCommands {
         Option<crate::address::FnCmdBuildClusterAccelerationStructureIndirectNv>,
     pub cmd_build_partitioned_acceleration_structures_nv:
         Option<crate::address::FnCmdBuildPartitionedAccelerationStructuresNv>,
+    pub create_cuda_module: Option<vk::PFN_vkCreateCudaModuleNV>,
+    pub destroy_cuda_module: Option<vk::PFN_vkDestroyCudaModuleNV>,
+    pub create_cuda_function: Option<vk::PFN_vkCreateCudaFunctionNV>,
+    pub destroy_cuda_function: Option<vk::PFN_vkDestroyCudaFunctionNV>,
+    pub cmd_cuda_launch_kernel_nv: Option<vk::PFN_vkCmdCudaLaunchKernelNV>,
+    pub create_cu_module_nvx: Option<vk::PFN_vkCreateCuModuleNVX>,
+    pub destroy_cu_module_nvx: Option<vk::PFN_vkDestroyCuModuleNVX>,
+    pub create_cu_function_nvx: Option<vk::PFN_vkCreateCuFunctionNVX>,
+    pub destroy_cu_function_nvx: Option<vk::PFN_vkDestroyCuFunctionNVX>,
+    pub cmd_cu_launch_kernel_nvx: Option<vk::PFN_vkCmdCuLaunchKernelNVX>,
 }
 
 #[repr(C)]

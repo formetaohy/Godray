@@ -84,6 +84,10 @@ pub enum ObjectKind {
     IndirectCommandsLayoutNv,
     IndirectExecutionSet,
     OpticalFlowSession,
+    CudaModule,
+    CudaFunction,
+    CuModule,
+    CuFunction,
 }
 
 impl ObjectKind {
@@ -119,6 +123,10 @@ impl ObjectKind {
             Self::IndirectCommandsLayoutNv => "NV indirect commands layout",
             Self::IndirectExecutionSet => "indirect execution set",
             Self::OpticalFlowSession => "optical flow session",
+            Self::CudaModule => "CUDA module",
+            Self::CudaFunction => "CUDA function",
+            Self::CuModule => "CU module",
+            Self::CuFunction => "CU function",
         }
     }
 }

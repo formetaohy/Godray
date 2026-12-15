@@ -282,6 +282,8 @@ pub mod tag {
     pub const BIND_TILE_MEMORY: u8 = 107;
     pub const BUILD_CLUSTER_ACCELERATION_STRUCTURE: u8 = 108;
     pub const BUILD_PARTITIONED_ACCELERATION_STRUCTURES: u8 = 109;
+    pub const CUDA_LAUNCH_KERNEL: u8 = 110;
+    pub const CU_LAUNCH_KERNEL: u8 = 111;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1105,6 +1107,22 @@ pub enum Command {
     },
     BuildPartitionedAccelerationStructures {
         build: PartitionedBuild,
+    },
+    CudaLaunchKernel {
+        function: ObjectId,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        params: Vec<Vec<u8>>,
+        resources: Vec<ObjectId>,
+    },
+    CuLaunchKernel {
+        function: ObjectId,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        params: Vec<Vec<u8>>,
+        resources: Vec<ObjectId>,
     },
 }
 
@@ -2367,6 +2385,18 @@ impl Command {
             Self::UpdateMemory { data, .. } => heap_vec(data),
             Self::ConvertCooperativeVectorMatrix { conversions } => heap_vec(conversions),
             Self::OpticalFlowExecute { regions, .. } => heap_vec(regions),
+            Self::CudaLaunchKernel {
+                params, resources, ..
+            }
+            | Self::CuLaunchKernel {
+                params, resources, ..
+            } => heap_vec(params)
+                .saturating_add(
+                    params
+                        .iter()
+                        .fold(0u64, |total, param| total.saturating_add(heap_vec(param))),
+                )
+                .saturating_add(heap_vec(resources)),
             Self::CopyMemoryToImageIndirect { subresources, .. } => heap_vec(subresources),
             Self::DecompressMemory { regions } => heap_vec(regions),
             Self::CopyMemoryIndirect { .. }
@@ -2502,6 +2532,8 @@ impl Command {
                 | Self::DecompressMemoryIndirect { .. }
                 | Self::BuildClusterAccelerationStructure { .. }
                 | Self::BuildPartitionedAccelerationStructures { .. }
+                | Self::CudaLaunchKernel { .. }
+                | Self::CuLaunchKernel { .. }
         )
     }
 
@@ -3140,6 +3172,22 @@ impl Command {
                     build: crate::vulkan::acceleration::get_partitioned_build(reader)?,
                 }
             }
+            tag::CUDA_LAUNCH_KERNEL => Self::CudaLaunchKernel {
+                function: get_object(reader)?,
+                grid: [reader.u32()?, reader.u32()?, reader.u32()?],
+                block: [reader.u32()?, reader.u32()?, reader.u32()?],
+                shared_mem_bytes: reader.u32()?,
+                params: get_vec(reader, get_bytes)?,
+                resources: get_vec(reader, get_object)?,
+            },
+            tag::CU_LAUNCH_KERNEL => Self::CuLaunchKernel {
+                function: get_object(reader)?,
+                grid: [reader.u32()?, reader.u32()?, reader.u32()?],
+                block: [reader.u32()?, reader.u32()?, reader.u32()?],
+                shared_mem_bytes: reader.u32()?,
+                params: get_vec(reader, get_bytes)?,
+                resources: get_vec(reader, get_object)?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "command",
@@ -4002,6 +4050,44 @@ impl std::fmt::Display for Command {
                 build.instance_count,
                 build.partition_count,
                 build.max_instance_in_global_partition_count
+            ),
+            Self::CudaLaunchKernel {
+                function,
+                grid,
+                block,
+                params,
+                resources,
+                ..
+            } => write!(
+                formatter,
+                "CudaLaunchKernel(#{function}, grid {}x{}x{}, block {}x{}x{}, {} params, {} buffers)",
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                params.len(),
+                resources.len()
+            ),
+            Self::CuLaunchKernel {
+                function,
+                grid,
+                block,
+                params,
+                resources,
+                ..
+            } => write!(
+                formatter,
+                "CuLaunchKernel(#{function}, grid {}x{}x{}, block {}x{}x{}, {} params, {} buffers)",
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                params.len(),
+                resources.len()
             ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(

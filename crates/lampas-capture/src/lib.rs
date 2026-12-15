@@ -7,6 +7,7 @@ mod clock;
 mod coherence;
 mod command;
 mod coverage;
+mod cuda;
 mod dedup;
 mod descblob;
 mod dgc;

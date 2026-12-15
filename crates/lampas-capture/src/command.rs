@@ -7093,6 +7093,112 @@ pub unsafe extern "system" fn build_cluster_acceleration_structure_indirect_nv(
     );
 }
 
+pub unsafe extern "system" fn cuda_launch_kernel(
+    command_buffer: vk::CommandBuffer,
+    launch_info: *const vk::CudaLaunchInfoNV<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(launch) =
+                state::next_function(next.cmd_cuda_launch_kernel_nv, "vkCmdCudaLaunchKernelNV")
+            else {
+                return;
+            };
+            unsafe { launch(command_buffer, launch_info) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(info) = (unsafe { launch_info.as_ref() }) else {
+                return;
+            };
+            if !info.p_next.is_null() {
+                state::blocker_now(
+                    "vkCmdCudaLaunchKernelNV carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+                return;
+            }
+            let function = state::object_id_of(ObjectKind::CudaFunction, handle_of(info.function));
+            let Some((params, resources)) = crate::cuda::capture_launch(
+                function,
+                ObjectKind::CudaFunction,
+                "vkCmdCudaLaunchKernelNV",
+                info.param_count,
+                info.p_params,
+                info.extra_count,
+                info.p_extras,
+            ) else {
+                return;
+            };
+            crate::emit::cuda::launch(
+                entry,
+                false,
+                function,
+                [info.grid_dim_x, info.grid_dim_y, info.grid_dim_z],
+                [info.block_dim_x, info.block_dim_y, info.block_dim_z],
+                info.shared_mem_bytes,
+                &params,
+                &resources,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn cu_launch_kernel_nvx(
+    command_buffer: vk::CommandBuffer,
+    launch_info: *const vk::CuLaunchInfoNVX<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(launch) =
+                state::next_function(next.cmd_cu_launch_kernel_nvx, "vkCmdCuLaunchKernelNVX")
+            else {
+                return;
+            };
+            unsafe { launch(command_buffer, launch_info) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(info) = (unsafe { launch_info.as_ref() }) else {
+                return;
+            };
+            if !info.p_next.is_null() {
+                state::blocker_now(
+                    "vkCmdCuLaunchKernelNVX carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+                return;
+            }
+            let function = state::object_id_of(ObjectKind::CuFunction, handle_of(info.function));
+            let Some((params, resources)) = crate::cuda::capture_launch(
+                function,
+                ObjectKind::CuFunction,
+                "vkCmdCuLaunchKernelNVX",
+                info.param_count,
+                info.p_params,
+                info.extra_count,
+                info.p_extras,
+            ) else {
+                return;
+            };
+            crate::emit::cuda::launch(
+                entry,
+                true,
+                function,
+                [info.grid_dim_x, info.grid_dim_y, info.grid_dim_z],
+                [info.block_dim_x, info.block_dim_y, info.block_dim_z],
+                info.shared_mem_bytes,
+                &params,
+                &resources,
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn build_partitioned_acceleration_structures_nv(
     command_buffer: vk::CommandBuffer,
     info: *const crate::address::BuildPartitionedAccelerationStructureInfoNv,

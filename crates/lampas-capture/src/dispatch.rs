@@ -608,6 +608,16 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::copy_query_pool_results_to_memory as *const ())
         }
         b"vkCmdOpticalFlowExecuteNV" => entry(crate::object::optical_flow_execute as *const ()),
+        b"vkCreateCudaModuleNV" => entry(crate::object::create_cuda_module as *const ()),
+        b"vkDestroyCudaModuleNV" => entry(crate::object::destroy_cuda_module as *const ()),
+        b"vkCreateCudaFunctionNV" => entry(crate::object::create_cuda_function as *const ()),
+        b"vkDestroyCudaFunctionNV" => entry(crate::object::destroy_cuda_function as *const ()),
+        b"vkCmdCudaLaunchKernelNV" => entry(crate::command::cuda_launch_kernel as *const ()),
+        b"vkCreateCuModuleNVX" => entry(crate::object::create_cu_module_nvx as *const ()),
+        b"vkDestroyCuModuleNVX" => entry(crate::object::destroy_cu_module_nvx as *const ()),
+        b"vkCreateCuFunctionNVX" => entry(crate::object::create_cu_function_nvx as *const ()),
+        b"vkDestroyCuFunctionNVX" => entry(crate::object::destroy_cu_function_nvx as *const ()),
+        b"vkCmdCuLaunchKernelNVX" => entry(crate::command::cu_launch_kernel_nvx as *const ()),
         b"vkCmdDispatchIndirect2KHR" => entry(crate::command::dispatch_indirect2 as *const ()),
         b"vkCmdDrawIndirect2KHR" => entry(crate::command::draw_indirect2 as *const ()),
         b"vkCmdDrawIndexedIndirect2KHR" => {

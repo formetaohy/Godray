@@ -1681,6 +1681,24 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             session.performance_level,
             session.flags
         ),
+        Object::CudaModule(module) => format!("code={} bytes", bytes(module.code.len() as u64)),
+        Object::CudaFunction(function) => format!(
+            "module={} entry={}",
+            label(capture, function.module),
+            quote(&function.name)
+        ),
+        Object::CuModule(module) => {
+            let mut text = format!("code={} bytes", bytes(module.code.len() as u64));
+            if let Some(use64bit) = module.use64bit_texturing {
+                text.push_str(&format!(" texturing64={use64bit}"));
+            }
+            text
+        }
+        Object::CuFunction(function) => format!(
+            "module={} entry={}",
+            label(capture, function.module),
+            quote(&function.name)
+        ),
         Object::RenderPass(pass) => format!(
             "attachments={} subpasses={}",
             pass.attachments.len(),
