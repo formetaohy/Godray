@@ -995,7 +995,7 @@ pub fn clip_ranges(resource: ObjectId, offset: u64, size: u64) -> Clip {
 #[derive(Clone, Copy)]
 pub struct BaselineSpan {
     pub len: u64,
-    pub key: [u8; 16],
+    pub key: crate::dedup::KeyToken,
 }
 
 pub struct KeyCoverage {
@@ -1031,7 +1031,7 @@ impl KeyCoverage {
         }
     }
 
-    fn insert(&mut self, start: u64, len: u64, key: [u8; 16]) {
+    fn insert(&mut self, start: u64, len: u64, key: crate::dedup::KeyToken) {
         let end = start.saturating_add(len);
         if end <= start {
             return;
@@ -1147,7 +1147,13 @@ pub fn baseline_buffer_keys(resource: ObjectId, start: u64, end: u64) -> Vec<Bas
         .unwrap_or_default()
 }
 
-pub fn insert_buffer_key(resource: ObjectId, start: u64, len: u64, key: [u8; 16], version: u64) {
+pub fn insert_buffer_key(
+    resource: ObjectId,
+    start: u64,
+    len: u64,
+    key: crate::dedup::KeyToken,
+    version: u64,
+) {
     let mut table = baselines()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1217,7 +1223,7 @@ pub fn insert_memory_key(
     base: u64,
     start: u64,
     len: u64,
-    key: [u8; 16],
+    key: crate::dedup::KeyToken,
     version: u64,
 ) {
     let mut table = baselines()
@@ -1281,7 +1287,7 @@ pub fn insert_image_key(
     key: (u32, u32, u32, u32),
     start: u64,
     len: u64,
-    dedup: [u8; 16],
+    dedup: crate::dedup::KeyToken,
     version: u64,
 ) {
     let mut table = baselines()
@@ -1438,8 +1444,14 @@ mod tests {
         ObjectId::from_raw(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn key(byte: u8) -> [u8; 16] {
-        [byte; 16]
+    fn key(byte: u8) -> crate::dedup::KeyToken {
+        let token = crate::dedup::allocate_token();
+        crate::dedup::publish_key(token, [byte; 16]);
+        token
+    }
+
+    fn resolved(token: crate::dedup::KeyToken) -> [u8; 16] {
+        crate::dedup::resolve_key(token)
     }
 
     #[test]
@@ -1452,9 +1464,9 @@ mod tests {
             coverage
                 .pieces(0, WINDOW * 2)
                 .into_iter()
-                .map(|span| span.key)
+                .map(|span| resolved(span.key))
                 .collect::<Vec<_>>(),
-            vec![key(1), key(2)]
+            vec![[1; 16], [2; 16]]
         );
         assert!(!coverage.covers(0, WINDOW * 3));
         assert!(!coverage.covers(WINDOW / 2, WINDOW * 3 / 2));
@@ -1465,7 +1477,7 @@ mod tests {
         let mut coverage = KeyCoverage::new(0);
         coverage.insert(0, WINDOW, key(1));
         coverage.insert(0, WINDOW, key(9));
-        assert_eq!(coverage.pieces(0, WINDOW)[0].key, key(9));
+        assert_eq!(resolved(coverage.pieces(0, WINDOW)[0].key), [9; 16]);
         coverage.trim(WINDOW / 2, WINDOW);
         assert!(!coverage.covers(0, WINDOW));
     }
@@ -1475,10 +1487,16 @@ mod tests {
         let id = resource();
         insert_buffer_key(id, 0, WINDOW, key(5), 7);
         insert_buffer_key(id, 0, WINDOW, key(4), 6);
-        assert_eq!(baseline_buffer_keys(id, 0, WINDOW)[0].key, key(5));
+        assert_eq!(
+            resolved(baseline_buffer_keys(id, 0, WINDOW)[0].key),
+            [5; 16]
+        );
         insert_buffer_key(id, 0, WINDOW, key(9), 8);
         insert_buffer_key(id, 0, WINDOW, key(1), 7);
-        assert_eq!(baseline_buffer_keys(id, 0, WINDOW)[0].key, key(9));
+        assert_eq!(
+            resolved(baseline_buffer_keys(id, 0, WINDOW)[0].key),
+            [9; 16]
+        );
         clear_buffer_baseline(id, 7);
         assert!(baseline_buffer_covers(id, WINDOW));
         clear_buffer_baseline(id, 8);
@@ -1492,8 +1510,8 @@ mod tests {
         assert!(baseline_memory_covers(id, 0x1000, WINDOW));
         assert!(!baseline_memory_covers(id, 0x2000, WINDOW));
         assert_eq!(
-            baseline_memory_keys(id, 0x1000, 0x1000, 0x1000 + WINDOW)[0].key,
-            key(3)
+            resolved(baseline_memory_keys(id, 0x1000, 0x1000, 0x1000 + WINDOW)[0].key),
+            [3; 16]
         );
     }
 

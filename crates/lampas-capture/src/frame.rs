@@ -1610,6 +1610,13 @@ impl Layer {
                 signaled,
             });
         }
+        let timelines = crate::state::timeline_semaphore_snapshot();
+        if !timelines.is_empty() {
+            self.extend_frame_stream(Record::FrameTimeline {
+                frame: self.frame_index,
+                values: timelines,
+            });
+        }
         self.frame_open = true;
         self.seed_event_states();
     }

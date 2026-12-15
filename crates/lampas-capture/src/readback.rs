@@ -258,6 +258,7 @@ impl Slot {
 pub struct Domain {
     pools: HashMap<(usize, u32), Pool>,
     executor: Option<crate::executor::Executor>,
+    issued_sequence: u64,
     content_sequence: u64,
     discarded: BTreeSet<u64>,
     content_snapshots: u64,
@@ -270,6 +271,7 @@ impl Domain {
         Self {
             pools: HashMap::new(),
             executor: None,
+            issued_sequence: 0,
             content_sequence: 0,
             discarded: BTreeSet::new(),
             content_snapshots: 0,
@@ -308,7 +310,9 @@ impl Domain {
 
     pub fn stage_job(&mut self, job: CaptureJob, warnings: Vec<String>) -> Option<u64> {
         let started = std::time::Instant::now();
-        self.join_content();
+        self.drain_content();
+        let version = self.issued_sequence;
+        self.issued_sequence = self.issued_sequence.saturating_add(1);
         let stage = job.stage;
         let mut pending = Pending::new(stage, job.frame_index, tables().content_stream());
         let mut messages = job.warnings;
@@ -328,6 +332,7 @@ impl Domain {
                     &memory_maps.memory_maps,
                     stage,
                     job.frame_index,
+                    version,
                     job.terminal,
                     &mut messages,
                     busy,
@@ -349,6 +354,7 @@ impl Domain {
                                 &memory_maps.memory_maps,
                                 stage,
                                 job.frame_index,
+                                version,
                                 job.terminal,
                                 &mut messages,
                                 0,
@@ -365,6 +371,7 @@ impl Domain {
         }
         drop(memory_maps);
         pending.warnings = messages;
+        pending.sequence = version;
         let executor = self
             .executor
             .get_or_insert_with(crate::executor::Executor::new);
@@ -628,7 +635,7 @@ impl Pool {
 pub enum PieceSource {
     Device { block: usize, offset: u64 },
     Bytes { bytes: Arc<Vec<u8>>, offset: u64 },
-    Key { key: [u8; 16] },
+    Key { key: crate::dedup::KeyToken },
 }
 
 #[derive(Clone)]
@@ -696,10 +703,27 @@ impl PieceSet {
             .iter()
             .any(|piece| matches!(piece.source, PieceSource::Device { .. }))
     }
+
+    fn key_source(&self, start: u64, len: u64) -> Option<crate::dedup::KeyToken> {
+        let end = start.checked_add(len)?;
+        let mut found = None;
+        for piece in self
+            .pieces
+            .iter()
+            .filter(|piece| piece.start < end && piece.start + piece.len > start)
+        {
+            let key = piece.source.key()?;
+            if piece.start != start || piece.len != len || found.is_some() {
+                return None;
+            }
+            found = Some(key);
+        }
+        found
+    }
 }
 
 impl PieceSource {
-    fn key(&self) -> Option<[u8; 16]> {
+    fn key(&self) -> Option<crate::dedup::KeyToken> {
         match self {
             Self::Key { key } => Some(*key),
             Self::Device { .. } | Self::Bytes { .. } => None,
@@ -714,6 +738,7 @@ pub struct Item {
     gaps: Vec<lampas_model::vulkan::ContentGap>,
     terminal: bool,
     image_keys: Vec<(u32, u32, u32, u32)>,
+    baseline: Vec<BaselineRun>,
     claims: Vec<crate::dirty::DirtyClaim>,
 }
 
@@ -980,22 +1005,8 @@ impl<'a> RunReader<'a> {
         self.pieces.map_or(0, |set| set.size)
     }
 
-    fn key(&self, start: u64, len: u64) -> Option<[u8; 16]> {
-        let set = self.pieces?;
-        let end = start.checked_add(len)?;
-        let mut found = None;
-        for piece in set
-            .pieces
-            .iter()
-            .filter(|piece| piece.start < end && piece.start + piece.len > start)
-        {
-            let key = piece.source.key()?;
-            if piece.start != start || piece.len != len || found.is_some() {
-                return None;
-            }
-            found = Some(key);
-        }
-        found
+    fn key(&self, start: u64, len: u64) -> Option<crate::dedup::KeyToken> {
+        self.pieces?.key_source(start, len)
     }
 
     fn has_key(&self, start: u64, len: u64) -> bool {
@@ -1054,6 +1065,7 @@ fn dedup_run(
     run: &RunReader<'_>,
     start: u64,
     len: u64,
+    planned: &[crate::dedup::KeyToken],
     content: &ContentStream,
     category: lampas_format::Category,
     keys: &mut Vec<[u8; 16]>,
@@ -1063,10 +1075,19 @@ fn dedup_run(
     keys.clear();
     let mut zeros = Vec::new();
     let mut position = 0u64;
+    let mut window = 0usize;
     while position < len {
         let take = (len - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
-        if let Some(key) = run.key(start + position, take as u64) {
-            keys.push(key);
+        let source = *planned
+            .get(window)
+            .expect("lampas baseline plan covers every dedup window");
+        window += 1;
+        if let Some(inherited) = run.key(start + position, take as u64) {
+            assert_eq!(
+                source, inherited,
+                "lampas baseline plan agrees with inherited content pieces"
+            );
+            keys.push(crate::dedup::resolve_key(inherited));
             position += take as u64;
             continue;
         }
@@ -1087,6 +1108,7 @@ fn dedup_run(
             hasher.update(part);
         }
         let key = hasher.digest128().to_le_bytes();
+        crate::dedup::publish_key(source, key);
         if crate::dedup::dedup_table().insert_if_new(&key) {
             claimed.push(key);
             content.push_dedup_run(category, key, &parts)?;
@@ -1094,11 +1116,16 @@ fn dedup_run(
         keys.push(key);
         position += take as u64;
     }
+    assert_eq!(
+        window,
+        len.div_ceil(crate::dedup::DEDUP_BLOCK_BYTES) as usize,
+        "lampas baseline plan window count matches the run length"
+    );
     lampas_model::vulkan::manifest::encode_run_keys(writer, keys);
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BaselineTarget {
     Buffer,
     Memory(u64),
@@ -1109,7 +1136,32 @@ struct BaselineRun {
     target: BaselineTarget,
     start: u64,
     len: u64,
-    keys: Vec<[u8; 16]>,
+    keys: Vec<crate::dedup::KeyToken>,
+}
+
+fn plan_run(
+    pieces: Option<&PieceSet>,
+    target: BaselineTarget,
+    start: u64,
+    key_offset: u64,
+    len: u64,
+) -> BaselineRun {
+    let mut keys = Vec::with_capacity(len.div_ceil(crate::dedup::DEDUP_BLOCK_BYTES) as usize);
+    let mut position = 0u64;
+    while position < len {
+        let take = (len - position).min(crate::dedup::DEDUP_BLOCK_BYTES);
+        let source = pieces
+            .and_then(|set| set.key_source(key_offset + position, take))
+            .unwrap_or_else(crate::dedup::allocate_token);
+        keys.push(source);
+        position += take;
+    }
+    BaselineRun {
+        target,
+        start,
+        len,
+        keys,
+    }
 }
 
 fn encode_manifest(
@@ -1118,7 +1170,7 @@ fn encode_manifest(
     content: &ContentStream,
     stage: ContentStage,
     claimed: &mut Vec<[u8; 16]>,
-) -> Result<(Vec<u8>, Vec<BaselineRun>), lampas_format::Error> {
+) -> Result<Vec<u8>, lampas_format::Error> {
     let category = item.captured.content.category();
     let mut manifest = lampas_core::binary::Writer::new();
     stage.encode(&mut manifest);
@@ -1131,8 +1183,8 @@ fn encode_manifest(
         .completeness
         .encode(&mut manifest)
         .map_err(crate::state::record_error)?;
-    let mut runs = Vec::new();
     let mut keys = Vec::new();
+    let mut run_index = 0usize;
     match &item.captured.content {
         Content::Buffer { buffer, .. } => {
             manifest.u8(0);
@@ -1143,22 +1195,21 @@ fn encode_manifest(
             };
             let len = content_run_len(run.len())?;
             manifest.u32(len);
+            let plan = &item.baseline[run_index];
+            run_index += 1;
+            assert_eq!(plan.target, BaselineTarget::Buffer);
+            assert_eq!((plan.start, plan.len), (0, run.len()));
             dedup_run(
                 &run,
                 0,
                 run.len(),
+                &plan.keys,
                 content,
                 category,
                 &mut keys,
                 &mut manifest,
                 claimed,
             )?;
-            runs.push(BaselineRun {
-                target: BaselineTarget::Buffer,
-                start: 0,
-                len: run.len(),
-                keys: keys.clone(),
-            });
         }
         Content::Image {
             image,
@@ -1182,27 +1233,29 @@ fn encode_manifest(
                 };
                 let len = content_run_len(run.len())?;
                 layer.encode_header(&mut manifest, len);
+                let plan = &item.baseline[run_index];
+                run_index += 1;
+                assert_eq!(
+                    plan.target,
+                    BaselineTarget::Image((
+                        aspect_key(layer.aspect),
+                        layer.mip_level,
+                        layer.array_layer,
+                        layer.sample,
+                    ))
+                );
+                assert_eq!((plan.start, plan.len), (0, run.len()));
                 dedup_run(
                     &run,
                     0,
                     run.len(),
+                    &plan.keys,
                     content,
                     category,
                     &mut keys,
                     &mut manifest,
                     claimed,
                 )?;
-                runs.push(BaselineRun {
-                    target: BaselineTarget::Image((
-                        aspect_key(layer.aspect),
-                        layer.mip_level,
-                        layer.array_layer,
-                        layer.sample,
-                    )),
-                    start: 0,
-                    len: run.len(),
-                    keys: keys.clone(),
-                });
             }
         }
         Content::Memory { memory, ranges } => {
@@ -1217,22 +1270,21 @@ fn encode_manifest(
                 let len = content_run_len(run.len())?;
                 manifest.u64(range.offset);
                 manifest.u32(len);
+                let plan = &item.baseline[run_index];
+                run_index += 1;
+                assert_eq!(plan.target, BaselineTarget::Memory(range.offset));
+                assert_eq!((plan.start, plan.len), (range.offset, run.len()));
                 dedup_run(
                     &run,
                     0,
                     run.len(),
+                    &plan.keys,
                     content,
                     category,
                     &mut keys,
                     &mut manifest,
                     claimed,
                 )?;
-                runs.push(BaselineRun {
-                    target: BaselineTarget::Memory(range.offset),
-                    start: range.offset,
-                    len: run.len(),
-                    keys: keys.clone(),
-                });
             }
         }
         Content::Alias {
@@ -1263,26 +1315,30 @@ fn encode_manifest(
             for range in ranges {
                 manifest.u64(range.offset);
                 manifest.u32(range.len);
+                let plan = &item.baseline[run_index];
+                run_index += 1;
+                assert_eq!(plan.target, BaselineTarget::Buffer);
+                assert_eq!((plan.start, plan.len), (range.offset, u64::from(range.len)));
                 dedup_run(
                     &run,
                     range.offset,
                     u64::from(range.len),
+                    &plan.keys,
                     content,
                     category,
                     &mut keys,
                     &mut manifest,
                     claimed,
                 )?;
-                runs.push(BaselineRun {
-                    target: BaselineTarget::Buffer,
-                    start: range.offset,
-                    len: u64::from(range.len),
-                    keys: keys.clone(),
-                });
             }
         }
     }
-    Ok((manifest.finish(), runs))
+    assert_eq!(
+        run_index,
+        item.baseline.len(),
+        "lampas manifest consumes every planned baseline run"
+    );
+    Ok(manifest.finish())
 }
 
 impl Item {
@@ -1292,34 +1348,22 @@ impl Item {
         content: Option<&ContentStream>,
         stage: ContentStage,
         frame: u32,
-        version: u64,
     ) -> Result<u64, lampas_format::Error> {
-        self.captured.completeness = self.completeness();
         let mut claimed = Vec::new();
         let outcome = match content {
             Some(content) => self.encode_stream(prepared, content, stage, frame, &mut claimed),
             None => Err(lampas_format::Error::ContentSectionMissing),
         };
-        let bytes = match outcome {
-            Ok((bytes, runs)) => {
-                if self.captured.completeness.gaps.is_empty() {
-                    self.commit_baseline(&runs, version);
-                } else {
-                    self.clear_baseline(version);
-                }
-                self.retain_image_layers(version);
-                bytes
-            }
+        match outcome {
+            Ok(bytes) => Ok(bytes),
             Err(error) => {
                 crate::dirty::clear_full_start();
-                self.clear_baseline(version);
                 for key in claimed {
                     crate::dedup::dedup_table().remove(&key);
                 }
-                return Err(error);
+                Err(error)
             }
-        };
-        Ok(bytes)
+        }
     }
 
     fn encode_stream(
@@ -1329,12 +1373,11 @@ impl Item {
         stage: ContentStage,
         frame: u32,
         claimed: &mut Vec<[u8; 16]>,
-    ) -> Result<(u64, Vec<BaselineRun>), lampas_format::Error> {
+    ) -> Result<u64, lampas_format::Error> {
         let bytes = self.byte_len();
         let resource = self.captured.content.resource();
         let category = self.captured.content.category();
-        let (manifest, runs) =
-            encode_manifest(self, prepared.map(Arc::as_ref), content, stage, claimed)?;
+        let manifest = encode_manifest(self, prepared.map(Arc::as_ref), content, stage, claimed)?;
         let header = Record::ContentHeader {
             resource,
             stage,
@@ -1357,15 +1400,82 @@ impl Item {
             (ids::CONTENT_SUMMARY, category, summary),
             (ids::CONTENT, category, manifest),
         ])?;
-        Ok((bytes, runs))
+        Ok(bytes)
     }
 
-    fn commit_baseline(&self, runs: &[BaselineRun], version: u64) {
+    fn finalize_baseline(&mut self, version: u64) {
+        self.captured.completeness = self.completeness();
+        self.baseline = self.plan_baseline();
+        if self.captured.completeness.gaps.is_empty() {
+            self.commit_baseline(version);
+        } else {
+            self.clear_baseline(version);
+        }
+        self.retain_image_layers(version);
+    }
+
+    fn plan_baseline(&self) -> Vec<BaselineRun> {
+        let size = |pieces: Option<&PieceSet>| pieces.map_or(0, |set| set.size);
+        match &self.captured.content {
+            Content::Buffer { .. } => {
+                let pieces = self.buffer_pieces.as_ref();
+                vec![plan_run(pieces, BaselineTarget::Buffer, 0, 0, size(pieces))]
+            }
+            Content::Image { layers, .. } => layers
+                .iter()
+                .enumerate()
+                .map(|(index, layer)| {
+                    let pieces = self.layers.get(index).and_then(Option::as_ref);
+                    plan_run(
+                        pieces,
+                        BaselineTarget::Image((
+                            aspect_key(layer.aspect),
+                            layer.mip_level,
+                            layer.array_layer,
+                            layer.sample,
+                        )),
+                        0,
+                        0,
+                        size(pieces),
+                    )
+                })
+                .collect(),
+            Content::Memory { ranges, .. } => ranges
+                .iter()
+                .enumerate()
+                .map(|(index, range)| {
+                    let pieces = self.layers.get(index).and_then(Option::as_ref);
+                    plan_run(
+                        pieces,
+                        BaselineTarget::Memory(range.offset),
+                        range.offset,
+                        0,
+                        size(pieces),
+                    )
+                })
+                .collect(),
+            Content::Sparse { ranges, .. } => ranges
+                .iter()
+                .map(|range| {
+                    plan_run(
+                        self.buffer_pieces.as_ref(),
+                        BaselineTarget::Buffer,
+                        range.offset,
+                        range.offset,
+                        u64::from(range.len),
+                    )
+                })
+                .collect(),
+            Content::Alias { .. } => Vec::new(),
+        }
+    }
+
+    fn commit_baseline(&self, version: u64) {
         if self.terminal {
             return;
         }
         let id = self.captured.content.resource();
-        for run in runs {
+        for run in &self.baseline {
             let expected = run.len.div_ceil(crate::dedup::DEDUP_BLOCK_BYTES);
             assert_eq!(
                 run.keys.len() as u64,
@@ -1529,6 +1639,7 @@ impl Snapshot {
         mappings: &HashMap<usize, crate::memory::Mapping>,
         stage: ContentStage,
         frame_index: u32,
+        version: u64,
         terminal: bool,
         warnings: &mut Vec<String>,
         busy: u64,
@@ -1597,6 +1708,7 @@ impl Snapshot {
                 gaps: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
+                baseline: Vec::new(),
                 claims: Vec::new(),
             }));
         }
@@ -1636,6 +1748,7 @@ impl Snapshot {
                 gaps: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
+                baseline: Vec::new(),
                 claims: Vec::new(),
             }));
         }
@@ -1665,6 +1778,7 @@ impl Snapshot {
                 gaps: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
+                baseline: Vec::new(),
                 claims: Vec::new(),
             }));
             memory_items.push((request.id, first));
@@ -1815,6 +1929,7 @@ impl Snapshot {
                         )
                     })
                     .collect(),
+                baseline: Vec::new(),
                 claims: Vec::new(),
             }));
             group_items.insert(*id, (first, group));
@@ -2235,6 +2350,9 @@ impl Snapshot {
                     None => claim.commit(),
                 }
             }
+        }
+        for item in items.iter_mut().flatten() {
+            item.finalize_baseline(version);
         }
         Staged::Ready(Pending {
             sequence: 0,

@@ -29,7 +29,7 @@ fn known_ids_are_pairwise_distinct() {
             assert_ne!(id, other);
         }
     }
-    assert_eq!(ids::KNOWN.len(), 48);
+    assert_eq!(ids::KNOWN.len(), 50);
 }
 
 #[test]

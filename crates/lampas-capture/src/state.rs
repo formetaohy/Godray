@@ -5105,6 +5105,61 @@ pub fn binary_semaphore_snapshot() -> Vec<ObjectId> {
         .snapshot()
 }
 
+pub fn timeline_semaphore_snapshot() -> Vec<(ObjectId, u64)> {
+    let candidates: Vec<(ObjectId, vk::Device, vk::Semaphore, Arc<DeviceNext>)> = {
+        let pending = tables().pending_read();
+        let registry = tables().registry_read();
+        let devices: HashMap<u32, (usize, Arc<DeviceNext>)> = registry
+            .devices
+            .iter()
+            .map(|(raw, data)| (data.index, (*raw, Arc::clone(&data.next))))
+            .collect();
+        pending
+            .iter()
+            .filter_map(|(id, entry)| {
+                let Object::Semaphore(semaphore) = &entry.object else {
+                    return None;
+                };
+                if !semaphore.timeline {
+                    return None;
+                }
+                let (raw, next) = devices.get(&entry.device?)?;
+                let handle = tables().handles().handle(*id)?;
+                Some((
+                    *id,
+                    vk::Device::from_raw(*raw as u64),
+                    vk::Semaphore::from_raw(handle as u64),
+                    Arc::clone(next),
+                ))
+            })
+            .collect()
+    };
+    let mut values = BTreeMap::new();
+    for (id, device, semaphore, next) in candidates {
+        let Some(get) = next.get_semaphore_counter_value else {
+            continue;
+        };
+        let mut value = 0u64;
+        let result = unsafe { get(device, semaphore, &mut value) };
+        if result != vk::Result::SUCCESS {
+            continue;
+        }
+        let canonical = resolve_semaphore_alias(id);
+        values
+            .entry(canonical)
+            .and_modify(|existing: &mut u64| *existing = (*existing).max(value))
+            .or_insert(value);
+    }
+    values.into_iter().collect()
+}
+
+pub fn record_semaphore_external(external: lampas_model::vulkan::SemaphoreExternal) {
+    if !tables().capturing() {
+        return;
+    }
+    layer().record(lampas_model::Record::SemaphoreExternal(external));
+}
+
 pub fn resolve_semaphore_alias(id: ObjectId) -> ObjectId {
     let external = tables()
         .external_semaphores

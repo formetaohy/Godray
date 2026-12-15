@@ -38,7 +38,17 @@ pub unsafe extern "system" fn get_semaphore_win32_handle(
         let exported = if handle.is_null() {
             false
         } else {
-            state::note_semaphore_export(0, unsafe { *handle } as usize, id)
+            let handle = unsafe { *handle } as usize;
+            let recorded = state::note_semaphore_export(0, handle, id);
+            if recorded {
+                state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                    exported: state::resolve_semaphore_alias(id),
+                    imported: None,
+                    handle_kind: 0,
+                    handle: handle as u64,
+                });
+            }
+            recorded
         };
         if !exported {
             note(
@@ -71,7 +81,17 @@ pub unsafe extern "system" fn get_semaphore_fd(
             false
         } else {
             let value = unsafe { *fd };
-            value >= 0 && state::note_semaphore_export(1, value as usize, id)
+            let handle = value as usize;
+            let recorded = value >= 0 && state::note_semaphore_export(1, handle, id);
+            if recorded {
+                state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                    exported: state::resolve_semaphore_alias(id),
+                    imported: None,
+                    handle_kind: 1,
+                    handle: handle as u64,
+                });
+            }
+            recorded
         };
         if !exported {
             note(
@@ -103,7 +123,14 @@ pub unsafe extern "system" fn import_semaphore_win32_handle(
         let semaphore = unsafe { (*info).semaphore };
         let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
         let handle = unsafe { (*info).handle } as usize;
-        if !state::note_semaphore_import(0, handle, id) {
+        if state::note_semaphore_import(0, handle, id) {
+            state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                exported: state::resolve_semaphore_alias(id),
+                imported: Some(id),
+                handle_kind: 0,
+                handle: handle as u64,
+            });
+        } else {
             note(
                 ExternalSync::Import,
                 ObjectKind::Semaphore,
@@ -131,7 +158,14 @@ pub unsafe extern "system" fn import_semaphore_fd(
         let semaphore = unsafe { (*info).semaphore };
         let id = state::object_id_of(ObjectKind::Semaphore, semaphore.as_raw() as usize);
         let fd = unsafe { (*info).fd };
-        if fd < 0 || !state::note_semaphore_import(1, fd as usize, id) {
+        if fd >= 0 && state::note_semaphore_import(1, fd as usize, id) {
+            state::record_semaphore_external(lampas_model::vulkan::SemaphoreExternal {
+                exported: state::resolve_semaphore_alias(id),
+                imported: Some(id),
+                handle_kind: 1,
+                handle: fd as u64,
+            });
+        } else {
             note(
                 ExternalSync::Import,
                 ObjectKind::Semaphore,

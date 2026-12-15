@@ -53,6 +53,57 @@ fn frame_semaphores_round_trip_preserves_state() {
 }
 
 #[test]
+fn frame_timeline_round_trip_preserves_counters() {
+    let record = Record::FrameTimeline {
+        frame: 4,
+        values: vec![
+            (ObjectId::from_raw(21), 7),
+            (ObjectId::from_raw(22), 0x1_0000_0001),
+        ],
+    };
+    let decoded = round_trip(&record);
+    let Record::FrameTimeline { frame, values } = decoded else {
+        panic!("frame timeline decodes as frame timeline");
+    };
+    assert_eq!(frame, 4);
+    assert_eq!(
+        values,
+        vec![
+            (ObjectId::from_raw(21), 7),
+            (ObjectId::from_raw(22), 0x1_0000_0001)
+        ]
+    );
+    assert_eq!(record.chunk_id(), ids::FRAME_TIMELINE);
+    assert_eq!(record.category(), Category::Metadata);
+}
+
+#[test]
+fn semaphore_external_round_trip_preserves_lineage() {
+    let exported = lampas_model::vulkan::SemaphoreExternal {
+        exported: ObjectId::from_raw(31),
+        imported: None,
+        handle_kind: 0,
+        handle: 0x1234,
+    };
+    assert!(
+        matches!(round_trip(&Record::SemaphoreExternal(exported)), Record::SemaphoreExternal(value) if value == exported)
+    );
+    assert_eq!(
+        Record::SemaphoreExternal(exported).chunk_id(),
+        ids::SEMAPHORE_EXTERNAL
+    );
+    let imported = lampas_model::vulkan::SemaphoreExternal {
+        exported: ObjectId::from_raw(31),
+        imported: Some(ObjectId::from_raw(32)),
+        handle_kind: 1,
+        handle: 9,
+    };
+    assert!(
+        matches!(round_trip(&Record::SemaphoreExternal(imported)), Record::SemaphoreExternal(value) if value == imported)
+    );
+}
+
+#[test]
 fn object_destroyed_round_trip_preserves_id() {
     let record = Record::ObjectDestroyed(ObjectId::from_raw(991));
     let decoded = round_trip(&record);

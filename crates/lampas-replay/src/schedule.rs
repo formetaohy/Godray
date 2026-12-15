@@ -38,6 +38,7 @@ pub struct Plan {
     pub order: Vec<usize>,
     pub waits: Vec<Vec<SemaphoreSignal>>,
     pub external: Vec<Vec<(SemaphoreSignal, ExternalSource, u64)>>,
+    pub timelines: BTreeSet<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,11 +149,13 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
                     .collect()
             })
             .collect(),
+        timelines: timeline,
     })
 }
 
 pub struct Leading {
     pub signals: Vec<Vec<SemaphoreSignal>>,
+    pub timeline: BTreeMap<ObjectId, u64>,
     pub unsatisfied: BTreeSet<ObjectId>,
     pub unsatisfied_waits: usize,
 }
@@ -160,25 +163,45 @@ pub struct Leading {
 pub fn lead_frame_waits(
     plan: &mut Plan,
     signaled: &BTreeSet<ObjectId>,
+    timelines: &BTreeMap<ObjectId, u64>,
+    external_lineage: &BTreeMap<ObjectId, Vec<lampas_model::vulkan::SemaphoreExternal>>,
     local: impl Fn(usize, &SemaphoreSignal) -> bool,
 ) -> Leading {
     let mut signals: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); plan.waits.len()];
+    let mut timeline_lead = BTreeMap::new();
     let mut unsatisfied = BTreeSet::new();
     let mut unsatisfied_waits = 0usize;
     let mut led = BTreeSet::new();
     for index in 0..plan.waits.len() {
         let external = std::mem::take(&mut plan.external[index]);
         for (wait, source, sequence) in external {
-            if source == ExternalSource::SignaledBeforeFrame
-                && signaled.contains(&wait.semaphore)
-                && local(index, &wait)
-                && led.insert(wait.semaphore)
-            {
-                signals[index].push(wait);
-                plan.waits[index].push(wait);
+            if source == ExternalSource::Timeline {
+                let proven = timelines
+                    .get(&wait.semaphore)
+                    .copied()
+                    .is_some_and(|start| wait.value <= start);
+                if proven && local(index, &wait) {
+                    let start = timelines[&wait.semaphore];
+                    timeline_lead
+                        .entry(wait.semaphore)
+                        .and_modify(|value: &mut u64| *value = (*value).max(start))
+                        .or_insert(start);
+                    plan.waits[index].push(wait);
+                    continue;
+                }
+                unsatisfied_waits = unsatisfied_waits.saturating_add(1);
+                unsatisfied.insert(wait.semaphore);
+                plan.external[index].push((wait, source, sequence));
                 continue;
             }
             if source == ExternalSource::SignaledBeforeFrame {
+                let proven = signaled.contains(&wait.semaphore)
+                    || external_lineage.contains_key(&wait.semaphore);
+                if proven && local(index, &wait) && led.insert(wait.semaphore) {
+                    signals[index].push(wait);
+                    plan.waits[index].push(wait);
+                    continue;
+                }
                 unsatisfied_waits = unsatisfied_waits.saturating_add(1);
                 unsatisfied.insert(wait.semaphore);
             }
@@ -187,6 +210,7 @@ pub fn lead_frame_waits(
     }
     Leading {
         signals,
+        timeline: timeline_lead,
         unsatisfied,
         unsatisfied_waits,
     }
@@ -414,6 +438,15 @@ mod leading_tests {
             order: vec![0],
             waits: vec![Vec::new()],
             external: vec![external],
+            timelines: BTreeSet::new(),
+        }
+    }
+
+    fn wait_value(semaphore: ObjectId, value: u64) -> SemaphoreSignal {
+        SemaphoreSignal {
+            semaphore,
+            value,
+            stage_mask: 0,
         }
     }
 
@@ -426,7 +459,13 @@ mod leading_tests {
             4,
         )]);
         let signaled = BTreeSet::from([semaphore]);
-        let leading = lead_frame_waits(&mut value, &signaled, |_, _| true);
+        let leading = lead_frame_waits(
+            &mut value,
+            &signaled,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            |_, _| true,
+        );
         assert_eq!(value.waits[0].len(), 1);
         assert_eq!(leading.signals[0].len(), 1);
         assert_eq!(leading.unsatisfied_waits, 0);
@@ -441,7 +480,13 @@ mod leading_tests {
             4,
         )]);
         let signaled = BTreeSet::from([semaphore]);
-        let leading = lead_frame_waits(&mut value, &signaled, |_, _| false);
+        let leading = lead_frame_waits(
+            &mut value,
+            &signaled,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            |_, _| false,
+        );
         assert!(value.waits[0].is_empty());
         assert_eq!(leading.unsatisfied_waits, 1);
         assert!(leading.unsatisfied.contains(&semaphore));
@@ -451,7 +496,13 @@ mod leading_tests {
             ExternalSource::SignaledBeforeFrame,
             4,
         )]);
-        let leading = lead_frame_waits(&mut value, &BTreeSet::new(), |_, _| true);
+        let leading = lead_frame_waits(
+            &mut value,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            |_, _| true,
+        );
         assert_eq!(leading.unsatisfied_waits, 1);
     }
 
@@ -465,11 +516,92 @@ mod leading_tests {
                 vec![(wait(semaphore), ExternalSource::SignaledBeforeFrame, 1)],
                 vec![(wait(semaphore), ExternalSource::SignaledBeforeFrame, 2)],
             ],
+            timelines: BTreeSet::new(),
         };
         let signaled = BTreeSet::from([semaphore]);
-        let leading = lead_frame_waits(&mut value, &signaled, |_, _| true);
+        let leading = lead_frame_waits(
+            &mut value,
+            &signaled,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            |_, _| true,
+        );
         assert_eq!(leading.signals[0].len(), 1);
         assert!(leading.signals[1].is_empty());
         assert_eq!(leading.unsatisfied_waits, 1);
+    }
+
+    #[test]
+    fn captured_frame_start_counter_leads_timeline_waits() {
+        let semaphore = ObjectId::from_raw(54);
+        let mut value = make_plan(vec![
+            (wait_value(semaphore, 5), ExternalSource::Timeline, 1),
+            (wait_value(semaphore, 5), ExternalSource::Timeline, 2),
+        ]);
+        value.timelines.insert(semaphore);
+        let timelines = BTreeMap::from([(semaphore, 5)]);
+        let leading = lead_frame_waits(
+            &mut value,
+            &BTreeSet::new(),
+            &timelines,
+            &BTreeMap::new(),
+            |_, _| true,
+        );
+        assert_eq!(value.waits[0].len(), 2);
+        assert!(value.waits[0].iter().all(|wait| wait.value == 5));
+        assert_eq!(leading.timeline.get(&semaphore), Some(&5));
+        assert_eq!(leading.unsatisfied_waits, 0);
+    }
+
+    #[test]
+    fn a_timeline_wait_beyond_the_captured_counter_stays_unproven() {
+        let semaphore = ObjectId::from_raw(55);
+        let mut value = make_plan(vec![(
+            wait_value(semaphore, 6),
+            ExternalSource::Timeline,
+            1,
+        )]);
+        value.timelines.insert(semaphore);
+        let timelines = BTreeMap::from([(semaphore, 5)]);
+        let leading = lead_frame_waits(
+            &mut value,
+            &BTreeSet::new(),
+            &timelines,
+            &BTreeMap::new(),
+            |_, _| true,
+        );
+        assert!(value.waits[0].is_empty());
+        assert!(leading.timeline.is_empty());
+        assert_eq!(leading.unsatisfied_waits, 1);
+        assert!(leading.unsatisfied.contains(&semaphore));
+    }
+
+    #[test]
+    fn external_lineage_leads_binary_waits_without_a_known_state() {
+        let semaphore = ObjectId::from_raw(56);
+        let mut value = make_plan(vec![(
+            wait(semaphore),
+            ExternalSource::SignaledBeforeFrame,
+            1,
+        )]);
+        let lineage = BTreeMap::from([(
+            semaphore,
+            vec![lampas_model::vulkan::SemaphoreExternal {
+                exported: semaphore,
+                imported: None,
+                handle_kind: 0,
+                handle: 1,
+            }],
+        )]);
+        let leading = lead_frame_waits(
+            &mut value,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &lineage,
+            |_, _| true,
+        );
+        assert_eq!(value.waits[0].len(), 1);
+        assert_eq!(leading.signals[0].len(), 1);
+        assert_eq!(leading.unsatisfied_waits, 0);
     }
 }

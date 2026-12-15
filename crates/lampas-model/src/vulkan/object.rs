@@ -3066,6 +3066,32 @@ impl Semaphore {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemaphoreExternal {
+    pub exported: ObjectId,
+    pub imported: Option<ObjectId>,
+    pub handle_kind: u8,
+    pub handle: u64,
+}
+
+impl SemaphoreExternal {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.exported.raw());
+        put_option_u32(writer, self.imported.map(|id| id.raw()));
+        writer.u8(self.handle_kind);
+        writer.u64(self.handle);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            exported: ObjectId::from_raw(reader.u32()?),
+            imported: get_option_u32(reader)?.map(ObjectId::from_raw),
+            handle_kind: reader.u8()?,
+            handle: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Swapchain {
     pub format: u32,

@@ -210,7 +210,8 @@ fn copy_frames(
                     copy_chunk(source, spool, &chunk)?;
                 }
             }
-            Some(Record::FrameSemaphores { frame, .. }) => {
+            Some(Record::FrameSemaphores { frame, .. })
+            | Some(Record::FrameTimeline { frame, .. }) => {
                 if frame == plan.frame {
                     copy_chunk(source, spool, &chunk)?;
                 }

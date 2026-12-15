@@ -289,6 +289,11 @@ pub enum Record {
         frame: u32,
         signaled: Vec<ObjectId>,
     },
+    FrameTimeline {
+        frame: u32,
+        values: Vec<(ObjectId, u64)>,
+    },
+    SemaphoreExternal(crate::vulkan::SemaphoreExternal),
     QueryResult(crate::vulkan::query::QueryResult),
     QueryClock(crate::vulkan::query::QueryClock),
     ShaderGroupHandles {
@@ -352,6 +357,8 @@ impl Record {
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
             Self::FrameSemaphores { .. } => ids::FRAME_SEMAPHORES,
+            Self::FrameTimeline { .. } => ids::FRAME_TIMELINE,
+            Self::SemaphoreExternal(_) => ids::SEMAPHORE_EXTERNAL,
             Self::QueryResult(_) => ids::QUERY_RESULT,
             Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::ShaderGroupHandles { .. } => ids::SHADER_GROUP_HANDLES,
@@ -492,6 +499,15 @@ impl Record {
                     Ok(())
                 })?;
             }
+            Self::FrameTimeline { frame, values } => {
+                writer.u32(*frame);
+                put_vec(&mut writer, values, |writer, (semaphore, value)| {
+                    writer.u32(semaphore.raw());
+                    writer.u64(*value);
+                    Ok(())
+                })?;
+            }
+            Self::SemaphoreExternal(external) => external.encode(&mut writer),
             Self::QueryResult(result) => result.encode(&mut writer)?,
             Self::QueryClock(clock) => clock.encode(&mut writer)?,
             Self::ShaderGroupHandles {
@@ -652,6 +668,15 @@ impl Record {
                 frame: reader.u32()?,
                 signaled: get_vec(&mut reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             }
+        } else if id == ids::FRAME_TIMELINE {
+            Self::FrameTimeline {
+                frame: reader.u32()?,
+                values: get_vec(&mut reader, |reader| {
+                    Ok((ObjectId::from_raw(reader.u32()?), reader.u64()?))
+                })?,
+            }
+        } else if id == ids::SEMAPHORE_EXTERNAL {
+            Self::SemaphoreExternal(crate::vulkan::SemaphoreExternal::decode(&mut reader)?)
         } else if id == ids::QUERY_RESULT {
             Self::QueryResult(crate::vulkan::query::QueryResult::decode(&mut reader)?)
         } else if id == ids::QUERY_CLOCK {

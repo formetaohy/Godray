@@ -6251,19 +6251,29 @@ impl Replayer {
             .get(&frame)
             .cloned()
             .unwrap_or_default();
+        let timelines = capture
+            .timeline_values
+            .get(&frame)
+            .cloned()
+            .unwrap_or_default();
         let mut realms = Vec::with_capacity(operations.len());
         for operation in &operations {
             realms.push(operation_realm(&self.federation, capture, operation)?);
         }
-        let planned = crate::schedule::lead_frame_waits(&mut plan, &signaled, |index, wait| {
-            semaphore_realm(capture, wait.semaphore) == Some(realms[index])
-        });
+        let planned = crate::schedule::lead_frame_waits(
+            &mut plan,
+            &signaled,
+            &timelines,
+            &capture.semaphore_external,
+            |index, wait| semaphore_realm(capture, wait.semaphore) == Some(realms[index]),
+        );
         let before_frame_waits = planned.unsatisfied_waits;
         let before_frame_semaphores = planned.unsatisfied;
         let mut leading = planned.signals;
+        self.signal_timeline_leading(capture, &planned.timeline)?;
         if before_frame_waits > 0 {
             self.warnings.push(format!(
-                "{before_frame_waits} wait(s) on semaphore(s) {} that the capture signals before frame {frame} were treated as satisfied, because replay starts from the content the capture holds for that moment",
+                "{before_frame_waits} wait(s) on semaphore(s) {} that the capture does not prove were signaled before frame {frame} were treated as satisfied, because replay starts from the content the capture holds for that moment",
                 before_frame_semaphores
                     .iter()
                     .map(|semaphore| format!("#{}", semaphore.raw()))
@@ -7181,6 +7191,40 @@ impl Replayer {
             .iter()
             .map(|signal| self.semaphore_handle(signal))
             .collect()
+    }
+
+    fn signal_timeline_leading(
+        &mut self,
+        capture: &Capture,
+        values: &BTreeMap<ObjectId, u64>,
+    ) -> Result<(), Error> {
+        for (&semaphore, &value) in values {
+            let Some(handle) = self.scene.semaphores.get(&semaphore).copied() else {
+                continue;
+            };
+            let initial = capture
+                .objects
+                .get(semaphore)
+                .and_then(|entry| match &entry.object {
+                    Object::Semaphore(semaphore) if semaphore.timeline => {
+                        Some(semaphore.initial_value)
+                    }
+                    _ => None,
+                })
+                .ok_or(Error::MissingObject(semaphore.raw()))?;
+            if value <= initial {
+                continue;
+            }
+            let owner = self.scene.owner(semaphore)?;
+            let device = &self.federation.realm(owner).device;
+            let info = ash::vk::SemaphoreSignalInfo::default()
+                .semaphore(handle)
+                .value(value);
+            check("vkSignalSemaphore", unsafe {
+                device.signal_semaphore(&info)
+            })?;
+        }
+        Ok(())
     }
 
     fn signal_leading(

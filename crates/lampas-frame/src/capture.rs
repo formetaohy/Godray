@@ -346,6 +346,8 @@ pub struct Capture {
     pub query_origin: BTreeMap<u32, f64>,
     pub frame_ops: Vec<FrameOp>,
     pub signaled_semaphores: BTreeMap<u32, BTreeSet<ObjectId>>,
+    pub timeline_values: BTreeMap<u32, BTreeMap<ObjectId, u64>>,
+    pub semaphore_external: BTreeMap<ObjectId, Vec<lampas_model::vulkan::SemaphoreExternal>>,
     pub warnings: Vec<String>,
     pub frames: Vec<u32>,
     pub path: PathBuf,
@@ -679,6 +681,8 @@ impl Capture {
             query_origin: BTreeMap::new(),
             frame_ops: Vec::new(),
             signaled_semaphores: BTreeMap::new(),
+            timeline_values: BTreeMap::new(),
+            semaphore_external: BTreeMap::new(),
             warnings: Vec::new(),
             frames: Vec::new(),
             path: PathBuf::new(),
@@ -1150,6 +1154,18 @@ impl Capture {
                     capture
                         .signaled_semaphores
                         .insert(frame, signaled.into_iter().collect());
+                }
+                Record::FrameTimeline { frame, values } => {
+                    capture
+                        .timeline_values
+                        .insert(frame, values.into_iter().collect());
+                }
+                Record::SemaphoreExternal(external) => {
+                    capture
+                        .semaphore_external
+                        .entry(external.exported)
+                        .or_default()
+                        .push(external);
                 }
                 Record::Warning(message) => capture.warnings.push(message),
             }

@@ -198,7 +198,9 @@ impl JobState {
             crate::state::capture_fault(format!(
                 "content snapshot {sequence} assembly panicked and its content was dropped"
             ));
+            lanes.jobs.remove(sequence);
             lanes.shared.deposit(self.failure_resolved(sequence));
+            complete_sequence(lanes, sequence);
         }
     }
 
@@ -222,6 +224,7 @@ impl JobState {
             bytes: self.bytes.load(Ordering::Acquire),
         };
         lanes.shared.deposit(resolved);
+        complete_sequence(lanes, sequence);
     }
 }
 
@@ -294,11 +297,14 @@ fn prepare(task: PrepareTask, lanes: &Lanes) {
             }
             let prepared = Arc::new(prepared);
             for index in indices {
-                lanes.encode.push(EncodeTask {
-                    sequence,
-                    index,
-                    prepared: Some(Arc::clone(&prepared)),
-                });
+                schedule_encode(
+                    lanes,
+                    EncodeTask {
+                        sequence,
+                        index,
+                        prepared: Some(Arc::clone(&prepared)),
+                    },
+                );
             }
         }
         Ok((Err(failure), warnings)) => {
@@ -329,11 +335,14 @@ fn countdown(job: &JobState, sequence: u64, lanes: &Lanes, indices: Vec<usize>) 
         }
     }
     for index in indices {
-        lanes.encode.push(EncodeTask {
-            sequence,
-            index,
-            prepared: None,
-        });
+        schedule_encode(
+            lanes,
+            EncodeTask {
+                sequence,
+                index,
+                prepared: None,
+            },
+        );
     }
 }
 
@@ -360,7 +369,6 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
             job.content.as_ref(),
             job.stage,
             job.frame_index,
-            sequence,
         )
     }));
     match outcome {
@@ -382,11 +390,55 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
     job.finish_item(sequence, lanes);
 }
 
+#[derive(Default)]
+struct EncodeGate {
+    next: u64,
+    completed: BTreeSet<u64>,
+    pending: BTreeMap<u64, VecDeque<EncodeTask>>,
+}
+
 pub(crate) struct Lanes {
     shared: Arc<Shared>,
     prepare: Arc<TaskQueue<PrepareTask>>,
     encode: Arc<TaskQueue<EncodeTask>>,
+    gate: Mutex<EncodeGate>,
     jobs: Jobs,
+}
+
+fn schedule_encode(lanes: &Lanes, task: EncodeTask) {
+    let sequence = task.sequence;
+    let mut gate = lock(&lanes.gate);
+    if sequence == gate.next {
+        drop(gate);
+        lanes.encode.push(task);
+    } else if sequence > gate.next {
+        gate.pending.entry(sequence).or_default().push_back(task);
+    } else {
+        drop(gate);
+        panic!("lampas content snapshot {sequence} scheduled encoding after its turn");
+    }
+}
+
+fn complete_sequence(lanes: &Lanes, sequence: u64) {
+    let mut released = Vec::new();
+    {
+        let mut gate = lock(&lanes.gate);
+        gate.completed.insert(sequence);
+        loop {
+            let current = gate.next;
+            if !gate.completed.remove(&current) {
+                break;
+            }
+            gate.next = current.saturating_add(1);
+            let next = gate.next;
+            if let Some(tasks) = gate.pending.remove(&next) {
+                released.extend(tasks);
+            }
+        }
+    }
+    for task in released {
+        lanes.encode.push(task);
+    }
 }
 
 pub(crate) struct Jobs {
@@ -461,6 +513,7 @@ impl Executor {
             }),
             prepare: Arc::new(TaskQueue::default()),
             encode: Arc::new(TaskQueue::default()),
+            gate: Mutex::new(EncodeGate::default()),
             jobs: Jobs {
                 map: Mutex::new(BTreeMap::new()),
             },
@@ -519,9 +572,12 @@ impl Executor {
     }
 
     pub fn submit(&mut self, mut pending: Pending) -> u64 {
-        let sequence = self.sequence;
+        let sequence = pending.sequence;
+        assert_eq!(
+            sequence, self.sequence,
+            "lampas content snapshots enter the executor in sequence order"
+        );
         self.sequence = self.sequence.saturating_add(1);
-        pending.sequence = sequence;
         let total = pending.item_count();
         let reads = std::mem::take(&mut pending.reads);
         let read_count = reads.len();
@@ -560,11 +616,14 @@ impl Executor {
                 .push(PrepareTask::Read { sequence, read });
         }
         for index in hosts {
-            self.lanes.encode.push(EncodeTask {
-                sequence,
-                index,
-                prepared: None,
-            });
+            schedule_encode(
+                &self.lanes,
+                EncodeTask {
+                    sequence,
+                    index,
+                    prepared: None,
+                },
+            );
         }
         if total == 0 && read_count == 0 {
             job.finish(sequence, &self.lanes);
@@ -671,6 +730,7 @@ mod tests {
             }),
             prepare: Arc::new(TaskQueue::default()),
             encode: Arc::new(TaskQueue::default()),
+            gate: Mutex::new(EncodeGate::default()),
             jobs: Jobs {
                 map: Mutex::new(BTreeMap::new()),
             },
@@ -773,6 +833,47 @@ mod tests {
         state.finish_read(5, &lanes);
         let resolved = finished(&lanes, 5).expect("the read completion finishes the job");
         assert_eq!(resolved.sequence, 5);
+    }
+
+    #[test]
+    fn encode_tasks_wait_for_the_previous_sequence() {
+        let lanes = lanes();
+        schedule_encode(
+            &lanes,
+            EncodeTask {
+                sequence: 1,
+                index: 0,
+                prepared: None,
+            },
+        );
+        assert!(lanes.encode.try_pop().is_none());
+        schedule_encode(
+            &lanes,
+            EncodeTask {
+                sequence: 0,
+                index: 0,
+                prepared: None,
+            },
+        );
+        assert!(lanes.encode.try_pop().is_some());
+        complete_sequence(&lanes, 0);
+        assert!(lanes.encode.try_pop().is_some());
+    }
+
+    #[test]
+    fn later_completed_empty_sequence_does_not_stall_the_gate() {
+        let lanes = lanes();
+        complete_sequence(&lanes, 1);
+        complete_sequence(&lanes, 0);
+        schedule_encode(
+            &lanes,
+            EncodeTask {
+                sequence: 2,
+                index: 0,
+                prepared: None,
+            },
+        );
+        assert!(lanes.encode.try_pop().is_some());
     }
 
     #[test]
