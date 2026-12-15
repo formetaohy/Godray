@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{Capability, Op, StorageClass};
 
-use crate::rewrite::load_module;
+use crate::rewrite::load_analysis_module;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BdaUse {
@@ -73,9 +73,13 @@ fn all_instructions(module: &rspirv::dr::Module) -> impl Iterator<Item = &Instru
 }
 
 pub fn classify(words: &[u32]) -> BdaUse {
-    let Ok(module) = load_module(words) else {
+    let Ok(analysis) = load_analysis_module(words) else {
         return BdaUse::Writes;
     };
+    if analysis.edits.altered_function || analysis.edits.altered_semantics {
+        return BdaUse::Writes;
+    }
+    let module = analysis.module;
     if !physical(&module.capabilities) {
         return BdaUse::Never;
     }

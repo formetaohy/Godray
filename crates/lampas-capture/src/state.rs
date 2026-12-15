@@ -259,6 +259,7 @@ pub struct PhysicalDeviceData {
     pub depth_resolve_modes: u32,
     pub stencil_resolve_modes: u32,
     pub resolve_modes_known: bool,
+    pub driver_state_captured: bool,
 }
 
 impl PhysicalDeviceData {
@@ -284,6 +285,7 @@ impl PhysicalDeviceData {
             depth_resolve_modes: 0,
             stencil_resolve_modes: 0,
             resolve_modes_known: false,
+            driver_state_captured: false,
         }
     }
 
@@ -4351,6 +4353,21 @@ pub fn physical_device_index_shared(physical_device: vk::PhysicalDevice) -> u32 
         .physical_devices
         .insert(key, PhysicalDeviceData::new(index));
     index
+}
+
+pub fn claim_driver_state_shared(physical_device: vk::PhysicalDevice) -> Option<u32> {
+    let key = physical_device.as_raw() as usize;
+    let index = physical_device_index_shared(physical_device);
+    let mut registry = tables().registry_write();
+    let data = registry
+        .physical_devices
+        .entry(key)
+        .or_insert_with(|| PhysicalDeviceData::new(index));
+    if data.driver_state_captured {
+        return None;
+    }
+    data.driver_state_captured = true;
+    Some(data.index)
 }
 
 pub fn register_physical_devices_shared(

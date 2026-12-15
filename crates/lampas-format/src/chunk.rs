@@ -44,6 +44,7 @@ pub mod ids {
     pub const CAPTURE_INFO: ChunkId = chunk_id(b"CINF");
     pub const INSTANCE: ChunkId = chunk_id(b"INST");
     pub const PHYSICAL_DEVICE: ChunkId = chunk_id(b"PHYS");
+    pub const DRIVER_STATE: ChunkId = chunk_id(b"DRVS");
     pub const DEVICE: ChunkId = chunk_id(b"DEVI");
     pub const OBJECT_CREATED: ChunkId = chunk_id(b"OBJC");
     pub const OBJECT_DESTROYED: ChunkId = chunk_id(b"OBJD");
@@ -154,10 +155,11 @@ pub mod ids {
     pub const D3D11_CLASS_INSTANCE: ChunkId = chunk_id(b"D1IN");
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
 
-    pub const KNOWN: [ChunkId; 112] = [
+    pub const KNOWN: [ChunkId; 113] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
+        DRIVER_STATE,
         DEVICE,
         OBJECT_CREATED,
         OBJECT_DESTROYED,

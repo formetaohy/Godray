@@ -271,6 +271,47 @@ fn mesh_interface_reads_output_variables_payload_and_spec_overrides() {
 }
 
 #[test]
+fn mesh_interface_accepts_new_spirv_metadata_and_rejects_unknown_layout_annotations() {
+    fn extended_module(model: u32) -> Vec<u32> {
+        let mut words = HEADER.to_vec();
+        words.extend(inst(Op::Capability, &[1]));
+        words.extend(inst(Op::Capability, &[5453]));
+        words.extend(inst(Op::MemoryModel, &[0, 1]));
+        let mut entry = vec![model, 1];
+        entry.extend(pack_name("main"));
+        words.extend(inst(Op::EntryPoint, &entry));
+        words
+    }
+    let mut words = extended_module(MESH_EXT);
+    mesh_modes(&mut words, MODE_OUTPUT_TRIANGLES_EXT);
+    words.extend(inst(Op::ExecutionMode, &[1, 5452]));
+    words.extend(inst(Op::Decorate, &[1, 5440]));
+    let interface = analyze(&words).unwrap();
+    assert_eq!(interface.topology, Some(Topology::Triangle));
+    assert_eq!(interface.max_vertices, 64);
+
+    let mut words = extended_module(MESH_EXT);
+    mesh_modes(&mut words, MODE_OUTPUT_TRIANGLES_EXT);
+    words.extend(inst(Op::TypeFloat, &[3, 32]));
+    words.extend(inst(Op::Decorate, &[3, 5440]));
+    assert!(matches!(
+        analyze(&words),
+        Err(Error::UnsupportedAnnotation { value: 5440 })
+    ));
+
+    let mut words = extended_module(MESH_EXT);
+    mesh_modes(&mut words, MODE_OUTPUT_TRIANGLES_EXT);
+    words.extend(inst(Op::TypeVoid, &[2]));
+    let mut raw = vec![(4u32 << 16) | 5451];
+    raw.extend_from_slice(&[2, 20, 0]);
+    words.extend_from_slice(&raw);
+    assert!(matches!(
+        analyze(&words),
+        Err(Error::UnpreservedInstruction { opcode: 5451 })
+    ));
+}
+
+#[test]
 fn mesh_interface_rejects_malformed_output_and_payload_types() {
     let mut words = module(MESH_EXT, &[6]);
     mesh_modes(&mut words, MODE_OUTPUT_TRIANGLES_EXT);

@@ -566,7 +566,124 @@ fn rewrite_known(opcode: u16, instruction: &[u32]) -> KnownRewrite {
     KnownRewrite::Keep
 }
 
-fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
+#[derive(Clone)]
+pub struct PreservedEdits {
+    capabilities: Vec<Vec<u32>>,
+    execution_modes: Vec<Vec<u32>>,
+    decorations: Vec<Vec<u32>>,
+    undef: HashMap<u32, Vec<u32>>,
+    opaque_types: HashMap<u32, Vec<u32>>,
+    pub complete: bool,
+    pub altered_function: bool,
+    pub altered_semantics: bool,
+    pub dropped_decorations: bool,
+    pub dropped_annotation_targets: Vec<(u32, u32)>,
+    pub unpreservable_opcode: Option<u16>,
+}
+
+impl Default for PreservedEdits {
+    fn default() -> Self {
+        Self {
+            capabilities: Vec::new(),
+            execution_modes: Vec::new(),
+            decorations: Vec::new(),
+            undef: HashMap::new(),
+            opaque_types: HashMap::new(),
+            complete: true,
+            altered_function: false,
+            altered_semantics: false,
+            dropped_decorations: false,
+            dropped_annotation_targets: Vec::new(),
+            unpreservable_opcode: None,
+        }
+    }
+}
+
+impl PreservedEdits {
+    fn has_any(&self) -> bool {
+        !self.capabilities.is_empty()
+            || !self.execution_modes.is_empty()
+            || !self.decorations.is_empty()
+            || !self.undef.is_empty()
+            || !self.opaque_types.is_empty()
+    }
+
+    fn record(&mut self, opcode: u16) {
+        self.unpreservable_opcode.get_or_insert(opcode);
+    }
+
+    fn fail(&mut self, opcode: u16) {
+        self.complete = false;
+        self.record(opcode);
+    }
+
+    pub fn unpreserved_opcode(&self) -> Option<u32> {
+        if self.complete && !self.altered_semantics {
+            return None;
+        }
+        Some(u32::from(self.unpreservable_opcode.unwrap_or(0)))
+    }
+}
+
+pub struct SanitizedModule {
+    pub words: Vec<u32>,
+    pub edits: PreservedEdits,
+}
+
+pub struct AnalysisModule {
+    pub module: Module,
+    pub edits: PreservedEdits,
+}
+
+fn dropped_annotation_value(opcode: u16, instruction: &[u32]) -> Option<u32> {
+    use rspirv::spirv::Op;
+    let op = opcode as u32;
+    if op == Op::Decorate as u32 || op == Op::DecorateId as u32 || op == Op::DecorateString as u32 {
+        instruction.get(2).copied()
+    } else if op == Op::MemberDecorate as u32 || op == Op::MemberDecorateString as u32 {
+        instruction.get(3).copied()
+    } else {
+        None
+    }
+}
+
+fn is_annotation_opcode(opcode: u32) -> bool {
+    use rspirv::spirv::Op;
+    opcode == Op::Decorate as u32
+        || opcode == Op::MemberDecorate as u32
+        || opcode == Op::DecorationGroup as u32
+        || opcode == Op::GroupDecorate as u32
+        || opcode == Op::GroupMemberDecorate as u32
+        || opcode == Op::DecorateId as u32
+        || opcode == Op::DecorateString as u32
+        || opcode == Op::MemberDecorateString as u32
+}
+
+fn is_pre_debug_opcode(opcode: u32) -> bool {
+    use rspirv::spirv::Op;
+    opcode == Op::Capability as u32
+        || opcode == Op::Extension as u32
+        || opcode == Op::ExtInstImport as u32
+        || opcode == Op::MemoryModel as u32
+        || opcode == Op::EntryPoint as u32
+        || opcode == Op::ExecutionMode as u32
+        || opcode == Op::ExecutionModeId as u32
+}
+
+fn is_debug_opcode(opcode: u32) -> bool {
+    use rspirv::spirv::Op;
+    opcode == Op::SourceContinued as u32
+        || opcode == Op::Source as u32
+        || opcode == Op::SourceExtension as u32
+        || opcode == Op::Name as u32
+        || opcode == Op::MemberName as u32
+        || opcode == Op::String as u32
+        || opcode == Op::Line as u32
+        || opcode == Op::NoLine as u32
+        || opcode == Op::ModuleProcessed as u32
+}
+
+fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return None;
     }
@@ -583,6 +700,8 @@ fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
         cursor += length;
     }
     let mut output = words[..5].to_vec();
+    let mut edits = PreservedEdits::default();
+    let mut bound = *output.get(3).unwrap_or(&0);
     let mut in_function = false;
     let mut rewritten = false;
     for (index, &(opcode, instruction)) in raw.iter().enumerate() {
@@ -590,22 +709,57 @@ fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
         if known.is_some() {
             match rewrite_known(opcode, instruction) {
                 KnownRewrite::Keep => output.extend_from_slice(instruction),
-                KnownRewrite::Drop => rewritten = true,
+                KnownRewrite::Drop => {
+                    rewritten = true;
+                    if opcode as u32 == rspirv::spirv::Op::Capability as u32 {
+                        edits.capabilities.push(instruction.to_vec());
+                    } else if opcode as u32 == rspirv::spirv::Op::ExecutionMode as u32
+                        || opcode as u32 == rspirv::spirv::Op::ExecutionModeId as u32
+                    {
+                        edits.execution_modes.push(instruction.to_vec());
+                    } else if is_annotation_opcode(opcode as u32) {
+                        let value = dropped_annotation_value(opcode, instruction).unwrap_or(0);
+                        let target = instruction.get(1).copied().unwrap_or(0);
+                        edits.dropped_annotation_targets.push((target, value));
+                        edits.dropped_decorations = true;
+                        edits.decorations.push(instruction.to_vec());
+                    } else {
+                        if in_function {
+                            edits.altered_function = true;
+                        } else {
+                            edits.altered_semantics = true;
+                        }
+                        edits.fail(opcode);
+                    }
+                }
                 KnownRewrite::Replace(replacement) => {
                     rewritten = true;
                     output.extend_from_slice(&replacement);
+                    if opcode as u32 != rspirv::spirv::Op::Source as u32 {
+                        edits.fail(opcode);
+                    }
                 }
             }
         } else {
             rewritten = true;
+            if in_function {
+                edits.altered_function = true;
+            } else {
+                edits.altered_semantics = true;
+            }
+            edits.record(opcode);
             match unsupported_kind(opcode) {
                 Some(UnsupportedKind::Type) => {
-                    let result = instruction.get(1).copied().unwrap_or(0);
-                    let string = literal_string_words("LampasUnknownType");
-                    let total = 2 + string.len();
-                    output.push(code_in(total, rspirv::spirv::Op::TypeOpaque as u32));
-                    output.push(result);
-                    output.extend_from_slice(&string);
+                    if let Some(result) = instruction.get(1).copied() {
+                        let string = literal_string_words("LampasUnknownType");
+                        let total = 2 + string.len();
+                        output.push(code_in(total, rspirv::spirv::Op::TypeOpaque as u32));
+                        output.push(result);
+                        output.extend_from_slice(&string);
+                        edits.opaque_types.insert(result, instruction.to_vec());
+                    } else {
+                        edits.fail(opcode);
+                    }
                 }
                 Some(UnsupportedKind::Result) => {
                     if let (Some(result_type), Some(result_id)) =
@@ -616,15 +770,29 @@ fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
                             *result_type,
                             *result_id,
                         ]);
+                        edits.undef.insert(*result_id, instruction.to_vec());
+                    } else {
+                        edits.fail(opcode);
                     }
                 }
                 Some(UnsupportedKind::None) => {
                     if in_function {
-                        output.push(code_in(1, rspirv::spirv::Op::Nop as u32));
+                        let marker = bound;
+                        bound = bound.saturating_add(1);
+                        output[3] = bound;
+                        output.extend_from_slice(&[
+                            code_in(3, rspirv::spirv::Op::Undef as u32),
+                            0,
+                            marker,
+                        ]);
+                        edits.undef.insert(marker, instruction.to_vec());
+                    } else {
+                        edits.fail(opcode);
                     }
                 }
                 Some(UnsupportedKind::Terminator) => {
                     output.push(code_in(1, rspirv::spirv::Op::Unreachable as u32));
+                    edits.fail(opcode);
                 }
                 None => {
                     if in_function {
@@ -639,6 +807,7 @@ fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
                         };
                         output.push(code_in(1, replacement));
                     }
+                    edits.fail(opcode);
                 }
             }
         }
@@ -648,7 +817,10 @@ fn sanitize_words(words: &[u32]) -> Option<Vec<u32>> {
             in_function = false;
         }
     }
-    rewritten.then_some(output)
+    rewritten.then_some(SanitizedModule {
+        words: output,
+        edits,
+    })
 }
 
 pub fn load_compatible_module(words: &[u32]) -> Result<Module> {
@@ -658,9 +830,113 @@ pub fn load_compatible_module(words: &[u32]) -> Result<Module> {
             let Some(sanitized) = sanitize_words(words) else {
                 return Err(original);
             };
-            load_module(&sanitized)
+            load_module(&sanitized.words)
         }
     }
+}
+
+pub fn load_analysis_module(words: &[u32]) -> Result<AnalysisModule> {
+    match load_module(words) {
+        Ok(module) => Ok(AnalysisModule {
+            module,
+            edits: PreservedEdits::default(),
+        }),
+        Err(original) => {
+            let Some(sanitized) = sanitize_words(words) else {
+                return Err(original);
+            };
+            let module = load_module(&sanitized.words)?;
+            Ok(AnalysisModule {
+                module,
+                edits: sanitized.edits,
+            })
+        }
+    }
+}
+
+fn restore_preserved(words: Vec<u32>, edits: &PreservedEdits) -> Vec<u32> {
+    if !edits.has_any() || words.len() < 5 {
+        return words;
+    }
+    use rspirv::spirv::Op;
+    let mut instructions: Vec<Vec<u32>> = Vec::new();
+    let mut cursor = 5usize;
+    while cursor < words.len() {
+        let header = words[cursor];
+        let length = (header >> 16) as usize;
+        let opcode = (header & 0xffff) as u16;
+        if length == 0 || cursor + length > words.len() {
+            return words;
+        }
+        let instruction = &words[cursor..cursor + length];
+        if opcode == Op::Undef as u16
+            && length >= 3
+            && let Some(raw) = edits.undef.get(&instruction[2])
+        {
+            instructions.push(raw.clone());
+            cursor += length;
+            continue;
+        }
+        if opcode == Op::TypeOpaque as u16
+            && length >= 2
+            && let Some(raw) = edits.opaque_types.get(&instruction[1])
+        {
+            instructions.push(raw.clone());
+            cursor += length;
+            continue;
+        }
+        instructions.push(instruction.to_vec());
+        cursor += length;
+    }
+    let total = instructions.len();
+    let mut exec_insert = 0usize;
+    for (index, instruction) in instructions.iter().enumerate() {
+        let opcode = instruction[0] & 0xffff;
+        if is_pre_debug_opcode(opcode) {
+            exec_insert = index + 1;
+        }
+    }
+    let decor_insert = instructions
+        .iter()
+        .rposition(|instruction| is_annotation_opcode(instruction[0] & 0xffff))
+        .map(|index| index + 1)
+        .unwrap_or_else(|| {
+            instructions
+                .iter()
+                .enumerate()
+                .skip(exec_insert)
+                .find(|(_, instruction)| {
+                    let opcode = instruction[0] & 0xffff;
+                    !is_debug_opcode(opcode) && !is_annotation_opcode(opcode)
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(total)
+        });
+    let mut ordered: Vec<Vec<u32>> = Vec::with_capacity(total + 8);
+    for (index, instruction) in instructions.into_iter().enumerate() {
+        if index == exec_insert {
+            ordered.extend(edits.execution_modes.iter().cloned());
+        }
+        if index == decor_insert {
+            ordered.extend(edits.decorations.iter().cloned());
+        }
+        ordered.push(instruction);
+    }
+    if exec_insert == total {
+        ordered.extend(edits.execution_modes.iter().cloned());
+        if decor_insert == total {
+            ordered.extend(edits.decorations.iter().cloned());
+        }
+    } else if decor_insert == total {
+        ordered.extend(edits.decorations.iter().cloned());
+    }
+    let mut restored = Vec::with_capacity(words.len() + 16);
+    restored.extend_from_slice(&words[..5]);
+    restored.extend(edits.capabilities.iter().flatten().copied());
+    for instruction in ordered {
+        restored.extend_from_slice(&instruction);
+    }
+    restored
 }
 
 pub fn load_module(words: &[u32]) -> Result<Module> {
@@ -678,17 +954,36 @@ pub fn load_module(words: &[u32]) -> Result<Module> {
 pub struct EditModule {
     pub module: Module,
     next: u32,
+    preserved: PreservedEdits,
 }
 
 impl EditModule {
     pub fn parse(words: &[u32]) -> Result<Self> {
-        let module = load_module(words)?;
+        let (module, preserved) = match load_module(words) {
+            Ok(module) => (module, PreservedEdits::default()),
+            Err(original) => {
+                let Some(sanitized) = sanitize_words(words) else {
+                    return Err(original);
+                };
+                if !sanitized.edits.complete {
+                    return Err(Error::UnpreservedInstruction {
+                        opcode: u32::from(sanitized.edits.unpreservable_opcode.unwrap_or(0)),
+                    });
+                }
+                let module = load_module(&sanitized.words)?;
+                (module, sanitized.edits)
+            }
+        };
         let next = module
             .header
             .as_ref()
             .map(|header| header.bound)
             .unwrap_or(1);
-        Ok(Self { module, next })
+        Ok(Self {
+            module,
+            next,
+            preserved,
+        })
     }
 
     pub fn assemble(mut self) -> Vec<u32> {
@@ -705,7 +1000,7 @@ impl EditModule {
         for fun in &self.module.functions {
             fun.assemble_into(&mut words);
         }
-        words
+        restore_preserved(words, &self.preserved)
     }
 
     pub fn fresh_id(&mut self) -> Word {

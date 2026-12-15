@@ -1,9 +1,11 @@
 use lampas_core::{GraphicsApi, ObjectId, ObjectKind};
+use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
 use lampas_frame::Capture;
 use lampas_frame::capture::{ContentSummary, ObjectTable, ResourceContent};
+use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructure, Buffer, Completeness, Content, ContentSamples, ContentSnapshot,
-    ContentStage, MemoryBinding, Object,
+    ContentStage, DriverState, MemoryBinding, Object,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -20,6 +22,40 @@ fn buffer_snapshot(stage: ContentStage, buffer: ObjectId, data: &[u8]) -> Conten
         },
         completeness: Completeness::complete(),
     }
+}
+
+#[test]
+fn capture_loads_application_driver_state_records() {
+    let directory =
+        std::env::temp_dir().join(format!("lampas-frame-driver-state-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let state = DriverState {
+        physical_device: 0,
+        compat_uuid: [0xab; 16],
+        data: vec![1, 2, 3, 4],
+    };
+    objects
+        .push(
+            ids::DRIVER_STATE,
+            Category::Metadata,
+            &Record::DriverState(state.clone()).encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    let capture = Capture::load_metadata(&path).unwrap();
+    assert_eq!(capture.driver_states.get(&0), Some(&state));
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]

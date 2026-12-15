@@ -46,8 +46,8 @@ pub use layout::{
 };
 pub use mapping::{MappingSource, ShaderMapping};
 pub use metadata::{
-    CaptureInfo, DeviceInfo, DeviceQueue, FeatureBlock, InstanceInfo, MemoryHeap, MemoryType,
-    PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
+    CaptureInfo, DeviceInfo, DeviceQueue, DriverState, FeatureBlock, InstanceInfo,
+    MAX_DRIVER_STATE_BYTES, MemoryHeap, MemoryType, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
 };
 pub use object::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool,

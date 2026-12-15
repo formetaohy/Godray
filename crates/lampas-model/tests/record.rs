@@ -1,14 +1,16 @@
 use lampas_core::ObjectId;
+use lampas_core::binary::Writer;
 use lampas_format::ChunkId;
 use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_model::record::CommandRun;
 use lampas_model::vulkan::{
     CaptureInfo, CaptureOverhead, ContentSamples, ContentStage, CustomBorderColorEvent,
-    CustomBorderColorOp, DeviceInfo, DeviceQueue, HostDescriptorRange, HostDescriptorWrite,
-    ImageLayout, Indirect2Dispatch, InstanceInfo, LayoutRange, LinearImageMemory, MemoryBinding,
-    PhysicalDeviceInfo, QueryPoolReset, QueueInfo, RecordingBegin, ResourceDescriptor, SbtRegion,
-    SemaphoreExternal, ShaderMapping, SubresourceMemory, SubresourceRange,
+    CustomBorderColorOp, DeviceInfo, DeviceQueue, DriverState, HostDescriptorRange,
+    HostDescriptorWrite, ImageLayout, Indirect2Dispatch, InstanceInfo, LayoutRange,
+    LinearImageMemory, MAX_DRIVER_STATE_BYTES, MemoryBinding, PhysicalDeviceInfo, QueryPoolReset,
+    QueueInfo, RecordingBegin, ResourceDescriptor, SbtRegion, SemaphoreExternal, ShaderMapping,
+    SubresourceMemory, SubresourceRange,
 };
 use lampas_model::{Error, Record};
 
@@ -67,6 +69,11 @@ fn simple_record_variants_round_trip_and_report_identity() {
             timestamp_period: 1.5,
             device_uuid: [7_u8; 16],
             driver_uuid: [9_u8; 16],
+        }),
+        Record::DriverState(DriverState {
+            physical_device: 2,
+            compat_uuid: [0x5a; 16],
+            data: vec![0xde, 0xad, 0xbe, 0xef],
         }),
         Record::Device(DeviceInfo {
             physical_device: 1,
@@ -291,6 +298,37 @@ fn simple_record_variants_round_trip_and_report_identity() {
     );
     assert_eq!(Record::FrameBegin(0).chunk_id(), ids::FRAME_BEGIN);
     assert_eq!(Record::FrameEnd(0).chunk_id(), ids::FRAME_END);
+    let state = Record::DriverState(DriverState {
+        physical_device: 0,
+        compat_uuid: [1; 16],
+        data: vec![2; 3],
+    });
+    assert_eq!(state.chunk_id(), ids::DRIVER_STATE);
+    assert_eq!(state.category(), Category::Metadata);
+    let mut writer = Writer::new();
+    writer.u32(0);
+    writer.bytes(&[0; 16]);
+    writer.u32((MAX_DRIVER_STATE_BYTES + 1) as u32);
+    assert!(matches!(
+        Record::decode(ids::DRIVER_STATE, &writer.finish()),
+        Err(Error::OutOfRange {
+            kind: "application driver state bytes",
+            ..
+        })
+    ));
+    let oversized = DriverState {
+        physical_device: 0,
+        compat_uuid: [0; 16],
+        data: vec![0; MAX_DRIVER_STATE_BYTES + 1],
+    };
+    let mut writer = Writer::new();
+    assert!(matches!(
+        oversized.encode(&mut writer),
+        Err(Error::OutOfRange {
+            kind: "application driver state bytes",
+            ..
+        })
+    ));
 }
 
 #[test]

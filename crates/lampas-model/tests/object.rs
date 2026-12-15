@@ -47,6 +47,7 @@ fn sample_image() -> Image {
         view_formats: vec![37, 44],
         stencil_usage: Some(8),
         external_handle_types: 4,
+        downsample_factors: Some(0x15),
         initial_layout: 5,
         memory: MemoryBinding {
             memory: Some(ObjectId::from_raw(9)),

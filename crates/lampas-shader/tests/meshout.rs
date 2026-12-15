@@ -317,6 +317,72 @@ fn instrument_rewrites_mesh_output_and_assigns_aligned_slot_layout() {
     assert_instrumented_module(&instrumented.spirv, layout.spec_id);
 }
 
+fn contains_words(haystack: &[u32], needle: &[u32]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[test]
+fn instrument_preserves_new_spirv_metadata_and_instructions() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[5453]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![MESH_EXT, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    add_mesh_modes(&mut words, 3, 1);
+    words.extend(inst(Op::ExecutionMode, &[1, 5452]));
+    words.extend(inst(Op::Decorate, &[1, 5440]));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFloat, &[4, 32]));
+    words.extend(inst(Op::Constant, &[3, 8, 3]));
+    words.extend(inst(Op::Constant, &[3, 9, 1]));
+    words.extend(inst(Op::TypeFunction, &[5, 2]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 5]));
+    words.extend(inst(Op::Label, &[7]));
+    let unknown = {
+        let mut raw = vec![(5u32 << 16) | 5453];
+        raw.extend_from_slice(&[4, 6, 3, 3]);
+        raw
+    };
+    let unknown_no_result = {
+        let mut raw = vec![(5u32 << 16) | 5454];
+        raw.extend_from_slice(&[3, 3, 3, 3]);
+        raw
+    };
+    words.extend_from_slice(&unknown);
+    words.extend_from_slice(&unknown_no_result);
+    words.extend(inst(Op::SetMeshOutputsEXT, &[8, 9]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    let instrumented = instrument(&words, &InstrumentConfig::default()).unwrap();
+    assert!(contains_words(&instrumented.spirv, &unknown));
+    assert!(contains_words(&instrumented.spirv, &unknown_no_result));
+    assert!(contains_words(
+        &instrumented.spirv,
+        &inst(Op::Capability, &[5453])
+    ));
+    assert!(contains_words(
+        &instrumented.spirv,
+        &inst(Op::ExecutionMode, &[1, 5452])
+    ));
+    assert!(contains_words(
+        &instrumented.spirv,
+        &inst(Op::Decorate, &[1, 5440])
+    ));
+    assert!(
+        instrumented
+            .spirv
+            .windows(5)
+            .any(|window| window == unknown.as_slice())
+    );
+    let reflected = lampas_shader::Reflection::parse(&instrumented.spirv).unwrap();
+    assert_eq!(reflected.entry_points.len(), 1);
+}
+
 #[test]
 fn instrument_rewrites_task_module_and_assigns_payload_layout() {
     let mut words = module(TASK_EXT, &[9]);

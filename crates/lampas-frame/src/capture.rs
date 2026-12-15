@@ -7,9 +7,9 @@ use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, Content, ContentSnapshot, ContentStage,
     CustomBorderColorEvent, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
-    DescriptorSetContent, DeviceInfo, HostDescriptorWrite, HostEvent, InstanceInfo, LayoutRange,
-    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin,
-    Submission,
+    DescriptorSetContent, DeviceInfo, DriverState, HostDescriptorWrite, HostEvent, InstanceInfo,
+    LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording,
+    RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -326,6 +326,7 @@ pub struct Capture {
     pub info: Option<CaptureInfo>,
     pub instance: Option<InstanceInfo>,
     pub physical_devices: Vec<PhysicalDeviceInfo>,
+    pub driver_states: BTreeMap<u32, DriverState>,
     pub devices: Vec<DeviceInfo>,
     pub queues: BTreeMap<u32, QueueInfo>,
     pub objects: ObjectTable,
@@ -662,6 +663,7 @@ impl Capture {
             info: None,
             instance: None,
             physical_devices: Vec::new(),
+            driver_states: BTreeMap::new(),
             devices: Vec::new(),
             queues: BTreeMap::new(),
             objects: ObjectTable::default(),
@@ -975,6 +977,9 @@ impl Capture {
                     }
                 },
                 Record::Device(info) => capture.devices.push(info),
+                Record::DriverState(state) => {
+                    capture.driver_states.insert(state.physical_device, state);
+                }
                 Record::Queue(info) => {
                     capture.queues.insert(info.id, info);
                 }

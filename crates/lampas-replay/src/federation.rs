@@ -1,6 +1,6 @@
 use std::ffi::CStr;
 
-use ash::vk;
+use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 
@@ -115,6 +115,7 @@ impl Federation {
         if plans.is_empty() {
             return Err(Error::NoDevice);
         }
+        let mut warnings: Vec<String> = Vec::new();
         let shared = plans[0].profile.clone();
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
@@ -146,6 +147,30 @@ impl Federation {
                 .any(|extension| extension == "VK_EXT_debug_utils")
         {
             instance_extension_names.push("VK_EXT_debug_utils".to_owned());
+        }
+        let captured_with_driver_state: Vec<u32> = plans
+            .iter()
+            .filter(|plan| plan.driver_state.is_some())
+            .map(|plan| plan.physical_device)
+            .collect();
+        let driver_state_extension = !captured_with_driver_state.is_empty();
+        if driver_state_extension {
+            if available_instance_extensions
+                .iter()
+                .any(|extension| extension == crate::driver_state::EXTENSION)
+            {
+                if !instance_extension_names
+                    .iter()
+                    .any(|extension| extension == crate::driver_state::EXTENSION)
+                {
+                    instance_extension_names.push(crate::driver_state::EXTENSION.to_owned());
+                }
+            } else {
+                warnings.push(format!(
+                    "the capture holds application driver state for physical device(s) {captured_with_driver_state:?}, but this loader does not offer {}, so replay cannot restore it and driver-side compilation behavior may differ",
+                    crate::driver_state::EXTENSION
+                ));
+            }
         }
         let instance_extension_strings: Vec<std::ffi::CString> = instance_extension_names
             .iter()
@@ -234,13 +259,72 @@ impl Federation {
         } else {
             None
         };
-        let mut warnings: Vec<String> = Vec::new();
         let (physical_devices, choices) = crate::device::enumerate_physical_choices(&instance)?;
         let targets: Vec<Option<&str>> = plans
             .iter()
             .map(|plan| plan.target_physical_name.as_deref())
             .collect();
         let assigned = crate::device::assign_physical_devices(&targets, &choices, &mut warnings)?;
+        if driver_state_extension
+            && instance_extension_names
+                .iter()
+                .any(|extension| extension == crate::driver_state::EXTENSION)
+        {
+            let mut restored = std::collections::BTreeSet::new();
+            for index in 0..plans.len() {
+                let physical = physical_devices[assigned[index]];
+                if !restored.insert(physical.as_raw()) {
+                    continue;
+                }
+                let candidates: Vec<(u32, &lampas_model::vulkan::DriverState)> = plans
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| assigned[*position] == assigned[index])
+                    .filter_map(|(_, candidate)| {
+                        candidate
+                            .driver_state
+                            .as_ref()
+                            .map(|state| (candidate.physical_device, state))
+                    })
+                    .collect();
+                let Some((captured, state)) = candidates.first() else {
+                    continue;
+                };
+                if candidates.iter().skip(1).any(|(_, other)| *other != *state) {
+                    warnings.push(format!(
+                        "the capture holds conflicting application driver states for physical device(s) mapped to {}, so replay restores only captured physical device {captured}",
+                        choices[assigned[index]].name
+                    ));
+                }
+                match crate::driver_state::restore(&entry, &instance, physical, state) {
+                    Ok(crate::driver_state::Restore::Restored) => {}
+                    Ok(crate::driver_state::Restore::Unsupported(reason)) => warnings.push(format!(
+                        "application driver state for captured physical device {captured} cannot be restored: {reason}; replay continues without restored driver state"
+                    )),
+                    Ok(crate::driver_state::Restore::Incompatible { actual }) => {
+                        warnings.push(format!(
+                            "captured application driver state for physical device {captured} has compatibility UUID {} but {} reports {}; replay continues without restored driver state",
+                            crate::driver_state::uuid_text(&state.compat_uuid),
+                            choices[assigned[index]].name,
+                            crate::driver_state::uuid_text(&actual)
+                        ));
+                    }
+                    Err(error) => {
+                        if let Some(validation) = validation.as_ref() {
+                            unsafe {
+                                validation
+                                    .loader
+                                    .destroy_debug_utils_messenger(validation.messenger, None);
+                                instance.destroy_instance(None);
+                            }
+                        } else {
+                            unsafe { instance.destroy_instance(None) };
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
         let mut realms = Vec::with_capacity(plans.len());
         let mut first_error: Option<Error> = None;
         let results: Vec<Result<Realm, Error>> = std::thread::scope(|scope| {

@@ -8,7 +8,8 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::Category;
 use lampas_frame::{Capture, Frame, FrameOp};
 use lampas_model::vulkan::{
-    Buffer, DeviceInfo, MemoryBinding, Object, QueueInfo, Shader, Submission, SubmissionKind,
+    Buffer, DeviceInfo, DriverState, MemoryBinding, Object, QueueInfo, Shader, Submission,
+    SubmissionKind,
 };
 
 fn validation() -> Validation {
@@ -159,6 +160,14 @@ fn report_summary_and_resources_expose_capture_structure() {
     capture.file_bytes = 4096;
     capture.chunks = 3;
     capture.frames = vec![1, 2];
+    capture.driver_states.insert(
+        0,
+        DriverState {
+            physical_device: 0,
+            compat_uuid: [0xab; 16],
+            data: vec![0; 12],
+        },
+    );
     capture.warnings.push("warn".to_owned());
     capture
         .objects
@@ -181,6 +190,7 @@ fn report_summary_and_resources_expose_capture_structure() {
         "shaders 1 16B\n",
         "content 0 start=0 end=0 size=0B\n",
         "submits 0 presents=0\n",
+        "driverState physical=0 bytes=12B uuid=abababababababababababababababab\n",
         "warnings 1\nw warn\n",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in {text}");

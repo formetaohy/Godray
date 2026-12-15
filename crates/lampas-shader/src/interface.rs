@@ -4,7 +4,9 @@ use rspirv::dr::Operand;
 use rspirv::spirv::{BuiltIn, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
 use crate::error::{Error, Result};
-use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, literal32, load_module};
+use crate::rewrite::{
+    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, literal32, load_analysis_module,
+};
 
 const MAX_TYPE_DEPTH: u32 = 16;
 
@@ -482,8 +484,23 @@ fn collect_local_size(
 
 impl MeshInterface {
     pub fn analyze(words: &[u32], overrides: &SpecOverride) -> Result<Self> {
-        let module = load_module(words)?;
+        let analysis = load_analysis_module(words)?;
+        if let Some(opcode) = analysis.edits.unpreserved_opcode() {
+            return Err(Error::UnpreservedInstruction { opcode });
+        }
+        let module = analysis.module;
         let types = TypeIndex::collect(&module);
+        for (target, value) in &analysis.edits.dropped_annotation_targets {
+            if types.nodes.contains_key(target)
+                || types.variables.contains_key(target)
+                || module
+                    .types_global_values
+                    .iter()
+                    .any(|instruction| instruction.result_id == Some(*target))
+            {
+                return Err(Error::UnsupportedAnnotation { value: *value });
+            }
+        }
         let decorations = DecorationIndex::collect(&module);
         let mut constants = ConstantIndex::collect(&module, &decorations);
         for (spec_id, value) in &overrides.values {

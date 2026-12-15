@@ -20,6 +20,8 @@ pub enum Error {
     },
     #[error("unsupported: {0}")]
     MissingExtension(&'static str),
+    #[error("vkRestoreApplicationDriverStateNV failed with VkResult {0}")]
+    ApplicationDriverState(i32),
     #[error(
         "the captured device enabled {0}, which this device does not offer, so replay would not run the same device"
     )]

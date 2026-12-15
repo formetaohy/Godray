@@ -4,6 +4,7 @@ pub mod content;
 pub mod context;
 pub mod descriptor;
 pub mod device;
+pub mod driver_state;
 pub mod error;
 pub mod external;
 pub mod federation;

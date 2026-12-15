@@ -284,6 +284,7 @@ pub struct InstanceNext {
         FnGetPhysicalDeviceSparseImageFormatProperties,
     pub get_physical_device_image_format_properties2:
         Option<FnGetPhysicalDeviceImageFormatProperties2>,
+    pub get_application_driver_state_data: Option<FnGetApplicationDriverStateData>,
     pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
     pub get_physical_device_calibrateable_time_domains:
         Option<FnGetPhysicalDeviceCalibrateableTimeDomains>,
@@ -369,6 +370,11 @@ impl InstanceNext {
                 get_physical_device_image_format_properties2: load_alias!(
                     c"vkGetPhysicalDeviceImageFormatProperties2KHR",
                     c"vkGetPhysicalDeviceImageFormatProperties2"
+                ),
+                get_application_driver_state_data: instance_function_optional(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetApplicationDriverStateDataNV",
                 ),
                 get_physical_device_surface_capabilities: load_alias!(
                     c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
@@ -1075,6 +1081,9 @@ pub type FnCmdWriteAccelerationStructuresProperties = unsafe extern "system" fn(
     vk::QueryPool,
     u32,
 );
+pub type FnEnumerateInstanceExtensionProperties =
+    unsafe extern "system" fn(*const c_char, *mut u32, *mut vk::ExtensionProperties) -> vk::Result;
+
 pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" fn(
     vk::PhysicalDevice,
     *const c_char,
@@ -1083,6 +1092,9 @@ pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" f
 ) -> vk::Result;
 pub type FnGetPhysicalDeviceCalibrateableTimeDomains =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut i32) -> vk::Result;
+
+pub type FnGetApplicationDriverStateData =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut usize, *mut c_void) -> vk::Result;
 pub type FnGetImageSubresourceLayout = unsafe extern "system" fn(
     vk::Device,
     vk::Image,

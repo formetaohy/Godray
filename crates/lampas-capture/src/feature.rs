@@ -201,6 +201,20 @@ mod tests {
             feature_size(1_000_714_000),
             Some(("PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV", 4))
         );
+        assert_eq!(
+            feature_size(1_000_715_000),
+            Some((
+                "PHYSICAL_DEVICE_VIDEO_ENCODE_DOWNSAMPLED_PICTURES_FEATURES_NV",
+                4
+            ))
+        );
+        assert_eq!(
+            feature_size(1_000_717_000),
+            Some((
+                "PHYSICAL_DEVICE_VIDEO_ENCODE_RATE_LIMITED_QUANTIZATION_MAP_FEATURES_NV",
+                4
+            ))
+        );
         let mut types: Vec<i32> = FEATURE_STRUCTS.iter().map(|row| row.0).collect();
         types.sort_unstable();
         types.dedup();

@@ -2269,7 +2269,11 @@ fn rewrite_mesh_relay(
     interface: &MeshInterface,
     task_words: &[u32],
 ) -> Result<(Word, u32)> {
-    let task_module = crate::rewrite::load_module(task_words)?;
+    let analysis = crate::rewrite::load_analysis_module(task_words)?;
+    if let Some(opcode) = analysis.edits.unpreserved_opcode() {
+        return Err(Error::UnpreservedInstruction { opcode });
+    }
+    let task_module = analysis.module;
     let task_types = TypeIndex::collect(&task_module);
     let sites = emit_sites(&task_module);
     if sites.len() > 1 {

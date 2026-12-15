@@ -197,6 +197,38 @@ pub fn patched_device_create(
     })
 }
 
+pub unsafe fn instance_extension_supported(
+    get_instance_proc_addr: crate::ffi::GetInstanceProcAddr,
+    name: &CStr,
+) -> bool {
+    let Some(enumerate) = (unsafe {
+        crate::ffi::instance_function_optional::<crate::ffi::FnEnumerateInstanceExtensionProperties>(
+            get_instance_proc_addr,
+            vk::Instance::null(),
+            c"vkEnumerateInstanceExtensionProperties",
+        )
+    }) else {
+        return false;
+    };
+    let mut count = 0u32;
+    if unsafe { enumerate(std::ptr::null(), &mut count, std::ptr::null_mut()) }
+        != vk::Result::SUCCESS
+        || count == 0
+    {
+        return false;
+    }
+    let mut properties = vec![vk::ExtensionProperties::default(); count as usize];
+    if unsafe { enumerate(std::ptr::null(), &mut count, properties.as_mut_ptr()) }
+        != vk::Result::SUCCESS
+    {
+        return false;
+    }
+    properties.truncate(count as usize);
+    properties.iter().any(|entry| {
+        unsafe { CStr::from_ptr(entry.extension_name.as_ptr()) }.to_bytes() == name.to_bytes()
+    })
+}
+
 pub unsafe fn device_extension_supported(
     get_instance_proc_addr: crate::ffi::GetInstanceProcAddr,
     instance: vk::Instance,
@@ -306,6 +338,15 @@ fn sharing_queue_families(
     unsafe { std::slice::from_raw_parts(indices, count as usize) }.to_vec()
 }
 
+const VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+
+#[repr(C)]
+struct VideoEncodeDownsampledPictureImageCreateInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    downsample_factors: u32,
+}
+
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     let view_formats = unsafe {
         crate::ffi::chain_find::<vk::ImageFormatListCreateInfo<'_>>(
@@ -338,6 +379,13 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     }
     .map(|pointer| unsafe { (*pointer).handle_types.as_raw() })
     .unwrap_or(0);
+    let downsample_factors = unsafe {
+        crate::ffi::chain_find::<VideoEncodeDownsampledPictureImageCreateInfoRaw>(
+            info.p_next,
+            VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).downsample_factors });
     Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
@@ -360,6 +408,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         view_formats,
         stencil_usage,
         external_handle_types,
+        downsample_factors,
         initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
     }
@@ -2924,6 +2973,21 @@ mod tests {
         let mut zero = vk::ExternalFormatANDROID::default().external_format(0);
         let info = vk::ImageCreateInfo::default().push_next(&mut zero);
         assert_eq!(image_external_format(&info), None);
+
+        let raw = VideoEncodeDownsampledPictureImageCreateInfoRaw {
+            s_type: VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
+            p_next: std::ptr::null(),
+            downsample_factors: 0x15,
+        };
+        let info = vk::ImageCreateInfo {
+            p_next: (&raw as *const VideoEncodeDownsampledPictureImageCreateInfoRaw).cast(),
+            ..Default::default()
+        };
+        assert_eq!(super::image(&info).downsample_factors, Some(0x15));
+        assert_eq!(
+            super::image(&vk::ImageCreateInfo::default()).downsample_factors,
+            None
+        );
 
         let mut index = SamplerCustomBorderColorIndexCreateInfo {
             s_type: SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,

@@ -44,6 +44,10 @@ pub enum Error {
     UntransferablePayload { type_id: u32 },
     #[error("spir-v layout size exceeds the supported bound")]
     LayoutOverflow,
+    #[error("spir-v opcode {opcode:#x} cannot be preserved through shader instrumentation")]
+    UnpreservedInstruction { opcode: u32 },
+    #[error("spir-v module uses annotation {value} that lampas cannot interpret")]
+    UnsupportedAnnotation { value: u32 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

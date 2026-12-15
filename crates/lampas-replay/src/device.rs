@@ -121,9 +121,11 @@ pub fn assign_physical_devices(
 #[derive(Clone)]
 pub struct DevicePlan {
     pub device_index: usize,
+    pub physical_device: u32,
     pub profile: Profile,
     pub queues: Vec<lampas_model::vulkan::QueueInfo>,
     pub target_physical_name: Option<String>,
+    pub driver_state: Option<lampas_model::vulkan::DriverState>,
 }
 
 #[derive(Clone)]
@@ -140,8 +142,11 @@ pub struct Profile {
 
 impl DevicePlan {
     pub fn of(capture: &Capture, device_index: usize) -> Result<Self, Error> {
+        let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
+        let physical_device = device.physical_device;
         Ok(Self {
             device_index,
+            physical_device,
             profile: Profile::of(capture, device_index)?,
             queues: capture
                 .queues
@@ -150,14 +155,10 @@ impl DevicePlan {
                 .copied()
                 .collect(),
             target_physical_name: capture
-                .devices
-                .get(device_index)
-                .and_then(|device| {
-                    capture
-                        .physical_devices
-                        .get(device.physical_device as usize)
-                })
+                .physical_devices
+                .get(physical_device as usize)
                 .map(|physical| physical.name.clone()),
+            driver_state: capture.driver_states.get(&physical_device).cloned(),
         })
     }
 }

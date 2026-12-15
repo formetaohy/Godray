@@ -162,12 +162,47 @@ pub unsafe extern "system" fn create_instance(
         )
     };
     unsafe { advance_instance_link(next_pointer) };
-    let result = unsafe { next_create(create_info, allocator, instance) };
+    let original_info = unsafe { *create_info };
+    let mut extension_pointers: Vec<*const c_char> = Vec::new();
+    let mut injected_extension: Option<std::ffi::CString> = None;
+    if state::tables().capturing()
+        && !instance_enables_extension(&original_info, crate::driver_state::EXTENSION)
+        && unsafe {
+            crate::translate::instance_extension_supported(
+                next_get_instance_proc_addr,
+                crate::driver_state::EXTENSION,
+            )
+        }
+    {
+        let count = original_info.enabled_extension_count as usize;
+        if count == 0 || !original_info.pp_enabled_extension_names.is_null() {
+            if count != 0 {
+                extension_pointers.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(original_info.pp_enabled_extension_names, count)
+                });
+            }
+            let name = crate::driver_state::EXTENSION.to_owned();
+            extension_pointers.push(name.as_ptr());
+            injected_extension = Some(name);
+        }
+    }
+    let patched_info;
+    let create_pointer = if injected_extension.is_some() {
+        patched_info = vk::InstanceCreateInfo {
+            enabled_extension_count: extension_pointers.len() as u32,
+            pp_enabled_extension_names: extension_pointers.as_ptr(),
+            ..original_info
+        };
+        &raw const patched_info
+    } else {
+        create_info
+    };
+    let result = unsafe { next_create(create_pointer, allocator, instance) };
     if result != vk::Result::SUCCESS {
         return result;
     }
     let created = unsafe { *instance };
-    let info = unsafe { &*create_info };
+    let info = &original_info;
     let api_version = application_api_version(info);
     let next = unsafe {
         crate::ffi::InstanceNext::load(
@@ -184,6 +219,18 @@ pub unsafe extern "system" fn create_instance(
     }));
     state::tables().push_meta_record(Record::CaptureInfo(capture_info(info)));
     result
+}
+
+fn instance_enables_extension(info: &vk::InstanceCreateInfo<'_>, extension: &CStr) -> bool {
+    let count = info.enabled_extension_count as usize;
+    if count == 0 || info.pp_enabled_extension_names.is_null() {
+        return false;
+    }
+    unsafe { std::slice::from_raw_parts(info.pp_enabled_extension_names, count) }
+        .iter()
+        .any(|name| {
+            !name.is_null() && unsafe { CStr::from_ptr(*name) }.to_bytes() == extension.to_bytes()
+        })
 }
 
 fn application_api_version(info: &vk::InstanceCreateInfo<'_>) -> u32 {
@@ -251,6 +298,7 @@ pub unsafe extern "system" fn enumerate_physical_devices(
     if result == vk::Result::SUCCESS && !count.is_null() && !devices.is_null() {
         let slice = unsafe { std::slice::from_raw_parts(devices, *count as usize) };
         state::register_physical_devices_shared(instance, slice.iter().copied());
+        crate::driver_state::capture(instance, slice);
     }
     result
 }
@@ -658,6 +706,7 @@ pub unsafe extern "system" fn create_device(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     state::register_physical_devices_shared(instance.instance, std::iter::once(physical_device));
+    crate::driver_state::capture(instance.instance, &[physical_device]);
     let device_api_version = state::physical_device_data(physical_device)
         .map(|data| data.api_version.min(instance_api_version))
         .unwrap_or(instance_api_version);

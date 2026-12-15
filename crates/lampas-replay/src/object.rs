@@ -33,6 +33,15 @@ const STORE_OP_STORE: u32 = 0;
 const STORE_OP_DONT_CARE: u32 = 1;
 const STORE_OP_NONE: u32 = 1_000_400_000;
 
+const STRUCTURE_TYPE_VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+
+#[repr(C)]
+struct DownsampledPictureImageCreateInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    downsample_factors: u32,
+}
+
 pub fn preserved_store(op: u32) -> u32 {
     match op {
         STORE_OP_DONT_CARE | STORE_OP_NONE => STORE_OP_STORE,
@@ -2534,6 +2543,17 @@ impl Scene {
         }
         if let Some(external) = external.as_mut() {
             create = create.push_next(external);
+        }
+        let mut downsampled_picture = image.downsample_factors.map(|downsample_factors| {
+            DownsampledPictureImageCreateInfoRaw {
+                s_type: STRUCTURE_TYPE_VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
+                p_next: std::ptr::null(),
+                downsample_factors,
+            }
+        });
+        if let Some(raw) = downsampled_picture.as_mut() {
+            raw.p_next = create.p_next;
+            create.p_next = (raw as *const DownsampledPictureImageCreateInfoRaw).cast();
         }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)

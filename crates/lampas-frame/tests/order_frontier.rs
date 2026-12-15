@@ -91,6 +91,7 @@ fn base_capture() -> Capture {
             view_formats: Vec::new(),
             stencil_usage: None,
             external_handle_types: 0,
+            downsample_factors: None,
             initial_layout: 0,
             memory: MemoryBinding::default(),
         }),

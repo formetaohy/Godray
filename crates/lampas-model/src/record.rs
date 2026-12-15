@@ -10,9 +10,9 @@ use crate::vulkan::Command;
 use crate::vulkan::content::{ContentSamples, ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
-    Acquire, CaptureInfo, DescriptorBindingContent, DescriptorSetContent, DeviceInfo, HostEvent,
-    InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin,
-    Submission,
+    Acquire, CaptureInfo, DescriptorBindingContent, DescriptorSetContent, DeviceInfo, DriverState,
+    HostEvent, InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo,
+    RecordingBegin, Submission,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +217,7 @@ pub enum Record {
     CaptureInfo(CaptureInfo),
     Instance(InstanceInfo),
     PhysicalDevice(PhysicalDeviceInfo),
+    DriverState(DriverState),
     Device(DeviceInfo),
     Queue(QueueInfo),
     ObjectCreated {
@@ -331,6 +332,7 @@ impl Record {
             Self::CaptureInfo(_) => ids::CAPTURE_INFO,
             Self::Instance(_) => ids::INSTANCE,
             Self::PhysicalDevice(_) => ids::PHYSICAL_DEVICE,
+            Self::DriverState(_) => ids::DRIVER_STATE,
             Self::Device(_) => ids::DEVICE,
             Self::Queue(_) => ids::QUEUE,
             Self::ObjectCreated { .. } => ids::OBJECT_CREATED,
@@ -391,6 +393,7 @@ impl Record {
             Self::CaptureInfo(info) => info.encode(&mut writer)?,
             Self::Instance(info) => info.encode(&mut writer)?,
             Self::PhysicalDevice(info) => info.encode(&mut writer)?,
+            Self::DriverState(state) => state.encode(&mut writer)?,
             Self::Device(info) => info.encode(&mut writer)?,
             Self::Queue(info) => info.encode(&mut writer)?,
             Self::ObjectCreated {
@@ -565,6 +568,8 @@ impl Record {
             Self::Instance(InstanceInfo::decode(&mut reader)?)
         } else if id == ids::PHYSICAL_DEVICE {
             Self::PhysicalDevice(PhysicalDeviceInfo::decode(&mut reader)?)
+        } else if id == ids::DRIVER_STATE {
+            Self::DriverState(DriverState::decode(&mut reader)?)
         } else if id == ids::DEVICE {
             Self::Device(DeviceInfo::decode(&mut reader)?)
         } else if id == ids::QUEUE {

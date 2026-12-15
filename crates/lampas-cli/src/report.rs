@@ -477,6 +477,17 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             );
         }
     }
+    for state in capture.driver_states.values() {
+        fact(
+            "driverState",
+            format!(
+                "physical={} bytes={} uuid={}",
+                state.physical_device,
+                bytes(state.data.len() as u64),
+                hex_text(&state.compat_uuid)
+            ),
+        );
+    }
     let logical = capture.devices.len() > 1;
     for (device_index, device) in capture.devices.iter().enumerate() {
         let prefix = if logical {

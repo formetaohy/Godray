@@ -13,6 +13,7 @@ mod dgc;
 mod dgctarget;
 mod dirty;
 mod dispatch;
+mod driver_state;
 mod emit;
 mod entry;
 mod event;

@@ -312,6 +312,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             view_formats: Vec::new(),
             stencil_usage: None,
             external_handle_types: 0,
+            downsample_factors: None,
             initial_layout: 1,
             memory: MemoryBinding::default(),
         }),

@@ -3,6 +3,54 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_strings, put_strings};
 use crate::error::{Error, Result};
 
+pub const MAX_DRIVER_STATE_BYTES: usize = 64 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverState {
+    pub physical_device: u32,
+    pub compat_uuid: [u8; 16],
+    pub data: Vec<u8>,
+}
+
+impl DriverState {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        if self.data.len() > MAX_DRIVER_STATE_BYTES {
+            return Err(Error::OutOfRange {
+                kind: "application driver state bytes",
+                value: self.data.len() as u64,
+                limit: MAX_DRIVER_STATE_BYTES as u64,
+            });
+        }
+        writer.u32(self.physical_device);
+        writer.bytes(&self.compat_uuid);
+        writer.count(self.data.len())?;
+        writer.bytes(&self.data);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let physical_device = reader.u32()?;
+        let compat_uuid: [u8; 16] = reader
+            .slice(16)?
+            .try_into()
+            .expect("lampas driver state compat uuid is 16 bytes");
+        let length = reader.count()?;
+        if length > MAX_DRIVER_STATE_BYTES {
+            return Err(Error::OutOfRange {
+                kind: "application driver state bytes",
+                value: length as u64,
+                limit: MAX_DRIVER_STATE_BYTES as u64,
+            });
+        }
+        let data = reader.slice(length)?.to_vec();
+        Ok(Self {
+            physical_device,
+            compat_uuid,
+            data,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CaptureInfo {
     pub tool_version: String,
