@@ -10,6 +10,7 @@ use lampas_model::direct3d11 as md;
 
 use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use crate::{Command, ContentStageArg, Error};
+use lampas_query_adapter::direct3d11::command_description;
 
 fn is_direct3d11(path: &Path) -> Result<bool, Error> {
     let file = lampas_format::RawFile::open(path)?;
@@ -298,7 +299,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
             let profile = lampas_direct3d::windows::profile_d3d11(&data, index, *validate)?;
-            let text = crate::direct3d_report::profile_text(&profile);
+            let text = lampas_query_adapter::direct3d::profile_text(&profile);
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
             {
@@ -336,7 +337,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::direct3d11_report::draw_text(
+            Ok(Some(lampas_query_adapter::direct3d11::draw_text(
                 &data, index, *event,
             )?))
         }
@@ -350,7 +351,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::direct3d11_report::usage_text(
+            Ok(Some(lampas_query_adapter::direct3d11::usage_text(
                 &data,
                 index,
                 ObjectId::from_raw(*resource),
@@ -373,8 +374,17 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::direct3d11_report::history_text(
-                &data, index, *x, *y, *id, *aspect, *mip, *layer, *events, *validate,
+            Ok(Some(lampas_query_adapter::direct3d11::history_text(
+                &data,
+                index,
+                *x,
+                *y,
+                *id,
+                (*aspect).into(),
+                *mip,
+                *layer,
+                *events,
+                *validate,
             )?))
         }
         Command::Geometry {
@@ -392,7 +402,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::direct3d11_report::geometry_text(
+            Ok(Some(lampas_query_adapter::direct3d11::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
@@ -401,7 +411,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 return Ok(None);
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
-            Ok(Some(crate::direct3d11_report::pipelines_text(&data)))
+            Ok(Some(lampas_query_adapter::direct3d11::pipelines_text(
+                &data,
+            )))
         }
         Command::Submissions { capture, frame } => {
             if !is_direct3d11(capture)? {
@@ -409,7 +421,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::direct3d11_report::submissions_text(
+            Ok(Some(lampas_query_adapter::direct3d11::submissions_text(
                 &data, index,
             )))
         }
@@ -419,7 +431,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let _ = data.select_frame(*frame)?;
-            Ok(Some(crate::direct3d11_report::timing_text()))
+            Ok(Some(lampas_query_adapter::direct3d11::timing_text()))
         }
         Command::Minimize { capture, .. } => unsupported_if_direct3d11(capture, "minimize"),
         Command::ShaderTrace { capture, .. } => unsupported_if_direct3d11(capture, "shader-trace"),
@@ -520,437 +532,6 @@ fn is_draw(command: &md::Command) -> bool {
     )
 }
 
-fn format_f32(value: f32) -> String {
-    crate::format::short(f64::from(value))
-}
-
-fn describe_box(rect: &lampas_model::direct3d::Box3D) -> String {
-    format!(
-        "{}..{}x{}..{}x{}..{}",
-        rect.left, rect.right, rect.top, rect.bottom, rect.front, rect.back
-    )
-}
-
-pub(crate) fn command_description(command: &md::Command) -> String {
-    match command {
-        md::Command::SetInputLayout(layout) => format!(
-            "input-layout {}",
-            layout.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::SetVertexBuffers { start_slot, slots } => {
-            format!("vertex-buffers slot {start_slot} count {}", slots.len())
-        }
-        md::Command::SetIndexBuffer {
-            resource,
-            format,
-            offset,
-        } => format!(
-            "index-buffer {}@{offset} format 0x{format:x}",
-            resource.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::SetPrimitiveTopology(topology) => format!("topology {topology}"),
-        md::Command::SetShader {
-            stage,
-            shader,
-            class_instances,
-        } => format!(
-            "{} {}{}",
-            stage.name(),
-            shader.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
-            if class_instances.is_empty() {
-                String::new()
-            } else {
-                format!(" classInstances {}", class_instances.len())
-            }
-        ),
-        md::Command::SetConstantBuffers {
-            stage,
-            start_slot,
-            buffers,
-        } => format!(
-            "{}-constant-buffers slot {start_slot} count {}",
-            stage.name(),
-            buffers.len()
-        ),
-        md::Command::SetShaderResources {
-            stage,
-            start_slot,
-            views,
-        } => format!(
-            "{}-shader-resources slot {start_slot} count {}",
-            stage.name(),
-            views.len()
-        ),
-        md::Command::SetSamplers {
-            stage,
-            start_slot,
-            samplers,
-        } => format!(
-            "{}-samplers slot {start_slot} count {}",
-            stage.name(),
-            samplers.len()
-        ),
-        md::Command::SetUnorderedAccessViews {
-            start_slot, views, ..
-        } => format!(
-            "unordered-access-views slot {start_slot} count {}",
-            views.len()
-        ),
-        md::Command::SetRenderTargets {
-            render_targets,
-            depth_stencil,
-        } => format!(
-            "render-targets {} depth {}",
-            render_targets.len(),
-            depth_stencil.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::SetRenderTargetsAndUnorderedAccessViews {
-            render_targets,
-            depth_stencil,
-            uav_start_slot,
-            uavs,
-            ..
-        } => format!(
-            "render-targets-and-uavs {} depth {} uav-slot {uav_start_slot} uavs {}",
-            render_targets.as_ref().map_or(0, Vec::len),
-            depth_stencil.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
-            uavs.as_ref().map_or(0, Vec::len)
-        ),
-        md::Command::SetBlendState {
-            state,
-            factor,
-            sample_mask,
-        } => format!(
-            "blend-state {} factor {} {} {} {} mask {sample_mask:#x}",
-            state.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
-            format_f32(factor[0]),
-            format_f32(factor[1]),
-            format_f32(factor[2]),
-            format_f32(factor[3])
-        ),
-        md::Command::SetDepthStencilState { state, stencil_ref } => format!(
-            "depth-stencil-state {} stencil-ref {stencil_ref}",
-            state.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::SetRasterizerState(state) => format!(
-            "rasterizer-state {}",
-            state.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::SetViewports(viewports) => format!("viewports {}", viewports.len()),
-        md::Command::SetScissorRects(rects) => format!("scissor-rects {}", rects.len()),
-        md::Command::ClearRenderTargetView { view, color } => format!(
-            "clear-render-target {} color {} {} {} {}",
-            view.raw(),
-            format_f32(color[0]),
-            format_f32(color[1]),
-            format_f32(color[2]),
-            format_f32(color[3])
-        ),
-        md::Command::ClearDepthStencilView {
-            view,
-            flags,
-            depth,
-            stencil,
-        } => format!(
-            "clear-depth-stencil {} flags {flags:#x} depth {} stencil {stencil}",
-            view.raw(),
-            format_f32(*depth)
-        ),
-        md::Command::ClearUnorderedAccessViewUint { view, values } => format!(
-            "clear-uav-uint {} {} {} {} {}",
-            view.raw(),
-            values[0],
-            values[1],
-            values[2],
-            values[3]
-        ),
-        md::Command::ClearUnorderedAccessViewFloat { view, values } => format!(
-            "clear-uav-float {} {} {} {} {}",
-            view.raw(),
-            format_f32(values[0]),
-            format_f32(values[1]),
-            format_f32(values[2]),
-            format_f32(values[3])
-        ),
-        md::Command::Draw {
-            vertex_count,
-            start_vertex,
-        } => format!("draw vertices {vertex_count} first {start_vertex}"),
-        md::Command::DrawIndexed {
-            index_count,
-            start_index,
-            base_vertex,
-        } => format!(
-            "draw-indexed indices {index_count} first-index {start_index} base-vertex {base_vertex}"
-        ),
-        md::Command::DrawInstanced {
-            vertex_count_per_instance,
-            instance_count,
-            start_vertex,
-            start_instance,
-        } => format!(
-            "draw-instanced vertices {vertex_count_per_instance} instances {instance_count} first {start_vertex} first-instance {start_instance}"
-        ),
-        md::Command::DrawIndexedInstanced {
-            index_count_per_instance,
-            instance_count,
-            start_index,
-            base_vertex,
-            start_instance,
-        } => format!(
-            "draw-indexed-instanced indices {index_count_per_instance} instances {instance_count} first-index {start_index} base-vertex {base_vertex} first-instance {start_instance}"
-        ),
-        md::Command::Dispatch { x, y, z } => format!("dispatch {x} {y} {z}"),
-        md::Command::CopyResource {
-            destination,
-            source,
-        } => format!("copy-resource {} -> {}", source.raw(), destination.raw()),
-        md::Command::CopySubresourceRegion {
-            destination,
-            destination_subresource,
-            destination_x,
-            destination_y,
-            destination_z,
-            source,
-            source_subresource,
-            source_box,
-        } => format!(
-            "copy-subresource {}#{}@{destination_x},{destination_y},{destination_z} -> {}#{} box {}",
-            source.raw(),
-            source_subresource,
-            destination.raw(),
-            destination_subresource,
-            source_box
-                .as_ref()
-                .map_or_else(|| "full".to_owned(), describe_box)
-        ),
-        md::Command::UpdateSubresource {
-            destination,
-            destination_subresource,
-            destination_box,
-            data,
-        } => format!(
-            "update-subresource {}#{} bytes {} box {}",
-            destination.raw(),
-            destination_subresource,
-            data.len(),
-            destination_box
-                .as_ref()
-                .map_or_else(|| "full".to_owned(), describe_box)
-        ),
-        md::Command::MapWrite {
-            resource,
-            subresource,
-            map_type,
-            data,
-        } => format!(
-            "map-write {}#{} type {map_type} bytes {}",
-            resource.raw(),
-            subresource,
-            data.len()
-        ),
-        md::Command::ResolveSubresource {
-            destination,
-            destination_subresource,
-            source,
-            source_subresource,
-            format,
-        } => format!(
-            "resolve-subresource {}:{} -> {}:{} format 0x{format:x}",
-            source.raw(),
-            source_subresource,
-            destination.raw(),
-            destination_subresource
-        ),
-        md::Command::GenerateMips(view) => format!("generate-mips {}", view.raw()),
-        md::Command::SetConstantBufferRanges {
-            stage,
-            start_slot,
-            buffers,
-            ..
-        } => format!(
-            "{}-constant-buffer-ranges slot {start_slot} count {}",
-            stage.name(),
-            buffers.len()
-        ),
-        md::Command::DrawAuto => "draw-auto".to_owned(),
-        md::Command::DrawInstancedIndirect { buffer, offset } => {
-            format!("draw-instanced-indirect {}@{offset}", buffer.raw())
-        }
-        md::Command::DrawIndexedInstancedIndirect { buffer, offset } => {
-            format!("draw-indexed-instanced-indirect {}@{offset}", buffer.raw())
-        }
-        md::Command::DispatchIndirect { buffer, offset } => {
-            format!("dispatch-indirect {}@{offset}", buffer.raw())
-        }
-        md::Command::SetStreamOutputTargets { targets } => format!(
-            "stream-output-targets {} count {}",
-            targets
-                .iter()
-                .filter_map(|target| target.map(|target| target.buffer.raw()))
-                .map(|raw| raw.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-            targets.len()
-        ),
-        md::Command::BeginQuery(query) => format!("begin-query {}", query.raw()),
-        md::Command::EndQuery(query) => format!("end-query {}", query.raw()),
-        md::Command::SetPredication { predicate, value } => format!(
-            "predication {} value {value}",
-            predicate.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::CopyStructureCount {
-            destination,
-            destination_offset,
-            source,
-        } => format!(
-            "copy-structure-count {}@{destination_offset} <- {}",
-            destination.raw(),
-            source.raw()
-        ),
-        md::Command::CopySubresourceRegion1 {
-            destination,
-            destination_subresource,
-            destination_x,
-            destination_y,
-            destination_z,
-            source,
-            source_subresource,
-            source_box,
-            copy_flags,
-        } => format!(
-            "copy-subresource1 {}#{}@{destination_x},{destination_y},{destination_z} -> {}#{} box {} flags {copy_flags:#x}",
-            source.raw(),
-            source_subresource,
-            destination.raw(),
-            destination_subresource,
-            source_box
-                .as_ref()
-                .map_or_else(|| "full".to_owned(), describe_box)
-        ),
-        md::Command::UpdateSubresource1 {
-            destination,
-            destination_subresource,
-            destination_box,
-            data,
-            copy_flags,
-        } => format!(
-            "update-subresource1 {}#{} bytes {} box {} flags {copy_flags:#x}",
-            destination.raw(),
-            destination_subresource,
-            data.len(),
-            destination_box
-                .as_ref()
-                .map_or_else(|| "full".to_owned(), describe_box)
-        ),
-        md::Command::ClearView { view, color, rects } => format!(
-            "clear-view {} color {} {} {} {} rects {}",
-            view.raw(),
-            format_f32(color[0]),
-            format_f32(color[1]),
-            format_f32(color[2]),
-            format_f32(color[3]),
-            rects.len()
-        ),
-        md::Command::DiscardResource(resource) => format!("discard-resource {}", resource.raw()),
-        md::Command::DiscardView { view, rects } => {
-            format!("discard-view {} rects {}", view.raw(), rects.len())
-        }
-        md::Command::SetResourceMinLOD { resource, min_lod } => format!(
-            "resource-min-lod {} {}",
-            resource.raw(),
-            format_f32(*min_lod)
-        ),
-        md::Command::ExecuteCommandList {
-            list,
-            restore_state,
-        } => format!(
-            "execute-command-list {} restore {restore_state}",
-            list.raw()
-        ),
-        md::Command::ClearState => "clear-state".to_owned(),
-        md::Command::Flush => "flush".to_owned(),
-        md::Command::SwapDeviceContextState { state } => {
-            format!("swap-context-state {}", state.raw())
-        }
-        md::Command::SignalFence { fence, value } => {
-            format!("signal-fence {} {value}", fence.raw())
-        }
-        md::Command::WaitFence { fence, value } => format!("wait-fence {} {value}", fence.raw()),
-        md::Command::Flush1 { context_type } => format!("flush1 {context_type}"),
-        md::Command::SetHardwareProtectionState { enabled } => {
-            format!("hardware-protection {enabled}")
-        }
-        md::Command::UpdateTileMappings { update } => format!(
-            "tile-mappings resource {} regions {} ranges {}",
-            update.resource.raw(),
-            update.regions.len(),
-            update.ranges.len()
-        ),
-        md::Command::CopyTileMappings { copy } => format!(
-            "copy-tile-mappings {} -> {}",
-            copy.source.raw(),
-            copy.destination.raw()
-        ),
-        md::Command::CopyTiles {
-            tiled_resource,
-            buffer,
-            flags,
-            ..
-        } => format!(
-            "copy-tiles {} <- {} flags {flags:#x}",
-            tiled_resource.raw(),
-            buffer.raw()
-        ),
-        md::Command::UpdateTiles {
-            destination,
-            tile_region_size,
-            data,
-            flags,
-            ..
-        } => format!(
-            "update-tiles {} tiles {} bytes {} flags {flags:#x}",
-            destination.raw(),
-            tile_region_size.num_tiles,
-            data.len()
-        ),
-        md::Command::ResizeTilePool {
-            tile_pool,
-            new_size,
-        } => format!("resize-tile-pool {} {new_size}", tile_pool.raw()),
-        md::Command::TiledResourceBarrier { before, after } => format!(
-            "tiled-resource-barrier {} -> {}",
-            before.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
-            after.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-        ),
-        md::Command::SetMarker { label, data } => format!("marker \"{label}\" {data}"),
-        md::Command::BeginEvent { label, data } => format!("begin-event \"{label}\" {data}"),
-        md::Command::EndEvent => "end-event".to_owned(),
-        md::Command::WriteSubresource {
-            resource,
-            subresource,
-            data,
-            ..
-        } => format!(
-            "write-subresource {}#{} bytes {}",
-            resource.raw(),
-            subresource,
-            data.len()
-        ),
-        md::Command::AcquireKeyedMutex {
-            resource,
-            key,
-            milliseconds,
-        } => format!(
-            "acquire-keyed-mutex {} key {key} timeout {milliseconds}",
-            resource.raw()
-        ),
-        md::Command::ReleaseKeyedMutex { resource, key } => {
-            format!("release-keyed-mutex {} key {key}", resource.raw())
-        }
-    }
-}
-
 fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1012,7 +593,7 @@ fn resources_text(
             if event == 0 {
                 return None;
             }
-            let query = crate::direct3d11_report::query_frame(capture, frame);
+            let query = lampas_query_adapter::direct3d11::query_frame(capture, frame);
             query
                 .events
                 .iter()

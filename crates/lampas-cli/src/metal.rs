@@ -10,6 +10,7 @@ use lampas_model::metal as md;
 
 use crate::content::{AspectChoice, Exported};
 use crate::{Command, ContentStageArg, Error};
+use lampas_query_adapter::metal::command_description;
 
 fn is_metal(path: &Path) -> Result<bool, Error> {
     let file = lampas_format::RawFile::open(path)?;
@@ -572,7 +573,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::metal_report::draw_text(&data, index, *event)?))
+            Ok(Some(lampas_query_adapter::metal::draw_text(
+                &data, index, *event,
+            )?))
         }
         Command::Usage {
             capture,
@@ -584,7 +587,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::metal_report::usage_text(
+            Ok(Some(lampas_query_adapter::metal::usage_text(
                 &data,
                 index,
                 ObjectId::from_raw(*resource),
@@ -605,7 +608,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::metal_report::geometry_text(
+            Ok(Some(lampas_query_adapter::metal::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
@@ -626,8 +629,17 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::metal_report::history_text(
-                &data, index, *x, *y, *id, *aspect, *mip, *layer, *events, *validate,
+            Ok(Some(lampas_query_adapter::metal::history_text(
+                &data,
+                index,
+                *x,
+                *y,
+                *id,
+                (*aspect).into(),
+                *mip,
+                *layer,
+                *events,
+                *validate,
             )?))
         }
         Command::Pipelines { capture } => {
@@ -635,7 +647,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            Ok(Some(crate::metal_report::pipelines_text(&data)))
+            Ok(Some(lampas_query_adapter::metal::pipelines_text(&data)))
         }
         Command::Submissions { capture, frame } => {
             if !is_metal(capture)? {
@@ -643,7 +655,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(crate::metal_report::submissions_text(&data, index)))
+            Ok(Some(lampas_query_adapter::metal::submissions_text(
+                &data, index,
+            )))
         }
         Command::Timing { capture, frame } => {
             if !is_metal(capture)? {
@@ -651,7 +665,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let _ = data.select_frame(*frame)?;
-            Ok(Some(crate::metal_report::timing_text()))
+            Ok(Some(lampas_query_adapter::metal::timing_text()))
         }
         Command::Minimize { capture, .. } => unsupported_if_metal(capture, "minimize"),
         Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
@@ -784,207 +798,6 @@ fn is_draw(command: &md::Command) -> bool {
     )
 }
 
-fn option_id(value: Option<ObjectId>) -> String {
-    value.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
-}
-
-pub(crate) fn command_description(command: &md::Command) -> String {
-    match command {
-        md::Command::BeginRenderPass(desc) => {
-            let colors = desc.color_attachments.len();
-            let depth = option_id(desc.depth_attachment.as_ref().map(|a| a.texture));
-            let stencil = option_id(desc.stencil_attachment.as_ref().map(|a| a.texture));
-            format!("begin-render-pass colors {colors} depth {depth} stencil {stencil}")
-        }
-        md::Command::BeginCompute => "begin-compute".to_owned(),
-        md::Command::BeginBlit => "begin-blit".to_owned(),
-        md::Command::EndEncoding => "end-encoding".to_owned(),
-        md::Command::SetRenderPipelineState(pipeline) => {
-            format!("render-pipeline {}", option_id(*pipeline))
-        }
-        md::Command::SetComputePipelineState(pipeline) => {
-            format!("compute-pipeline {}", option_id(*pipeline))
-        }
-        md::Command::SetVertexBuffer {
-            index,
-            resource,
-            offset,
-        } => format!("vertex-buffer {index} {}@{offset}", option_id(*resource)),
-        md::Command::SetFragmentBuffer {
-            index,
-            resource,
-            offset,
-        } => format!("fragment-buffer {index} {}@{offset}", option_id(*resource)),
-        md::Command::SetVertexBytes { index, data } => {
-            format!("vertex-bytes {index} bytes {}", data.len())
-        }
-        md::Command::SetFragmentBytes { index, data } => {
-            format!("fragment-bytes {index} bytes {}", data.len())
-        }
-        md::Command::SetVertexTexture { index, texture } => {
-            format!("vertex-texture {index} {}", option_id(*texture))
-        }
-        md::Command::SetFragmentTexture { index, texture } => {
-            format!("fragment-texture {index} {}", option_id(*texture))
-        }
-        md::Command::SetVertexSampler { index, sampler } => {
-            format!("vertex-sampler {index} {}", option_id(*sampler))
-        }
-        md::Command::SetFragmentSampler { index, sampler } => {
-            format!("fragment-sampler {index} {}", option_id(*sampler))
-        }
-        md::Command::SetComputeBuffer {
-            index,
-            resource,
-            offset,
-        } => format!("compute-buffer {index} {}@{offset}", option_id(*resource)),
-        md::Command::SetComputeBytes { index, data } => {
-            format!("compute-bytes {index} bytes {}", data.len())
-        }
-        md::Command::SetComputeTexture { index, texture } => {
-            format!("compute-texture {index} {}", option_id(*texture))
-        }
-        md::Command::SetComputeSampler { index, sampler } => {
-            format!("compute-sampler {index} {}", option_id(*sampler))
-        }
-        md::Command::SetViewport(viewport) => format!(
-            "viewport {}x{}+{}+{}",
-            crate::format::short(viewport.width),
-            crate::format::short(viewport.height),
-            crate::format::short(viewport.origin_x),
-            crate::format::short(viewport.origin_y)
-        ),
-        md::Command::SetScissorRect(rect) => {
-            format!(
-                "scissor-rect {}x{}+{}+{}",
-                rect.width, rect.height, rect.x, rect.y
-            )
-        }
-        md::Command::SetDepthStencilState(state) => {
-            format!("depth-stencil-state {}", option_id(*state))
-        }
-        md::Command::SetBlendColor(color) => format!(
-            "blend-color {} {} {} {}",
-            crate::format::short(f64::from(color[0])),
-            crate::format::short(f64::from(color[1])),
-            crate::format::short(f64::from(color[2])),
-            crate::format::short(f64::from(color[3]))
-        ),
-        md::Command::SetCullMode(mode) => format!("cull-mode {mode}"),
-        md::Command::SetFrontFacingWinding(winding) => format!("front-facing-winding {winding}"),
-        md::Command::SetTriangleFillMode(mode) => format!("triangle-fill-mode {mode}"),
-        md::Command::DrawPrimitives(draw) => format!(
-            "draw primitives {} vertex {}..{} instances {} base {}",
-            draw.primitive_type,
-            draw.vertex_start,
-            draw.vertex_start.saturating_add(draw.vertex_count),
-            draw.instance_count,
-            draw.base_instance
-        ),
-        md::Command::DrawIndexedPrimitives(draw) => format!(
-            "draw-indexed primitives {} count {} type {} buffer {}@{offset} instances {} baseVertex {} base {}",
-            draw.primitive_type,
-            draw.index_count,
-            draw.index_type,
-            option_id(draw.index_buffer),
-            draw.instance_count,
-            draw.base_vertex,
-            draw.base_instance,
-            offset = draw.index_buffer_offset
-        ),
-        md::Command::DispatchThreadgroups {
-            groups,
-            threads_per_threadgroup,
-        } => format!(
-            "dispatch-threadgroups {}x{}x{} threadgroup {}x{}x{}",
-            groups[0],
-            groups[1],
-            groups[2],
-            threads_per_threadgroup[0],
-            threads_per_threadgroup[1],
-            threads_per_threadgroup[2]
-        ),
-        md::Command::DispatchThreads {
-            threads,
-            threads_per_threadgroup,
-        } => format!(
-            "dispatch-threads {}x{}x{} threadgroup {}x{}x{}",
-            threads[0],
-            threads[1],
-            threads[2],
-            threads_per_threadgroup[0],
-            threads_per_threadgroup[1],
-            threads_per_threadgroup[2]
-        ),
-        md::Command::CopyBufferToBuffer {
-            source,
-            source_offset,
-            destination,
-            destination_offset,
-            size,
-        } => format!(
-            "copy-buffer {}@{source_offset} -> {}@{destination_offset} size {size}",
-            source.raw(),
-            destination.raw()
-        ),
-        md::Command::FillBuffer {
-            buffer,
-            location,
-            length,
-            value,
-        } => format!(
-            "fill-buffer {}@{location} size {length} value {value}",
-            buffer.raw()
-        ),
-        md::Command::DrawPrimitivesIndirect {
-            primitive_type,
-            indirect_buffer,
-            indirect_buffer_offset,
-        } => format!(
-            "draw primitives-indirect {primitive_type} indirect {}@{indirect_buffer_offset}",
-            indirect_buffer.raw()
-        ),
-        md::Command::DrawIndexedPrimitivesIndirect {
-            primitive_type,
-            index_type,
-            index_buffer,
-            index_buffer_offset,
-            indirect_buffer,
-            indirect_buffer_offset,
-        } => format!(
-            "draw-indexed primitives-indirect {primitive_type} type {index_type} buffer {}@{index_buffer_offset} indirect {}@{indirect_buffer_offset}",
-            option_id(*index_buffer),
-            indirect_buffer.raw()
-        ),
-        md::Command::DispatchThreadgroupsIndirect {
-            indirect_buffer,
-            indirect_buffer_offset,
-            threads_per_threadgroup,
-        } => format!(
-            "dispatch-threadgroups-indirect {}@{indirect_buffer_offset} threadgroup {}x{}x{}",
-            indirect_buffer.raw(),
-            threads_per_threadgroup[0],
-            threads_per_threadgroup[1],
-            threads_per_threadgroup[2]
-        ),
-        md::Command::ExecuteIndirect { buffer, range } => match range {
-            md::IndirectRange::Range { location, length } => format!(
-                "execute-indirect {} commands {location}..{}",
-                buffer.raw(),
-                location.saturating_add(*length)
-            ),
-            md::IndirectRange::Buffer {
-                buffer: range_buffer,
-                offset,
-            } => format!(
-                "execute-indirect {} range-buffer {}@{offset}",
-                buffer.raw(),
-                range_buffer.raw()
-            ),
-        },
-    }
-}
-
 fn events_text(capture: &Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1049,7 +862,7 @@ fn resources_text(
             if event == 0 {
                 return None;
             }
-            let query = crate::metal_report::query_frame(capture, frame);
+            let query = lampas_query_adapter::metal::query_frame(capture, frame);
             query
                 .events
                 .iter()

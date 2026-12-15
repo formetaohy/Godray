@@ -21,6 +21,7 @@ lampas-diff = { workspace = true }
 lampas-metal = { workspace = true }
 lampas-minimize = { workspace = true }
 lampas-query = { workspace = true }
+lampas-query-adapter = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 flate2 = { workspace = true }

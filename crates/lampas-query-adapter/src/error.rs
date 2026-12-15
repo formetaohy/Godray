@@ -1,0 +1,44 @@
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("{0}")]
+    GeometryQuery(#[from] lampas_query::geometry::Error),
+    #[error("{0}")]
+    Direct3D(#[from] lampas_direct3d::file::Error),
+    #[error("{0}")]
+    Metal(#[from] lampas_metal::file::Error),
+    #[error("{0}")]
+    Image(#[from] lampas_image::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("exists: {path}")]
+    DestinationExists { path: PathBuf },
+    #[error("{0} has no presented image")]
+    NoPresentedImage(PathBuf),
+    #[error("{path} has no event {event}")]
+    MissingEvent { path: PathBuf, event: u32 },
+    #[error("{path} has no resource {resource}")]
+    MissingResource { path: PathBuf, resource: u32 },
+    #[error("resource {id} has no mip {mip} layer {layer}")]
+    MissingSubresource { id: u32, mip: u32, layer: u32 },
+    #[error("resource {id} mip {mip} layer {layer} has no {aspect} aspect")]
+    MissingSubresourceAspect {
+        id: u32,
+        mip: u32,
+        layer: u32,
+        aspect: &'static str,
+    },
+    #[error("resource {id} has no {aspect} aspect")]
+    MissingAspect { id: u32, aspect: &'static str },
+    #[error("resource {0} content is incomplete")]
+    IncompleteContent(u32),
+    #[error("replay raised {count} Direct3D 12 validation error(s):\n{messages}")]
+    Direct3DValidation { count: usize, messages: String },
+    #[error("replay raised {count} Direct3D 11 validation error(s):\n{messages}")]
+    Direct3D11Validation { count: usize, messages: String },
+    #[error("replay raised {count} Metal validation error(s):\n{messages}")]
+    MetalValidation { count: usize, messages: String },
+}

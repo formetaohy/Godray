@@ -616,6 +616,7 @@ dependencies = [
  "lampas-minimize",
  "lampas-model",
  "lampas-query",
+ "lampas-query-adapter",
  "lampas-replay",
  "lampas-shader",
  "semver",
@@ -742,6 +743,19 @@ version = "0.1.0"
 dependencies = [
  "lampas-core",
  "lampas-image",
+ "thiserror",
+]
+
+[[package]]
+name = "lampas-query-adapter"
+version = "0.1.0"
+dependencies = [
+ "lampas-core",
+ "lampas-direct3d",
+ "lampas-image",
+ "lampas-metal",
+ "lampas-model",
+ "lampas-query",
  "thiserror",
 ]
 

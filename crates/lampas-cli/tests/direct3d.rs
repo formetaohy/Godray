@@ -454,14 +454,13 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
     assert_failure(&reply, "Direct3D 12 pipeline 99 is missing");
     let edit = dir.path().join("edit.raw");
     std::fs::write(&edit, vec![4u8; 64]).unwrap();
+    let short_edit = dir.path().join("short-edit.raw");
+    std::fs::write(&short_edit, vec![4u8; 63]).unwrap();
     let reply = run_command(format!(
         "replay {quoted_capture} --edit 1:1={}",
-        quoted(&edit)
+        quoted(&short_edit)
     ));
-    assert_failure(
-        &reply,
-        "event edit for resource 1 requires a default-heap resource",
-    );
+    assert_failure(&reply, "expected 64");
     let reply = run_command(format!(
         "replay {quoted_capture} --edit 9:2={}",
         quoted(&edit)

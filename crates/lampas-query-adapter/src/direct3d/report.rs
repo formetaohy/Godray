@@ -13,12 +13,12 @@ use lampas_query::{
     ResourceInfo, SubmissionInfo, TimestampSample, TimingInfo, VertexStream,
 };
 
-use crate::content::Selection;
+use crate::Error;
 use crate::direct3d::descriptor_resource;
-use crate::direct3d_content::sample_pixel;
-use crate::{Error, ImageAspectArg};
+use crate::direct3d::sampling::sample_pixel;
+use crate::selection::Selection;
 
-pub(crate) fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
+pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
         events: Vec::new(),
@@ -625,11 +625,7 @@ fn frame_commands(capture: &Capture, frame: u32) -> Vec<&md::Command> {
         .unwrap_or_default()
 }
 
-pub(crate) fn usage_text(
-    capture: &Capture,
-    frame: u32,
-    resource: ObjectId,
-) -> Result<String, Error> {
+pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<String, Error> {
     let query = query_frame(capture, frame);
     let usage = lampas_query::usage(&query, resource).map_err(|_| Error::MissingResource {
         path: capture.path.clone(),
@@ -650,7 +646,7 @@ fn descriptor_text(capture: &Capture, frame: u32, reference: md::DescriptorRef) 
     }
 }
 
-pub(crate) fn geometry_text(
+pub fn geometry_text(
     capture: &Capture,
     frame: u32,
     event: u32,
@@ -1298,7 +1294,7 @@ fn d3d12_state(capture: &Capture, frame: u32, event: u32) -> Result<D3d12State, 
     Ok(state)
 }
 
-pub(crate) fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
     let state = d3d12_state(capture, frame, event)?;
     let command = frame_commands(capture, frame)[event as usize - 1];
     let mut report =
@@ -1545,7 +1541,7 @@ fn shader_entries(capture: &Capture) -> Vec<ShaderEntry<'_>> {
     entries
 }
 
-pub(crate) fn shaders_text(
+pub fn shaders_text(
     capture: &Capture,
     dump: Option<&Path>,
     disassemble: Option<&Path>,
@@ -1570,7 +1566,7 @@ pub(crate) fn shaders_text(
         let mut written = 0usize;
         for entry in &entries {
             let path = directory.join(format!("{}.dxil", entry.file_stem));
-            crate::content::write_file(&path, entry.bytes, force)?;
+            crate::io::write_file(&path, entry.bytes, force)?;
             written += 1;
         }
         eprintln!("dxil {} files={written}", directory.display());
@@ -1587,7 +1583,7 @@ pub(crate) fn shaders_text(
                     )))
                 })?;
             let path = directory.join(format!("{}.dxilasm", entry.file_stem));
-            crate::content::write_file(&path, text.as_bytes(), force)?;
+            crate::io::write_file(&path, text.as_bytes(), force)?;
             written += 1;
         }
         eprintln!("dxilasm {} files={written}", directory.display());
@@ -1595,19 +1591,18 @@ pub(crate) fn shaders_text(
     Ok(out)
 }
 
-pub(crate) fn history_text(
+pub fn history_text(
     capture: &Capture,
     frame: u32,
     x: u32,
     y: u32,
     id: Option<u32>,
-    aspect: ImageAspectArg,
+    aspect: ImageAspect,
     mip: u32,
     layer: u32,
     events_limit: usize,
     validate: bool,
 ) -> Result<String, Error> {
-    let aspect: ImageAspect = aspect.into();
     let resource = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -1637,7 +1632,7 @@ pub(crate) fn history_text(
         mip_level: mip,
         array_layer: layer,
         sample: 0,
-        aspect: Some(crate::content::AspectChoice::Aspect(aspect)),
+        aspect: Some(crate::selection::AspectChoice::Aspect(aspect)),
         depth_slice: None,
     };
     history.initial = sample_pixel(
@@ -1711,7 +1706,7 @@ fn map_history_error(
     }
 }
 
-pub(crate) fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
+pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     let mut pipelines = Vec::new();
     for (id, pipeline) in &capture.pipelines {
         match pipeline {
@@ -1846,7 +1841,7 @@ pub(crate) fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     pipelines
 }
 
-pub(crate) fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
+pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     let mut rows = Vec::new();
     let Some(entry) = capture.frames.get(&frame) else {
         return rows;
@@ -1944,7 +1939,7 @@ pub(crate) fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> 
     rows
 }
 
-pub(crate) fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
+pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
     let entry = capture.frames.get(&frame)?;
     let mut query_queues: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
     let mut events = Vec::new();
@@ -2040,19 +2035,19 @@ pub(crate) fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
     })
 }
 
-pub(crate) fn pipelines_text(capture: &Capture) -> String {
+pub fn pipelines_text(capture: &Capture) -> String {
     crate::query_report::pipelines_text(&pipelines(capture))
 }
 
-pub(crate) fn submissions_text(capture: &Capture, frame: u32) -> String {
+pub fn submissions_text(capture: &Capture, frame: u32) -> String {
     crate::query_report::submissions_text(&submissions(capture, frame))
 }
 
-pub(crate) fn timing_text(capture: &Capture, frame: u32) -> String {
+pub fn timing_text(capture: &Capture, frame: u32) -> String {
     crate::query_report::timing_text(timing(capture, frame).as_ref())
 }
 
-pub(crate) fn profile_text(profile: &Profile) -> String {
+pub fn profile_text(profile: &Profile) -> String {
     use std::fmt::Write as _;
     let mut out = format!("profile frame {}\n", profile.frame);
     for phase in &profile.phases {

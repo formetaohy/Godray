@@ -12,8 +12,8 @@ use lampas_query::{
     SubmissionInfo, VertexStream,
 };
 
-use crate::content::Selection;
-use crate::{Error, ImageAspectArg};
+use crate::Error;
+use crate::selection::Selection;
 
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(FileError::Windows(message.into()))
@@ -89,7 +89,7 @@ fn pixel_info(kind: &md::ResourceKind) -> (Option<PixelInfo>, Option<String>) {
     (info, unreadable)
 }
 
-pub(crate) fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
+pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
         events: Vec::new(),
@@ -453,11 +453,7 @@ fn combine_access(left: Access, right: Access) -> Access {
     }
 }
 
-pub(crate) fn usage_text(
-    capture: &Capture,
-    frame: u32,
-    resource: ObjectId,
-) -> Result<String, Error> {
+pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<String, Error> {
     let query = query_frame(capture, frame);
     let usage = lampas_query::usage(&query, resource).map_err(|_| Error::MissingResource {
         path: capture.path.clone(),
@@ -615,7 +611,7 @@ fn view_label(capture: &Capture, view: ObjectId) -> (String, Option<ObjectId>) {
     }
 }
 
-pub(crate) fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
     let (state, command) = d3d11_state(capture, frame, event)?;
     let mut report = lampas_query::DrawReport::new(
         frame,
@@ -697,19 +693,18 @@ pub(crate) fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<Str
     Ok(crate::query_report::draw_text(&report))
 }
 
-pub(crate) fn history_text(
+pub fn history_text(
     capture: &Capture,
     frame: u32,
     x: u32,
     y: u32,
     id: Option<u32>,
-    aspect: ImageAspectArg,
+    aspect: ImageAspect,
     mip: u32,
     layer: u32,
     events_limit: usize,
     validate: bool,
 ) -> Result<String, Error> {
-    let aspect: ImageAspect = aspect.into();
     let resource = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -737,7 +732,7 @@ pub(crate) fn history_text(
         mip_level: mip,
         array_layer: layer,
         sample: 0,
-        aspect: Some(crate::content::AspectChoice::Aspect(aspect)),
+        aspect: Some(crate::selection::AspectChoice::Aspect(aspect)),
         depth_slice: None,
     };
     history.initial = sample_pixel(
@@ -809,7 +804,7 @@ fn map_history_error(
     }
 }
 
-pub(crate) fn sample_pixel(
+pub fn sample_pixel(
     capture: &Capture,
     resource: ObjectId,
     stage: ContentStage,
@@ -868,8 +863,8 @@ fn sampled_view<'a>(
             });
         }
         let aspect = match selection.aspect {
-            Some(crate::content::AspectChoice::Aspect(aspect)) => aspect,
-            Some(crate::content::AspectChoice::Recombined) => {
+            Some(crate::selection::AspectChoice::Aspect(aspect)) => aspect,
+            Some(crate::selection::AspectChoice::Recombined) => {
                 return Err(d3d_error(
                     "Direct3D 11 recombined plane export is not supported yet",
                 ));
@@ -917,8 +912,8 @@ fn sampled_view<'a>(
             });
         }
         let aspect = match selection.aspect {
-            Some(crate::content::AspectChoice::Aspect(aspect)) => aspect,
-            Some(crate::content::AspectChoice::Recombined) => {
+            Some(crate::selection::AspectChoice::Aspect(aspect)) => aspect,
+            Some(crate::selection::AspectChoice::Recombined) => {
                 return Err(d3d_error(
                     "Direct3D 11 recombined plane export must select a plane image",
                 ));
@@ -960,8 +955,8 @@ fn sampled_view<'a>(
             layer: selection.array_layer,
         })?;
     let aspect = match selection.aspect {
-        Some(crate::content::AspectChoice::Aspect(aspect)) => aspect,
-        Some(crate::content::AspectChoice::Recombined) => {
+        Some(crate::selection::AspectChoice::Aspect(aspect)) => aspect,
+        Some(crate::selection::AspectChoice::Recombined) => {
             return Err(d3d_error(
                 "Direct3D 11 recombined plane export is not supported yet",
             ));
@@ -998,7 +993,7 @@ fn default_aspect(format: PixelFormat) -> ImageAspect {
     }
 }
 
-pub(crate) fn geometry_text(
+pub fn geometry_text(
     capture: &Capture,
     frame: u32,
     event: u32,
@@ -1327,7 +1322,7 @@ fn read_words(
         .collect())
 }
 
-pub(crate) fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
+pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     let mut pipelines = Vec::new();
     for (id, shader) in &capture.shaders {
         let mut fields = vec![
@@ -1349,11 +1344,11 @@ pub(crate) fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     pipelines
 }
 
-pub(crate) fn pipelines_text(capture: &Capture) -> String {
+pub fn pipelines_text(capture: &Capture) -> String {
     crate::query_report::pipelines_text(&pipelines(capture))
 }
 
-pub(crate) fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
+pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     let Some(entry) = capture.frames.get(&frame) else {
         return Vec::new();
     };
@@ -1381,10 +1376,10 @@ pub(crate) fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> 
     rows
 }
 
-pub(crate) fn submissions_text(capture: &Capture, frame: u32) -> String {
+pub fn submissions_text(capture: &Capture, frame: u32) -> String {
     crate::query_report::submissions_text(&submissions(capture, frame))
 }
 
-pub(crate) fn timing_text() -> String {
+pub fn timing_text() -> String {
     crate::query_report::timing_text(None)
 }

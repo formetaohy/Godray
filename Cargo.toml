@@ -40,6 +40,7 @@ lampas-metal = { version = "0.1.0", path = "crates/lampas-metal" }
 lampas-multisample = { version = "0.1.0", path = "crates/lampas-multisample" }
 lampas-minimize = { version = "0.1.0", path = "crates/lampas-minimize" }
 lampas-query = { version = "0.1.0", path = "crates/lampas-query" }
+lampas-query-adapter = { version = "0.1.0", path = "crates/lampas-query-adapter" }
 lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
 

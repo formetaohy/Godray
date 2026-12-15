@@ -324,6 +324,43 @@ fn direct3d12_overrides_validate_and_replace_shaders_and_event_content() {
             },
         },
     });
+    records.push(md::Record::Resource {
+        id: id(4),
+        created: 1,
+        resource: buffer_resource("readback", 64, md::HeapType::Readback),
+    });
+    let msaa_desc = md::ResourceDesc {
+        name: "msaa".to_owned(),
+        heap: md::HeapType::Default,
+        heap_flags: 0,
+        alignment: 0,
+        flags: 1,
+        initial_state: 4,
+        initial_layout: None,
+        castable_formats: Vec::new(),
+        clear: None,
+        kind: md::ResourceKind::Texture(md::TextureDesc {
+            dimension: md::TextureDimension::Texture2D,
+            width: 1,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 2,
+            sample_quality: 0,
+            layout: 0,
+            layout_guid: None,
+        }),
+        placement: md::ResourcePlacement::Committed,
+    };
+    let msaa_size = lampas_direct3d::layout::msaa_layout(&msaa_desc)
+        .unwrap()
+        .total_bytes as usize;
+    records.push(md::Record::Resource {
+        id: id(5),
+        created: 1,
+        resource: msaa_desc,
+    });
     records.push(md::Record::Content {
         frame: 1,
         stage: ContentStage::End,
@@ -397,13 +434,14 @@ fn direct3d12_overrides_validate_and_replace_shaders_and_event_content() {
         .override_event_content(1, 9, id(2), vec![4; 64])
         .unwrap_err();
     assert!(error.to_string().contains("does not exist"), "{error}");
-    let error = capture
+    capture
         .override_event_content(1, 1, id(1), vec![4; 64])
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("default-heap resource"),
-        "{error}"
-    );
+        .unwrap();
+    assert_eq!(capture.event_edits[&(1, 1, id(1))], vec![4; 64]);
+    capture
+        .override_event_content(1, 1, id(4), vec![5; 64])
+        .unwrap();
+    assert_eq!(capture.event_edits[&(1, 1, id(4))], vec![5; 64]);
     capture
         .override_event_content(1, 3, id(3), vec![6; 64])
         .unwrap();
@@ -411,6 +449,18 @@ fn direct3d12_overrides_validate_and_replace_shaders_and_event_content() {
         .override_event_content(1, 3, id(3), vec![6; 63])
         .unwrap_err();
     assert!(error.to_string().contains("expected 64"), "{error}");
+    let msaa_edit = vec![7u8; msaa_size];
+    capture
+        .override_event_content(1, 4, id(5), msaa_edit.clone())
+        .unwrap();
+    assert_eq!(capture.event_edits[&(1, 4, id(5))], msaa_edit);
+    let error = capture
+        .override_event_content(1, 4, id(5), vec![7; msaa_size - 1])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(&format!("expected {msaa_size}")),
+        "{error}"
+    );
 }
 
 #[test]

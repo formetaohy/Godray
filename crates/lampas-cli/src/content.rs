@@ -8,11 +8,7 @@ use lampas_model::vulkan::{Content, ContentLayer, ContentStage, Object};
 
 use crate::Error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AspectChoice {
-    Aspect(ImageAspect),
-    Recombined,
-}
+pub use lampas_query_adapter::{AspectChoice, Selection};
 
 pub struct Exported {
     pub bytes: u64,
@@ -22,27 +18,6 @@ pub struct Exported {
 pub struct ExportedSet {
     pub files: Vec<PathBuf>,
     pub bytes: u64,
-}
-
-#[derive(Clone, Copy)]
-pub struct Selection {
-    pub mip_level: u32,
-    pub array_layer: u32,
-    pub sample: u32,
-    pub aspect: Option<AspectChoice>,
-    pub depth_slice: Option<u32>,
-}
-
-impl Selection {
-    const fn flat() -> Self {
-        Self {
-            mip_level: 0,
-            array_layer: 0,
-            sample: 0,
-            aspect: None,
-            depth_slice: None,
-        }
-    }
 }
 
 pub fn target(

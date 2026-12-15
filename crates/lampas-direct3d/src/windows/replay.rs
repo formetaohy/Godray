@@ -317,6 +317,56 @@ struct ReplayHeap {
     increment: u32,
 }
 
+#[derive(Clone)]
+enum RootArgument {
+    Table {
+        parameter: u32,
+        handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    },
+    Constant {
+        parameter: u32,
+        value: u32,
+        offset: u32,
+    },
+    Constants {
+        parameter: u32,
+        values: Vec<u32>,
+        offset: u32,
+    },
+    BufferView {
+        parameter: u32,
+        kind: md::RootBufferViewKind,
+        address: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum StencilRef {
+    Single(u32),
+    FrontBack(u32, u32),
+}
+
+impl Default for StencilRef {
+    fn default() -> Self {
+        Self::Single(0)
+    }
+}
+
+#[derive(Clone, Default)]
+struct GraphicsState {
+    pipeline: Option<ObjectId>,
+    state_object: Option<ObjectId>,
+    root_signature: Option<ObjectId>,
+    root_arguments: Vec<RootArgument>,
+    viewports: Vec<md::Viewport>,
+    scissors: Vec<md::Rect>,
+    topology: Option<u32>,
+    render_targets: Vec<md::DescriptorRef>,
+    depth_stencil: Option<md::DescriptorRef>,
+    stencil_ref: StencilRef,
+    in_render_pass: bool,
+}
+
 struct ReplayState {
     device: ID3D12Device,
     internal: Internal,
@@ -331,6 +381,7 @@ struct ReplayState {
     state_object_types: BTreeMap<ObjectId, u32>,
     bound_state_object: Option<ObjectId>,
     bound_program: Option<u8>,
+    graphics: GraphicsState,
     relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
@@ -781,6 +832,7 @@ impl ReplayState {
             state_object_types: BTreeMap::new(),
             bound_state_object: None,
             bound_program: None,
+            graphics: GraphicsState::default(),
             relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
             memory_heaps: BTreeMap::new(),
@@ -3163,6 +3215,131 @@ fn replay_ending_access(
     })
 }
 
+fn restore_graphics_state(
+    state: &mut ReplayState,
+    list: &ID3D12GraphicsCommandList,
+) -> Result<(), Error> {
+    let graphics = state.graphics.clone();
+    if let Some(id) = graphics.state_object {
+        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+        })?;
+        let object = state.state_object(id)?;
+        unsafe { list4.SetPipelineState1(object) };
+        state.bound_state_object = Some(id);
+        state.bound_program = None;
+    } else if let Some(id) = graphics.pipeline {
+        let pipeline = state
+            .pipelines
+            .get(&id)
+            .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
+        unsafe { list.SetPipelineState(pipeline) };
+        state.bound_state_object = None;
+        state.bound_program = None;
+    }
+    if let Some(id) = graphics.root_signature {
+        let root = state.roots.get(&id).ok_or(Error::MissingRootSignature {
+            root_signature: id.raw(),
+        })?;
+        unsafe { list.SetGraphicsRootSignature(root) };
+    }
+    for argument in &graphics.root_arguments {
+        match argument {
+            RootArgument::Table { parameter, handle } => unsafe {
+                list.SetGraphicsRootDescriptorTable(*parameter, *handle);
+            },
+            RootArgument::Constant {
+                parameter,
+                value,
+                offset,
+            } => unsafe {
+                list.SetGraphicsRoot32BitConstant(*parameter, *value, *offset);
+            },
+            RootArgument::Constants {
+                parameter,
+                values,
+                offset,
+            } => unsafe {
+                list.SetGraphicsRoot32BitConstants(
+                    *parameter,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    *offset,
+                );
+            },
+            RootArgument::BufferView {
+                parameter,
+                kind,
+                address,
+            } => unsafe {
+                match kind {
+                    md::RootBufferViewKind::ConstantBuffer => {
+                        list.SetGraphicsRootConstantBufferView(*parameter, *address)
+                    }
+                    md::RootBufferViewKind::ShaderResource => {
+                        list.SetGraphicsRootShaderResourceView(*parameter, *address)
+                    }
+                    md::RootBufferViewKind::UnorderedAccess => {
+                        list.SetGraphicsRootUnorderedAccessView(*parameter, *address)
+                    }
+                }
+            },
+        }
+    }
+    if !graphics.viewports.is_empty() {
+        let converted: Vec<D3D12_VIEWPORT> = graphics
+            .viewports
+            .iter()
+            .map(|viewport| D3D12_VIEWPORT {
+                TopLeftX: viewport.top_left_x,
+                TopLeftY: viewport.top_left_y,
+                Width: viewport.width,
+                Height: viewport.height,
+                MinDepth: viewport.min_depth,
+                MaxDepth: viewport.max_depth,
+            })
+            .collect();
+        unsafe { list.RSSetViewports(&converted) };
+    }
+    if !graphics.scissors.is_empty() {
+        let converted = rects_to_windows(&graphics.scissors);
+        unsafe { list.RSSetScissorRects(&converted) };
+    }
+    unsafe {
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(graphics.topology.unwrap_or(0) as i32))
+    };
+    let mut handles = Vec::with_capacity(graphics.render_targets.len());
+    for target in &graphics.render_targets {
+        handles.push(state.cpu_handle(*target)?);
+    }
+    let depth = match graphics.depth_stencil {
+        Some(target) => Some(state.cpu_handle(target)?),
+        None => None,
+    };
+    unsafe {
+        list.OMSetRenderTargets(
+            handles.len() as u32,
+            if handles.is_empty() {
+                None
+            } else {
+                Some(handles.as_ptr())
+            },
+            false,
+            depth.as_ref().map(std::ptr::from_ref),
+        )
+    };
+    match graphics.stencil_ref {
+        StencilRef::Single(value) => unsafe { list.OMSetStencilRef(value) },
+        StencilRef::FrontBack(front, back) => {
+            let list8: ID3D12GraphicsCommandList8 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList8 unavailable: {error}"))
+            })?;
+            unsafe { list8.OMSetFrontAndBackStencilRef(front, back) };
+        }
+    }
+    Ok(())
+}
+
 fn record_event_edit(
     state: &mut ReplayState,
     list: &ID3D12GraphicsCommandList,
@@ -3200,6 +3377,25 @@ fn record_event_edit(
         }
         let mut payload = data.to_vec();
         state.relocation.forward(&mut payload, 0);
+        match desc.heap {
+            md::HeapType::Upload => {
+                map_write(&resource_object, &payload)?;
+                return Ok(());
+            }
+            md::HeapType::Readback => {
+                let staging = create_buffer(
+                    &state.device,
+                    md::HeapType::Upload,
+                    size,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                )?;
+                map_write(&staging, &payload)?;
+                unsafe { list.CopyBufferRegion(&resource_object, 0, &staging, 0, size) };
+                state.keep_alive.push(Box::new(staging));
+                return Ok(());
+            }
+            md::HeapType::Default => {}
+        }
         let staging = create_buffer(
             &state.device,
             md::HeapType::Upload,
@@ -3222,10 +3418,71 @@ fn record_event_edit(
         return Ok(());
     }
     if desc.sample_count() > 1 {
-        return Err(Error::InvalidOverride(format!(
-            "event edit for resource {} does not support multisampled textures",
-            resource.raw()
-        )));
+        if state.graphics.in_render_pass {
+            return Err(Error::InvalidOverride(format!(
+                "event edit for multisampled texture {} cannot run inside a render pass",
+                resource.raw()
+            )));
+        }
+        let plan = multisample::plan(&desc).map_err(Error::Windows)?;
+        let expected = plan.layout.total_bytes;
+        if data.len() as u64 != expected {
+            return Err(Error::Windows(format!(
+                "event edit for resource {} has {} bytes, expected {expected}",
+                resource.raw(),
+                data.len()
+            )));
+        }
+        let staging = create_buffer(
+            &state.device,
+            md::HeapType::Upload,
+            expected,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        map_write(&staging, data)?;
+        let (target_state, target_layout) = match &plan.kind {
+            multisample::MsaaKind::Color { .. } => {
+                (D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 2u32)
+            }
+            multisample::MsaaKind::Depth { .. } => {
+                (D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, 4u32)
+            }
+        };
+        let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        record_resource_transition(
+            list,
+            enhanced.as_ref(),
+            resource_raw,
+            &desc,
+            &states,
+            &state_layouts,
+            target_state,
+            target_layout,
+            true,
+        )?;
+        let content_va = unsafe { staging.GetGPUVirtualAddress() };
+        let device = state.device.clone();
+        let heaps = state
+            .multisampler()?
+            .record_restore(&device, list, resource_raw, &desc, &plan, content_va)
+            .map_err(Error::Windows)?;
+        record_resource_transition(
+            list,
+            enhanced.as_ref(),
+            resource_raw,
+            &desc,
+            &states,
+            &state_layouts,
+            target_state,
+            target_layout,
+            false,
+        )?;
+        restore_graphics_state(state, list)?;
+        state.keep_alive.push(Box::new(staging));
+        for heap in heaps {
+            state.keep_alive.push(Box::new(heap));
+        }
+        return Ok(());
     }
     let (footprints, total) = texture_layouts(&state.device, &desc).map_err(Error::Windows)?;
     let expected = canonical_size(&footprints).map_err(Error::Windows)?;
@@ -3498,6 +3755,8 @@ fn record_command(
         md::Command::SetPipelineState { pipeline } => {
             state.bound_state_object = None;
             state.bound_program = None;
+            state.graphics.state_object = None;
+            state.graphics.pipeline = *pipeline;
             match pipeline {
                 Some(id) => {
                     let pipeline = state
@@ -3512,6 +3771,10 @@ fn record_command(
         md::Command::ClearState { pipeline } => {
             state.bound_state_object = None;
             state.bound_program = None;
+            state.graphics = GraphicsState {
+                pipeline: *pipeline,
+                ..GraphicsState::default()
+            };
             match pipeline {
                 Some(id) => {
                     let pipeline = state
@@ -3534,15 +3797,19 @@ fn record_command(
             }
             unsafe { list.SetDescriptorHeaps(&values) };
         }
-        md::Command::SetGraphicsRootSignature { root_signature } => match root_signature {
-            Some(id) => {
-                let root = state.roots.get(id).ok_or(Error::MissingRootSignature {
-                    root_signature: id.raw(),
-                })?;
-                unsafe { list.SetGraphicsRootSignature(root) };
+        md::Command::SetGraphicsRootSignature { root_signature } => {
+            state.graphics.root_signature = *root_signature;
+            state.graphics.root_arguments.clear();
+            match root_signature {
+                Some(id) => {
+                    let root = state.roots.get(id).ok_or(Error::MissingRootSignature {
+                        root_signature: id.raw(),
+                    })?;
+                    unsafe { list.SetGraphicsRootSignature(root) };
+                }
+                None => unsafe { list.SetGraphicsRootSignature(None::<&ID3D12RootSignature>) },
             }
-            None => unsafe { list.SetGraphicsRootSignature(None::<&ID3D12RootSignature>) },
-        },
+        }
         md::Command::SetComputeRootSignature { root_signature } => match root_signature {
             Some(id) => {
                 let root = state.roots.get(id).ok_or(Error::MissingRootSignature {
@@ -3557,6 +3824,10 @@ fn record_command(
             base,
         } => {
             let handle = state.gpu_handle(*base)?;
+            state.graphics.root_arguments.push(RootArgument::Table {
+                parameter: *root_parameter,
+                handle,
+            });
             unsafe { list.SetGraphicsRootDescriptorTable(*root_parameter, handle) };
         }
         md::Command::SetComputeRootDescriptorTable {
@@ -3570,7 +3841,14 @@ fn record_command(
             root_parameter,
             value,
             offset,
-        } => unsafe { list.SetGraphicsRoot32BitConstant(*root_parameter, *value, *offset) },
+        } => {
+            state.graphics.root_arguments.push(RootArgument::Constant {
+                parameter: *root_parameter,
+                value: *value,
+                offset: *offset,
+            });
+            unsafe { list.SetGraphicsRoot32BitConstant(*root_parameter, *value, *offset) }
+        }
         md::Command::SetComputeRoot32BitConstant {
             root_parameter,
             value,
@@ -3580,14 +3858,21 @@ fn record_command(
             root_parameter,
             values,
             offset,
-        } => unsafe {
-            list.SetGraphicsRoot32BitConstants(
-                *root_parameter,
-                values.len() as u32,
-                values.as_ptr().cast(),
-                *offset,
-            )
-        },
+        } => {
+            state.graphics.root_arguments.push(RootArgument::Constants {
+                parameter: *root_parameter,
+                values: values.clone(),
+                offset: *offset,
+            });
+            unsafe {
+                list.SetGraphicsRoot32BitConstants(
+                    *root_parameter,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    *offset,
+                )
+            }
+        }
         md::Command::SetComputeRoot32BitConstants {
             root_parameter,
             values,
@@ -3620,6 +3905,16 @@ fn record_command(
                     resource: resource.raw(),
                 })?;
             let address = entry.gpu_base + *offset;
+            if graphics {
+                state
+                    .graphics
+                    .root_arguments
+                    .push(RootArgument::BufferView {
+                        parameter: *root_parameter,
+                        kind: *kind,
+                        address,
+                    });
+            }
             match (graphics, kind) {
                 (true, md::RootBufferViewKind::ConstantBuffer) => unsafe {
                     list.SetGraphicsRootConstantBufferView(*root_parameter, address)
@@ -3641,9 +3936,10 @@ fn record_command(
                 },
             }
         }
-        md::Command::IASetPrimitiveTopology { topology } => unsafe {
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(*topology as i32))
-        },
+        md::Command::IASetPrimitiveTopology { topology } => {
+            state.graphics.topology = Some(*topology);
+            unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(*topology as i32)) }
+        }
         md::Command::IASetVertexBuffers { start_slot, views } => {
             let mut converted = Vec::with_capacity(views.len());
             for view in views {
@@ -3727,21 +4023,28 @@ fn record_command(
                 })
                 .collect();
             if !converted.is_empty() {
+                state.graphics.viewports = viewports.clone();
                 unsafe { list.RSSetViewports(&converted) };
             }
         }
         md::Command::RSSetScissorRects { rects } => {
             let converted = rects_to_windows(rects);
             if !converted.is_empty() {
+                state.graphics.scissors = rects.clone();
                 unsafe { list.RSSetScissorRects(&converted) };
             }
         }
         md::Command::OMSetBlendFactor { factor } => unsafe { list.OMSetBlendFactor(Some(factor)) },
-        md::Command::OMSetStencilRef { value } => unsafe { list.OMSetStencilRef(*value) },
+        md::Command::OMSetStencilRef { value } => {
+            state.graphics.stencil_ref = StencilRef::Single(*value);
+            unsafe { list.OMSetStencilRef(*value) }
+        }
         md::Command::OMSetRenderTargets {
             render_targets,
             depth_stencil,
         } => {
+            state.graphics.render_targets = render_targets.clone();
+            state.graphics.depth_stencil = *depth_stencil;
             let mut handles = Vec::with_capacity(render_targets.len());
             for target in render_targets {
                 handles.push(state.cpu_handle(*target)?);
@@ -4202,6 +4505,7 @@ fn record_command(
             unsafe { list6.DispatchMesh(*x, *y, *z) };
         }
         md::Command::OMSetFrontAndBackStencilRef { front, back } => {
+            state.graphics.stencil_ref = StencilRef::FrontBack(*front, *back);
             let list8: ID3D12GraphicsCommandList8 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList8 unavailable: {error}"))
             })?;
@@ -4230,6 +4534,8 @@ fn record_command(
             };
         }
         md::Command::SetStateObject { state_object } => {
+            state.graphics.pipeline = None;
+            state.graphics.state_object = *state_object;
             let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
@@ -4733,12 +5039,14 @@ fn record_command(
                     D3D12_RENDER_PASS_FLAGS(*flags as i32),
                 )
             };
+            state.graphics.in_render_pass = true;
         }
         md::Command::EndRenderPass => {
             let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
             unsafe { list4.EndRenderPass() };
+            state.graphics.in_render_pass = false;
         }
         md::Command::AtomicCopyBuffer {
             destination,

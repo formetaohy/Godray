@@ -1902,30 +1902,28 @@ impl Capture {
             )));
         }
         let entry = self.resource(resource)?;
-        if let md::ResourceKind::Texture(texture) = &entry.resource.kind
-            && texture.sample_count > 1
-        {
-            return Err(Error::InvalidOverride(format!(
-                "event edit for multisampled texture {} is not supported",
-                resource.raw()
-            )));
-        }
         let expected = if entry.resource.is_buffer() {
-            match entry.resource.heap {
-                md::HeapType::Default => {}
-                heap => {
-                    return Err(Error::InvalidOverride(format!(
-                        "event edit for resource {} requires a default-heap resource, but it uses {heap:?} heap",
-                        resource.raw()
-                    )));
-                }
-            }
             entry.resource.buffer_size().ok_or_else(|| {
                 Error::InvalidOverride(format!(
                     "event edit for buffer {} has no size",
                     resource.raw()
                 ))
             })? as usize
+        } else if let md::ResourceKind::Texture(texture) = &entry.resource.kind
+            && texture.sample_count > 1
+        {
+            let layout = crate::layout::msaa_layout(&entry.resource).map_err(|message| {
+                Error::InvalidOverride(format!(
+                    "multisampled texture {} has no editable content shape: {message}",
+                    resource.raw()
+                ))
+            })?;
+            usize::try_from(layout.total_bytes).map_err(|_| {
+                Error::InvalidOverride(format!(
+                    "multisampled texture {} content does not fit this host",
+                    resource.raw()
+                ))
+            })?
         } else {
             self.contents
                 .iter()
