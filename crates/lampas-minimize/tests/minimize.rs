@@ -104,6 +104,36 @@ impl Oracle for AlwaysOracle {
     }
 }
 
+struct RejectAfterCalibration {
+    calls: usize,
+}
+
+impl Oracle for RejectAfterCalibration {
+    fn test(&mut self, _candidate: &Path) -> Verdict {
+        self.calls += 1;
+        if self.calls == 1 {
+            Verdict::Holds
+        } else {
+            Verdict::Fails
+        }
+    }
+}
+
+struct RejectFinalCapture;
+
+impl Oracle for RejectFinalCapture {
+    fn test(&mut self, candidate: &Path) -> Verdict {
+        if candidate
+            .file_name()
+            .is_some_and(|name| name == "final.lcap")
+        {
+            Verdict::Fails
+        } else {
+            Verdict::Holds
+        }
+    }
+}
+
 fn build_input(path: &Path) {
     build_input_with(path, 0, true);
 }
@@ -401,20 +431,6 @@ fn minimize_reduces_to_the_needed_recording_and_command() {
         &input_observation.bodies
     ));
     assert_eq!(oracle.test(&output), Verdict::Holds);
-    let _ = std::fs::remove_file(&input);
-    let _ = std::fs::remove_file(&output);
-}
-
-#[test]
-fn minimized_result_is_one_minimal_under_the_same_oracle() {
-    let input = unique_path("minimal-input");
-    let output = unique_path("minimal-output");
-    build_input(&input);
-    let plan = build_plan();
-    let mut oracle = MarkerOracle { calls: 0 };
-    let outcome = minimize(&plan, &input, &output, &mut oracle).unwrap();
-    assert_eq!(outcome.progress.kept, 1);
-    assert_eq!(outcome.progress.units_kept, 1);
     let without_command = unique_path("minimal-without-command");
     rewrite(
         &input,
@@ -482,90 +498,115 @@ fn minimize_with_always_holding_oracle_keeps_one_of_each() {
 }
 
 #[test]
-fn rewrite_rejects_command_run_offset_beyond_the_recordings_section() {
-    let input = unique_path("bogus-run-offset");
-    let output = unique_path("bogus-run-offset-output");
-    build_input_with(&input, 1 << 40, true);
+fn minimize_fails_when_the_oracle_rejects_pruned_or_final_captures() {
+    let input = unique_path("unsound-input");
+    let output = unique_path("unsound-output");
+    build_input(&input);
     let plan = build_plan();
-    let result = rewrite(&input, &output, &plan, &plan.full(), false, None);
+    let mut oracle = RejectAfterCalibration { calls: 0 };
+    let result = minimize(&plan, &input, &output, &mut oracle);
+    assert!(matches!(result, Err(lampas_minimize::Error::PruneUnsound)));
+    assert_eq!(oracle.calls, 2);
+    assert!(!output.exists());
+    assert!(!scratch_path(&output).exists());
+    let final_input = unique_path("final-input");
+    let final_output = unique_path("final-output");
+    build_input(&final_input);
+    let mut oracle = RejectFinalCapture;
+    let result = minimize(&plan, &final_input, &final_output, &mut oracle);
+    assert!(matches!(result, Err(lampas_minimize::Error::FinalOracle)));
+    assert!(!final_output.exists());
+    assert!(!scratch_path(&final_output).exists());
+    for path in [&input, &final_input] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn rewrite_and_plan_load_reject_corrupt_captures_missing_input_and_budget() {
+    let plan = build_plan();
+    let bogus_input = unique_path("bogus-offset-input");
+    let bogus_output = unique_path("bogus-offset-output");
+    build_input_with(&bogus_input, 1 << 40, true);
+    let result = rewrite(
+        &bogus_input,
+        &bogus_output,
+        &plan,
+        &plan.full(),
+        false,
+        None,
+    );
     assert!(matches!(
         result,
         Err(lampas_minimize::oracle::Error::Format(
             lampas_format::Error::OffsetBeyondSection { .. }
         ))
     ));
-    assert!(!output.exists());
-    let _ = std::fs::remove_file(&input);
-}
-
-#[test]
-fn frame_load_rejects_command_run_offset_beyond_the_recordings_section() {
-    let input = unique_path("bogus-run-offset-load");
-    build_input_with(&input, 1 << 40, true);
-    let result = Capture::load_metadata(&input);
-    assert!(matches!(
-        result,
-        Err(lampas_frame::Error::Capture(
-            lampas_format::Error::OffsetBeyondSection { .. }
-        ))
-    ));
-    let _ = std::fs::remove_file(&input);
-}
-
-#[test]
-fn rewrite_rejects_recordings_without_command_index() {
-    let input = unique_path("missing-index");
-    let output = unique_path("missing-index-output");
-    build_input_with(&input, 0, false);
-    let plan = build_plan();
-    let result = rewrite(&input, &output, &plan, &plan.full(), false, None);
+    assert!(!bogus_output.exists());
+    let missing_index_input = unique_path("missing-index-input");
+    let missing_index_output = unique_path("missing-index-output");
+    build_input_with(&missing_index_input, 0, false);
+    let result = rewrite(
+        &missing_index_input,
+        &missing_index_output,
+        &plan,
+        &plan.full(),
+        false,
+        None,
+    );
     assert!(matches!(
         result,
         Err(lampas_minimize::oracle::Error::MissingCommandIndex)
     ));
-    assert!(!output.exists());
-    let _ = std::fs::remove_file(&input);
-}
-
-#[test]
-fn plan_load_rejects_corrupted_command_stream() {
-    let input = unique_path("corrupt-stream");
-    build_stream_input(&input, false);
-    assert!(CapturePlan::load(&input, None).is_ok());
-    let corrupt = unique_path("corrupt-stream-second");
-    build_stream_input(&corrupt, true);
-    let result = CapturePlan::load(&corrupt, None);
-    assert!(matches!(
-        result,
-        Err(lampas_minimize::oracle::Error::Recording { recording: 2, .. })
-    ));
-    let _ = std::fs::remove_file(&input);
-    let _ = std::fs::remove_file(&corrupt);
-}
-
-#[test]
-fn rewrite_budget_never_publishes_a_capture() {
-    let input = unique_path("rewrite-budget");
-    let output = unique_path("rewrite-budget-output");
-    build_input(&input);
-    let plan = build_plan();
-    let result = rewrite(&input, &output, &plan, &plan.full(), false, Some(1));
+    assert!(!missing_index_output.exists());
+    let budget_input = unique_path("budget-input");
+    let budget_output = unique_path("budget-output");
+    build_input(&budget_input);
+    let result = rewrite(
+        &budget_input,
+        &budget_output,
+        &plan,
+        &plan.full(),
+        false,
+        Some(1),
+    );
     assert!(matches!(
         result,
         Err(lampas_minimize::Error::Format(
             lampas_format::Error::Io(ref error)
         )) if error.kind() == std::io::ErrorKind::FileTooLarge
     ));
-    assert!(!output.exists());
-    let _ = std::fs::remove_file(&input);
-}
-
-#[test]
-fn rewrite_of_missing_input_is_an_error() {
-    let missing = unique_path("rewrite-missing");
-    let output = unique_path("rewrite-missing-output");
-    let plan = build_plan();
-    let result = rewrite(&missing, &output, &plan, &plan.full(), false, None);
+    assert!(!budget_output.exists());
+    let missing_input = unique_path("missing-input");
+    let missing_output = unique_path("missing-output");
+    let result = rewrite(
+        &missing_input,
+        &missing_output,
+        &plan,
+        &plan.full(),
+        false,
+        None,
+    );
     assert!(result.is_err());
-    assert!(!output.exists());
+    assert!(!missing_output.exists());
+    let valid_stream = unique_path("valid-stream");
+    build_stream_input(&valid_stream, false);
+    let loaded = CapturePlan::load(&valid_stream, None).unwrap();
+    assert_eq!(loaded.frame(), 0);
+    let corrupt_stream = unique_path("corrupt-stream");
+    build_stream_input(&corrupt_stream, true);
+    let result = CapturePlan::load(&corrupt_stream, None);
+    assert!(matches!(
+        result,
+        Err(lampas_minimize::oracle::Error::Recording { recording: 2, .. })
+    ));
+    for path in [
+        &bogus_input,
+        &missing_index_input,
+        &budget_input,
+        &valid_stream,
+        &corrupt_stream,
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
 }

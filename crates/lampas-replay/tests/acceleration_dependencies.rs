@@ -205,8 +205,68 @@ fn rejected(result: Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error>, needl
     }
 }
 
+fn instances_mut(build: &mut AccelerationStructureBuild) -> &mut BufferSlice {
+    match &mut build.geometries[0] {
+        BuildGeometry::Instances { instances, .. } => instances,
+        other => panic!("expected instances geometry, got {other:?}"),
+    }
+}
+
+fn pointer_buffer() -> ObjectId {
+    id(23)
+}
+
+fn target_buffer() -> ObjectId {
+    id(24)
+}
+
+const TARGET_ADDRESS: u64 = 0x6000;
+
+fn pointer_capture() -> Capture {
+    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
+    for (buffer, size) in [(pointer_buffer(), 8), (target_buffer(), 64)] {
+        capture.objects.insert(
+            buffer,
+            None,
+            format!("buffer-{}", buffer.raw()),
+            Object::Buffer(Buffer {
+                size,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+    }
+    capture.buffer_addresses.insert(pointer_buffer(), 0x5000);
+    capture
+        .buffer_addresses
+        .insert(target_buffer(), TARGET_ADDRESS);
+    let mut pointer_content = ResourceContent::default();
+    pointer_content.insert(buffer_snapshot(
+        ContentStage::Start,
+        pointer_buffer(),
+        TARGET_ADDRESS.to_le_bytes().to_vec(),
+    ));
+    capture
+        .contents
+        .insert((FRAME, pointer_buffer()), pointer_content);
+    let mut target_content = ResourceContent::default();
+    target_content.insert(buffer_snapshot(
+        ContentStage::Start,
+        target_buffer(),
+        instance_data(&[CHILD_ADDRESS]),
+    ));
+    capture
+        .contents
+        .insert((FRAME, target_buffer()), target_content);
+    capture
+}
+
 #[test]
-fn frame_build_reads_start_snapshot_when_rewritten_only_after() {
+fn acceleration_build_stage_selection_and_snapshot_error_paths() {
     let capture = capture_with(
         Some(instance_data(&[CHILD_ADDRESS])),
         Some(instance_data(&[0])),
@@ -219,10 +279,7 @@ fn frame_build_reads_start_snapshot_when_rewritten_only_after() {
     )
     .unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
 
-#[test]
-fn frame_build_reads_end_snapshot_when_rewritten_only_before() {
     let capture = capture_with(
         Some(instance_data(&[0])),
         Some(instance_data(&[CHILD_ADDRESS])),
@@ -235,18 +292,12 @@ fn frame_build_reads_end_snapshot_when_rewritten_only_before() {
     )
     .unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
 
-#[test]
-fn frame_build_reads_end_snapshot_when_never_rewritten() {
     let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     let build = direct_build(parent(), 1);
     let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
 
-#[test]
-fn frame_build_rewritten_on_both_sides_is_rejected() {
     let capture = capture_with(
         Some(instance_data(&[CHILD_ADDRESS])),
         Some(instance_data(&[CHILD_ADDRESS])),
@@ -258,10 +309,7 @@ fn frame_build_rewritten_on_both_sides_is_rejected() {
         &writes(&[BuildPosition(10, 1), BuildPosition(10, 5)]),
     );
     rejected(result, "both sides");
-}
 
-#[test]
-fn frame_build_without_selected_start_snapshot_is_rejected() {
     let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     let build = direct_build(parent(), 1);
     let result = dependencies(
@@ -270,10 +318,7 @@ fn frame_build_without_selected_start_snapshot_is_rejected() {
         &writes(&[BuildPosition(10, 5)]),
     );
     rejected(result, "no start-of-frame snapshot");
-}
 
-#[test]
-fn frame_build_without_selected_end_snapshot_is_rejected() {
     let capture = capture_with(Some(instance_data(&[CHILD_ADDRESS])), None);
     let build = direct_build(parent(), 1);
     let result = dependencies(
@@ -282,10 +327,7 @@ fn frame_build_without_selected_end_snapshot_is_rejected() {
         &writes(&[BuildPosition(10, 1)]),
     );
     rejected(result, "no end-of-frame snapshot");
-}
 
-#[test]
-fn prestate_build_prefers_start_snapshot_even_when_rewritten() {
     let mut capture = capture_with(
         Some(instance_data(&[CHILD_ADDRESS])),
         Some(instance_data(&[0])),
@@ -300,40 +342,28 @@ fn prestate_build_prefers_start_snapshot_even_when_rewritten() {
     )
     .unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
 
-#[test]
-fn prestate_build_falls_back_to_end_snapshot_without_writes() {
     let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     capture
         .acceleration_builds
         .insert(parent(), vec![direct_build(parent(), 1)]);
     let found = dependencies(&capture, &[], &BTreeMap::new()).unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
 
-#[test]
-fn prestate_build_without_start_snapshot_and_with_writes_is_rejected() {
     let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     capture
         .acceleration_builds
         .insert(parent(), vec![direct_build(parent(), 1)]);
     let result = dependencies(&capture, &[], &writes(&[BuildPosition(10, 1)]));
     rejected(result, "no start-of-frame snapshot");
-}
 
-#[test]
-fn prestate_build_without_any_snapshot_is_rejected() {
     let mut capture = capture_with(None, None);
     capture
         .acceleration_builds
         .insert(parent(), vec![direct_build(parent(), 1)]);
     let result = dependencies(&capture, &[], &BTreeMap::new());
     rejected(result, "no start-of-frame snapshot");
-}
 
-#[test]
-fn frame_build_with_incomplete_selected_snapshot_is_rejected() {
     let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     let content = capture
         .contents
@@ -345,34 +375,22 @@ fn frame_build_with_incomplete_selected_snapshot_is_rejected() {
     let build = direct_build(parent(), 1);
     let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
     rejected(result, "incomplete");
-}
 
-#[test]
-fn unknown_instance_address_is_rejected() {
     let capture = capture_with(None, Some(instance_data(&[0x9999])));
     let build = direct_build(parent(), 1);
     let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
     rejected(result, "never recorded");
-}
 
-#[test]
-fn self_reference_is_not_a_dependency() {
     let capture = capture_with(None, Some(instance_data(&[PARENT_ADDRESS])));
     let build = direct_build(parent(), 1);
     let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
     assert!(found[&parent()].is_empty());
-}
 
-#[test]
-fn every_instance_contributes_its_dependency() {
     let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])));
     let build = direct_build(parent(), 2);
     let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child(), other()]));
-}
 
-#[test]
-fn triangles_geometry_contributes_no_dependencies() {
     let capture = capture_with(None, None);
     let build = AccelerationStructureBuild {
         destination: parent(),
@@ -406,128 +424,7 @@ fn triangles_geometry_contributes_no_dependencies() {
     };
     let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
     assert!(found[&parent()].is_empty());
-}
 
-#[test]
-fn indirect_build_reads_declared_range_from_range_buffer() {
-    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])));
-    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 0)])));
-    let build = indirect_build(parent());
-    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
-    assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
-
-#[test]
-fn indirect_build_ignores_nonzero_qwords_outside_declared_range() {
-    let mut capture = capture_with(
-        None,
-        Some(instance_data(&[CHILD_ADDRESS, 0x9999, OTHER_ADDRESS])),
-    );
-    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 0)])));
-    let build = indirect_build(parent());
-    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
-    assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
-
-#[test]
-fn indirect_build_applies_nonzero_primitive_offset() {
-    let mut capture = capture_with(None, Some(instance_data(&[OTHER_ADDRESS, CHILD_ADDRESS])));
-    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 64)])));
-    let build = indirect_build(parent());
-    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
-    assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
-
-#[test]
-fn indirect_build_without_range_snapshot_is_rejected() {
-    let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
-    let build = indirect_build(parent());
-    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
-    rejected(result, "no end-of-frame snapshot");
-}
-
-#[test]
-fn indirect_build_reads_range_buffer_at_its_own_stage() {
-    let mut capture = capture_with(
-        Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])),
-        Some(instance_data(&[OTHER_ADDRESS, CHILD_ADDRESS])),
-    );
-    capture_with_range_snapshots(
-        &mut capture,
-        Some(range_data(&[(1, 64)])),
-        Some(range_data(&[(1, 0)])),
-    );
-    let build = indirect_build(parent());
-    let write_positions = BTreeMap::from([
-        (instance_buffer(), vec![BuildPosition(10, 5)]),
-        (range_buffer(), vec![BuildPosition(10, 1)]),
-    ]);
-    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &write_positions).unwrap();
-    assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
-
-#[test]
-fn indirect_build_with_unknown_instance_address_is_rejected() {
-    let mut capture = capture_with(None, Some(instance_data(&[0x9999])));
-    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 0)])));
-    let build = indirect_build(parent());
-    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
-    rejected(result, "never recorded");
-}
-
-#[test]
-fn indirect_build_reads_range_at_address_offset_and_stride() {
-    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])));
-    let mut ranges = vec![0_u8; 64];
-    ranges[16..20].copy_from_slice(&1_u32.to_le_bytes());
-    ranges[48..52].copy_from_slice(&1_u32.to_le_bytes());
-    ranges[52..56].copy_from_slice(&64_u32.to_le_bytes());
-    capture_with_range_snapshots(&mut capture, None, Some(ranges));
-    let geometry = BuildGeometry::Instances {
-        flags: 0,
-        instances: BufferSlice {
-            buffer: instance_buffer(),
-            offset: 0,
-        },
-        array_of_pointers: false,
-    };
-    let build = AccelerationStructureBuild {
-        destination: parent(),
-        source: None,
-        flags: 0,
-        mode: 0,
-        geometries: vec![geometry.clone(), geometry],
-        ranges: BuildRanges::Indirect {
-            indirect: IndirectBuild {
-                address: BufferSlice {
-                    buffer: range_buffer(),
-                    offset: 16,
-                },
-                stride: 32,
-                geometry_count: 2,
-            },
-            max_primitive_counts: vec![1, 1],
-        },
-        scratch: BufferSlice {
-            buffer: ObjectId::NONE,
-            offset: 0,
-        },
-    };
-    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
-    assert_eq!(found[&parent()], BTreeSet::from([child(), other()]));
-}
-
-#[test]
-fn indirect_build_range_beyond_range_buffer_is_rejected() {
-    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
-    capture_with_range_snapshots(&mut capture, None, Some(vec![0_u8; 8]));
-    let build = indirect_build(parent());
-    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
-    rejected(result, "shorter than geometry 0");
-}
-
-#[test]
-fn shader_unpositioned_writer_blocks_frame_build_stage() {
     let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     let build = direct_build(parent(), 1);
     let result = dependencies_with_unpositioned(
@@ -537,10 +434,7 @@ fn shader_unpositioned_writer_blocks_frame_build_stage() {
         &BTreeSet::from([instance_buffer()]),
     );
     rejected(result, "shader command");
-}
 
-#[test]
-fn prestate_end_fallback_rejected_with_shader_writer() {
     let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     capture
         .acceleration_builds
@@ -552,10 +446,7 @@ fn prestate_end_fallback_rejected_with_shader_writer() {
         &BTreeSet::from([instance_buffer()]),
     );
     rejected(result, "shader command");
-}
 
-#[test]
-fn prestate_start_snapshot_still_proves_with_shader_writer() {
     let mut capture = capture_with(
         Some(instance_data(&[CHILD_ADDRESS])),
         Some(instance_data(&[OTHER_ADDRESS])),
@@ -571,10 +462,7 @@ fn prestate_start_snapshot_still_proves_with_shader_writer() {
     )
     .unwrap();
     assert_eq!(found[&parent()], BTreeSet::from([child()]));
-}
 
-#[test]
-fn build_instance_stage_decision_table() {
     let build = BuildPosition(10, 3);
     let buffer = instance_buffer();
     assert_eq!(
@@ -623,23 +511,107 @@ fn build_instance_stage_decision_table() {
     }
 }
 
-fn instances_mut(build: &mut AccelerationStructureBuild) -> &mut BufferSlice {
-    match &mut build.geometries[0] {
-        BuildGeometry::Instances { instances, .. } => instances,
-        other => panic!("expected instances geometry, got {other:?}"),
-    }
-}
-
 #[test]
-fn direct_instance_beyond_captured_bytes_is_rejected() {
+fn indirect_and_pointer_array_acceleration_builds_resolve_bounded_references() {
+    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])));
+    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 0)])));
+    let build = indirect_build(parent());
+    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
+    assert_eq!(found[&parent()], BTreeSet::from([child()]));
+
+    let mut capture = capture_with(
+        None,
+        Some(instance_data(&[CHILD_ADDRESS, 0x9999, OTHER_ADDRESS])),
+    );
+    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 0)])));
+    let build = indirect_build(parent());
+    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
+    assert_eq!(found[&parent()], BTreeSet::from([child()]));
+
+    let mut capture = capture_with(None, Some(instance_data(&[OTHER_ADDRESS, CHILD_ADDRESS])));
+    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 64)])));
+    let build = indirect_build(parent());
+    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
+    assert_eq!(found[&parent()], BTreeSet::from([child()]));
+
+    let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
+    let build = indirect_build(parent());
+    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
+    rejected(result, "no end-of-frame snapshot");
+
+    let mut capture = capture_with(
+        Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])),
+        Some(instance_data(&[OTHER_ADDRESS, CHILD_ADDRESS])),
+    );
+    capture_with_range_snapshots(
+        &mut capture,
+        Some(range_data(&[(1, 64)])),
+        Some(range_data(&[(1, 0)])),
+    );
+    let build = indirect_build(parent());
+    let write_positions = BTreeMap::from([
+        (instance_buffer(), vec![BuildPosition(10, 5)]),
+        (range_buffer(), vec![BuildPosition(10, 1)]),
+    ]);
+    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &write_positions).unwrap();
+    assert_eq!(found[&parent()], BTreeSet::from([child()]));
+
+    let mut capture = capture_with(None, Some(instance_data(&[0x9999])));
+    capture_with_range_snapshots(&mut capture, None, Some(range_data(&[(1, 0)])));
+    let build = indirect_build(parent());
+    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
+    rejected(result, "never recorded");
+
+    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS, OTHER_ADDRESS])));
+    let mut ranges = vec![0_u8; 64];
+    ranges[16..20].copy_from_slice(&1_u32.to_le_bytes());
+    ranges[48..52].copy_from_slice(&1_u32.to_le_bytes());
+    ranges[52..56].copy_from_slice(&64_u32.to_le_bytes());
+    capture_with_range_snapshots(&mut capture, None, Some(ranges));
+    let geometry = BuildGeometry::Instances {
+        flags: 0,
+        instances: BufferSlice {
+            buffer: instance_buffer(),
+            offset: 0,
+        },
+        array_of_pointers: false,
+    };
+    let build = AccelerationStructureBuild {
+        destination: parent(),
+        source: None,
+        flags: 0,
+        mode: 0,
+        geometries: vec![geometry.clone(), geometry],
+        ranges: BuildRanges::Indirect {
+            indirect: IndirectBuild {
+                address: BufferSlice {
+                    buffer: range_buffer(),
+                    offset: 16,
+                },
+                stride: 32,
+                geometry_count: 2,
+            },
+            max_primitive_counts: vec![1, 1],
+        },
+        scratch: BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        },
+    };
+    let found = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new()).unwrap();
+    assert_eq!(found[&parent()], BTreeSet::from([child(), other()]));
+
+    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
+    capture_with_range_snapshots(&mut capture, None, Some(vec![0_u8; 8]));
+    let build = indirect_build(parent());
+    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
+    rejected(result, "shorter than geometry 0");
+
     let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     let build = direct_build(parent(), 2);
     let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
     rejected(result, "beyond");
-}
 
-#[test]
-fn direct_instance_offset_overflow_is_rejected() {
     let mut build = direct_build(parent(), 1);
     instances_mut(&mut build).offset = u64::MAX - 8;
     let range = BuildRange {
@@ -651,84 +623,20 @@ fn direct_instance_offset_overflow_is_rejected() {
         Err(Error::UnsupportedCapture(message)) => assert!(message.contains("overflows")),
         other => panic!("expected overflow rejection, got {other:?}"),
     }
-}
 
-#[test]
-fn direct_build_without_range_for_geometry_is_rejected() {
     let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
     let build = instance_build(parent(), BuildRanges::Direct(Vec::new()));
     let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
     rejected(result, "no build range");
-}
 
-#[test]
-fn indirect_instance_offset_overflow_is_rejected() {
     let mut build = indirect_build(parent());
     instances_mut(&mut build).offset = u64::MAX - 8;
-    let range = BuildRange {
-        primitive_count: 1,
-        ..Default::default()
-    };
     let result = instance_references(&build, 0, range, &instance_data(&[CHILD_ADDRESS]));
     match result {
         Err(Error::UnsupportedCapture(message)) => assert!(message.contains("overflows")),
         other => panic!("expected overflow rejection, got {other:?}"),
     }
-}
 
-fn pointer_buffer() -> ObjectId {
-    id(23)
-}
-
-fn target_buffer() -> ObjectId {
-    id(24)
-}
-
-fn pointer_capture() -> Capture {
-    let mut capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
-    for (buffer, size) in [(pointer_buffer(), 8), (target_buffer(), 64)] {
-        capture.objects.insert(
-            buffer,
-            None,
-            format!("buffer-{}", buffer.raw()),
-            Object::Buffer(Buffer {
-                size,
-                usage: 0,
-                flags: 0,
-                sharing_mode: 0,
-                queue_families: Vec::new(),
-                external_handle_types: 0,
-                memory: MemoryBinding::default(),
-            }),
-        );
-    }
-    capture.buffer_addresses.insert(pointer_buffer(), 0x5000);
-    capture.buffer_addresses.insert(target_buffer(), 0x6000);
-    let mut pointer_content = ResourceContent::default();
-    pointer_content.insert(buffer_snapshot(
-        ContentStage::Start,
-        pointer_buffer(),
-        TARGET_ADDRESS.to_le_bytes().to_vec(),
-    ));
-    capture
-        .contents
-        .insert((FRAME, pointer_buffer()), pointer_content);
-    let mut target_content = ResourceContent::default();
-    target_content.insert(buffer_snapshot(
-        ContentStage::Start,
-        target_buffer(),
-        instance_data(&[CHILD_ADDRESS]),
-    ));
-    capture
-        .contents
-        .insert((FRAME, target_buffer()), target_content);
-    capture
-}
-
-const TARGET_ADDRESS: u64 = 0x6000;
-
-#[test]
-fn instance_pointer_array_resolves_target_references() {
     let capture = pointer_capture();
     let build = AccelerationStructureBuild {
         destination: parent(),

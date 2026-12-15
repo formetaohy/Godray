@@ -51,10 +51,9 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     for (key, value) in request.environment(layer_directory.path()) {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|error| Error::Spawn {
-        program: executable.display().to_string(),
-        source: error,
-    })?;
+    let d3d_library = direct3d_library(&executable_directory()?)?;
+    let mut child = spawn_captured(&mut command, d3d_library.as_deref())
+        .map_err(|(program, source)| Error::Spawn { program, source })?;
     let deadline = args
         .timeout
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
@@ -205,4 +204,43 @@ fn unix_seconds() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn direct3d_library(executable_dir: &Path) -> Result<Option<PathBuf>, Error> {
+    if let Some(configured) = std::env::var_os(lampas_direct3d::LIBRARY_ENV) {
+        let path = PathBuf::from(configured);
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+        return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
+            format!(
+                "Direct3D 12 capture library override does not exist: {}",
+                path.display()
+            ),
+        )));
+    }
+    let candidate = executable_dir.join(lampas_direct3d::library_file_name());
+    Ok(candidate.is_file().then_some(candidate))
+}
+
+#[cfg(windows)]
+fn spawn_captured(
+    command: &mut Command,
+    library: Option<&Path>,
+) -> Result<std::process::Child, (String, std::io::Error)> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    match library {
+        Some(library) => lampas_direct3d::windows::spawn_captured(command, library)
+            .map_err(|error| (program, std::io::Error::other(error.to_string()))),
+        None => command.spawn().map_err(|error| (program, error)),
+    }
+}
+
+#[cfg(not(windows))]
+fn spawn_captured(
+    command: &mut Command,
+    _library: Option<&Path>,
+) -> Result<std::process::Child, (String, std::io::Error)> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    command.spawn().map_err(|error| (program, error))
 }

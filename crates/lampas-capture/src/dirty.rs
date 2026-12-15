@@ -1474,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn key_coverage_requires_exact_window_continuation() {
+    fn dirty_coverage_and_baselines_track_windows_versions_and_range_scopes() {
         let mut coverage = KeyCoverage::new(0);
         coverage.insert(0, WINDOW, key(1));
         coverage.insert(WINDOW, WINDOW, key(2));
@@ -1489,20 +1489,13 @@ mod tests {
         );
         assert!(!coverage.covers(0, WINDOW * 3));
         assert!(!coverage.covers(WINDOW / 2, WINDOW * 3 / 2));
-    }
+        let mut replaced = KeyCoverage::new(0);
+        replaced.insert(0, WINDOW, key(1));
+        replaced.insert(0, WINDOW, key(9));
+        assert_eq!(resolved(replaced.pieces(0, WINDOW)[0].key), [9; 16]);
+        replaced.trim(WINDOW / 2, WINDOW);
+        assert!(!replaced.covers(0, WINDOW));
 
-    #[test]
-    fn replacing_a_window_drops_its_old_key() {
-        let mut coverage = KeyCoverage::new(0);
-        coverage.insert(0, WINDOW, key(1));
-        coverage.insert(0, WINDOW, key(9));
-        assert_eq!(resolved(coverage.pieces(0, WINDOW)[0].key), [9; 16]);
-        coverage.trim(WINDOW / 2, WINDOW);
-        assert!(!coverage.covers(0, WINDOW));
-    }
-
-    #[test]
-    fn baseline_admits_only_the_newest_snapshot() {
         let id = resource();
         insert_buffer_key(id, 0, WINDOW, key(5), 7);
         insert_buffer_key(id, 0, WINDOW, key(4), 6);
@@ -1520,10 +1513,7 @@ mod tests {
         assert!(baseline_buffer_covers(id, WINDOW));
         clear_buffer_baseline(id, 8);
         assert!(!baseline_buffer_covers(id, WINDOW));
-    }
 
-    #[test]
-    fn memory_keys_are_scoped_to_their_range_base() {
         let id = resource();
         insert_memory_key(id, 0x1000, 0x1000, WINDOW, key(3), 4);
         assert!(baseline_memory_covers(id, 0x1000, WINDOW));
@@ -1532,10 +1522,7 @@ mod tests {
             resolved(baseline_memory_keys(id, 0x1000, 0x1000, 0x1000 + WINDOW)[0].key),
             [3; 16]
         );
-    }
 
-    #[test]
-    fn image_layers_keep_every_window_and_version() {
         let id = resource();
         let layer = (1, 2, 3, 0);
         insert_image_key(id, layer, 0, WINDOW, key(1), 5);

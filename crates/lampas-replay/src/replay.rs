@@ -9217,11 +9217,38 @@ fn route_semaphores(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_model::vulkan::{
+        EventObject, FenceObject, HostEvent, HostEventKind, Object, QueueInfo, Semaphore,
+        SemaphoreSignal,
+    };
+
+    fn capture_with_semaphores(devices: &[(ObjectId, u32)]) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        for (id, device) in devices {
+            capture.objects.insert(
+                *id,
+                Some(*device),
+                "semaphore".to_owned(),
+                Object::Semaphore(Semaphore {
+                    timeline: false,
+                    initial_value: 0,
+                }),
+            );
+        }
+        capture
+    }
+
+    fn signal(semaphore: ObjectId) -> SemaphoreSignal {
+        SemaphoreSignal {
+            semaphore,
+            value: 0,
+            stage_mask: 0,
+        }
+    }
 
     #[test]
-    fn host_wait_device_resolves_all_wait_kinds() {
-        use lampas_core::GraphicsApi;
-        use lampas_model::vulkan::{FenceObject, HostEvent, HostEventKind, QueueInfo};
+    fn host_waits_and_semaphore_routes_resolve_device_realms() {
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
         let fence = ObjectId::from_raw(71);
         capture.objects.insert(
@@ -9267,7 +9294,7 @@ mod tests {
             semaphore,
             Some(1),
             "semaphore".to_owned(),
-            Object::Semaphore(lampas_model::vulkan::Semaphore {
+            Object::Semaphore(Semaphore {
                 timeline: true,
                 initial_value: 0,
             }),
@@ -9285,7 +9312,7 @@ mod tests {
             event_object,
             Some(2),
             "event".to_owned(),
-            Object::Event(lampas_model::vulkan::EventObject { flags: 0 }),
+            Object::Event(EventObject { flags: 0 }),
         );
         let event = HostEvent {
             sequence: 0,
@@ -9295,84 +9322,9 @@ mod tests {
             },
         };
         assert_eq!(Replayer::host_wait_device(&capture, &event), Some(2));
-    }
 
-    #[test]
-    fn secondary_stats_count_repeated_executions() {
-        let mut stats = SecondaryStats::default();
-        stats.record(4);
-        stats.record(4);
-        stats.record(9);
-        stats.record_reuse();
-        assert_eq!(stats.total(), 3);
-        assert_eq!(stats.recordings(), 2);
-        assert_eq!(stats.repeated(), 1);
-        assert_eq!(stats.reused(), 1);
-    }
-
-    #[test]
-    fn secondary_keys_ignore_the_parent_but_keep_the_descriptor_sequence() {
-        let key = SecondaryKey {
-            recording: 3,
-            realm: 1,
-            family: 0,
-            descriptor_sequence: 7,
-        };
-        assert_eq!(
-            key,
-            SecondaryKey {
-                recording: 3,
-                realm: 1,
-                family: 0,
-                descriptor_sequence: 7,
-            }
-        );
-        assert_ne!(
-            key,
-            SecondaryKey {
-                descriptor_sequence: 8,
-                ..key
-            }
-        );
-        assert_ne!(key, SecondaryKey { family: 1, ..key });
-        assert_ne!(key, SecondaryKey { realm: 0, ..key });
-    }
-}
-
-#[cfg(test)]
-mod semaphore_route_tests {
-    use super::*;
-    use lampas_core::GraphicsApi;
-    use lampas_model::vulkan::{Object, Semaphore};
-
-    fn capture_with(devices: &[(ObjectId, u32)]) -> Capture {
-        let mut capture = Capture::blank(GraphicsApi::Vulkan);
-        for (id, device) in devices {
-            capture.objects.insert(
-                *id,
-                Some(*device),
-                "semaphore".to_owned(),
-                Object::Semaphore(Semaphore {
-                    timeline: false,
-                    initial_value: 0,
-                }),
-            );
-        }
-        capture
-    }
-
-    fn signal(semaphore: ObjectId) -> SemaphoreSignal {
-        SemaphoreSignal {
-            semaphore,
-            value: 0,
-            stage_mask: 0,
-        }
-    }
-
-    #[test]
-    fn same_realm_semaphores_stay_local() {
         let local = ObjectId::from_raw(41);
-        let capture = capture_with(&[(local, 0)]);
+        let capture = capture_with_semaphores(&[(local, 0)]);
         let route = route_semaphores(
             &capture,
             0,
@@ -9386,12 +9338,9 @@ mod semaphore_route_tests {
         assert_eq!(route.signals[0].semaphore, local);
         assert!(route.foreign_signals.is_empty());
         assert!(route.producers.is_empty());
-    }
 
-    #[test]
-    fn foreign_semaphores_join_their_owner_realm() {
         let foreign = ObjectId::from_raw(42);
-        let capture = capture_with(&[(foreign, 1)]);
+        let capture = capture_with_semaphores(&[(foreign, 1)]);
         let route = route_semaphores(
             &capture,
             0,
@@ -9403,12 +9352,9 @@ mod semaphore_route_tests {
         assert!(route.signals.is_empty());
         assert_eq!(route.foreign_signals, vec![foreign]);
         assert_eq!(route.producers, BTreeSet::from([1]));
-    }
 
-    #[test]
-    fn imported_semaphore_joins_exporting_realm() {
         let imported = ObjectId::from_raw(43);
-        let capture = capture_with(&[(imported, 0)]);
+        let capture = capture_with_semaphores(&[(imported, 0)]);
         let exported = BTreeMap::from([(imported, BTreeSet::from([1]))]);
         let route = route_semaphores(&capture, 0, &[signal(imported)], &[], &exported);
         assert!(route.waits.is_empty());

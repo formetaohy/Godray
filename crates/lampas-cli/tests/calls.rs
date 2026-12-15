@@ -52,7 +52,7 @@ fn visited(capture: &Capture) -> Vec<(u32, u32)> {
 }
 
 #[test]
-fn calls_walk_deep_chain_without_recursion() {
+fn calls_walk_handles_deep_nesting_cycles_diamonds_and_child_order() {
     let depth_count = 30_000u32;
     let mut seeded = Vec::new();
     for recording in 0..depth_count {
@@ -72,11 +72,7 @@ fn calls_walk_deep_chain_without_recursion() {
         assert_eq!(*recording, index as u32);
         assert_eq!(*depth, index as u32);
     }
-}
-
-#[test]
-fn calls_walk_skips_cycle_edge() {
-    let capture = capture_with(
+    let cycle = capture_with(
         &[1],
         &[
             (1, vec![execute(&[2])]),
@@ -84,12 +80,8 @@ fn calls_walk_skips_cycle_edge() {
             (3, vec![execute(&[1]), dispatch()]),
         ],
     );
-    assert_eq!(visited(&capture), vec![(1, 0), (2, 1), (3, 2), (3, 2)]);
-}
-
-#[test]
-fn calls_walk_revisits_diamond_child_after_exit() {
-    let capture = capture_with(
+    assert_eq!(visited(&cycle), vec![(1, 0), (2, 1), (3, 2), (3, 2)]);
+    let diamond = capture_with(
         &[1],
         &[
             (1, vec![execute(&[2, 3])]),
@@ -99,16 +91,23 @@ fn calls_walk_revisits_diamond_child_after_exit() {
         ],
     );
     assert_eq!(
-        visited(&capture),
+        visited(&diamond),
         vec![(1, 0), (2, 1), (4, 2), (3, 1), (4, 2)]
     );
-}
-
-#[test]
-fn calls_walk_expands_children_before_next_command() {
-    let capture = capture_with(
+    let ordered = capture_with(
         &[1],
         &[(1, vec![execute(&[2]), dispatch()]), (2, vec![dispatch()])],
     );
-    assert_eq!(visited(&capture), vec![(1, 0), (2, 1), (1, 0)]);
+    assert_eq!(visited(&ordered), vec![(1, 0), (2, 1), (1, 0)]);
+    let text = lampas_cli::calls::text(&ordered, 0).unwrap();
+    assert!(text.starts_with("seq queue depth call\n"), "{text}");
+    assert!(text.contains("7 q0 0 "), "{text}");
+    assert!(text.contains("7 q0 1 "), "{text}");
+    let missing = capture_with(&[99], &[]);
+    assert!(visited(&missing).is_empty());
+    let empty = Capture::blank(GraphicsApi::Vulkan);
+    assert_eq!(
+        lampas_cli::calls::text(&empty, 0).unwrap(),
+        "seq queue depth call\ncalls 0\n"
+    );
 }

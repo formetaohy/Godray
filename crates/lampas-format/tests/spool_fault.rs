@@ -9,28 +9,16 @@ use lampas_format::section::SectionKind;
 use lampas_format::spool::{ChunkSpool, SpoolTarget};
 use lampas_format::{Section, write};
 
-fn unreachable_target() -> (PathBuf, SpoolTarget) {
+fn unreachable_target(name: &str) -> SpoolTarget {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir()
-        .join("lampas-format-spool-fault-missing-directory")
+        .join(format!(
+            "lampas-format-spool-fault-missing-{name}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ))
         .join("capture.lampas");
-    let target = SpoolTarget::beside(&path);
-    (path, target)
-}
-
-fn faulted_spool(seed: u64) -> ChunkSpool {
-    let (_path, target) = unreachable_target();
-    let mut spool = ChunkSpool::new(&target);
-    assert!(
-        spool
-            .push(
-                ids::COMMAND,
-                Category::Command,
-                &incompressible(5 << 20, seed)
-            )
-            .is_err()
-    );
-    assert!(spool.is_faulted());
-    spool
+    SpoolTarget::beside(&path)
 }
 
 fn incompressible(bytes: usize, seed: u64) -> Vec<u8> {
@@ -46,9 +34,25 @@ fn incompressible(bytes: usize, seed: u64) -> Vec<u8> {
     data
 }
 
+fn faulted_spool(name: &str, seed: u64) -> ChunkSpool {
+    let target = unreachable_target(name);
+    let mut spool = ChunkSpool::new(&target);
+    assert!(
+        spool
+            .push(
+                ids::COMMAND,
+                Category::Command,
+                &incompressible(5 << 20, seed)
+            )
+            .is_err()
+    );
+    assert!(spool.is_faulted());
+    spool
+}
+
 #[test]
-fn failed_spill_faults_the_spool_without_accounting_a_partial_record() {
-    let (_path, target) = unreachable_target();
+fn failed_spill_faults_the_spool_and_never_publishes_a_capture() {
+    let target = unreachable_target("record");
     let mut spool = ChunkSpool::new(&target);
     spool
         .push(ids::WARNING, Category::Metadata, b"header")
@@ -65,56 +69,43 @@ fn failed_spill_faults_the_spool_without_accounting_a_partial_record() {
     assert!(matches!(refused, Err(Error::StreamFaulted)));
     assert_eq!(spool.chunk_count(), 1);
     assert_eq!(spool.len(), healthy_len);
-}
 
-#[test]
-fn faulted_spool_refuses_to_merge_or_write() {
-    let (_path, target) = unreachable_target();
-    let mut source = ChunkSpool::new(&target);
-    assert!(
-        source
-            .push(
-                ids::COMMAND,
-                Category::Command,
-                &incompressible(5 << 20, 0xabc)
-            )
-            .is_err()
-    );
-    assert!(source.is_faulted());
-
-    let mut destination = ChunkSpool::new(&target);
+    let source = faulted_spool("source", 0xabc);
+    let mut destination = ChunkSpool::new(&unreachable_target("destination"));
     destination
         .push(ids::WARNING, Category::Metadata, b"kept")
         .unwrap();
-    let merged = destination.merge(source);
-    assert!(matches!(merged, Err(Error::StreamFaulted)));
+    assert!(matches!(
+        destination.merge(source),
+        Err(Error::StreamFaulted)
+    ));
     assert!(destination.is_faulted());
-
     let mut sink = Vec::new();
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    let written = destination.write_to(&mut sink, &mut hasher);
-    assert!(matches!(written, Err(Error::StreamFaulted)));
+    assert!(matches!(
+        destination.write_to(&mut sink, &mut hasher),
+        Err(Error::StreamFaulted)
+    ));
     assert!(sink.is_empty());
-}
 
-#[test]
-fn faulted_section_never_publishes_a_capture_file() {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let directory = std::env::temp_dir().join(format!(
+    let directory: PathBuf = std::env::temp_dir().join(format!(
         "lampas-format-fault-write-{}-{}",
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&directory).unwrap();
     let destination = directory.join("capture.lampas");
-    let spool = faulted_spool(0x7);
+    let spool = faulted_spool("section", 0x7);
     let sections = [Section {
         kind: SectionKind::Contents,
         spool: &spool,
     }];
-    let written = write(&destination, GraphicsApi::Vulkan, &sections);
-    assert!(matches!(written, Err(Error::StreamFaulted)));
+    assert!(matches!(
+        write(&destination, GraphicsApi::Vulkan, &sections),
+        Err(Error::StreamFaulted)
+    ));
     assert!(!destination.exists());
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
-    std::fs::remove_dir_all(&directory).unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
 }

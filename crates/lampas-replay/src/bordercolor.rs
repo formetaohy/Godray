@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn targets_replay_register_unregister_timeline_by_sequence() {
+    fn border_color_targets_follow_sequence_timeline_and_device_partition() {
         let events = [
             register(1, 1, 0, 3, 10),
             register(5, 2, 0, 4, 20),
@@ -152,10 +152,7 @@ mod tests {
         assert_eq!(frame2_late[0].len(), 2);
         assert_eq!(frame2_late[0][&3].color[0], 30);
         assert_eq!(frame2_late[0][&4].color[0], 20);
-    }
 
-    #[test]
-    fn targets_partition_shared_index_per_device() {
         let events = [
             register(2, 1, 0, 1, 11),
             register(4, 1, 1, 1, 22),
@@ -167,19 +164,13 @@ mod tests {
         let after = border_color_targets(&events, 1, 7, 2).unwrap();
         assert!(after[0].is_empty());
         assert_eq!(after[1][&1].color[0], 22);
-    }
 
-    #[test]
-    fn targets_keep_prior_frames_registered() {
         let events = [register(1, 1, 0, 2, 5), unregister(3, 2, 0, 2)];
         let frame2_before = border_color_targets(&events, 2, 2, 1).unwrap();
         assert_eq!(frame2_before[0][&2].color[0], 5);
         let frame2_after = border_color_targets(&events, 2, 4, 1).unwrap();
         assert!(frame2_after[0].is_empty());
-    }
 
-    #[test]
-    fn targets_reject_unknown_device() {
         let events = [register(1, 1, 3, 0, 1)];
         assert!(matches!(
             border_color_targets(&events, 1, 2, 1),

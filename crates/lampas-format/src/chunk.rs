@@ -92,8 +92,17 @@ pub mod ids {
     pub const DEDUP_INDEX: ChunkId = chunk_id(b"DEDI");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
+    pub const D3D_CAPTURE_INFO: ChunkId = chunk_id(b"D3CI");
+    pub const D3D_DEVICE: ChunkId = chunk_id(b"D3DV");
+    pub const D3D_RESOURCE: ChunkId = chunk_id(b"D3DR");
+    pub const D3D_SUBMISSION: ChunkId = chunk_id(b"D3DS");
+    pub const D3D_FRAME_BEGIN: ChunkId = chunk_id(b"D3FB");
+    pub const D3D_FRAME_END: ChunkId = chunk_id(b"D3FE");
+    pub const D3D_CONTENT: ChunkId = chunk_id(b"D3DC");
+    pub const D3D_BLOCKER: ChunkId = chunk_id(b"D3DB");
+    pub const D3D_WARNING: ChunkId = chunk_id(b"D3DW");
 
-    pub const KNOWN: [ChunkId; 51] = [
+    pub const KNOWN: [ChunkId; 60] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -145,5 +154,14 @@ pub mod ids {
         DEDUP_INDEX,
         SECTION_DIRECTORY,
         END,
+        D3D_CAPTURE_INFO,
+        D3D_DEVICE,
+        D3D_RESOURCE,
+        D3D_SUBMISSION,
+        D3D_FRAME_BEGIN,
+        D3D_FRAME_END,
+        D3D_CONTENT,
+        D3D_BLOCKER,
+        D3D_WARNING,
     ];
 }

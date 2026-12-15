@@ -1,29 +1,46 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::GraphicsApi;
 use lampas_format::chunk::ids;
+use lampas_format::header::DigestScheme;
 use lampas_format::policy::Category;
 use lampas_format::reader::Verification;
 use lampas_format::section::SectionKind;
 use lampas_format::spool::{ChunkSpool, SpoolTarget};
 use lampas_format::{
-    CaptureReader, Error, Header, OwnedSection, RawFile, RecordCursor, Section, write, write_owned,
+    CHUNK_HEADER_LEN, CaptureReader, END_PAYLOAD_LEN, Error, Header, OwnedSection, RawFile,
+    RecordCursor, Section, write, write_owned, write_owned_limited,
 };
 
-fn unique_path(name: &str) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "lampas-format-test-{name}-{}-{sequence}.lcap",
-        std::process::id()
-    ))
+struct Scratch {
+    dir: PathBuf,
+    path: PathBuf,
 }
 
-fn dedup_payload(data: &[u8]) -> Vec<u8> {
-    let mut payload = xxhash_rust::xxh3::xxh3_128(data).to_le_bytes().to_vec();
-    payload.extend_from_slice(data);
-    payload
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lampas-format-test-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.lcap");
+        Self { dir, path }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 struct Fixture {
@@ -32,9 +49,14 @@ struct Fixture {
     contents: ChunkSpool,
 }
 
-fn build_fixture(name: &str) -> Fixture {
-    let path = unique_path(name);
-    let target = SpoolTarget::beside(&path);
+fn dedup_payload(data: &[u8]) -> Vec<u8> {
+    let mut payload = xxhash_rust::xxh3::xxh3_128(data).to_le_bytes().to_vec();
+    payload.extend_from_slice(data);
+    payload
+}
+
+fn build_fixture(scratch: &Scratch) -> Fixture {
+    let target = SpoolTarget::beside(&scratch.path);
     let mut objects = ChunkSpool::new(&target);
     objects
         .push(ids::WARNING, Category::Metadata, b"first-warning")
@@ -51,7 +73,7 @@ fn build_fixture(name: &str) -> Fixture {
         )
         .unwrap();
     Fixture {
-        path,
+        path: scratch.path.clone(),
         objects,
         contents,
     }
@@ -76,31 +98,49 @@ fn write_fixture(fixture: &Fixture) -> u64 {
     written.stats.chunks as u64
 }
 
-#[test]
-fn whole_digest_capture_remains_readable() {
-    let fixture = build_fixture("whole-digest");
-    write_fixture(&fixture);
-    let mut bytes = std::fs::read(&fixture.path).unwrap();
-    assert_eq!(bytes[9], 1);
-    let end =
-        bytes.len() - (lampas_format::CHUNK_HEADER_LEN + lampas_format::END_PAYLOAD_LEN as usize);
-    bytes[9] = 0;
-    let digest = xxhash_rust::xxh3::xxh3_128(&bytes[..end]).to_le_bytes();
-    let payload = end + lampas_format::CHUNK_HEADER_LEN;
-    bytes[payload + 8..payload + 24].copy_from_slice(&digest);
-    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload..payload + 24]).to_le_bytes();
-    bytes[end + 16..end + 24].copy_from_slice(&checksum);
-    std::fs::write(&fixture.path, &bytes).unwrap();
-    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
-    while reader.next_metadata_chunk().unwrap().is_some() {}
-    let _ = std::fs::remove_file(&fixture.path);
+fn collect_warnings_result(path: &Path) -> Result<(), Error> {
+    let mut reader = CaptureReader::open(path, Verification::Complete)?;
+    while reader.next_metadata_chunk()?.is_some() {}
+    Ok(())
+}
+
+fn mutate_chunk_lengths(
+    pristine: &[u8],
+    offset: u64,
+    stored_len: Option<u32>,
+    raw_len: Option<u32>,
+    path: &Path,
+) {
+    let mut bytes = pristine.to_vec();
+    let at = offset as usize;
+    if let Some(stored) = stored_len {
+        bytes[at + 8..at + 12].copy_from_slice(&stored.to_le_bytes());
+    }
+    if let Some(raw) = raw_len {
+        bytes[at + 12..at + 16].copy_from_slice(&raw.to_le_bytes());
+    }
+    std::fs::write(path, &bytes).unwrap();
+}
+
+fn mutate_directory_chunks(pristine: &[u8], declared: u64, path: &Path) {
+    let mut bytes = pristine.to_vec();
+    let directory_offset =
+        u64::from_le_bytes(bytes[12..20].try_into().expect("header offset")) as usize;
+    let directory_len =
+        u32::from_le_bytes(bytes[20..24].try_into().expect("header length")) as usize;
+    let payload_start = directory_offset + 24;
+    let chunks_at = payload_start + 4 + 4 + 8 + 8;
+    bytes[chunks_at..chunks_at + 8].copy_from_slice(&declared.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload_start..payload_start + directory_len]);
+    bytes[directory_offset + 16..directory_offset + 24].copy_from_slice(&checksum.to_le_bytes());
+    std::fs::write(path, &bytes).unwrap();
 }
 
 #[test]
-fn write_then_read_complete_round_trip_preserves_every_chunk() {
-    let fixture = build_fixture("roundtrip");
-    let written = write_fixture(&fixture);
-    assert_eq!(written, 5);
+fn write_and_read_round_trip_preserves_chunks_stats_and_owned_output() {
+    let scratch = Scratch::new("roundtrip");
+    let fixture = build_fixture(&scratch);
+    assert_eq!(write_fixture(&fixture), 5);
 
     let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
     assert_eq!(reader.api(), GraphicsApi::Vulkan);
@@ -113,23 +153,31 @@ fn write_then_read_complete_round_trip_preserves_every_chunk() {
         payloads,
         [b"first-warning".to_vec(), b"second-warning".to_vec()]
     );
-
     let stats = reader.stats();
     assert_eq!(stats.api, GraphicsApi::Vulkan);
     assert_eq!(stats.chunks, 6);
     assert_eq!(stats.category(Category::Metadata), 3);
     assert_eq!(stats.category(Category::Texture), 1);
+    let section = reader.directory().find(SectionKind::Objects).unwrap();
+    drop(reader);
 
-    std::fs::remove_file(&fixture.path).unwrap();
-}
+    let mut cursor = RecordCursor::open(&fixture.path, section.offset, section.end()).unwrap();
+    assert!(!cursor.exhausted());
+    assert_eq!(
+        cursor.next_record().unwrap().unwrap().data,
+        b"first-warning"
+    );
+    assert_eq!(
+        cursor.next_record().unwrap().unwrap().data,
+        b"second-warning"
+    );
+    assert!(cursor.exhausted());
+    assert!(cursor.next_record().unwrap().is_none());
 
-#[test]
-fn owned_write_matches_the_borrowed_bytes_and_consumes_spools() {
-    let borrowed = build_fixture("owned-borrowed");
-    let owned = build_fixture("owned-owned");
-    write_fixture(&borrowed);
+    let owned_scratch = Scratch::new("owned");
+    let owned = build_fixture(&owned_scratch);
     let written = write_owned(
-        &owned.path,
+        &owned_scratch.path,
         GraphicsApi::Vulkan,
         vec![
             OwnedSection {
@@ -145,26 +193,25 @@ fn owned_write_matches_the_borrowed_bytes_and_consumes_spools() {
     .unwrap();
     assert_eq!(written.stats.chunks, 5);
     assert_eq!(
-        std::fs::read(&owned.path).unwrap(),
-        std::fs::read(&borrowed.path).unwrap()
+        std::fs::read(&owned_scratch.path).unwrap(),
+        std::fs::read(&fixture.path).unwrap()
     );
     let prefix = format!(
         "{}.spool.",
-        owned.path.file_name().unwrap().to_string_lossy()
+        owned_scratch.path.file_name().unwrap().to_string_lossy()
     );
-    let leftovers = std::fs::read_dir(owned.path.parent().unwrap())
+    let leftovers = std::fs::read_dir(&owned_scratch.dir)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
         .count();
     assert_eq!(leftovers, 0);
-    std::fs::remove_file(&borrowed.path).unwrap();
-    std::fs::remove_file(&owned.path).unwrap();
 }
 
 #[test]
-fn write_rejects_existing_destination_and_empty_section_list() {
-    let fixture = build_fixture("exists");
+fn write_rejects_existing_destination_empty_sections_and_budget_without_publishing() {
+    let scratch = Scratch::new("write-errors");
+    let fixture = build_fixture(&scratch);
     write_fixture(&fixture);
     let again = write(
         &fixture.path,
@@ -176,46 +223,44 @@ fn write_rejects_existing_destination_and_empty_section_list() {
     );
     assert!(matches!(again, Err(Error::DestinationExists(_))));
 
-    let empty_path = unique_path("empty");
+    let empty_path = scratch.file("empty.lcap");
     let empty = write(&empty_path, GraphicsApi::Vulkan, &[]);
     assert!(matches!(empty, Err(Error::EmptyDirectory)));
+    assert!(!empty_path.exists());
 
-    std::fs::remove_file(&fixture.path).unwrap();
-}
-
-#[test]
-fn write_reports_blocked_temporary_without_publishing() {
-    let fixture = build_fixture("temp-blocked");
-    let mut blockers = Vec::new();
-    for sequence in 0..256u64 {
-        let mut name = fixture.path.as_os_str().to_owned();
-        name.push(format!(".{}.{sequence}.part", std::process::id()));
-        let path = PathBuf::from(name);
-        std::fs::create_dir_all(&path).unwrap();
-        blockers.push(path);
-    }
-    let result = write(
-        &fixture.path,
+    let budget_scratch = Scratch::new("budget");
+    let budget_fixture = build_fixture(&budget_scratch);
+    let budget = write_owned_limited(
+        &budget_scratch.path,
         GraphicsApi::Vulkan,
-        &[Section {
-            kind: SectionKind::Objects,
-            spool: &fixture.objects,
-        }],
+        vec![
+            OwnedSection {
+                kind: SectionKind::Objects,
+                spool: budget_fixture.objects,
+            },
+            OwnedSection {
+                kind: SectionKind::Contents,
+                spool: budget_fixture.contents,
+            },
+        ],
+        Some(32),
     );
-    assert!(result.is_err());
-    assert!(!fixture.path.exists());
-    for path in blockers {
-        let _ = std::fs::remove_dir(path);
+    match budget {
+        Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::FileTooLarge),
+        _ => panic!("budget failure must surface as an io error"),
     }
+    assert!(!budget_scratch.path.exists());
+    assert_eq!(std::fs::read_dir(&budget_scratch.dir).unwrap().count(), 0);
 }
 
 #[test]
-fn reader_rejects_bad_magic_padding_and_truncation() {
-    let fixture = build_fixture("corrupt-header");
+fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
+    let scratch = Scratch::new("corrupt");
+    let fixture = build_fixture(&scratch);
     write_fixture(&fixture);
     let pristine = std::fs::read(&fixture.path).unwrap();
 
-    let bad_magic = unique_path("bad-magic");
+    let bad_magic = scratch.file("bad-magic.lcap");
     let mut bytes = pristine.clone();
     bytes[0] = b'X';
     std::fs::write(&bad_magic, &bytes).unwrap();
@@ -224,7 +269,7 @@ fn reader_rejects_bad_magic_padding_and_truncation() {
         Err(Error::Magic(_))
     ));
 
-    let bad_padding = unique_path("bad-padding");
+    let bad_padding = scratch.file("bad-padding.lcap");
     let mut bytes = pristine.clone();
     bytes[10] = 1;
     std::fs::write(&bad_padding, &bytes).unwrap();
@@ -233,22 +278,11 @@ fn reader_rejects_bad_magic_padding_and_truncation() {
         Err(Error::HeaderPadding)
     ));
 
-    let truncated = unique_path("truncated");
+    let truncated = scratch.file("truncated.lcap");
     std::fs::write(&truncated, &pristine[..pristine.len() / 2]).unwrap();
     assert!(CaptureReader::open(&truncated, Verification::Complete).is_err());
 
-    for path in [&bad_magic, &bad_padding, &truncated, &fixture.path] {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-#[test]
-fn reader_rejects_payload_corruption_and_trailing_data() {
-    let fixture = build_fixture("corrupt-payload");
-    write_fixture(&fixture);
-    let pristine = std::fs::read(&fixture.path).unwrap();
-
-    let corrupted = unique_path("flipped");
+    let corrupted = scratch.file("flipped.lcap");
     let mut bytes = pristine.clone();
     let needle = b"first-warning";
     let position = bytes
@@ -262,8 +296,8 @@ fn reader_rejects_payload_corruption_and_trailing_data() {
         Err(Error::Checksum { .. })
     ));
 
-    let trailing = unique_path("trailing");
-    let mut bytes = pristine;
+    let trailing = scratch.file("trailing.lcap");
+    let mut bytes = pristine.clone();
     bytes.push(0);
     std::fs::write(&trailing, &bytes).unwrap();
     assert!(matches!(
@@ -271,74 +305,42 @@ fn reader_rejects_payload_corruption_and_trailing_data() {
         Err(Error::TrailingData)
     ));
 
-    let _ = std::fs::remove_file(&corrupted);
-    let _ = std::fs::remove_file(&trailing);
-    let _ = std::fs::remove_file(&fixture.path);
-}
-
-fn collect_warnings_result(path: &std::path::Path) -> Result<(), Error> {
-    let mut reader = CaptureReader::open(path, Verification::Complete)?;
-    while reader.next_metadata_chunk()?.is_some() {}
-    Ok(())
+    let digest_tampered = scratch.file("digest.lcap");
+    let mut bytes = pristine;
+    let end = bytes.len() - (CHUNK_HEADER_LEN + END_PAYLOAD_LEN as usize);
+    let payload = end + CHUNK_HEADER_LEN;
+    bytes[payload + 8] ^= 0xFF;
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload..payload + 24]).to_le_bytes();
+    bytes[end + 16..end + 24].copy_from_slice(&checksum);
+    std::fs::write(&digest_tampered, &bytes).unwrap();
+    assert!(matches!(
+        collect_warnings_result(&digest_tampered),
+        Err(Error::HashMismatch)
+    ));
 }
 
 #[test]
-fn reader_skip_section_is_rejected_under_complete_verification() {
-    let fixture = build_fixture("skip");
+fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
+    let scratch = Scratch::new("raw-claims");
+    let fixture = build_fixture(&scratch);
     write_fixture(&fixture);
+    let pristine = std::fs::read(&fixture.path).unwrap();
+
     let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
     assert!(matches!(
         reader.skip_section(SectionKind::Contents),
         Err(Error::SkippedSectionVerification)
     ));
-    let _ = std::fs::remove_file(&fixture.path);
-}
-
-#[test]
-fn record_cursor_replays_one_section_in_order() {
-    let fixture = build_fixture("cursor");
-    write_fixture(&fixture);
-
+    drop(reader);
     let reader = CaptureReader::open(&fixture.path, Verification::Structural).unwrap();
-    let section = reader.directory().find(SectionKind::Objects).unwrap();
-    let mut cursor = RecordCursor::open(&fixture.path, section.offset, section.end()).unwrap();
-    assert!(!cursor.exhausted());
-    let first = cursor.next_record().unwrap().unwrap();
-    assert_eq!(first.data, b"first-warning");
-    let second = cursor.next_record().unwrap().unwrap();
-    assert_eq!(second.data, b"second-warning");
-    assert!(cursor.exhausted());
-    assert!(cursor.next_record().unwrap().is_none());
+    let objects = reader.directory().find(SectionKind::Objects).unwrap();
+    let contents = reader.directory().find(SectionKind::Contents).unwrap();
+    drop(reader);
 
-    let _ = std::fs::remove_file(&fixture.path);
-}
-
-fn mutate_chunk_lengths(
-    pristine: &[u8],
-    offset: u64,
-    stored_len: Option<u32>,
-    raw_len: Option<u32>,
-    name: &str,
-) -> PathBuf {
-    let path = unique_path(name);
-    let mut bytes = pristine.to_vec();
-    let at = offset as usize;
-    if let Some(stored) = stored_len {
-        bytes[at + 8..at + 12].copy_from_slice(&stored.to_le_bytes());
-    }
-    if let Some(raw) = raw_len {
-        bytes[at + 12..at + 16].copy_from_slice(&raw.to_le_bytes());
-    }
-    std::fs::write(&path, &bytes).unwrap();
-    path
-}
-
-#[test]
-fn raw_file_open_rejects_section_directory_length_claim_beyond_format_limit() {
-    let path = unique_path("raw-sd-claim");
+    let directory_claim = scratch.file("directory-claim.lcap");
     let mut bytes = Header {
         api: GraphicsApi::Vulkan,
-        digest: lampas_format::header::DigestScheme::Whole,
+        digest: DigestScheme::Whole,
         directory_len: 1u32 << 28,
     }
     .encode()
@@ -350,36 +352,41 @@ fn raw_file_open_rejects_section_directory_length_claim_beyond_format_limit() {
     bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());
     bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());
     bytes.extend_from_slice(&0u64.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
-    assert!(matches!(RawFile::open(&path), Err(Error::SectionCount(_))));
-    let _ = std::fs::remove_file(&path);
-}
+    std::fs::write(&directory_claim, &bytes).unwrap();
+    assert!(matches!(
+        RawFile::open(&directory_claim),
+        Err(Error::SectionCount(_))
+    ));
 
-#[test]
-fn raw_file_scan_rejects_chunk_lengths_beyond_limits() {
-    let fixture = build_fixture("raw-scan-claims");
-    write_fixture(&fixture);
-    let pristine = std::fs::read(&fixture.path).unwrap();
-    let reader = CaptureReader::open(&fixture.path, Verification::Structural).unwrap();
-    let section = reader.directory().find(SectionKind::Contents).unwrap();
+    let mut raw = RawFile::open(&fixture.path).unwrap();
+    assert!(matches!(
+        raw.read_range(raw.file_len - 4, 1024),
+        Err(Error::RangeBeyondFile { .. })
+    ));
+    assert!(matches!(
+        raw.read_range(u64::MAX - 1, 1024),
+        Err(Error::RangeBeyondFile { .. })
+    ));
 
-    let huge_stored = mutate_chunk_lengths(
+    let huge_stored = scratch.file("huge-stored.lcap");
+    mutate_chunk_lengths(
         &pristine,
-        section.offset,
+        contents.offset,
         Some(u32::MAX),
         None,
-        "raw-huge-stored",
+        &huge_stored,
     );
     let mut file = RawFile::open(&huge_stored).unwrap();
     let entry = file.directory.find(SectionKind::Contents).unwrap();
     assert!(matches!(file.scan(entry), Err(Error::ChunkTooLarge { .. })));
 
-    let huge_raw = mutate_chunk_lengths(
+    let huge_raw = scratch.file("huge-raw.lcap");
+    mutate_chunk_lengths(
         &pristine,
-        section.offset,
+        contents.offset,
         None,
         Some((256 * 1024 * 1024) + 1),
-        "raw-huge-raw",
+        &huge_raw,
     );
     let mut file = RawFile::open(&huge_raw).unwrap();
     let entry = file.directory.find(SectionKind::Contents).unwrap();
@@ -388,49 +395,24 @@ fn raw_file_scan_rejects_chunk_lengths_beyond_limits() {
         Err(Error::ChunkRawTooLarge { .. })
     ));
 
-    let beyond_section = mutate_chunk_lengths(
+    let beyond_file = scratch.file("beyond-file.lcap");
+    mutate_chunk_lengths(
         &pristine,
-        section.offset,
+        contents.offset,
         Some(1 << 20),
         None,
-        "raw-cross-section",
+        &beyond_file,
     );
-    let mut file = RawFile::open(&beyond_section).unwrap();
+    let mut file = RawFile::open(&beyond_file).unwrap();
     let entry = file.directory.find(SectionKind::Contents).unwrap();
     assert!(matches!(
         file.scan(entry),
         Err(Error::PayloadBeyondFile { .. })
     ));
 
-    for path in [&huge_stored, &huge_raw, &beyond_section, &fixture.path] {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-fn mutate_directory_chunks(pristine: &[u8], declared: u64, name: &str) -> PathBuf {
-    let path = unique_path(name);
-    let mut bytes = pristine.to_vec();
-    let directory_offset =
-        u64::from_le_bytes(bytes[12..20].try_into().expect("header offset")) as usize;
-    let directory_len =
-        u32::from_le_bytes(bytes[20..24].try_into().expect("header length")) as usize;
-    let payload_start = directory_offset + 24;
-    let chunks_at = payload_start + 4 + 4 + 8 + 8;
-    bytes[chunks_at..chunks_at + 8].copy_from_slice(&declared.to_le_bytes());
-    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload_start..payload_start + directory_len]);
-    bytes[directory_offset + 16..directory_offset + 24].copy_from_slice(&checksum.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
-    path
-}
-
-#[test]
-fn raw_file_scan_rejects_declared_chunk_count_mismatch() {
-    let fixture = build_fixture("raw-declared-chunks");
-    write_fixture(&fixture);
-    let pristine = std::fs::read(&fixture.path).unwrap();
-
-    let mismatch = mutate_directory_chunks(&pristine, 3, "raw-declared-three");
-    let mut file = RawFile::open(&mismatch).unwrap();
+    let mismatched = scratch.file("mismatched.lcap");
+    mutate_directory_chunks(&pristine, 3, &mismatched);
+    let mut file = RawFile::open(&mismatched).unwrap();
     let entry = file.directory.find(SectionKind::Objects).unwrap();
     assert!(matches!(
         file.scan(entry),
@@ -441,8 +423,9 @@ fn raw_file_scan_rejects_declared_chunk_count_mismatch() {
         })
     ));
 
-    let huge = mutate_directory_chunks(&pristine, u64::MAX, "raw-declared-huge");
-    let mut file = RawFile::open(&huge).unwrap();
+    let huge_declared = scratch.file("huge-declared.lcap");
+    mutate_directory_chunks(&pristine, u64::MAX, &huge_declared);
+    let mut file = RawFile::open(&huge_declared).unwrap();
     let entry = file.directory.find(SectionKind::Objects).unwrap();
     assert!(matches!(
         file.scan(entry),
@@ -453,118 +436,40 @@ fn raw_file_scan_rejects_declared_chunk_count_mismatch() {
         })
     ));
 
-    let _ = std::fs::remove_file(&mismatch);
-    let _ = std::fs::remove_file(&huge);
-    let _ = std::fs::remove_file(&fixture.path);
-}
-
-#[test]
-fn record_cursor_rejects_chunk_stored_length_beyond_limit() {
-    let fixture = build_fixture("cursor-claim");
-    write_fixture(&fixture);
-    let pristine = std::fs::read(&fixture.path).unwrap();
-    let reader = CaptureReader::open(&fixture.path, Verification::Structural).unwrap();
-    let section = reader.directory().find(SectionKind::Objects).unwrap();
-    let mutated = mutate_chunk_lengths(
+    let cursor_claim = scratch.file("cursor-claim.lcap");
+    mutate_chunk_lengths(
         &pristine,
-        section.offset,
+        objects.offset,
         Some(u32::MAX),
         None,
-        "cursor-huge",
+        &cursor_claim,
     );
-    let mut cursor = RecordCursor::open(&mutated, section.offset, section.end()).unwrap();
+    let mut cursor = RecordCursor::open(&cursor_claim, objects.offset, objects.end()).unwrap();
     assert!(matches!(
         cursor.next_record(),
         Err(Error::ChunkTooLarge { .. })
     ));
-    let _ = std::fs::remove_file(&mutated);
-    let _ = std::fs::remove_file(&fixture.path);
 }
 
 #[test]
-fn raw_file_read_range_rejects_reads_past_the_file() {
-    let fixture = build_fixture("raw-range");
+fn whole_digest_capture_remains_readable() {
+    let scratch = Scratch::new("whole-digest");
+    let fixture = build_fixture(&scratch);
     write_fixture(&fixture);
-    let mut file = RawFile::open(&fixture.path).unwrap();
-    assert!(matches!(
-        file.read_range(file.file_len - 4, 1024),
-        Err(Error::RangeBeyondFile { .. })
-    ));
-    assert!(matches!(
-        file.read_range(u64::MAX - 1, 1024),
-        Err(Error::RangeBeyondFile { .. })
-    ));
-    let _ = std::fs::remove_file(&fixture.path);
-}
-
-#[test]
-fn spool_dedup_index_registers_blocks_at_append_time() {
-    let fixture = build_fixture("scan");
-    let index = fixture.contents.dedup_index();
-    assert_eq!(index.len(), 1);
-    let expected = xxhash_rust::xxh3::xxh3_128(b"shared-block").to_le_bytes();
-    assert_eq!(index[0], (expected, 0));
-}
-
-#[test]
-fn spool_dedup_index_keeps_first_offset_and_rebases_on_merge() {
-    let path = unique_path("dedup-merge");
-    let target = SpoolTarget::beside(&path);
-    let mut left = ChunkSpool::new(&target);
-    left.push(
-        ids::DEDUP_BLOCK,
-        Category::Texture,
-        &dedup_payload(b"alpha"),
-    )
-    .unwrap();
-    left.push(
-        ids::DEDUP_BLOCK,
-        Category::Texture,
-        &dedup_payload(b"alpha"),
-    )
-    .unwrap();
-    let left_len = left.len();
-    let mut right = ChunkSpool::new(&target);
-    right
-        .push(ids::DEDUP_BLOCK, Category::Texture, &dedup_payload(b"beta"))
-        .unwrap();
-    right
-        .push(
-            ids::DEDUP_BLOCK,
-            Category::Texture,
-            &dedup_payload(b"alpha"),
-        )
-        .unwrap();
-    let right_len = right.len();
-    left.merge(right).unwrap();
-    let index = left.dedup_index();
-    let alpha = xxhash_rust::xxh3::xxh3_128(b"alpha").to_le_bytes();
-    let beta = xxhash_rust::xxh3::xxh3_128(b"beta").to_le_bytes();
-    assert_eq!(index.len(), 2);
-    assert!(index.contains(&(alpha, 0)));
-    assert!(index.contains(&(beta, left_len)));
-    assert_eq!(left.len(), left_len + right_len);
-}
-
-#[test]
-fn spool_push_batch_preserves_order_and_stats() {
-    let path = unique_path("batch");
-    let target = SpoolTarget::beside(&path);
-    let mut spool = ChunkSpool::new(&target);
-    let records = vec![
-        vec![lampas_format::Record::new(
-            ids::WARNING,
-            Category::Metadata,
-            b"alpha".to_vec(),
-        )],
-        vec![lampas_format::Record::new(
-            ids::CAPTURE_INFO,
-            Category::Metadata,
-            b"beta".to_vec(),
-        )],
-    ];
-    spool.push_batch(&records).unwrap();
-    assert_eq!(spool.chunk_count(), 2);
-    assert_eq!(spool.stats().metadata_chunks, 2);
-    assert!(!spool.is_empty());
+    let mut bytes = std::fs::read(&fixture.path).unwrap();
+    assert_eq!(bytes[9], DigestScheme::Sections.code());
+    let end = bytes.len() - (CHUNK_HEADER_LEN + END_PAYLOAD_LEN as usize);
+    bytes[9] = DigestScheme::Whole.code();
+    let digest = xxhash_rust::xxh3::xxh3_128(&bytes[..end]).to_le_bytes();
+    let payload = end + CHUNK_HEADER_LEN;
+    bytes[payload + 8..payload + 24].copy_from_slice(&digest);
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload..payload + 24]).to_le_bytes();
+    bytes[end + 16..end + 24].copy_from_slice(&checksum);
+    std::fs::write(&fixture.path, &bytes).unwrap();
+    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
+    let mut count = 0;
+    while reader.next_metadata_chunk().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 2);
 }

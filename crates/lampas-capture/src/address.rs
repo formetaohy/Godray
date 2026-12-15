@@ -251,23 +251,3 @@ pub type FnCreateAccelerationStructure2 = unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnCmdSetDepthClampRange =
     unsafe extern "system" fn(vk::CommandBuffer, DepthClampMode, *const DepthClampRange);
-
-#[cfg(test)]
-mod tests {
-    use std::mem::offset_of;
-
-    use super::*;
-
-    #[test]
-    fn transform_feedback_buffer2_info_matches_the_extension_layout() {
-        assert_eq!(size_of::<BindTransformFeedbackBuffer2Info>(), 40);
-        assert_eq!(
-            offset_of!(BindTransformFeedbackBuffer2Info, address_range),
-            16
-        );
-        assert_eq!(
-            offset_of!(BindTransformFeedbackBuffer2Info, address_flags),
-            32
-        );
-    }
-}

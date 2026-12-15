@@ -1,8 +1,15 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use lampas_cli::report::{Validation, api_version, validate};
-use lampas_core::GraphicsApi;
-use lampas_frame::{Capture, Frame};
+use lampas_cli::report::{
+    Validation, api_version, events, resources, submissions, summary, validate,
+};
+use lampas_core::{GraphicsApi, ObjectId};
+use lampas_format::Category;
+use lampas_frame::{Capture, Frame, FrameOp};
+use lampas_model::vulkan::{
+    Buffer, DeviceInfo, MemoryBinding, Object, QueueInfo, Shader, Submission, SubmissionKind,
+};
 
 fn validation() -> Validation {
     Validation {
@@ -27,147 +34,8 @@ fn validation() -> Validation {
     }
 }
 
-fn packed_version(major: u32, minor: u32, patch: u32) -> u32 {
-    (major << 22) | (minor << 12) | patch
-}
-
-#[test]
-fn api_version_decodes_packed_version() {
-    assert_eq!(api_version(0), "0.0.0");
-    assert_eq!(api_version(packed_version(1, 2, 3)), "1.2.3");
-    assert_eq!(api_version(packed_version(1, 4, 328)), "1.4.328");
-}
-
-#[test]
-fn api_version_masks_each_field() {
-    assert_eq!(api_version(packed_version(3, 0, 0)), "3.0.0");
-    assert_eq!(api_version(packed_version(0, 1023, 4095)), "0.1023.4095");
-    assert_eq!(api_version(packed_version(255, 16, 7)), "255.16.7");
-}
-
-#[test]
-fn validate_reports_identity_and_chunk_counts() {
-    let mut item = validation();
-    item.chunks = 12;
-    item.compressed_chunks = 5;
-    item.resources = 9;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.starts_with("valid capture.lcap\n"));
-    assert!(text.contains("api Vulkan\n"));
-    assert!(text.contains("chunks 12\n"));
-    assert!(text.contains("compressed 5\n"));
-    assert!(text.contains("resources 9\n"));
-}
-
-#[test]
-fn validate_reports_raw_stored_and_ratio_percent() {
-    let mut item = validation();
-    item.raw_bytes = 1024;
-    item.stored_bytes = 512;
-    item.ratio = 0.5;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("raw 1KiB stored 512B ratio 50%\n"));
-}
-
-#[test]
-fn validate_reports_fractional_ratio_percent() {
-    let mut item = validation();
-    item.ratio = 0.125;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("ratio 12.5%"));
-}
-
-#[test]
-fn validate_reports_present_event_count() {
-    let mut item = validation();
-    item.events = 7;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("events 7\n"));
-}
-
-#[test]
-fn validate_reports_content_and_submission_counts() {
-    let mut item = validation();
-    item.content_resources = 3;
-    item.content_bytes = 2048;
-    item.submissions = 11;
-    item.presents = 2;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("content 3 2KiB\n"));
-    assert!(text.contains("submits 11 presents 2\n"));
-}
-
-#[test]
-fn validate_reports_warning_counts() {
-    let mut item = validation();
-    item.warnings = 4;
-    item.frame_warnings = 1;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("warnings 4\n"));
-    assert!(text.contains("frameWarnings 1\n"));
-}
-
-#[test]
-fn validate_omits_unverifiable_line_when_zero() {
-    let item = validation();
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(!text.contains("unverifiableFeatures"));
-}
-
-#[test]
-fn validate_reports_unverifiable_line_when_positive() {
-    let mut item = validation();
-    item.unverifiable_features = 2;
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("unverifiableFeatures 2\n"));
-}
-
-#[test]
-fn validate_reports_categories_as_name_count_pairs() {
-    let mut item = validation();
-    item.categories = vec![("Geometry", 2), ("Texture", 3)];
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("categories Geometry=2 Texture=3\n"));
-}
-
-#[test]
-fn validate_reports_empty_categories_line() {
-    let item = validation();
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("categories \n"));
-}
-
-#[test]
-fn validate_quotes_blocker_and_warning_text() {
-    let mut item = validation();
-    item.blockers = vec!["bad thing".to_owned()];
-    item.warning_text = vec!["plain".to_owned()];
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("blocker \"bad thing\"\n"));
-    assert!(text.contains("warning plain\n"));
-}
-
-#[test]
-fn validation_of_built_frame_reports_its_event_count() {
-    let capture = Capture::blank(GraphicsApi::Vulkan);
-    let frame = Frame::build(&capture, 0).unwrap();
-    let item = Validation::of(&capture, &frame);
-    assert_eq!(item.events, frame.events.len());
-    assert_eq!(item.frame_warnings, frame.warnings.len());
-}
-
-#[test]
-fn validate_ends_after_categories_without_blocker_or_warning() {
-    let mut item = validation();
-    item.categories = vec![("Metadata", 1)];
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.ends_with("categories Metadata=1\n"));
-    assert!(!text.contains("blocker"));
-    assert!(!text.contains("warning "));
-}
-
-fn device_info() -> lampas_model::vulkan::DeviceInfo {
-    lampas_model::vulkan::DeviceInfo {
+fn device_info() -> DeviceInfo {
+    DeviceInfo {
         physical_device: 0,
         api_version: 0,
         flags: 0,
@@ -178,13 +46,183 @@ fn device_info() -> lampas_model::vulkan::DeviceInfo {
     }
 }
 
-fn two_device_capture() -> Capture {
+fn buffer(size: u64) -> Object {
+    Object::Buffer(Buffer {
+        size,
+        usage: 0,
+        flags: 0,
+        sharing_mode: 0,
+        queue_families: Vec::new(),
+        external_handle_types: 0,
+        memory: MemoryBinding::default(),
+    })
+}
+
+#[test]
+fn validate_reports_complete_and_minimal_contracts() {
+    let mut full = validation();
+    full.chunks = 12;
+    full.raw_bytes = 1024;
+    full.stored_bytes = 512;
+    full.compressed_chunks = 5;
+    full.ratio = 0.5;
+    full.resources = 9;
+    full.content_resources = 3;
+    full.content_bytes = 2048;
+    full.events = 7;
+    full.submissions = 11;
+    full.presents = 2;
+    full.warnings = 4;
+    full.frame_warnings = 1;
+    full.unverifiable_features = 2;
+    full.categories = vec![("Geometry", 2), ("Texture", 3)];
+    full.blockers = vec!["bad thing".to_owned()];
+    full.warning_text = vec!["plain".to_owned()];
+    let text = validate(&full, Path::new("capture.lcap"));
+    let expected = "\
+valid capture.lcap
+api Vulkan
+chunks 12
+raw 1KiB stored 512B ratio 50%
+compressed 5
+resources 9
+content 3 2KiB
+events 7
+submits 11 presents 2
+warnings 4
+frameWarnings 1
+unverifiableFeatures 2
+categories Geometry=2 Texture=3
+blocker \"bad thing\"
+warning plain
+";
+    assert_eq!(text, expected);
+    let mut fractional = validation();
+    fractional.ratio = 0.125;
+    assert!(validate(&fractional, Path::new("c")).contains("ratio 12.5%"));
+    let minimal = validation();
+    let text = validate(&minimal, Path::new("minimal.lcap"));
+    assert!(text.starts_with("valid minimal.lcap\napi Vulkan\n"));
+    assert!(text.ends_with("categories \n"));
+    assert!(!text.contains("unverifiableFeatures"));
+    assert!(!text.contains("blocker "));
+    assert!(!text.contains("warning "));
+}
+
+#[test]
+fn validation_of_summarizes_capture_and_frame_facts() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture.stats.chunks = 4;
+    capture.stats.stream.raw_bytes = 100;
+    capture.stats.stream.stored_bytes = 50;
+    capture.stats.stream.compressed_chunks = 1;
+    capture.stats.stream.metadata_chunks = 2;
+    capture
+        .objects
+        .insert(ObjectId::from_raw(1), None, "buffer".to_owned(), buffer(16));
+    capture.warnings.push("warn".to_owned());
+    capture.blockers.push("blocked".to_owned());
+    let mut device = device_info();
+    device.unknown_features = vec![11, 12];
+    capture.devices.push(device);
+    let mut frame = Frame::build(&capture, 0).unwrap();
+    frame.warnings.push("frame-warn".to_owned());
+    let item = Validation::of(&capture, &frame);
+    assert_eq!(item.api, "Vulkan");
+    assert_eq!(item.chunks, 4);
+    assert_eq!(item.raw_bytes, 100);
+    assert_eq!(item.stored_bytes, 50);
+    assert_eq!(item.compressed_chunks, 1);
+    assert_eq!(item.ratio, 0.5);
+    assert_eq!(item.resources, 1);
+    assert_eq!(item.content_resources, 0);
+    assert_eq!(item.content_bytes, 0);
+    assert_eq!(item.events, frame.events.len());
+    assert_eq!(item.submissions, 0);
+    assert_eq!(item.presents, 0);
+    assert_eq!(item.warnings, 1);
+    assert_eq!(item.frame_warnings, 1);
+    assert_eq!(item.categories.len(), Category::ALL.len());
+    assert!(
+        item.categories
+            .iter()
+            .any(|(name, chunks)| *name == "metadata" && *chunks == 2)
+    );
+    assert_eq!(item.blockers, vec!["blocked".to_owned()]);
+    assert_eq!(item.warning_text, vec!["warn".to_owned()]);
+    assert_eq!(item.unverifiable_features, 2);
+}
+
+#[test]
+fn report_summary_and_resources_expose_capture_structure() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture.file_bytes = 4096;
+    capture.chunks = 3;
+    capture.frames = vec![1, 2];
+    capture.warnings.push("warn".to_owned());
+    capture
+        .objects
+        .insert(ObjectId::from_raw(1), None, "vbuf".to_owned(), buffer(16));
+    capture.objects.insert(
+        ObjectId::from_raw(2),
+        None,
+        "vs".to_owned(),
+        Object::Shader(Shader { code: vec![0; 4] }),
+    );
+    let frame = Frame::build(&capture, 2).unwrap();
+    let text = summary(&capture, Path::new("capture.lcap"), &frame);
+    for expected in [
+        "file capture.lcap\n",
+        "size 4KiB chunks=3\n",
+        "api Vulkan\n",
+        "frames 1..2\n",
+        "events 0 draw=0 dispatch=0 copy=0 clear=0 pass=0 barrier=0 query=0 marker=0\n",
+        "objects 2 buffer=1 shader=1\n",
+        "shaders 1 16B\n",
+        "content 0 start=0 end=0 size=0B\n",
+        "submits 0 presents=0\n",
+        "warnings 1\nw warn\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text}");
+    }
+    let listing = resources(&capture, 2, None, None);
+    assert!(listing.starts_with("id kind label detail\n"), "{listing}");
+    assert!(
+        listing.contains("1 buffer vbuf size=16B usage=none mem=-\n"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("2 shader vs words=4 bytes=16\n"),
+        "{listing}"
+    );
+    let buffers = resources(&capture, 2, Some("BUFFER"), None);
+    assert!(buffers.contains("1 buffer"), "{buffers}");
+    assert!(!buffers.contains("2 shader"), "{buffers}");
+    let shaders = resources(&capture, 2, Some("shader"), None);
+    assert!(shaders.contains("2 shader"), "{shaders}");
+    assert!(!shaders.contains("1 buffer"), "{shaders}");
+    let images = resources(&capture, 2, Some("image"), None);
+    assert_eq!(images, "id kind label detail\nresources 0\n");
+    let filter = BTreeSet::from([ObjectId::from_raw(2)]);
+    let filtered = resources(&capture, 2, None, Some(&filter));
+    assert!(filtered.contains("2 shader"), "{filtered}");
+    assert!(!filtered.contains("1 buffer"), "{filtered}");
+    assert_eq!(
+        events(&capture, &frame, false, None),
+        "event depth kind queue submit [p=] [dep=] label\nevents 0\n"
+    );
+    assert_eq!(api_version(0), "0.0.0");
+    assert_eq!(api_version((3 << 22) | (1023 << 12) | 4095), "3.1023.4095");
+}
+
+#[test]
+fn multi_device_capture_attributes_resources_and_submissions() {
     let mut capture = Capture::blank(GraphicsApi::Vulkan);
     capture.devices.push(device_info());
     capture.devices.push(device_info());
     capture.queues.insert(
         7,
-        lampas_model::vulkan::QueueInfo {
+        QueueInfo {
             id: 7,
             device: 0,
             family: 0,
@@ -193,36 +231,20 @@ fn two_device_capture() -> Capture {
     );
     capture.queues.insert(
         9,
-        lampas_model::vulkan::QueueInfo {
+        QueueInfo {
             id: 9,
             device: 1,
             family: 0,
             index: 0,
         },
     );
-    for (id, device) in [(11u32, 0u32), (12, 1)] {
-        capture.objects.insert(
-            lampas_core::ObjectId::from_raw(id),
-            Some(device),
-            String::new(),
-            lampas_model::vulkan::Object::Buffer(lampas_model::vulkan::Buffer {
-                size: 16,
-                usage: 0,
-                flags: 0,
-                sharing_mode: 0,
-                queue_families: Vec::new(),
-                external_handle_types: 0,
-                memory: lampas_model::vulkan::MemoryBinding::default(),
-            }),
-        );
-    }
     capture
-}
-
-#[test]
-fn resources_attribute_objects_to_their_device_in_multi_device_captures() {
-    let capture = two_device_capture();
-    let text = lampas_cli::report::resources(&capture, 0, None, None);
+        .objects
+        .insert(ObjectId::from_raw(11), Some(0), String::new(), buffer(16));
+    capture
+        .objects
+        .insert(ObjectId::from_raw(12), Some(1), String::new(), buffer(16));
+    let text = resources(&capture, 0, None, None);
     assert!(
         text.contains("11 buffer - size=16B usage=none mem=- device=0\n"),
         "{text}"
@@ -231,27 +253,20 @@ fn resources_attribute_objects_to_their_device_in_multi_device_captures() {
         text.contains("12 buffer - size=16B usage=none mem=- device=1\n"),
         "{text}"
     );
-}
-
-#[test]
-fn submissions_name_the_device_of_each_queue_in_multi_device_captures() {
-    let mut capture = two_device_capture();
     for (sequence, queue) in [(1u64, 7u32), (2, 9)] {
-        capture.frame_ops.push(lampas_frame::FrameOp::Submit(
-            lampas_model::vulkan::Submission {
-                sequence,
-                queue,
-                frame_index: 0,
-                descriptor_sequence: 0,
-                kind: lampas_model::vulkan::SubmissionKind::Submit,
-                command_buffers: Vec::new(),
-                waits: Vec::new(),
-                signals: Vec::new(),
-                fence: lampas_core::ObjectId::NONE,
-            },
-        ));
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence,
+            queue,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: Vec::new(),
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+        }));
     }
-    let text = lampas_cli::report::submissions(&capture, 0);
+    let text = submissions(&capture, 0);
     assert!(text.contains("d0.q7"), "{text}");
     assert!(text.contains("d1.q9"), "{text}");
 }

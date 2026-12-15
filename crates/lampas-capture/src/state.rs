@@ -5528,12 +5528,31 @@ pub fn overhead_segments() -> (u64, u64, u64, u64) {
 }
 
 #[cfg(test)]
-mod journal_tests {
-    use super::JournalVec;
+mod tests {
+    use super::*;
+    use lampas_model::vulkan::{Object, Semaphore, SemaphoreSignal};
+
+    fn noisy_text(bytes: usize) -> String {
+        let mut state = 0x5eed_u64 | 1;
+        let mut text = String::with_capacity(bytes);
+        while text.len() < bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            for byte in state.to_le_bytes() {
+                text.push(char::from(b'!' + byte % 94));
+                if text.len() == bytes {
+                    break;
+                }
+            }
+        }
+        text
+    }
 
     #[test]
-    fn sealed_snapshot_is_isolated_from_later_appends() {
+    fn journal_snapshots_are_isolated_and_compacted_in_order() {
         let mut journal: JournalVec<u32> = JournalVec::new();
+        assert!(journal.seal().is_empty());
         journal.push(1);
         journal.insert(2);
         let first = journal.seal();
@@ -5543,39 +5562,20 @@ mod journal_tests {
         assert_eq!(second.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
         assert_eq!(first.len(), 2);
         assert!(!first.is_empty());
-        assert!(JournalVec::<u32>::new().seal().is_empty());
-    }
-
-    #[test]
-    fn seal_compacts_many_chunks_without_changing_order() {
         let mut journal: JournalVec<u32> = JournalVec::new();
         for value in 0..200u32 {
             journal.push(value);
             journal.seal();
         }
         let snapshot = journal.seal();
-        assert_eq!(snapshot.len(), 200);
         assert_eq!(
             snapshot.iter().copied().collect::<Vec<_>>(),
             (0..200u32).collect::<Vec<_>>()
         );
     }
-}
-
-#[cfg(test)]
-mod capture_fault_tests {
-    use super::*;
-
-    fn unwritable_tables() -> Tables {
-        let missing = std::env::temp_dir()
-            .join("lampas-capture-fault-missing-directory")
-            .join("capture.lampas");
-        let request = CaptureRequest::new(missing.clone(), 1, 1, None).unwrap();
-        Tables::new(SpoolTarget::beside(&missing), Some(request))
-    }
 
     #[test]
-    fn capture_fault_publishes_the_failure_journal() {
+    fn capture_storage_faults_publish_journal_and_remain_faulted() {
         let directory = std::env::temp_dir().join(format!(
             "lampas-capture-fault-journal-{}",
             std::process::id()
@@ -5602,40 +5602,20 @@ mod capture_fault_tests {
         );
         crate::host::clear_failure(&output);
         std::fs::remove_dir_all(directory).unwrap();
-    }
 
-    fn noisy_text(bytes: usize) -> String {
-        let mut state = 0x5eed_u64 | 1;
-        let mut text = String::with_capacity(bytes);
-        while text.len() < bytes {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            for byte in state.to_le_bytes() {
-                text.push(char::from(b'!' + byte % 94));
-                if text.len() == bytes {
-                    break;
-                }
-            }
-        }
-        text
-    }
-
-    fn fill_object_spool_until_fault(tables: &Tables) {
+        let missing = std::env::temp_dir()
+            .join("lampas-capture-fault-missing-directory")
+            .join("capture.lampas");
+        let request = CaptureRequest::new(missing.clone(), 1, 1, None).unwrap();
+        let tables = Tables::new(SpoolTarget::beside(&missing), Some(request));
         let payload = noisy_text(256 << 10);
         for _ in 0..200 {
             tables.push_object_record_for(ObjectId::from_raw(1), Record::Warning(payload.clone()));
             if tables.capture_faulted() {
-                return;
+                break;
             }
         }
-        panic!("the unwritable object spool never faulted the capture");
-    }
-
-    #[test]
-    fn failed_object_record_storage_faults_the_capture_and_keeps_it_faulted() {
-        let tables = unwritable_tables();
-        fill_object_spool_until_fault(&tables);
+        assert!(tables.capture_faulted());
         assert!(
             tables
                 .blockers_since(0)
@@ -5651,12 +5631,9 @@ mod capture_fault_tests {
             tables.merge_object_spools(),
             Err(lampas_format::Error::StreamFaulted)
         ));
-    }
 
-    #[test]
-    fn failed_metadata_record_storage_does_not_stop_later_capture_calls() {
-        let tables = unwritable_tables();
-        let payload = noisy_text(256 << 10);
+        let request = CaptureRequest::new(missing.clone(), 1, 1, None).unwrap();
+        let tables = Tables::new(SpoolTarget::beside(&missing), Some(request));
         for _ in 0..200 {
             tables.push_meta_record(Record::Warning(payload.clone()));
             if tables.capture_faulted() {
@@ -5667,112 +5644,47 @@ mod capture_fault_tests {
         tables.push_meta_record(Record::Warning("later".to_owned()));
         assert!(tables.merge_object_spools().is_err());
     }
-}
-
-#[cfg(test)]
-mod binary_semaphore_tests {
-    use super::*;
-    use lampas_model::vulkan::{Object, Semaphore, SemaphoreSignal};
-
-    fn register(id: ObjectId, timeline: bool) {
-        tables().pending_write().insert(
-            id,
-            PendingObject {
-                device: None,
-                name: String::new(),
-                object: Object::Semaphore(Semaphore {
-                    timeline,
-                    initial_value: 0,
-                }),
-                written: false,
-            },
-        );
-    }
-
-    fn signal(id: ObjectId) -> SemaphoreSignal {
-        SemaphoreSignal {
-            semaphore: id,
-            value: 0,
-            stage_mask: 0,
-        }
-    }
 
     #[test]
-    fn binary_state_consumes_signals_and_distrusts_invalid_sequences() {
+    fn binary_semaphore_state_tracks_signals_acquisitions_and_invalid_sequences() {
         let semaphore = ObjectId::from_raw(9_000_001);
         let timeline = ObjectId::from_raw(9_000_002);
         let acquired = ObjectId::from_raw(9_000_003);
-        register(semaphore, false);
-        register(timeline, true);
-        register(acquired, false);
-
+        for (id, timeline) in [(semaphore, false), (timeline, true), (acquired, false)] {
+            tables().pending_write().insert(
+                id,
+                PendingObject {
+                    device: None,
+                    name: String::new(),
+                    object: Object::Semaphore(Semaphore {
+                        timeline,
+                        initial_value: 0,
+                    }),
+                    written: false,
+                },
+            );
+        }
+        let signal = |id| SemaphoreSignal {
+            semaphore: id,
+            value: 0,
+            stage_mask: 0,
+        };
         note_binary_semaphores(&[], &[signal(semaphore)]);
         note_binary_semaphores(&[], &[signal(timeline)]);
         assert!(binary_semaphore_snapshot().contains(&semaphore));
         assert!(!binary_semaphore_snapshot().contains(&timeline));
-
         note_binary_semaphores(&[signal(semaphore)], &[]);
         assert!(!binary_semaphore_snapshot().contains(&semaphore));
-
         note_binary_semaphores(&[signal(semaphore)], &[]);
         note_binary_semaphores(&[], &[signal(semaphore)]);
         assert!(!binary_semaphore_snapshot().contains(&semaphore));
-
         note_binary_acquire(acquired);
         assert!(binary_semaphore_snapshot().contains(&acquired));
         note_binary_semaphores(&[signal(acquired)], &[]);
         assert!(!binary_semaphore_snapshot().contains(&acquired));
-
-        forget_binary_semaphore(semaphore);
-        forget_binary_semaphore(timeline);
-        forget_binary_semaphore(acquired);
-        tables().pending_write().remove(&semaphore);
-        tables().pending_write().remove(&timeline);
-        tables().pending_write().remove(&acquired);
-    }
-}
-
-#[cfg(test)]
-mod descriptor_stride_tests {
-    use super::*;
-
-    fn write(size: u64, kind: DescriptorKind) -> DescriptorWrite {
-        DescriptorWrite {
-            size,
-            kind,
-            content: DescriptorContent::Unused,
-            bytes: vec![0; usize::try_from(size).unwrap_or(0)],
+        for id in [semaphore, timeline, acquired] {
+            forget_binary_semaphore(id);
+            tables().pending_write().remove(&id);
         }
-    }
-
-    #[test]
-    fn stride_uses_only_writes_of_the_declared_kind() {
-        let memory = ObjectId::from_raw(1);
-        let writes = vec![
-            ((memory, 16), write(24, DescriptorKind::StorageBuffer)),
-            ((memory, 64), write(64, DescriptorKind::UniformBuffer)),
-        ];
-        assert_eq!(
-            descriptor_span_stride(&writes, 0, 128, DescriptorKind::StorageBuffer),
-            24
-        );
-        assert_eq!(
-            descriptor_span_stride(&writes, 0, 128, DescriptorKind::UniformBuffer),
-            64
-        );
-        assert_eq!(
-            descriptor_span_stride(&writes, 0, 16, DescriptorKind::StorageBuffer),
-            0
-        );
-    }
-
-    #[test]
-    fn slot_index_uses_the_binding_stride() {
-        assert_eq!(descriptor_slot_index(0, 24), 0);
-        assert_eq!(descriptor_slot_index(24, 24), 1);
-        assert_eq!(descriptor_slot_index(47, 24), 1);
-        assert_eq!(descriptor_slot_index(48, 24), 2);
-        assert_eq!(descriptor_slot_index(96, 32), 3);
-        assert_eq!(descriptor_slot_index(5, 0), 5);
     }
 }

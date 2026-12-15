@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn host_writes_reach_the_real_mapping_across_map_and_finish() {
+    fn mapping_shadow_baseline_alias_and_snapshot_range_stay_consistent() {
         let memory = ObjectId::from_raw(0x7f00_1001);
         let mut real = real_allocation();
         for round in 0..4u8 {
@@ -1054,12 +1054,153 @@ mod tests {
             let sweep = finish(memory);
             assert!(!sweep.writes().is_empty());
             assert_eq!(real[0], 0xa0 + round);
+            crate::writerproof::forget(memory);
         }
         assert!(find(memory).is_none());
+
+        let memory = ObjectId::from_raw(0x7f00_1006);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x5a) };
+        let borrowed = with_shadow(memory, 0, 1, |bytes| bytes.map(<[u8]>::to_vec));
+        assert_eq!(borrowed, read_shadow(memory, 0, 1));
+        assert_eq!(borrowed.as_deref(), Some(&[0x5a][..]));
+        assert!(!with_shadow(memory, 4095, 2, |bytes| bytes.is_some()));
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
+
+        let page = platform::page_size() as usize;
+        let claimed = vec![
+            (0usize, Vec::new(), vec![0x11u8; page]),
+            (1usize, Vec::new(), vec![0x22u8; page]),
+        ];
+        let bytes = snapshot_range(&claimed, (page - 4) as u64, 8).expect("snapshot range");
+        assert_eq!(&bytes[..4], &[0x11; 4]);
+        assert_eq!(&bytes[4..], &[0x22; 4]);
+        assert!(snapshot_range(&claimed, 0, page * 3).is_none());
+
+        let memory = ObjectId::from_raw(0x7f00_1008);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        let watch = find(memory).expect("watch");
+        store_baseline(&watch, 0, &[0xa5; 16]);
+        {
+            let _critical = fault_critical();
+            let mappings = watch
+                .mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            watch.seed_page(0, &mappings);
+        }
+        assert_eq!(unsafe { *watch.baseline.ops().add(0) }, 0);
+        store_baseline(&watch, 0, &[0x5a; 16]);
+        assert_eq!(unsafe { *watch.baseline.ops().add(0) }, 0x5a);
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x11) };
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
+
+        let memory = ObjectId::from_raw(0x7f00_100a);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x77) };
+        crate::writerproof::note_write(memory, 0, 16);
+        let watch = find(memory).expect("watch");
+        assert!(watch.baseline_seeded(0));
+        let _alias = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).expect("alias");
+        assert!(!watch.baseline_seeded(0));
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
     }
 
     #[test]
-    fn concurrent_map_and_finish_leave_no_orphan_watch() {
+    fn page_scan_uses_baseline_for_device_ranges_and_handles_large_and_faulted_pages() {
+        let memory = ObjectId::from_raw(0x7f00_1009);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        unsafe { std::ptr::write_bytes(shadow as *mut u8, 0xaa, 4096) };
+        let watch = find(memory).expect("watch");
+        let mappings = watch
+            .mappings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        {
+            let _critical = fault_critical();
+            watch.seed_ranges(0, &[(1000, 1016)], &mappings);
+        }
+        let snapshot = read_shadow(memory, 0, 4096).expect("snapshot");
+        let page_scan =
+            scan_page(&watch, &mappings, 0, &[(1000, 1016)], &snapshot).expect("page scan");
+        let mut cursor = 0u64;
+        for (base, bytes) in &page_scan.segments {
+            assert_eq!(*base, cursor);
+            assert!(bytes.iter().all(|byte| *byte == 0xaa));
+            cursor = base.saturating_add(bytes.len() as u64);
+        }
+        assert_eq!(cursor, 4096);
+        let _ = finish(memory);
+        crate::writerproof::forget(memory);
+
+        let memory = ObjectId::from_raw(0x7f00_100c);
+        let mut real = real_allocation();
+        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
+        let watch = find(memory).expect("watch");
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0) };
+        {
+            let _critical = fault_critical();
+            watch.states[0].store(SCANNING, Ordering::Release);
+            watch.shadow.seal_all();
+        }
+        assert!(faulted(shadow));
+        assert_eq!(watch.states[0].load(Ordering::Acquire), DIRTY);
+        assert!(faulted(shadow));
+        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x5a) };
+        let sweep = finish(memory);
+        assert_eq!(real[0], 0x5a);
+        assert!(sweep.writes().iter().any(|(written, start, bytes)| {
+            *written == memory && *start == 0 && bytes.first() == Some(&0x5a)
+        }));
+        crate::writerproof::forget(memory);
+
+        const PAGE: usize = 4096;
+        const PAGES: usize = 16 * 1024;
+        const SIZE: usize = PAGE * PAGES;
+        let memory = ObjectId::from_raw(0x7f00_1005);
+        let mut real = vec![0u8; SIZE];
+        let shadow = map(
+            memory,
+            SIZE as u64,
+            0,
+            SIZE as u64,
+            real.as_mut_ptr() as usize,
+        )
+        .expect("large watch mapping");
+        let base = shadow as *mut u8;
+        let value = |page: usize| ((page % 251) + 1) as u8;
+        for page in 0..PAGES {
+            unsafe { std::ptr::write_volatile(base.add(page * PAGE), value(page)) };
+        }
+        {
+            let watch = find(memory).expect("large watch");
+            let _critical = fault_critical();
+            let ops = watch.shadow.ops();
+            for page in [0, PAGES / 2, PAGES - 1] {
+                assert_eq!(unsafe { *ops.add(page * PAGE) }, value(page));
+            }
+        }
+        let sweep = scan();
+        assert!(sweep.writes().len() >= PAGES);
+        for page in [0, PAGES / 2, PAGES - 1] {
+            assert_eq!(real[page * PAGE], value(page));
+        }
+        let _ = finish(memory);
+        assert!(find(memory).is_none());
+        crate::writerproof::forget(memory);
+    }
+
+    #[test]
+    fn concurrent_watch_operations_leave_no_orphans_and_observations_stay_coherent() {
         let memory = ObjectId::from_raw(0x7f00_1002);
         let real = real_allocation();
         let address = real.as_ptr() as usize;
@@ -1088,158 +1229,18 @@ mod tests {
                 .values()
                 .any(|watch| watch.memory == memory)
         );
-    }
-
-    #[test]
-    fn snapshot_range_reads_across_page_boundaries() {
-        let page = platform::page_size() as usize;
-        let claimed = vec![
-            (0usize, Vec::new(), vec![0x11u8; page]),
-            (1usize, Vec::new(), vec![0x22u8; page]),
-        ];
-        let bytes = snapshot_range(&claimed, (page - 4) as u64, 8).expect("snapshot range");
-        assert_eq!(&bytes[..4], &[0x11; 4]);
-        assert_eq!(&bytes[4..], &[0x22; 4]);
-        assert!(snapshot_range(&claimed, 0, page * 3).is_none());
-    }
-
-    #[test]
-    fn baseline_store_skips_unseeded_pages_and_updates_seeded_pages() {
-        let memory = ObjectId::from_raw(0x7f00_1008);
-        let mut real = real_allocation();
-        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
-        let watch = find(memory).expect("watch");
-        store_baseline(&watch, 0, &[0xa5; 16]);
-        {
-            let _critical = fault_critical();
-            let mappings = watch
-                .mappings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            watch.seed_page(0, &mappings);
-        }
-        store_baseline(&watch, 0, &[0x5a; 16]);
-        assert_eq!(unsafe { *watch.baseline.ops().add(0) }, 0x5a);
-        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x11) };
-        let _ = finish(memory);
-    }
-
-    #[test]
-    fn mixed_page_scan_uses_baseline_only_for_device_ranges() {
-        let memory = ObjectId::from_raw(0x7f00_1009);
-        let mut real = real_allocation();
-        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
-        unsafe { std::ptr::write_bytes(shadow as *mut u8, 0xaa, 4096) };
-        let watch = find(memory).expect("watch");
-        let mappings = watch
-            .mappings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        {
-            let _critical = fault_critical();
-            watch.seed_ranges(0, &[(1000, 1016)], &mappings);
-        }
-        let snapshot = read_shadow(memory, 0, 4096).expect("snapshot");
-        let scan = scan_page(&watch, &mappings, 0, &[(1000, 1016)], &snapshot).expect("page scan");
-        let mut cursor = 0u64;
-        for (base, bytes) in &scan.segments {
-            assert_eq!(*base, cursor);
-            assert!(bytes.iter().all(|byte| *byte == 0xaa));
-            cursor = base.saturating_add(bytes.len() as u64);
-        }
-        assert_eq!(cursor, 4096);
-        let _ = finish(memory);
         crate::writerproof::forget(memory);
-    }
 
-    #[test]
-    fn adding_alias_invalidates_page_baseline() {
-        let memory = ObjectId::from_raw(0x7f00_100a);
-        let mut real = real_allocation();
-        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
-        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x77) };
-        crate::writerproof::note_write(memory, 0, 16);
-        let watch = find(memory).expect("watch");
-        assert!(watch.baseline_seeded(0));
-        let _alias = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).expect("alias");
-        assert!(!watch.baseline_seeded(0));
-        let _ = finish(memory);
-        crate::writerproof::forget(memory);
-    }
-
-    #[test]
-    fn borrowed_shadow_matches_read_shadow() {
-        let memory = ObjectId::from_raw(0x7f00_1006);
-        let mut real = real_allocation();
-        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
-        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x5a) };
-        let borrowed = with_shadow(memory, 0, 1, |bytes| bytes.map(<[u8]>::to_vec));
-        assert_eq!(borrowed, read_shadow(memory, 0, 1));
-        assert_eq!(borrowed.as_deref(), Some(&[0x5a][..]));
-        assert!(!with_shadow(memory, 4095, 2, |bytes| bytes.is_some()));
-        let _ = finish(memory);
-    }
-
-    #[test]
-    fn large_mapping_preserves_page_writes_and_alias() {
-        const PAGE: usize = 4096;
-        const PAGES: usize = 16 * 1024;
-        const SIZE: usize = PAGE * PAGES;
-        let memory = ObjectId::from_raw(0x7f00_1005);
-        let mut real = vec![0u8; SIZE];
-        let shadow = map(
-            memory,
-            SIZE as u64,
-            0,
-            SIZE as u64,
-            real.as_mut_ptr() as usize,
-        )
-        .expect("large watch mapping");
-        let base = shadow as *mut u8;
-        let value = |page: usize| ((page % 251) + 1) as u8;
-        for page in 0..PAGES {
-            unsafe { std::ptr::write_volatile(base.add(page * PAGE), value(page)) };
-        }
-        {
-            let watch = find(memory).expect("large watch");
-            let _critical = fault_critical();
-            let ops = watch.shadow.ops();
-            for page in [0, PAGES / 2, PAGES - 1] {
-                assert_eq!(unsafe { *ops.add(page * PAGE) }, value(page));
-            }
-        }
-        let before = crate::writerproof::totals();
-        let sweep = scan();
-        let after = crate::writerproof::totals();
-        eprintln!(
-            "large watch pages={PAGES} writes={} slowPages={} slowBytes={} nanos={}",
-            sweep.writes().len(),
-            after.slow_pages.saturating_sub(before.slow_pages),
-            after.slow_bytes.saturating_sub(before.slow_bytes),
-            after.nanos.saturating_sub(before.nanos)
-        );
-        assert!(sweep.writes().len() >= PAGES);
-        for page in [0, PAGES / 2, PAGES - 1] {
-            assert_eq!(real[page * PAGE], value(page));
-        }
-        let _ = finish(memory);
-        assert!(find(memory).is_none());
-    }
-
-    #[test]
-    fn atomic_host_word_writes_are_never_observed_torn() {
-        const SIZE: usize = 64 * 1024;
+        const WORDS_SIZE: usize = 64 * 1024;
         const LIGHT: u64 = 0xaaaa_aaaa_aaaa_aaaa;
         const DARK: u64 = 0x5555_5555_5555_5555;
         let memory = ObjectId::from_raw(0x7f00_1003);
-        let mut real = vec![0u8; SIZE];
+        let mut real = vec![0u8; WORDS_SIZE];
         let shadow = map(
             memory,
-            SIZE as u64,
+            WORDS_SIZE as u64,
             0,
-            SIZE as u64,
+            WORDS_SIZE as u64,
             real.as_mut_ptr() as usize,
         )
         .expect("watch mapping");
@@ -1283,34 +1284,8 @@ mod tests {
         let _ = finish(memory);
         assert!(observed.load(Ordering::Relaxed) > 0);
         assert_eq!(torn.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn repeated_fault_on_a_scanned_page_stays_handled() {
-        let memory = ObjectId::from_raw(0x7f00_100c);
-        let mut real = real_allocation();
-        let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
-        let watch = find(memory).expect("watch");
-        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0) };
-        {
-            let _critical = fault_critical();
-            watch.states[0].store(SCANNING, Ordering::Release);
-            watch.shadow.seal_all();
-        }
-        assert!(faulted(shadow));
-        assert_eq!(watch.states[0].load(Ordering::Acquire), DIRTY);
-        assert!(faulted(shadow));
-        unsafe { std::ptr::write_volatile(shadow as *mut u8, 0x5a) };
-        let sweep = finish(memory);
-        assert_eq!(real[0], 0x5a);
-        assert!(sweep.writes().iter().any(|(written, start, bytes)| {
-            *written == memory && *start == 0 && bytes.first() == Some(&0x5a)
-        }));
         crate::writerproof::forget(memory);
-    }
 
-    #[test]
-    fn concurrent_host_payloads_converge_after_the_writer_stops() {
         const SIZE: usize = 64 * 1024;
         const PAYLOAD: usize = 512;
         let memory = ObjectId::from_raw(0x7f00_1004);
@@ -1372,5 +1347,6 @@ mod tests {
         assert!(observed.load(Ordering::Relaxed) > 0);
         assert!(real[..PAYLOAD].iter().all(|byte| *byte == expected));
         assert!(find(memory).is_none());
+        crate::writerproof::forget(memory);
     }
 }

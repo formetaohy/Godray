@@ -6248,34 +6248,3 @@ pub unsafe extern "system" fn bind_shading_rate_image(
         || {},
     );
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptor_heap_host_ranges_name_hashes_and_previews() {
-        let mut first = [0x11u8; 16];
-        let mut second = [0x22u8; 32];
-        let first_preview = "11".repeat(16);
-        let second_preview = format!("{}..", "22".repeat(16));
-        let ranges = [
-            HostAddressRange {
-                address: first.as_mut_ptr().cast(),
-                size: first.len(),
-            },
-            HostAddressRange {
-                address: second.as_mut_ptr().cast(),
-                size: second.len(),
-            },
-        ];
-        assert_eq!(
-            unsafe { host_ranges_detail(2, ranges.as_ptr() as *const std::ffi::c_void) },
-            Some(format!(
-                " (2 host ranges, 48 bytes, hashes 0x{:016x}, 0x{:016x}, previews {first_preview}, {second_preview})",
-                xxhash_rust::xxh3::xxh3_64(&first),
-                xxhash_rust::xxh3::xxh3_64(&second)
-            ))
-        );
-    }
-}

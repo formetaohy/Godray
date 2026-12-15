@@ -1814,20 +1814,135 @@ fn propagate_positions(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AddressSpace, CapturedRange, CopyEdge, PatchKind, PatchPosition, Span, apply,
-        buffer_memory_spans, propagate_positions,
-    };
+    use super::*;
     use crate::error::Error;
-    use lampas_core::ObjectId;
-    use std::collections::BTreeMap;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_frame::capture::ResourceContent;
+    use lampas_model::vulkan::{
+        AccelerationStructure, Buffer, BufferSlice, Completeness, ContentSnapshot,
+        Indirect2Dispatch, MemoryBinding, Object,
+    };
+    use std::collections::{BTreeMap, HashMap};
 
     fn buffer() -> ObjectId {
         ObjectId::from_raw(7)
     }
 
+    fn edge(
+        source: u32,
+        destination: u32,
+        source_offset: u64,
+        destination_offset: u64,
+        size: u64,
+    ) -> CopyEdge {
+        CopyEdge {
+            source: ObjectId::from_raw(source),
+            destination: ObjectId::from_raw(destination),
+            regions: vec![lampas_model::vulkan::BufferCopy {
+                source_offset,
+                destination_offset,
+                size,
+            }],
+        }
+    }
+
+    fn offsets(positions: &BTreeMap<ObjectId, Vec<PatchPosition>>, id: u32) -> Vec<u64> {
+        let mut values: Vec<u64> = positions
+            .get(&ObjectId::from_raw(id))
+            .map(|entries| entries.iter().map(|position| position.offset).collect())
+            .unwrap_or_default();
+        values.sort_unstable();
+        values
+    }
+
+    fn capture_with_layout(layout: Option<(u32, u32, Indirect2Dispatch)>) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let buffer = ObjectId::from_raw(7);
+        capture.objects.insert(
+            buffer,
+            Some(0),
+            "sbt".to_owned(),
+            Object::Buffer(Buffer {
+                size: 256,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        if let Some((recording, ordinal, layout)) = layout {
+            capture
+                .indirect2_layouts
+                .insert((recording, ordinal), layout);
+        }
+        capture
+    }
+
+    fn empty_region() -> SbtRegion {
+        SbtRegion {
+            buffer: ObjectId::NONE,
+            offset: 0,
+            stride: 0,
+            size: 0,
+        }
+    }
+
+    fn layout() -> Indirect2Dispatch {
+        Indirect2Dispatch {
+            raygen: empty_region(),
+            miss: empty_region(),
+            hit: empty_region(),
+            callable: empty_region(),
+            ..Default::default()
+        }
+    }
+
+    fn serialized_header(total: u64, deserialized: u64, marker: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 56];
+        data[32..40].copy_from_slice(&total.to_le_bytes());
+        data[40..48].copy_from_slice(&deserialized.to_le_bytes());
+        data[48..56].copy_from_slice(&marker.to_le_bytes());
+        data
+    }
+
+    fn handles(
+        captured: &[u8],
+        replay: &[u8],
+        handle_size: usize,
+    ) -> crate::object::RayTracingHandles {
+        crate::object::RayTracingHandles {
+            captured: captured.to_vec(),
+            replay: replay.to_vec(),
+            handle_size,
+        }
+    }
+
+    fn capture_with_devices(entries: &[(ObjectId, u32)]) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        for (id, device) in entries {
+            capture.objects.insert(
+                *id,
+                Some(*device),
+                String::new(),
+                Object::AccelerationStructure(AccelerationStructure::default()),
+            );
+        }
+        capture
+    }
+
+    fn snapshot(buffer: ObjectId, data: Vec<u8>) -> ContentSnapshot {
+        ContentSnapshot {
+            stage: ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Buffer { buffer, data },
+            completeness: Completeness::complete(),
+        }
+    }
+
     #[test]
-    fn buffer_positions_translate_to_memory_spans() {
+    fn patch_apply_and_propagation_rewrite_values_and_copy_chains_with_fail_fast_errors() {
         let memory = ObjectId::from_raw(9);
         let positions = BTreeMap::from([(
             buffer(),
@@ -1846,10 +1961,7 @@ mod tests {
                 width: 8,
             }])
         );
-    }
 
-    #[test]
-    fn handle_hit_rewrites_and_zero_miss_stays() {
         let tokens: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::from([(vec![1u8; 8], vec![2u8; 8])]);
         let spaces = AddressSpace::default();
         let mut hit = vec![1u8; 8];
@@ -1884,10 +1996,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty, vec![0u8; 8]);
-    }
-
-    #[test]
-    fn handle_miss_with_captured_bytes_fails_fast() {
         let mut data = vec![9u8; 8];
         let result = apply(
             PatchPosition {
@@ -1903,10 +2011,7 @@ mod tests {
             buffer(),
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
-    }
 
-    #[test]
-    fn reference_hit_rewrites_zero_miss_stays_nonzero_miss_fails() {
         let references: BTreeMap<u64, u64> = BTreeMap::from([(0x1000u64, 0x9000u64)]);
         let mut hit = 0x1000u64.to_le_bytes().to_vec();
         apply(
@@ -1939,7 +2044,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit, 0x9000u64.to_le_bytes().to_vec());
-        let mut empty = vec![0u8; 8];
+        let mut zero = vec![0u8; 8];
         apply(
             PatchPosition {
                 offset: 0,
@@ -1950,10 +2055,11 @@ mod tests {
             &references,
             &AddressSpace::default(),
             0,
-            &mut empty,
+            &mut zero,
             buffer(),
         )
         .unwrap();
+        assert_eq!(zero, vec![0u8; 8]);
         let mut alien = 0x2000u64.to_le_bytes().to_vec();
         let result = apply(
             PatchPosition {
@@ -1969,10 +2075,7 @@ mod tests {
             buffer(),
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
-    }
 
-    #[test]
-    fn address_located_rewrites_zero_stays_unlocated_fails() {
         let spaces = AddressSpace {
             captured: BTreeMap::from([(
                 0,
@@ -2017,7 +2120,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit, 0x9010u64.to_le_bytes().to_vec());
-        let mut empty = vec![0u8; 8];
+        let mut zero = vec![0u8; 8];
         apply(
             PatchPosition {
                 offset: 0,
@@ -2028,10 +2131,11 @@ mod tests {
             &BTreeMap::new(),
             &spaces,
             0,
-            &mut empty,
+            &mut zero,
             buffer(),
         )
         .unwrap();
+        assert_eq!(zero, vec![0u8; 8]);
         let mut alien = 0x5000u64.to_le_bytes().to_vec();
         let result = apply(
             PatchPosition {
@@ -2047,10 +2151,7 @@ mod tests {
             buffer(),
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
-    }
 
-    #[test]
-    fn identical_captured_addresses_on_two_devices_rebind_per_device() {
         let first = ObjectId::from_raw(7);
         let second = ObjectId::from_raw(8);
         let spaces = AddressSpace {
@@ -2112,37 +2213,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(on_second, 0xa010u64.to_le_bytes().to_vec());
-    }
 
-    fn edge(
-        source: u32,
-        destination: u32,
-        source_offset: u64,
-        destination_offset: u64,
-        size: u64,
-    ) -> CopyEdge {
-        CopyEdge {
-            source: ObjectId::from_raw(source),
-            destination: ObjectId::from_raw(destination),
-            regions: vec![lampas_model::vulkan::BufferCopy {
-                source_offset,
-                destination_offset,
-                size,
-            }],
-        }
-    }
-
-    fn offsets(positions: &BTreeMap<ObjectId, Vec<PatchPosition>>, id: u32) -> Vec<u64> {
-        let mut values: Vec<u64> = positions
-            .get(&ObjectId::from_raw(id))
-            .map(|entries| entries.iter().map(|position| position.offset).collect())
-            .unwrap_or_default();
-        values.sort_unstable();
-        values
-    }
-
-    #[test]
-    fn propagation_follows_copy_chains_to_the_fixed_point() {
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::from([(
             ObjectId::from_raw(3),
             vec![PatchPosition {
@@ -2159,10 +2230,7 @@ mod tests {
         assert_eq!(offsets(&positions, 2), vec![116]);
         assert_eq!(offsets(&positions, 1), vec![0]);
         assert!(offsets(&positions, 4).is_empty());
-    }
 
-    #[test]
-    fn propagation_terminates_on_copy_cycles() {
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::from([(
             ObjectId::from_raw(1),
             vec![PatchPosition {
@@ -2174,10 +2242,7 @@ mod tests {
         propagate_positions(&edges, &mut positions).unwrap();
         assert_eq!(offsets(&positions, 2), vec![8, 16, 24, 32, 40, 48, 56]);
         assert_eq!(offsets(&positions, 1), vec![8, 16, 24, 32, 40, 48, 56, 64]);
-    }
 
-    #[test]
-    fn propagation_overflow_fails_fast() {
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::from([(
             ObjectId::from_raw(2),
             vec![PatchPosition {
@@ -2189,63 +2254,9 @@ mod tests {
         let result = propagate_positions(&edges, &mut positions);
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
-}
-
-#[cfg(test)]
-mod ray_indirect_tests {
-    use super::*;
-    use lampas_core::GraphicsApi;
-    use lampas_model::vulkan::{
-        AccelerationStructure, Buffer, BufferSlice, Indirect2Dispatch, MemoryBinding,
-    };
-    use std::collections::HashMap;
-
-    fn capture_with_layout(layout: Option<(u32, u32, Indirect2Dispatch)>) -> Capture {
-        let mut capture = Capture::blank(GraphicsApi::Vulkan);
-        let buffer = ObjectId::from_raw(7);
-        capture.objects.insert(
-            buffer,
-            Some(0),
-            "sbt".to_owned(),
-            Object::Buffer(Buffer {
-                size: 256,
-                usage: 0,
-                flags: 0,
-                sharing_mode: 0,
-                queue_families: Vec::new(),
-                external_handle_types: 0,
-                memory: MemoryBinding::default(),
-            }),
-        );
-        if let Some((recording, ordinal, layout)) = layout {
-            capture
-                .indirect2_layouts
-                .insert((recording, ordinal), layout);
-        }
-        capture
-    }
-
-    fn empty_region() -> SbtRegion {
-        SbtRegion {
-            buffer: ObjectId::NONE,
-            offset: 0,
-            stride: 0,
-            size: 0,
-        }
-    }
-
-    fn layout() -> Indirect2Dispatch {
-        Indirect2Dispatch {
-            raygen: empty_region(),
-            miss: empty_region(),
-            hit: empty_region(),
-            callable: empty_region(),
-            ..Default::default()
-        }
-    }
 
     #[test]
-    fn trace_rays_indirect2_declares_all_four_region_addresses() {
+    fn ray_tracing_relocation_declares_indirect2_generated_and_serialized_addresses() {
         let capture = capture_with_layout(Some((1, 0, layout())));
         let command = Command::TraceRaysIndirect2 {
             dispatch: BufferSlice {
@@ -2278,10 +2289,22 @@ mod ray_indirect_tests {
                 .iter()
                 .all(|position| matches!(position.kind, PatchKind::Address))
         );
-    }
+        let capture = capture_with_layout(None);
+        let mut positions = BTreeMap::new();
+        let result = declare_positions(
+            &capture,
+            1,
+            0,
+            &command,
+            &FrameScan::default(),
+            &mut memory,
+            &AddressSpace::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut positions,
+        );
+        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
 
-    #[test]
-    fn nv_generated_graphics_tokens_relocate_every_sequence_address() {
         use lampas_model::vulkan::indirect::{
             LAYOUT_NV_INDEXED_SEQUENCES, NvGeneratedCommandsInfo, NvIndirectCommandsLayout,
             NvIndirectCommandsToken, TOKEN_NV_DRAW_INDEXED, TOKEN_NV_INDEX_BUFFER,
@@ -2366,44 +2389,7 @@ mod ray_indirect_tests {
                 .iter()
                 .all(|entry| matches!(entry.kind, PatchKind::Address))
         );
-    }
 
-    #[test]
-    fn trace_rays_indirect2_without_layout_fails_fast() {
-        let capture = capture_with_layout(None);
-        let command = Command::TraceRaysIndirect2 {
-            dispatch: BufferSlice {
-                buffer: ObjectId::from_raw(7),
-                offset: 0,
-            },
-        };
-        let mut memory = VirtualMemory::new(&capture, 0);
-        let mut positions = BTreeMap::new();
-        let result = declare_positions(
-            &capture,
-            1,
-            0,
-            &command,
-            &FrameScan::default(),
-            &mut memory,
-            &AddressSpace::default(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &mut positions,
-        );
-        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
-    }
-
-    fn serialized_header(total: u64, deserialized: u64, marker: u64) -> Vec<u8> {
-        let mut data = vec![0u8; 56];
-        data[32..40].copy_from_slice(&total.to_le_bytes());
-        data[40..48].copy_from_slice(&deserialized.to_le_bytes());
-        data[48..56].copy_from_slice(&marker.to_le_bytes());
-        data
-    }
-
-    #[test]
-    fn serialized_top_level_positions_relocate_each_handle() {
         let mut data = serialized_header(72, 4096, 2);
         data.extend_from_slice(&0x1000u64.to_le_bytes());
         data.extend_from_slice(&0x2000u64.to_le_bytes());
@@ -2416,10 +2402,6 @@ mod ray_indirect_tests {
                 .iter()
                 .all(|position| matches!(position.kind, PatchKind::Reference))
         );
-    }
-
-    #[test]
-    fn serialized_bottom_level_positions_relocate_micromap_addresses() {
         let mut data = vec![0u8; 16];
         data.extend_from_slice(&serialized_header(88, 4096, 0xFFFF_FFFF_0000_0001));
         data.extend_from_slice(&SERIALIZED_BLOCK_OPACITY_MICROMAP.to_le_bytes());
@@ -2437,10 +2419,6 @@ mod ray_indirect_tests {
                 .iter()
                 .all(|position| matches!(position.kind, PatchKind::Address))
         );
-    }
-
-    #[test]
-    fn serialized_positions_ignore_content_that_is_not_serialized_data() {
         let data = vec![0u8; 128];
         assert!(
             serialized_positions(&data, 0, ACCELERATION_STRUCTURE_TOP_LEVEL)
@@ -2452,10 +2430,6 @@ mod ray_indirect_tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn serialized_positions_reject_unmodeled_blocks() {
         let mut data = serialized_header(72, 4096, 0xFFFF_FFFF_0000_0001);
         data.extend_from_slice(&7u32.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
@@ -2464,33 +2438,8 @@ mod ray_indirect_tests {
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
 
-    fn handles(
-        captured: &[u8],
-        replay: &[u8],
-        handle_size: usize,
-    ) -> crate::object::RayTracingHandles {
-        crate::object::RayTracingHandles {
-            captured: captured.to_vec(),
-            replay: replay.to_vec(),
-            handle_size,
-        }
-    }
-
-    fn capture_with_devices(entries: &[(ObjectId, u32)]) -> Capture {
-        let mut capture = Capture::blank(GraphicsApi::Vulkan);
-        for (id, device) in entries {
-            capture.objects.insert(
-                *id,
-                Some(*device),
-                String::new(),
-                Object::AccelerationStructure(AccelerationStructure::default()),
-            );
-        }
-        capture
-    }
-
     #[test]
-    fn identical_captured_handles_on_different_devices_get_separate_tables() {
+    fn ray_tracing_handle_tables_and_shader_records_partition_relocation_by_device() {
         let first = ObjectId::from_raw(1);
         let second = ObjectId::from_raw(2);
         let capture = capture_with_devices(&[(first, 0), (second, 1)]);
@@ -2501,12 +2450,7 @@ mod ray_indirect_tests {
         let built = build_handle_tables(&capture, &tables).unwrap();
         assert_eq!(built[&0].tokens[&vec![1, 2, 3, 4]], vec![9, 9, 9, 9]);
         assert_eq!(built[&1].tokens[&vec![1, 2, 3, 4]], vec![8, 8, 8, 8]);
-    }
 
-    #[test]
-    fn conflicting_captured_handles_on_one_device_are_rejected() {
-        let first = ObjectId::from_raw(1);
-        let second = ObjectId::from_raw(2);
         let capture = capture_with_devices(&[(first, 0), (second, 0)]);
         let tables = HashMap::from([
             (first, handles(&[1, 2], &[9, 9], 2)),
@@ -2516,12 +2460,6 @@ mod ray_indirect_tests {
         assert!(
             matches!(error, Error::UnsupportedCapture(message) if message.contains("identical handle bytes"))
         );
-    }
-
-    #[test]
-    fn different_handle_sizes_across_devices_are_accepted() {
-        let first = ObjectId::from_raw(1);
-        let second = ObjectId::from_raw(2);
         let capture = capture_with_devices(&[(first, 0), (second, 1)]);
         let tables = HashMap::from([
             (first, handles(&[1, 2, 3, 4], &[5, 6, 7, 8], 4)),
@@ -2530,12 +2468,6 @@ mod ray_indirect_tests {
         let built = build_handle_tables(&capture, &tables).unwrap();
         assert_eq!(built[&0].handle_size, 4);
         assert_eq!(built[&1].handle_size, 2);
-    }
-
-    #[test]
-    fn different_handle_sizes_on_one_device_are_rejected() {
-        let first = ObjectId::from_raw(1);
-        let second = ObjectId::from_raw(2);
         let capture = capture_with_devices(&[(first, 0), (second, 0)]);
         let tables = HashMap::from([
             (first, handles(&[1, 2, 3, 4], &[5, 6, 7, 8], 4)),
@@ -2545,10 +2477,7 @@ mod ray_indirect_tests {
         assert!(
             matches!(error, Error::UnsupportedCapture(message) if message.contains("shader group handles"))
         );
-    }
 
-    #[test]
-    fn patch_selects_the_handle_table_of_the_buffer_device() {
         let buffer_a = ObjectId::from_raw(10);
         let buffer_b = ObjectId::from_raw(11);
         let mut addresses = AddressSpace::default();
@@ -2598,29 +2527,7 @@ mod ray_indirect_tests {
         patcher.patch(buffer_b, 0, &mut data_b).unwrap();
         assert_eq!(data_a, vec![9, 9, 9, 9]);
         assert_eq!(data_b, vec![8, 8, 8, 8]);
-    }
-}
 
-#[cfg(test)]
-mod sbt_address_tests {
-    use super::*;
-    use lampas_core::GraphicsApi;
-    use lampas_frame::capture::ResourceContent;
-    use lampas_model::vulkan::{
-        Buffer, Completeness, Content, ContentSnapshot, ContentStage, MemoryBinding,
-    };
-
-    fn snapshot(buffer: ObjectId, data: Vec<u8>) -> ContentSnapshot {
-        ContentSnapshot {
-            stage: ContentStage::Start,
-            layouts: Vec::new(),
-            content: Content::Buffer { buffer, data },
-            completeness: Completeness::complete(),
-        }
-    }
-
-    #[test]
-    fn shader_record_embedded_addresses_relocate_without_touching_user_data() {
         let sbt = ObjectId::from_raw(7);
         let target = ObjectId::from_raw(9);
         let mut capture = Capture::blank(GraphicsApi::Vulkan);

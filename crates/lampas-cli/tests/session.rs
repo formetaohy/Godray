@@ -1,15 +1,130 @@
 use std::io::{self, BufRead, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_cli::session::{END_SENTINEL, Session, run_session};
 use lampas_core::GraphicsApi;
 use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
+use lampas_model::Record;
 
-#[test]
-fn end_sentinel_prefixes_the_command_end_marker() {
-    assert_eq!(END_SENTINEL, "@@lampas end");
-    assert!(END_SENTINEL.starts_with("@@lampas"));
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-session-test-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_vulkan_capture(path: &Path) {
+    let target = SpoolTarget::beside(path);
+    let objects = ChunkSpool::new(&target);
+    let contents = ChunkSpool::new(&target);
+    let recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    frames
+        .push(
+            ids::FRAME_BEGIN,
+            Category::Metadata,
+            &Record::FrameBegin(1).encode().unwrap(),
+        )
+        .unwrap();
+    frames
+        .push(
+            ids::FRAME_END,
+            Category::Metadata,
+            &Record::FrameEnd(1).encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        path,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+}
+
+fn write_frameless_capture(path: &Path) {
+    let target = SpoolTarget::beside(path);
+    let mut objects = ChunkSpool::new(&target);
+    objects
+        .push(
+            ids::WARNING,
+            Category::Metadata,
+            &Record::Warning("frameless".to_owned()).encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+}
+
+struct Reply {
+    text: String,
+    code: i32,
+}
+
+fn run_lines(lines: &[String]) -> Vec<Reply> {
+    let mut input = lines.join("\n");
+    input.push('\n');
+    let mut output = Vec::new();
+    run_session(Cursor::new(input.into_bytes()), &mut output, false).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let prefix = format!("{END_SENTINEL} ");
+    let mut replies = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let code = rest.trim().parse().unwrap();
+            replies.push(Reply {
+                text: std::mem::take(&mut current),
+                code,
+            });
+        } else {
+            current.push_str(line);
+        }
+    }
+    replies
 }
 
 struct FailingWriter {
@@ -52,100 +167,130 @@ impl BufRead for FailingReader {
     fn consume(&mut self, _amount: usize) {}
 }
 
-fn unique_path(name: &str) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "lampas-session-test-{name}-{}-{sequence}.lcap",
-        std::process::id()
-    ))
-}
-
-fn frameless_capture(name: &str) -> PathBuf {
-    let path = unique_path(name);
-    let target = SpoolTarget::beside(&path);
-    let mut objects = ChunkSpool::new(&target);
-    objects
-        .push(
-            ids::WARNING,
-            Category::Metadata,
-            &lampas_model::Record::Warning("frameless".to_owned())
-                .encode()
-                .unwrap(),
-        )
-        .unwrap();
-    lampas_format::write(
-        &path,
-        GraphicsApi::Vulkan,
-        &[Section {
-            kind: SectionKind::Objects,
-            spool: &objects,
-        }],
-    )
-    .unwrap();
-    path
+#[test]
+fn session_caches_canonical_capture_and_frames_and_unload_removes_both() {
+    let dir = TempDir::new("cache");
+    let capture = dir.path().join("capture.lcap");
+    write_vulkan_capture(&capture);
+    let mut session = Session::default();
+    let first = session.load(&capture).unwrap();
+    let second = session.load(&capture).unwrap();
+    assert!(Rc::ptr_eq(&first, &second));
+    let canonical = std::fs::canonicalize(&capture).unwrap();
+    assert_eq!(session.loaded(), vec![canonical]);
+    let frame = session.frame(&capture, 1).unwrap();
+    let frame_again = session.frame(&capture, 1).unwrap();
+    assert!(Rc::ptr_eq(&frame, &frame_again));
+    assert!(session.unload(&capture));
+    assert!(session.loaded().is_empty());
+    assert!(!session.unload(&capture));
+    assert!(!session.unload(Path::new("absent.lcap")));
+    let reloaded = session.load(&capture).unwrap();
+    assert!(!Rc::ptr_eq(&first, &reloaded));
+    let rebuilt = session.frame(&capture, 1).unwrap();
+    assert!(!Rc::ptr_eq(&frame, &rebuilt));
 }
 
 #[test]
-fn run_session_stops_on_write_failure_without_running_next_command() {
+fn session_streams_commands_recovers_from_errors_and_stops_on_exit_or_quit() {
+    let dir = TempDir::new("stream");
+    let spaced = dir.path().join("space capture.lcap");
+    write_vulkan_capture(&spaced);
+    let plain = dir.path().join("plain.lcap");
+    write_vulkan_capture(&plain);
+    let frameless = dir.path().join("frameless.lcap");
+    write_frameless_capture(&frameless);
+    let canonical_spaced = std::fs::canonicalize(&spaced).unwrap();
+    let canonical_plain = std::fs::canonicalize(&plain).unwrap();
+    let lines = vec![
+        "# comment".to_owned(),
+        String::new(),
+        "loaded".to_owned(),
+        format!("summary \"{}\"", spaced.display()),
+        "loaded".to_owned(),
+        format!("summary \"{}\"", plain.display()),
+        format!("unload {}", plain.display()),
+        "loaded".to_owned(),
+        format!("validate \"{}\"", frameless.display()),
+        "bogus-command".to_owned(),
+        "summary \"unterminated".to_owned(),
+        format!("unload {}", plain.display()),
+        "loaded".to_owned(),
+        "exit".to_owned(),
+        "loaded".to_owned(),
+    ];
+    let replies = run_lines(&lines);
+    assert_eq!(replies.len(), 11);
+    assert_eq!(replies[0].code, 0);
+    assert!(replies[0].text.is_empty());
+    assert_eq!(replies[1].code, 0);
+    assert!(
+        replies[1].text.contains("api Vulkan"),
+        "{}",
+        replies[1].text
+    );
+    assert_eq!(replies[2].code, 0);
+    assert!(
+        replies[2]
+            .text
+            .contains(&canonical_spaced.display().to_string()),
+        "{}",
+        replies[2].text
+    );
+    assert_eq!(replies[3].code, 0);
+    assert_eq!(replies[4].code, 0);
+    assert!(replies[4].text.contains("dropped"), "{}", replies[4].text);
+    assert_eq!(replies[5].code, 0);
+    assert!(
+        replies[5]
+            .text
+            .contains(&canonical_spaced.display().to_string()),
+        "{}",
+        replies[5].text
+    );
+    assert!(
+        !replies[5]
+            .text
+            .contains(&canonical_plain.display().to_string()),
+        "{}",
+        replies[5].text
+    );
+    assert_eq!(replies[6].code, 1);
+    assert!(
+        replies[6].text.contains("carries no frame"),
+        "{}",
+        replies[6].text
+    );
+    assert_eq!(replies[7].code, 2);
+    assert_eq!(replies[8].code, 2);
+    assert!(
+        replies[8].text.contains("unterminated quote"),
+        "{}",
+        replies[8].text
+    );
+    assert_eq!(replies[9].code, 0);
+    assert!(replies[9].text.contains("absent"), "{}", replies[9].text);
+    assert_eq!(replies[10].code, 0);
+    assert!(
+        replies[10]
+            .text
+            .contains(&canonical_spaced.display().to_string()),
+        "{}",
+        replies[10].text
+    );
+    let quit = run_lines(&["loaded".to_owned(), "quit".to_owned(), "loaded".to_owned()]);
+    assert_eq!(quit.len(), 1);
+}
+
+#[test]
+fn session_io_errors_stop_processing() {
     let mut writer = FailingWriter { attempt: 0 };
     let reader = Cursor::new(b"loaded\nloaded\n".to_vec());
     let result = run_session(reader, &mut writer, false);
     assert_eq!(writer.attempt, 1);
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-}
-
-#[test]
-fn run_session_stops_on_read_failure() {
-    let mut output: Vec<u8> = Vec::new();
+    let mut output = Vec::new();
     let result = run_session(FailingReader, &mut output, false);
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     assert!(output.is_empty());
-}
-
-#[test]
-fn run_session_continues_after_business_error() {
-    let mut output: Vec<u8> = Vec::new();
-    let reader = Cursor::new(b"loaded\nbogus-command-xyz\nloaded\n".to_vec());
-    run_session(reader, &mut output, false).unwrap();
-    let text = String::from_utf8(output).unwrap();
-    assert!(text.contains(&format!("{END_SENTINEL} 0\n")));
-    assert!(text.contains(&format!("{END_SENTINEL} 2\n")));
-}
-
-#[test]
-fn validate_of_frameless_capture_is_an_error_not_valid() {
-    let path = frameless_capture("frameless-validate");
-    let mut output: Vec<u8> = Vec::new();
-    let input = format!("validate {}\nloaded\n", path.display());
-    run_session(Cursor::new(input.into_bytes()), &mut output, false).unwrap();
-    let text = String::from_utf8(output).unwrap();
-    assert!(text.contains("carries no frame"), "{text}");
-    assert!(text.contains(&format!("{END_SENTINEL} 1\n")), "{text}");
-    assert!(!text.contains("\nvalid "), "{text}");
-    assert!(!text.starts_with("valid "), "{text}");
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn fresh_session_has_loaded_no_capture() {
-    let session = Session::default();
-    assert!(session.loaded().is_empty());
-}
-
-#[test]
-fn unload_of_absent_capture_reports_false() {
-    let mut session = Session::default();
-    assert!(!session.unload(Path::new("absent.lcap")));
-    assert!(session.loaded().is_empty());
-}
-
-#[test]
-fn unload_of_absent_capture_stays_absent_when_repeated() {
-    let mut session = Session::default();
-    let absent = PathBuf::from("absent.lcap");
-    assert!(!session.unload(&absent));
-    assert!(!session.unload(&absent));
-    assert!(!session.unload(Path::new("other.lcap")));
-    assert!(session.loaded().is_empty());
 }

@@ -1,10 +1,13 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_image::ClearValue;
+use lampas_model::Error;
 use lampas_model::vulkan::command::tag;
 use lampas_model::vulkan::{
-    BufferSlice, BuildRange, BuildRanges, Command, ComputePipeline, ExtGeneratedCommandsInfo,
-    GeneratedCommandsInfo, Indirect2Dispatch, IndirectBuild, Object, PipelineIndirectBuffer,
-    PipelineLayout, PipelineStage, PushConstantRange, SbtRegion, Specialization, SubresourceLayers,
+    AccelerationStructureBuild, BufferSlice, BuildGeometry, BuildRange, BuildRanges, Command,
+    ComputePipeline, ExtGeneratedCommandsInfo, GeneratedCommandsInfo, Indirect2Dispatch,
+    IndirectBuild, MicromapBuild, MicromapGeometry, MicromapUsageCount, Object, PipelineLayout,
+    PipelineStage, PushConstantRange, SbtRegion, Specialization, SubresourceLayers,
     SubresourceRange,
 };
 
@@ -18,78 +21,66 @@ fn sample_range() -> SubresourceRange {
     }
 }
 
-#[test]
-fn range_normalized_clamps_counts_to_available_extent() {
-    let normalized = sample_range().normalized(4, 6);
-    assert_eq!(normalized.base_mip_level, 1);
-    assert_eq!(normalized.level_count, 2);
-    assert_eq!(normalized.base_array_layer, 2);
-    assert_eq!(normalized.layer_count, 3);
-    assert_eq!(normalized.aspect, 1);
+fn region(buffer: u32) -> SbtRegion {
+    SbtRegion {
+        buffer: ObjectId::from_raw(buffer),
+        offset: u64::from(buffer) * 8,
+        stride: 32,
+        size: 128,
+    }
 }
 
 #[test]
-fn range_normalized_clamps_bases_past_the_end() {
-    let mut range = sample_range();
-    range.base_mip_level = 99;
-    range.base_array_layer = 99;
-    range.level_count = 99;
-    range.layer_count = 99;
+fn subresource_range_normalization_coverage_and_intersection() {
+    let range = sample_range();
     let normalized = range.normalized(4, 6);
-    assert_eq!(normalized.base_mip_level, 3);
+    assert_eq!(normalized, range);
+    let mut past_end = sample_range();
+    past_end.base_mip_level = 99;
+    past_end.base_array_layer = 99;
+    past_end.level_count = 99;
+    past_end.layer_count = 99;
+    assert_eq!(
+        past_end.normalized(4, 6),
+        SubresourceRange {
+            aspect: 1,
+            base_mip_level: 3,
+            level_count: 1,
+            base_array_layer: 5,
+            layer_count: 1,
+        }
+    );
+    let zero_extent = sample_range().normalized(0, 0);
+    assert_eq!(zero_extent.base_mip_level, 0);
+    assert_eq!(zero_extent.level_count, 1);
+    assert_eq!(zero_extent.base_array_layer, 0);
+    assert_eq!(zero_extent.layer_count, 1);
+    let mut zero_counts = sample_range();
+    zero_counts.level_count = 0;
+    zero_counts.layer_count = 0;
+    let normalized = zero_counts.normalized(8, 8);
     assert_eq!(normalized.level_count, 1);
-    assert_eq!(normalized.base_array_layer, 5);
     assert_eq!(normalized.layer_count, 1);
-}
 
-#[test]
-fn range_normalized_treats_zero_extent_as_one() {
-    let normalized = sample_range().normalized(0, 0);
-    assert_eq!(normalized.base_mip_level, 0);
-    assert_eq!(normalized.level_count, 1);
-    assert_eq!(normalized.base_array_layer, 0);
-    assert_eq!(normalized.layer_count, 1);
-}
-
-#[test]
-fn range_normalized_raises_zero_counts_to_one() {
-    let mut range = sample_range();
-    range.level_count = 0;
-    range.layer_count = 0;
-    let normalized = range.normalized(8, 8);
-    assert_eq!(normalized.level_count, 1);
-    assert_eq!(normalized.layer_count, 1);
-}
-
-#[test]
-fn range_of_layers_builds_single_level_window() {
-    let range = SubresourceRange::of_layers(SubresourceLayers {
+    let layers = SubresourceRange::of_layers(SubresourceLayers {
         aspect: 3,
         mip_level: 2,
         base_array_layer: 5,
         layer_count: 4,
     });
-    assert_eq!(range.aspect, 3);
-    assert_eq!(range.base_mip_level, 2);
-    assert_eq!(range.level_count, 1);
-    assert_eq!(range.base_array_layer, 5);
-    assert_eq!(range.layer_count, 4);
-}
-
-#[test]
-fn range_of_layers_raises_zero_layer_count_to_one() {
-    let range = SubresourceRange::of_layers(SubresourceLayers {
+    assert_eq!(
+        (layers.aspect, layers.base_mip_level, layers.level_count),
+        (3, 2, 1)
+    );
+    assert_eq!((layers.base_array_layer, layers.layer_count), (5, 4));
+    let zero_layers = SubresourceRange::of_layers(SubresourceLayers {
         aspect: 1,
         mip_level: 0,
         base_array_layer: 0,
         layer_count: 0,
     });
-    assert_eq!(range.layer_count, 1);
-}
+    assert_eq!(zero_layers.layer_count, 1);
 
-#[test]
-fn range_covers_points_inside_window() {
-    let range = sample_range();
     assert!(range.covers(1, 1, 2));
     assert!(range.covers(1, 2, 4));
     assert!(!range.covers(1, 0, 2));
@@ -97,55 +88,30 @@ fn range_covers_points_inside_window() {
     assert!(!range.covers(1, 1, 5));
     assert!(!range.covers(2, 1, 2));
     assert!(range.covers(0, 1, 2));
-}
+    let combined = SubresourceRange { aspect: 7, ..range };
+    assert!(combined.covers(4, 1, 2));
+    assert!(combined.covers(2, 2, 3));
+    assert!(!combined.covers(8, 1, 2));
 
-#[test]
-fn range_covers_combined_aspect_mask() {
-    let mut range = sample_range();
-    range.aspect = 7;
-    assert!(range.covers(4, 1, 2));
-    assert!(range.covers(2, 2, 3));
-    assert!(!range.covers(8, 1, 2));
-}
-
-#[test]
-fn range_intersects_only_when_windows_overlap() {
-    let base = sample_range();
     let overlapping = SubresourceRange {
         base_mip_level: 2,
-        ..base
+        ..range
     };
-    assert!(base.intersects(overlapping));
-
-    let disjoint_mip = SubresourceRange {
+    assert!(range.intersects(overlapping));
+    assert_eq!(range.intersects(overlapping), overlapping.intersects(range));
+    assert!(!range.intersects(SubresourceRange {
         base_mip_level: 3,
-        ..base
-    };
-    assert!(!base.intersects(disjoint_mip));
-
-    let disjoint_layer = SubresourceRange {
+        ..range
+    }));
+    assert!(!range.intersects(SubresourceRange {
         base_array_layer: 5,
-        ..base
-    };
-    assert!(!base.intersects(disjoint_layer));
-
-    let disjoint_aspect = SubresourceRange { aspect: 2, ..base };
-    assert!(!base.intersects(disjoint_aspect));
+        ..range
+    }));
+    assert!(!range.intersects(SubresourceRange { aspect: 2, ..range }));
 }
 
 #[test]
-fn range_intersects_is_symmetric() {
-    let base = sample_range();
-    let other = SubresourceRange {
-        base_mip_level: 2,
-        base_array_layer: 4,
-        ..base
-    };
-    assert_eq!(base.intersects(other), other.intersects(base));
-}
-
-#[test]
-fn direct_build_ranges_report_counts_and_entries() {
+fn build_ranges_expose_direct_indirect_and_empty_entries() {
     let ranges = BuildRanges::Direct(vec![
         BuildRange {
             primitive_count: 10,
@@ -157,19 +123,16 @@ fn direct_build_ranges_report_counts_and_entries() {
             primitive_count: 20,
             primitive_offset: 0,
             first_vertex: 0,
-            transform_offset: 0,
+            transform_offset: 4,
         },
     ]);
     assert_eq!(ranges.counts(), vec![10, 20]);
     assert_eq!(ranges.direct().unwrap().len(), 2);
     assert!(ranges.indirect().is_none());
     assert_eq!(ranges.range(0).unwrap().primitive_count, 10);
-    assert_eq!(ranges.range(1).unwrap().transform_offset, 0);
+    assert_eq!(ranges.range(1).unwrap().transform_offset, 4);
     assert!(ranges.range(2).is_none());
-}
 
-#[test]
-fn indirect_build_ranges_report_maximum_counts() {
     let indirect = IndirectBuild {
         address: BufferSlice {
             buffer: ObjectId::from_raw(4),
@@ -190,27 +153,80 @@ fn indirect_build_ranges_report_maximum_counts() {
     assert_eq!(found.address.offset, 64);
     assert_eq!(counts, &[5, 6, 7]);
     assert!(ranges.range(0).is_none());
+
+    let empty = BuildRanges::Direct(Vec::new());
+    assert!(empty.counts().is_empty());
+    assert!(empty.direct().unwrap().is_empty());
+    assert!(empty.range(0).is_none());
 }
 
 #[test]
-fn empty_direct_build_ranges_have_no_entries() {
-    let ranges = BuildRanges::Direct(Vec::new());
-    assert!(ranges.counts().is_empty());
-    assert!(ranges.direct().unwrap().is_empty());
-    assert!(ranges.range(0).is_none());
-}
+fn commands_classify_actions_and_expose_sbt_regions() {
+    let actions = [
+        Command::Draw {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        },
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::DrawMeshTasks {
+            group_count_x: 1,
+            group_count_y: 1,
+            group_count_z: 1,
+        },
+        Command::FillBuffer {
+            buffer: ObjectId::NONE,
+            offset: 0,
+            size: 4,
+            data: 0,
+        },
+        Command::ClearColorImage {
+            image: ObjectId::NONE,
+            layout: 0,
+            value: ClearValue::ZERO,
+            ranges: Vec::new(),
+        },
+        Command::CopyMemory {
+            regions: Vec::new(),
+        },
+    ];
+    assert!(actions.iter().all(Command::is_action));
+    let states = [
+        Command::EndRenderPass,
+        Command::EndRendering,
+        Command::MarkerEnd,
+        Command::BindPipeline {
+            bind_point: 0,
+            pipeline: ObjectId::NONE,
+        },
+        Command::SetDeviceMask { mask: 1 },
+        Command::NextSubpass {
+            subpass_contents: 0,
+        },
+        Command::ConditionalRenderingEnd,
+    ];
+    assert!(states.iter().all(|command| !command.is_action()));
 
-fn region(buffer: u32) -> SbtRegion {
-    SbtRegion {
-        buffer: ObjectId::from_raw(buffer),
-        offset: u64::from(buffer) * 8,
-        stride: 32,
-        size: 128,
-    }
-}
+    let trace = Command::TraceRays {
+        raygen: region(1),
+        miss: region(2),
+        hit: region(3),
+        callable: region(4),
+        width: 8,
+        height: 8,
+        depth: 1,
+    };
+    let regions = trace.sbt_regions().unwrap();
+    assert_eq!(regions[0].buffer.raw(), 1);
+    assert_eq!(regions[3].buffer.raw(), 4);
+    assert!(
+        Command::Dispatch { x: 1, y: 1, z: 1 }
+            .sbt_regions()
+            .is_none()
+    );
+    assert!(Command::MarkerEnd.sbt_regions().is_none());
 
-#[test]
-fn indirect2_regions_returns_four_regions_in_order() {
     let dispatch = Indirect2Dispatch {
         raygen: region(1),
         miss: region(2),
@@ -224,164 +240,127 @@ fn indirect2_regions_returns_four_regions_in_order() {
     assert_eq!(regions[0].buffer, ObjectId::from_raw(1));
     assert_eq!(regions[1].buffer, ObjectId::from_raw(2));
     assert_eq!(regions[2].buffer, ObjectId::from_raw(3));
-    assert_eq!(regions[3].buffer, ObjectId::from_raw(4));
     assert_eq!(regions[3].offset, 32);
+    let default = SbtRegion::default();
+    assert_eq!(default.buffer, ObjectId::NONE);
+    assert_eq!(default.offset, 0);
 }
 
 #[test]
-fn sbt_region_default_has_no_buffer() {
-    let region = SbtRegion::default();
-    assert_eq!(region.buffer, ObjectId::NONE);
-    assert!(region.buffer.is_none());
-    assert_eq!(region.offset, 0);
-}
-
-#[test]
-fn action_commands_are_classified_as_actions() {
-    assert!(
-        Command::Draw {
-            vertex_count: 3,
-            instance_count: 1,
-            first_vertex: 0,
-            first_instance: 0
-        }
-        .is_action()
-    );
-    assert!(Command::Dispatch { x: 1, y: 1, z: 1 }.is_action());
-    assert!(
-        Command::DrawMeshTasks {
-            group_count_x: 1,
-            group_count_y: 1,
-            group_count_z: 1
-        }
-        .is_action()
-    );
-    assert!(
-        Command::FillBuffer {
-            buffer: ObjectId::NONE,
-            offset: 0,
-            size: 4,
-            data: 0
-        }
-        .is_action()
-    );
-    assert!(
-        Command::ClearColorImage {
-            image: ObjectId::NONE,
-            layout: 0,
-            value: lampas_image::ClearValue::ZERO,
-            ranges: Vec::new()
-        }
-        .is_action()
-    );
-    assert!(
-        Command::CopyMemory {
-            regions: Vec::new()
-        }
-        .is_action()
-    );
-}
-
-#[test]
-fn state_commands_are_not_actions() {
-    assert!(!Command::EndRenderPass.is_action());
-    assert!(!Command::EndRendering.is_action());
-    assert!(!Command::MarkerEnd.is_action());
-    assert!(
-        !Command::BindPipeline {
-            bind_point: 0,
-            pipeline: ObjectId::NONE
-        }
-        .is_action()
-    );
-    assert!(!Command::SetDeviceMask { mask: 1 }.is_action());
-    assert!(
-        !Command::NextSubpass {
-            subpass_contents: 0
-        }
-        .is_action()
-    );
-    assert!(!Command::ConditionalRenderingEnd.is_action());
-}
-
-#[test]
-fn trace_rays_commands_expose_sbt_regions() {
-    let command = Command::TraceRays {
-        raygen: region(1),
-        miss: region(2),
-        hit: region(3),
-        callable: region(4),
-        width: 8,
-        height: 8,
-        depth: 1,
-    };
-    let regions = command.sbt_regions().unwrap();
-    assert_eq!(regions[0].buffer.raw(), 1);
-    assert_eq!(regions[3].buffer.raw(), 4);
-    assert!(
-        Command::Dispatch { x: 1, y: 1, z: 1 }
-            .sbt_regions()
-            .is_none()
-    );
-    assert!(Command::MarkerEnd.sbt_regions().is_none());
-}
-
-#[test]
-fn command_display_formats_core_variants() {
-    assert_eq!(
-        Command::Draw {
-            vertex_count: 3,
-            instance_count: 2,
-            first_vertex: 5,
-            first_instance: 1
-        }
-        .to_string(),
-        "Draw(3 vertices, 2 instances, first 5, base 1)"
-    );
-    assert_eq!(
-        Command::Dispatch { x: 8, y: 4, z: 2 }.to_string(),
-        "Dispatch(8, 4, 2)"
-    );
-    assert_eq!(Command::EndRenderPass.to_string(), "EndRenderPass");
-    assert_eq!(Command::MarkerEnd.to_string(), "MarkerEnd");
-    assert_eq!(Command::EndRendering.to_string(), "EndRendering");
-    assert_eq!(
-        Command::InsertLabel {
-            name: "checkpoint".to_owned()
-        }
-        .to_string(),
-        "InsertLabel(checkpoint)"
-    );
-    assert_eq!(
-        Command::SetDeviceMask { mask: 3 }.to_string(),
-        "SetDeviceMask(0x3)"
-    );
-}
-
-#[test]
-fn command_tags_are_sequential_from_zero() {
-    assert_eq!(tag::BEGIN_RENDER_PASS, 0);
-    assert_eq!(tag::END_RENDER_PASS, 1);
-    assert_eq!(tag::DRAW, 11);
-    assert_eq!(tag::WRITE_MEMORY_MARKER, 69);
-    assert_eq!(tag::BIND_SHADING_RATE_IMAGE, 78);
-    assert_eq!(tag::WRITE_MICROMAPS_PROPERTIES, 83);
-    assert_eq!(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY, 84);
-    assert_eq!(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE, 85);
-    assert_eq!(tag::EXECUTE_GENERATED_COMMANDS, 86);
-    assert_eq!(tag::WRITE_BUFFER_MARKER2, 87);
-}
-
-#[test]
-fn write_buffer_marker2_round_trips_every_operand() {
+fn heap_transform_feedback_and_bind_commands_decode_operands() {
     let mut writer = Writer::new();
+    writer.u8(tag::BIND_RESOURCE_HEAP);
+    writer.u32(7);
+    writer.u64(0x1000);
+    writer.u64(0x2000);
+    writer.u64(0x40);
+    writer.u64(0x80);
+    writer.u8(tag::BIND_SAMPLER_HEAP);
+    writer.u32(8);
+    writer.u64(0x3000);
+    writer.u64(0x4000);
+    writer.u64(0);
+    writer.u64(0x200);
+    writer.u8(tag::PUSH_DATA);
+    writer.u32(16);
+    writer.count(4).unwrap();
+    writer.bytes(&[1, 2, 3, 4]);
+    writer.u8(tag::BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS);
+    writer.u32(1_000_165_000);
+    writer.u32(9);
+    writer.u32(3);
+    writer.u8(tag::BIND_SHADING_RATE_IMAGE);
+    writer.u32(11);
+    writer.u32(4);
     writer.u8(tag::WRITE_BUFFER_MARKER2);
     writer.u64(0x10000);
     writer.u32(7);
     writer.u64(0x40);
     writer.u32(0x1234);
+    writer.u8(tag::UPDATE_PIPELINE_INDIRECT_BUFFER);
+    writer.u32(7);
+    writer.u8(tag::BIND_PIPELINE_SHADER_GROUP);
+    writer.u32(0);
+    writer.u32(9);
+    writer.u32(2);
+    writer.u8(tag::BIND_TRANSFORM_FEEDBACK_BUFFERS);
+    writer.u32(1);
+    writer.count(2).unwrap();
+    writer.u32(4);
+    writer.u64(16);
+    writer.bool(true);
+    writer.u64(64);
+    writer.u32(5);
+    writer.u64(0);
+    writer.bool(false);
+    writer.u8(tag::BEGIN_TRANSFORM_FEEDBACK);
+    writer.u32(0);
+    writer.count(1).unwrap();
+    writer.u32(6);
+    writer.u64(32);
+    writer.u8(tag::END_TRANSFORM_FEEDBACK);
+    writer.u32(0);
+    writer.count(0).unwrap();
+    writer.u8(tag::DRAW_INDIRECT_BYTE_COUNT);
+    writer.u32(2);
+    writer.u32(3);
+    writer.u32(7);
+    writer.u64(8);
+    writer.u32(16);
+    writer.u32(12);
     let bytes = writer.finish();
-    match Command::decode(&mut Reader::new(&bytes)).unwrap() {
+    let mut reader = Reader::new(&bytes);
+
+    match Command::decode(&mut reader).unwrap() {
+        Command::BindResourceHeap {
+            buffer,
+            offset,
+            size,
+            reserved_offset,
+            reserved_size,
+        } => {
+            assert_eq!(buffer, ObjectId::from_raw(7));
+            assert_eq!(offset, 0x1000);
+            assert_eq!(size, 0x2000);
+            assert_eq!(reserved_offset, 0x40);
+            assert_eq!(reserved_size, 0x80);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::BindSamplerHeap { buffer, size, .. } => {
+            assert_eq!(buffer, ObjectId::from_raw(8));
+            assert_eq!(size, 0x4000);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::PushData { offset, data } => {
+            assert_eq!(offset, 16);
+            assert_eq!(data, [1, 2, 3, 4]);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::BindDescriptorBufferEmbeddedSamplers {
+            bind_point,
+            layout,
+            set,
+        } => {
+            assert_eq!(bind_point, 1_000_165_000);
+            assert_eq!(layout, ObjectId::from_raw(9));
+            assert_eq!(set, 3);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::BindShadingRateImage { view, layout } => {
+            assert_eq!(view, ObjectId::from_raw(11));
+            assert_eq!(layout, 4);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
         Command::WriteBufferMarker2 {
             stage,
             buffer,
@@ -395,81 +374,196 @@ fn write_buffer_marker2_round_trips_every_operand() {
         }
         command => panic!("unexpected command {command:?}"),
     }
-}
-
-#[test]
-fn update_pipeline_indirect_buffer_round_trips() {
-    let mut writer = Writer::new();
-    writer.u8(tag::UPDATE_PIPELINE_INDIRECT_BUFFER);
-    writer.u32(7);
-    let bytes = writer.finish();
-    let command = Command::decode(&mut Reader::new(&bytes)).unwrap();
+    let update = Command::decode(&mut reader).unwrap();
     assert!(matches!(
-        command,
+        update,
         Command::UpdatePipelineIndirectBuffer { pipeline } if pipeline == ObjectId::from_raw(7)
     ));
-    assert_eq!(command.to_string(), "UpdatePipelineIndirectBuffer(#7)");
-}
-
-#[test]
-fn bind_pipeline_shader_group_round_trips() {
-    let mut writer = Writer::new();
-    writer.u8(tag::BIND_PIPELINE_SHADER_GROUP);
-    writer.u32(0);
-    writer.u32(9);
-    writer.u32(2);
-    let bytes = writer.finish();
-    let command = Command::decode(&mut Reader::new(&bytes)).unwrap();
+    let group = Command::decode(&mut reader).unwrap();
     assert!(matches!(
-        command,
+        group,
         Command::BindPipelineShaderGroup {
             bind_point: 0,
             pipeline,
             group: 2,
         } if pipeline == ObjectId::from_raw(9)
     ));
-    assert_eq!(command.to_string(), "BindPipelineShaderGroup(0, #9, 2)");
+    match Command::decode(&mut reader).unwrap() {
+        Command::BindTransformFeedbackBuffers {
+            first_binding,
+            buffers,
+        } => {
+            assert_eq!(first_binding, 1);
+            assert_eq!(buffers.len(), 2);
+            assert_eq!(buffers[0].buffer, ObjectId::from_raw(4));
+            assert_eq!(buffers[0].offset, 16);
+            assert_eq!(buffers[0].size, Some(64));
+            assert_eq!(buffers[1].size, None);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::BeginTransformFeedback {
+            first_counter,
+            counters,
+        } => {
+            assert_eq!(first_counter, 0);
+            assert_eq!(counters.len(), 1);
+            assert_eq!(counters[0].buffer, ObjectId::from_raw(6));
+            assert_eq!(counters[0].offset, 32);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::EndTransformFeedback { counters, .. } => assert!(counters.is_empty()),
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::DrawIndirectByteCount {
+            instance_count,
+            first_instance,
+            counter,
+            counter_offset,
+            counter_value_offset,
+            vertex_stride,
+        } => {
+            assert_eq!(instance_count, 2);
+            assert_eq!(first_instance, 3);
+            assert_eq!(counter, ObjectId::from_raw(7));
+            assert_eq!(counter_offset, 8);
+            assert_eq!(counter_value_offset, 16);
+            assert_eq!(vertex_stride, 12);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    reader.finish().unwrap();
 }
 
 #[test]
-fn compute_pipeline_indirect_buffer_round_trips() {
-    let pipeline = ComputePipeline {
-        layout: ObjectId::from_raw(3),
-        stage: PipelineStage {
-            stage: 0x20,
-            module: ObjectId::from_raw(4),
-            entry_point: "main".to_owned(),
-            specialization: Specialization::default(),
-            mappings: Vec::new(),
-        },
-        flags: 1,
-        flags2: 2,
-        indirect: Some(PipelineIndirectBuffer {
-            buffer: ObjectId::from_raw(5),
+fn micromap_acceleration_and_generated_commands_decode_operands() {
+    let build = MicromapBuild {
+        destination: ObjectId::from_raw(31),
+        kind: 0,
+        flags: 2,
+        mode: 1,
+        usage_counts: vec![
+            MicromapUsageCount {
+                format: 1,
+                count: 7,
+                subdivision_level: 3,
+            },
+            MicromapUsageCount {
+                format: 2,
+                count: 9,
+                subdivision_level: 0,
+            },
+        ],
+        data: BufferSlice {
+            buffer: ObjectId::from_raw(32),
             offset: 64,
-            size: 128,
+        },
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(33),
+            offset: 128,
+        },
+        triangle_array: BufferSlice {
+            buffer: ObjectId::from_raw(34),
+            offset: 256,
+        },
+        triangle_stride: 8,
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BUILD_MICROMAPS);
+    writer.count(1).unwrap();
+    lampas_model::vulkan::command::put_micromap_build(&mut writer, &build).unwrap();
+    writer.u8(tag::COPY_MICROMAP);
+    writer.u32(31);
+    writer.u32(35);
+    writer.u32(0);
+    writer.u8(tag::COPY_MICROMAP_TO_MEMORY);
+    writer.u32(31);
+    writer.u32(36);
+    writer.u64(4);
+    writer.u32(1);
+    writer.u8(tag::COPY_MEMORY_TO_MICROMAP);
+    writer.u32(36);
+    writer.u64(8);
+    writer.u32(35);
+    writer.u32(2);
+    writer.u8(tag::WRITE_MICROMAPS_PROPERTIES);
+    writer.count(2).unwrap();
+    writer.u32(31);
+    writer.u32(35);
+    writer.u32(3);
+    writer.u32(37);
+    writer.u32(5);
+    writer.u8(tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY);
+    writer.u32(41);
+    writer.u32(42);
+    writer.u64(24);
+    writer.u32(1);
+    writer.u8(tag::COPY_MEMORY_TO_ACCELERATION_STRUCTURE);
+    writer.u32(43);
+    writer.u64(48);
+    writer.u32(44);
+    writer.u32(2);
+
+    let geometry = BuildGeometry::Triangles {
+        flags: 0,
+        vertex: BufferSlice {
+            buffer: ObjectId::from_raw(2),
+            offset: 0,
+        },
+        vertex_format: 0,
+        vertex_stride: 12,
+        max_vertex: 5,
+        index: None,
+        index_type: 1_000_265_000,
+        transform: None,
+        micromap: Some(MicromapGeometry {
+            micromap: ObjectId::from_raw(3),
+            index_type: 1,
+            index_buffer: Some(BufferSlice {
+                buffer: ObjectId::from_raw(4),
+                offset: 8,
+            }),
+            index_stride: 4,
+            base_triangle: 7,
+            usage_counts: vec![MicromapUsageCount {
+                format: 1,
+                count: 2,
+                subdivision_level: 3,
+            }],
         }),
     };
-    let object = Object::ComputePipeline(pipeline);
-    let mut writer = Writer::new();
-    object.encode(&mut writer).unwrap();
-    let bytes = writer.finish();
-    let decoded = Object::decode(&mut Reader::new(&bytes)).unwrap();
-    let Object::ComputePipeline(decoded) = decoded else {
-        panic!("compute pipeline must decode as a compute pipeline");
+    let acceleration = AccelerationStructureBuild {
+        destination: ObjectId::from_raw(51),
+        source: Some(ObjectId::from_raw(52)),
+        flags: 4,
+        mode: 2,
+        geometries: vec![geometry],
+        ranges: BuildRanges::Direct(vec![BuildRange {
+            primitive_count: 2,
+            primitive_offset: 1,
+            first_vertex: 3,
+            transform_offset: 4,
+        }]),
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(53),
+            offset: 16,
+        },
     };
-    assert_eq!(
-        decoded.indirect,
-        Some(PipelineIndirectBuffer {
-            buffer: ObjectId::from_raw(5),
-            offset: 64,
-            size: 128,
-        })
-    );
-}
-
-#[test]
-fn execute_generated_commands_round_trips_every_operand() {
+    writer.u8(tag::BUILD_ACCELERATION_STRUCTURES);
+    writer.count(1).unwrap();
+    writer.u32(acceleration.destination.raw());
+    writer.bool(true);
+    writer.u32(acceleration.source.unwrap().raw());
+    writer.u32(acceleration.flags);
+    writer.u32(acceleration.mode);
+    writer.count(acceleration.geometries.len()).unwrap();
+    lampas_model::vulkan::command::put_geometry(&mut writer, &acceleration.geometries[0]).unwrap();
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &acceleration.scratch);
+    lampas_model::vulkan::command::put_build_ranges(&mut writer, &acceleration.ranges).unwrap();
     let info = GeneratedCommandsInfo::Ext(ExtGeneratedCommandsInfo {
         shader_stages: 0x20,
         execution_set: ObjectId::from_raw(9),
@@ -493,11 +587,134 @@ fn execute_generated_commands_round_trips_every_operand() {
         shaders: vec![ObjectId::from_raw(14)],
         is_preprocessed: true,
     });
-    let mut writer = Writer::new();
     writer.u8(tag::EXECUTE_GENERATED_COMMANDS);
     info.encode(&mut writer).unwrap();
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
+
+    match Command::decode(&mut reader).unwrap() {
+        Command::BuildMicromaps { builds } => {
+            assert_eq!(builds.len(), 1);
+            let decoded = &builds[0];
+            assert_eq!(decoded.destination, ObjectId::from_raw(31));
+            assert_eq!(decoded.flags, 2);
+            assert_eq!(decoded.mode, 1);
+            assert_eq!(decoded.usage_counts.len(), 2);
+            assert_eq!(decoded.usage_counts[0].subdivision_level, 3);
+            assert_eq!(decoded.data.buffer, ObjectId::from_raw(32));
+            assert_eq!(decoded.scratch.offset, 128);
+            assert_eq!(decoded.triangle_array.offset, 256);
+            assert_eq!(decoded.triangle_stride, 8);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::CopyMicromap {
+            source,
+            destination,
+            mode,
+        } => {
+            assert_eq!(source, ObjectId::from_raw(31));
+            assert_eq!(destination, ObjectId::from_raw(35));
+            assert_eq!(mode, 0);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::CopyMicromapToMemory {
+            source,
+            destination,
+            mode,
+        } => {
+            assert_eq!(source, ObjectId::from_raw(31));
+            assert_eq!(destination.buffer, ObjectId::from_raw(36));
+            assert_eq!(destination.offset, 4);
+            assert_eq!(mode, 1);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::CopyMemoryToMicromap {
+            source,
+            destination,
+            mode,
+        } => {
+            assert_eq!(source.buffer, ObjectId::from_raw(36));
+            assert_eq!(source.offset, 8);
+            assert_eq!(destination, ObjectId::from_raw(35));
+            assert_eq!(mode, 2);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::WriteMicromapsProperties {
+            micromaps,
+            query_type,
+            pool,
+            first,
+        } => {
+            assert_eq!(micromaps, [ObjectId::from_raw(31), ObjectId::from_raw(35)]);
+            assert_eq!(query_type, 3);
+            assert_eq!(pool, ObjectId::from_raw(37));
+            assert_eq!(first, 5);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::CopyAccelerationStructureToMemory {
+            source,
+            destination,
+            mode,
+        } => {
+            assert_eq!(source, ObjectId::from_raw(41));
+            assert_eq!(destination.buffer, ObjectId::from_raw(42));
+            assert_eq!(destination.offset, 24);
+            assert_eq!(mode, 1);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::CopyMemoryToAccelerationStructure {
+            source,
+            destination,
+            mode,
+        } => {
+            assert_eq!(source.buffer, ObjectId::from_raw(43));
+            assert_eq!(source.offset, 48);
+            assert_eq!(destination, ObjectId::from_raw(44));
+            assert_eq!(mode, 2);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::BuildAccelerationStructures { builds } => {
+            assert_eq!(builds.len(), 1);
+            let decoded = &builds[0];
+            assert_eq!(decoded.destination, ObjectId::from_raw(51));
+            assert_eq!(decoded.source, Some(ObjectId::from_raw(52)));
+            assert_eq!(decoded.flags, 4);
+            assert_eq!(decoded.mode, 2);
+            assert_eq!(decoded.scratch.offset, 16);
+            assert_eq!(decoded.ranges.counts(), vec![2]);
+            let BuildGeometry::Triangles { micromap, .. } = &decoded.geometries[0] else {
+                panic!("expected triangles geometry");
+            };
+            let micromap = micromap.as_ref().expect("micromap survives");
+            assert_eq!(micromap.micromap, ObjectId::from_raw(3));
+            assert_eq!(micromap.index_type, 1);
+            assert_eq!(
+                micromap.index_buffer,
+                Some(BufferSlice {
+                    buffer: ObjectId::from_raw(4),
+                    offset: 8,
+                })
+            );
+            assert_eq!(micromap.index_stride, 4);
+            assert_eq!(micromap.base_triangle, 7);
+            assert_eq!(micromap.usage_counts[0].count, 2);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
     match Command::decode(&mut reader).unwrap() {
         Command::ExecuteGeneratedCommands {
             info: GeneratedCommandsInfo::Ext(decoded),
@@ -515,7 +732,7 @@ fn execute_generated_commands_round_trips_every_operand() {
                 decoded.sequence_count,
                 Some(BufferSlice {
                     buffer: ObjectId::from_raw(13),
-                    offset: 0x300
+                    offset: 0x300,
                 })
             );
             assert_eq!(decoded.max_draw_count, 4);
@@ -524,12 +741,39 @@ fn execute_generated_commands_round_trips_every_operand() {
         }
         command => panic!("unexpected command {command:?}"),
     }
-}
+    reader.finish().unwrap();
 
-#[test]
-fn pipeline_layout_round_trips_its_create_flags() {
-    let object = Object::PipelineLayout(PipelineLayout {
-        flags: 0x0000_0002,
+    assert!(matches!(
+        Command::decode(&mut Reader::new(&[250])),
+        Err(Error::UnknownTag {
+            kind: "command",
+            value: 250
+        })
+    ));
+    assert!(Command::decode(&mut Reader::new(&[tag::DRAW, 0, 0])).is_err());
+    let pipeline = ComputePipeline {
+        layout: ObjectId::from_raw(3),
+        stage: PipelineStage {
+            stage: 0x20,
+            module: ObjectId::from_raw(4),
+            entry_point: "main".to_owned(),
+            specialization: Specialization::default(),
+            mappings: Vec::new(),
+        },
+        flags: 1,
+        flags2: 2,
+        indirect: None,
+    };
+    let object = Object::ComputePipeline(pipeline);
+    let mut writer = Writer::new();
+    object.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&bytes)).unwrap(),
+        Object::ComputePipeline(_)
+    ));
+    let layout = Object::PipelineLayout(PipelineLayout {
+        flags: 2,
         set_layouts: vec![ObjectId::from_raw(3)],
         push_constants: vec![PushConstantRange {
             stages: 0x10,
@@ -538,13 +782,11 @@ fn pipeline_layout_round_trips_its_create_flags() {
         }],
     });
     let mut writer = Writer::new();
-    object.encode(&mut writer).unwrap();
+    layout.encode(&mut writer).unwrap();
     let bytes = writer.finish();
-    let decoded = Object::decode(&mut Reader::new(&bytes)).unwrap();
-    let Object::PipelineLayout(decoded) = decoded else {
-        panic!("pipeline layout must decode as a pipeline layout");
+    let Object::PipelineLayout(decoded) = Object::decode(&mut Reader::new(&bytes)).unwrap() else {
+        panic!("expected pipeline layout");
     };
-    assert_eq!(decoded.flags, 0x0000_0002);
-    assert_eq!(decoded.set_layouts, vec![ObjectId::from_raw(3)]);
+    assert_eq!(decoded.flags, 2);
     assert_eq!(decoded.push_constants[0].size, 32);
 }

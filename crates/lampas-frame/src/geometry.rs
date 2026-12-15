@@ -1046,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_count_divides_the_counter_after_the_value_offset() {
+    fn byte_count_plan_decodes_draws_and_rejects_invalid_counters() {
         let plan = byte_count(32, 12, 0);
         let list: DrawList = plan.draws(&counter(108)).unwrap();
         assert_eq!(list.draws.len(), 1);
@@ -1074,20 +1074,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(0), Some(1), Some(2)]
         );
-    }
 
-    #[test]
-    fn byte_count_reads_the_counter_at_its_offset() {
         let plan = byte_count(16, 0, 4);
         let mut contents = counter(0);
         let buffer = contents.get_mut(&ObjectId::from_raw(5)).unwrap();
         buffer.resize(8, 0);
         buffer[4..8].copy_from_slice(&32u32.to_le_bytes());
         assert_eq!(plan.draws(&contents).unwrap().draws[0].vertex_count, 2);
-    }
 
-    #[test]
-    fn byte_count_rejects_values_below_the_offset_and_zero_stride() {
         let plan = byte_count(32, 12, 0);
         assert!(matches!(
             plan.draws(&counter(11)),
@@ -1102,10 +1096,6 @@ mod tests {
             byte_count(0, 0, 0).draws(&counter(4)),
             Err(Error::InvalidByteCount { stride: 0, .. })
         ));
-    }
-
-    #[test]
-    fn byte_count_reports_a_counter_outside_the_buffer() {
         let plan = byte_count(32, 0, 8);
         assert!(matches!(
             plan.draws(&counter(32)),

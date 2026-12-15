@@ -1,33 +1,10 @@
 use lampas_shader::{ArrayShape, BindingKind, Disassembly, Error, Reflection, ShaderStage};
+use rspirv::spirv::{Capability, Decoration, ExecutionMode, Op, StorageClass};
 
-const OP_CAPABILITY: u32 = 17;
-const OP_MEMORY_MODEL: u32 = 14;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_EXECUTION_MODE: u32 = 16;
-const OP_EXECUTION_MODE_ID: u32 = 331;
-const OP_NAME: u32 = 5;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_ACCELERATION_STRUCTURE: u32 = 5341;
-const OP_CONSTANT: u32 = 43;
-const OP_VARIABLE: u32 = 59;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const MODE_LOCAL_SIZE: u32 = 17;
-const MODE_LOCAL_SIZE_ID: u32 = 38;
-const DECORATION_OFFSET: u32 = 35;
-const DECORATION_BINDING: u32 = 33;
-const DECORATION_DESCRIPTOR_SET: u32 = 34;
-const DECORATION_NON_WRITABLE: u32 = 24;
-const STORAGE_UNIFORM_CONSTANT: u32 = 0;
-const STORAGE_UNIFORM: u32 = 2;
-const STORAGE_STORAGE_BUFFER: u32 = 12;
-const STORAGE_PUSH_CONSTANT: u32 = 9;
+const HEADER: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 100, 0];
 
-fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
-    let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+fn inst(op: Op, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | op as u32];
     words.extend_from_slice(operands);
     words
 }
@@ -44,81 +21,67 @@ fn pack_name(name: &str) -> Vec<u32> {
         .collect()
 }
 
-fn header() -> Vec<u32> {
-    vec![0x0723_0203, 0x0001_0000, 0, 100, 0]
-}
-
 fn entry_module(model: u32, name: &str, interface: &[u32]) -> Vec<u32> {
-    let mut words = header();
-    words.extend(inst(OP_CAPABILITY, &[1]));
-    words.extend(inst(OP_MEMORY_MODEL, &[0, 1]));
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
     let mut operands = vec![model, 1];
     operands.extend(pack_name(name));
     operands.extend_from_slice(interface);
-    words.extend(inst(OP_ENTRY_POINT, &operands));
+    words.extend(inst(Op::EntryPoint, &operands));
+    words
+}
+
+fn name_instruction(target: u32, name: &str) -> Vec<u32> {
+    let mut operands = vec![target];
+    operands.extend(pack_name(name));
+    inst(Op::Name, &operands)
+}
+
+fn entry_module_without_memory_model() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words
+}
+
+fn entry_module_without_entry_point() -> Vec<u32> {
+    let mut words = entry_module_without_memory_model();
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
     words
 }
 
 #[test]
-fn parse_rejects_empty_words() {
+fn reflection_and_disassembly_reject_malformed_or_incomplete_modules() {
     assert!(matches!(Reflection::parse(&[]), Err(Error::Empty)));
     assert!(matches!(Disassembly::parse(&[]), Err(Error::Empty)));
-}
-
-#[test]
-fn parse_rejects_bad_magic() {
-    let words = [0x0302_2307, 0x0001_0000, 0, 2, 0];
-    assert!(matches!(Reflection::parse(&words), Err(Error::Parse(_))));
-}
-
-#[test]
-fn parse_rejects_truncated_header() {
-    let words = [0x0723_0203, 0x0001_0000, 0];
-    assert!(matches!(Reflection::parse(&words), Err(Error::Parse(_))));
-}
-
-#[test]
-fn parse_rejects_module_without_memory_model() {
-    let mut words = header();
-    words.extend(inst(OP_CAPABILITY, &[1]));
+    let bad_magic = [0x0302_2307, 0x0001_0000, 0, 2, 0];
     assert!(matches!(
-        Reflection::parse(&words),
+        Reflection::parse(&bad_magic),
+        Err(Error::Parse(_))
+    ));
+    assert!(matches!(
+        Disassembly::parse(&bad_magic),
+        Err(Error::Parse(_))
+    ));
+    let truncated = [0x0723_0203, 0x0001_0000, 0];
+    assert!(matches!(
+        Reflection::parse(&truncated),
+        Err(Error::Parse(_))
+    ));
+    assert!(matches!(
+        Reflection::parse(&entry_module_without_memory_model()),
         Err(Error::NoMemoryModel)
     ));
-}
-
-#[test]
-fn parse_rejects_module_without_entry_point() {
-    let mut words = header();
-    words.extend(inst(OP_CAPABILITY, &[1]));
-    words.extend(inst(OP_MEMORY_MODEL, &[0, 1]));
     assert!(matches!(
-        Reflection::parse(&words),
+        Reflection::parse(&entry_module_without_entry_point()),
         Err(Error::NoEntryPoint)
     ));
 }
 
 #[test]
-fn parse_reads_entry_point_name_and_stage() {
-    let mut words = entry_module(5, "main", &[]);
-    words.extend(inst(OP_EXECUTION_MODE, &[1, MODE_LOCAL_SIZE, 8, 4, 2]));
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.entry_points.len(), 1);
-    let entry = &reflection.entry_points[0];
-    assert_eq!(entry.name, "main");
-    assert_eq!(entry.stage, ShaderStage::Compute);
-    assert_eq!(entry.workgroup_size, [8, 4, 2]);
-    assert!(entry.interface.is_empty());
-    assert!(reflection.bindings.is_empty());
-    assert_eq!(reflection.push_constant_bytes, 0);
-    assert_eq!(reflection.bindings_of(0).unwrap().len(), 0);
-    assert!(reflection.bindings_of(1).is_none());
-}
-
-#[test]
-fn parse_maps_every_execution_model_to_its_stage() {
-    let cases = [
-        (0, ShaderStage::Vertex),
+fn reflection_maps_entry_points_stages_interfaces_and_workgroup_sizes() {
+    let stages = [
+        (0_u32, ShaderStage::Vertex),
         (1, ShaderStage::TessellationControl),
         (2, ShaderStage::TessellationEvaluation),
         (3, ShaderStage::Geometry),
@@ -136,165 +99,356 @@ fn parse_maps_every_execution_model_to_its_stage() {
         (5364, ShaderStage::Task),
         (5365, ShaderStage::Mesh),
     ];
-    for (model, stage) in cases {
-        let words = entry_module(model, "main", &[]);
-        let reflection = Reflection::parse(&words).unwrap();
-        assert_eq!(reflection.entry_points.len(), 1, "model {model}");
-        assert_eq!(reflection.entry_points[0].stage, stage, "model {model}");
-        assert_eq!(reflection.entry_points[0].workgroup_size, [0, 0, 0]);
+    for (model, stage) in stages {
+        let reflection = Reflection::parse(&entry_module(model, "main", &[])).unwrap();
+        assert_eq!(reflection.entry_points.len(), 1);
+        let entry = &reflection.entry_points[0];
+        assert_eq!(entry.name, "main");
+        assert_eq!(entry.stage, stage, "model {model}");
+        assert_eq!(entry.workgroup_size, [0, 0, 0]);
+        assert!(entry.interface.is_empty());
+        assert!(reflection.bindings.is_empty());
+        assert_eq!(reflection.push_constant_bytes, 0);
+        assert_eq!(reflection.bindings_of(0).unwrap().len(), 0);
+        assert!(reflection.bindings_of(1).is_none());
     }
-}
 
-#[test]
-fn parse_reads_entry_point_name_with_trailing_text() {
-    let words = entry_module(4, "shade-pixel", &[]);
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.entry_points[0].name, "shade-pixel");
-}
-
-#[test]
-fn parse_reads_local_size_id_through_constants() {
-    let mut words = entry_module(5, "main", &[]);
-    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
-    words.extend(inst(OP_CONSTANT, &[2, 3, 16]));
-    words.extend(inst(OP_CONSTANT, &[2, 4, 1]));
-    words.extend(inst(OP_CONSTANT, &[2, 5, 1]));
+    let mut words = entry_module(5, "main", &[5, 7]);
     words.extend(inst(
-        OP_EXECUTION_MODE_ID,
-        &[1, MODE_LOCAL_SIZE_ID, 3, 4, 5],
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 8, 4, 2],
     ));
     let reflection = Reflection::parse(&words).unwrap();
+    let entry = &reflection.entry_points[0];
+    assert_eq!(entry.workgroup_size, [8, 4, 2]);
+    assert_eq!(entry.interface, vec![5, 7]);
+
+    let mut words = entry_module(4, "shade-pixel", &[]);
+    words.extend(inst(Op::TypeInt, &[2, 32, 0]));
+    words.extend(inst(Op::Constant, &[2, 3, 16]));
+    words.extend(inst(Op::Constant, &[2, 4, 1]));
+    words.extend(inst(Op::Constant, &[2, 5, 1]));
+    words.extend(inst(
+        Op::ExecutionModeId,
+        &[1, ExecutionMode::LocalSizeId as u32, 3, 4, 5],
+    ));
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.entry_points[0].name, "shade-pixel");
+    assert_eq!(reflection.entry_points[0].stage, ShaderStage::Fragment);
     assert_eq!(reflection.entry_points[0].workgroup_size, [16, 1, 1]);
+
+    let mut compute = entry_module(5, "main", &[]);
+    compute.extend(inst(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    let text = Disassembly::parse(&compute).unwrap().text();
+    assert!(text.contains("OpEntryPoint"));
+    assert!(text.contains("GLCompute"));
+    assert!(text.contains("main"));
 }
 
 #[test]
-fn parse_collects_uniform_buffer_binding() {
-    let mut words = entry_module(5, "main", &[5]);
-    let mut name_words = vec![5];
-    name_words.extend(pack_name("ubo"));
-    words.extend(inst(OP_NAME, &name_words));
-    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
-    words.extend(inst(OP_TYPE_STRUCT, &[3, 2]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_UNIFORM, 3]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 2]));
-    words.extend(inst(OP_MEMBER_DECORATE, &[3, 0, DECORATION_OFFSET, 0]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_UNIFORM]));
+fn reflection_collects_buffer_push_constant_and_array_bindings() {
+    let mut words = entry_module(5, "main", &[5, 8, 11, 18, 21]);
+    words.extend(name_instruction(5, "ubo"));
+    words.extend(name_instruction(8, "buffer"));
+    words.extend(inst(Op::TypeInt, &[2, 32, 0]));
+    words.extend(inst(Op::TypeStruct, &[3, 2]));
+    words.extend(inst(Op::TypePointer, &[4, StorageClass::Uniform as u32, 3]));
+    words.extend(inst(Op::Variable, &[4, 5, StorageClass::Uniform as u32]));
+    words.extend(inst(Op::TypeStruct, &[6, 2]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[7, StorageClass::StorageBuffer as u32, 6],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[7, 8, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(Op::TypeStruct, &[9, 2]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[10, StorageClass::StorageBuffer as u32, 9],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[10, 11, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(Op::TypeStruct, &[12, 2, 2]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[13, StorageClass::PushConstant as u32, 12],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[13, 14, StorageClass::PushConstant as u32],
+    ));
+    words.extend(inst(Op::Constant, &[2, 15, 4]));
+    words.extend(inst(Op::TypeArray, &[16, 3, 15]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[17, StorageClass::StorageBuffer as u32, 16],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[17, 18, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(Op::TypeRuntimeArray, &[19, 3]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[20, StorageClass::StorageBuffer as u32, 19],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[20, 21, StorageClass::StorageBuffer as u32],
+    ));
+
+    words.extend(inst(
+        Op::Decorate,
+        &[5, Decoration::DescriptorSet as u32, 0],
+    ));
+    words.extend(inst(Op::Decorate, &[5, Decoration::Binding as u32, 2]));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[3, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[8, Decoration::DescriptorSet as u32, 1],
+    ));
+    words.extend(inst(Op::Decorate, &[8, Decoration::Binding as u32, 0]));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[6, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[11, Decoration::DescriptorSet as u32, 2],
+    ));
+    words.extend(inst(Op::Decorate, &[11, Decoration::Binding as u32, 1]));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[9, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[9, 0, Decoration::NonWritable as u32],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[12, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[12, 1, Decoration::Offset as u32, 16],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[18, Decoration::DescriptorSet as u32, 2],
+    ));
+    words.extend(inst(Op::Decorate, &[18, Decoration::Binding as u32, 0]));
+    words.extend(inst(
+        Op::Decorate,
+        &[21, Decoration::DescriptorSet as u32, 3],
+    ));
+    words.extend(inst(Op::Decorate, &[21, Decoration::Binding as u32, 0]));
+
     let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.entry_points[0].interface, vec![5]);
-    assert_eq!(reflection.bindings.len(), 1);
-    let binding = &reflection.bindings[0];
-    assert_eq!(binding.group, 0);
-    assert_eq!(binding.binding, 2);
-    assert_eq!(binding.variable, 5);
-    assert_eq!(binding.name, "ubo");
-    assert_eq!(binding.buffer_size, Some(4));
-    assert!(binding.kind.buffered());
-    let visible = reflection.bindings_of(0).unwrap();
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].variable, 5);
-}
+    assert_eq!(reflection.push_constant_bytes, 20);
+    assert_eq!(reflection.bindings.len(), 5);
+    let variables: Vec<u32> = reflection
+        .bindings
+        .iter()
+        .map(|binding| binding.variable)
+        .collect();
+    assert_eq!(variables, vec![5, 8, 18, 11, 21]);
+    let visible: Vec<u32> = reflection
+        .bindings_of(0)
+        .unwrap()
+        .iter()
+        .map(|binding| binding.variable)
+        .collect();
+    assert_eq!(visible, variables);
+    assert!(reflection.bindings_of(1).is_none());
 
-#[test]
-fn parse_collects_readonly_storage_buffer_binding() {
-    let mut words = entry_module(5, "main", &[5]);
-    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
-    words.extend(inst(OP_TYPE_STRUCT, &[3, 2]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_STORAGE_BUFFER, 3]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 1]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
-    words.extend(inst(OP_MEMBER_DECORATE, &[3, 0, DECORATION_OFFSET, 0]));
-    words.extend(inst(OP_MEMBER_DECORATE, &[3, 0, 24]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_STORAGE_BUFFER]));
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.bindings.len(), 1);
-    let binding = &reflection.bindings[0];
-    assert_eq!(binding.group, 1);
-    assert_eq!(binding.binding, 0);
-    assert_eq!(binding.kind.name(), "readonly storage buffer");
-    assert_eq!(binding.buffer_size, Some(4));
-}
+    let ubo = &reflection.bindings[0];
+    assert_eq!((ubo.group, ubo.binding), (0, 2));
+    assert_eq!(ubo.name, "ubo");
+    assert_eq!(ubo.kind, BindingKind::UniformBuffer);
+    assert!(ubo.kind.buffered());
+    assert_eq!(ubo.array, ArrayShape::Scalar);
+    assert_eq!(ubo.buffer_size, Some(4));
 
-#[test]
-fn parse_reads_push_constant_bytes_from_struct_layout() {
-    let mut words = entry_module(5, "main", &[]);
-    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
-    words.extend(inst(OP_TYPE_STRUCT, &[3, 2, 2]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_PUSH_CONSTANT, 3]));
-    words.extend(inst(OP_MEMBER_DECORATE, &[3, 0, DECORATION_OFFSET, 0]));
-    words.extend(inst(OP_MEMBER_DECORATE, &[3, 1, DECORATION_OFFSET, 4]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_PUSH_CONSTANT]));
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.push_constant_bytes, 8);
-    assert!(reflection.bindings.is_empty());
-}
+    let mutable = &reflection.bindings[1];
+    assert_eq!((mutable.group, mutable.binding), (1, 0));
+    assert_eq!(mutable.name, "buffer");
+    assert_eq!(
+        mutable.kind,
+        BindingKind::StorageBuffer { read_only: false }
+    );
+    assert!(mutable.kind.buffered());
+    assert_eq!(mutable.buffer_size, Some(4));
 
-#[test]
-fn parse_rejects_push_constant_without_layout() {
-    let mut words = entry_module(5, "main", &[]);
-    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
-    words.extend(inst(25, &[3, 2, 1, 0, 0, 0, 1, 0]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_PUSH_CONSTANT, 3]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_PUSH_CONSTANT]));
+    let fixed = &reflection.bindings[2];
+    assert_eq!(fixed.array, ArrayShape::Fixed(4));
+    assert_eq!(fixed.kind, BindingKind::StorageBuffer { read_only: false });
+    assert_eq!(fixed.buffer_size, Some(4));
+
+    let readonly = &reflection.bindings[3];
+    assert_eq!(
+        readonly.kind,
+        BindingKind::StorageBuffer { read_only: true }
+    );
+    assert_eq!(readonly.buffer_size, Some(4));
+
+    let runtime = &reflection.bindings[4];
+    assert_eq!(runtime.array, ArrayShape::Runtime);
+    assert_eq!(
+        runtime.kind,
+        BindingKind::StorageBuffer { read_only: false }
+    );
+
+    let mut unsupported = entry_module(5, "main", &[]);
+    unsupported.extend(inst(Op::TypeInt, &[2, 32, 0]));
+    unsupported.extend(inst(Op::TypeSampler, &[3]));
+    unsupported.extend(inst(
+        Op::TypePointer,
+        &[4, StorageClass::PushConstant as u32, 3],
+    ));
+    unsupported.extend(inst(
+        Op::Variable,
+        &[4, 5, StorageClass::PushConstant as u32],
+    ));
     assert!(matches!(
-        Reflection::parse(&words),
+        Reflection::parse(&unsupported),
         Err(Error::UnsupportedLayout { type_id: 3 })
     ));
 }
 
 #[test]
-fn parse_collects_acceleration_structure_binding() {
-    let mut words = entry_module(5, "main", &[5]);
-    words.extend(inst(OP_TYPE_ACCELERATION_STRUCTURE, &[2]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_UNIFORM_CONSTANT, 2]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_UNIFORM_CONSTANT]));
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.bindings.len(), 1);
-    assert_eq!(
-        reflection.bindings[0].kind,
-        BindingKind::AccelerationStructure
-    );
-    assert_eq!(reflection.bindings[0].array, ArrayShape::Scalar);
-}
+fn reflection_classifies_resource_bindings_and_comparison_samplers() {
+    let mut words = entry_module(5, "main", &[7, 10, 13, 15, 18, 21]);
+    words.extend(name_instruction(7, "combined"));
+    words.extend(name_instruction(10, "image"));
+    words.extend(name_instruction(13, "sampler"));
+    words.extend(name_instruction(18, "as"));
+    words.extend(name_instruction(15, "plain_sampler"));
+    words.extend(name_instruction(21, "storage"));
 
-#[test]
-fn parse_collects_fixed_descriptor_array_shape_and_readonly_storage_image() {
-    let mut words = entry_module(5, "main", &[5]);
-    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
-    words.extend(inst(OP_TYPE_STRUCT, &[3, 2]));
-    words.extend(inst(OP_CONSTANT, &[2, 6, 8]));
-    words.extend(inst(OP_TYPE_ARRAY, &[7, 3, 6]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_STORAGE_BUFFER, 7]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
-    words.extend(inst(OP_MEMBER_DECORATE, &[3, 0, DECORATION_OFFSET, 0]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_STORAGE_BUFFER]));
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(reflection.bindings.len(), 1);
-    assert_eq!(reflection.bindings[0].array, ArrayShape::Fixed(8));
+    words.extend(inst(Op::TypeFloat, &[3, 32]));
+    words.extend(inst(Op::TypeImage, &[4, 3, 1, 1, 1, 1, 1, 0]));
+    words.extend(inst(Op::TypeSampledImage, &[5, 4]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[6, StorageClass::UniformConstant as u32, 5],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[6, 7, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeImage, &[8, 3, 1, 0, 0, 0, 1, 0]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[9, StorageClass::UniformConstant as u32, 8],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[9, 10, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeSampler, &[11]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[12, StorageClass::UniformConstant as u32, 11],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[12, 13, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[12, 15, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeAccelerationStructureKHR, &[16]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[17, StorageClass::UniformConstant as u32, 16],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[17, 18, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeImage, &[19, 3, 1, 0, 0, 0, 2, 0]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[20, StorageClass::UniformConstant as u32, 19],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[20, 21, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeImage, &[22, 3, 1, 1, 0, 0, 1, 0]));
+    words.extend(inst(Op::TypeSampledImage, &[23, 22]));
+    words.extend(inst(Op::TypeVoid, &[24]));
+    words.extend(inst(Op::TypeFunction, &[25, 24]));
 
-    let mut words = entry_module(5, "main", &[5]);
-    words.extend(inst(25, &[2, 2, 1, 0, 0, 0, 2, 0]));
-    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_UNIFORM_CONSTANT, 2]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
-    words.extend(inst(OP_DECORATE, &[5, DECORATION_NON_WRITABLE]));
-    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_UNIFORM_CONSTANT]));
-    let reflection = Reflection::parse(&words).unwrap();
-    assert_eq!(
-        reflection.bindings[0].kind,
-        BindingKind::StorageImage { read_only: true }
-    );
-}
+    for (variable, binding) in [(7, 0), (10, 1), (13, 2), (18, 3), (15, 4), (21, 5)] {
+        words.extend(inst(
+            Op::Decorate,
+            &[variable, Decoration::DescriptorSet as u32, 0],
+        ));
+        words.extend(inst(
+            Op::Decorate,
+            &[variable, Decoration::Binding as u32, binding],
+        ));
+    }
+    words.extend(inst(Op::Decorate, &[21, Decoration::NonWritable as u32]));
 
-#[test]
-fn disassembly_round_trips_entry_point_text() {
-    let words = entry_module(5, "main", &[]);
-    let disassembly = Disassembly::parse(&words).unwrap();
-    let text = disassembly.text();
-    assert!(text.contains("OpEntryPoint"), "{text}");
-    assert!(text.contains("GLCompute"), "{text}");
-    assert!(text.contains("main"), "{text}");
+    words.extend(inst(Op::Function, &[24, 1, 0, 25]));
+    words.extend(inst(Op::Label, &[26]));
+    words.extend(inst(Op::Load, &[11, 27, 13]));
+    words.extend(inst(Op::Load, &[8, 28, 10]));
+    words.extend(inst(Op::SampledImage, &[23, 29, 28, 27]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.bindings.len(), 6);
+    let expected_kinds = [
+        (
+            BindingKind::SampledImage {
+                depth: true,
+                arrayed: true,
+                multisampled: true,
+                combined: true,
+            },
+            "combined",
+        ),
+        (
+            BindingKind::SampledImage {
+                depth: false,
+                arrayed: false,
+                multisampled: false,
+                combined: false,
+            },
+            "image",
+        ),
+        (BindingKind::Sampler { comparison: true }, "sampler"),
+        (BindingKind::AccelerationStructure, "as"),
+        (BindingKind::Sampler { comparison: false }, "plain_sampler"),
+        (BindingKind::StorageImage { read_only: true }, "storage"),
+    ];
+    for (binding, (kind, name)) in reflection.bindings.iter().zip(expected_kinds) {
+        assert_eq!(binding.kind, kind);
+        assert_eq!(binding.name, name);
+        assert_eq!(binding.array, ArrayShape::Scalar);
+        assert_eq!(binding.buffer_size, None);
+        assert!(!binding.kind.buffered());
+    }
+    let order: Vec<(u32, u32)> = reflection
+        .bindings
+        .iter()
+        .map(|binding| (binding.group, binding.binding))
+        .collect();
+    assert_eq!(order, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5)]);
 }

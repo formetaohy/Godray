@@ -2,10 +2,12 @@ use std::mem::{offset_of, size_of};
 
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_model::Error;
 use lampas_model::vulkan::mapping::{
     RawIndirectIndex, RawMappingSourceData, RawShaderMapping, RawShaderMappingInfo,
     RawShaderRecordIndex, STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
-    STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO,
+    STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO, decode_mappings,
+    encode_mappings,
 };
 use lampas_model::vulkan::{MappingSource, Sampler, ShaderMapping};
 
@@ -174,12 +176,14 @@ fn mappings() -> Vec<ShaderMapping> {
 }
 
 #[test]
-fn shader_mappings_round_trip_every_source() {
+fn shader_mappings_round_trip_every_source_and_reject_unknown_codes() {
     let mappings = mappings();
     let mut writer = Writer::new();
-    lampas_model::vulkan::mapping::encode_mappings(&mut writer, &mappings).unwrap();
+    encode_mappings(&mut writer, &mappings).unwrap();
     let bytes = writer.finish();
-    let decoded = lampas_model::vulkan::mapping::decode_mappings(&mut Reader::new(&bytes)).unwrap();
+    let mut reader = Reader::new(&bytes);
+    let decoded = decode_mappings(&mut reader).unwrap();
+    reader.finish().unwrap();
     assert_eq!(decoded.len(), mappings.len());
     for (decoded, expected) in decoded.iter().zip(&mappings) {
         assert_eq!(decoded.descriptor_set, expected.descriptor_set);
@@ -188,6 +192,26 @@ fn shader_mappings_round_trip_every_source() {
         assert_eq!(decoded.resource_mask, expected.resource_mask);
         assert_eq!(decoded.source.code(), expected.source.code());
     }
+    let mut writer = Writer::new();
+    encode_mappings(&mut writer, &decoded).unwrap();
+    assert_eq!(writer.finish(), bytes);
+
+    let mut writer = Writer::new();
+    writer.u32(1);
+    writer.u32(0);
+    writer.u32(0);
+    writer.u32(1);
+    writer.u32(1);
+    writer.u32(999);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    assert!(matches!(
+        decode_mappings(&mut reader),
+        Err(Error::UnknownTag {
+            kind: "shader mapping source",
+            value: 999
+        })
+    ));
 }
 
 #[test]

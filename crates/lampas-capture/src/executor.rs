@@ -766,15 +766,82 @@ mod tests {
     }
 
     #[test]
-    fn executor_detach_releases_worker_handles_without_joining() {
+    fn encode_gate_orders_sequences_and_empty_completions_do_not_stall() {
+        let gate = lanes();
+        schedule_encode(
+            &gate,
+            EncodeTask {
+                sequence: 1,
+                index: 0,
+                prepared: None,
+            },
+        );
+        assert!(gate.encode.try_pop().is_none());
+        schedule_encode(
+            &gate,
+            EncodeTask {
+                sequence: 0,
+                index: 0,
+                prepared: None,
+            },
+        );
+        assert!(gate.encode.try_pop().is_some());
+        complete_sequence(&gate, 0);
+        assert!(gate.encode.try_pop().is_some());
+        let empty_completion = lanes();
+        complete_sequence(&empty_completion, 1);
+        complete_sequence(&empty_completion, 0);
+        schedule_encode(
+            &empty_completion,
+            EncodeTask {
+                sequence: 2,
+                index: 0,
+                prepared: None,
+            },
+        );
+        assert!(empty_completion.encode.try_pop().is_some());
+    }
+
+    #[test]
+    fn assembly_waits_for_reads_and_preserves_metadata_through_failures_and_inline_execution() {
+        let state = job(Vec::new(), 0);
+        let shared = lanes();
+        shared.jobs.insert(3, Arc::clone(&state));
+        state.assemble(3, &shared);
+        let resolved = finished(&shared, 3).expect("assembly deposits a finished result");
+        assert_eq!(resolved.bytes, 5);
+        assert_eq!(resolved.slots.len(), 1);
+        assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
+        let failed = job(Vec::new(), 0).failure_resolved(9);
+        assert_eq!(failed.bytes, 0);
+        assert_eq!(failed.slots.len(), 1);
+        assert_eq!(failed.warnings, vec!["earlier".to_owned()]);
+        let state = job(vec![None], 1);
+        let shared = lanes();
+        shared.jobs.insert(4, Arc::clone(&state));
+        encode(
+            EncodeTask {
+                sequence: 4,
+                index: 0,
+                prepared: None,
+            },
+            &shared,
+        );
+        let resolved = finished(&shared, 4).expect("missing item still deposits a finished result");
+        assert_eq!(resolved.bytes, 5);
+        let state = job(Vec::new(), 0);
+        state.reads.store(1, Ordering::Release);
+        let shared = lanes();
+        shared.jobs.insert(5, Arc::clone(&state));
+        state.finish(5, &shared);
+        assert!(finished(&shared, 5).is_none());
+        state.finish_read(5, &shared);
+        let resolved = finished(&shared, 5).expect("read completion finishes the job");
+        assert_eq!(resolved.sequence, 5);
         let mut executor = Executor::new();
         executor.detach();
         assert!(executor.prepare_workers.is_empty());
         assert!(executor.encode_workers.is_empty());
-    }
-
-    #[test]
-    fn executor_shutdown_joins_workers_and_is_idempotent() {
         let mut executor = Executor::new();
         let started = std::time::Instant::now();
         executor.shutdown();
@@ -782,102 +849,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(executor.prepare_workers.is_empty());
         assert!(executor.encode_workers.is_empty());
-    }
-
-    #[test]
-    fn assemble_deposits_bytes_and_metadata() {
-        let state = job(Vec::new(), 0);
-        let lanes = lanes();
-        lanes.jobs.insert(3, Arc::clone(&state));
-        state.assemble(3, &lanes);
-        let resolved = finished(&lanes, 3).expect("assembly deposits a finished result");
-        assert_eq!(resolved.bytes, 5);
-        assert_eq!(resolved.slots.len(), 1);
-        assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
-    }
-
-    #[test]
-    fn failure_resolved_zeroes_bytes_but_keeps_slots() {
-        let state = job(Vec::new(), 0);
-        let resolved = state.failure_resolved(9);
-        assert_eq!(resolved.bytes, 0);
-        assert_eq!(resolved.slots.len(), 1);
-        assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
-    }
-
-    #[test]
-    fn encode_missing_item_still_assembles() {
-        let state = job(vec![None], 1);
-        let lanes = lanes();
-        lanes.jobs.insert(4, Arc::clone(&state));
-        encode(
-            EncodeTask {
-                sequence: 4,
-                index: 0,
-                prepared: None,
-            },
-            &lanes,
-        );
-        let resolved = finished(&lanes, 4).expect("missing item still deposits a finished result");
-        assert_eq!(resolved.bytes, 5);
-    }
-
-    #[test]
-    fn assembly_waits_for_every_device_read_to_finish() {
-        let state = job(Vec::new(), 0);
-        state.reads.store(1, Ordering::Release);
-        let lanes = lanes();
-        lanes.jobs.insert(5, Arc::clone(&state));
-        state.finish(5, &lanes);
-        assert!(finished(&lanes, 5).is_none());
-        state.finish_read(5, &lanes);
-        let resolved = finished(&lanes, 5).expect("the read completion finishes the job");
-        assert_eq!(resolved.sequence, 5);
-    }
-
-    #[test]
-    fn encode_tasks_wait_for_the_previous_sequence() {
-        let lanes = lanes();
-        schedule_encode(
-            &lanes,
-            EncodeTask {
-                sequence: 1,
-                index: 0,
-                prepared: None,
-            },
-        );
-        assert!(lanes.encode.try_pop().is_none());
-        schedule_encode(
-            &lanes,
-            EncodeTask {
-                sequence: 0,
-                index: 0,
-                prepared: None,
-            },
-        );
-        assert!(lanes.encode.try_pop().is_some());
-        complete_sequence(&lanes, 0);
-        assert!(lanes.encode.try_pop().is_some());
-    }
-
-    #[test]
-    fn later_completed_empty_sequence_does_not_stall_the_gate() {
-        let lanes = lanes();
-        complete_sequence(&lanes, 1);
-        complete_sequence(&lanes, 0);
-        schedule_encode(
-            &lanes,
-            EncodeTask {
-                sequence: 2,
-                index: 0,
-                prepared: None,
-            },
-        );
-        assert!(lanes.encode.try_pop().is_some());
-    }
-
-    #[test]
-    fn executor_without_workers_finishes_inline() {
         let mut executor = Executor {
             lanes: lanes(),
             prepare_workers: Vec::new(),

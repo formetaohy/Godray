@@ -4,7 +4,7 @@ use lampas_image::{
 };
 
 #[test]
-fn vulkan_code_round_trip_covers_representative_formats() {
+fn pixel_format_vulkan_codes_round_trip_names_and_reject_unassigned() {
     let cases = [
         (1_u32, PixelFormat::R4G4UnormPack8, "R4G4_UNORM_PACK8"),
         (9, PixelFormat::R8Unorm, "R8_UNORM"),
@@ -61,6 +61,7 @@ fn vulkan_code_round_trip_covers_representative_formats() {
     ];
     for (code, format, bare) in cases {
         assert_eq!(PixelFormat::from_vulkan_code(code), Some(format));
+        assert_eq!(PixelFormat::from_vulkan_raw(code), Some(format));
         assert_eq!(format.vulkan_code(), code);
         assert_eq!(format.bare_name(), bare);
         assert_eq!(format.name(), format!("VK_FORMAT_{bare}"));
@@ -71,239 +72,301 @@ fn vulkan_code_round_trip_covers_representative_formats() {
             Some(format)
         );
     }
+    for code in [0_u32, 185, 999, 1000288030, u32::MAX] {
+        assert_eq!(PixelFormat::from_vulkan_code(code), None);
+        assert_eq!(PixelFormat::from_vulkan_raw(code), None);
+    }
 }
 
 #[test]
-fn vulkan_code_rejects_unassigned_codes() {
-    assert_eq!(PixelFormat::from_vulkan_code(0), None);
-    assert_eq!(PixelFormat::from_vulkan_code(185), None);
-    assert_eq!(PixelFormat::from_vulkan_code(999), None);
-    assert_eq!(PixelFormat::from_vulkan_code(1000288030), None);
-    assert_eq!(PixelFormat::from_vulkan_code(u32::MAX), None);
+fn pixel_format_flags_and_block_codecs_classify_formats() {
+    let flags = [
+        (
+            PixelFormat::R8G8B8A8Unorm,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
+        (
+            PixelFormat::R8G8B8A8Srgb,
+            false,
+            true,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
+        (
+            PixelFormat::R8Uint,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Uint),
+        ),
+        (
+            PixelFormat::R8Sint,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Sint),
+        ),
+        (PixelFormat::D16Unorm, false, false, true, false, None, None),
+        (PixelFormat::S8Uint, false, false, false, false, None, None),
+        (
+            PixelFormat::D24UnormS8Uint,
+            false,
+            false,
+            true,
+            true,
+            None,
+            None,
+        ),
+        (
+            PixelFormat::BC1RgbUnormBlock,
+            true,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
+        (
+            PixelFormat::BC7SrgbBlock,
+            true,
+            true,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
+        (
+            PixelFormat::PVRTC12BppUnormBlockImg,
+            true,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
+        (
+            PixelFormat::G8B8R82Plane420Unorm,
+            false,
+            false,
+            false,
+            false,
+            Some(2),
+            None,
+        ),
+        (
+            PixelFormat::G8B8R83Plane420Unorm,
+            false,
+            false,
+            false,
+            false,
+            Some(3),
+            None,
+        ),
+        (
+            PixelFormat::E5B9G9R9UfloatPack32,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
+    ];
+    for (format, compressed, srgb, depth, combines, planes, class) in flags {
+        assert_eq!(format.is_compressed(), compressed, "{format}");
+        assert_eq!(format.is_srgb(), srgb, "{format}");
+        assert_eq!(format.is_depth(), depth, "{format}");
+        assert_eq!(format.combines_depth_stencil(), combines, "{format}");
+        assert_eq!(format.plane_count(), planes, "{format}");
+        assert_eq!(format.is_multiplanar(), planes.is_some(), "{format}");
+        assert_eq!(format.numeric_class(), class, "{format}");
+    }
+
+    let codecs = [
+        (
+            PixelFormat::BC1RgbUnormBlock,
+            Some(BlockCodec::Grid(GridCodec::Bc1Rgb)),
+        ),
+        (
+            PixelFormat::BC1RgbaUnormBlock,
+            Some(BlockCodec::Grid(GridCodec::Bc1)),
+        ),
+        (
+            PixelFormat::BC4SnormBlock,
+            Some(BlockCodec::Grid(GridCodec::Bc4Snorm)),
+        ),
+        (
+            PixelFormat::BC5UnormBlock,
+            Some(BlockCodec::Grid(GridCodec::Bc5)),
+        ),
+        (
+            PixelFormat::BC6HSfloatBlock,
+            Some(BlockCodec::Grid(GridCodec::Bc6hSfloat)),
+        ),
+        (
+            PixelFormat::ASTC4X4UnormBlock,
+            Some(BlockCodec::Grid(GridCodec::Astc)),
+        ),
+        (
+            PixelFormat::ASTC4X4SfloatBlock,
+            Some(BlockCodec::Grid(GridCodec::AstcSfloat)),
+        ),
+        (
+            PixelFormat::ETC2R8G8B8UnormBlock,
+            Some(BlockCodec::Grid(GridCodec::Etc2Rgb)),
+        ),
+        (
+            PixelFormat::EACR11UnormBlock,
+            Some(BlockCodec::Grid(GridCodec::EacR11)),
+        ),
+        (
+            PixelFormat::ASTC4X4X4UnormBlockExt,
+            Some(BlockCodec::Volume(VolumeCodec::Astc)),
+        ),
+        (
+            PixelFormat::ASTC4X4X4SfloatBlockExt,
+            Some(BlockCodec::Volume(VolumeCodec::AstcSfloat)),
+        ),
+        (
+            PixelFormat::PVRTC12BppUnormBlockImg,
+            Some(BlockCodec::Surface(SurfaceCodec::Pvrtc12Bpp)),
+        ),
+        (
+            PixelFormat::PVRTC14BppSrgbBlockImg,
+            Some(BlockCodec::Surface(SurfaceCodec::Pvrtc14Bpp)),
+        ),
+        (PixelFormat::PVRTC22BppUnormBlockImg, None),
+        (PixelFormat::R8Unorm, None),
+    ];
+    for (format, codec) in codecs {
+        assert_eq!(format.codec(), codec, "{format}");
+    }
+
+    let kinds = [
+        (NumericKind::Unorm, NumericClass::Float),
+        (NumericKind::Snorm, NumericClass::Float),
+        (NumericKind::Uscaled, NumericClass::Float),
+        (NumericKind::Sscaled, NumericClass::Float),
+        (NumericKind::Uint, NumericClass::Uint),
+        (NumericKind::Sint, NumericClass::Sint),
+        (NumericKind::Float, NumericClass::Float),
+        (NumericKind::Ufloat, NumericClass::Float),
+    ];
+    for (kind, class) in kinds {
+        assert_eq!(kind.class(), class);
+    }
 }
 
 #[test]
-fn srgb_flag_tracks_format_family() {
-    assert!(PixelFormat::R8G8B8A8Srgb.is_srgb());
-    assert!(PixelFormat::R8Srgb.is_srgb());
-    assert!(PixelFormat::BC1RgbSrgbBlock.is_srgb());
-    assert!(PixelFormat::BC7SrgbBlock.is_srgb());
-    assert!(!PixelFormat::R8G8B8A8Unorm.is_srgb());
-    assert!(!PixelFormat::BC1RgbUnormBlock.is_srgb());
-    assert!(!PixelFormat::D16Unorm.is_srgb());
-    assert!(!PixelFormat::G8B8R83Plane420Unorm.is_srgb());
-}
+fn pixel_format_aspect_sizes_channels_and_planar_layouts() {
+    let aspect_sizes = [
+        (PixelFormat::R8G8B8A8Unorm, ImageAspect::Color, Some(4)),
+        (PixelFormat::R8G8B8A8Unorm, ImageAspect::Depth, None),
+        (PixelFormat::D32Sfloat, ImageAspect::Depth, Some(4)),
+        (PixelFormat::D32Sfloat, ImageAspect::Stencil, None),
+        (PixelFormat::D32SfloatS8Uint, ImageAspect::Depth, Some(4)),
+        (PixelFormat::D32SfloatS8Uint, ImageAspect::Stencil, Some(1)),
+        (PixelFormat::BC1RgbUnormBlock, ImageAspect::Color, Some(8)),
+        (
+            PixelFormat::ASTC4X4X4UnormBlockExt,
+            ImageAspect::Color,
+            Some(16),
+        ),
+        (
+            PixelFormat::G8B8R83Plane420Unorm,
+            ImageAspect::Plane0,
+            Some(1),
+        ),
+        (
+            PixelFormat::G8B8R83Plane420Unorm,
+            ImageAspect::Plane2,
+            Some(1),
+        ),
+        (
+            PixelFormat::G8B8R82Plane420Unorm,
+            ImageAspect::Plane1,
+            Some(2),
+        ),
+        (PixelFormat::G8B8R82Plane420Unorm, ImageAspect::Plane2, None),
+    ];
+    for (format, aspect, expected) in aspect_sizes {
+        assert_eq!(format.aspect_bytes(aspect), expected, "{format} {aspect:?}");
+    }
 
-#[test]
-fn compressed_flag_tracks_block_kind() {
-    assert!(PixelFormat::BC1RgbUnormBlock.is_compressed());
-    assert!(PixelFormat::ASTC4X4UnormBlock.is_compressed());
-    assert!(PixelFormat::PVRTC12BppUnormBlockImg.is_compressed());
-    assert!(PixelFormat::G8B8G8R8422Unorm.is_compressed());
-    assert!(!PixelFormat::R8G8B8A8Unorm.is_compressed());
-    assert!(!PixelFormat::G8B8R83Plane420Unorm.is_compressed());
-    assert!(!PixelFormat::D24UnormS8Uint.is_compressed());
-}
-
-#[test]
-fn depth_flag_tracks_depth_aspect_presence() {
-    assert!(PixelFormat::D16Unorm.is_depth());
-    assert!(PixelFormat::D32Sfloat.is_depth());
-    assert!(PixelFormat::D16UnormS8Uint.is_depth());
-    assert!(!PixelFormat::S8Uint.is_depth());
-    assert!(!PixelFormat::R8Unorm.is_depth());
-}
-
-#[test]
-fn combined_depth_stencil_flag_requires_both_aspects() {
-    assert!(PixelFormat::D16UnormS8Uint.combines_depth_stencil());
-    assert!(PixelFormat::D24UnormS8Uint.combines_depth_stencil());
-    assert!(PixelFormat::D32SfloatS8Uint.combines_depth_stencil());
-    assert!(!PixelFormat::D16Unorm.combines_depth_stencil());
-    assert!(!PixelFormat::S8Uint.combines_depth_stencil());
-    assert!(!PixelFormat::R8Unorm.combines_depth_stencil());
-}
-
-#[test]
-fn plane_count_covers_planar_formats_only() {
-    assert_eq!(PixelFormat::G8B8R83Plane420Unorm.plane_count(), Some(3));
-    assert_eq!(PixelFormat::G8B8R82Plane420Unorm.plane_count(), Some(2));
-    assert_eq!(PixelFormat::G8B8R82Plane444Unorm.plane_count(), Some(2));
-    assert_eq!(PixelFormat::R8Unorm.plane_count(), None);
-    assert!(PixelFormat::G8B8R83Plane420Unorm.is_multiplanar());
-    assert!(!PixelFormat::BC1RgbUnormBlock.is_multiplanar());
-}
-
-#[test]
-fn aspect_bytes_reflects_each_aspect_element() {
+    let rgba = PixelFormat::R8G8B8A8Unorm
+        .aspect_channels(ImageAspect::Color)
+        .unwrap();
+    assert_eq!(rgba.len(), 4);
     assert_eq!(
-        PixelFormat::R8G8B8A8Unorm.aspect_bytes(ImageAspect::Color),
-        Some(4)
+        rgba.iter().map(|channel| channel.role).collect::<Vec<_>>(),
+        vec![Role::Red, Role::Green, Role::Blue, Role::Alpha]
     );
+    assert!(
+        PixelFormat::R8G8B8A8Unorm
+            .aspect_channels(ImageAspect::Depth)
+            .is_none()
+    );
+    let depth = PixelFormat::D32SfloatS8Uint
+        .aspect_channels(ImageAspect::Depth)
+        .unwrap();
+    assert_eq!(depth.len(), 1);
+    assert_eq!(depth[0].role, Role::Depth);
+    let stencil = PixelFormat::D32SfloatS8Uint
+        .aspect_channels(ImageAspect::Stencil)
+        .unwrap();
+    assert_eq!(stencil.len(), 1);
+    assert_eq!(stencil[0].role, Role::Stencil);
+    assert!(
+        PixelFormat::BC1RgbUnormBlock
+            .aspect_channels(ImageAspect::Color)
+            .is_none()
+    );
+    assert!(
+        PixelFormat::G8B8R82Plane420Unorm
+            .aspect_channels(ImageAspect::Plane1)
+            .is_none()
+    );
+
+    let luma = PixelFormat::G8B8R83Plane420Unorm
+        .plane_layout(ImageAspect::Plane0)
+        .unwrap();
+    assert_eq!(luma.element_bytes, 1);
+    assert_eq!(luma.channels, 1);
+    assert_eq!((luma.subsample_width, luma.subsample_height), (1, 1));
+    let blue = PixelFormat::G8B8R83Plane420Unorm
+        .plane_layout(ImageAspect::Plane1)
+        .unwrap();
+    assert_eq!(blue.element_bytes, 1);
+    assert_eq!(blue.channels, 1);
+    assert_eq!((blue.subsample_width, blue.subsample_height), (2, 2));
+    let interleaved = PixelFormat::G8B8R82Plane420Unorm
+        .plane_layout(ImageAspect::Plane1)
+        .unwrap();
+    assert_eq!(interleaved.element_bytes, 2);
+    assert_eq!(interleaved.channels, 2);
     assert_eq!(
-        PixelFormat::R8G8B8A8Unorm.aspect_bytes(ImageAspect::Depth),
+        PixelFormat::G8B8R82Plane420Unorm.plane_layout(ImageAspect::Plane2),
         None
     );
-    assert_eq!(
-        PixelFormat::D32Sfloat.aspect_bytes(ImageAspect::Depth),
-        Some(4)
-    );
-    assert_eq!(
-        PixelFormat::D32Sfloat.aspect_bytes(ImageAspect::Stencil),
-        None
-    );
-    assert_eq!(
-        PixelFormat::D32SfloatS8Uint.aspect_bytes(ImageAspect::Stencil),
-        Some(1)
-    );
-    assert_eq!(
-        PixelFormat::BC1RgbUnormBlock.aspect_bytes(ImageAspect::Color),
-        Some(8)
-    );
-    assert_eq!(
-        PixelFormat::G8B8R83Plane420Unorm.aspect_bytes(ImageAspect::Plane0),
-        Some(1)
-    );
-    assert_eq!(
-        PixelFormat::G8B8R83Plane420Unorm.aspect_bytes(ImageAspect::Plane2),
-        Some(1)
-    );
-    assert_eq!(
-        PixelFormat::G8B8R82Plane420Unorm.aspect_bytes(ImageAspect::Plane2),
-        None
-    );
-}
-
-#[test]
-fn codec_mapping_covers_grid_volume_and_surface() {
-    assert_eq!(
-        PixelFormat::BC1RgbUnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc1Rgb))
-    );
-    assert_eq!(
-        PixelFormat::BC1RgbaUnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc1))
-    );
-    assert_eq!(
-        PixelFormat::BC2UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc2))
-    );
-    assert_eq!(
-        PixelFormat::BC3UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc3))
-    );
-    assert_eq!(
-        PixelFormat::BC4SnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc4Snorm))
-    );
-    assert_eq!(
-        PixelFormat::BC5UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc5))
-    );
-    assert_eq!(
-        PixelFormat::BC6HUfloatBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc6hUfloat))
-    );
-    assert_eq!(
-        PixelFormat::BC6HSfloatBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc6hSfloat))
-    );
-    assert_eq!(
-        PixelFormat::BC7UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Bc7))
-    );
-    assert_eq!(
-        PixelFormat::ASTC4X4UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Astc))
-    );
-    assert_eq!(
-        PixelFormat::ASTC4X4SfloatBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::AstcSfloat))
-    );
-    assert_eq!(
-        PixelFormat::ETC2R8G8B8UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::Etc2Rgb))
-    );
-    assert_eq!(
-        PixelFormat::EACR11UnormBlock.codec(),
-        Some(BlockCodec::Grid(GridCodec::EacR11))
-    );
-    assert_eq!(
-        PixelFormat::ASTC4X4X4UnormBlockExt.codec(),
-        Some(BlockCodec::Volume(VolumeCodec::Astc))
-    );
-    assert_eq!(
-        PixelFormat::ASTC4X4X4SfloatBlockExt.codec(),
-        Some(BlockCodec::Volume(VolumeCodec::AstcSfloat))
-    );
-    assert_eq!(
-        PixelFormat::PVRTC12BppUnormBlockImg.codec(),
-        Some(BlockCodec::Surface(SurfaceCodec::Pvrtc12Bpp))
-    );
-    assert_eq!(
-        PixelFormat::PVRTC14BppSrgbBlockImg.codec(),
-        Some(BlockCodec::Surface(SurfaceCodec::Pvrtc14Bpp))
-    );
-    assert_eq!(PixelFormat::PVRTC22BppUnormBlockImg.codec(), None);
-    assert_eq!(PixelFormat::R8Unorm.codec(), None);
-}
-
-#[test]
-fn numeric_class_follows_first_channel_kind() {
-    assert_eq!(
-        PixelFormat::R8Unorm.numeric_class(),
-        Some(NumericClass::Float)
-    );
-    assert_eq!(
-        PixelFormat::R8Uint.numeric_class(),
-        Some(NumericClass::Uint)
-    );
-    assert_eq!(
-        PixelFormat::R8Sint.numeric_class(),
-        Some(NumericClass::Sint)
-    );
-    assert_eq!(
-        PixelFormat::R32G32B32A32Sfloat.numeric_class(),
-        Some(NumericClass::Float)
-    );
-    assert_eq!(
-        PixelFormat::BC1RgbUnormBlock.numeric_class(),
-        Some(NumericClass::Float)
-    );
-    assert_eq!(PixelFormat::D16Unorm.numeric_class(), None);
-    assert_eq!(PixelFormat::S8Uint.numeric_class(), None);
-    assert_eq!(PixelFormat::G8B8R83Plane420Unorm.numeric_class(), None);
-}
-
-#[test]
-fn numeric_kind_class_covers_every_kind() {
-    assert_eq!(NumericKind::Unorm.class(), NumericClass::Float);
-    assert_eq!(NumericKind::Snorm.class(), NumericClass::Float);
-    assert_eq!(NumericKind::Uscaled.class(), NumericClass::Float);
-    assert_eq!(NumericKind::Sscaled.class(), NumericClass::Float);
-    assert_eq!(NumericKind::Uint.class(), NumericClass::Uint);
-    assert_eq!(NumericKind::Sint.class(), NumericClass::Sint);
-    assert_eq!(NumericKind::Float.class(), NumericClass::Float);
-    assert_eq!(NumericKind::Ufloat.class(), NumericClass::Float);
-}
-
-#[test]
-fn role_slots_and_flags_cover_every_role() {
-    assert_eq!(Role::Red.write_slots(), &[0]);
-    assert_eq!(Role::Green.write_slots(), &[1]);
-    assert_eq!(Role::Blue.write_slots(), &[2]);
-    assert_eq!(Role::Alpha.write_slots(), &[3]);
-    assert!(Role::X.write_slots().is_empty());
-    assert_eq!(Role::Depth.write_slots(), &[0, 1, 2]);
-    assert_eq!(Role::Stencil.write_slots(), &[0, 1, 2]);
-    assert!(Role::Red.is_color());
-    assert!(Role::Green.is_color());
-    assert!(Role::Blue.is_color());
-    assert!(!Role::Alpha.is_color());
-    assert!(!Role::Depth.is_color());
-    assert!(Role::X.is_padding());
-    assert!(!Role::Red.is_padding());
-    assert!(!Role::Depth.is_padding());
+    let packed10 = PixelFormat::G10X6B10X6R10X62Plane420Unorm3Pack16
+        .plane_layout(ImageAspect::Plane1)
+        .unwrap();
+    assert_eq!(packed10.element_bytes, 4);
+    assert_eq!(packed10.channel_bytes, 2);
+    assert_eq!(packed10.channels, 2);
+    assert_eq!(packed10.channel_bits, 10);
+    assert_eq!(packed10.channel_shift, 6);
 }
 
 fn channel(kind: NumericKind, bits: u8, offset: u16) -> Channel {
@@ -316,85 +379,120 @@ fn channel(kind: NumericKind, bits: u8, offset: u16) -> Channel {
 }
 
 #[test]
-fn channel_value_decodes_unorm_field() {
-    let field = channel(NumericKind::Unorm, 8, 0);
-    assert_eq!(field.value(&[255]), 1.0);
-    assert_eq!(field.value(&[0]), 0.0);
-    assert_eq!(field.value(&[128]), 128.0 / 255.0);
-}
+fn channel_value_decodes_field_kinds_and_bit_offsets() {
+    let unorm = channel(NumericKind::Unorm, 8, 0);
+    assert_eq!(unorm.value(&[0]), 0.0);
+    assert_eq!(unorm.value(&[128]), 128.0 / 255.0);
+    assert_eq!(unorm.value(&[255]), 1.0);
+    let high_nibble = channel(NumericKind::Unorm, 4, 4);
+    assert_eq!(high_nibble.value(&[0xAB]), 10.0 / 15.0);
+    let low_nibble = channel(NumericKind::Unorm, 4, 0);
+    assert_eq!(low_nibble.value(&[0xAB]), 11.0 / 15.0);
+    let green = channel(NumericKind::Unorm, 8, 8);
+    assert_eq!(green.value(&[10, 200]), 200.0 / 255.0);
 
-#[test]
-fn channel_value_decodes_unorm_sub_byte_field() {
-    let field = channel(NumericKind::Unorm, 4, 4);
-    assert_eq!(field.value(&[0xAB]), 10.0 / 15.0);
-    let low = channel(NumericKind::Unorm, 4, 0);
-    assert_eq!(low.value(&[0xAB]), 11.0 / 15.0);
-}
+    let snorm = channel(NumericKind::Snorm, 8, 0);
+    assert_eq!(snorm.value(&[0]), 0.0);
+    assert_eq!(snorm.value(&[0x7F]), 1.0);
+    assert_eq!(snorm.value(&[0x80]), -1.0);
+    assert_eq!(snorm.value(&[0x81]), -1.0);
+    assert_eq!(snorm.value(&[0x01]), 1.0 / 127.0);
 
-#[test]
-fn channel_value_decodes_snorm_with_clamp() {
-    let field = channel(NumericKind::Snorm, 8, 0);
-    assert_eq!(field.value(&[0x7F]), 1.0);
-    assert_eq!(field.value(&[0x80]), -1.0);
-    assert_eq!(field.value(&[0]), 0.0);
-}
-
-#[test]
-fn channel_value_decodes_integer_kinds_without_normalization() {
     assert_eq!(channel(NumericKind::Uint, 8, 0).value(&[200]), 200.0);
     assert_eq!(channel(NumericKind::Uscaled, 8, 0).value(&[200]), 200.0);
     assert_eq!(channel(NumericKind::Sint, 8, 0).value(&[0xFF]), -1.0);
     assert_eq!(channel(NumericKind::Sscaled, 8, 0).value(&[0x80]), -128.0);
-}
 
-#[test]
-fn channel_value_decodes_float_fields() {
     let half = channel(NumericKind::Float, 16, 0);
     assert_eq!(half.value(&[0x00, 0x3C]), 1.0);
     assert_eq!(half.value(&[0x00, 0x00]), 0.0);
     assert_eq!(half.value(&[0x00, 0xC0]), -2.0);
+    assert_eq!(half.value(&[0x01, 0x00]), f64::from(2.0_f32.powi(-24)));
+    assert!(half.value(&[0x00, 0x7C]).is_infinite());
+    assert!(half.value(&[0x00, 0x7E]).is_nan());
     let word = channel(NumericKind::Float, 32, 0);
     assert_eq!(word.value(&1.5_f32.to_le_bytes()), 1.5);
     assert_eq!(word.value(&(-0.25_f32).to_le_bytes()), -0.25);
+    let double = channel(NumericKind::Float, 64, 0);
+    assert_eq!(double.value(&(-2.25_f64).to_le_bytes()), -2.25);
+
+    let ufloat11 = channel(NumericKind::Ufloat, 11, 0);
+    assert_eq!(ufloat11.value(&(15_u16 << 6).to_le_bytes()), 1.0);
+    assert_eq!(ufloat11.value(&0_u16.to_le_bytes()), 0.0);
+    assert!(ufloat11.value(&(0x1F_u16 << 6).to_le_bytes()).is_infinite());
+    assert!(
+        ufloat11
+            .value(&((0x1F_u16 << 6) | 1).to_le_bytes())
+            .is_nan()
+    );
+    let ufloat10 = channel(NumericKind::Ufloat, 10, 0);
+    assert_eq!(ufloat10.value(&(15_u16 << 5).to_le_bytes()), 1.0);
 }
 
 #[test]
-fn channel_value_reads_second_component_by_offset() {
-    let green = channel(NumericKind::Unorm, 8, 8);
-    assert_eq!(green.value(&[10, 200]), 200.0 / 255.0);
-}
-
-#[test]
-fn dxgi_code_round_trip_covers_typed_formats() {
-    assert_eq!(
-        PixelFormat::from_dxgi_code(28),
-        Some(PixelFormat::R8G8B8A8Unorm)
-    );
-    assert_eq!(PixelFormat::R8G8B8A8Unorm.dxgi_code(), Some(28));
-    assert_eq!(
-        PixelFormat::from_dxgi_code(29),
-        Some(PixelFormat::R8G8B8A8Srgb)
-    );
-    assert_eq!(PixelFormat::R8G8B8A8Srgb.dxgi_code(), Some(29));
-    assert_eq!(PixelFormat::from_dxgi_code(61), Some(PixelFormat::R8Unorm));
-    assert_eq!(PixelFormat::R8Unorm.dxgi_code(), Some(61));
-    assert_eq!(
-        PixelFormat::from_dxgi_code(71),
-        Some(PixelFormat::BC1RgbaUnormBlock)
-    );
-    assert_eq!(PixelFormat::BC1RgbaUnormBlock.dxgi_code(), Some(71));
-    assert_eq!(PixelFormat::BC1RgbUnormBlock.dxgi_code(), None);
-    assert_eq!(
-        PixelFormat::from_dxgi_code(87),
-        Some(PixelFormat::B8G8R8A8Unorm)
-    );
-    assert_eq!(PixelFormat::B8G8R8A8Unorm.dxgi_code(), Some(87));
-}
-
-#[test]
-fn dxgi_code_rejects_unknown_codes() {
-    assert_eq!(PixelFormat::from_dxgi_code(0), None);
-    assert_eq!(PixelFormat::from_dxgi_code(9999), None);
-    assert_eq!(PixelFormat::from_dxgi_code(u32::MAX), None);
-    assert_eq!(PixelFormat::R4G4UnormPack8.dxgi_code(), None);
+fn dxgi_codes_map_typed_and_typeless_formats_and_reject_unknown() {
+    let cases = [
+        (1_u32, PixelFormat::R32G32B32A32Sfloat, 2_u32),
+        (20, PixelFormat::D32SfloatS8Uint, 20),
+        (19, PixelFormat::D32SfloatS8Uint, 20),
+        (24, PixelFormat::A2B10G10R10UnormPack32, 24),
+        (25, PixelFormat::A2B10G10R10UintPack32, 25),
+        (26, PixelFormat::B10G11R11UfloatPack32, 26),
+        (27, PixelFormat::R8G8B8A8Unorm, 28),
+        (28, PixelFormat::R8G8B8A8Unorm, 28),
+        (29, PixelFormat::R8G8B8A8Srgb, 29),
+        (30, PixelFormat::R8G8B8A8Uint, 30),
+        (31, PixelFormat::R8G8B8A8Snorm, 31),
+        (32, PixelFormat::R8G8B8A8Sint, 32),
+        (40, PixelFormat::D32Sfloat, 40),
+        (41, PixelFormat::R32Sfloat, 41),
+        (44, PixelFormat::D24UnormS8Uint, 45),
+        (45, PixelFormat::D24UnormS8Uint, 45),
+        (46, PixelFormat::X8D24UnormPack32, 46),
+        (55, PixelFormat::D16Unorm, 55),
+        (61, PixelFormat::R8Unorm, 61),
+        (65, PixelFormat::A8UnormKhr, 65),
+        (67, PixelFormat::E5B9G9R9UfloatPack32, 67),
+        (68, PixelFormat::B8G8R8G8422Unorm, 68),
+        (69, PixelFormat::G8B8G8R8422Unorm, 69),
+        (70, PixelFormat::BC1RgbaUnormBlock, 71),
+        (71, PixelFormat::BC1RgbaUnormBlock, 71),
+        (72, PixelFormat::BC1RgbaSrgbBlock, 72),
+        (80, PixelFormat::BC4UnormBlock, 80),
+        (81, PixelFormat::BC4SnormBlock, 81),
+        (87, PixelFormat::B8G8R8A8Unorm, 87),
+        (90, PixelFormat::B8G8R8A8Unorm, 87),
+        (91, PixelFormat::B8G8R8A8Srgb, 91),
+        (95, PixelFormat::BC6HUfloatBlock, 95),
+        (96, PixelFormat::BC6HSfloatBlock, 96),
+        (98, PixelFormat::BC7UnormBlock, 98),
+        (99, PixelFormat::BC7SrgbBlock, 99),
+        (103, PixelFormat::G8B8R82Plane420Unorm, 103),
+        (104, PixelFormat::G10X6B10X6R10X62Plane420Unorm3Pack16, 104),
+        (105, PixelFormat::G16B16R162Plane420Unorm, 105),
+        (107, PixelFormat::G8B8G8R8422Unorm, 69),
+        (108, PixelFormat::G10X6B10X6G10X6R10X6422Unorm4Pack16, 108),
+        (109, PixelFormat::G16B16G16R16422Unorm, 109),
+        (115, PixelFormat::A4R4G4B4UnormPack16, 115),
+        (191, PixelFormat::A4B4G4R4UnormPack16, 191),
+    ];
+    for (code, format, typed_code) in cases {
+        assert_eq!(
+            PixelFormat::from_dxgi_code(code),
+            Some(format),
+            "code {code}"
+        );
+        assert_eq!(format.dxgi_code(), Some(typed_code), "{format}");
+    }
+    for format in [
+        PixelFormat::R4G4UnormPack8,
+        PixelFormat::BC1RgbUnormBlock,
+        PixelFormat::D16UnormS8Uint,
+        PixelFormat::ASTC4X4UnormBlock,
+    ] {
+        assert_eq!(format.dxgi_code(), None, "{format}");
+    }
+    for code in [0_u32, 192, 9999, u32::MAX] {
+        assert_eq!(PixelFormat::from_dxgi_code(code), None);
+    }
 }

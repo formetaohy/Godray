@@ -10,6 +10,7 @@ use thiserror::Error;
 pub mod calls;
 pub mod capture;
 pub mod content;
+mod direct3d;
 pub mod format;
 pub mod report;
 pub mod session;
@@ -27,6 +28,10 @@ pub enum Error {
     Vulkan(#[from] lampas_capture::Error),
     #[error("{0}")]
     Replay(#[from] lampas_replay::Error),
+    #[error("{0}")]
+    Direct3D(#[from] lampas_direct3d::file::Error),
+    #[error("Direct3D 12 captures do not support {command} yet")]
+    Direct3DUnsupported { command: &'static str },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -649,6 +654,9 @@ pub fn run() -> Result<(), Error> {
 }
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
+    if let Some(output) = direct3d::dispatch(&command)? {
+        return Ok(output);
+    }
     let output = match command {
         Command::Capture {
             out,

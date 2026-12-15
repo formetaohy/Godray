@@ -1,7 +1,6 @@
 use lampas_core::{GraphicsApi, ObjectId};
-use lampas_frame::Capture;
-use lampas_frame::Frame;
 use lampas_frame::capture::FrameOp;
+use lampas_frame::{Capture, Frame};
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     Acquire, Buffer, BufferCopy, BufferImageCopy, Command, EventDependency, HostEvent,
@@ -34,7 +33,7 @@ fn sync_event() -> ObjectId {
     id(32)
 }
 
-fn capture() -> Capture {
+fn base_capture() -> Capture {
     let mut capture = Capture::blank(GraphicsApi::Vulkan);
     capture.queues.insert(
         0,
@@ -169,298 +168,38 @@ fn host_write(sequence: u64, frame: u32) -> FrameOp {
     })
 }
 
-#[test]
-fn previous_frame_copy_image_to_buffer_write_conflicts_with_next_frame_cross_queue_fill() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![Command::CopyBufferImage {
-            buffer: buffer(),
-            image: image(),
-            layout: 0,
-            to_image: false,
-            regions: vec![BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: SubresourceLayers {
-                    aspect: 1,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: [0, 0, 0],
-                image_extent: [16, 16, 1],
-            }],
+fn copy_buffer(source: ObjectId, destination: ObjectId) -> Command {
+    Command::CopyBuffer {
+        source,
+        destination,
+        regions: vec![BufferCopy {
+            source_offset: 0,
+            destination_offset: 0,
+            size: 16,
         }],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        2,
-        1,
-        1,
-        2,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    assert!(unordered_resources(&capture, 1).contains(&buffer()));
+    }
 }
 
-#[test]
-fn previous_frame_update_buffer_write_conflicts_with_next_frame_cross_queue_fill() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![Command::UpdateBuffer {
-            buffer: buffer(),
-            offset: 0,
-            data: vec![0; 16],
-        }],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        2,
-        1,
-        1,
-        2,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    assert!(unordered_resources(&capture, 1).contains(&buffer()));
-}
-
-#[test]
-fn previous_frame_clear_image_write_conflicts_with_next_frame_cross_queue_read() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![Command::ClearColorImage {
-            image: image(),
-            layout: 0,
-            value: ClearValue::ZERO,
-            ranges: vec![SubresourceRange {
+fn copy_image_to_buffer(target: ObjectId) -> Command {
+    Command::CopyBufferImage {
+        buffer: target,
+        image: image(),
+        layout: 0,
+        to_image: false,
+        regions: vec![BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: SubresourceLayers {
                 aspect: 1,
-                base_mip_level: 0,
-                level_count: 1,
+                mip_level: 0,
                 base_array_layer: 0,
                 layer_count: 1,
-            }],
-        }],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        2,
-        1,
-        1,
-        2,
-        vec![Command::CopyBufferImage {
-            buffer: buffer(),
-            image: image(),
-            layout: 0,
-            to_image: false,
-            regions: vec![BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: SubresourceLayers {
-                    aspect: 1,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: [0, 0, 0],
-                image_extent: [16, 16, 1],
-            }],
-        }],
-        Vec::new(),
-        Vec::new(),
-    );
-    assert!(unordered_resources(&capture, 1).contains(&image()));
-}
-
-#[test]
-fn previous_frame_writer_before_reader_on_one_queue_still_conflicts_with_next_frame_read() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![
-            fill(buffer()),
-            Command::CopyBuffer {
-                source: buffer(),
-                destination: second_buffer(),
-                regions: vec![BufferCopy {
-                    source_offset: 0,
-                    destination_offset: 0,
-                    size: 16,
-                }],
             },
-        ],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        2,
-        1,
-        1,
-        2,
-        vec![Command::CopyBuffer {
-            source: buffer(),
-            destination: second_buffer(),
-            regions: vec![BufferCopy {
-                source_offset: 0,
-                destination_offset: 0,
-                size: 16,
-            }],
+            image_offset: [0, 0, 0],
+            image_extent: [16, 16, 1],
         }],
-        Vec::new(),
-        Vec::new(),
-    );
-    assert!(unordered_resources(&capture, 1).contains(&buffer()));
-}
-
-#[test]
-fn host_write_after_binary_semaphore_wait_is_ordered() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        1,
-        1,
-        vec![fill(buffer())],
-        Vec::new(),
-        vec![signal(semaphore())],
-    );
-    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
-        sequence: 2,
-        frame_index: 1,
-        kind: HostEventKind::SemaphoreWait {
-            semaphores: vec![(semaphore(), 0)],
-        },
-    }));
-    capture.frame_ops.push(host_write(3, 1));
-    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
-}
-
-#[test]
-fn host_write_after_device_event_wait_is_ordered() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        1,
-        1,
-        vec![
-            fill(buffer()),
-            Command::SetEvent {
-                event: sync_event(),
-                dependency: EventDependency {
-                    dependency_flags: 0,
-                    source_stage: 0,
-                    destination_stage: 0,
-                    memory_barriers: Vec::new(),
-                    buffer_barriers: Vec::new(),
-                    image_barriers: Vec::new(),
-                },
-                sync2: false,
-            },
-        ],
-        Vec::new(),
-        Vec::new(),
-    );
-    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
-        sequence: 2,
-        frame_index: 1,
-        kind: HostEventKind::EventWait {
-            event: sync_event(),
-        },
-    }));
-    capture.frame_ops.push(host_write(3, 1));
-    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
-}
-
-#[test]
-fn host_write_after_queue_idle_covering_previous_frame_is_ordered() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
-        sequence: 2,
-        frame_index: 1,
-        kind: HostEventKind::QueueIdle { queue: 0 },
-    }));
-    capture.frame_ops.push(host_write(3, 1));
-    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
-}
-
-#[test]
-fn sparse_bind_signal_orders_the_cross_queue_write_it_synchronizes() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        1,
-        1,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    capture.frame_ops.push(FrameOp::SparseBind(SparseBind {
-        sequence: 2,
-        queue: 0,
-        frame_index: 1,
-        buffers: Vec::new(),
-        opaque_images: Vec::new(),
-        images: Vec::new(),
-        waits: Vec::new(),
-        signals: vec![signal(semaphore())],
-    }));
-    submit(
-        &mut capture,
-        3,
-        1,
-        1,
-        2,
-        vec![fill(buffer())],
-        vec![signal(semaphore())],
-        Vec::new(),
-    );
-    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
+    }
 }
 
 fn acquire(sequence: u64, frame: u32, semaphore: Option<ObjectId>) -> FrameOp {
@@ -497,7 +236,7 @@ fn sequences(capture: &Capture, frame: u32) -> Vec<u64> {
 }
 
 fn multi_frame_capture() -> Capture {
-    let mut capture = capture();
+    let mut capture = base_capture();
     submit(
         &mut capture,
         1,
@@ -534,265 +273,11 @@ fn multi_frame_capture() -> Capture {
         1,
         3,
         4,
-        vec![Command::CopyBuffer {
-            source: buffer(),
-            destination: second_buffer(),
-            regions: vec![BufferCopy {
-                source_offset: 0,
-                destination_offset: 0,
-                size: 16,
-            }],
-        }],
+        vec![copy_buffer(buffer(), second_buffer())],
         Vec::new(),
         Vec::new(),
     );
     capture
-}
-
-#[test]
-fn sequential_analysis_matches_fresh_analysis_per_frame() {
-    let sequential = multi_frame_capture();
-    let mut sequential_results = Vec::new();
-    for frame in 0..4 {
-        sequential_results.push(Frame::build(&sequential, frame).unwrap().unordered);
-    }
-    for frame in 0..4 {
-        let fresh = multi_frame_capture();
-        assert_eq!(
-            Frame::build(&fresh, frame).unwrap().unordered,
-            sequential_results[frame as usize],
-            "frame {frame}"
-        );
-    }
-    assert_eq!(
-        Frame::build(&sequential, 1).unwrap().unordered,
-        sequential_results[1]
-    );
-    assert!(
-        sequential_results[1]
-            .iter()
-            .any(|span| span.resource == buffer())
-    );
-    assert!(
-        !sequential_results[2]
-            .iter()
-            .any(|span| span.resource == buffer())
-    );
-}
-
-#[test]
-fn middle_reader_between_two_ordered_readers_still_conflicts_with_cross_queue_write() {
-    let mut capture = capture();
-    capture.objects.insert(
-        id(33),
-        Some(0),
-        "second-semaphore".to_owned(),
-        Object::Semaphore(Semaphore {
-            timeline: false,
-            initial_value: 0,
-        }),
-    );
-    let read = || Command::CopyBuffer {
-        source: buffer(),
-        destination: second_buffer(),
-        regions: vec![BufferCopy {
-            source_offset: 0,
-            destination_offset: 0,
-            size: 16,
-        }],
-    };
-    submit(
-        &mut capture,
-        1,
-        1,
-        0,
-        1,
-        vec![read()],
-        Vec::new(),
-        vec![signal(semaphore())],
-    );
-    submit(
-        &mut capture,
-        2,
-        1,
-        0,
-        2,
-        vec![read()],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        3,
-        1,
-        0,
-        3,
-        vec![read()],
-        vec![signal(id(33))],
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        4,
-        0,
-        0,
-        4,
-        vec![fill(buffer())],
-        vec![signal(semaphore())],
-        vec![signal(id(33))],
-    );
-    assert!(unordered_resources(&capture, 0).contains(&buffer()));
-}
-
-#[test]
-fn same_queue_submissions_without_a_barrier_leave_a_write_read_race() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        2,
-        0,
-        0,
-        2,
-        vec![Command::CopyBuffer {
-            source: buffer(),
-            destination: second_buffer(),
-            regions: vec![BufferCopy {
-                source_offset: 0,
-                destination_offset: 0,
-                size: 16,
-            }],
-        }],
-        Vec::new(),
-        Vec::new(),
-    );
-    assert!(unordered_resources(&capture, 0).contains(&buffer()));
-}
-
-#[test]
-fn semaphore_signal_scope_orders_the_queue_work_before_it() {
-    let mut capture = capture();
-    submit(
-        &mut capture,
-        1,
-        0,
-        0,
-        1,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    capture.frame_ops.push(FrameOp::Submit(Submission {
-        sequence: 2,
-        queue: 0,
-        frame_index: 0,
-        descriptor_sequence: 0,
-        kind: SubmissionKind::Submit,
-        command_buffers: Vec::new(),
-        waits: Vec::new(),
-        signals: vec![signal(semaphore())],
-        fence: ObjectId::NONE,
-    }));
-    submit(
-        &mut capture,
-        3,
-        1,
-        0,
-        3,
-        vec![Command::CopyBuffer {
-            source: buffer(),
-            destination: second_buffer(),
-            regions: vec![BufferCopy {
-                source_offset: 0,
-                destination_offset: 0,
-                size: 16,
-            }],
-        }],
-        vec![signal(semaphore())],
-        Vec::new(),
-    );
-    assert!(!unordered_resources(&capture, 0).contains(&buffer()));
-}
-
-#[test]
-fn frame_with_more_submissions_than_the_former_node_cap_stays_proven_on_one_queue() {
-    let mut capture = capture();
-    for sequence in 1..=20_000u64 {
-        let target = id(100_000 + sequence as u32);
-        capture.objects.insert(
-            target,
-            Some(0),
-            format!("buffer-{sequence}"),
-            Object::Buffer(Buffer {
-                size: 16,
-                usage: 0,
-                flags: 0,
-                sharing_mode: 0,
-                queue_families: Vec::new(),
-                external_handle_types: 0,
-                memory: MemoryBinding::default(),
-            }),
-        );
-        submit(
-            &mut capture,
-            sequence,
-            0,
-            0,
-            sequence as u32,
-            vec![fill(target)],
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-    let built = Frame::build(&capture, 0).unwrap();
-    assert!(built.unordered.is_empty());
-    assert!(
-        !built
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("node count"))
-    );
-}
-
-#[test]
-fn frame_ops_for_upgrades_cross_frame_acquire_and_accumulates_sparse_binds() {
-    let mut capture = capture();
-    capture.frame_ops.push(acquire(1, 0, Some(semaphore())));
-    capture.frame_ops.push(sparse_bind(2, 0));
-    submit(
-        &mut capture,
-        3,
-        0,
-        0,
-        1,
-        vec![fill(buffer())],
-        Vec::new(),
-        Vec::new(),
-    );
-    submit(
-        &mut capture,
-        4,
-        0,
-        1,
-        2,
-        vec![fill(buffer())],
-        vec![signal(semaphore())],
-        Vec::new(),
-    );
-    assert_eq!(sequences(&capture, 1), vec![1, 2, 4]);
-    capture.frame_ops.push(sparse_bind(5, 1));
-    assert_eq!(sequences(&capture, 1), vec![1, 2, 4, 5]);
-    capture.frame_ops.push(acquire(6, 1, Some(semaphore())));
-    assert_eq!(sequences(&capture, 1), vec![2, 4, 5, 6]);
 }
 
 fn ownership_barrier(source_queue_family: u32, destination_queue_family: u32) -> Command {
@@ -838,8 +323,325 @@ fn clear_image() -> Command {
 }
 
 #[test]
-fn cross_frame_release_then_acquire_orders_cross_queue_image_writes() {
-    let mut capture = capture();
+fn previous_frame_unsynchronized_writes_conflict_with_next_frame_access() {
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![copy_image_to_buffer(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![Command::UpdateBuffer {
+            buffer: buffer(),
+            offset: 0,
+            data: vec![0; 16],
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![clear_image()],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![copy_image_to_buffer(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 1).contains(&image()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer()), copy_buffer(buffer(), second_buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![copy_buffer(buffer(), second_buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    capture.objects.insert(
+        id(33),
+        Some(0),
+        "second-semaphore".to_owned(),
+        Object::Semaphore(Semaphore {
+            timeline: false,
+            initial_value: 0,
+        }),
+    );
+    let read = || copy_buffer(buffer(), second_buffer());
+    submit(
+        &mut capture,
+        1,
+        1,
+        0,
+        1,
+        vec![read()],
+        Vec::new(),
+        vec![signal(semaphore())],
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        0,
+        2,
+        vec![read()],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        3,
+        1,
+        0,
+        3,
+        vec![read()],
+        vec![signal(id(33))],
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        4,
+        0,
+        0,
+        4,
+        vec![fill(buffer())],
+        vec![signal(semaphore())],
+        vec![signal(id(33))],
+    );
+    assert!(unordered_resources(&capture, 0).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        0,
+        0,
+        2,
+        vec![copy_buffer(buffer(), second_buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 0).contains(&buffer()));
+}
+
+#[test]
+fn frame_frontier_orders_synchronized_waits_signals_and_ownership() {
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        1,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        vec![signal(semaphore())],
+    );
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 2,
+        frame_index: 1,
+        kind: HostEventKind::SemaphoreWait {
+            semaphores: vec![(semaphore(), 0)],
+        },
+    }));
+    capture.frame_ops.push(host_write(3, 1));
+    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        1,
+        1,
+        vec![
+            fill(buffer()),
+            Command::SetEvent {
+                event: sync_event(),
+                dependency: EventDependency {
+                    dependency_flags: 0,
+                    source_stage: 0,
+                    destination_stage: 0,
+                    memory_barriers: Vec::new(),
+                    buffer_barriers: Vec::new(),
+                    image_barriers: Vec::new(),
+                },
+                sync2: false,
+            },
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 2,
+        frame_index: 1,
+        kind: HostEventKind::EventWait {
+            event: sync_event(),
+        },
+    }));
+    capture.frame_ops.push(host_write(3, 1));
+    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 2,
+        frame_index: 1,
+        kind: HostEventKind::QueueIdle { queue: 0 },
+    }));
+    capture.frame_ops.push(host_write(3, 1));
+    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        1,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture.frame_ops.push(FrameOp::SparseBind(SparseBind {
+        sequence: 2,
+        queue: 0,
+        frame_index: 1,
+        buffers: Vec::new(),
+        opaque_images: Vec::new(),
+        images: Vec::new(),
+        waits: Vec::new(),
+        signals: vec![signal(semaphore())],
+    }));
+    submit(
+        &mut capture,
+        3,
+        1,
+        1,
+        2,
+        vec![fill(buffer())],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    assert!(!unordered_resources(&capture, 1).contains(&buffer()));
+
+    let mut capture = base_capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture.frame_ops.push(FrameOp::Submit(Submission {
+        sequence: 2,
+        queue: 0,
+        frame_index: 0,
+        descriptor_sequence: 0,
+        kind: SubmissionKind::Submit,
+        command_buffers: Vec::new(),
+        waits: Vec::new(),
+        signals: vec![signal(semaphore())],
+        fence: ObjectId::NONE,
+    }));
+    submit(
+        &mut capture,
+        3,
+        1,
+        0,
+        3,
+        vec![copy_buffer(buffer(), second_buffer())],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    assert!(!unordered_resources(&capture, 0).contains(&buffer()));
+
+    let mut capture = base_capture();
     submit(
         &mut capture,
         1,
@@ -861,11 +663,8 @@ fn cross_frame_release_then_acquire_orders_cross_queue_image_writes() {
         Vec::new(),
     );
     assert!(!unordered_resources(&capture, 1).contains(&image()));
-}
 
-#[test]
-fn cross_frame_release_without_queue_sync_still_conflicts() {
-    let mut capture = capture();
+    let mut capture = base_capture();
     submit(
         &mut capture,
         1,
@@ -887,4 +686,101 @@ fn cross_frame_release_without_queue_sync_still_conflicts() {
         Vec::new(),
     );
     assert!(unordered_resources(&capture, 1).contains(&image()));
+}
+
+#[test]
+fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission_counts() {
+    let sequential = multi_frame_capture();
+    let mut sequential_results = Vec::new();
+    for frame in 0..4 {
+        sequential_results.push(Frame::build(&sequential, frame).unwrap().unordered);
+    }
+    for frame in 0..4 {
+        let fresh = multi_frame_capture();
+        assert_eq!(
+            Frame::build(&fresh, frame).unwrap().unordered,
+            sequential_results[frame as usize],
+            "frame {frame}"
+        );
+    }
+    assert_eq!(
+        Frame::build(&sequential, 1).unwrap().unordered,
+        sequential_results[1]
+    );
+    assert!(
+        sequential_results[1]
+            .iter()
+            .any(|span| span.resource == buffer())
+    );
+    assert!(
+        !sequential_results[2]
+            .iter()
+            .any(|span| span.resource == buffer())
+    );
+
+    let mut capture = base_capture();
+    capture.frame_ops.push(acquire(1, 0, Some(semaphore())));
+    capture.frame_ops.push(sparse_bind(2, 0));
+    submit(
+        &mut capture,
+        3,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        4,
+        0,
+        1,
+        2,
+        vec![fill(buffer())],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    assert_eq!(sequences(&capture, 1), vec![1, 2, 4]);
+    capture.frame_ops.push(sparse_bind(5, 1));
+    assert_eq!(sequences(&capture, 1), vec![1, 2, 4, 5]);
+    capture.frame_ops.push(acquire(6, 1, Some(semaphore())));
+    assert_eq!(sequences(&capture, 1), vec![2, 4, 5, 6]);
+
+    let mut capture = base_capture();
+    for sequence in 1..=20_000u64 {
+        let target = id(100_000 + sequence as u32);
+        capture.objects.insert(
+            target,
+            Some(0),
+            format!("buffer-{sequence}"),
+            Object::Buffer(Buffer {
+                size: 16,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        submit(
+            &mut capture,
+            sequence,
+            0,
+            0,
+            sequence as u32,
+            vec![fill(target)],
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+    let built = Frame::build(&capture, 0).unwrap();
+    assert!(built.unordered.is_empty());
+    assert!(
+        !built
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("node count"))
+    );
 }

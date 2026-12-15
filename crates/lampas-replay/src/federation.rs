@@ -424,28 +424,16 @@ mod tests {
     }
 
     #[test]
-    fn validated_owner_accepts_attributed_in_range_device() {
+    fn validated_owner_requires_in_range_device_attribution() {
         assert_eq!(validated_owner(structure(), Some(1), 2).unwrap(), 1);
-    }
-
-    #[test]
-    fn validated_owner_rejects_missing_attribution() {
         assert!(matches!(
             validated_owner(structure(), None, 2),
             Err(Error::UnattributedObject(_))
         ));
-    }
-
-    #[test]
-    fn validated_owner_rejects_out_of_range_device() {
         assert!(matches!(
             validated_owner(structure(), Some(2), 2),
             Err(Error::DeviceOutOfRange { .. })
         ));
-    }
-
-    #[test]
-    fn realm_of_reads_the_captured_attribution() {
         let capture = capture_with(Some(0));
         let owner = validated_owner(
             structure(),

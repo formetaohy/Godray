@@ -8,10 +8,10 @@ use lampas_format::spool::{ChunkSpool, SpoolTarget};
 
 const MIB: usize = 1 << 20;
 
-fn scratch() -> PathBuf {
+fn scratch(name: &str) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "lampas-spool-budget-{}-{}",
+        "lampas-spool-budget-{name}-{}-{}",
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
@@ -41,8 +41,8 @@ fn push_spill(spool: &mut ChunkSpool, seed: u64) -> Result<(), Error> {
 }
 
 #[test]
-fn spool_budget_rejects_a_spill_before_writing_a_file() {
-    let directory = scratch();
+fn spool_budget_rejects_before_writing_shares_limit_and_releases_on_drop_and_merge() {
+    let directory = scratch("reject");
     let target = SpoolTarget::beside_limited(&directory.join("capture.lcap"), Some(1024));
     let mut spool = ChunkSpool::new(&target);
     assert!(matches!(
@@ -54,11 +54,8 @@ fn spool_budget_rejects_a_spill_before_writing_a_file() {
     drop(spool);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     std::fs::remove_dir_all(directory).unwrap();
-}
 
-#[test]
-fn spools_on_one_target_share_the_budget() {
-    let directory = scratch();
+    let directory = scratch("shared");
     let target = SpoolTarget::beside_limited(&directory.join("capture.lcap"), Some(5 * MIB as u64));
     let mut first = ChunkSpool::new(&target);
     push_spill(&mut first, 0x52).unwrap();
@@ -71,11 +68,8 @@ fn spools_on_one_target_share_the_budget() {
     drop(first);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     std::fs::remove_dir_all(directory).unwrap();
-}
 
-#[test]
-fn dropping_a_spool_releases_its_budget() {
-    let directory = scratch();
+    let directory = scratch("release");
     let target = SpoolTarget::beside_limited(&directory.join("capture.lcap"), Some(5 * MIB as u64));
     let mut first = ChunkSpool::new(&target);
     push_spill(&mut first, 0x54).unwrap();
@@ -85,11 +79,8 @@ fn dropping_a_spool_releases_its_budget() {
     drop(second);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     std::fs::remove_dir_all(directory).unwrap();
-}
 
-#[test]
-fn merging_moves_the_budget_charge_with_the_parts() {
-    let directory = scratch();
+    let directory = scratch("merge");
     let target = SpoolTarget::beside_limited(&directory.join("capture.lcap"), Some(5 * MIB as u64));
     let mut source = ChunkSpool::new(&target);
     push_spill(&mut source, 0x56).unwrap();

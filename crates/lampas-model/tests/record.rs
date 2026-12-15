@@ -4,514 +4,378 @@ use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_model::record::CommandRun;
 use lampas_model::vulkan::{
-    CaptureInfo, ContentSamples, ContentStage, CustomBorderColorEvent, CustomBorderColorOp,
-    HostDescriptorRange, HostDescriptorWrite, InstanceInfo, PhysicalDeviceInfo, QueryPoolReset,
-    QueueInfo, RecordingBegin, ResourceDescriptor, Sampler, SamplerCustomBorderColor,
-    SubresourceRange,
+    CaptureInfo, CaptureOverhead, ContentSamples, ContentStage, CustomBorderColorEvent,
+    CustomBorderColorOp, DeviceInfo, DeviceQueue, HostDescriptorRange, HostDescriptorWrite,
+    ImageLayout, Indirect2Dispatch, InstanceInfo, LayoutRange, LinearImageMemory, MemoryBinding,
+    PhysicalDeviceInfo, QueryPoolReset, QueueInfo, RecordingBegin, ResourceDescriptor, SbtRegion,
+    SemaphoreExternal, ShaderMapping, SubresourceMemory, SubresourceRange,
 };
 use lampas_model::{Error, Record};
 
 fn round_trip(record: &Record) -> Record {
     let bytes = record.encode().unwrap();
-    Record::decode(record.chunk_id(), &bytes).unwrap()
+    let decoded = Record::decode(record.chunk_id(), &bytes).unwrap();
+    assert_eq!(decoded.chunk_id(), record.chunk_id());
+    assert_eq!(decoded.encode().unwrap(), bytes);
+    decoded
+}
+
+fn request(size: u64) -> HostDescriptorRange {
+    HostDescriptorRange {
+        memory: ObjectId::from_raw(8),
+        offset: 128,
+        size,
+    }
 }
 
 #[test]
-fn frame_begin_round_trip_and_identity() {
-    let record = Record::FrameBegin(17);
-    let decoded = round_trip(&record);
-    assert!(matches!(decoded, Record::FrameBegin(17)));
-    assert_eq!(record.chunk_id(), ids::FRAME_BEGIN);
-    assert_eq!(record.category(), Category::Metadata);
-    assert_eq!(record.encode().unwrap(), 17_u32.to_le_bytes());
-}
-
-#[test]
-fn frame_end_round_trip_and_identity() {
-    let record = Record::FrameEnd(3);
-    let decoded = round_trip(&record);
-    assert!(matches!(decoded, Record::FrameEnd(3)));
-    assert_eq!(record.chunk_id(), ids::FRAME_END);
-}
-
-#[test]
-fn frame_semaphores_round_trip_preserves_state() {
-    let record = Record::FrameSemaphores {
-        frame: 9,
-        signaled: vec![ObjectId::from_raw(11), ObjectId::from_raw(12)],
-    };
-    let decoded = round_trip(&record);
-    let Record::FrameSemaphores { frame, signaled } = decoded else {
-        panic!("frame semaphores decode as frame semaphores");
-    };
-    assert_eq!(frame, 9);
-    assert_eq!(
-        signaled,
-        vec![ObjectId::from_raw(11), ObjectId::from_raw(12)]
-    );
-    assert_eq!(record.chunk_id(), ids::FRAME_SEMAPHORES);
-    assert_eq!(record.category(), Category::Metadata);
-}
-
-#[test]
-fn frame_timeline_round_trip_preserves_counters() {
-    let record = Record::FrameTimeline {
-        frame: 4,
-        values: vec![
-            (ObjectId::from_raw(21), 7),
-            (ObjectId::from_raw(22), 0x1_0000_0001),
-        ],
-    };
-    let decoded = round_trip(&record);
-    let Record::FrameTimeline { frame, values } = decoded else {
-        panic!("frame timeline decodes as frame timeline");
-    };
-    assert_eq!(frame, 4);
-    assert_eq!(
-        values,
-        vec![
-            (ObjectId::from_raw(21), 7),
-            (ObjectId::from_raw(22), 0x1_0000_0001)
-        ]
-    );
-    assert_eq!(record.chunk_id(), ids::FRAME_TIMELINE);
-    assert_eq!(record.category(), Category::Metadata);
-}
-
-#[test]
-fn semaphore_external_round_trip_preserves_lineage() {
-    let exported = lampas_model::vulkan::SemaphoreExternal {
-        exported: ObjectId::from_raw(31),
-        imported: None,
-        handle_kind: 0,
-        handle: 0x1234,
-    };
-    assert!(
-        matches!(round_trip(&Record::SemaphoreExternal(exported)), Record::SemaphoreExternal(value) if value == exported)
-    );
-    assert_eq!(
-        Record::SemaphoreExternal(exported).chunk_id(),
-        ids::SEMAPHORE_EXTERNAL
-    );
-    let imported = lampas_model::vulkan::SemaphoreExternal {
-        exported: ObjectId::from_raw(31),
-        imported: Some(ObjectId::from_raw(32)),
-        handle_kind: 1,
-        handle: 9,
-    };
-    assert!(
-        matches!(round_trip(&Record::SemaphoreExternal(imported)), Record::SemaphoreExternal(value) if value == imported)
-    );
-}
-
-#[test]
-fn object_destroyed_round_trip_preserves_id() {
-    let record = Record::ObjectDestroyed(ObjectId::from_raw(991));
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ObjectDestroyed(id) if id == ObjectId::from_raw(991)
-    ));
-    assert_eq!(record.chunk_id(), ids::OBJECT_DESTROYED);
-    assert_eq!(record.encode().unwrap(), 991_u32.to_le_bytes());
-}
-
-#[test]
-fn object_named_round_trip_preserves_id_and_name() {
-    let record = Record::ObjectNamed {
-        id: ObjectId::from_raw(5),
-        name: "main buffer".to_owned(),
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ObjectNamed { id, ref name }
-            if id == ObjectId::from_raw(5) && name == "main buffer"
-    ));
-    assert_eq!(record.chunk_id(), ids::OBJECT_NAMED);
-}
-
-#[test]
-fn buffer_address_round_trip_preserves_fields() {
-    let record = Record::BufferAddress {
-        buffer: ObjectId::from_raw(9),
-        address: 0x0000_7F00_0000_1000,
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::BufferAddress { buffer, address }
-            if buffer == ObjectId::from_raw(9) && address == 0x0000_7F00_0000_1000
-    ));
-    assert_eq!(record.chunk_id(), ids::BUFFER_ADDRESS);
-}
-
-#[test]
-fn warning_round_trip_preserves_message() {
-    let record = Record::Warning("capture gap detected".to_owned());
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::Warning(ref message) if message == "capture gap detected"
-    ));
-    assert_eq!(record.chunk_id(), ids::WARNING);
-}
-
-#[test]
-fn replay_blocker_round_trip_preserves_reason() {
-    let record = Record::ReplayBlocker("unsupported extension".to_owned());
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ReplayBlocker(ref reason) if reason == "unsupported extension"
-    ));
-    assert_eq!(record.chunk_id(), ids::REPLAY_BLOCKER);
-}
-
-#[test]
-fn command_index_round_trip_preserves_runs() {
-    let record = Record::CommandIndex {
-        runs: vec![
-            CommandRun {
-                recording: 1,
-                offset: 0,
-                commands: 12,
+fn simple_record_variants_round_trip_and_report_identity() {
+    let records = vec![
+        Record::CaptureInfo(CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            api_version: 0x0042_0000,
+            app_name: "sample app".to_owned(),
+            app_version: 7,
+            engine_name: "sample engine".to_owned(),
+            engine_version: 9,
+            started_unix_seconds: 1_700_000_000,
+            process_id: 4242,
+            executable: "/bin/sample".to_owned(),
+        }),
+        Record::Instance(InstanceInfo {
+            api_version: 0x0042_0000,
+            enabled_layers: vec!["VK_LAYER_KHRONOS_validation".to_owned()],
+            enabled_extensions: vec![
+                "VK_KHR_swapchain".to_owned(),
+                "VK_EXT_debug_utils".to_owned(),
+            ],
+        }),
+        Record::PhysicalDevice(PhysicalDeviceInfo {
+            index: 0,
+            name: "Test GPU".to_owned(),
+            vendor_id: 0x10DE,
+            device_id: 0x1234,
+            driver_version: 55,
+            device_type: 2,
+            api_version: 0x0042_0000,
+            driver_name: "test driver".to_owned(),
+            driver_info: "1.0".to_owned(),
+            memory_heaps: Vec::new(),
+            memory_types: Vec::new(),
+            queue_families: Vec::new(),
+            noncoherent_atom: 256,
+            timestamp_period: 1.5,
+            device_uuid: [7_u8; 16],
+            driver_uuid: [9_u8; 16],
+        }),
+        Record::Device(DeviceInfo {
+            physical_device: 1,
+            api_version: 0x0042_0000,
+            flags: 3,
+            enabled_extensions: vec!["VK_KHR_swapchain".to_owned()],
+            enabled_features: Vec::new(),
+            unknown_features: vec![0x10, 0x20],
+            queue_families: vec![DeviceQueue {
+                index: 2,
+                flags: 1,
+                count: 2,
+                priorities: vec![0.5, 1.0],
+            }],
+        }),
+        Record::Queue(QueueInfo {
+            id: 3,
+            device: 1,
+            family: 2,
+            index: 5,
+        }),
+        Record::ObjectMemory {
+            id: ObjectId::from_raw(4),
+            binding: MemoryBinding {
+                memory: Some(ObjectId::from_raw(5)),
+                offset: 256,
+                size: 1024,
             },
-            CommandRun {
-                recording: 2,
-                offset: 4096,
-                commands: 0,
-            },
-        ],
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::CommandIndex { ref runs }
-            if runs.len() == 2
-                && runs[0].recording == 1
-                && runs[0].offset == 0
-                && runs[0].commands == 12
-                && runs[1].recording == 2
-                && runs[1].offset == 4096
-                && runs[1].commands == 0
-    ));
-    assert_eq!(record.chunk_id(), ids::COMMAND_INDEX);
-    assert_eq!(record.category(), Category::Command);
-}
-
-#[test]
-fn command_index_round_trip_of_empty_runs() {
-    let record = Record::CommandIndex { runs: Vec::new() };
-    let decoded = round_trip(&record);
-    assert!(matches!(decoded, Record::CommandIndex { ref runs } if runs.is_empty()));
-}
-
-#[test]
-fn content_header_round_trip_preserves_fields() {
-    let record = Record::ContentHeader {
-        resource: ObjectId::from_raw(23),
-        stage: ContentStage::End,
-        frame: 41,
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ContentHeader { resource, stage, frame }
-            if resource == ObjectId::from_raw(23) && stage == ContentStage::End && frame == 41
-    ));
-    assert_eq!(record.chunk_id(), ids::CONTENT_HEADER);
-}
-
-#[test]
-fn content_summary_single_round_trip_preserves_fields() {
-    let record = Record::ContentSummary {
-        resource: ObjectId::from_raw(4),
-        stage: ContentStage::Start,
-        frame: 9,
-        bytes: 2048,
-        source_samples: 1,
-        samples: ContentSamples::Single,
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ContentSummary {
-            resource,
-            stage,
-            frame,
-            bytes,
-            source_samples,
-            samples
-        } if resource == ObjectId::from_raw(4)
-            && stage == ContentStage::Start
-            && frame == 9
-            && bytes == 2048
-            && source_samples == 1
-            && samples == ContentSamples::Single
-    ));
-    assert_eq!(record.chunk_id(), ids::CONTENT_SUMMARY);
-}
-
-#[test]
-fn content_summary_sampled_round_trip_preserves_fields() {
-    let record = Record::ContentSummary {
-        resource: ObjectId::from_raw(6),
-        stage: ContentStage::End,
-        frame: 2,
-        bytes: 8192,
-        source_samples: 4,
-        samples: ContentSamples::Sampled { samples: 2 },
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ContentSummary { samples, .. }
-            if samples == ContentSamples::Sampled { samples: 2 }
-    ));
-}
-
-#[test]
-fn shader_group_handles_round_trip_preserves_payload() {
-    let record = Record::ShaderGroupHandles {
-        pipeline: ObjectId::from_raw(31),
-        first: 2,
-        groups: 3,
-        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::ShaderGroupHandles { pipeline, first, groups, ref data }
-            if pipeline == ObjectId::from_raw(31)
-                && first == 2
-                && groups == 3
-                && data == &vec![0xDE, 0xAD, 0xBE, 0xEF]
-    ));
-    assert_eq!(record.chunk_id(), ids::SHADER_GROUP_HANDLES);
-}
-
-#[test]
-fn query_pool_reset_round_trip_preserves_fields() {
-    let record = Record::QueryPoolReset(QueryPoolReset {
-        sequence: 77,
-        pool: ObjectId::from_raw(12),
-        frame_index: 5,
-        first: 3,
-        count: 8,
-    });
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::QueryPoolReset(reset)
-            if reset.sequence == 77
-                && reset.pool == ObjectId::from_raw(12)
-                && reset.frame_index == 5
-                && reset.first == 3
-                && reset.count == 8
-    ));
-    assert_eq!(record.chunk_id(), ids::QUERY_POOL_RESET);
-}
-
-#[test]
-fn capture_info_round_trip_preserves_fields() {
-    let record = Record::CaptureInfo(CaptureInfo {
-        tool_version: "0.1.0".to_owned(),
-        api_version: 0x0042_0000,
-        app_name: "sample app".to_owned(),
-        app_version: 7,
-        engine_name: "sample engine".to_owned(),
-        engine_version: 9,
-        started_unix_seconds: 1_700_000_000,
-        process_id: 4242,
-        executable: "/bin/sample".to_owned(),
-    });
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::CaptureInfo(ref info)
-            if info.tool_version == "0.1.0"
-                && info.api_version == 0x0042_0000
-                && info.app_name == "sample app"
-                && info.app_version == 7
-                && info.engine_name == "sample engine"
-                && info.engine_version == 9
-                && info.started_unix_seconds == 1_700_000_000
-                && info.process_id == 4242
-                && info.executable == "/bin/sample"
-    ));
-    assert!(!record.encode().unwrap().is_empty());
-    assert_eq!(record.chunk_id(), ids::CAPTURE_INFO);
-}
-
-#[test]
-fn instance_round_trip_preserves_layers_and_extensions() {
-    let record = Record::Instance(InstanceInfo {
-        api_version: 0x0042_0000,
-        enabled_layers: vec!["VK_LAYER_KHRONOS_validation".to_owned()],
-        enabled_extensions: vec![
-            "VK_KHR_swapchain".to_owned(),
-            "VK_EXT_debug_utils".to_owned(),
-        ],
-    });
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::Instance(ref info)
-            if info.api_version == 0x0042_0000
-                && info.enabled_layers == vec!["VK_LAYER_KHRONOS_validation".to_owned()]
-                && info.enabled_extensions.len() == 2
-    ));
-    assert_eq!(record.chunk_id(), ids::INSTANCE);
-}
-
-#[test]
-fn queue_round_trip_preserves_fields() {
-    let record = Record::Queue(QueueInfo {
-        id: 3,
-        device: 1,
-        family: 2,
-        index: 5,
-    });
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::Queue(ref info)
-            if info.id == 3 && info.device == 1 && info.family == 2 && info.index == 5
-    ));
-    assert_eq!(record.chunk_id(), ids::QUEUE);
-}
-
-#[test]
-fn physical_device_round_trip_preserves_fields() {
-    let record = Record::PhysicalDevice(PhysicalDeviceInfo {
-        index: 0,
-        name: "Test GPU".to_owned(),
-        vendor_id: 0x10DE,
-        device_id: 0x1234,
-        driver_version: 55,
-        device_type: 2,
-        api_version: 0x0042_0000,
-        driver_name: "test driver".to_owned(),
-        driver_info: "1.0".to_owned(),
-        memory_heaps: Vec::new(),
-        memory_types: Vec::new(),
-        queue_families: Vec::new(),
-        noncoherent_atom: 256,
-        timestamp_period: 1.5,
-        device_uuid: [7_u8; 16],
-        driver_uuid: [9_u8; 16],
-    });
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::PhysicalDevice(ref info)
-            if info.name == "Test GPU"
-                && info.vendor_id == 0x10DE
-                && info.device_uuid == [7_u8; 16]
-                && info.driver_uuid == [9_u8; 16]
-                && info.timestamp_period == 1.5
-    ));
-}
-
-#[test]
-fn command_buffer_round_trip_preserves_begin() {
-    let record = Record::CommandBuffer {
-        id: ObjectId::from_raw(8),
-        recording: 14,
-        level: 1,
-        begin: RecordingBegin {
-            usage: 2,
-            inheritance: None,
         },
-    };
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::CommandBuffer { id, recording, level, ref begin }
-            if id == ObjectId::from_raw(8)
-                && recording == 14
-                && level == 1
-                && begin.usage == 2
-                && begin.inheritance.is_none()
-    ));
-    assert_eq!(record.chunk_id(), ids::COMMAND_BUFFER);
-    assert_eq!(record.category(), Category::Command);
-}
-
-#[test]
-fn capture_overhead_round_trip_preserves_fields() {
-    let record = Record::CaptureOverhead(lampas_model::vulkan::CaptureOverhead {
-        session_nanos: 100,
-        content_nanos: 200,
-        content_snapshots: 3,
-        readback_bytes: 4096,
-        copied_bytes: 1024,
-        copy_full_bytes: 512,
-        stitch_bytes: 64,
-        record_nanos: 300,
-        record_commands: 40,
-        drain_nanos: 50,
-        gate_nanos: 60,
-        join_nanos: 70,
-        finalize_nanos: 80,
-        watch_scans: 9,
-        watch_fast_pages: 10,
-        watch_slow_pages: 11,
-        watch_fast_bytes: 12,
-        watch_slow_bytes: 13,
-        watch_nanos: 14,
-    });
-    let decoded = round_trip(&record);
-    assert!(matches!(
-        decoded,
-        Record::CaptureOverhead(ref overhead)
-            if overhead.session_nanos == 100
-                && overhead.content_snapshots == 3
-                && overhead.readback_bytes == 4096
-                && overhead.record_commands == 40
-                && overhead.finalize_nanos == 80
-                && overhead.watch_slow_pages == 11
-                && overhead.watch_nanos == 14
-    ));
-    assert_eq!(record.chunk_id(), ids::CAPTURE_OVERHEAD);
-}
-
-#[test]
-fn decode_rejects_unknown_chunk_id() {
-    let error = Record::decode(ChunkId::from_raw(0xFFFF_FFFF), &[0_u8; 4]).unwrap_err();
-    assert!(matches!(error, Error::UnknownChunk(_)));
-}
-
-#[test]
-fn decode_rejects_truncated_payload() {
-    assert!(Record::decode(ids::FRAME_BEGIN, &[1_u8, 2]).is_err());
-    assert!(Record::decode(ids::OBJECT_NAMED, &[1_u8; 4]).is_err());
-}
-
-#[test]
-fn decode_rejects_trailing_bytes() {
-    let mut payload = 7_u32.to_le_bytes().to_vec();
-    payload.push(1);
-    assert!(Record::decode(ids::FRAME_BEGIN, &payload).is_err());
-}
-
-#[test]
-fn simple_records_carry_metadata_category() {
+        Record::ObjectDestroyed(ObjectId::from_raw(991)),
+        Record::ObjectNamed {
+            id: ObjectId::from_raw(5),
+            name: "main buffer".to_owned(),
+        },
+        Record::BufferAddress {
+            buffer: ObjectId::from_raw(9),
+            address: 0x0000_7F00_0000_1000,
+        },
+        Record::ImageLayout(ImageLayout {
+            image: ObjectId::from_raw(3),
+            ranges: vec![LayoutRange {
+                range: SubresourceRange {
+                    aspect: 3,
+                    base_mip_level: 1,
+                    level_count: 2,
+                    base_array_layer: 4,
+                    layer_count: 5,
+                },
+                layout: 5,
+            }],
+        }),
+        Record::LinearImageMemory(LinearImageMemory {
+            image: ObjectId::from_raw(3),
+            subresources: vec![SubresourceMemory {
+                aspect: 1,
+                mip_level: 2,
+                array_layer: 3,
+                offset: 4096,
+                size: 2048,
+                row_pitch: 64,
+                array_pitch: 128,
+                depth_pitch: 256,
+            }],
+        }),
+        Record::ContentHeader {
+            resource: ObjectId::from_raw(23),
+            stage: ContentStage::End,
+            frame: 41,
+        },
+        Record::ContentSummary {
+            resource: ObjectId::from_raw(4),
+            stage: ContentStage::Start,
+            frame: 9,
+            bytes: 2048,
+            source_samples: 1,
+            samples: ContentSamples::Single,
+        },
+        Record::ContentSummary {
+            resource: ObjectId::from_raw(6),
+            stage: ContentStage::End,
+            frame: 2,
+            bytes: 8192,
+            source_samples: 4,
+            samples: ContentSamples::Sampled { samples: 2 },
+        },
+        Record::CommandBuffer {
+            id: ObjectId::from_raw(8),
+            recording: 14,
+            level: 1,
+            begin: RecordingBegin {
+                usage: 2,
+                inheritance: None,
+            },
+        },
+        Record::CommandIndex {
+            runs: vec![
+                CommandRun {
+                    recording: 1,
+                    offset: 0,
+                    commands: 12,
+                },
+                CommandRun {
+                    recording: 2,
+                    offset: 4096,
+                    commands: 0,
+                },
+            ],
+        },
+        Record::CommandIndex { runs: Vec::new() },
+        Record::QueryPoolReset(QueryPoolReset {
+            sequence: 77,
+            pool: ObjectId::from_raw(12),
+            frame_index: 5,
+            first: 3,
+            count: 8,
+        }),
+        Record::FrameBegin(17),
+        Record::FrameEnd(3),
+        Record::FrameSemaphores {
+            frame: 9,
+            signaled: vec![ObjectId::from_raw(11), ObjectId::from_raw(12)],
+        },
+        Record::FrameTimeline {
+            frame: 4,
+            values: vec![
+                (ObjectId::from_raw(21), 7),
+                (ObjectId::from_raw(22), 0x1_0000_0001),
+            ],
+        },
+        Record::SemaphoreExternal(SemaphoreExternal {
+            exported: ObjectId::from_raw(31),
+            imported: None,
+            handle_kind: 1,
+            handle: 0x1234,
+        }),
+        Record::SemaphoreExternal(SemaphoreExternal {
+            exported: ObjectId::from_raw(31),
+            imported: Some(ObjectId::from_raw(32)),
+            handle_kind: 2,
+            handle: 9,
+        }),
+        Record::ShaderGroupHandles {
+            pipeline: ObjectId::from_raw(31),
+            first: 2,
+            groups: 3,
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        },
+        Record::Indirect2Layout {
+            recording: 5,
+            command: 9,
+            dispatch: Indirect2Dispatch {
+                raygen: SbtRegion {
+                    buffer: ObjectId::from_raw(1),
+                    offset: 0,
+                    stride: 32,
+                    size: 128,
+                },
+                miss: SbtRegion {
+                    buffer: ObjectId::from_raw(2),
+                    offset: 8,
+                    stride: 32,
+                    size: 128,
+                },
+                hit: SbtRegion {
+                    buffer: ObjectId::from_raw(3),
+                    offset: 16,
+                    stride: 32,
+                    size: 128,
+                },
+                callable: SbtRegion {
+                    buffer: ObjectId::from_raw(4),
+                    offset: 24,
+                    stride: 32,
+                    size: 128,
+                },
+                width: 640,
+                height: 480,
+                depth: 1,
+            },
+        },
+        Record::ReplayBlocker("unsupported extension".to_owned()),
+        Record::CaptureOverhead(CaptureOverhead {
+            session_nanos: 100,
+            content_nanos: 200,
+            content_snapshots: 3,
+            readback_bytes: 4096,
+            copied_bytes: 1024,
+            copy_full_bytes: 512,
+            stitch_bytes: 64,
+            record_nanos: 300,
+            record_commands: 40,
+            drain_nanos: 50,
+            gate_nanos: 60,
+            join_nanos: 70,
+            finalize_nanos: 80,
+            watch_scans: 9,
+            watch_fast_pages: 10,
+            watch_slow_pages: 11,
+            watch_fast_bytes: 12,
+            watch_slow_bytes: 13,
+            watch_nanos: 14,
+        }),
+        Record::Warning("capture gap detected".to_owned()),
+    ];
+    for record in &records {
+        let decoded = round_trip(record);
+        assert_eq!(
+            format!("{decoded:?}"),
+            format!("{record:?}"),
+            "record {}",
+            record.chunk_id()
+        );
+    }
     assert_eq!(Record::FrameBegin(0).category(), Category::Metadata);
     assert_eq!(
         Record::Warning(String::new()).category(),
         Category::Metadata
     );
     assert_eq!(
-        Record::ObjectDestroyed(ObjectId::NONE).category(),
-        Category::Metadata
+        Record::CommandIndex { runs: Vec::new() }.category(),
+        Category::Command
     );
+    assert_eq!(Record::FrameBegin(0).chunk_id(), ids::FRAME_BEGIN);
+    assert_eq!(Record::FrameEnd(0).chunk_id(), ids::FRAME_END);
 }
 
 #[test]
-fn host_descriptor_write_round_trips() {
-    let record = Record::HostDescriptor(HostDescriptorWrite {
+fn object_created_record_round_trips_wrapped_objects() {
+    use lampas_model::vulkan::{
+        ComputePipeline, Object, PipelineIndirectBuffer, PipelineLayout, PipelineStage,
+        PushConstantRange, Specialization,
+    };
+
+    let records = vec![
+        Record::ObjectCreated {
+            id: ObjectId::from_raw(10),
+            device: Some(3),
+            name: "compute".to_owned(),
+            object: Box::new(Object::ComputePipeline(ComputePipeline {
+                layout: ObjectId::from_raw(3),
+                stage: PipelineStage {
+                    stage: 0x20,
+                    module: ObjectId::from_raw(4),
+                    entry_point: "main".to_owned(),
+                    specialization: Specialization::default(),
+                    mappings: Vec::<ShaderMapping>::new(),
+                },
+                flags: 1,
+                flags2: 2,
+                indirect: Some(PipelineIndirectBuffer {
+                    buffer: ObjectId::from_raw(5),
+                    offset: 64,
+                    size: 128,
+                }),
+            })),
+        },
+        Record::ObjectCreated {
+            id: ObjectId::from_raw(11),
+            device: None,
+            name: "layout".to_owned(),
+            object: Box::new(Object::PipelineLayout(PipelineLayout {
+                flags: 0x0000_0002,
+                set_layouts: vec![ObjectId::from_raw(3)],
+                push_constants: vec![PushConstantRange {
+                    stages: 0x10,
+                    offset: 4,
+                    size: 32,
+                }],
+            })),
+        },
+    ];
+    for record in &records {
+        let decoded = round_trip(record);
+        assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
+    }
+    let Record::ObjectCreated {
+        object: boxed,
+        device,
+        ..
+    } = round_trip(&records[0])
+    else {
+        panic!("expected object created record");
+    };
+    assert_eq!(device, Some(3));
+    let Object::ComputePipeline(pipeline) = *boxed else {
+        panic!("expected compute pipeline");
+    };
+    assert_eq!(
+        pipeline.indirect,
+        Some(PipelineIndirectBuffer {
+            buffer: ObjectId::from_raw(5),
+            offset: 64,
+            size: 128,
+        })
+    );
+    let Record::ObjectCreated { object: boxed, .. } = round_trip(&records[1]) else {
+        panic!("expected object created record");
+    };
+    let Object::PipelineLayout(layout) = *boxed else {
+        panic!("expected pipeline layout");
+    };
+    assert_eq!(layout.flags, 2);
+    assert_eq!(layout.set_layouts, vec![ObjectId::from_raw(3)]);
+    assert_eq!(layout.push_constants[0].size, 32);
+}
+
+#[test]
+fn host_descriptor_records_round_trip_buffer_and_image_resources() {
+    let buffer = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 9,
         frame_index: 0,
         samplers: Vec::new(),
@@ -522,44 +386,34 @@ fn host_descriptor_write_round_trips() {
             descriptor_type: 7,
             format: 0,
         }],
-        ranges: vec![HostDescriptorRange {
-            memory: ObjectId::from_raw(8),
-            offset: 128,
-            size: 16,
-        }],
+        ranges: vec![request(16)],
     });
-    match round_trip(&record) {
-        Record::HostDescriptor(write) => {
-            assert_eq!(write.sequence, 9);
-            assert_eq!(write.frame_index, 0);
-            assert_eq!(write.resources.len(), 1);
-            match &write.resources[0] {
-                ResourceDescriptor::Buffer {
-                    buffer,
-                    offset,
-                    size,
-                    descriptor_type,
-                    format,
-                } => {
-                    assert_eq!(*buffer, ObjectId::from_raw(7));
-                    assert_eq!(*offset, 16);
-                    assert_eq!(*size, 4096);
-                    assert_eq!(*descriptor_type, 7);
-                    assert_eq!(*format, 0);
-                }
-                resource => panic!("unexpected resource {resource:?}"),
-            }
-            assert_eq!(write.ranges[0].memory, ObjectId::from_raw(8));
-            assert_eq!(write.ranges[0].offset, 128);
-            assert_eq!(write.ranges[0].size, 16);
-        }
-        record => panic!("unexpected record {record:?}"),
-    }
-}
+    let Record::HostDescriptor(write) = round_trip(&buffer) else {
+        panic!("expected host descriptor record");
+    };
+    assert_eq!(write.sequence, 9);
+    assert_eq!(write.frame_index, 0);
+    assert_eq!(write.ranges.len(), 1);
+    assert_eq!(write.ranges[0].memory, ObjectId::from_raw(8));
+    assert_eq!(write.ranges[0].offset, 128);
+    assert_eq!(write.ranges[0].size, 16);
+    let ResourceDescriptor::Buffer {
+        buffer: id,
+        offset,
+        size,
+        descriptor_type,
+        format,
+    } = &write.resources[0]
+    else {
+        panic!("expected buffer descriptor");
+    };
+    assert_eq!(*id, ObjectId::from_raw(7));
+    assert_eq!(*offset, 16);
+    assert_eq!(*size, 4096);
+    assert_eq!(*descriptor_type, 7);
+    assert_eq!(*format, 0);
 
-#[test]
-fn host_descriptor_image_round_trips() {
-    let record = Record::HostDescriptor(HostDescriptorWrite {
+    let image = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 10,
         frame_index: 2,
         samplers: Vec::new(),
@@ -591,50 +445,51 @@ fn host_descriptor_image_round_trips() {
             size: 24,
         }],
     });
-    match round_trip(&record) {
-        Record::HostDescriptor(write) => match &write.resources[0] {
-            ResourceDescriptor::Image {
-                image,
-                descriptor_type,
-                flags,
-                view_type,
-                format,
-                components,
-                subresource,
-                usage,
-                min_lod,
-                slice,
-                ycbcr_conversion,
-                astc_decode,
-                sample_weight,
-                layout,
-            } => {
-                assert_eq!(write.sequence, 10);
-                assert_eq!(write.frame_index, 2);
-                assert_eq!(*image, ObjectId::from_raw(11));
-                assert_eq!(*descriptor_type, 2);
-                assert_eq!(*flags, 1);
-                assert_eq!(*view_type, 0);
-                assert_eq!(*format, 37);
-                assert_eq!(*components, [0, 1, 2, 3]);
-                assert_eq!(subresource.aspect, 1);
-                assert_eq!(subresource.level_count, 1);
-                assert_eq!(*usage, 4);
-                assert_eq!(*min_lod, Some(0.5f32.to_bits()));
-                assert_eq!(*slice, Some((1, 2)));
-                assert_eq!(*ycbcr_conversion, Some(ObjectId::from_raw(13)));
-                assert_eq!(*astc_decode, Some(37));
-                assert_eq!(*sample_weight, Some((1, 2, 3, 4, 5)));
-                assert_eq!(*layout, 1);
-            }
-            resource => panic!("unexpected resource {resource:?}"),
-        },
-        record => panic!("unexpected record {record:?}"),
-    }
+    let Record::HostDescriptor(write) = round_trip(&image) else {
+        panic!("expected host descriptor record");
+    };
+    let ResourceDescriptor::Image {
+        image,
+        descriptor_type,
+        flags,
+        view_type,
+        format,
+        components,
+        subresource,
+        usage,
+        min_lod,
+        slice,
+        ycbcr_conversion,
+        astc_decode,
+        sample_weight,
+        layout,
+    } = &write.resources[0]
+    else {
+        panic!("expected image descriptor");
+    };
+    assert_eq!(write.sequence, 10);
+    assert_eq!(write.frame_index, 2);
+    assert_eq!(*image, ObjectId::from_raw(11));
+    assert_eq!(*descriptor_type, 2);
+    assert_eq!(*flags, 1);
+    assert_eq!(*view_type, 0);
+    assert_eq!(*format, 37);
+    assert_eq!(*components, [0, 1, 2, 3]);
+    assert_eq!(subresource.aspect, 1);
+    assert_eq!(subresource.level_count, 1);
+    assert_eq!(*usage, 4);
+    assert_eq!(*min_lod, Some(0.5f32.to_bits()));
+    assert_eq!(*slice, Some((1, 2)));
+    assert_eq!(*ycbcr_conversion, Some(ObjectId::from_raw(13)));
+    assert_eq!(*astc_decode, Some(37));
+    assert_eq!(*sample_weight, Some((1, 2, 3, 4, 5)));
+    assert_eq!(*layout, 1);
 }
 
 #[test]
-fn host_descriptor_sampler_round_trips() {
+fn host_descriptor_records_round_trip_samplers_and_border_colors() {
+    use lampas_model::vulkan::{Sampler, SamplerCustomBorderColor};
+
     let sampler = Sampler {
         mag_filter: 0,
         min_filter: 1,
@@ -670,30 +525,30 @@ fn host_descriptor_sampler_round_trips() {
             size: 32,
         }],
     });
-    match round_trip(&record) {
-        Record::HostDescriptor(write) => {
-            assert!(write.resources.is_empty());
-            assert_eq!(write.samplers.len(), 1);
-            let decoded = &write.samplers[0];
-            assert_eq!(decoded.border_color, 1_000_287_003);
-            assert_eq!(decoded.custom_border_color_index, Some(5));
-            assert_eq!(decoded.reduction_mode, Some(2));
-            let custom = decoded.custom_border_color.as_ref().expect("custom color");
-            assert_eq!(
-                custom.color,
-                [0x3fc00000, 0xc0100000, 0x40700000, 0x3f000000]
-            );
-            assert_eq!(custom.format, 109);
-            assert_eq!(write.ranges[0].memory, ObjectId::from_raw(14));
-            assert_eq!(write.ranges[0].offset, 256);
-            assert_eq!(write.ranges[0].size, 32);
-        }
-        record => panic!("unexpected record {record:?}"),
-    }
-}
+    let Record::HostDescriptor(write) = round_trip(&record) else {
+        panic!("expected host descriptor record");
+    };
+    assert!(write.resources.is_empty());
+    assert_eq!(write.samplers.len(), 1);
+    let decoded = &write.samplers[0];
+    assert_eq!(decoded.mag_filter, 0);
+    assert_eq!(decoded.min_filter, 1);
+    assert_eq!(decoded.address_w, 2);
+    assert!(decoded.anisotropy_enable);
+    assert_eq!(decoded.anisotropy, 4.0);
+    assert_eq!(decoded.border_color, 1_000_287_003);
+    assert_eq!(decoded.custom_border_color_index, Some(5));
+    assert_eq!(decoded.reduction_mode, Some(2));
+    let custom = decoded.custom_border_color.as_ref().expect("custom color");
+    assert_eq!(
+        custom.color,
+        [0x3fc00000, 0xc0100000, 0x40700000, 0x3f000000]
+    );
+    assert_eq!(custom.format, 109);
+    assert_eq!(write.ranges[0].memory, ObjectId::from_raw(14));
+    assert_eq!(write.ranges[0].offset, 256);
+    assert_eq!(write.ranges[0].size, 32);
 
-#[test]
-fn custom_border_color_events_round_trip_in_order() {
     let register = Record::HostBorderColor(CustomBorderColorEvent {
         sequence: 21,
         frame_index: 4,
@@ -708,37 +563,55 @@ fn custom_border_color_events_round_trip_in_order() {
     });
     assert_eq!(register.chunk_id(), ids::HOST_BORDER_COLOR);
     assert_eq!(register.category(), Category::Metadata);
-    match round_trip(&register) {
-        Record::HostBorderColor(event) => {
-            assert_eq!(event.sequence, 21);
-            assert_eq!(event.frame_index, 4);
-            assert_eq!(event.device, 1);
-            assert_eq!(
-                event.op,
-                CustomBorderColorOp::Register {
-                    index: 7,
-                    color: SamplerCustomBorderColor {
-                        color: [0x3f800000, 0, 0xbf800000, 0x3f000000],
-                        format: 109,
-                    },
-                }
-            );
+    let Record::HostBorderColor(event) = round_trip(&register) else {
+        panic!("expected border color event");
+    };
+    assert_eq!(event.sequence, 21);
+    assert_eq!(event.frame_index, 4);
+    assert_eq!(event.device, 1);
+    assert_eq!(
+        event.op,
+        CustomBorderColorOp::Register {
+            index: 7,
+            color: SamplerCustomBorderColor {
+                color: [0x3f800000, 0, 0xbf800000, 0x3f000000],
+                format: 109,
+            },
         }
-        record => panic!("unexpected record {record:?}"),
-    }
+    );
     let unregister = Record::HostBorderColor(CustomBorderColorEvent {
         sequence: 22,
         frame_index: 4,
         device: 0,
         op: CustomBorderColorOp::Unregister { index: 7 },
     });
-    match round_trip(&unregister) {
-        Record::HostBorderColor(event) => {
-            assert_eq!(event.sequence, 22);
-            assert_eq!(event.frame_index, 4);
-            assert_eq!(event.device, 0);
-            assert_eq!(event.op, CustomBorderColorOp::Unregister { index: 7 });
-        }
-        record => panic!("unexpected record {record:?}"),
-    }
+    let Record::HostBorderColor(event) = round_trip(&unregister) else {
+        panic!("expected border color event");
+    };
+    assert_eq!(event.sequence, 22);
+    assert_eq!(event.op, CustomBorderColorOp::Unregister { index: 7 });
+}
+
+#[test]
+fn record_decode_rejects_unknown_chunk_truncated_payload_and_trailing_bytes() {
+    assert!(matches!(
+        Record::decode(ChunkId::from_raw(0xFFFF_FFFF), &[0_u8; 4]).unwrap_err(),
+        Error::UnknownChunk(_)
+    ));
+    assert!(matches!(
+        Record::decode(ids::FRAME_END, &[1_u8, 2]),
+        Err(Error::Binary(_))
+    ));
+    assert!(Record::decode(ids::OBJECT_NAMED, &[1_u8; 4]).is_err());
+    assert!(Record::decode(ids::SHADER_GROUP_HANDLES, &[1_u8; 4]).is_err());
+    assert!(Record::decode(ids::HOST_DESCRIPTOR, &[0_u8; 3]).is_err());
+    let mut payload = 7_u32.to_le_bytes().to_vec();
+    payload.push(1);
+    assert!(matches!(
+        Record::decode(ids::FRAME_BEGIN, &payload),
+        Err(Error::Binary(_))
+    ));
+    let mut payload = 7_u32.to_le_bytes().to_vec();
+    payload.push(1);
+    assert!(Record::decode(ids::FRAME_END, &payload).is_err());
 }

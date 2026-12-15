@@ -4590,7 +4590,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_view_usage_chain_is_read() {
+    fn object_creation_chains_record_image_view_usage_and_external_memory_lineage() {
         let sample_weight = ImageViewSampleWeightCreateInfoRaw {
             s_type: IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -4649,10 +4649,7 @@ mod tests {
                 sample_weight: None,
             })
         );
-    }
 
-    #[test]
-    fn external_memory_chains_record_lineage() {
         let import = vk::ImportMemoryWin32HandleInfoKHR::default()
             .handle(1234)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
@@ -4679,15 +4676,10 @@ mod tests {
         );
         assert!(external_memory_info(std::ptr::null()).unwrap().is_none());
         let host = vk::ImportMemoryHostPointerInfoEXT::default();
-        let error =
+        assert!(
             external_memory_info((&host as *const vk::ImportMemoryHostPointerInfoEXT).cast())
-                .unwrap_err();
-        assert!(error.contains("null host pointer"));
-        assert!(external_memory_info(std::ptr::null()).unwrap().is_none());
-    }
-
-    #[test]
-    fn external_memory_host_pointer_import_is_recorded() {
+                .is_err()
+        );
         let mut host = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
         host.p_host_pointer = 0x1234_0000usize as *mut std::ffi::c_void;

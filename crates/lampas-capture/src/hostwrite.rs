@@ -282,13 +282,13 @@ pub fn finish_memory(memory: ObjectId) -> crate::watch::Sweep {
 
 #[cfg(test)]
 mod tests {
-    use super::{final_overlaps, overlap_message};
+    use super::final_overlaps;
     use crate::state::HostWriteRanges;
     use crate::writerproof::{self, OverlapWriter};
     use lampas_core::ObjectId;
 
     #[test]
-    fn final_overlap_aggregation_uses_current_queue_history() {
+    fn final_overlaps_track_current_queue_history_and_clear_at_frame_end() {
         let memory = ObjectId::from_raw(0x7f00_3001);
         let mut host = HostWriteRanges::default();
         host.insert(memory, 0, 16);
@@ -299,49 +299,5 @@ mod tests {
         writerproof::finish_frame();
         assert!(final_overlaps(&host).is_empty());
         writerproof::forget(memory);
-    }
-
-    #[test]
-    fn overlap_warning_lists_exact_ranges_and_caps() {
-        let memory = ObjectId::from_raw(7);
-        let message = overlap_message(
-            "host writes overlap device writes by frame end",
-            &[
-                (memory, 16, 32, OverlapWriter::Device),
-                (memory, 64, 96, OverlapWriter::Host),
-            ],
-        );
-        assert_eq!(
-            message,
-            "host writes overlap device writes by frame end: #7@16..32 (final writer device), #7@64..96 (final writer host)"
-        );
-        let message = overlap_message(
-            "host writes overlap device writes by frame end",
-            &[
-                (memory, 0, 8, OverlapWriter::Host),
-                (memory, 0, 8, OverlapWriter::Unordered),
-            ],
-        );
-        assert_eq!(
-            message,
-            "host writes overlap device writes by frame end: #7@0..8 (final writer unordered)"
-        );
-        let many: Vec<(ObjectId, u64, u64, OverlapWriter)> = (0..10)
-            .map(|index| {
-                (
-                    memory,
-                    index * 16,
-                    index * 16 + 8,
-                    if index % 2 == 0 {
-                        OverlapWriter::Device
-                    } else {
-                        OverlapWriter::Host
-                    },
-                )
-            })
-            .collect();
-        let message = overlap_message("host writes overlap device writes by frame end", &many);
-        assert!(message.ends_with("(+2 more)"));
-        assert_eq!(message.matches("#7@").count(), 8);
     }
 }

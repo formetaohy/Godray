@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_names_map_without_reuse() {
+    fn physical_device_assignment_matches_exact_names_and_reuses_devices_explicitly() {
         let available = [
             choice("A", vk::PhysicalDeviceType::DISCRETE_GPU),
             choice("B", vk::PhysicalDeviceType::INTEGRATED_GPU),
@@ -715,10 +715,7 @@ mod tests {
             assign_physical_devices(&[Some("B"), Some("A")], &available, &mut warnings).unwrap();
         assert_eq!(assigned, vec![1, 0]);
         assert!(warnings.is_empty());
-    }
 
-    #[test]
-    fn fewer_host_devices_reuse_one_gpu_explicitly() {
         let available = [choice("A", vk::PhysicalDeviceType::DISCRETE_GPU)];
         let mut warnings = Vec::new();
         let assigned =
@@ -730,10 +727,7 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("B is not available"))
         );
-    }
 
-    #[test]
-    fn two_captured_devices_naming_the_same_gpu_reuse_it_explicitly() {
         let available = [
             choice("A", vk::PhysicalDeviceType::DISCRETE_GPU),
             choice("B", vk::PhysicalDeviceType::INTEGRATED_GPU),
@@ -748,10 +742,7 @@ mod tests {
                 .iter()
                 .all(|warning| !warning.contains("is not available"))
         );
-    }
 
-    #[test]
-    fn unnamed_capture_prefers_the_strongest_unused_device() {
         let available = [
             choice("Integrated", vk::PhysicalDeviceType::INTEGRATED_GPU),
             choice("Discrete", vk::PhysicalDeviceType::DISCRETE_GPU),

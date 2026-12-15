@@ -119,49 +119,35 @@ mod tests {
         descriptor_heap_capture_replay: u32,
     }
 
-    fn descriptor_heap_block() -> DescriptorHeapFeatures {
-        DescriptorHeapFeatures {
-            s_type: DESCRIPTOR_HEAP,
-            p_next: std::ptr::null(),
-            descriptor_heap: 1,
-            descriptor_heap_capture_replay: 0,
-        }
+    #[repr(C)]
+    struct Vulkan14Features {
+        s_type: i32,
+        p_next: *const c_void,
+        values: [u32; 21],
+    }
+
+    #[repr(C)]
+    struct UnknownFeatures {
+        s_type: i32,
+        p_next: *const c_void,
+    }
+
+    #[repr(C)]
+    struct LoaderFeatures {
+        s_type: i32,
+        p_next: *const c_void,
+    }
+
+    fn header(s_type: i32, p_next: *const c_void) -> LoaderFeatures {
+        LoaderFeatures { s_type, p_next }
     }
 
     #[test]
-    fn descriptor_heap_features_are_recognized() {
+    fn feature_chain_captures_known_structs_while_skipping_loaders_and_reporting_unknown() {
         assert_eq!(
             feature_size(DESCRIPTOR_HEAP),
             Some(("PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT", 8))
         );
-        let block = descriptor_heap_block();
-        let header = unsafe { &*std::ptr::from_ref(&block).cast::<Header>() };
-        assert_eq!(read_values(header, 8), [1, 0]);
-    }
-
-    #[test]
-    fn device_chain_captures_descriptor_heap_features() {
-        let block = descriptor_heap_block();
-        let info = vk::DeviceCreateInfo {
-            p_next: std::ptr::from_ref(&block).cast(),
-            ..Default::default()
-        };
-        let chain = FeatureChain::read(&info);
-        assert!(chain.unknown.is_empty());
-        let captured = chain
-            .blocks
-            .iter()
-            .find(|block| block.structure_type == DESCRIPTOR_HEAP as u32)
-            .expect("descriptor heap features");
-        assert_eq!(
-            captured.name,
-            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT"
-        );
-        assert_eq!(captured.values, [1, 0]);
-    }
-
-    #[test]
-    fn recent_extension_features_are_recognized() {
         assert_eq!(
             feature_size(DEPTH_CLAMP),
             Some(("PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT", 4))
@@ -181,33 +167,10 @@ mod tests {
                 4
             ))
         );
-    }
-
-    #[test]
-    fn vulkan_1_4_features_capture_every_bool_without_struct_padding() {
-        #[repr(C)]
-        struct Vulkan14Features {
-            s_type: i32,
-            p_next: *const c_void,
-            values: [u32; 21],
-        }
-        let mut block = Vulkan14Features {
-            s_type: VULKAN_1_4,
-            p_next: std::ptr::null(),
-            values: [0; 21],
-        };
-        block.values[20] = 1;
-        let (name, bytes) = feature_size(VULKAN_1_4).expect("Vulkan 1.4 features");
-        assert_eq!(name, "PHYSICAL_DEVICE_VULKAN_1_4_FEATURES");
-        assert_eq!(bytes, 84);
-        let header = unsafe { &*std::ptr::from_ref(&block).cast::<Header>() };
-        let values = read_values(header, bytes);
-        assert_eq!(values.len(), 21);
-        assert_eq!(values[20], 1);
-    }
-
-    #[test]
-    fn feature_table_rows_are_aligned_and_distinct() {
+        assert_eq!(
+            feature_size(VULKAN_1_4),
+            Some(("PHYSICAL_DEVICE_VULKAN_1_4_FEATURES", 84))
+        );
         let mut types: Vec<i32> = FEATURE_STRUCTS.iter().map(|row| row.0).collect();
         types.sort_unstable();
         types.dedup();
@@ -217,5 +180,69 @@ mod tests {
             assert!(name.starts_with("PHYSICAL_DEVICE_"), "{name}");
             assert!(bytes % 4 == 0 && *bytes > 0, "{name}");
         }
+
+        let unknown = UnknownFeatures {
+            s_type: 999_999,
+            p_next: std::ptr::null(),
+        };
+        let loader = header(48, std::ptr::from_ref(&unknown).cast());
+        let mut vk14 = Vulkan14Features {
+            s_type: VULKAN_1_4,
+            p_next: std::ptr::from_ref(&loader).cast(),
+            values: [0; 21],
+        };
+        vk14.values[20] = 1;
+        let descriptor_heap = DescriptorHeapFeatures {
+            s_type: DESCRIPTOR_HEAP,
+            p_next: std::ptr::from_ref(&vk14).cast(),
+            descriptor_heap: 1,
+            descriptor_heap_capture_replay: 0,
+        };
+        let core = vk::PhysicalDeviceFeatures {
+            robust_buffer_access: vk::TRUE,
+            ..Default::default()
+        };
+        let info = vk::DeviceCreateInfo {
+            p_next: std::ptr::from_ref(&descriptor_heap).cast(),
+            p_enabled_features: &core,
+            ..Default::default()
+        };
+        let chain = FeatureChain::read(&info);
+        assert_eq!(chain.unknown, vec![999_999]);
+        assert!(
+            crate::state::tables()
+                .warnings_since(0)
+                .iter()
+                .any(|message| message.contains("999999"))
+        );
+        let core_block = &chain.blocks[0];
+        assert_eq!(
+            core_block.structure_type,
+            vk::StructureType::PHYSICAL_DEVICE_FEATURES_2.as_raw() as u32
+        );
+        assert_eq!(core_block.values, read_core_values(&core));
+        let captured = chain
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == DESCRIPTOR_HEAP as u32)
+            .expect("descriptor heap features");
+        assert_eq!(
+            captured.name,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT"
+        );
+        assert_eq!(captured.values, [1, 0]);
+        let captured = chain
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == VULKAN_1_4 as u32)
+            .expect("vulkan 1.4 features");
+        assert_eq!(captured.values.len(), 21);
+        assert_eq!(captured.values[20], 1);
+        assert!(
+            !chain
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == 48 || block.structure_type == 999_999)
+        );
     }
 }

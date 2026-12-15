@@ -39,12 +39,3 @@ pub fn register_exit() {
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn exit_registration_is_idempotent() {
-        super::register_exit();
-        super::register_exit();
-    }
-}

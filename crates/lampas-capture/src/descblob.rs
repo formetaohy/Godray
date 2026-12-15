@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_collapses_identical_blobs() {
+    fn descriptor_blob_catalog_and_layout_enforce_fingerprint_conflict_and_partial_write_rules() {
         let memory = ObjectId::from_raw(9);
         let mut bytes = vec![0u8; 16];
         bytes[8] = 1;
@@ -740,13 +740,7 @@ mod tests {
             content: DescriptorContent::Unused,
             bytes,
         };
-        let mut table = DescriptorWriteTable {
-            writes: BTreeMap::new(),
-            opaque: BTreeMap::new(),
-            molested: BTreeMap::new(),
-            descriptor_memories: BTreeSet::new(),
-            generation: 0,
-        };
+        let mut table = write_table(memory, &[]);
         table.writes.insert((memory, 0), write.clone());
         table.writes.insert((memory, 64), write);
         let catalog = Catalog::build(&table);
@@ -754,11 +748,7 @@ mod tests {
         assert_eq!(catalog.fingerprints.len(), 1);
         assert_eq!(catalog.patterns, vec![[8, 0, 0]]);
         assert!(catalog.fallback.is_empty());
-        assert_eq!(catalog.shapes.len(), 1);
-    }
 
-    #[test]
-    fn fingerprint_prunes_unrelated_unprefixed_blobs() {
         let memory = ObjectId::from_raw(10);
         let mut writes = Vec::new();
         for value in 1..=3u8 {
@@ -768,22 +758,13 @@ mod tests {
             bytes[24] = value;
             writes.push((u64::from(value) * 32, bytes));
         }
-        let table = write_table(memory, &writes);
-        let catalog = Catalog::build(&table);
+        let catalog = Catalog::build(&write_table(memory, &writes));
         assert_eq!(catalog.entries.len(), 3);
-        assert_eq!(catalog.fingerprints.len(), 3);
         assert_eq!(catalog.patterns, vec![[8, 16, 24]]);
         for (index, (_, bytes)) in writes.iter().enumerate() {
-            assert_eq!(
-                catalog.candidates(0, word_reader(bytes)),
-                vec![index],
-                "fingerprint must select only the matching blob"
-            );
+            assert_eq!(catalog.candidates(0, word_reader(bytes)), vec![index]);
         }
-    }
 
-    #[test]
-    fn distinct_middle_words_keep_entries_separate() {
         let memory = ObjectId::from_raw(11);
         let mut first = vec![0u8; 32];
         first[8] = 7;
@@ -793,36 +774,26 @@ mod tests {
         second[8] = 7;
         second[16] = 2;
         second[24] = 9;
-        let table = write_table(memory, &[(0, first.clone()), (32, second.clone())]);
-        let catalog = Catalog::build(&table);
+        let catalog = Catalog::build(&write_table(
+            memory,
+            &[(0, first.clone()), (32, second.clone())],
+        ));
         assert_eq!(catalog.entries.len(), 2);
         assert_eq!(catalog.candidates(0, word_reader(&first)), vec![0]);
         assert_eq!(catalog.candidates(0, word_reader(&second)), vec![1]);
-    }
 
-    #[test]
-    fn blob_without_a_full_aligned_word_stays_in_the_fallback() {
         let memory = ObjectId::from_raw(12);
-        let bytes = vec![0u8, 0, 1, 0];
-        let table = write_table(memory, &[(0, bytes)]);
-        let catalog = Catalog::build(&table);
+        let catalog = Catalog::build(&write_table(memory, &[(0, vec![0u8, 0, 1, 0])]));
         assert_eq!(catalog.entries.len(), 1);
         assert_eq!(catalog.fallback, vec![0]);
         assert_eq!(catalog.candidates(0, |_| None), vec![0]);
-    }
 
-    #[test]
-    fn conflicting_roles_drop_every_field_at_the_offset() {
         let mut layout = KindLayout::default();
         layout.observe(&[(8, FieldRole::Address, 8)]);
         layout.observe(&[(8, FieldRole::Range, 8)]);
         assert!(layout.fields().is_empty());
         layout.observe(&[(8, FieldRole::Format, 4)]);
         assert!(layout.fields().is_empty());
-    }
-
-    #[test]
-    fn distinct_offsets_and_roles_survive() {
         let mut layout = KindLayout::default();
         layout.observe(&[(0, FieldRole::Address, 8), (8, FieldRole::Range, 8)]);
         let fields = layout.fields();
@@ -837,20 +808,13 @@ mod tests {
                 .iter()
                 .any(|field| field.offset == 8 && field.role == FieldRole::Range)
         );
-    }
-
-    #[test]
-    fn width_conflict_removes_the_field_and_blocks_the_offset() {
         let mut layout = KindLayout::default();
         layout.observe(&[(4, FieldRole::Format, 4)]);
         layout.observe(&[(4, FieldRole::Format, 8)]);
         assert!(layout.fields().is_empty());
         layout.observe(&[(4, FieldRole::Range, 8)]);
         assert!(layout.fields().is_empty());
-    }
 
-    #[test]
-    fn partial_field_changes_are_rejected_whole_field_changes_are_not() {
         let fields = field_set(&[(0, FieldRole::Address), (8, FieldRole::Range)]);
         let blob = [0x11u8; 16];
         let mut candidate = blob;

@@ -2909,22 +2909,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampler_ycbcr_conversion_records_external_format() {
+    fn translated_sampler_image_pipeline_mapping_and_queue_state_matches_source() {
         let mut external = vk::ExternalFormatANDROID::default().external_format(42);
         let info = vk::SamplerYcbcrConversionCreateInfo::default().push_next(&mut external);
-        let conversion = sampler_ycbcr_conversion(&info);
-        assert_eq!(conversion.external_format, Some(42));
-    }
-
-    #[test]
-    fn sampler_ycbcr_conversion_without_external_format_stays_explicit() {
+        assert_eq!(sampler_ycbcr_conversion(&info).external_format, Some(42));
         let info = vk::SamplerYcbcrConversionCreateInfo::default();
-        let conversion = sampler_ycbcr_conversion(&info);
-        assert_eq!(conversion.external_format, None);
-    }
+        assert_eq!(sampler_ycbcr_conversion(&info).external_format, None);
 
-    #[test]
-    fn sampler_records_custom_border_color_index() {
+        let mut external = vk::ExternalFormatANDROID::default().external_format(7);
+        let info = vk::ImageCreateInfo::default().push_next(&mut external);
+        assert_eq!(image_external_format(&info), Some(7));
+        assert_eq!(super::image(&info).external_format, Some(7));
+        assert_eq!(image_external_format(&vk::ImageCreateInfo::default()), None);
+        let mut zero = vk::ExternalFormatANDROID::default().external_format(0);
+        let info = vk::ImageCreateInfo::default().push_next(&mut zero);
+        assert_eq!(image_external_format(&info), None);
+
         let mut index = SamplerCustomBorderColorIndexCreateInfo {
             s_type: SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
             p_next: std::ptr::null(),
@@ -2936,11 +2936,12 @@ mod tests {
             })
             .format(vk::Format::R32G32B32A32_SFLOAT);
         custom.p_next = (&mut index as *mut SamplerCustomBorderColorIndexCreateInfo).cast();
-        let mut info = vk::SamplerCreateInfo::default()
+        let mut sampler_info = vk::SamplerCreateInfo::default()
             .border_color(vk::BorderColor::from_raw(1_000_287_003))
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER);
-        info.p_next = (&mut custom as *mut vk::SamplerCustomBorderColorCreateInfoEXT<'_>).cast();
-        let parsed = sampler(&info);
+        sampler_info.p_next =
+            (&mut custom as *mut vk::SamplerCustomBorderColorCreateInfoEXT<'_>).cast();
+        let parsed = sampler(&sampler_info);
         assert_eq!(parsed.custom_border_color_index, Some(7));
         let color = parsed.custom_border_color.expect("custom border color");
         assert_eq!(
@@ -2948,23 +2949,7 @@ mod tests {
             vk::Format::R32G32B32A32_SFLOAT.as_raw() as u32
         );
         assert_eq!(color.color, [0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits));
-    }
 
-    #[test]
-    fn image_external_format_is_detected_for_fail_fast() {
-        let mut external = vk::ExternalFormatANDROID::default().external_format(7);
-        let info = vk::ImageCreateInfo::default().push_next(&mut external);
-        assert_eq!(image_external_format(&info), Some(7));
-        assert_eq!(super::image(&info).external_format, Some(7));
-        let plain = vk::ImageCreateInfo::default();
-        assert_eq!(image_external_format(&plain), None);
-        let mut zero = vk::ExternalFormatANDROID::default().external_format(0);
-        let info = vk::ImageCreateInfo::default().push_next(&mut zero);
-        assert_eq!(image_external_format(&info), None);
-    }
-
-    #[test]
-    fn graphics_pipeline_records_shading_rate_and_coverage_state() {
         let entries = [vk::ShadingRatePaletteEntryNV::from_raw(8)];
         let palettes = [vk::ShadingRatePaletteNV {
             shading_rate_palette_entry_count: entries.len() as u32,
@@ -3057,10 +3042,7 @@ mod tests {
         assert_eq!(rate.rate, 5);
         assert_eq!(rate.combiner_ops, [0, 1]);
         assert_eq!(pipeline.representative_fragment_test, Some(true));
-    }
 
-    #[test]
-    fn shader_mapping_info_reads_every_source() {
         let source = |source: u32| RawShaderMapping {
             s_type: STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
             p_next: std::ptr::null(),
@@ -3090,10 +3072,7 @@ mod tests {
         assert_eq!(parsed[0].first_binding, 2);
         assert_eq!(parsed[0].binding_count, 3);
         assert_eq!(parsed[0].resource_mask, 4);
-    }
 
-    #[test]
-    fn shader_mapping_embedded_sampler_records_pnext() {
         let reduction = vk::SamplerReductionModeCreateInfo::default()
             .reduction_mode(vk::SamplerReductionMode::WEIGHTED_AVERAGE_EXT);
         let mut index = SamplerCustomBorderColorIndexCreateInfo {
@@ -3107,7 +3086,7 @@ mod tests {
             })
             .format(vk::Format::R32G32B32A32_SFLOAT);
         custom.p_next = (&mut index as *mut SamplerCustomBorderColorIndexCreateInfo).cast();
-        let sampler = vk::SamplerCreateInfo {
+        let embedded = vk::SamplerCreateInfo {
             p_next: (&custom as *const vk::SamplerCustomBorderColorCreateInfoEXT<'_>).cast(),
             ..Default::default()
         };
@@ -3116,7 +3095,7 @@ mod tests {
         source_data.constant_offset = lampas_model::vulkan::mapping::RawConstantOffset {
             heap_offset: 0,
             heap_array_stride: 0,
-            embedded_sampler: (&sampler as *const vk::SamplerCreateInfo<'_>).cast(),
+            embedded_sampler: (&embedded as *const vk::SamplerCreateInfo<'_>).cast(),
             sampler_heap_offset: 0,
             sampler_heap_array_stride: 0,
         };
@@ -3138,23 +3117,22 @@ mod tests {
         };
         let parsed = shader_mappings((&info as *const RawShaderMappingInfo).cast());
         let MappingSource::ConstantOffset {
-            sampler: Some(parsed),
+            sampler: Some(parsed_sampler),
             ..
         } = &parsed[0].source
         else {
             panic!("embedded sampler must be recorded");
         };
-        assert_eq!(parsed.custom_border_color_index, Some(3));
-        let color = parsed.custom_border_color.expect("custom border color");
+        assert_eq!(parsed_sampler.custom_border_color_index, Some(3));
+        let color = parsed_sampler
+            .custom_border_color
+            .expect("custom border color");
         assert_eq!(color.color, [1, 2, 3, 4]);
         assert_eq!(
-            parsed.reduction_mode,
+            parsed_sampler.reduction_mode,
             Some(vk::SamplerReductionMode::WEIGHTED_AVERAGE_EXT.as_raw() as u32)
         );
-    }
 
-    #[test]
-    fn device_queues_keep_a_null_priority_array_with_its_queue_count() {
         let mut null = vk::DeviceQueueCreateInfo::default().queue_family_index(3);
         null.queue_count = 2;
         let queues = [

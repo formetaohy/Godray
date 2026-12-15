@@ -73,7 +73,7 @@ fn scan_contents(path: &std::path::Path) -> (RawFile, Vec<RawChunk>) {
 }
 
 #[test]
-fn assembled_payload_joins_fragments_in_part_order() {
+fn assembled_payload_joins_fragments_and_rejects_malformed_sequences() {
     let path = write_fragments(
         "assembly-ordered",
         &[(0, false, b"alpha-"), (1, true, b"beta")],
@@ -83,10 +83,7 @@ fn assembled_payload_joins_fragments_in_part_order() {
     assert_eq!(payload, b"alpha-beta");
     assert_eq!(consumed, 2);
     let _ = std::fs::remove_file(&path);
-}
 
-#[test]
-fn assembled_payload_rejects_first_part_that_is_not_zero() {
     let path = write_fragments(
         "assembly-first-part",
         &[(1, false, b"alpha-"), (2, true, b"beta")],
@@ -97,10 +94,7 @@ fn assembled_payload_rejects_first_part_that_is_not_zero() {
         Err(Error::ChunkFlags { .. })
     ));
     let _ = std::fs::remove_file(&path);
-}
 
-#[test]
-fn assembled_payload_rejects_skipped_part_number() {
     let path = write_fragments(
         "assembly-skipped-part",
         &[(0, false, b"alpha-"), (5, true, b"beta")],
@@ -111,10 +105,7 @@ fn assembled_payload_rejects_skipped_part_number() {
         Err(Error::ChunkFlags { .. })
     ));
     let _ = std::fs::remove_file(&path);
-}
 
-#[test]
-fn assembled_payload_rejects_truncated_fragment_sequence() {
     let path = write_fragments("assembly-truncated", &[(0, false, b"alpha-")]);
     let (mut file, chunks) = scan_contents(&path);
     assert!(matches!(

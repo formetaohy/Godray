@@ -48,7 +48,7 @@ fn append(path: &std::path::Path, bytes: &[u8]) {
 }
 
 #[test]
-fn tail_cursor_moves_from_pending_to_complete_over_appended_end() {
+fn tail_cursor_tracks_partial_append_and_rejects_corrupt_headers() {
     let pristine_path = write_pristine("append-complete");
     let pristine = std::fs::read(&pristine_path).unwrap();
     let reader = CaptureReader::open(&pristine_path, Verification::Structural).unwrap();
@@ -57,7 +57,6 @@ fn tail_cursor_moves_from_pending_to_complete_over_appended_end() {
 
     let partial_path = unique_path("append-partial");
     std::fs::write(&partial_path, &pristine[..directory_end as usize]).unwrap();
-
     let mut tail = TailCursor::open(&partial_path).unwrap();
     let mut positions = vec![tail.cursor()];
     assert_eq!(tail.poll().unwrap(), TailStatus::Pending);
@@ -85,30 +84,23 @@ fn tail_cursor_moves_from_pending_to_complete_over_appended_end() {
     positions.push(tail.cursor());
     assert_eq!(tail.cursor(), pristine.len() as u64);
     assert_eq!(tail.poll().unwrap(), TailStatus::Complete);
-
     for pair in positions.windows(2) {
         assert!(pair[0] <= pair[1]);
     }
 
-    let _ = std::fs::remove_file(&partial_path);
-    let _ = std::fs::remove_file(&pristine_path);
-}
-
-#[test]
-fn tail_cursor_rejects_corrupt_chunk_header() {
-    let pristine_path = write_pristine("corrupt-header");
-    let reader = CaptureReader::open(&pristine_path, Verification::Structural).unwrap();
-    let section = reader.directory().find(SectionKind::Objects).unwrap();
-    drop(reader);
-
-    let corrupt_path = unique_path("corrupt-header-bytes");
-    let mut bytes = std::fs::read(&pristine_path).unwrap();
+    let section = CaptureReader::open(&pristine_path, Verification::Structural)
+        .unwrap()
+        .directory()
+        .find(SectionKind::Objects)
+        .unwrap();
+    let corrupt_path = unique_path("corrupt-header");
+    let mut bytes = pristine;
     bytes[section.offset as usize + 4] = 0xFF;
     std::fs::write(&corrupt_path, &bytes).unwrap();
+    let mut corrupt = TailCursor::open(&corrupt_path).unwrap();
+    assert!(matches!(corrupt.poll(), Err(Error::ChunkFlags { .. })));
 
-    let mut tail = TailCursor::open(&corrupt_path).unwrap();
-    assert!(matches!(tail.poll(), Err(Error::ChunkFlags { .. })));
-
-    let _ = std::fs::remove_file(&corrupt_path);
+    let _ = std::fs::remove_file(&partial_path);
     let _ = std::fs::remove_file(&pristine_path);
+    let _ = std::fs::remove_file(&corrupt_path);
 }

@@ -307,8 +307,9 @@ mod tests {
     }
 
     #[test]
-    fn scan_reports_changed_runs_and_updates_the_shadow() {
+    fn host_pointer_scan_tracks_edits_merges_runs_and_masks_device_writes_across_aliases() {
         let _guard = serial();
+        clear();
         let memory = ObjectId::from_raw(0x9001);
         let mut storage = vec![0u8; 4096];
         register(memory, storage.as_mut_ptr() as usize, storage.len() as u64);
@@ -323,30 +324,17 @@ mod tests {
         assert_eq!(sweep.writes()[1].1, 4000);
         assert_eq!(sweep.writes()[1].2, [9]);
         assert!(scan().writes().is_empty());
-        unregister(memory);
-        assert!(!contains(memory));
-    }
-
-    #[test]
-    fn scan_merges_nearby_changes_into_one_write() {
-        let _guard = serial();
-        let memory = ObjectId::from_raw(0x9002);
-        let mut storage = vec![0u8; 256];
-        register(memory, storage.as_mut_ptr() as usize, storage.len() as u64);
-        storage[10] = 1;
-        storage[30] = 2;
+        storage[10] = 2;
+        storage[30] = 3;
         let sweep = scan();
         assert_eq!(sweep.writes().len(), 1);
         assert_eq!(sweep.writes()[0].1, 10);
         assert_eq!(sweep.writes()[0].2.len(), 21);
-        assert_eq!(sweep.writes()[0].2[0], 1);
-        assert_eq!(sweep.writes()[0].2[20], 2);
+        assert_eq!(sweep.writes()[0].2[0], 2);
+        assert_eq!(sweep.writes()[0].2[20], 3);
         unregister(memory);
-    }
+        assert!(!contains(memory));
 
-    #[test]
-    fn device_writes_mask_matching_changes_across_shared_pointer_aliases() {
-        let _guard = serial();
         let first = ObjectId::from_raw(0x9003);
         let second = ObjectId::from_raw(0x9004);
         let mut storage = vec![0u8; 256];
@@ -355,8 +343,7 @@ mod tests {
         register(second, pointer, storage.len() as u64);
         note_device_write(Some(7), first, 0, 256);
         storage[0..64].fill(0xaa);
-        let sweep = scan();
-        assert!(sweep.writes().is_empty());
+        assert!(scan().writes().is_empty());
         storage[0] = 0x55;
         let sweep = scan();
         assert_eq!(sweep.writes().len(), 2);
@@ -368,13 +355,7 @@ mod tests {
         }));
         unregister(first);
         unregister(second);
-        assert!(!contains(first));
-        assert!(!contains(second));
-    }
 
-    #[test]
-    fn queue_completion_clears_unconsumed_device_ranges() {
-        let _guard = serial();
         let memory = ObjectId::from_raw(0x9005);
         let mut storage = vec![0u8; 256];
         register(memory, storage.as_mut_ptr() as usize, storage.len() as u64);
@@ -387,11 +368,7 @@ mod tests {
         assert_eq!(sweep.writes()[0].1, 4);
         assert_eq!(sweep.writes()[0].2, [7]);
         unregister(memory);
-    }
 
-    #[test]
-    fn fence_completion_clears_the_submitting_queue() {
-        let _guard = serial();
         let memory = ObjectId::from_raw(0x9006);
         let fence = ObjectId::from_raw(0x9007);
         let mut storage = vec![0u8; 256];
@@ -408,11 +385,7 @@ mod tests {
         assert_eq!(sweep.writes()[0].2.len(), 64);
         assert_eq!(sweep.writes()[0].2[0], 1);
         unregister(memory);
-    }
 
-    #[test]
-    fn clear_drops_all_regions() {
-        let _guard = serial();
         let memory = ObjectId::from_raw(0x9008);
         let mut storage = vec![0u8; 64];
         register(memory, storage.as_mut_ptr() as usize, storage.len() as u64);

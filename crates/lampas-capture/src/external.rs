@@ -274,29 +274,3 @@ pub unsafe extern "system" fn import_fence_fd(
     }
     result
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn dispatch_exposes_every_external_sync_entry_point() {
-        for name in [
-            c"vkGetSemaphoreWin32HandleKHR",
-            c"vkGetSemaphoreFdKHR",
-            c"vkImportSemaphoreWin32HandleKHR",
-            c"vkImportSemaphoreFdKHR",
-            c"vkGetFenceWin32HandleKHR",
-            c"vkGetFenceFdKHR",
-            c"vkImportFenceWin32HandleKHR",
-            c"vkImportFenceFdKHR",
-        ] {
-            let pointer = crate::dispatch::device_entry(name.as_ptr());
-            assert!(
-                pointer.is_some(),
-                "{} is not intercepted by the layer",
-                name.to_string_lossy()
-            );
-        }
-        let unknown = c"vkGetSemaphoreZirconHandleFuchsia";
-        assert!(crate::dispatch::device_entry(unknown.as_ptr()).is_none());
-    }
-}

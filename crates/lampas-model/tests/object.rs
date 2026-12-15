@@ -1,0 +1,251 @@
+use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
+use lampas_model::Error;
+use lampas_model::vulkan::{
+    DedicatedMemory, DescriptorBinding, DescriptorBufferLayout, DescriptorCounts,
+    DescriptorSetLayout, ExternalFormatProperties, ExternalHandle, ExternalHandleKind,
+    ExternalMemory, Image, Memory, MemoryBinding, Object,
+};
+
+fn round_trip_object(object: Object) -> Object {
+    let mut writer = Writer::new();
+    object.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let decoded = Object::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let mut writer = Writer::new();
+    decoded.encode(&mut writer).unwrap();
+    assert_eq!(writer.finish(), bytes);
+    decoded
+}
+
+fn sample_image() -> Image {
+    Image {
+        extent: [16, 8, 1],
+        format: 0,
+        external_format: Some(0xfeed_1234),
+        external_properties: Some(ExternalFormatProperties {
+            format: 37,
+            format_features: 1,
+            ycbcr_model: 2,
+            ycbcr_range: 1,
+            x_chroma_offset: 0,
+            y_chroma_offset: 1,
+            components: [0, 1, 2, 3],
+        }),
+        migration_format: Some(37),
+        mip_levels: 2,
+        array_layers: 3,
+        samples: 4,
+        usage: 0x10,
+        flags: 1,
+        tiling: 1,
+        image_type: 2,
+        sharing_mode: 1,
+        queue_families: vec![2, 3],
+        view_formats: vec![37, 44],
+        stencil_usage: Some(8),
+        external_handle_types: 4,
+        initial_layout: 5,
+        memory: MemoryBinding {
+            memory: Some(ObjectId::from_raw(9)),
+            offset: 128,
+            size: 4096,
+        },
+    }
+}
+
+#[test]
+fn objects_round_trip_images_memory_and_descriptor_layouts() {
+    let image = sample_image();
+    assert!(image.sparse());
+    assert!(image.mutable_format());
+    let Object::Image(decoded) = round_trip_object(Object::Image(image)) else {
+        panic!("expected image object");
+    };
+    assert_eq!(decoded.extent, [16, 8, 1]);
+    assert_eq!(decoded.external_format, Some(0xfeed_1234));
+    assert_eq!(
+        decoded.external_properties,
+        Some(ExternalFormatProperties {
+            format: 37,
+            format_features: 1,
+            ycbcr_model: 2,
+            ycbcr_range: 1,
+            x_chroma_offset: 0,
+            y_chroma_offset: 1,
+            components: [0, 1, 2, 3],
+        })
+    );
+    assert_eq!(decoded.migration_format, Some(37));
+    assert_eq!(decoded.mip_levels, 2);
+    assert_eq!(decoded.array_layers, 3);
+    assert_eq!(decoded.samples, 4);
+    assert_eq!(decoded.queue_families, vec![2, 3]);
+    assert_eq!(decoded.view_formats, vec![37, 44]);
+    assert_eq!(decoded.stencil_usage, Some(8));
+    assert_eq!(decoded.initial_layout, 5);
+    assert_eq!(decoded.memory.memory, Some(ObjectId::from_raw(9)));
+    assert_eq!(decoded.memory.offset, 128);
+    assert_eq!(decoded.memory.size, 4096);
+
+    let memory = Memory {
+        allocation_size: 4096,
+        memory_type_index: 3,
+        dedicated: Some(DedicatedMemory::Buffer(ObjectId::from_raw(9))),
+        external: Some(ExternalMemory {
+            export_handle_types: 0x1,
+            import: Some(ExternalHandle {
+                kind: ExternalHandleKind::HostPointer,
+                handle_type: 0x40,
+                value: 0x7ff0_0000_1000,
+            }),
+            export: Some(ExternalHandle {
+                kind: ExternalHandleKind::Fd,
+                handle_type: 0x4,
+                value: 7,
+            }),
+            origin: Some(ObjectId::from_raw(11)),
+        }),
+    };
+    let Object::Memory(decoded) = round_trip_object(Object::Memory(memory)) else {
+        panic!("expected memory object");
+    };
+    assert_eq!(decoded.allocation_size, 4096);
+    assert_eq!(decoded.memory_type_index, 3);
+    assert_eq!(
+        decoded.dedicated,
+        Some(DedicatedMemory::Buffer(ObjectId::from_raw(9)))
+    );
+    let external = decoded.external.expect("external memory");
+    assert_eq!(external.export_handle_types, 0x1);
+    assert_eq!(
+        external.import,
+        Some(ExternalHandle {
+            kind: ExternalHandleKind::HostPointer,
+            handle_type: 0x40,
+            value: 0x7ff0_0000_1000,
+        })
+    );
+    assert_eq!(
+        external.export,
+        Some(ExternalHandle {
+            kind: ExternalHandleKind::Fd,
+            handle_type: 0x4,
+            value: 7,
+        })
+    );
+    assert_eq!(external.origin, Some(ObjectId::from_raw(11)));
+    let plain = Memory {
+        allocation_size: 16,
+        memory_type_index: 0,
+        dedicated: None,
+        external: None,
+    };
+    let Object::Memory(decoded) = round_trip_object(Object::Memory(plain)) else {
+        panic!("expected memory object");
+    };
+    assert!(decoded.external.is_none());
+    assert!(decoded.dedicated.is_none());
+
+    let layout = Object::DescriptorSetLayout(DescriptorSetLayout {
+        flags: 0x4,
+        bindings: vec![DescriptorBinding {
+            binding: 1,
+            descriptor_type: 7,
+            count: 3,
+            stages: 0x10,
+            flags: 2,
+            immutable_samplers: vec![ObjectId::from_raw(20)],
+            mutable_types: vec![37, 44],
+        }],
+        descriptor_buffer: Some(DescriptorBufferLayout {
+            size: 256,
+            binding_offsets: vec![0, 64],
+        }),
+    });
+    let Object::DescriptorSetLayout(decoded) = round_trip_object(layout) else {
+        panic!("expected descriptor set layout object");
+    };
+    assert_eq!(decoded.flags, 0x4);
+    assert_eq!(decoded.bindings.len(), 1);
+    assert_eq!(decoded.bindings[0].binding, 1);
+    assert_eq!(decoded.bindings[0].descriptor_type, 7);
+    assert_eq!(
+        decoded.bindings[0].immutable_samplers,
+        vec![ObjectId::from_raw(20)]
+    );
+    assert_eq!(decoded.bindings[0].mutable_types, vec![37, 44]);
+    let buffer = decoded.descriptor_buffer.expect("descriptor buffer layout");
+    assert_eq!(buffer.size, 256);
+    assert_eq!(buffer.binding_offsets, vec![0, 64]);
+
+    let counts = DescriptorCounts::of(&[(3, 2), (1, 4)]);
+    assert_eq!(counts.entries()[0].binding, 1);
+    assert_eq!(counts.get(1), Some(4));
+    assert_eq!(counts.get(3), Some(2));
+    assert_eq!(counts.get(2), None);
+    assert_eq!(counts.total(), 6);
+}
+
+#[test]
+fn object_decode_rejects_unknown_tags_out_of_range_fields_and_missing_dimensions() {
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&[250_u8])),
+        Err(Error::UnknownTag {
+            kind: "object",
+            value: 250
+        })
+    ));
+    let mut base = sample_image();
+    base.external_format = None;
+    base.external_properties = None;
+    let mut writer = Writer::new();
+    Object::Image(base).encode(&mut writer).unwrap();
+    let encoded = writer.finish();
+    let mut huge = encoded.clone();
+    huge[20..28].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&huge)),
+        Err(Error::OutOfRange {
+            kind: "image migration format",
+            ..
+        })
+    ));
+    let mut zero_mips = encoded;
+    zero_mips[28..32].copy_from_slice(&0_u32.to_le_bytes());
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&zero_mips)),
+        Err(Error::MissingDimension {
+            kind: "mip level count"
+        })
+    ));
+
+    let memory = Memory {
+        allocation_size: 16,
+        memory_type_index: 0,
+        dedicated: None,
+        external: Some(ExternalMemory {
+            export_handle_types: 0,
+            import: None,
+            export: Some(ExternalHandle {
+                kind: ExternalHandleKind::Win32,
+                handle_type: 0x40,
+                value: 7,
+            }),
+            origin: None,
+        }),
+    };
+    let mut writer = Writer::new();
+    Object::Memory(memory).encode(&mut writer).unwrap();
+    let mut encoded = writer.finish();
+    encoded[21] = 9;
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&encoded)),
+        Err(Error::UnknownTag {
+            kind: "external handle kind",
+            value: 9
+        })
+    ));
+}

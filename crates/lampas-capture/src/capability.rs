@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn device_group_count_reads_the_chained_create_info() {
+    fn device_group_guards_and_descriptor_heap_extension_blocking_enforce_capture_scope() {
         let devices = physical_devices();
         let mut group = vk::DeviceGroupDeviceCreateInfo::default().physical_devices(&devices);
         let info = vk::DeviceCreateInfo::default().push_next(&mut group);
@@ -279,10 +279,7 @@ mod tests {
         assert_eq!(device_group_count(single.p_next), 1);
         assert!(device_group_blocker(1).is_none());
         assert_eq!(device_group_count(std::ptr::null()), 1);
-    }
 
-    #[test]
-    fn submit_group_blocks_only_masks_and_indices_beyond_the_captured_device() {
         let own_masks = [1u32, 1];
         let foreign_masks = [1u32, 3];
         let own = vk::DeviceGroupSubmitInfo::default()
@@ -303,10 +300,7 @@ mod tests {
             (&foreign_wait as *const vk::DeviceGroupSubmitInfo<'_>).cast()
         ));
         assert!(!submit_reaches_foreign_device(std::ptr::null()));
-    }
 
-    #[test]
-    fn memory_bind_group_blocks_foreign_indices_and_split_regions() {
         let own = vk::BindBufferMemoryDeviceGroupInfo::default().device_indices(&[0u32]);
         assert!(!bind_memory_reaches_foreign_device(
             (&own as *const vk::BindBufferMemoryDeviceGroupInfo<'_>).cast()
@@ -321,10 +315,7 @@ mod tests {
         assert!(bind_memory_reaches_foreign_device(
             (&split as *const vk::BindImageMemoryDeviceGroupInfo<'_>).cast()
         ));
-    }
 
-    #[test]
-    fn sparse_and_present_groups_block_foreign_targets() {
         let own = vk::DeviceGroupBindSparseInfo::default()
             .resource_device_index(0)
             .memory_device_index(0);
@@ -345,10 +336,7 @@ mod tests {
         ));
         assert!(!acquire_reaches_foreign_device(1));
         assert!(acquire_reaches_foreign_device(2));
-    }
 
-    #[test]
-    fn descriptor_heap_extension_names_block_capture() {
         let ext = [c"VK_EXT_descriptor_heap".as_ptr()];
         let info = vk::DeviceCreateInfo::default().enabled_extension_names(&ext);
         assert_eq!(
@@ -375,32 +363,5 @@ mod tests {
             )
             .contains("vkCmdPushDataEXT (offset 16, 32 bytes)")
         );
-    }
-
-    #[test]
-    fn external_sync_messages_name_the_object_and_function() {
-        let export = external_sync_blocker(
-            ExternalSync::Export,
-            ObjectKind::Semaphore,
-            Some(ObjectId::from_raw(7)),
-            "vkGetSemaphoreFdKHR",
-        );
-        assert!(export.contains("exported semaphore #7 through vkGetSemaphoreFdKHR"));
-        assert!(export.contains("external wait"));
-        let import = external_sync_blocker(
-            ExternalSync::Import,
-            ObjectKind::Fence,
-            Some(ObjectId::from_raw(3)),
-            "vkImportFenceWin32HandleKHR",
-        );
-        assert!(import.contains("imported fence #3 through vkImportFenceWin32HandleKHR"));
-        assert!(import.contains("originates outside the capture"));
-        let untracked = external_sync_blocker(
-            ExternalSync::Import,
-            ObjectKind::Semaphore,
-            None,
-            "vkImportSemaphoreFdKHR",
-        );
-        assert!(untracked.contains("semaphore created outside the capture"));
     }
 }

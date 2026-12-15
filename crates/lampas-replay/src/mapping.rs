@@ -296,7 +296,9 @@ mod tests {
     }
 
     #[test]
-    fn build_lays_out_mappings_and_sampler_pointer() {
+    fn mapping_build_encodes_sources_sampler_chains_and_rejects_missing_ycbcr() {
+        assert!(MappingBuild::build(&[], &no_ycbcr()).unwrap().is_none());
+
         let source = MappingSource::ConstantOffset {
             heap_offset: 8,
             heap_array_stride: 16,
@@ -317,16 +319,16 @@ mod tests {
         assert_eq!(source_data.sampler_heap_offset, 24);
         assert_eq!(source_data.sampler_heap_array_stride, 32);
         assert!(!source_data.embedded_sampler.is_null());
-        let sampler = unsafe {
+        let built_sampler = unsafe {
             &*source_data
                 .embedded_sampler
                 .cast::<vk::SamplerCreateInfo<'_>>()
         };
-        assert_eq!(sampler.min_filter.as_raw(), vk::Filter::LINEAR.as_raw());
-    }
+        assert_eq!(
+            built_sampler.min_filter.as_raw(),
+            vk::Filter::LINEAR.as_raw()
+        );
 
-    #[test]
-    fn build_encodes_push_data_without_a_sampler() {
         let build = MappingBuild::build(
             &[mapping(MappingSource::PushData { offset: 7 })],
             &no_ycbcr(),
@@ -337,26 +339,23 @@ mod tests {
         let raw = unsafe { &*header.mappings };
         assert_eq!(raw.source, SOURCE_PUSH_DATA);
         assert_eq!(unsafe { raw.source_data.push_data_offset }, 7);
-    }
 
-    #[test]
-    fn build_keeps_embedded_sampler_pnext_structures() {
-        let mut sampler = sampler();
-        sampler.reduction_mode = Some(2);
-        sampler.custom_border_color = Some(lampas_model::vulkan::SamplerCustomBorderColor {
+        let mut embedded = sampler();
+        embedded.reduction_mode = Some(2);
+        embedded.custom_border_color = Some(lampas_model::vulkan::SamplerCustomBorderColor {
             color: [1, 2, 3, 4],
             format: 109,
         });
-        sampler.custom_border_color_index = Some(7);
-        sampler.ycbcr_conversion = Some(ObjectId::from_raw(9));
-        let mut ycbcr = std::collections::HashMap::new();
+        embedded.custom_border_color_index = Some(7);
+        embedded.ycbcr_conversion = Some(ObjectId::from_raw(9));
+        let mut ycbcr = HashMap::new();
         ycbcr.insert(ObjectId::from_raw(9), vk::SamplerYcbcrConversion::null());
         let source = MappingSource::ConstantOffset {
             heap_offset: 0,
             heap_array_stride: 0,
             sampler_heap_offset: 0,
             sampler_heap_array_stride: 0,
-            sampler: Some(sampler),
+            sampler: Some(embedded),
         };
         let build = MappingBuild::build(&[mapping(source)], &ycbcr)
             .unwrap()
@@ -364,13 +363,13 @@ mod tests {
         let header = unsafe { &*(build.as_ptr() as *const RawShaderMappingInfo) };
         let raw = unsafe { &*header.mappings };
         let source_data = unsafe { &raw.source_data.constant_offset };
-        let sampler = unsafe {
+        let built_sampler = unsafe {
             &*source_data
                 .embedded_sampler
                 .cast::<vk::SamplerCreateInfo<'_>>()
         };
         let mut seen = std::collections::BTreeSet::new();
-        let mut node = sampler.p_next;
+        let mut node = built_sampler.p_next;
         while !node.is_null() {
             let header = unsafe { &*(node.cast::<vk::BaseOutStructure<'_>>()) };
             seen.insert(header.s_type.as_raw());
@@ -382,30 +381,18 @@ mod tests {
         assert!(seen.contains(&crate::context::SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT));
         assert!(seen.contains(&vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO.as_raw()));
         assert!(seen.contains(&vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw()));
-    }
 
-    #[test]
-    fn build_rejects_missing_ycbcr_conversion() {
-        let mut sampler = sampler();
-        sampler.ycbcr_conversion = Some(ObjectId::from_raw(9));
+        let mut missing = sampler();
+        missing.ycbcr_conversion = Some(ObjectId::from_raw(9));
         let source = MappingSource::ConstantOffset {
             heap_offset: 0,
             heap_array_stride: 0,
             sampler_heap_offset: 0,
             sampler_heap_array_stride: 0,
-            sampler: Some(sampler),
+            sampler: Some(missing),
         };
         let result = MappingBuild::build(&[mapping(source)], &no_ycbcr());
         assert!(matches!(result, Err(Error::MissingObject(9))));
-    }
-
-    #[test]
-    fn empty_mappings_do_not_build_a_chain() {
-        assert!(MappingBuild::build(&[], &no_ycbcr()).unwrap().is_none());
-    }
-
-    #[test]
-    fn raw_constant_offset_offsets_match_the_vulkan_abi() {
         assert_eq!(std::mem::offset_of!(RawConstantOffset, embedded_sampler), 8);
         assert_eq!(
             std::mem::offset_of!(RawConstantOffset, sampler_heap_offset),

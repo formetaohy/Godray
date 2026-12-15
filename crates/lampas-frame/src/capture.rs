@@ -1948,16 +1948,12 @@ mod tests {
     }
 
     #[test]
-    fn cache_evicts_oldest_entry_over_budget() {
+    fn command_cache_evicts_the_oldest_touched_entry_and_bypasses_oversized_entries() {
         let cache = CommandCache::with_budget(weight(100));
         cache.insert(1, commands(100));
         cache.insert(2, commands(100));
         assert!(cache.get(1).is_none());
         assert!(cache.get(2).is_some());
-    }
-
-    #[test]
-    fn cache_touch_protects_entry_from_eviction() {
         let cache = CommandCache::with_budget(weight(100) * 2);
         cache.insert(1, commands(100));
         cache.insert(2, commands(100));
@@ -1966,10 +1962,6 @@ mod tests {
         assert!(cache.get(1).is_some());
         assert!(cache.get(2).is_none());
         assert!(cache.get(3).is_some());
-    }
-
-    #[test]
-    fn cache_bypasses_entry_larger_than_budget() {
         let cache = CommandCache::with_budget(weight(100) - 1);
         cache.insert(1, commands(100));
         assert!(cache.get(1).is_none());

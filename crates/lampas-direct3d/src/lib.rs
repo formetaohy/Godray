@@ -1,0 +1,14 @@
+pub mod file;
+pub mod windows;
+
+pub const LIBRARY_ENV: &str = "LAMPAS_D3D12_LIBRARY";
+
+pub fn library_file_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "lampas_direct3d.dll"
+    } else if cfg!(target_os = "macos") {
+        "liblampas_direct3d.dylib"
+    } else {
+        "liblampas_direct3d.so"
+    }
+}

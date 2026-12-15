@@ -1,0 +1,43 @@
+#[cfg(windows)]
+mod inject;
+
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+mod replay;
+
+#[cfg(windows)]
+pub use capture::lampas_direct3d_attach;
+#[cfg(windows)]
+pub use inject::spawn_captured;
+#[cfg(windows)]
+pub use replay::{Comparison, replay};
+
+#[cfg(not(windows))]
+pub fn spawn_captured(
+    command: &mut std::process::Command,
+    _library: &std::path::Path,
+) -> Result<std::process::Child, crate::file::Error> {
+    command.spawn().map_err(crate::file::Error::Io)
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
+pub struct Comparison {
+    pub resources: usize,
+    pub bytes: u64,
+    pub differing: u64,
+    pub differing_resources: Vec<u32>,
+    pub identical: bool,
+}
+
+#[cfg(not(windows))]
+pub fn replay(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _compare: bool,
+) -> Result<Comparison, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 replay is only available on Windows".to_owned(),
+    ))
+}

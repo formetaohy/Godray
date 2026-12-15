@@ -2098,7 +2098,7 @@ mod tests {
     }
 
     #[test]
-    fn full_render_area_covers_the_resolve_subresource() {
+    fn resolve_coverage_requires_full_render_area_and_uses_the_selected_mip() {
         let image = ObjectId::from_raw(61);
         let capture = capture_with_image(image, [64, 32, 1]);
         let attachment = resolve_attachment(
@@ -2114,34 +2114,13 @@ mod tests {
         let mut coverage = Coverage::default();
         cover_resolve(&capture, &attachment, [0, 0, 64, 32], &mut coverage);
         assert_eq!(coverage.subresources, vec![(1, 0, 0)]);
-    }
-
-    #[test]
-    fn smaller_or_offset_render_area_leaves_the_resolve_unproven() {
-        let image = ObjectId::from_raw(62);
-        let capture = capture_with_image(image, [64, 32, 1]);
-        let attachment = resolve_attachment(
-            image,
-            SubresourceRange {
-                aspect: 1,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-        );
         let mut coverage = Coverage::default();
         cover_resolve(&capture, &attachment, [0, 0, 63, 32], &mut coverage);
         assert!(coverage.subresources.is_empty());
         cover_resolve(&capture, &attachment, [1, 0, 64, 32], &mut coverage);
         assert!(coverage.subresources.is_empty());
-    }
 
-    #[test]
-    fn resolve_coverage_uses_the_mip_extent() {
-        let image = ObjectId::from_raw(63);
-        let capture = capture_with_image(image, [64, 32, 1]);
-        let attachment = resolve_attachment(
+        let mip = resolve_attachment(
             image,
             SubresourceRange {
                 aspect: 1,
@@ -2152,7 +2131,7 @@ mod tests {
             },
         );
         let mut coverage = Coverage::default();
-        cover_resolve(&capture, &attachment, [0, 0, 32, 16], &mut coverage);
+        cover_resolve(&capture, &mip, [0, 0, 32, 16], &mut coverage);
         assert_eq!(coverage.subresources, vec![(1, 1, 0)]);
     }
 }

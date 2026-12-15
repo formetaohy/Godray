@@ -53,25 +53,20 @@ impl Write for Probe {
 }
 
 #[test]
-fn accumulated_open_buffer_spills_in_bounded_parts() {
+fn spools_spill_in_bounded_parts_and_release_each_part_on_consuming_write() {
     let directory = scratch();
     let target =
         SpoolTarget::beside_limited(&directory.join("capture.lcap"), Some(16 * MIB as u64));
     let mut spool = ChunkSpool::new(&target);
-    spool
-        .push(
-            ids::COMMAND,
-            Category::Command,
-            &incompressible(3 * MIB, 0x63),
-        )
-        .unwrap();
-    spool
-        .push(
-            ids::COMMAND,
-            Category::Command,
-            &incompressible(3 * MIB, 0x64),
-        )
-        .unwrap();
+    for seed in [0x63, 0x64] {
+        spool
+            .push(
+                ids::COMMAND,
+                Category::Command,
+                &incompressible(3 * MIB, seed),
+            )
+            .unwrap();
+    }
     let sizes: Vec<u64> = std::fs::read_dir(&directory)
         .unwrap()
         .filter_map(Result::ok)
@@ -81,37 +76,24 @@ fn accumulated_open_buffer_spills_in_bounded_parts() {
     assert!(sizes.iter().all(|len| *len <= 4 * MIB as u64));
     drop(spool);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
-    std::fs::remove_dir_all(directory).unwrap();
-}
 
-#[test]
-fn consuming_write_releases_each_part_before_the_next() {
-    let directory = scratch();
-    let target =
-        SpoolTarget::beside_limited(&directory.join("capture.lcap"), Some(16 * MIB as u64));
     let mut spool = ChunkSpool::new(&target);
-    spool
-        .push(
-            ids::COMMAND,
-            Category::Command,
-            &incompressible(4 * MIB, 0x61),
-        )
-        .unwrap();
-    spool
-        .push(
-            ids::COMMAND,
-            Category::Command,
-            &incompressible(4 * MIB, 0x62),
-        )
-        .unwrap();
+    for seed in [0x61, 0x62] {
+        spool
+            .push(
+                ids::COMMAND,
+                Category::Command,
+                &incompressible(4 * MIB, seed),
+            )
+            .unwrap();
+    }
     let initial = std::fs::read_dir(&directory).unwrap().count();
-    assert!(initial >= 2, "the capture must spill into several parts");
+    assert!(initial >= 2);
     assert!(
         std::fs::read_dir(&directory)
             .unwrap()
             .filter_map(Result::ok)
-            .all(|entry| entry.metadata().unwrap().len() <= 4 * MIB as u64),
-        "no spool part may exceed the spill block size"
+            .all(|entry| entry.metadata().unwrap().len() <= 4 * MIB as u64)
     );
     let mut probe = Probe {
         directory: directory.clone(),
@@ -124,9 +106,7 @@ fn consuming_write_releases_each_part_before_the_next() {
         .expect("consuming write");
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     assert_eq!(probe.samples.first().map(|sample| sample.1), Some(initial));
-    assert!(
-        probe.samples.iter().any(|sample| sample.1 == 1),
-        "the first part must be gone before the second one is written"
-    );
+    assert!(probe.samples.iter().any(|sample| sample.1 == 1));
+    assert!(probe.bytes >= 8 * MIB);
     std::fs::remove_dir_all(directory).unwrap();
 }

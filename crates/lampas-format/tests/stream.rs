@@ -1,9 +1,10 @@
+use lampas_core::GraphicsApi;
 use lampas_format::policy::Category;
 use lampas_format::stream::StreamStats;
 use lampas_format::{CaptureStats, Record, chunk_id};
 
 #[test]
-fn stats_account_increments_the_matching_category_counter() {
+fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
     let mut stats = StreamStats::default();
     stats.account(Category::Command, 100, 80, true);
     stats.account(Category::Geometry, 50, 50, false);
@@ -17,11 +18,8 @@ fn stats_account_increments_the_matching_category_counter() {
     assert_eq!(stats.geometry_chunks, 1);
     assert_eq!(stats.texture_chunks, 1);
     assert_eq!(stats.metadata_chunks, 1);
-}
 
-#[test]
-fn stats_account_saturates_instead_of_overflowing() {
-    let mut stats = StreamStats {
+    let mut saturated = StreamStats {
         chunks: u32::MAX,
         raw_bytes: u64::MAX,
         stored_bytes: u64::MAX,
@@ -31,15 +29,13 @@ fn stats_account_saturates_instead_of_overflowing() {
         texture_chunks: 0,
         metadata_chunks: 0,
     };
-    stats.account(Category::Command, 1, 1, true);
-    assert_eq!(stats.chunks, u32::MAX);
-    assert_eq!(stats.raw_bytes, u64::MAX);
-    assert_eq!(stats.stored_bytes, u64::MAX);
-    assert_eq!(stats.compressed_chunks, u64::MAX);
-}
+    saturated.account(Category::Command, 1, 1, true);
+    assert_eq!(saturated.chunks, u32::MAX);
+    assert_eq!(saturated.raw_bytes, u64::MAX);
+    assert_eq!(saturated.stored_bytes, u64::MAX);
+    assert_eq!(saturated.compressed_chunks, u64::MAX);
+    assert_eq!(saturated.command_chunks, u64::MAX);
 
-#[test]
-fn stats_merge_sums_every_counter() {
     let mut left = StreamStats::default();
     left.account(Category::Texture, 30, 20, true);
     let mut right = StreamStats::default();
@@ -52,30 +48,22 @@ fn stats_merge_sums_every_counter() {
     assert_eq!(left.compressed_chunks, 1);
     assert_eq!(left.texture_chunks, 2);
     assert_eq!(left.metadata_chunks, 1);
-}
 
-#[test]
-fn capture_stats_category_and_ratio_follow_the_stream() {
-    let mut stream = StreamStats::default();
-    stream.account(Category::Geometry, 200, 50, true);
-    let stats = CaptureStats {
-        api: lampas_core::GraphicsApi::Vulkan,
+    let capture = CaptureStats {
+        api: GraphicsApi::Vulkan,
         chunks: 9,
-        stream,
+        stream: left,
     };
-    assert_eq!(stats.category(Category::Geometry), 1);
-    assert_eq!(stats.ratio(), 0.25);
-
+    assert_eq!(capture.category(Category::Texture), 2);
+    assert_eq!(capture.category(Category::Metadata), 1);
+    assert_eq!(capture.ratio(), 27.0 / 42.0);
     let empty = CaptureStats {
-        api: lampas_core::GraphicsApi::Metal,
+        api: GraphicsApi::Metal,
         chunks: 0,
         stream: StreamStats::default(),
     };
     assert_eq!(empty.ratio(), 1.0);
-}
 
-#[test]
-fn record_new_stores_id_category_and_payload() {
     let record = Record::new(chunk_id(b"WARN"), Category::Metadata, vec![1, 2, 3]);
     assert_eq!(record.id, chunk_id(b"WARN"));
     assert_eq!(record.category, Category::Metadata);

@@ -270,27 +270,33 @@ mod tests {
     }
 
     #[test]
-    fn healthy_blocks_reach_the_stream_in_order() {
+    fn block_pipe_orders_blocks_and_poisons_the_sink_on_spool_failure() {
         let pipe = BlockPipe::new();
         let sink = pipe.sink(41);
         let target = SpoolTarget::temporary();
         let mut stream = ChunkSpool::new(&target);
-        for _ in 0..3 {
-            sink.submit(ids::COMMAND, Category::Command, vec![7u8; 64]);
+        let mut expected = ChunkSpool::new(&target);
+        let payloads = [vec![7u8; 64], vec![8u8; 96], vec![9u8; 128]];
+        for payload in &payloads {
+            sink.submit(ids::COMMAND, Category::Command, payload.clone());
+            expected
+                .push(ids::COMMAND, Category::Command, payload)
+                .unwrap();
         }
         sink.flush(&mut stream);
-        assert!(!stream.is_empty());
-    }
+        assert_eq!(stream.chunk_count(), 3);
+        let mut actual_bytes = Vec::new();
+        stream.write_to_unhashed(&mut actual_bytes).unwrap();
+        let mut expected_bytes = Vec::new();
+        expected.write_to_unhashed(&mut expected_bytes).unwrap();
+        assert_eq!(actual_bytes, expected_bytes);
 
-    #[test]
-    fn spool_failure_poisons_the_sink_instead_of_panicking() {
-        let pipe = BlockPipe::new();
         let sink = pipe.sink(42);
         let missing = std::env::temp_dir()
             .join("lampas-blockpipe-missing-directory")
             .join("capture.lampas");
         let target = SpoolTarget::beside(&missing);
-        let mut stream = ChunkSpool::new(&target);
+        let mut failed = ChunkSpool::new(&target);
         for index in 0..3u64 {
             sink.submit(
                 ids::COMMAND,
@@ -298,7 +304,8 @@ mod tests {
                 incompressible(3 << 20, 0x5eed + index),
             );
         }
-        sink.flush(&mut stream);
-        assert!(stream.len() < 9 << 20);
+        sink.flush(&mut failed);
+        assert!(failed.is_faulted());
+        assert!(failed.len() < 9 << 20);
     }
 }

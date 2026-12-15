@@ -23,7 +23,7 @@ fn reading(byte: u8) -> Reading {
 }
 
 #[test]
-fn masked_change_broadcasts_a_single_after_sample_over_every_before_sample() {
+fn masked_changes_broadcast_missing_samples_and_detect_equal_state() {
     let before = Snapshot::of(Some(reading(200)), vec![reading(200), reading(100)]);
     let after = Snapshot::of(Some(reading(200)), Vec::new());
     let change = before.masked_change(&after, None);
@@ -31,20 +31,14 @@ fn masked_change_broadcasts_a_single_after_sample_over_every_before_sample() {
     assert!(change.changed());
     assert_eq!(change.written_mask(), Some(0b10));
     assert!(before.differs(&after));
-}
 
-#[test]
-fn masked_change_broadcasts_a_single_before_sample_over_every_after_sample() {
     let before = Snapshot::of(Some(reading(200)), Vec::new());
     let after = Snapshot::of(Some(reading(200)), vec![reading(200), reading(100)]);
     let change = before.masked_change(&after, None);
     assert!(!change.complete);
     assert!(change.changed());
     assert_eq!(change.written_mask(), Some(0b10));
-}
 
-#[test]
-fn masked_change_of_equal_samples_is_complete_and_unchanged() {
     let before = Snapshot::of(Some(reading(200)), vec![reading(200), reading(100)]);
     let after = Snapshot::of(Some(reading(200)), vec![reading(200), reading(100)]);
     let change = before.masked_change(&after, None);

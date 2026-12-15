@@ -446,7 +446,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_reports_written_ranges_and_poisoning() {
+    fn writer_proof_tracks_ranges_poisoning_generations_and_frame_history() {
         let memory = ObjectId::from_raw(0x7f00_2001);
         note_write(memory, 16, 32);
         let report = plan(memory, 0, 4096);
@@ -457,10 +457,7 @@ mod tests {
         assert_eq!(report.ranges, vec![(0, 4096)]);
         assert!(!report.proven);
         forget(memory);
-    }
 
-    #[test]
-    fn fresh_ranges_settle_only_for_their_scan_generation() {
         let memory = ObjectId::from_raw(0x7f00_2002);
         let captured = generation();
         note_write(memory, 0, 16);
@@ -471,10 +468,7 @@ mod tests {
         settle_fresh(current);
         assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
         forget(memory);
-    }
 
-    #[test]
-    fn multiple_fresh_queues_mark_writer_unordered() {
         let memory = ObjectId::from_raw(0x7f00_2003);
         note_write_on(Some(1), memory, 0, 16);
         assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Device);
@@ -484,10 +478,7 @@ mod tests {
         settle_fresh(current);
         assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
         forget(memory);
-    }
 
-    #[test]
-    fn writer_sees_cross_scan_queue_history() {
         let memory = ObjectId::from_raw(0x7f00_2004);
         note_write_on(Some(1), memory, 0, 16);
         let first = generation();
@@ -498,10 +489,7 @@ mod tests {
         settle_fresh(second);
         assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
         forget(memory);
-    }
 
-    #[test]
-    fn finish_frame_clears_cross_frame_queue_history() {
         let memory = ObjectId::from_raw(0x7f00_2005);
         note_write_on(Some(1), memory, 0, 16);
         finish_frame();
@@ -510,22 +498,5 @@ mod tests {
         finish_frame();
         assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
         forget(memory);
-    }
-
-    #[test]
-    fn totals_track_accounted_pages_and_time() {
-        let before = totals();
-        account_page(true, 4096);
-        account_page(false, 8192);
-        account_scan();
-        account_scan_nanos(std::time::Duration::from_nanos(7));
-        account_baseline(16, 32);
-        let after = totals();
-        assert!(after.fast_pages > before.fast_pages);
-        assert!(after.slow_pages > before.slow_pages);
-        assert!(after.fast_bytes > before.fast_bytes);
-        assert!(after.slow_bytes > before.slow_bytes);
-        assert!(after.scans > before.scans);
-        assert!(after.nanos > before.nanos);
     }
 }

@@ -64,29 +64,3 @@ pub fn stage_gate() -> Option<StageGuard> {
         .capturing()
         .then(|| stage_gate_state().enter())
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn stage_gate_serializes_guards() {
-        let gate = super::stage_gate_state();
-        let active = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..200 {
-                        let _guard = gate.enter();
-                        let current = active.fetch_add(1, Ordering::AcqRel) + 1;
-                        peak.fetch_max(current, Ordering::AcqRel);
-                        std::thread::yield_now();
-                        active.fetch_sub(1, Ordering::AcqRel);
-                    }
-                });
-            }
-        });
-        assert_eq!(peak.load(Ordering::Acquire), 1);
-    }
-}

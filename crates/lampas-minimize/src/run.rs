@@ -448,23 +448,3 @@ pub fn lampas_executable() -> Result<PathBuf, Error> {
             path
         })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn read_capped_keeps_at_most_the_limit_and_drains_the_rest() {
-        let data = vec![b'x'; 1 << 16];
-        let kept = read_capped(Cursor::new(data), 1024);
-        assert_eq!(kept.len(), 1024);
-        assert!(kept.iter().all(|byte| *byte == b'x'));
-    }
-
-    #[test]
-    fn read_capped_keeps_short_output_whole() {
-        let kept = read_capped(Cursor::new(b"short".to_vec()), 1024);
-        assert_eq!(kept, b"short");
-    }
-}

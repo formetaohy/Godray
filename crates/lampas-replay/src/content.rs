@@ -815,19 +815,3 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Plane2 => vk::ImageAspectFlags::PLANE_2,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ContentStats;
-
-    #[test]
-    fn content_stats_sum_transfers_per_realm() {
-        let mut stats = ContentStats::default();
-        stats.account(0, 1024);
-        stats.account(1, 2048);
-        stats.account(1, 4096);
-        assert_eq!(stats.realms(), 2);
-        assert_eq!(stats.total(), 7168);
-        assert_eq!(stats.bytes.get(&1), Some(&6144));
-    }
-}

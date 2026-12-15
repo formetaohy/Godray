@@ -4,177 +4,37 @@ use lampas_format::policy::Category;
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
-    ContentVerifier, MemoryContentRange, SparseRange,
+    ContentVerifier, LayoutRange, MemoryContentRange, SparseRange, SubresourceRange,
 };
 
-#[test]
-fn stage_codes_cover_every_variant() {
-    for stage in [ContentStage::Start, ContentStage::End] {
-        assert_eq!(ContentStage::from_code(stage.code()), Some(stage));
-    }
-    assert_eq!(ContentStage::Start.code(), 0);
-    assert_eq!(ContentStage::End.code(), 1);
-    assert_eq!(ContentStage::Start.name(), "start");
-    assert_eq!(ContentStage::End.name(), "end");
-    assert_eq!(ContentStage::Start.to_string(), "start");
-    assert_eq!(ContentStage::End.to_string(), "end");
-    assert_eq!(ContentStage::from_code(2), None);
-    assert_eq!(ContentStage::from_code(u8::MAX), None);
-}
-
-#[test]
-fn stage_encode_decode_round_trip() {
-    for stage in [ContentStage::Start, ContentStage::End] {
-        let mut writer = Writer::new();
-        stage.encode(&mut writer);
-        let bytes = writer.finish();
-        assert_eq!(bytes, vec![stage.code()]);
-        let mut reader = Reader::new(&bytes);
-        assert_eq!(ContentStage::decode(&mut reader).unwrap(), stage);
-        reader.finish().unwrap();
-    }
-}
-
-#[test]
-fn stage_decode_rejects_unknown_code() {
-    let mut reader = Reader::new(&[7_u8]);
-    assert!(ContentStage::decode(&mut reader).is_err());
-}
-
-#[test]
-fn samples_stored_count_and_description() {
-    assert_eq!(ContentSamples::Single.stored_samples(), 1);
-    assert_eq!(ContentSamples::Sampled { samples: 3 }.stored_samples(), 3);
-    assert_eq!(ContentSamples::Single.describe(4), "4 sample image");
-    assert_eq!(
-        ContentSamples::Sampled { samples: 2 }.describe(4),
-        "2 of 4 samples"
-    );
-}
-
-#[test]
-fn samples_encode_decode_round_trip() {
-    let mut writer = Writer::new();
-    ContentSamples::Single.encode(&mut writer);
-    ContentSamples::Sampled { samples: 2 }.encode(&mut writer);
-    let bytes = writer.finish();
+fn round_trip_snapshot(snapshot: &ContentSnapshot) -> ContentSnapshot {
+    let bytes = snapshot.encode().unwrap();
     let mut reader = Reader::new(&bytes);
-    assert_eq!(
-        ContentSamples::decode(&mut reader, 4).unwrap(),
-        ContentSamples::Single
-    );
-    assert_eq!(
-        ContentSamples::decode(&mut reader, 4).unwrap(),
-        ContentSamples::Sampled { samples: 2 }
-    );
+    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
     reader.finish().unwrap();
-}
-
-#[test]
-fn samples_decode_rejects_zero_and_excess_counts() {
-    let mut writer = Writer::new();
-    writer.u8(1);
-    writer.u32(0);
-    let bytes = writer.finish();
-    let mut reader = Reader::new(&bytes);
-    assert!(ContentSamples::decode(&mut reader, 4).is_err());
-
-    let mut writer = Writer::new();
-    writer.u8(1);
-    writer.u32(5);
-    let bytes = writer.finish();
-    let mut reader = Reader::new(&bytes);
-    assert!(ContentSamples::decode(&mut reader, 4).is_err());
-}
-
-#[test]
-fn samples_decode_rejects_unknown_tag() {
-    let mut reader = Reader::new(&[9_u8]);
-    assert!(ContentSamples::decode(&mut reader, 4).is_err());
-}
-
-#[test]
-fn gap_codes_cover_every_variant() {
-    assert_eq!(ContentGap::ALL.len(), 10);
-    for (index, gap) in ContentGap::ALL.iter().enumerate() {
-        assert_eq!(gap.code(), index as u8);
-        assert_eq!(ContentGap::from_code(gap.code()), Some(*gap));
-        assert!(!gap.describe().is_empty());
-    }
-    assert_eq!(ContentGap::from_code(10), None);
-    assert_eq!(ContentGap::from_code(u8::MAX), None);
-    assert_eq!(
-        ContentGap::Unexplained.describe(),
-        "its content misses bytes the capture cannot attribute to a known cause"
-    );
-}
-
-#[test]
-fn completeness_round_trip_preserves_gaps() {
-    let completeness = Completeness {
-        gaps: vec![ContentGap::UnsampledMsaa, ContentGap::Unexplained],
-    };
-    assert!(!completeness.is_complete());
-    let mut writer = Writer::new();
-    completeness.encode(&mut writer).unwrap();
-    let bytes = writer.finish();
-    let mut reader = Reader::new(&bytes);
-    assert_eq!(
-        Completeness::decode(&mut reader).unwrap().gaps,
-        completeness.gaps
-    );
-    reader.finish().unwrap();
-}
-
-#[test]
-fn completeness_of_empty_gap_list_is_complete() {
-    let completeness = Completeness::complete();
-    assert!(completeness.is_complete());
-    let mut writer = Writer::new();
-    completeness.encode(&mut writer).unwrap();
-    let bytes = writer.finish();
-    let mut reader = Reader::new(&bytes);
-    assert!(Completeness::decode(&mut reader).unwrap().is_complete());
-}
-
-#[test]
-fn completeness_decode_rejects_unknown_gap() {
-    let mut writer = Writer::new();
-    writer.u32(1);
-    writer.u8(99);
-    let bytes = writer.finish();
-    let mut reader = Reader::new(&bytes);
-    assert!(Completeness::decode(&mut reader).is_err());
+    assert_eq!(decoded.encode().unwrap(), bytes);
+    decoded
 }
 
 fn buffer_snapshot() -> ContentSnapshot {
     ContentSnapshot {
         stage: ContentStage::Start,
-        layouts: Vec::new(),
+        layouts: vec![LayoutRange {
+            range: SubresourceRange {
+                aspect: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            layout: 5,
+        }],
         content: Content::Buffer {
             buffer: ObjectId::from_raw(15),
             data: vec![1, 2, 3, 4, 5],
         },
         completeness: Completeness::complete(),
     }
-}
-
-#[test]
-fn buffer_snapshot_round_trip_preserves_payload() {
-    let snapshot = buffer_snapshot();
-    let bytes = snapshot.encode().unwrap();
-    let mut reader = Reader::new(&bytes);
-    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
-    reader.finish().unwrap();
-    assert_eq!(decoded.stage, ContentStage::Start);
-    assert_eq!(decoded.resource(), ObjectId::from_raw(15));
-    assert_eq!(decoded.byte_len(), 5);
-    assert!(decoded.is_complete());
-    assert!(matches!(
-        decoded.content,
-        Content::Buffer { buffer, ref data }
-            if buffer == ObjectId::from_raw(15) && data == &vec![1, 2, 3, 4, 5]
-    ));
 }
 
 fn alias_snapshot() -> ContentSnapshot {
@@ -188,44 +48,6 @@ fn alias_snapshot() -> ContentSnapshot {
         },
         completeness: Completeness::complete(),
     }
-}
-
-#[test]
-fn alias_snapshot_round_trip_preserves_source_and_size() {
-    let bytes = alias_snapshot().encode().unwrap();
-    let mut reader = Reader::new(&bytes);
-    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
-    reader.finish().unwrap();
-    assert_eq!(decoded.stage, ContentStage::End);
-    assert_eq!(decoded.resource(), ObjectId::from_raw(15));
-    assert_eq!(decoded.byte_len(), 5);
-    assert!(decoded.is_complete());
-    assert!(matches!(
-        decoded.content,
-        Content::Alias { resource, source, bytes }
-            if resource == ObjectId::from_raw(15)
-                && source == ContentStage::Start
-                && bytes == 5
-    ));
-}
-
-#[test]
-fn verifier_accepts_forward_alias_snapshot() {
-    let bytes = alias_snapshot().encode().unwrap();
-    let mut verifier = ContentVerifier::new();
-    verifier.feed(&bytes);
-    let (stage, resource) = verifier.finish().unwrap();
-    assert_eq!(stage, ContentStage::End);
-    assert_eq!(resource, ObjectId::from_raw(15));
-}
-
-#[test]
-fn verifier_rejects_backward_alias_snapshot() {
-    let mut bytes = alias_snapshot().encode().unwrap();
-    bytes[14] = ContentStage::End.code();
-    let mut verifier = ContentVerifier::new();
-    verifier.feed(&bytes);
-    assert!(verifier.finish().is_err());
 }
 
 fn sparse_snapshot() -> ContentSnapshot {
@@ -254,14 +76,102 @@ fn sparse_snapshot() -> ContentSnapshot {
 }
 
 #[test]
-fn sparse_snapshot_round_trip_preserves_ranges() {
-    let bytes = sparse_snapshot().encode().unwrap();
+fn content_primitives_round_trip_and_reject_invalid_codes() {
+    for stage in [ContentStage::Start, ContentStage::End] {
+        let mut writer = Writer::new();
+        stage.encode(&mut writer);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(ContentStage::decode(&mut reader).unwrap(), stage);
+        reader.finish().unwrap();
+        assert_eq!(ContentStage::from_code(stage.code()), Some(stage));
+    }
+    assert_eq!(ContentStage::from_code(2), None);
+    assert_eq!(ContentStage::from_code(u8::MAX), None);
+    assert!(ContentStage::decode(&mut Reader::new(&[7_u8])).is_err());
+
+    let mut writer = Writer::new();
+    ContentSamples::Single.encode(&mut writer);
+    ContentSamples::Sampled { samples: 2 }.encode(&mut writer);
+    let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
-    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
+    assert_eq!(
+        ContentSamples::decode(&mut reader, 4).unwrap(),
+        ContentSamples::Single
+    );
+    assert_eq!(
+        ContentSamples::decode(&mut reader, 4).unwrap(),
+        ContentSamples::Sampled { samples: 2 }
+    );
     reader.finish().unwrap();
+    for payload in [vec![1_u8, 0, 0, 0, 0], vec![1_u8, 5, 0, 0, 0]] {
+        assert!(ContentSamples::decode(&mut Reader::new(&payload), 4).is_err());
+    }
+    assert!(ContentSamples::decode(&mut Reader::new(&[9_u8]), 4).is_err());
+
+    for (index, gap) in ContentGap::ALL.iter().enumerate() {
+        assert_eq!(gap.code(), index as u8);
+        assert_eq!(ContentGap::from_code(gap.code()), Some(*gap));
+        assert!(!gap.describe().is_empty());
+    }
+    assert_eq!(ContentGap::from_code(10), None);
+    assert_eq!(ContentGap::from_code(u8::MAX), None);
+
+    for completeness in [
+        Completeness::complete(),
+        Completeness {
+            gaps: vec![ContentGap::UnsampledMsaa, ContentGap::Unexplained],
+        },
+    ] {
+        assert_eq!(completeness.is_complete(), completeness.gaps.is_empty());
+        let mut writer = Writer::new();
+        completeness.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(Completeness::decode(&mut reader).unwrap(), completeness);
+        reader.finish().unwrap();
+    }
+    let mut writer = Writer::new();
+    writer.u32(1);
+    writer.u8(99);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    assert!(Completeness::decode(&mut reader).is_err());
+}
+
+#[test]
+fn content_snapshots_round_trip_every_content_kind() {
+    let decoded = round_trip_snapshot(&buffer_snapshot());
+    assert_eq!(decoded.stage, ContentStage::Start);
+    assert_eq!(decoded.resource(), ObjectId::from_raw(15));
+    assert_eq!(decoded.byte_len(), 5);
+    assert!(decoded.is_complete());
+    assert_eq!(decoded.layouts.len(), 1);
+    assert_eq!(decoded.layouts[0].layout, 5);
+    assert!(matches!(
+        decoded.content,
+        Content::Buffer { buffer, ref data }
+            if buffer == ObjectId::from_raw(15) && data == &vec![1, 2, 3, 4, 5]
+    ));
+
+    let decoded = round_trip_snapshot(&alias_snapshot());
     assert_eq!(decoded.stage, ContentStage::End);
     assert_eq!(decoded.resource(), ObjectId::from_raw(15));
+    assert_eq!(decoded.byte_len(), 5);
+    assert!(matches!(
+        decoded.content,
+        Content::Alias {
+            resource,
+            source,
+            bytes
+        } if resource == ObjectId::from_raw(15)
+            && source == ContentStage::Start
+            && bytes == 5
+    ));
+
+    let decoded = round_trip_snapshot(&sparse_snapshot());
     assert_eq!(decoded.byte_len(), 8);
+    assert_eq!(decoded.resource(), ObjectId::from_raw(15));
     let Content::Sparse { source, ranges, .. } = &decoded.content else {
         panic!("expected sparse content");
     };
@@ -271,30 +181,35 @@ fn sparse_snapshot_round_trip_preserves_ranges() {
     assert_eq!(ranges[0].data, [1, 2]);
     assert_eq!((ranges[1].offset, ranges[1].len), (6, 2));
     assert_eq!(ranges[1].data, [3, 4]);
-}
 
-#[test]
-fn verifier_accepts_forward_sparse_snapshot() {
-    let bytes = sparse_snapshot().encode().unwrap();
-    let mut verifier = ContentVerifier::new();
-    verifier.feed(&bytes);
-    let (stage, resource) = verifier.finish().unwrap();
-    assert_eq!(stage, ContentStage::End);
-    assert_eq!(resource, ObjectId::from_raw(15));
-}
+    let memory = ContentSnapshot {
+        stage: ContentStage::Start,
+        layouts: Vec::new(),
+        content: Content::Memory {
+            memory: ObjectId::from_raw(30),
+            ranges: vec![
+                MemoryContentRange {
+                    offset: 128,
+                    data: vec![1, 2],
+                },
+                MemoryContentRange {
+                    offset: 1024,
+                    data: vec![3],
+                },
+            ],
+        },
+        completeness: Completeness::complete(),
+    };
+    let decoded = round_trip_snapshot(&memory);
+    assert_eq!(decoded.byte_len(), 3);
+    assert_eq!(decoded.resource(), ObjectId::from_raw(30));
+    assert!(matches!(
+        decoded.content,
+        Content::Memory { ref ranges, .. }
+            if ranges.len() == 2 && ranges[0].offset == 128 && ranges[1].offset == 1024
+    ));
 
-#[test]
-fn verifier_rejects_backward_sparse_snapshot() {
-    let mut bytes = sparse_snapshot().encode().unwrap();
-    bytes[14] = ContentStage::End.code();
-    let mut verifier = ContentVerifier::new();
-    verifier.feed(&bytes);
-    assert!(verifier.finish().is_err());
-}
-
-#[test]
-fn image_snapshot_round_trip_preserves_layers() {
-    let snapshot = ContentSnapshot {
+    let image = ContentSnapshot {
         stage: ContentStage::End,
         layouts: Vec::new(),
         content: Content::Image {
@@ -316,10 +231,7 @@ fn image_snapshot_round_trip_preserves_layers() {
             gaps: vec![ContentGap::ExtractorUnavailable],
         },
     };
-    let bytes = snapshot.encode().unwrap();
-    let mut reader = Reader::new(&bytes);
-    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
-    reader.finish().unwrap();
+    let decoded = round_trip_snapshot(&image);
     assert_eq!(decoded.stage, ContentStage::End);
     assert!(!decoded.is_complete());
     assert_eq!(decoded.byte_len(), 32);
@@ -335,40 +247,7 @@ fn image_snapshot_round_trip_preserves_layers() {
 }
 
 #[test]
-fn memory_snapshot_round_trip_preserves_ranges() {
-    let snapshot = ContentSnapshot {
-        stage: ContentStage::Start,
-        layouts: Vec::new(),
-        content: Content::Memory {
-            memory: ObjectId::from_raw(30),
-            ranges: vec![
-                MemoryContentRange {
-                    offset: 128,
-                    data: vec![1, 2],
-                },
-                MemoryContentRange {
-                    offset: 1024,
-                    data: vec![3],
-                },
-            ],
-        },
-        completeness: Completeness::complete(),
-    };
-    let bytes = snapshot.encode().unwrap();
-    let mut reader = Reader::new(&bytes);
-    let decoded = ContentSnapshot::decode(&mut reader).unwrap();
-    reader.finish().unwrap();
-    assert_eq!(decoded.byte_len(), 3);
-    assert_eq!(decoded.resource(), ObjectId::from_raw(30));
-    assert!(matches!(
-        decoded.content,
-        Content::Memory { ref ranges, .. }
-            if ranges.len() == 2 && ranges[0].offset == 128 && ranges[1].offset == 1024
-    ));
-}
-
-#[test]
-fn content_accessors_report_samples_and_loss() {
+fn content_image_layers_and_accessors_report_aspects_samples_and_loss() {
     let single = Content::Buffer {
         buffer: ObjectId::NONE,
         data: Vec::new(),
@@ -393,7 +272,6 @@ fn content_accessors_report_samples_and_loss() {
         Some((4, ContentSamples::Sampled { samples: 2 }))
     );
     assert_eq!(multisampled.category(), Category::Texture);
-
     let full = Content::Image {
         image: ObjectId::NONE,
         format: PixelFormat::R8G8B8A8Unorm,
@@ -403,10 +281,7 @@ fn content_accessors_report_samples_and_loss() {
         layers: Vec::new(),
     };
     assert!(!full.lossy());
-}
 
-#[test]
-fn content_layer_lookup_matches_sample_and_aspect() {
     let content = Content::Image {
         image: ObjectId::from_raw(2),
         format: PixelFormat::D24UnormS8Uint,
@@ -449,36 +324,44 @@ fn content_layer_lookup_matches_sample_and_aspect() {
 }
 
 #[test]
-fn verifier_accepts_encoded_buffer_snapshot() {
-    let bytes = buffer_snapshot().encode().unwrap();
-    let mut verifier = ContentVerifier::new();
-    verifier.feed(&bytes);
-    let (stage, resource) = verifier.finish().unwrap();
-    assert_eq!(stage, ContentStage::Start);
-    assert_eq!(resource, ObjectId::from_raw(15));
-}
-
-#[test]
-fn verifier_accepts_byte_at_a_time_feed() {
+fn content_verifier_streams_valid_snapshots_and_rejects_invalid_content() {
     let bytes = buffer_snapshot().encode().unwrap();
     let mut verifier = ContentVerifier::new();
     for byte in &bytes {
         verifier.feed(&[*byte]);
     }
-    assert_eq!(verifier.finish().unwrap().1, ObjectId::from_raw(15));
-}
+    let (stage, resource) = verifier.finish().unwrap();
+    assert_eq!(
+        (stage, resource),
+        (ContentStage::Start, ObjectId::from_raw(15))
+    );
 
-#[test]
-fn verifier_rejects_truncated_snapshot() {
+    for snapshot in [alias_snapshot(), sparse_snapshot()] {
+        let bytes = snapshot.encode().unwrap();
+        let mut verifier = ContentVerifier::new();
+        verifier.feed(&bytes);
+        assert_eq!(
+            verifier.finish().unwrap(),
+            (ContentStage::End, ObjectId::from_raw(15))
+        );
+        let mut backward = bytes;
+        backward[14] = ContentStage::End.code();
+        let mut verifier = ContentVerifier::new();
+        verifier.feed(&backward);
+        assert!(verifier.finish().is_err());
+    }
+
     let bytes = buffer_snapshot().encode().unwrap();
     let mut verifier = ContentVerifier::new();
     verifier.feed(&bytes[..bytes.len() - 2]);
     assert!(verifier.finish().is_err());
-}
+    let mut trailing = bytes;
+    trailing.push(1);
+    let mut verifier = ContentVerifier::new();
+    verifier.feed(&trailing);
+    assert!(verifier.finish().is_err());
 
-#[test]
-fn verifier_rejects_unknown_pixel_format() {
-    let snapshot = ContentSnapshot {
+    let image = ContentSnapshot {
         stage: ContentStage::Start,
         layouts: Vec::new(),
         content: Content::Image {
@@ -491,39 +374,20 @@ fn verifier_rejects_unknown_pixel_format() {
         },
         completeness: Completeness::complete(),
     };
-    let mut bytes = snapshot.encode().unwrap();
-    bytes[14] = 0xFF;
-    bytes[15] = 0xFF;
-    bytes[16] = 0xFF;
-    bytes[17] = 0xFF;
+    let mut bytes = image.encode().unwrap();
+    bytes[14..18].copy_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
     let mut verifier = ContentVerifier::new();
     verifier.feed(&bytes);
     assert!(verifier.finish().is_err());
-}
 
-#[test]
-fn verifier_rejects_trailing_bytes() {
-    let mut bytes = buffer_snapshot().encode().unwrap();
-    bytes.push(1);
-    let mut verifier = ContentVerifier::new();
-    verifier.feed(&bytes);
-    assert!(verifier.finish().is_err());
-}
-
-#[test]
-fn image_content_decode_rejects_unknown_format_code() {
     let mut writer = Writer::new();
     writer.u8(1);
     writer.u32(5);
-    writer.u32(0);
-    put_extent(&mut writer);
+    writer.u32(0xFFFF_FFFF);
     let bytes = writer.finish();
-    let mut reader = Reader::new(&bytes);
-    assert!(Content::decode(&mut reader).is_err());
-}
-
-fn put_extent(writer: &mut Writer) {
-    writer.u32(1);
-    writer.u32(1);
-    writer.u32(1);
+    assert!(matches!(
+        Content::decode(&mut Reader::new(&bytes)),
+        Err(lampas_model::Error::UnknownPixelFormat { .. })
+    ));
+    assert!(Content::decode(&mut Reader::new(&[9_u8])).is_err());
 }
