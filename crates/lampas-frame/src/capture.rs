@@ -6,9 +6,10 @@ use lampas_format::{CaptureReader, Verification};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, Content, ContentSnapshot, ContentStage,
-    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorSetContent,
-    DeviceInfo, HostDescriptorWrite, HostEvent, InstanceInfo, LayoutRange, MemoryBinding, Object,
-    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
+    CustomBorderColorEvent, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
+    DescriptorSetContent, DeviceInfo, HostDescriptorWrite, HostEvent, InstanceInfo, LayoutRange,
+    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin,
+    Submission,
 };
 use thiserror::Error;
 
@@ -361,6 +362,7 @@ pub struct Capture {
     pub micromap_builds: BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
+    pub border_color_events: Vec<CustomBorderColorEvent>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
@@ -700,6 +702,7 @@ impl Capture {
             micromap_builds: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
             host_descriptor_writes: Vec::new(),
+            border_color_events: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
@@ -1111,6 +1114,7 @@ impl Capture {
                 }
                 Record::HostImage(event) => capture.frame_ops.push(FrameOp::HostImage(event)),
                 Record::HostDescriptor(event) => capture.host_descriptor_writes.push(event),
+                Record::HostBorderColor(event) => capture.border_color_events.push(event),
                 Record::HostWrite(write) => capture.frame_ops.push(FrameOp::HostWrite(write)),
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),

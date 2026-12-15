@@ -97,11 +97,18 @@ pub fn split_by_realm(
                 buffer_addresses.insert(*id, *address);
             }
         }
+        let mut ycbcr_conversions = std::collections::HashMap::new();
+        for (id, handle) in &tables.ycbcr_conversions {
+            if scene.owner(*id)? == realm {
+                ycbcr_conversions.insert(*id, *handle);
+            }
+        }
         inputs.tables = PipelineTables {
             shaders,
             pipeline_layouts,
             render_passes,
             buffer_addresses,
+            ycbcr_conversions,
         };
         result.push((realm, inputs));
     }
@@ -114,6 +121,7 @@ pub struct PipelineTables {
     pub pipeline_layouts: std::collections::BTreeMap<ObjectId, vk::PipelineLayout>,
     pub render_passes: std::collections::BTreeMap<ObjectId, vk::RenderPass>,
     pub buffer_addresses: std::collections::BTreeMap<ObjectId, vk::DeviceAddress>,
+    pub ycbcr_conversions: std::collections::HashMap<ObjectId, vk::SamplerYcbcrConversion>,
 }
 
 fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
@@ -256,6 +264,11 @@ impl PipelineInputs {
                     .buffer_addresses
                     .iter()
                     .map(|(id, address)| (*id, *address))
+                    .collect(),
+                ycbcr_conversions: scene
+                    .ycbcr_conversions
+                    .iter()
+                    .map(|(id, handle)| (*id, *handle))
                     .collect(),
             },
             graphics,
@@ -810,6 +823,11 @@ impl Scene {
                 .iter()
                 .map(|(id, address)| (*id, *address))
                 .collect(),
+            ycbcr_conversions: self
+                .ycbcr_conversions
+                .iter()
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
         }
     }
 
@@ -929,7 +947,9 @@ pub(crate) fn compile_graphics(
     let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
         .stages
         .iter()
-        .map(|stage| crate::mapping::MappingBuild::build(&stage.mappings))
+        .map(|stage| {
+            crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+        })
         .collect::<Result<_, Error>>()?;
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
@@ -982,7 +1002,9 @@ pub(crate) fn compile_graphics(
             group
                 .stages
                 .iter()
-                .map(|stage| crate::mapping::MappingBuild::build(&stage.mappings))
+                .map(|stage| {
+                    crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+                })
                 .collect::<Result<_, Error>>()
         })
         .collect::<Result<_, Error>>()?;
@@ -1826,7 +1848,9 @@ fn compile_ray_tracing(
     let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
         .stages
         .iter()
-        .map(|stage| crate::mapping::MappingBuild::build(&stage.mappings))
+        .map(|stage| {
+            crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+        })
         .collect::<Result<_, Error>>()?;
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
@@ -1937,7 +1961,8 @@ fn compile_compute(
     let entry = c_string(&pipeline.stage.entry_point)?;
     let specialization = SpecializationBuild::from(&pipeline.stage);
     let specialization_info = specialization.info();
-    let mapping = crate::mapping::MappingBuild::build(&pipeline.stage.mappings)?;
+    let mapping =
+        crate::mapping::MappingBuild::build(&pipeline.stage.mappings, &tables.ycbcr_conversions)?;
     let mut info = vk::ComputePipelineCreateInfo::default()
         .flags(replay_pipeline_flags(pipeline.flags))
         .stage(

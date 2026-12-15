@@ -666,10 +666,27 @@ impl SamplerYcbcrConversion {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplerCustomBorderColor {
     pub color: [u32; 4],
     pub format: u32,
+}
+
+impl SamplerCustomBorderColor {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        for component in self.color {
+            writer.u32(component);
+        }
+        writer.u32(self.format);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            color: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+            format: reader.u32()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

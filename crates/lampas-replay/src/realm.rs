@@ -3,9 +3,19 @@ use std::ffi::CStr;
 
 use ash::vk;
 use lampas_frame::Capture;
+use lampas_model::vulkan::SamplerCustomBorderColor;
 
 use crate::device::{DevicePlan, Profile};
 use crate::error::{Error, check};
+
+struct BorderColorTable {
+    registered: BTreeMap<u32, ([u32; 4], u32)>,
+    private: BTreeMap<u32, ([u32; 4], u32)>,
+    private_by_color: BTreeMap<([u32; 4], u32), u32>,
+    explicit_indices: std::collections::BTreeSet<u32>,
+    next_private: u32,
+    private_limit: u32,
+}
 
 pub struct Realm {
     pub device: ash::Device,
@@ -31,7 +41,7 @@ pub struct Realm {
     pub render_pass2: bool,
     pub device_index: usize,
     pub name: String,
-    pub registered_border_colors: std::sync::Mutex<BTreeMap<u32, ([u32; 4], u32)>>,
+    border_colors: std::sync::Mutex<BorderColorTable>,
 }
 
 impl Realm {
@@ -144,6 +154,14 @@ impl Realm {
         } else {
             None
         };
+        let custom_border_color_limit = if enabled_extensions
+            .iter()
+            .any(|name| name == "VK_EXT_custom_border_color")
+        {
+            query_custom_border_color_limit(entry, instance, physical)?
+        } else {
+            0
+        };
         let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
             .iter()
             .map(|name| crate::context::c_string(name))
@@ -186,6 +204,7 @@ impl Realm {
             upload_family,
             name,
             host_pointer_alignment,
+            custom_border_color_limit,
         ) {
             Ok(realm) => Ok(realm),
             Err(error) => Err(error),
@@ -205,6 +224,7 @@ impl Realm {
         upload_family: Option<u32>,
         name: String,
         host_pointer_alignment: Option<u64>,
+        custom_border_color_limit: u32,
     ) -> Result<Self, Error> {
         let cleanup = |device: &ash::Device| unsafe {
             device.destroy_device(None);
@@ -324,37 +344,36 @@ impl Realm {
             render_pass2: profile.render_pass2(),
             device_index,
             name,
-            registered_border_colors: std::sync::Mutex::new(BTreeMap::new()),
+            border_colors: std::sync::Mutex::new(BorderColorTable {
+                registered: BTreeMap::new(),
+                private: BTreeMap::new(),
+                private_by_color: BTreeMap::new(),
+                explicit_indices: std::collections::BTreeSet::new(),
+                next_private: 0,
+                private_limit: custom_border_color_limit,
+            }),
         })
     }
 
-    pub fn ensure_custom_border_color(
-        &self,
-        index: u32,
-        color: &lampas_model::vulkan::SamplerCustomBorderColor,
-    ) -> Result<(), Error> {
-        let mut registered = self
-            .registered_border_colors
+    pub fn plan_private_custom_border_colors(&self, explicit: &std::collections::BTreeSet<u32>) {
+        let mut table = self
+            .border_colors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = (color.color, color.format);
-        if registered.get(&index) == Some(&key) {
-            return Ok(());
-        }
-        if registered.remove(&index).is_some() {
-            let unregister = self
-                .optional
-                .unregister_custom_border_color
-                .ok_or(Error::MissingExtension(
-                    "vkUnregisterCustomBorderColorEXT, which replay needs to replace a registered custom border color",
-                ))?;
-            unsafe { unregister(self.device.handle(), index) };
-        }
+        table.explicit_indices = explicit.clone();
+        table.next_private = 0;
+    }
+
+    fn register_custom_border_color_raw(
+        &self,
+        index: u32,
+        color: &SamplerCustomBorderColor,
+    ) -> Result<(), Error> {
         let register = self
             .optional
             .register_custom_border_color
             .ok_or(Error::MissingExtension(
-                "vkRegisterCustomBorderColorEXT, which replay needs for indexed custom border colors",
+                "vkRegisterCustomBorderColorEXT, which replay needs for descriptor heap custom border colors",
             ))?;
         let info = vk::SamplerCustomBorderColorCreateInfoEXT::default()
             .custom_border_color(vk::ClearColorValue {
@@ -374,7 +393,101 @@ impl Realm {
                 "replay requested custom border color index {index}, but the device registered it at {requested} instead"
             )));
         }
-        registered.insert(index, key);
+        Ok(())
+    }
+
+    fn unregister_custom_border_color_raw(&self, index: u32) -> Result<(), Error> {
+        let unregister = self
+            .optional
+            .unregister_custom_border_color
+            .ok_or(Error::MissingExtension(
+                "vkUnregisterCustomBorderColorEXT, which replay needs to replace a registered custom border color",
+            ))?;
+        unsafe { unregister(self.device.handle(), index) };
+        Ok(())
+    }
+
+    pub fn private_custom_border_color_index(
+        &self,
+        color: &SamplerCustomBorderColor,
+    ) -> Result<u32, Error> {
+        let key = (color.color, color.format);
+        let mut table = self
+            .border_colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = table.private_by_color.get(&key) {
+            return Ok(*index);
+        }
+        while table.explicit_indices.contains(&table.next_private) {
+            table.next_private =
+                table
+                    .next_private
+                    .checked_add(1)
+                    .ok_or(Error::UnsupportedCapture(
+                        "replay overflowed the custom border color index range".to_owned(),
+                    ))?;
+        }
+        let index = table.next_private;
+        if index >= table.private_limit {
+            return Err(Error::UnsupportedCapture(format!(
+                "replay exhausted the captured device's {limit} custom border color slot(s) while rebuilding implicit sampler border colors at index {index}",
+                limit = table.private_limit
+            )));
+        }
+        self.register_custom_border_color_raw(index, color)?;
+        table.next_private = index.checked_add(1).ok_or(Error::UnsupportedCapture(
+            "replay overflowed the custom border color index range".to_owned(),
+        ))?;
+        table.registered.insert(index, key);
+        table.private.insert(index, key);
+        table.private_by_color.insert(key, index);
+        Ok(index)
+    }
+
+    pub fn sync_custom_border_colors(
+        &self,
+        explicit: &BTreeMap<u32, SamplerCustomBorderColor>,
+    ) -> Result<(), Error> {
+        let mut table = self
+            .border_colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut desired = table.private.clone();
+        for (index, color) in explicit {
+            let key = (color.color, color.format);
+            if let Some(private) = table.private.get(index)
+                && *private != key
+            {
+                return Err(Error::UnsupportedCapture(format!(
+                    "replay tried to register captured custom border color index {index} over its private implicit sampler index with a different value"
+                )));
+            }
+            desired.insert(*index, key);
+        }
+        let removals: Vec<u32> = table
+            .registered
+            .iter()
+            .filter_map(|(index, current)| (desired.get(index) != Some(current)).then_some(*index))
+            .collect();
+        for index in removals {
+            self.unregister_custom_border_color_raw(index)?;
+            table.registered.remove(&index);
+        }
+        let additions: Vec<(u32, ([u32; 4], u32))> = desired
+            .iter()
+            .filter_map(|(index, key)| {
+                (table.registered.get(index) != Some(key)).then_some((*index, *key))
+            })
+            .collect();
+        for (index, key) in additions {
+            let color = SamplerCustomBorderColor {
+                color: key.0,
+                format: key.1,
+            };
+            self.register_custom_border_color_raw(index, &color)?;
+            table.registered.insert(index, key);
+        }
         Ok(())
     }
 
@@ -672,6 +785,30 @@ fn query_host_pointer_alignment(
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
     unsafe { query(physical, &mut properties) };
     Ok(host.min_imported_host_pointer_alignment.max(1))
+}
+
+fn query_custom_border_color_limit(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<u32, Error> {
+    let pointer = unsafe {
+        entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceProperties2".as_ptr())
+    }
+    .or_else(|| unsafe {
+        entry.get_instance_proc_addr(
+            instance.handle(),
+            c"vkGetPhysicalDeviceProperties2KHR".as_ptr(),
+        )
+    })
+    .ok_or(Error::MissingExtension(
+        "VK_KHR_get_physical_device_properties2, which replay needs to query the captured VK_EXT_custom_border_color sampler limit",
+    ))?;
+    let query: vk::PFN_vkGetPhysicalDeviceProperties2 = unsafe { std::mem::transmute(pointer) };
+    let mut custom = vk::PhysicalDeviceCustomBorderColorPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut custom);
+    unsafe { query(physical, &mut properties) };
+    Ok(custom.max_custom_border_color_samplers)
 }
 
 fn version_text(version: u32) -> String {

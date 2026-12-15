@@ -1,9 +1,10 @@
 use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::vulkan::{
-    CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorBufferLayout,
-    DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout, HostDescriptorRange,
-    HostDescriptorWrite, Memory, Object, QueryKind, ResourceDescriptor, Semaphore,
+    CommandPool, CustomBorderColorEvent, CustomBorderColorOp, DedicatedMemory,
+    DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorKind,
+    DescriptorSet, DescriptorSetLayout, HostDescriptorRange, HostDescriptorWrite, Memory, Object,
+    QueryKind, ResourceDescriptor, Semaphore,
 };
 
 use crate::state::{self, AttachmentLayouts, ResourceEntry, tables};
@@ -1464,6 +1465,76 @@ pub unsafe extern "system" fn write_sampler_descriptors(
         );
     }
     result
+}
+
+fn capture_device_index(device: vk::Device, function: &str) -> Option<u32> {
+    let index = state::device_index_of_handle(device.as_raw() as usize);
+    if index.is_none() {
+        state::blocker_now(format!(
+            "{function} was called on a device the capture does not know, so its custom border color timeline cannot be replayed"
+        ));
+    }
+    index
+}
+
+pub unsafe extern "system" fn register_custom_border_color(
+    device: vk::Device,
+    border_color: *const vk::SamplerCustomBorderColorCreateInfoEXT<'static>,
+    request_index: vk::Bool32,
+    index: *mut u32,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(register) = state::next_function(
+        next.register_custom_border_color,
+        "vkRegisterCustomBorderColorEXT",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { register(device, border_color, request_index, index) };
+    if result == vk::Result::SUCCESS
+        && !border_color.is_null()
+        && !index.is_null()
+        && state::tables().capturing()
+        && let Some(device) = capture_device_index(device, "vkRegisterCustomBorderColorEXT")
+    {
+        let color = translate::sampler_custom_border_color(unsafe { &*border_color });
+        let registered = unsafe { *index };
+        state::record_custom_border_color(CustomBorderColorEvent {
+            sequence: 0,
+            frame_index: 0,
+            device,
+            op: CustomBorderColorOp::Register {
+                index: registered,
+                color,
+            },
+        });
+    }
+    result
+}
+
+pub unsafe extern "system" fn unregister_custom_border_color(device: vk::Device, index: u32) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(unregister) = state::next_function(
+        next.unregister_custom_border_color,
+        "vkUnregisterCustomBorderColorEXT",
+    ) else {
+        return;
+    };
+    unsafe { unregister(device, index) };
+    if state::tables().capturing()
+        && let Some(device) = capture_device_index(device, "vkUnregisterCustomBorderColorEXT")
+    {
+        state::record_custom_border_color(CustomBorderColorEvent {
+            sequence: 0,
+            frame_index: 0,
+            device,
+            op: CustomBorderColorOp::Unregister { index },
+        });
+    }
 }
 
 fn descriptor_buffer_content(

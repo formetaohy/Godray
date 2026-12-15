@@ -2657,78 +2657,27 @@ impl Scene {
         id: ObjectId,
         sampler: &lampas_model::vulkan::Sampler,
     ) -> Result<(), Error> {
-        let mut info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::from_raw(sampler.mag_filter as i32))
-            .min_filter(vk::Filter::from_raw(sampler.min_filter as i32))
-            .mipmap_mode(vk::SamplerMipmapMode::from_raw(sampler.mipmap_mode as i32))
-            .address_mode_u(vk::SamplerAddressMode::from_raw(sampler.address_u as i32))
-            .address_mode_v(vk::SamplerAddressMode::from_raw(sampler.address_v as i32))
-            .address_mode_w(vk::SamplerAddressMode::from_raw(sampler.address_w as i32))
-            .anisotropy_enable(sampler.anisotropy_enable)
-            .max_anisotropy(sampler.anisotropy.max(1.0))
-            .compare_enable(sampler.compare_enable)
-            .compare_op(vk::CompareOp::from_raw(sampler.compare as i32))
-            .mip_lod_bias(sampler.mip_lod_bias)
-            .min_lod(sampler.min_lod)
-            .max_lod(sampler.max_lod)
-            .border_color(vk::BorderColor::from_raw(sampler.border_color as i32))
-            .unnormalized_coordinates(sampler.unnormalized);
-        let mut custom_border = sampler.custom_border_color.as_ref().map(|custom| {
-            vk::SamplerCustomBorderColorCreateInfoEXT::default()
-                .custom_border_color(vk::ClearColorValue {
-                    uint32: custom.color,
-                })
-                .format(vk::Format::from_raw(custom.format as i32))
-        });
-        let mut border_index = match (
-            sampler.custom_border_color_index,
-            sampler.custom_border_color.as_ref(),
-        ) {
-            (Some(index), Some(color)) => {
-                if matches!(
-                    sampler.border_color,
-                    crate::context::BORDER_COLOR_FLOAT_CUSTOM_EXT
-                        | crate::context::BORDER_COLOR_INT_CUSTOM_EXT
-                ) {
-                    context.ensure_custom_border_color(index, color)?;
-                }
-                Some(crate::context::SamplerCustomBorderColorIndexCreateInfo {
-                    s_type: crate::context::SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
-                    p_next: std::ptr::null(),
-                    index,
-                })
-            }
-            _ => None,
+        let implicit_index = if sampler.custom_border_color_index.is_none()
+            && matches!(
+                sampler.border_color,
+                crate::context::BORDER_COLOR_FLOAT_CUSTOM_EXT
+                    | crate::context::BORDER_COLOR_INT_CUSTOM_EXT
+            ) {
+            sampler
+                .custom_border_color
+                .as_ref()
+                .map(|color| context.private_custom_border_color_index(color))
+                .transpose()?
+        } else {
+            None
         };
-        if let (Some(custom), Some(index)) = (custom_border.as_mut(), border_index.as_mut()) {
-            custom.p_next =
-                (index as *const crate::context::SamplerCustomBorderColorIndexCreateInfo).cast();
-        }
-        let mut reduction = sampler.reduction_mode.map(|mode| {
-            vk::SamplerReductionModeCreateInfo::default()
-                .reduction_mode(vk::SamplerReductionMode::from_raw(mode as i32))
-        });
-        let mut ycbcr = match sampler.ycbcr_conversion {
-            Some(conversion) => {
-                let handle = *self
-                    .ycbcr_conversions
-                    .get(&conversion)
-                    .ok_or(Error::MissingObject(conversion.raw()))?;
-                Some(vk::SamplerYcbcrConversionInfo::default().conversion(handle))
-            }
-            None => None,
-        };
-        if let Some(custom) = custom_border.as_mut() {
-            info = info.push_next(custom);
-        }
-        if let Some(reduction) = reduction.as_mut() {
-            info = info.push_next(reduction);
-        }
-        if let Some(ycbcr) = ycbcr.as_mut() {
-            info = info.push_next(ycbcr);
-        }
+        let build = crate::sampler::SamplerBuild::build(
+            sampler,
+            |id| self.ycbcr_conversions.get(&id).copied(),
+            implicit_index,
+        )?;
         let handle = check("vkCreateSampler", unsafe {
-            context.device.create_sampler(&info, None)
+            context.device.create_sampler(build.info(), None)
         })?;
         self.samplers.insert(id, handle);
         Ok(())
@@ -2937,7 +2886,8 @@ impl Scene {
         if shader.required_subgroup_size.is_some() {
             info = info.push_next(&mut subgroup);
         }
-        let mapping = crate::mapping::MappingBuild::build(&shader.mappings)?;
+        let mapping =
+            crate::mapping::MappingBuild::build(&shader.mappings, &self.ycbcr_conversions)?;
         if let Some(mapping) = mapping.as_ref() {
             info.p_next = mapping.as_ptr();
         }

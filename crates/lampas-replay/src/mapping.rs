@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use ash::vk;
+use lampas_core::ObjectId;
 use lampas_model::vulkan::mapping::{
     RawConstantOffset, RawHeapData, RawIndirectAddress, RawIndirectIndex, RawIndirectIndexArray,
     RawMappingSourceData, RawPushIndex, RawShaderMapping, RawShaderMappingInfo,
@@ -10,15 +12,19 @@ use lampas_model::vulkan::mapping::{
 use lampas_model::vulkan::{MappingSource, Sampler, ShaderMapping};
 
 use crate::error::Error;
+use crate::sampler::SamplerBuild;
 
 pub struct MappingBuild {
     header: RawShaderMappingInfo,
     mappings: Vec<RawShaderMapping>,
-    samplers: Vec<vk::SamplerCreateInfo<'static>>,
+    samplers: Vec<SamplerBuild>,
 }
 
 impl MappingBuild {
-    pub fn build(mappings: &[ShaderMapping]) -> Result<Option<Self>, Error> {
+    pub fn build(
+        mappings: &[ShaderMapping],
+        ycbcr_conversions: &HashMap<ObjectId, vk::SamplerYcbcrConversion>,
+    ) -> Result<Option<Self>, Error> {
         if mappings.is_empty() {
             return Ok(None);
         }
@@ -27,10 +33,17 @@ impl MappingBuild {
         for mapping in mappings {
             let sampler = match embedded_sampler(&mapping.source) {
                 Some(sampler) => {
-                    samplers.push(sampler_info(sampler)?);
+                    let build = SamplerBuild::build(
+                        sampler,
+                        |id| ycbcr_conversions.get(&id).copied(),
+                        None,
+                    )?;
+                    samplers.push(build);
                     Some(
-                        (samplers.last().expect("sampler was just pushed")
-                            as *const vk::SamplerCreateInfo<'static>)
+                        samplers
+                            .last()
+                            .expect("sampler was just pushed")
+                            .as_ptr()
                             .cast::<c_void>(),
                     )
                 }
@@ -78,35 +91,6 @@ fn embedded_sampler(source: &MappingSource) -> Option<&Sampler> {
         | MappingSource::ShaderRecordIndex { sampler, .. } => sampler.as_ref(),
         _ => None,
     }
-}
-
-fn sampler_info(sampler: &Sampler) -> Result<vk::SamplerCreateInfo<'static>, Error> {
-    if sampler.custom_border_color.is_some()
-        || sampler.custom_border_color_index.is_some()
-        || sampler.reduction_mode.is_some()
-        || sampler.ycbcr_conversion.is_some()
-    {
-        return Err(Error::UnsupportedCapture(
-            "a descriptor heap mapping embedded sampler carried pNext structures, which replay does not model"
-                .to_owned(),
-        ));
-    }
-    Ok(vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::from_raw(sampler.mag_filter as i32))
-        .min_filter(vk::Filter::from_raw(sampler.min_filter as i32))
-        .mipmap_mode(vk::SamplerMipmapMode::from_raw(sampler.mipmap_mode as i32))
-        .address_mode_u(vk::SamplerAddressMode::from_raw(sampler.address_u as i32))
-        .address_mode_v(vk::SamplerAddressMode::from_raw(sampler.address_v as i32))
-        .address_mode_w(vk::SamplerAddressMode::from_raw(sampler.address_w as i32))
-        .anisotropy_enable(sampler.anisotropy_enable)
-        .max_anisotropy(sampler.anisotropy.max(1.0))
-        .compare_enable(sampler.compare_enable)
-        .compare_op(vk::CompareOp::from_raw(sampler.compare as i32))
-        .mip_lod_bias(sampler.mip_lod_bias)
-        .min_lod(sampler.min_lod)
-        .max_lod(sampler.max_lod)
-        .border_color(vk::BorderColor::from_raw(sampler.border_color as i32))
-        .unnormalized_coordinates(sampler.unnormalized))
 }
 
 fn source_data(
@@ -307,6 +291,10 @@ mod tests {
         }
     }
 
+    fn no_ycbcr() -> HashMap<ObjectId, vk::SamplerYcbcrConversion> {
+        HashMap::new()
+    }
+
     #[test]
     fn build_lays_out_mappings_and_sampler_pointer() {
         let source = MappingSource::ConstantOffset {
@@ -316,7 +304,9 @@ mod tests {
             sampler_heap_array_stride: 32,
             sampler: Some(sampler()),
         };
-        let build = MappingBuild::build(&[mapping(source)]).unwrap().unwrap();
+        let build = MappingBuild::build(&[mapping(source)], &no_ycbcr())
+            .unwrap()
+            .unwrap();
         let header = unsafe { &*(build.as_ptr() as *const RawShaderMappingInfo) };
         assert_eq!(header.mapping_count, 1);
         let raw = unsafe { &*header.mappings };
@@ -337,9 +327,12 @@ mod tests {
 
     #[test]
     fn build_encodes_push_data_without_a_sampler() {
-        let build = MappingBuild::build(&[mapping(MappingSource::PushData { offset: 7 })])
-            .unwrap()
-            .unwrap();
+        let build = MappingBuild::build(
+            &[mapping(MappingSource::PushData { offset: 7 })],
+            &no_ycbcr(),
+        )
+        .unwrap()
+        .unwrap();
         let header = unsafe { &*(build.as_ptr() as *const RawShaderMappingInfo) };
         let raw = unsafe { &*header.mappings };
         assert_eq!(raw.source, SOURCE_PUSH_DATA);
@@ -347,9 +340,17 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_embedded_sampler_chains() {
+    fn build_keeps_embedded_sampler_pnext_structures() {
         let mut sampler = sampler();
         sampler.reduction_mode = Some(2);
+        sampler.custom_border_color = Some(lampas_model::vulkan::SamplerCustomBorderColor {
+            color: [1, 2, 3, 4],
+            format: 109,
+        });
+        sampler.custom_border_color_index = Some(7);
+        sampler.ycbcr_conversion = Some(ObjectId::from_raw(9));
+        let mut ycbcr = std::collections::HashMap::new();
+        ycbcr.insert(ObjectId::from_raw(9), vk::SamplerYcbcrConversion::null());
         let source = MappingSource::ConstantOffset {
             heap_offset: 0,
             heap_array_stride: 0,
@@ -357,13 +358,50 @@ mod tests {
             sampler_heap_array_stride: 0,
             sampler: Some(sampler),
         };
-        let result = MappingBuild::build(&[mapping(source)]);
-        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+        let build = MappingBuild::build(&[mapping(source)], &ycbcr)
+            .unwrap()
+            .unwrap();
+        let header = unsafe { &*(build.as_ptr() as *const RawShaderMappingInfo) };
+        let raw = unsafe { &*header.mappings };
+        let source_data = unsafe { &raw.source_data.constant_offset };
+        let sampler = unsafe {
+            &*source_data
+                .embedded_sampler
+                .cast::<vk::SamplerCreateInfo<'_>>()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut node = sampler.p_next;
+        while !node.is_null() {
+            let header = unsafe { &*(node.cast::<vk::BaseOutStructure<'_>>()) };
+            seen.insert(header.s_type.as_raw());
+            node = header.p_next.cast();
+        }
+        assert!(
+            seen.contains(&vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT.as_raw())
+        );
+        assert!(seen.contains(&crate::context::SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT));
+        assert!(seen.contains(&vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO.as_raw()));
+        assert!(seen.contains(&vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw()));
+    }
+
+    #[test]
+    fn build_rejects_missing_ycbcr_conversion() {
+        let mut sampler = sampler();
+        sampler.ycbcr_conversion = Some(ObjectId::from_raw(9));
+        let source = MappingSource::ConstantOffset {
+            heap_offset: 0,
+            heap_array_stride: 0,
+            sampler_heap_offset: 0,
+            sampler_heap_array_stride: 0,
+            sampler: Some(sampler),
+        };
+        let result = MappingBuild::build(&[mapping(source)], &no_ycbcr());
+        assert!(matches!(result, Err(Error::MissingObject(9))));
     }
 
     #[test]
     fn empty_mappings_do_not_build_a_chain() {
-        assert!(MappingBuild::build(&[]).unwrap().is_none());
+        assert!(MappingBuild::build(&[], &no_ycbcr()).unwrap().is_none());
     }
 
     #[test]

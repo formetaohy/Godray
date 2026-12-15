@@ -4,9 +4,10 @@ use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_model::record::CommandRun;
 use lampas_model::vulkan::{
-    CaptureInfo, ContentSamples, ContentStage, HostDescriptorRange, HostDescriptorWrite,
-    InstanceInfo, PhysicalDeviceInfo, QueryPoolReset, QueueInfo, RecordingBegin,
-    ResourceDescriptor, Sampler, SamplerCustomBorderColor, SubresourceRange,
+    CaptureInfo, ContentSamples, ContentStage, CustomBorderColorEvent, CustomBorderColorOp,
+    HostDescriptorRange, HostDescriptorWrite, InstanceInfo, PhysicalDeviceInfo, QueryPoolReset,
+    QueueInfo, RecordingBegin, ResourceDescriptor, Sampler, SamplerCustomBorderColor,
+    SubresourceRange,
 };
 use lampas_model::{Error, Record};
 
@@ -686,6 +687,57 @@ fn host_descriptor_sampler_round_trips() {
             assert_eq!(write.ranges[0].memory, ObjectId::from_raw(14));
             assert_eq!(write.ranges[0].offset, 256);
             assert_eq!(write.ranges[0].size, 32);
+        }
+        record => panic!("unexpected record {record:?}"),
+    }
+}
+
+#[test]
+fn custom_border_color_events_round_trip_in_order() {
+    let register = Record::HostBorderColor(CustomBorderColorEvent {
+        sequence: 21,
+        frame_index: 4,
+        device: 1,
+        op: CustomBorderColorOp::Register {
+            index: 7,
+            color: SamplerCustomBorderColor {
+                color: [0x3f800000, 0, 0xbf800000, 0x3f000000],
+                format: 109,
+            },
+        },
+    });
+    assert_eq!(register.chunk_id(), ids::HOST_BORDER_COLOR);
+    assert_eq!(register.category(), Category::Metadata);
+    match round_trip(&register) {
+        Record::HostBorderColor(event) => {
+            assert_eq!(event.sequence, 21);
+            assert_eq!(event.frame_index, 4);
+            assert_eq!(event.device, 1);
+            assert_eq!(
+                event.op,
+                CustomBorderColorOp::Register {
+                    index: 7,
+                    color: SamplerCustomBorderColor {
+                        color: [0x3f800000, 0, 0xbf800000, 0x3f000000],
+                        format: 109,
+                    },
+                }
+            );
+        }
+        record => panic!("unexpected record {record:?}"),
+    }
+    let unregister = Record::HostBorderColor(CustomBorderColorEvent {
+        sequence: 22,
+        frame_index: 4,
+        device: 0,
+        op: CustomBorderColorOp::Unregister { index: 7 },
+    });
+    match round_trip(&unregister) {
+        Record::HostBorderColor(event) => {
+            assert_eq!(event.sequence, 22);
+            assert_eq!(event.frame_index, 4);
+            assert_eq!(event.device, 0);
+            assert_eq!(event.op, CustomBorderColorOp::Unregister { index: 7 });
         }
         record => panic!("unexpected record {record:?}"),
     }

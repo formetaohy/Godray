@@ -8,11 +8,11 @@ use lampas_format::{ChunkSpool, LiveWriter, SectionKind, SpoolTarget};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, DescriptorBindingContent, DescriptorContent,
-    DescriptorCounts, DescriptorKind, DeviceInfo, HostDescriptorWrite, LinearImageMemory,
-    MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryCalibration,
-    QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo, RecordingBegin,
-    SubresourceLayouts, SubresourceMemory, SubresourceRange,
+    AccelerationStructureBuild, Acquire, CustomBorderColorEvent, DescriptorBindingContent,
+    DescriptorContent, DescriptorCounts, DescriptorKind, DeviceInfo, HostDescriptorWrite,
+    LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo,
+    QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo,
+    RecordingBegin, SubresourceLayouts, SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -2747,6 +2747,16 @@ pub fn record_host_descriptor(mut write: HostDescriptorWrite) {
     write.sequence = layer.next_sequence();
     write.frame_index = layer.frame_index;
     tables().push_meta_record(Record::HostDescriptor(write));
+}
+
+pub fn record_custom_border_color(mut event: CustomBorderColorEvent) {
+    let mut layer = layer();
+    if !layer.capturing() {
+        return;
+    }
+    event.sequence = layer.next_sequence();
+    event.frame_index = layer.frame_index;
+    tables().push_meta_record(Record::HostBorderColor(event));
 }
 
 pub fn memory_buffer_owners(memory: ObjectId) -> Vec<ObjectId> {

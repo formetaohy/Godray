@@ -708,6 +708,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkWriteSamplerDescriptorsEXT" => {
             entry(crate::object::write_sampler_descriptors as *const ())
         }
+        b"vkRegisterCustomBorderColorEXT" => {
+            entry(crate::object::register_custom_border_color as *const ())
+        }
+        b"vkUnregisterCustomBorderColorEXT" => {
+            entry(crate::object::unregister_custom_border_color as *const ())
+        }
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
         b"vkQueueBindSparse" => entry(crate::queue::bind_sparse as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),

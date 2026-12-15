@@ -313,6 +313,7 @@ pub enum Record {
     SparseBind(crate::vulkan::SparseBind),
     HostImage(crate::vulkan::HostImageEvent),
     HostDescriptor(crate::vulkan::HostDescriptorWrite),
+    HostBorderColor(crate::vulkan::CustomBorderColorEvent),
     HostWrite(crate::vulkan::HostWrite),
     Indirect2Layout {
         recording: u32,
@@ -367,6 +368,7 @@ impl Record {
             Self::SparseBind(_) => ids::SPARSE_BIND,
             Self::HostImage(_) => ids::HOST_IMAGE,
             Self::HostDescriptor(_) => ids::HOST_DESCRIPTOR,
+            Self::HostBorderColor(_) => ids::HOST_BORDER_COLOR,
             Self::HostWrite(_) => ids::HOST_WRITE,
             Self::Indirect2Layout { .. } => ids::INDIRECT2_LAYOUT,
             Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
@@ -537,6 +539,7 @@ impl Record {
             Self::SparseBind(bind) => bind.encode(&mut writer)?,
             Self::HostImage(event) => event.encode(&mut writer)?,
             Self::HostDescriptor(event) => event.encode(&mut writer)?,
+            Self::HostBorderColor(event) => event.encode(&mut writer)?,
             Self::HostWrite(write) => write.encode(&mut writer)?,
             Self::Indirect2Layout {
                 recording,
@@ -704,6 +707,8 @@ impl Record {
             Self::HostImage(crate::vulkan::HostImageEvent::decode(&mut reader)?)
         } else if id == ids::HOST_DESCRIPTOR {
             Self::HostDescriptor(crate::vulkan::HostDescriptorWrite::decode(&mut reader)?)
+        } else if id == ids::HOST_BORDER_COLOR {
+            Self::HostBorderColor(crate::vulkan::CustomBorderColorEvent::decode(&mut reader)?)
         } else if id == ids::HOST_WRITE {
             Self::HostWrite(crate::vulkan::HostWrite::decode(&mut reader)?)
         } else if id == ids::INDIRECT2_LAYOUT {

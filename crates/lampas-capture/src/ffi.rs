@@ -1497,6 +1497,13 @@ pub type FnWriteResourceDescriptors =
     unsafe extern "system" fn(vk::Device, u32, *const c_void, *const c_void) -> vk::Result;
 pub type FnWriteSamplerDescriptors =
     unsafe extern "system" fn(vk::Device, u32, *const c_void, *const c_void) -> vk::Result;
+pub type FnRegisterCustomBorderColor = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::SamplerCustomBorderColorCreateInfoEXT<'static>,
+    vk::Bool32,
+    *mut u32,
+) -> vk::Result;
+pub type FnUnregisterCustomBorderColor = unsafe extern "system" fn(vk::Device, u32);
 pub type FnTransitionImageLayout = unsafe extern "system" fn(
     vk::Device,
     u32,
@@ -1879,6 +1886,8 @@ pub struct DeviceNext {
     pub cmd_draw_indirect_byte_count: Option<FnCmdDrawIndirectByteCount>,
     pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
     pub write_sampler_descriptors: Option<FnWriteSamplerDescriptors>,
+    pub register_custom_border_color: Option<FnRegisterCustomBorderColor>,
+    pub unregister_custom_border_color: Option<FnUnregisterCustomBorderColor>,
     pub transition_image_layout: Option<FnTransitionImageLayout>,
     pub copy_image_to_memory: Option<FnCopyImageToMemory>,
     pub copy_memory_to_image: Option<FnCopyMemoryToImage>,
@@ -2539,6 +2548,8 @@ impl DeviceNext {
                 cmd_draw_indirect_byte_count: load_optional!(c"vkCmdDrawIndirectByteCountEXT"),
                 write_resource_descriptors: load_optional!(c"vkWriteResourceDescriptorsEXT"),
                 write_sampler_descriptors: load_optional!(c"vkWriteSamplerDescriptorsEXT"),
+                register_custom_border_color: load_optional!(c"vkRegisterCustomBorderColorEXT"),
+                unregister_custom_border_color: load_optional!(c"vkUnregisterCustomBorderColorEXT"),
                 transition_image_layout: load_alias!(
                     c"vkTransitionImageLayout",
                     c"vkTransitionImageLayoutEXT"

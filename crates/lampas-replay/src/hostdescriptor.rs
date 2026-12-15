@@ -5,12 +5,12 @@ use crate::context::{
     BORDER_COLOR_FLOAT_CUSTOM_EXT, BORDER_COLOR_INT_CUSTOM_EXT, DeviceAddressRange, Extent2D,
     HostAddressRangeMut, ImageDescriptorInfo, ImageViewAstcDecodeMode, ImageViewMinLodCreateInfo,
     ImageViewSampleWeightCreateInfo, ImageViewSlicedCreateInfo, Offset2D, ResourceDescriptorInfo,
-    SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT, SamplerCustomBorderColorIndexCreateInfo,
     TexelBufferDescriptorInfo,
 };
 use crate::error::Error;
 use crate::federation::Federation;
 use crate::object::Scene;
+use crate::sampler::SamplerBuild;
 
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
@@ -56,25 +56,6 @@ fn writes_before_frame(
     selected
 }
 
-fn sampler_base(sampler: &lampas_model::vulkan::Sampler) -> vk::SamplerCreateInfo<'static> {
-    vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::from_raw(sampler.mag_filter as i32))
-        .min_filter(vk::Filter::from_raw(sampler.min_filter as i32))
-        .mipmap_mode(vk::SamplerMipmapMode::from_raw(sampler.mipmap_mode as i32))
-        .address_mode_u(vk::SamplerAddressMode::from_raw(sampler.address_u as i32))
-        .address_mode_v(vk::SamplerAddressMode::from_raw(sampler.address_v as i32))
-        .address_mode_w(vk::SamplerAddressMode::from_raw(sampler.address_w as i32))
-        .anisotropy_enable(sampler.anisotropy_enable)
-        .max_anisotropy(sampler.anisotropy.max(1.0))
-        .compare_enable(sampler.compare_enable)
-        .compare_op(vk::CompareOp::from_raw(sampler.compare as i32))
-        .mip_lod_bias(sampler.mip_lod_bias)
-        .min_lod(sampler.min_lod)
-        .max_lod(sampler.max_lod)
-        .border_color(vk::BorderColor::from_raw(sampler.border_color as i32))
-        .unnormalized_coordinates(sampler.unnormalized)
-}
-
 fn apply_sampler_one(
     federation: &Federation,
     capture: &Capture,
@@ -94,6 +75,7 @@ fn apply_sampler_one(
         .optional
         .write_sampler_descriptors
         .ok_or(Error::MissingExtension("VK_EXT_descriptor_heap"))?;
+    let mut builds = Vec::with_capacity(write.samplers.len());
     for sampler in &write.samplers {
         if sampler.ycbcr_conversion.is_some() {
             return Err(Error::UnsupportedCapture(
@@ -101,73 +83,27 @@ fn apply_sampler_one(
                     .to_owned(),
             ));
         }
-    }
-    let mut custom = Vec::with_capacity(write.samplers.len());
-    let mut index_info = Vec::with_capacity(write.samplers.len());
-    let mut reduction = Vec::with_capacity(write.samplers.len());
-    let mut plans = Vec::with_capacity(write.samplers.len());
-    for sampler in &write.samplers {
-        let custom_position = sampler.custom_border_color.as_ref().map(|color| {
-            let position = custom.len();
-            let mut info = vk::SamplerCustomBorderColorCreateInfoEXT::default()
-                .custom_border_color(vk::ClearColorValue {
-                    uint32: color.color,
-                })
-                .format(vk::Format::from_raw(color.format as i32));
-            info.p_next = std::ptr::null();
-            custom.push(info);
-            position
-        });
-        let index_position = match sampler.custom_border_color_index {
-            Some(index) => {
-                if let Some(color) = sampler.custom_border_color.as_ref()
-                    && matches!(
-                        sampler.border_color,
-                        BORDER_COLOR_FLOAT_CUSTOM_EXT | BORDER_COLOR_INT_CUSTOM_EXT
-                    )
-                {
-                    context.ensure_custom_border_color(index, color)?;
-                }
-                let position = index_info.len();
-                index_info.push(SamplerCustomBorderColorIndexCreateInfo {
-                    s_type: SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
-                    p_next: std::ptr::null(),
-                    index,
-                });
-                Some(position)
-            }
-            None => None,
+        let implicit_index = if sampler.custom_border_color_index.is_none()
+            && matches!(
+                sampler.border_color,
+                BORDER_COLOR_FLOAT_CUSTOM_EXT | BORDER_COLOR_INT_CUSTOM_EXT
+            ) {
+            sampler
+                .custom_border_color
+                .as_ref()
+                .map(|color| context.private_custom_border_color_index(color))
+                .transpose()?
+        } else {
+            None
         };
-        let reduction_position = sampler.reduction_mode.map(|mode| {
-            let position = reduction.len();
-            reduction.push(
-                vk::SamplerReductionModeCreateInfo::default()
-                    .reduction_mode(vk::SamplerReductionMode::from_raw(mode as i32)),
-            );
-            position
-        });
-        plans.push((custom_position, index_position, reduction_position));
+        builds.push(SamplerBuild::build(
+            sampler,
+            |id| scene.ycbcr_conversions.get(&id).copied(),
+            implicit_index,
+        )?);
     }
-    let mut infos: Vec<vk::SamplerCreateInfo<'static>> =
-        write.samplers.iter().map(sampler_base).collect();
-    for (sampler, (custom_position, index_position, reduction_position)) in
-        infos.iter_mut().zip(plans)
-    {
-        let mut next: *const std::ffi::c_void = std::ptr::null();
-        if let Some(position) = reduction_position {
-            reduction[position].p_next = next;
-            next = (&reduction[position] as *const vk::SamplerReductionModeCreateInfo).cast();
-        }
-        if let Some(position) = index_position {
-            index_info[position].p_next = next;
-            next = (&index_info[position] as *const SamplerCustomBorderColorIndexCreateInfo).cast();
-        }
-        if let Some(position) = custom_position {
-            custom[position].p_next = next;
-            next = (&custom[position] as *const vk::SamplerCustomBorderColorCreateInfoEXT).cast();
-        }
-        sampler.p_next = next;
-    }
+    let infos: Vec<vk::SamplerCreateInfo<'static>> =
+        builds.iter().map(|build| *build.info()).collect();
     let mut mapped = Vec::with_capacity(write.ranges.len());
     let result = (|| -> Result<(), Error> {
         let mut host_ranges = Vec::with_capacity(write.ranges.len());

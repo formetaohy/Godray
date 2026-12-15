@@ -450,6 +450,24 @@ struct SamplerCustomBorderColorIndexCreateInfo {
     index: u32,
 }
 
+fn parse_sampler_custom_border_color(
+    info: &vk::SamplerCustomBorderColorCreateInfoEXT<'_>,
+) -> SamplerCustomBorderColor {
+    SamplerCustomBorderColor {
+        color: unsafe {
+            std::mem::transmute::<vk::ClearColorValue, [u32; 4]>(info.custom_border_color)
+        },
+        format: info.format.as_raw() as u32,
+    }
+}
+
+pub fn sampler_custom_border_color(
+    info: &vk::SamplerCustomBorderColorCreateInfoEXT<'_>,
+) -> SamplerCustomBorderColor {
+    unmodeled_chain("vkRegisterCustomBorderColorEXT", info.p_next, &[]);
+    parse_sampler_custom_border_color(info)
+}
+
 pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
     let custom_border_color = unsafe {
         crate::ffi::chain_find::<vk::SamplerCustomBorderColorCreateInfoEXT<'_>>(
@@ -457,15 +475,7 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
             vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT.as_raw(),
         )
     }
-    .map(|pointer| {
-        let custom = unsafe { &*pointer };
-        SamplerCustomBorderColor {
-            color: unsafe {
-                std::mem::transmute::<vk::ClearColorValue, [u32; 4]>(custom.custom_border_color)
-            },
-            format: custom.format.as_raw() as u32,
-        }
-    });
+    .map(|pointer| parse_sampler_custom_border_color(unsafe { &*pointer }));
     let custom_border_color_index = unsafe {
         crate::ffi::chain_find::<SamplerCustomBorderColorIndexCreateInfo>(
             info.p_next,
@@ -1283,13 +1293,6 @@ fn embedded_sampler(pointer: *const std::ffi::c_void) -> Option<Sampler> {
         return None;
     }
     let info = unsafe { &*pointer.cast::<vk::SamplerCreateInfo<'static>>() };
-    if !info.p_next.is_null() {
-        crate::state::blocker_now(
-            "a descriptor heap mapping embedded sampler carried pNext structures, which lampas does not model"
-                .to_owned(),
-        );
-        return None;
-    }
     Some(sampler(info))
 }
 
@@ -3087,6 +3090,67 @@ mod tests {
         assert_eq!(parsed[0].first_binding, 2);
         assert_eq!(parsed[0].binding_count, 3);
         assert_eq!(parsed[0].resource_mask, 4);
+    }
+
+    #[test]
+    fn shader_mapping_embedded_sampler_records_pnext() {
+        let reduction = vk::SamplerReductionModeCreateInfo::default()
+            .reduction_mode(vk::SamplerReductionMode::WEIGHTED_AVERAGE_EXT);
+        let mut index = SamplerCustomBorderColorIndexCreateInfo {
+            s_type: SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
+            p_next: (&reduction as *const vk::SamplerReductionModeCreateInfo<'_>).cast(),
+            index: 3,
+        };
+        let mut custom = vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue {
+                uint32: [1, 2, 3, 4],
+            })
+            .format(vk::Format::R32G32B32A32_SFLOAT);
+        custom.p_next = (&mut index as *mut SamplerCustomBorderColorIndexCreateInfo).cast();
+        let sampler = vk::SamplerCreateInfo {
+            p_next: (&custom as *const vk::SamplerCustomBorderColorCreateInfoEXT<'_>).cast(),
+            ..Default::default()
+        };
+        let mut source_data =
+            unsafe { std::mem::zeroed::<lampas_model::vulkan::mapping::RawMappingSourceData>() };
+        source_data.constant_offset = lampas_model::vulkan::mapping::RawConstantOffset {
+            heap_offset: 0,
+            heap_array_stride: 0,
+            embedded_sampler: (&sampler as *const vk::SamplerCreateInfo<'_>).cast(),
+            sampler_heap_offset: 0,
+            sampler_heap_array_stride: 0,
+        };
+        let mappings = [RawShaderMapping {
+            s_type: STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
+            p_next: std::ptr::null(),
+            descriptor_set: 0,
+            first_binding: 0,
+            binding_count: 1,
+            resource_mask: u32::MAX,
+            source: SOURCE_CONSTANT_OFFSET,
+            source_data,
+        }];
+        let info = RawShaderMappingInfo {
+            s_type: STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO,
+            p_next: std::ptr::null(),
+            mapping_count: 1,
+            mappings: mappings.as_ptr(),
+        };
+        let parsed = shader_mappings((&info as *const RawShaderMappingInfo).cast());
+        let MappingSource::ConstantOffset {
+            sampler: Some(parsed),
+            ..
+        } = &parsed[0].source
+        else {
+            panic!("embedded sampler must be recorded");
+        };
+        assert_eq!(parsed.custom_border_color_index, Some(3));
+        let color = parsed.custom_border_color.expect("custom border color");
+        assert_eq!(color.color, [1, 2, 3, 4]);
+        assert_eq!(
+            parsed.reduction_mode,
+            Some(vk::SamplerReductionMode::WEIGHTED_AVERAGE_EXT.as_raw() as u32)
+        );
     }
 
     #[test]

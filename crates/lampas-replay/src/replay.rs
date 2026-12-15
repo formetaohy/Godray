@@ -496,6 +496,8 @@ fn execute_core_with(
             instrumentation.is_some(),
         )?,
     };
+    trace("plan custom border colors");
+    crate::bordercolor::plan_private(&federation, capture);
     trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(federation.warnings.iter().cloned());
@@ -573,6 +575,8 @@ fn execute_core_with(
     if let Some((_, Some(patch))) = instrumentation {
         write_mesh_patch(&mut scene, &federation, capture, frame, patch)?;
     }
+    trace("apply custom border colors");
+    crate::bordercolor::apply_before(&federation, capture, frame)?;
     trace("apply descriptor heap writes");
     crate::hostdescriptor::apply_before(&federation, capture, &scene, frame)?;
     let pending_host_descriptors: Vec<lampas_model::vulkan::HostDescriptorWrite> =
@@ -6353,6 +6357,8 @@ impl Replayer {
             };
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
+            let submission_sequence = submission.sequence;
+            self.sync_custom_border_colors(capture, frame, submission_sequence)?;
             self.recording_realm = self.federation.queue_device(capture, submission.queue)?;
             let pool = self.realm().pool(family)?;
             self.descriptor_sequence = submission.descriptor_sequence;
@@ -6483,6 +6489,7 @@ impl Replayer {
         let mut pending_host_ops = host_ops.as_slice();
         for index in &ordered {
             let sequence = operations[*index].sequence();
+            self.sync_custom_border_colors(capture, frame, sequence)?;
             while let Some((operation, rest)) = pending_host_ops.split_first()
                 && operation.sequence() < sequence
             {
@@ -6527,6 +6534,7 @@ impl Replayer {
         for event in std::mem::take(&mut self.pending_host_descriptors) {
             self.apply_host_descriptor(capture, &event)?;
         }
+        self.sync_custom_border_colors(capture, frame, u64::MAX)?;
         if !pending_writes.is_empty() {
             let batch = std::mem::take(&mut pending_writes);
             self.apply_trailing_host_writes(capture, frame, &batch)?;
@@ -6702,6 +6710,19 @@ impl Replayer {
 
     fn drain_device(&self) -> Result<(), Error> {
         self.federation.wait_idle()
+    }
+
+    fn sync_custom_border_colors(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        sequence: u64,
+    ) -> Result<(), Error> {
+        if capture.border_color_events.is_empty() {
+            return Ok(());
+        }
+        self.drain_device()?;
+        crate::bordercolor::sync_to(&self.federation, capture, frame, sequence)
     }
 
     fn bind_sparse(

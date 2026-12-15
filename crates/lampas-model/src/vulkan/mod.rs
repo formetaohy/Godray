@@ -30,8 +30,9 @@ pub use content::{
     ContentVerifier, LayerData, MemoryContentRange, SparseRange,
 };
 pub use host::{
-    HostDescriptorRange, HostDescriptorWrite, HostImageEvent, HostImageOp, HostWrite,
-    ImageCopyRegion, ImageWrite, LayoutTransition as HostLayoutTransition, ResourceDescriptor,
+    CustomBorderColorEvent, CustomBorderColorOp, HostDescriptorRange, HostDescriptorWrite,
+    HostImageEvent, HostImageOp, HostWrite, ImageCopyRegion, ImageWrite,
+    LayoutTransition as HostLayoutTransition, ResourceDescriptor,
 };
 pub use indirect::{
     ExtGeneratedCommandsInfo, ExtIndirectCommandsLayout, ExtIndirectCommandsToken,

@@ -3,8 +3,8 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_bytes, get_vec, put_bytes, put_vec};
 use crate::error::Result;
-use crate::vulkan::Sampler;
 use crate::vulkan::command::{SubresourceLayers, SubresourceRange};
+use crate::vulkan::{Sampler, SamplerCustomBorderColor};
 
 #[derive(Clone, Copy, Debug)]
 pub struct LayoutTransition {
@@ -514,6 +514,72 @@ impl HostDescriptorRange {
             memory: ObjectId::from_raw(reader.u32()?),
             offset: reader.u64()?,
             size: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomBorderColorOp {
+    Register {
+        index: u32,
+        color: SamplerCustomBorderColor,
+    },
+    Unregister {
+        index: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomBorderColorEvent {
+    pub sequence: u64,
+    pub frame_index: u32,
+    pub device: u32,
+    pub op: CustomBorderColorOp,
+}
+
+impl CustomBorderColorEvent {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.sequence);
+        writer.u32(self.frame_index);
+        writer.u32(self.device);
+        match &self.op {
+            CustomBorderColorOp::Register { index, color } => {
+                writer.u8(0);
+                writer.u32(*index);
+                color.encode(writer)?;
+            }
+            CustomBorderColorOp::Unregister { index } => {
+                writer.u8(1);
+                writer.u32(*index);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let sequence = reader.u64()?;
+        let frame_index = reader.u32()?;
+        let device = reader.u32()?;
+        let op = match reader.u8()? {
+            0 => CustomBorderColorOp::Register {
+                index: reader.u32()?,
+                color: SamplerCustomBorderColor::decode(reader)?,
+            },
+            1 => CustomBorderColorOp::Unregister {
+                index: reader.u32()?,
+            },
+            value => {
+                return Err(crate::error::Error::UnknownTag {
+                    kind: "custom border color op",
+                    value: u32::from(value),
+                });
+            }
+        };
+        Ok(Self {
+            sequence,
+            frame_index,
+            device,
+            op,
         })
     }
 }

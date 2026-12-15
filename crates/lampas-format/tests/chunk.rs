@@ -29,11 +29,12 @@ fn known_ids_are_pairwise_distinct() {
             assert_ne!(id, other);
         }
     }
-    assert_eq!(ids::KNOWN.len(), 50);
+    assert_eq!(ids::KNOWN.len(), 51);
 }
 
 #[test]
 fn known_ids_cover_every_exported_constant() {
+    assert!(ids::KNOWN.contains(&ids::HOST_BORDER_COLOR));
     assert!(ids::KNOWN.contains(&ids::DEDUP_BLOCK));
     assert!(ids::KNOWN.contains(&ids::DEDUP_INDEX));
     assert!(ids::KNOWN.contains(&ids::SECTION_DIRECTORY));

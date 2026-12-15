@@ -85,6 +85,7 @@ pub mod ids {
     pub const HOST_IMAGE: ChunkId = chunk_id(b"HIMG");
     pub const HOST_DESCRIPTOR: ChunkId = chunk_id(b"HDSC");
     pub const HOST_WRITE: ChunkId = chunk_id(b"HWRM");
+    pub const HOST_BORDER_COLOR: ChunkId = chunk_id(b"HBCL");
     pub const INDIRECT2_LAYOUT: ChunkId = chunk_id(b"TRI2");
     pub const EVENT_STATES: ChunkId = chunk_id(b"EVST");
     pub const DEDUP_BLOCK: ChunkId = chunk_id(b"DEDB");
@@ -92,7 +93,7 @@ pub mod ids {
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 50] = [
+    pub const KNOWN: [ChunkId; 51] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -137,6 +138,7 @@ pub mod ids {
         HOST_IMAGE,
         HOST_DESCRIPTOR,
         HOST_WRITE,
+        HOST_BORDER_COLOR,
         INDIRECT2_LAYOUT,
         EVENT_STATES,
         DEDUP_BLOCK,

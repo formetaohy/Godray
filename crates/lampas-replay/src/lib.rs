@@ -1,4 +1,5 @@
 pub mod address;
+pub mod bordercolor;
 pub mod content;
 pub mod context;
 pub mod descriptor;
@@ -19,6 +20,7 @@ pub mod pipeline;
 pub mod profile;
 pub mod realm;
 pub mod replay;
+mod sampler;
 pub mod scan;
 pub mod schedule;
 pub mod transfer;
