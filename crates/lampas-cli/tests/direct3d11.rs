@@ -819,3 +819,76 @@ fn direct3d11_lists_and_dumps_shaders() {
         shader
     );
 }
+
+fn write_minimal_capture(path: &Path, fill: u8) {
+    let records = vec![
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 4,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![fill; 4],
+        },
+    ];
+    d3d11::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d11_diff_compares_captures_and_content() {
+    let dir = TempDir::new("diff");
+    let left = dir.path().join("left.lcap");
+    let right = dir.path().join("right.lcap");
+    write_minimal_capture(&left, 1);
+    write_minimal_capture(&right, 1);
+    let same = run_command(format!("diff {} {}", quoted(&left), quoted(&right)));
+    assert_eq!(same.code, 0, "{}", same.text);
+    assert!(same.text.contains("identical 1"), "{}", same.text);
+    assert!(same.text.contains("resources 1 1 1"), "{}", same.text);
+    assert!(same.text.contains("contentDivergences 0"), "{}", same.text);
+    std::fs::remove_file(&right).unwrap();
+    write_minimal_capture(&right, 2);
+    let different = run_command(format!(
+        "diff {} {} --content",
+        quoted(&left),
+        quoted(&right)
+    ));
+    assert_eq!(different.code, 0, "{}", different.text);
+    assert!(different.text.contains("identical 0"), "{}", different.text);
+    assert!(
+        different
+            .text
+            .contains("content buffer#0 end resource firstByte=0 left=0x01 right=0x02"),
+        "{}",
+        different.text
+    );
+    let failing = run_command(format!(
+        "diff {} {} --content --fail-on-difference",
+        quoted(&left),
+        quoted(&right)
+    ));
+    assert_eq!(failing.code, 3, "{}", failing.text);
+}

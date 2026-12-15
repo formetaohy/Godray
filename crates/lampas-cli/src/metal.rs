@@ -574,7 +574,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         | Command::ShaderTrace { capture, .. } => {
             unsupported_if_metal(capture, command_name(command))
         }
-        Command::Diff { left, .. } => unsupported_if_metal(left, "diff"),
+        Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
         }

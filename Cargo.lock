@@ -607,6 +607,7 @@ dependencies = [
  "flate2",
  "lampas-capture",
  "lampas-core",
+ "lampas-diff",
  "lampas-direct3d",
  "lampas-format",
  "lampas-frame",
@@ -629,6 +630,16 @@ name = "lampas-core"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "lampas-diff"
+version = "0.1.0"
+dependencies = [
+ "lampas-core",
+ "lampas-image",
+ "lampas-model",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -658,12 +669,12 @@ name = "lampas-frame"
 version = "0.1.0"
 dependencies = [
  "lampas-core",
+ "lampas-diff",
  "lampas-format",
  "lampas-image",
  "lampas-model",
  "lampas-shader",
  "thiserror",
- "xxhash-rust",
 ]
 
 [[package]]

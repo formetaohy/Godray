@@ -746,3 +746,68 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
         b"source"
     );
 }
+
+fn write_minimal_capture(path: &Path, fill: u8) {
+    let records = vec![
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 1,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 4,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![fill; 4],
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_diff_compares_captures_and_content() {
+    let dir = TempDir::new("diff");
+    let left = dir.path().join("left.lcap");
+    let right = dir.path().join("right.lcap");
+    write_minimal_capture(&left, 3);
+    write_minimal_capture(&right, 3);
+    let same = run_command(format!("diff {} {}", quoted(&left), quoted(&right)));
+    assert_eq!(same.code, 0, "{}", same.text);
+    assert!(same.text.contains("identical 1"), "{}", same.text);
+    assert!(same.text.contains("resources 1 1 1"), "{}", same.text);
+    std::fs::remove_file(&right).unwrap();
+    write_minimal_capture(&right, 4);
+    let different = run_command(format!(
+        "diff {} {} --content",
+        quoted(&left),
+        quoted(&right)
+    ));
+    assert_eq!(different.code, 0, "{}", different.text);
+    assert!(different.text.contains("identical 0"), "{}", different.text);
+    assert!(
+        different.text.contains("contentDivergences 1"),
+        "{}",
+        different.text
+    );
+    assert!(
+        different.text.contains("firstByte=0 left=0x03 right=0x04"),
+        "{}",
+        different.text
+    );
+}

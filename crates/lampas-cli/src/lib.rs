@@ -10,6 +10,7 @@ use thiserror::Error;
 pub mod calls;
 pub mod capture;
 pub mod content;
+mod diff;
 mod direct3d;
 mod direct3d11;
 mod direct3d_content;
@@ -747,7 +748,11 @@ enum LayerCommand {
     },
 }
 
-fn select_frame(data: &Capture, path: &std::path::Path, frame: Option<u32>) -> Result<u32, Error> {
+pub(crate) fn select_frame(
+    data: &Capture,
+    path: &std::path::Path,
+    frame: Option<u32>,
+) -> Result<u32, Error> {
     data.selected_frame(frame).ok_or_else(|| match frame {
         Some(frame) => Error::MissingFrame {
             path: path.to_path_buf(),
@@ -1469,55 +1474,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             limit,
             fail_on_difference,
             frame,
-        } => {
-            let left_entry = session.load(&left)?;
-            let left_index = select_frame(&left_entry.borrow(), &left, frame)?;
-            let left_frame = session.frame(&left, left_index)?;
-            if content {
-                left_entry
-                    .borrow_mut()
-                    .attach_content(&left, |candidate, _, _| candidate == left_index)?;
-            }
-            let right_entry = session.load(&right)?;
-            let right_index = select_frame(&right_entry.borrow(), &right, frame)?;
-            let right_frame = session.frame(&right, right_index)?;
-            if content {
-                right_entry
-                    .borrow_mut()
-                    .attach_content(&right, |candidate, _, _| candidate == right_index)?;
-            }
-            report::issues(&left_frame);
-            report::issues(&right_frame);
-            let same_file = session::Session::key(&left) == session::Session::key(&right);
-            let limits = lampas_frame::digest::Limits {
-                divergences: limit.max(1),
-            };
-            let difference = if same_file {
-                let data = left_entry.borrow();
-                let left_digest = lampas_frame::digest::FrameDigest::build(&data, &left_frame);
-                let right_digest = lampas_frame::digest::FrameDigest::build(&data, &right_frame);
-                lampas_frame::digest::compare(&left_digest, &right_digest, &data, &data, limits)
-            } else {
-                let left_data = left_entry.borrow();
-                let right_data = right_entry.borrow();
-                let left_digest = lampas_frame::digest::FrameDigest::build(&left_data, &left_frame);
-                let right_digest =
-                    lampas_frame::digest::FrameDigest::build(&right_data, &right_frame);
-                lampas_frame::digest::compare(
-                    &left_digest,
-                    &right_digest,
-                    &left_data,
-                    &right_data,
-                    limits,
-                )
-            };
-            let text = report::diff(&left, &right, &difference);
-            if fail_on_difference && !difference.identical {
-                print!("{text}");
-                return Err(Error::CapturesDiffer);
-            }
-            text
-        }
+        } => diff::run(&left, &right, content, limit, fail_on_difference, frame)?,
         Command::Layer { command } => match command {
             LayerCommand::Path => {
                 let executable = std::env::current_exe()?;

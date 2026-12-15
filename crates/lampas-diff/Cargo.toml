@@ -1,0 +1,16 @@
+[package]
+name = "lampas-diff"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lampas-core = { workspace = true }
+lampas-image = { workspace = true }
+lampas-model = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[lints]
+workspace = true

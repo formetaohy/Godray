@@ -450,7 +450,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             )?))
         }
         Command::Minimize { capture, .. } => unsupported_if_direct3d(capture, "minimize"),
-        Command::Diff { left, .. } => unsupported_if_direct3d(left, "diff"),
+        Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
         }

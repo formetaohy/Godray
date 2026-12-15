@@ -91,6 +91,10 @@ fn assert_failure(reply: &Reply, expected: &str) {
 }
 
 fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
+    write_direct3d_capture_filled(path, blocker, 7);
+}
+
+fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
     let upload = ObjectId::from_raw(1);
     let output = ObjectId::from_raw(2);
     let mut records = vec![
@@ -177,13 +181,13 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
             frame: 1,
             stage: ContentStage::Start,
             resource: upload,
-            data: vec![7; 64],
+            data: vec![fill; 64],
         },
         md::Record::Content {
             frame: 1,
             stage: ContentStage::End,
             resource: output,
-            data: vec![7; 64],
+            data: vec![fill; 64],
         },
         md::Record::Warning("note".to_owned()),
     ];
@@ -502,7 +506,6 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
                 quoted(&dir.path().join("small.lcap"))
             ),
         ),
-        ("diff", format!("diff {quoted_capture} {quoted_capture}")),
     ];
     for (command, line) in lines {
         let reply = run_command(line);
@@ -511,6 +514,20 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
             &format!("Direct3D 12 captures do not support {command} yet"),
         );
     }
+    let same = run_command(format!("diff {quoted_capture} {quoted_capture}"));
+    assert_success(&same, "identical 1");
+    let other = dir.path().join("other.lcap");
+    write_direct3d_capture_filled(&other, None, 9);
+    let different = run_command(format!(
+        "diff {quoted_capture} {} --content",
+        quoted(&other)
+    ));
+    assert_success(&different, "identical 0");
+    assert_success(&different, "contentDivergences 2");
+    assert_success(&different, "firstByte=0 left=0x07 right=0x09");
+    let cross = run_command(format!("diff {quoted_capture} {}", quoted(&vulkan)));
+    assert_success(&cross, "identical 0");
+    assert_success(&cross, "events left=2 right=0");
     let draw = run_command(format!("draw {quoted_capture} 1"));
     assert_success(&draw, "frame 1 event 1");
     assert_success(&draw, "pipeline none");

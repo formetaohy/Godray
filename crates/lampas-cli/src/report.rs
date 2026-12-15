@@ -2857,11 +2857,7 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     out
 }
 
-pub fn diff(
-    left_path: &Path,
-    right_path: &Path,
-    difference: &lampas_frame::digest::Difference,
-) -> String {
+pub fn diff(left_path: &Path, right_path: &Path, difference: &lampas_diff::Difference) -> String {
     let mut out = format!(
         "left {}\nright {}\n",
         left_path.display(),

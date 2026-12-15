@@ -1,162 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use lampas_core::{ObjectId, ObjectKind};
+use lampas_core::ObjectId;
 use lampas_model::vulkan::{Content, ContentStage, Object};
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::capture::Capture;
 use crate::frame::{DrawCall, EventAttachment, EventKind, Frame, ResourceEdge};
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct ResourceKey {
-    kind: ObjectKind,
-    name: String,
-    occurrence: u32,
-    presented: bool,
-}
-
-impl ResourceKey {
-    pub fn label(&self) -> String {
-        if self.presented {
-            return format!("{} (presented this frame)", self.kind.name());
-        }
-        if self.name.is_empty() {
-            format!("{}#{}", self.kind.name(), self.occurrence)
-        } else {
-            format!("{}:\"{}\"#{}", self.kind.name(), self.name, self.occurrence)
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Catalog {
-    keys: BTreeMap<ObjectId, ResourceKey>,
-}
-
-impl Catalog {
-    fn for_frame(capture: &Capture, presented: Option<ObjectId>) -> Self {
-        Self::build(capture, presented)
-    }
-
-    fn build(capture: &Capture, presented: Option<ObjectId>) -> Self {
-        let mut keys = BTreeMap::new();
-        let mut occurrences: BTreeMap<(ObjectKind, String), u32> = BTreeMap::new();
-        for entry in capture.objects.iter() {
-            if Some(entry.id) == presented {
-                continue;
-            }
-            let kind = entry.object.kind();
-            let occurrence = occurrences.entry((kind, entry.name.clone())).or_insert(0);
-            keys.insert(
-                entry.id,
-                ResourceKey {
-                    kind,
-                    name: entry.name.clone(),
-                    occurrence: *occurrence,
-                    presented: false,
-                },
-            );
-            *occurrence = occurrence.saturating_add(1);
-        }
-        if let Some(presented) = presented
-            && let Some(entry) = capture.objects.get(presented)
-        {
-            keys.insert(
-                presented,
-                ResourceKey {
-                    kind: entry.object.kind(),
-                    name: String::new(),
-                    occurrence: 0,
-                    presented: true,
-                },
-            );
-        }
-        Self { keys }
-    }
-
-    pub fn key(&self, id: ObjectId) -> Option<&ResourceKey> {
-        self.keys.get(&id)
-    }
-
-    pub fn label(&self, id: ObjectId) -> String {
-        if id.is_none() {
-            return "none".to_owned();
-        }
-        match self.keys.get(&id) {
-            Some(key) => key.label(),
-            None => format!("unknown#{}", id.raw()),
-        }
-    }
-
-    fn canonical(&self, text: &str) -> String {
-        let text = rewrite_ids(text, |raw| self.label(ObjectId::from_raw(raw)));
-        rewrite_hashes(&text, |raw| {
-            let id = ObjectId::from_raw(raw);
-            self.keys.get(&id).map(|_| self.label(id))
-        })
-    }
-}
-
-fn rewrite_hashes(text: &str, replace: impl Fn(u32) -> Option<String>) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'#' && index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit() {
-            let start = index + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if let Ok(raw) = text[start..end].parse::<u32>()
-                && let Some(replacement) = replace(raw)
-            {
-                out.push_str(&replacement);
-                index = end;
-                continue;
-            }
-        }
-        let character = text[index..]
-            .chars()
-            .next()
-            .expect("lampas text keeps a character at every boundary");
-        out.push(character);
-        index += character.len_utf8();
-    }
-    out
-}
-
-fn rewrite_ids(text: &str, mut replace: impl FnMut(u32) -> String) -> String {
-    const PREFIX: &str = "ObjectId(";
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index..].starts_with(PREFIX.as_bytes()) {
-            let start = index + PREFIX.len();
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > start
-                && end < bytes.len()
-                && bytes[end] == b')'
-                && let Ok(raw) = text[start..end].parse::<u32>()
-            {
-                out.push_str(&replace(raw));
-                index = end + 1;
-                continue;
-            }
-        }
-        let character = text[index..]
-            .chars()
-            .next()
-            .expect("lampas text keeps a character at every boundary");
-        out.push(character);
-        index += character.len_utf8();
-    }
-    out
-}
+pub use lampas_diff::{
+    ContentDigest, ContentDivergence, ContentSegment, ContentSlot, Difference, EventDigest,
+    EventDivergence, FieldDifference, FrameDigest, Limits, ResourceDigest, ResourceDivergence,
+    ResourceKey,
+};
 
 fn strip_timing(label: &str) -> &str {
     let Some(index) = label.rfind(" at ") else {
@@ -172,114 +26,55 @@ fn strip_timing(label: &str) -> &str {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ContentSegment {
-    pub slot: ContentSlot,
-    pub bytes: u64,
-    pub hash: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum ContentSlot {
-    Buffer,
-    Image {
-        aspect: lampas_image::ImageAspect,
-        mip_level: u32,
-        array_layer: u32,
-        sample: u32,
-    },
-    Memory {
-        offset: u64,
-    },
-}
-
-impl ContentSlot {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Buffer => "buffer".to_owned(),
-            Self::Image {
-                aspect,
-                mip_level,
-                array_layer,
-                sample,
-            } => format!(
-                "{} mip={mip_level} layer={array_layer} sample={sample}",
-                aspect.name()
-            ),
-            Self::Memory { offset } => format!("memory offset={offset}"),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ContentDigest {
-    pub stage: ContentStage,
-    pub segments: Vec<ContentSegment>,
-}
-
-#[derive(Clone, Debug)]
-pub struct EventDigest {
-    pub id: u32,
-    pub label: String,
-    pub fields: Vec<(String, String)>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ResourceDigest {
-    pub id: ObjectId,
-    pub key: ResourceKey,
-    pub fields: Vec<(String, String)>,
-    pub content: Vec<ContentDigest>,
-}
-
-#[derive(Clone, Debug)]
-pub struct FrameDigest {
-    pub frame: u32,
-    pub catalog: Catalog,
-    pub events: Vec<EventDigest>,
-    pub resources: Vec<ResourceDigest>,
-    pub operations: usize,
-}
-
 struct Builder<'a> {
     capture: &'a Capture,
     frame: u32,
-    catalog: Catalog,
+    catalog: lampas_diff::Catalog,
     operation_index: BTreeMap<u64, usize>,
     states: BTreeMap<usize, String>,
     referenced: BTreeSet<ObjectId>,
 }
 
-impl FrameDigest {
-    pub fn build(capture: &Capture, frame: &Frame) -> Self {
-        let mut operation_index = BTreeMap::new();
-        for (index, operation) in capture.frame_ops_for(frame.frame).enumerate() {
-            operation_index.insert(operation.sequence(), index);
-        }
-        let mut builder = Builder {
-            capture,
-            frame: frame.frame,
-            catalog: Catalog::for_frame(capture, capture.presented_image(frame.frame)),
-            operation_index,
-            states: BTreeMap::new(),
-            referenced: BTreeSet::new(),
-        };
-        let events = frame
-            .events
-            .iter()
-            .map(|event| builder.event(event))
-            .collect();
-        let resources = {
-            let ids: Vec<ObjectId> = builder.catalog.keys.keys().copied().collect();
-            ids.into_iter().map(|id| builder.resource(id)).collect()
-        };
-        Self {
-            frame: frame.frame,
-            catalog: builder.catalog,
-            events,
-            resources,
-            operations: builder.operation_index.len(),
-        }
+pub fn build(capture: &Capture, frame: &Frame) -> FrameDigest {
+    let mut operation_index = BTreeMap::new();
+    for (index, operation) in capture.frame_ops_for(frame.frame).enumerate() {
+        operation_index.insert(operation.sequence(), index);
+    }
+    let entries = capture
+        .objects
+        .iter()
+        .map(|entry| {
+            (
+                entry.id,
+                entry.object.kind().name().to_owned(),
+                entry.name.clone(),
+            )
+        })
+        .collect();
+    let mut builder = Builder {
+        capture,
+        frame: frame.frame,
+        catalog: lampas_diff::Catalog::build(entries, capture.presented_image(frame.frame)),
+        operation_index,
+        states: BTreeMap::new(),
+        referenced: BTreeSet::new(),
+    };
+    let events = frame
+        .events
+        .iter()
+        .map(|event| builder.event(event))
+        .collect();
+    let resources = builder
+        .catalog
+        .ids()
+        .into_iter()
+        .map(|id| builder.resource(id))
+        .collect();
+    FrameDigest {
+        frame: frame.frame,
+        events,
+        resources,
+        operations: builder.operation_index.len(),
     }
 }
 
@@ -597,7 +392,7 @@ impl Builder<'_> {
             return ResourceDigest {
                 id,
                 key: self.catalog.key(id).cloned().unwrap_or(ResourceKey {
-                    kind: ObjectKind::Buffer,
+                    kind: "buffer".to_owned(),
                     name: String::new(),
                     occurrence: 0,
                     presented: false,
@@ -616,13 +411,16 @@ impl Builder<'_> {
                     bytes.extend_from_slice(&word.to_le_bytes());
                 }
                 fields.insert("code.words".to_owned(), shader.code.len().to_string());
-                fields.insert("code.hash".to_owned(), format!("{:016x}", xxh3_64(&bytes)));
+                fields.insert(
+                    "code.hash".to_owned(),
+                    format!("{:016x}", lampas_diff::hash(&bytes)),
+                );
             }
             Object::ShaderObject(shader) => {
                 fields.insert("code.bytes".to_owned(), shader.code.len().to_string());
                 fields.insert(
                     "code.hash".to_owned(),
-                    format!("{:016x}", xxh3_64(&shader.code)),
+                    format!("{:016x}", lampas_diff::hash(&shader.code)),
                 );
                 let mut rest = shader.clone();
                 rest.code.clear();
@@ -693,7 +491,7 @@ impl Builder<'_> {
                 Content::Buffer { data, .. } => segments.push(ContentSegment {
                     slot: ContentSlot::Buffer,
                     bytes: data.len() as u64,
-                    hash: xxh3_64(data),
+                    hash: lampas_diff::hash(data),
                 }),
                 Content::Image { layers, .. } => {
                     for layer in layers {
@@ -705,7 +503,7 @@ impl Builder<'_> {
                                 sample: layer.sample,
                             },
                             bytes: layer.data.len() as u64,
-                            hash: xxh3_64(&layer.data),
+                            hash: lampas_diff::hash(&layer.data),
                         });
                     }
                 }
@@ -716,7 +514,7 @@ impl Builder<'_> {
                                 offset: range.offset,
                             },
                             bytes: range.data.len() as u64,
-                            hash: xxh3_64(&range.data),
+                            hash: lampas_diff::hash(&range.data),
                         });
                     }
                 }
@@ -733,67 +531,6 @@ impl Builder<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    pub divergences: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self { divergences: 16 }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct FieldDifference {
-    pub field: String,
-    pub left: String,
-    pub right: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct EventDivergence {
-    pub index: usize,
-    pub left: String,
-    pub right: String,
-    pub fields: Vec<FieldDifference>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ResourceDivergence {
-    pub key: String,
-    pub fields: Vec<FieldDifference>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ContentDivergence {
-    pub key: String,
-    pub stage: &'static str,
-    pub slot: Option<String>,
-    pub left: String,
-    pub right: String,
-    pub first_difference: Option<(u64, u8, u8)>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Difference {
-    pub identical: bool,
-    pub left_frame: u32,
-    pub right_frame: u32,
-    pub events: (usize, usize),
-    pub resources: (usize, usize),
-    pub operations: (usize, usize),
-    pub structure: Vec<String>,
-    pub first_event: Option<EventDivergence>,
-    pub event_count: usize,
-    pub resource_divergences: Vec<ResourceDivergence>,
-    pub resource_count: usize,
-    pub content_divergences: Vec<ContentDivergence>,
-    pub content_count: usize,
-    pub only_left: Vec<String>,
-    pub only_right: Vec<String>,
-}
-
 pub fn compare(
     left: &FrameDigest,
     right: &FrameDigest,
@@ -801,259 +538,29 @@ pub fn compare(
     right_capture: &Capture,
     limits: Limits,
 ) -> Difference {
-    let mut difference = Difference {
-        left_frame: left.frame,
-        right_frame: right.frame,
-        events: (left.events.len(), right.events.len()),
-        resources: (left.resources.len(), right.resources.len()),
-        operations: (left.operations, right.operations),
-        ..Difference::default()
-    };
-    if left.events.len() != right.events.len() {
-        difference.structure.push(format!(
-            "events left={} right={}",
-            left.events.len(),
-            right.events.len()
-        ));
-    }
-    if left.operations != right.operations {
-        difference.structure.push(format!(
-            "operations left={} right={}",
-            left.operations, right.operations
-        ));
-    }
-    for (index, (left_event, right_event)) in
-        left.events.iter().zip(right.events.iter()).enumerate()
-    {
-        let fields = field_differences(&left_event.fields, &right_event.fields);
-        if fields.is_empty() {
-            continue;
-        }
-        difference.event_count += 1;
-        if difference.first_event.is_none() {
-            difference.first_event = Some(EventDivergence {
-                index,
-                left: left_event.label.clone(),
-                right: right_event.label.clone(),
-                fields: fields.into_iter().take(limits.divergences).collect(),
-            });
-        }
-    }
-    let left_resources: BTreeMap<String, &ResourceDigest> = left
-        .resources
-        .iter()
-        .map(|resource| (resource.key.label(), resource))
-        .collect();
-    let right_resources: BTreeMap<String, &ResourceDigest> = right
-        .resources
-        .iter()
-        .map(|resource| (resource.key.label(), resource))
-        .collect();
-    for (label, left_resource) in &left_resources {
-        let Some(right_resource) = right_resources.get(label) else {
-            difference.only_left.push(label.clone());
-            continue;
-        };
-        let fields = field_differences(&left_resource.fields, &right_resource.fields);
-        if !fields.is_empty() {
-            difference.resource_count += 1;
-            if difference.resource_divergences.len() < limits.divergences {
-                difference.resource_divergences.push(ResourceDivergence {
-                    key: label.clone(),
-                    fields: fields.into_iter().take(limits.divergences).collect(),
-                });
-            }
-        }
-        for stage in [ContentStage::Start, ContentStage::End] {
-            let left_stage = left_resource
-                .content
-                .iter()
-                .find(|content| content.stage == stage);
-            let right_stage = right_resource
-                .content
-                .iter()
-                .find(|content| content.stage == stage);
-            let (Some(left_stage), Some(right_stage)) = (left_stage, right_stage) else {
-                if left_stage.is_some() != right_stage.is_some() {
-                    difference.content_count += 1;
-                    difference.content_divergences.push(ContentDivergence {
-                        key: label.clone(),
-                        stage: stage.name(),
-                        slot: None,
-                        left: left_stage
-                            .map(|content| content.segments.len().to_string())
-                            .unwrap_or_else(|| "absent".to_owned()),
-                        right: right_stage
-                            .map(|content| content.segments.len().to_string())
-                            .unwrap_or_else(|| "absent".to_owned()),
-                        first_difference: None,
-                    });
-                }
-                continue;
-            };
-            for left_segment in &left_stage.segments {
-                let Some(right_segment) = right_stage
-                    .segments
-                    .iter()
-                    .find(|segment| segment.slot == left_segment.slot)
-                else {
-                    difference.content_count += 1;
-                    difference.content_divergences.push(ContentDivergence {
-                        key: label.clone(),
-                        stage: stage.name(),
-                        slot: Some(left_segment.slot.label()),
-                        left: format!("{:016x}", left_segment.hash),
-                        right: "missing".to_owned(),
-                        first_difference: None,
-                    });
-                    continue;
-                };
-                if left_segment.hash == right_segment.hash {
-                    continue;
-                }
-                difference.content_count += 1;
-                let first = first_byte_difference(
-                    left_capture,
-                    left_resource.id,
-                    left.frame,
-                    right_capture,
-                    right_resource.id,
-                    right.frame,
-                    stage,
-                    left_segment.slot,
-                );
-                difference.content_divergences.push(ContentDivergence {
-                    key: label.clone(),
-                    stage: stage.name(),
-                    slot: Some(left_segment.slot.label()),
-                    left: format!("{:016x}", left_segment.hash),
-                    right: format!("{:016x}", right_segment.hash),
-                    first_difference: first,
-                });
-            }
-            for right_segment in &right_stage.segments {
-                if left_stage
-                    .segments
-                    .iter()
-                    .any(|segment| segment.slot == right_segment.slot)
-                {
-                    continue;
-                }
-                difference.content_count += 1;
-                difference.content_divergences.push(ContentDivergence {
-                    key: label.clone(),
-                    stage: stage.name(),
-                    slot: Some(right_segment.slot.label()),
-                    left: "missing".to_owned(),
-                    right: format!("{:016x}", right_segment.hash),
-                    first_difference: None,
-                });
-            }
-        }
-    }
-    for label in right_resources.keys() {
-        if !left_resources.contains_key(label) {
-            difference.only_right.push(label.clone());
-        }
-    }
-    difference.identical = difference.structure.is_empty()
-        && difference.event_count == 0
-        && difference.resource_count == 0
-        && difference.content_count == 0
-        && difference.only_left.is_empty()
-        && difference.only_right.is_empty();
-    difference
+    lampas_diff::compare(left, right, left_capture, right_capture, limits)
 }
 
-fn field_differences(
-    left: &[(String, String)],
-    right: &[(String, String)],
-) -> Vec<FieldDifference> {
-    let left: BTreeMap<&str, &str> = left
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let right: BTreeMap<&str, &str> = right
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let mut fields: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for name in left.keys() {
-        if right.get(name) != left.get(name) {
-            fields.insert(name, left.get(name).copied());
-        }
+impl lampas_diff::ContentSource for Capture {
+    fn segment_bytes(
+        &self,
+        resource: ObjectId,
+        frame: u32,
+        stage: ContentStage,
+        slot: ContentSlot,
+    ) -> Option<&[u8]> {
+        segment_bytes(self, resource, frame, stage, slot)
     }
-    for name in right.keys() {
-        if !left.contains_key(name) {
-            fields.insert(name, None);
-        }
-    }
-    fields
-        .into_iter()
-        .map(|(field, left_value)| {
-            let left = left_value.unwrap_or("<absent>");
-            let right = right.get(field).copied().unwrap_or("<absent>");
-            let (left, right) = first_line(left, right);
-            FieldDifference {
-                field: field.to_owned(),
-                left,
-                right,
-            }
-        })
-        .collect()
-}
-
-fn first_line<'a>(left: &'a str, right: &'a str) -> (String, String) {
-    if left.contains('\n') || right.contains('\n') {
-        let mut left_lines = left.lines();
-        let mut right_lines = right.lines();
-        loop {
-            match (left_lines.next(), right_lines.next()) {
-                (Some(left), Some(right)) if left == right => continue,
-                (Some(left), Some(right)) => {
-                    return (format!("line {left:?}"), format!("line {right:?}"));
-                }
-                (Some(left), None) => return (format!("line {left:?}"), "<absent>".to_owned()),
-                (None, Some(right)) => return ("<absent>".to_owned(), format!("line {right:?}")),
-                (None, None) => return (String::new(), String::new()),
-            }
-        }
-    }
-    (left.to_owned(), right.to_owned())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn first_byte_difference(
-    left: &Capture,
-    left_id: ObjectId,
-    left_frame: u32,
-    right: &Capture,
-    right_id: ObjectId,
-    right_frame: u32,
-    stage: ContentStage,
-    slot: ContentSlot,
-) -> Option<(u64, u8, u8)> {
-    let left_bytes = segment_bytes(left, left_id, left_frame, stage, slot)?;
-    let right_bytes = segment_bytes(right, right_id, right_frame, stage, slot)?;
-    let index = left_bytes
-        .iter()
-        .zip(right_bytes.iter())
-        .position(|(left, right)| left != right)?;
-    Some((
-        index as u64,
-        *left_bytes.get(index)?,
-        *right_bytes.get(index)?,
-    ))
 }
 
 fn segment_bytes(
     capture: &Capture,
-    id: ObjectId,
+    resource: ObjectId,
     frame: u32,
     stage: ContentStage,
     slot: ContentSlot,
 ) -> Option<&[u8]> {
-    let snapshot = capture.resource_content(frame, id)?.at(stage)?;
+    let snapshot = capture.resource_content(frame, resource)?.at(stage)?;
     match (&snapshot.content, slot) {
         (Content::Buffer { data, .. }, ContentSlot::Buffer) => Some(data),
         (
