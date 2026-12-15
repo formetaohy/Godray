@@ -14,6 +14,9 @@ use windows::core::Interface;
 
 use crate::file::{Capture, Error, Frame};
 use crate::windows::barrier as barrier_state;
+use crate::windows::multisample::{
+    self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
+};
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
 use crate::windows::translate::{pipeline, resource, signature, view};
 
@@ -172,6 +175,7 @@ struct ReplayState {
     command_signatures: BTreeMap<ObjectId, ID3D12CommandSignature>,
     in_flight: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     info_queue: Option<ID3D12InfoQueue>,
+    multisampler: Option<Multisampler>,
 }
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
@@ -264,6 +268,17 @@ unsafe fn resource_option(raw: *mut c_void) -> ManuallyDrop<Option<ID3D12Resourc
 }
 
 impl ReplayState {
+    fn multisampler(&mut self) -> Result<&mut Multisampler, Error> {
+        if self.multisampler.is_none() {
+            let multisampler = Multisampler::create(&self.device).map_err(Error::Windows)?;
+            self.multisampler = Some(multisampler);
+        }
+        Ok(self
+            .multisampler
+            .as_mut()
+            .expect("replay multisampler is initialized"))
+    }
+
     fn create(capture: &Capture, frame: u32, validate: bool) -> Result<Self, Error> {
         if validate {
             enable_debug_layer()?;
@@ -312,6 +327,7 @@ impl ReplayState {
             command_signatures: BTreeMap::new(),
             in_flight: Vec::new(),
             info_queue,
+            multisampler: None,
         };
         let frame_ref = capture.frames.get(&frame);
         for (&id, queue) in &capture.queues {
@@ -1152,22 +1168,6 @@ fn apply_initial_tile_mappings(
     Ok(())
 }
 
-fn layout_access(layout: u32) -> u32 {
-    match layout {
-        2 => D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32,
-        3 | 20 | 26 => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-        4 => D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32,
-        5 => D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32,
-        6 | 21 | 27 => D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
-        7 | 22 | 28 => D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
-        8 | 23 | 29 => D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
-        9 => D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32,
-        10 => D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32,
-        11 => D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32,
-        _ => D3D12_BARRIER_ACCESS_COMMON.0 as u32,
-    }
-}
-
 fn sync_frame_states(state: &mut ReplayState, capture: &Capture, frame: u32) -> Result<(), Error> {
     let Some(entry) = capture.frames.get(&frame) else {
         return Ok(());
@@ -1239,11 +1239,12 @@ fn sync_frame_states(state: &mut ReplayState, capture: &Capture, frame: u32) -> 
     if !enhanced.is_empty() {
         let mut barriers = Vec::with_capacity(enhanced.len());
         for (raw, subresource, layout) in enhanced {
+            let (sync_after, access_after) = layout_sync_access(layout);
             barriers.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_NONE,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS(layout_access(layout) as i32),
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC(sync_after as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
                 LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
                 LayoutAfter: D3D12_BARRIER_LAYOUT(layout as i32),
                 pResource: unsafe { resource_option(raw) },
@@ -1277,6 +1278,76 @@ fn sync_frame_states(state: &mut ReplayState, capture: &Capture, frame: u32) -> 
     Ok(())
 }
 
+fn record_resource_transition(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+    resource_raw: *mut c_void,
+    desc: &md::ResourceDesc,
+    states: &[u32],
+    layouts: &[Option<u32>],
+    target_state: u32,
+    target_layout: u32,
+    forward: bool,
+) -> Result<(), Error> {
+    let count = desc.subresource_count() as usize;
+    for index in 0..count {
+        if let Some(layout) = layouts.get(index).copied().flatten() {
+            if layout != target_layout {
+                let Some(list7) = list7 else {
+                    return Err(Error::Windows(
+                        "replay device does not expose ID3D12GraphicsCommandList7 for multisample barriers"
+                            .to_owned(),
+                    ));
+                };
+                if forward {
+                    let (sync_before, access_before) = layout_sync_access(layout);
+                    let (sync_after, access_after) = layout_sync_access(target_layout);
+                    unsafe {
+                        replay_enhanced_texture_barrier(
+                            list7,
+                            resource_raw,
+                            index as u32,
+                            layout,
+                            target_layout,
+                            sync_before,
+                            sync_after,
+                            access_before,
+                            access_after,
+                        );
+                    }
+                } else {
+                    let (sync_before, access_before) = layout_sync_access(target_layout);
+                    let (sync_after, access_after) = layout_sync_access(layout);
+                    unsafe {
+                        replay_enhanced_texture_barrier(
+                            list7,
+                            resource_raw,
+                            index as u32,
+                            target_layout,
+                            layout,
+                            sync_before,
+                            sync_after,
+                            access_before,
+                            access_after,
+                        );
+                    }
+                }
+            }
+        } else {
+            let state = states.get(index).copied().unwrap_or(desc.initial_state);
+            if state != target_state {
+                let barrier = if forward {
+                    transition_barrier(resource_raw, index as u32, state, target_state, 0)
+                } else {
+                    transition_barrier(resource_raw, index as u32, target_state, state, 0)
+                };
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+        }
+    }
+    Ok(())
+}
+
 fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Result<(), Error> {
     enum Job {
         Buffer {
@@ -1289,6 +1360,11 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
             staging: ID3D12Resource,
             layouts: Vec<crate::windows::texture::TextureLayout>,
         },
+        Msaa {
+            id: ObjectId,
+            staging: ID3D12Resource,
+            plan: MsaaPlan,
+        },
     }
     let ids: Vec<ObjectId> = state.resources.keys().copied().collect();
     let mut jobs = Vec::new();
@@ -1298,7 +1374,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
         };
         let entry = state
             .resources
-            .get_mut(&id)
+            .get(&id)
             .ok_or(Error::MissingResource { resource: id.raw() })?;
         if entry.desc.is_buffer() {
             let size = entry.desc.buffer_size().unwrap_or(0);
@@ -1322,6 +1398,24 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                     jobs.push(Job::Buffer { id, staging, size });
                 }
             }
+        } else if entry.desc.sample_count() > 1 {
+            let plan = multisample::plan(&entry.desc).map_err(Error::Windows)?;
+            let expected = plan.layout.total_bytes;
+            if data.len() as u64 != expected {
+                return Err(Error::Windows(format!(
+                    "start texture content for resource {} has {} bytes, expected {expected}",
+                    id.raw(),
+                    data.len()
+                )));
+            }
+            let staging = create_buffer(
+                &state.device,
+                md::HeapType::Upload,
+                expected,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            map_write(&staging, data)?;
+            jobs.push(Job::Msaa { id, staging, plan });
         } else {
             let (layouts, total) =
                 texture_layouts(&state.device, &entry.desc).map_err(Error::Windows)?;
@@ -1353,7 +1447,9 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
     }
     state.internal.begin()?;
     let list = state.internal.list.clone();
+    let device = state.device.clone();
     let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
+    let mut keep = Vec::new();
     for job in &jobs {
         match job {
             Job::Buffer { id, staging, size } => {
@@ -1392,6 +1488,8 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                                         .to_owned(),
                                 ));
                             };
+                            let (sync_before, access_before) = layout_sync_access(enhanced_layout);
+                            let (sync_after, access_after) = layout_sync_access(8);
                             unsafe {
                                 replay_enhanced_texture_barrier(
                                     enhanced,
@@ -1399,10 +1497,10 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                                     index as u32,
                                     enhanced_layout,
                                     8,
-                                    0,
-                                    D3D12_BARRIER_SYNC_COPY.0 as u32,
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
-                                    D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
+                                    sync_before,
+                                    sync_after,
+                                    access_before,
+                                    access_after,
                                 )
                             };
                         }
@@ -1431,6 +1529,8 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                                         .to_owned(),
                                 ));
                             };
+                            let (sync_before, access_before) = layout_sync_access(8);
+                            let (sync_after, access_after) = layout_sync_access(enhanced_layout);
                             unsafe {
                                 replay_enhanced_texture_barrier(
                                     enhanced,
@@ -1438,10 +1538,10 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                                     index as u32,
                                     8,
                                     enhanced_layout,
-                                    D3D12_BARRIER_SYNC_COPY.0 as u32,
-                                    0,
-                                    D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+                                    sync_before,
+                                    sync_after,
+                                    access_before,
+                                    access_after,
                                 )
                             };
                         }
@@ -1451,10 +1551,54 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                     }
                 }
             }
+            Job::Msaa { id, staging, plan } => {
+                let entry = state.resources.get(id).expect("replay resource exists");
+                let resource_raw = Interface::as_raw(&entry.resource);
+                let desc = entry.desc.clone();
+                let states = entry.states.clone();
+                let layouts = entry.layouts.clone();
+                let (target_state, target_layout) = match &plan.kind {
+                    multisample::MsaaKind::Color { .. } => {
+                        (D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 2u32)
+                    }
+                    multisample::MsaaKind::Depth { .. } => {
+                        (D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, 4u32)
+                    }
+                };
+                record_resource_transition(
+                    &list,
+                    enhanced.as_ref(),
+                    resource_raw,
+                    &desc,
+                    &states,
+                    &layouts,
+                    target_state,
+                    target_layout,
+                    true,
+                )?;
+                let content_va = unsafe { staging.GetGPUVirtualAddress() };
+                let multisampler = state.multisampler()?;
+                let heaps = multisampler
+                    .record_restore(&device, &list, resource_raw, &desc, plan, content_va)
+                    .map_err(Error::Windows)?;
+                keep.extend(heaps);
+                record_resource_transition(
+                    &list,
+                    enhanced.as_ref(),
+                    resource_raw,
+                    &desc,
+                    &states,
+                    &layouts,
+                    target_state,
+                    target_layout,
+                    false,
+                )?;
+            }
         }
     }
     state.internal.close()?;
     state.internal.finish()?;
+    drop(keep);
     drop(jobs);
     Ok(())
 }
@@ -2616,6 +2760,14 @@ fn compare_end(
             layouts: Vec<crate::windows::texture::TextureLayout>,
             total: u64,
         },
+        Msaa {
+            id: ObjectId,
+            readback: ID3D12Resource,
+            output: ID3D12Resource,
+            temp: Option<ID3D12Resource>,
+            srvs: ExtractSrvSet,
+            plan: MsaaPlan,
+        },
     }
     let ids: Vec<ObjectId> = capture
         .contents
@@ -2653,6 +2805,33 @@ fn compare_end(
                 readback,
                 size,
             });
+        } else if entry.desc.sample_count() > 1 {
+            let plan = multisample::plan(&entry.desc).map_err(Error::Windows)?;
+            let total = plan.layout.total_bytes;
+            let temp = multisample::create_shader_readable_temp(&state.device, &entry.desc)
+                .map_err(Error::Windows)?;
+            let source_raw = match &temp {
+                Some(resource) => Interface::as_raw(resource),
+                None => Interface::as_raw(&entry.resource),
+            };
+            let srvs = multisample::create_extract_srvs(&state.device, source_raw, &plan)
+                .map_err(Error::Windows)?;
+            let output =
+                multisample::create_uav_buffer(&state.device, total).map_err(Error::Windows)?;
+            let readback = create_buffer(
+                &state.device,
+                md::HeapType::Readback,
+                total,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            pending.push(Pending::Msaa {
+                id: *id,
+                readback,
+                output,
+                temp,
+                srvs,
+                plan,
+            });
         } else {
             let (layouts, total) =
                 texture_layouts(&state.device, &entry.desc).map_err(Error::Windows)?;
@@ -2673,6 +2852,7 @@ fn compare_end(
     if !pending.is_empty() {
         state.internal.begin()?;
         let list = state.internal.list.clone();
+        let device = state.device.clone();
         let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
         for item in &pending {
             match item {
@@ -2713,6 +2893,9 @@ fn compare_end(
                                             .to_owned(),
                                     ));
                                 };
+                                let (sync_before, access_before) =
+                                    layout_sync_access(enhanced_layout);
+                                let (sync_after, access_after) = layout_sync_access(7);
                                 unsafe {
                                     replay_enhanced_texture_barrier(
                                         enhanced,
@@ -2720,10 +2903,10 @@ fn compare_end(
                                         index as u32,
                                         enhanced_layout,
                                         7,
-                                        0,
-                                        D3D12_BARRIER_SYNC_COPY.0 as u32,
-                                        D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
-                                        D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
+                                        sync_before,
+                                        sync_after,
+                                        access_before,
+                                        access_after,
                                     )
                                 };
                             }
@@ -2753,6 +2936,9 @@ fn compare_end(
                                             .to_owned(),
                                     ));
                                 };
+                                let (sync_before, access_before) = layout_sync_access(7);
+                                let (sync_after, access_after) =
+                                    layout_sync_access(enhanced_layout);
                                 unsafe {
                                     replay_enhanced_texture_barrier(
                                         enhanced,
@@ -2760,10 +2946,10 @@ fn compare_end(
                                         index as u32,
                                         7,
                                         enhanced_layout,
-                                        D3D12_BARRIER_SYNC_COPY.0 as u32,
-                                        0,
-                                        D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
-                                        D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+                                        sync_before,
+                                        sync_after,
+                                        access_before,
+                                        access_after,
                                     )
                                 };
                             }
@@ -2772,6 +2958,122 @@ fn compare_end(
                                 transition_barrier(raw, index as u32, copy_source, current, 0);
                             unsafe { list.ResourceBarrier(&[barrier]) };
                         }
+                    }
+                }
+                Pending::Msaa {
+                    id,
+                    readback,
+                    output,
+                    temp,
+                    srvs,
+                    plan,
+                } => {
+                    let entry = state.resources.get(id).expect("replay resource exists");
+                    let resource_raw = Interface::as_raw(&entry.resource);
+                    let desc = entry.desc.clone();
+                    let states = entry.states.clone();
+                    let layouts = entry.layouts.clone();
+                    let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+                    let read_layout = 6u32;
+                    if let Some(temp_resource) = temp.as_ref() {
+                        let copy_state = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+                        let copy_layout = 7u32;
+                        record_resource_transition(
+                            &list,
+                            enhanced.as_ref(),
+                            resource_raw,
+                            &desc,
+                            &states,
+                            &layouts,
+                            copy_state,
+                            copy_layout,
+                            true,
+                        )?;
+                        let temp_raw = Interface::as_raw(temp_resource);
+                        let to_dest = transition_barrier(
+                            temp_raw,
+                            u32::MAX,
+                            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                            0,
+                        );
+                        unsafe { list.ResourceBarrier(&[to_dest]) };
+                        multisample::record_full_subresource_copy(
+                            &list,
+                            resource_raw,
+                            temp_resource,
+                            &desc,
+                        );
+                        let to_shader = transition_barrier(
+                            temp_raw,
+                            u32::MAX,
+                            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                            read_state,
+                            0,
+                        );
+                        unsafe { list.ResourceBarrier(&[to_shader]) };
+                        record_resource_transition(
+                            &list,
+                            enhanced.as_ref(),
+                            resource_raw,
+                            &desc,
+                            &states,
+                            &layouts,
+                            copy_state,
+                            copy_layout,
+                            false,
+                        )?;
+                    } else {
+                        record_resource_transition(
+                            &list,
+                            enhanced.as_ref(),
+                            resource_raw,
+                            &desc,
+                            &states,
+                            &layouts,
+                            read_state,
+                            read_layout,
+                            true,
+                        )?;
+                    }
+                    let output_raw = Interface::as_raw(output);
+                    let output_va = unsafe { output.GetGPUVirtualAddress() };
+                    let to_uav = transition_barrier(
+                        output_raw,
+                        0,
+                        D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                        0,
+                    );
+                    unsafe { list.ResourceBarrier(&[to_uav]) };
+                    let multisampler = state.multisampler()?;
+                    multisampler
+                        .record_extract(&device, &list, plan, srvs, output_va)
+                        .map_err(Error::Windows)?;
+                    let barrier = multisample::uav_barrier(output_raw);
+                    unsafe { list.ResourceBarrier(&[barrier]) };
+                    let to_copy = transition_barrier(
+                        output_raw,
+                        0,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                        0,
+                    );
+                    unsafe { list.ResourceBarrier(&[to_copy]) };
+                    let total = plan.layout.total_bytes;
+                    unsafe { list.CopyBufferRegion(readback, 0, output, 0, total) };
+                    if temp.is_none() {
+                        record_resource_transition(
+                            &list,
+                            enhanced.as_ref(),
+                            resource_raw,
+                            &desc,
+                            &states,
+                            &layouts,
+                            read_state,
+                            read_layout,
+                            false,
+                        )?;
                     }
                 }
             }
@@ -2796,6 +3098,11 @@ fn compare_end(
                     id,
                     pack_canonical(&mapped, &layouts).map_err(Error::Windows)?,
                 );
+            }
+            Pending::Msaa {
+                id, readback, plan, ..
+            } => {
+                actual.insert(id, map_read(&readback, plan.layout.total_bytes)?);
             }
         }
     }

@@ -278,6 +278,29 @@ impl PixelFormat {
             .map(|index| DXGI_FORMATS[index].format)
     }
 
+    pub fn from_dxgi_resource_code(code: u32, depth_stencil: bool) -> Option<Self> {
+        match code {
+            39 => Some(if depth_stencil {
+                Self::D32Sfloat
+            } else {
+                Self::R32Sfloat
+            }),
+            53 => Some(if depth_stencil {
+                Self::D16Unorm
+            } else {
+                Self::R16Sfloat
+            }),
+            _ => Self::from_dxgi_code(code),
+        }
+    }
+
+    pub fn dxgi_code_is_typeless(code: u32) -> bool {
+        DXGI_FORMATS
+            .binary_search_by_key(&code, |entry| entry.code)
+            .ok()
+            .is_some_and(|index| !DXGI_FORMATS[index].typed)
+    }
+
     pub fn dxgi_code(self) -> Option<u32> {
         DXGI_FORMATS
             .iter()

@@ -43,6 +43,7 @@ impl Extension {
 struct TextureSlice<'a> {
     mip: u32,
     layer: u32,
+    sample: u32,
     plane: u32,
     format: PixelFormat,
     aspect: ImageAspect,
@@ -71,23 +72,48 @@ fn texture_slices<'a>(
     let md::ResourceKind::Texture(texture) = &desc.kind else {
         return Err(d3d_error("resource is not a texture"));
     };
-    if texture.sample_count > 1 {
-        return Err(d3d_error(format!(
-            "Direct3D 12 multisampled texture with {} samples per pixel is not captured yet",
-            texture.sample_count
-        )));
-    }
-    let format = PixelFormat::from_dxgi_code(texture.format).ok_or_else(|| {
+    let format = desc.pixel_format().ok_or_else(|| {
         d3d_error(format!(
             "Direct3D 12 texture format 0x{:x} has no pixel decoder",
             texture.format
         ))
     })?;
-    let planes = if format.is_multiplanar() {
-        format.plane_count().unwrap_or(1)
-    } else {
-        1
-    };
+    if texture.sample_count > 1 {
+        let layout = lampas_direct3d::layout::msaa_layout(desc).map_err(d3d_error)?;
+        if data.len() as u64 != layout.total_bytes {
+            return Err(d3d_error(format!(
+                "Direct3D 12 multisampled texture content has {} bytes, expected {}",
+                data.len(),
+                layout.total_bytes
+            )));
+        }
+        let mut slices = Vec::with_capacity(layout.slices.len());
+        for slice in &layout.slices {
+            let start = usize::try_from(slice.offset)
+                .map_err(|_| d3d_error("Direct3D 12 multisample slice offset overflow"))?;
+            let len = usize::try_from(slice.len)
+                .map_err(|_| d3d_error("Direct3D 12 multisample slice size overflow"))?;
+            let bytes = data.get(start..start + len).ok_or_else(|| {
+                d3d_error(format!(
+                    "Direct3D 12 multisampled texture content is truncated at sample {}",
+                    slice.sample
+                ))
+            })?;
+            slices.push(TextureSlice {
+                mip: 0,
+                layer: slice.layer,
+                sample: slice.sample,
+                plane: slice.plane,
+                format,
+                aspect: slice.aspect,
+                extent: [layout.width, layout.height, 1],
+                row_pitch: slice.row_bytes,
+                data: bytes,
+            });
+        }
+        return Ok(slices);
+    }
+    let planes = desc.plane_count();
     let mips = u32::from(texture.mip_levels.max(1));
     let layers = match texture.dimension {
         md::TextureDimension::Texture3D => 1,
@@ -108,12 +134,18 @@ fn texture_slices<'a>(
     let mut slices = Vec::with_capacity((planes * layers * mips) as usize);
     let mut offset = 0usize;
     for plane in 0..planes {
-        let aspect = if planes > 1 {
+        let aspect = if format.is_multiplanar() {
             match plane {
                 0 => ImageAspect::Plane0,
                 1 => ImageAspect::Plane1,
                 2 => ImageAspect::Plane2,
                 _ => return Err(d3d_error("unsupported plane index")),
+            }
+        } else if format.combines_depth_stencil() {
+            match plane {
+                0 => ImageAspect::Depth,
+                1 => ImageAspect::Stencil,
+                _ => return Err(d3d_error("unsupported depth-stencil plane index")),
             }
         } else if format.aspect_layout(ImageAspect::Color).is_some() {
             ImageAspect::Color
@@ -149,6 +181,7 @@ fn texture_slices<'a>(
                 slices.push(TextureSlice {
                     mip,
                     layer,
+                    sample: 0,
                     plane,
                     format,
                     aspect,
@@ -238,17 +271,12 @@ fn select_slice<'a, 'b>(
     id: u32,
     selection: Selection,
 ) -> Result<&'b TextureSlice<'a>, Error> {
-    if selection.sample != 0 {
-        return Err(d3d_error(format!(
-            "Direct3D 12 resource {id} has no captured sample {}",
-            selection.sample
-        )));
-    }
     let matching: Vec<&TextureSlice<'a>> = slices
         .iter()
         .filter(|slice| {
             slice.mip == selection.mip_level
                 && slice.layer == selection.array_layer
+                && slice.sample == selection.sample
                 && match selection.aspect {
                     Some(AspectChoice::Aspect(aspect)) => slice.aspect == aspect,
                     Some(AspectChoice::Recombined) => false,
@@ -258,6 +286,12 @@ fn select_slice<'a, 'b>(
         .collect();
     if let Some(slice) = matching.first() {
         return Ok(slice);
+    }
+    if selection.sample != 0 {
+        return Err(d3d_error(format!(
+            "Direct3D 12 resource {id} has no captured sample {}",
+            selection.sample
+        )));
     }
     if let Some(AspectChoice::Recombined) = selection.aspect {
         return Err(d3d_error(
@@ -378,6 +412,7 @@ pub(crate) fn export_all(
         });
     }
     let slices = texture_slices(&entry.resource, data)?;
+    let multisampled = entry.resource.sample_count() > 1;
     let mut files = Vec::new();
     let mut bytes = 0u64;
     for slice in &slices {
@@ -386,14 +421,26 @@ pub(crate) fn export_all(
         {
             continue;
         }
-        let stem = format!(
-            "{}-mip{}-layer{}-plane{}-{}",
-            resource.raw(),
-            slice.mip,
-            slice.layer,
-            slice.plane,
-            slice.aspect.name()
-        );
+        let stem = if multisampled {
+            format!(
+                "{}-mip{}-layer{}-sample{}-plane{}-{}",
+                resource.raw(),
+                slice.mip,
+                slice.layer,
+                slice.sample,
+                slice.plane,
+                slice.aspect.name()
+            )
+        } else {
+            format!(
+                "{}-mip{}-layer{}-plane{}-{}",
+                resource.raw(),
+                slice.mip,
+                slice.layer,
+                slice.plane,
+                slice.aspect.name()
+            )
+        };
         if slice.extent[2] > 1 {
             let view = slice.view()?;
             for index in 0..slice.extent[2] {

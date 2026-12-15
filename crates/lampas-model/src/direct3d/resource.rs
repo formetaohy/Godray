@@ -276,13 +276,41 @@ pub struct ResourceDesc {
     pub placement: ResourcePlacement,
 }
 
+pub const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
+
 impl ResourceDesc {
+    pub fn pixel_format(&self) -> Option<PixelFormat> {
+        match &self.kind {
+            ResourceKind::Buffer { .. } => None,
+            ResourceKind::Texture(texture) => PixelFormat::from_dxgi_resource_code(
+                texture.format,
+                self.flags & RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0,
+            ),
+        }
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        match &self.kind {
+            ResourceKind::Buffer { .. } => 1,
+            ResourceKind::Texture(texture) => texture.sample_count.max(1),
+        }
+    }
+
     pub fn plane_count(&self) -> u32 {
         match &self.kind {
             ResourceKind::Buffer { .. } => 1,
-            ResourceKind::Texture(texture) => PixelFormat::from_dxgi_code(texture.format)
-                .and_then(PixelFormat::plane_count)
-                .unwrap_or(1),
+            ResourceKind::Texture(_) => {
+                let Some(format) = self.pixel_format() else {
+                    return 1;
+                };
+                if let Some(planes) = format.plane_count() {
+                    return planes;
+                }
+                if format.combines_depth_stencil() {
+                    return 2;
+                }
+                1
+            }
         }
     }
 

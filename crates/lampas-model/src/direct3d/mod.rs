@@ -31,8 +31,8 @@ pub use queue::{
     TileMappingOperation, TileMappingUpdate, TileRange, TileRegion, TileRegionSize,
 };
 pub use resource::{
-    HeapDesc, HeapType, ResourceClear, ResourceDesc, ResourceKind, ResourcePlacement, TextureDesc,
-    TextureDimension,
+    HeapDesc, HeapType, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ResourceClear, ResourceDesc,
+    ResourceKind, ResourcePlacement, TextureDesc, TextureDimension,
 };
 pub use swapchain::{Present, SwapchainDesc};
 

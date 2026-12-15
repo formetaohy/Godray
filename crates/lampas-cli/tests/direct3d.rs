@@ -1284,3 +1284,139 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
     assert_success(&reply, "16B");
     assert_eq!(std::fs::read(&raw).unwrap(), image);
 }
+
+#[test]
+fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
+    let dir = TempDir::new("multisample-content");
+    let capture = dir.path().join("multisample.lcap");
+    let color = ObjectId::from_raw(6);
+    let depth = ObjectId::from_raw(7);
+    let queue = ObjectId::from_raw(10);
+    let texture = |id, format, sample_count, flags| md::Record::Resource {
+        id,
+        created: 1,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags,
+            initial_state: 0,
+            clear: None,
+            kind: md::ResourceKind::Texture(md::TextureDesc {
+                dimension: md::TextureDimension::Texture2D,
+                width: 2,
+                height: 2,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format,
+                sample_count,
+                sample_quality: 0,
+                layout: 0,
+            }),
+            placement: md::ResourcePlacement::Committed,
+        },
+    };
+    let mut color_data = Vec::new();
+    for sample in 0..4u8 {
+        color_data.extend_from_slice(&[0x11 * (sample + 1); 16]);
+    }
+    let mut depth_data = vec![1u8; 16];
+    depth_data.extend_from_slice(&[2u8; 4]);
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        texture(color, 28, 4, 1),
+        texture(depth, 45, 1, md::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: Vec::new(),
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: color,
+            data: color_data,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: depth,
+            data: depth_data,
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let sample = dir.path().join("sample.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 6 --frame 1 --stage end --sample 2 --out {}",
+        quoted(&sample)
+    ));
+    assert_success(&reply, "16B texture2d");
+    assert_eq!(std::fs::read(&sample).unwrap(), vec![0x33; 16]);
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 6 --frame 1 --stage end --sample 4 --out {}",
+        quoted(&dir.path().join("bad.raw"))
+    ));
+    assert_failure(&reply, "has no captured sample 4");
+    let exported = dir.path().join("samples");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 6 --frame 1 --stage end --dir {}",
+        quoted(&exported)
+    ));
+    assert_success(&reply, "files=4 size=64B");
+    assert_eq!(
+        std::fs::read(exported.join("6-mip0-layer0-sample1-plane0-color.raw")).unwrap(),
+        vec![0x22; 16]
+    );
+    assert_eq!(
+        std::fs::read(exported.join("6-mip0-layer0-sample3-plane0-color.raw")).unwrap(),
+        vec![0x44; 16]
+    );
+    let depth_raw = dir.path().join("depth.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 7 --frame 1 --stage end --aspect depth --out {}",
+        quoted(&depth_raw)
+    ));
+    assert_success(&reply, "16B texture2d");
+    assert_eq!(std::fs::read(&depth_raw).unwrap(), vec![1u8; 16]);
+    let stencil_raw = dir.path().join("stencil.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 7 --frame 1 --stage end --aspect stencil --out {}",
+        quoted(&stencil_raw)
+    ));
+    assert_success(&reply, "4B texture2d");
+    assert_eq!(std::fs::read(&stencil_raw).unwrap(), vec![2u8; 4]);
+    let planes = dir.path().join("planes");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 7 --frame 1 --stage end --dir {}",
+        quoted(&planes)
+    ));
+    assert_success(&reply, "files=2 size=20B");
+    assert!(planes.join("7-mip0-layer0-plane0-depth.raw").is_file());
+    assert!(planes.join("7-mip0-layer0-plane1-stencil.raw").is_file());
+}

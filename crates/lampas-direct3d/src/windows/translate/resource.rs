@@ -117,12 +117,6 @@ pub fn resource_from_windows(
                     .to_owned(),
             );
         }
-        if desc.SampleDesc.Count > 1 {
-            return Err(
-                "the captured program created a multisampled Direct3D 12 texture, which this capture cannot record yet"
-                    .to_owned(),
-            );
-        }
         if desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
             && desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
         {

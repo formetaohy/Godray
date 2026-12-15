@@ -1,4 +1,5 @@
 pub mod file;
+pub mod layout;
 pub mod windows;
 
 pub const LIBRARY_ENV: &str = "LAMPAS_D3D12_LIBRARY";

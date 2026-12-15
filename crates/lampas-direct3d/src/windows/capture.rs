@@ -21,6 +21,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, HRESULT, Interface};
 
 use crate::windows::barrier as barrier_state;
+use crate::windows::multisample::{
+    self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
+};
 use crate::windows::texture::{pack_canonical, texture_layouts};
 use crate::windows::translate::{pipeline, resource, signature, view};
 use crate::windows::write;
@@ -191,6 +194,7 @@ struct Internal {
     fence: ID3D12Fence,
     event: Event,
     value: u64,
+    multisampler: Multisampler,
 }
 
 struct Event(usize);
@@ -6289,6 +6293,7 @@ fn ensure_internal(guard: &mut State) -> Result<(), String> {
         .map_err(|error| format!("Close internal command list failed: {error}"))?;
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|error| format!("CreateFence failed: {error}"))?;
+    let multisampler = Multisampler::create(&device)?;
     guard.internal = Some(Internal {
         allocator,
         list,
@@ -6296,6 +6301,7 @@ fn ensure_internal(guard: &mut State) -> Result<(), String> {
         fence,
         event: Event::new()?,
         value: 0,
+        multisampler,
     });
     Ok(())
 }
@@ -6569,6 +6575,100 @@ fn subresource_location(resource: *mut c_void, subresource: u32) -> D3D12_TEXTUR
     location
 }
 
+fn record_request_access(
+    list_raw: *mut c_void,
+    enhanced: Option<&ID3D12GraphicsCommandList7>,
+    request: &ReadRequest,
+    resource_raw: *mut c_void,
+    target_state: u32,
+    target_layout: u32,
+) -> Result<(), String> {
+    let count = request.desc.subresource_count() as usize;
+    let (sync_after, access_after) = layout_sync_access(target_layout);
+    for index in 0..count {
+        if let Some(layout) = request.layouts.get(index).copied().flatten() {
+            if layout != target_layout {
+                let enhanced = enhanced.ok_or_else(|| {
+                    "capture device does not expose ID3D12GraphicsCommandList7 for multisample reads"
+                        .to_owned()
+                })?;
+                let (sync_before, access_before) = layout_sync_access(layout);
+                unsafe {
+                    list_enhanced_texture_barrier(
+                        enhanced,
+                        resource_raw,
+                        index as u32,
+                        layout,
+                        target_layout,
+                        sync_before,
+                        sync_after,
+                        access_before,
+                        access_after,
+                    );
+                }
+            }
+        } else {
+            let state = request
+                .states
+                .get(index)
+                .copied()
+                .unwrap_or(request.desc.initial_state);
+            if state != target_state {
+                let barrier = transition_barrier(resource_raw, index as u32, state, target_state);
+                unsafe { list_barrier(list_raw, &barrier) };
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_request_restore(
+    list_raw: *mut c_void,
+    enhanced: Option<&ID3D12GraphicsCommandList7>,
+    request: &ReadRequest,
+    resource_raw: *mut c_void,
+    target_state: u32,
+    target_layout: u32,
+) -> Result<(), String> {
+    let count = request.desc.subresource_count() as usize;
+    for index in 0..count {
+        if let Some(layout) = request.layouts.get(index).copied().flatten() {
+            if layout != target_layout {
+                let enhanced = enhanced.ok_or_else(|| {
+                    "capture device does not expose ID3D12GraphicsCommandList7 for multisample reads"
+                        .to_owned()
+                })?;
+                let (sync_before, access_before) = layout_sync_access(target_layout);
+                let (sync_after, access_after) = layout_sync_access(layout);
+                unsafe {
+                    list_enhanced_texture_barrier(
+                        enhanced,
+                        resource_raw,
+                        index as u32,
+                        target_layout,
+                        layout,
+                        sync_before,
+                        sync_after,
+                        access_before,
+                        access_after,
+                    );
+                }
+            }
+        } else {
+            let state = request
+                .states
+                .get(index)
+                .copied()
+                .unwrap_or(request.desc.initial_state);
+            if state != target_state {
+                let barrier = transition_barrier(resource_raw, index as u32, target_state, state);
+                unsafe { list_barrier(list_raw, &barrier) };
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_live(
     device: &ID3D12Device,
     guard: &mut State,
@@ -6586,6 +6686,14 @@ fn read_live(
             readback: ID3D12Resource,
             layouts: Vec<crate::windows::texture::TextureLayout>,
             total: u64,
+        },
+        Msaa {
+            id: u32,
+            readback: ID3D12Resource,
+            output: ID3D12Resource,
+            temp: Option<ID3D12Resource>,
+            srvs: ExtractSrvSet,
+            plan: MsaaPlan,
         },
     }
     let mut pending = Vec::new();
@@ -6615,6 +6723,31 @@ fn read_live(
                 size,
             });
             needs_list = true;
+        } else if request.desc.sample_count() > 1 {
+            let plan = multisample::plan(&request.desc)?;
+            let total = plan.layout.total_bytes;
+            let temp = multisample::create_shader_readable_temp(device, &request.desc)?;
+            let source_raw = match &temp {
+                Some(resource) => Interface::as_raw(resource),
+                None => request.inner as *mut c_void,
+            };
+            let srvs = multisample::create_extract_srvs(device, source_raw, &plan)?;
+            let output = multisample::create_uav_buffer(device, total)?;
+            let readback = create_buffer(
+                device,
+                md::HeapType::Readback,
+                total,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            pending.push(Pending::Msaa {
+                id: request.id,
+                readback,
+                output,
+                temp,
+                srvs,
+                plan,
+            });
+            needs_list = true;
         } else {
             let (layouts, total) = texture_layouts(device, &request.desc)?;
             let readback = create_buffer(
@@ -6638,146 +6771,273 @@ fn read_live(
             .internal
             .as_mut()
             .ok_or_else(|| "internal capture state is missing".to_owned())?;
-        unsafe { internal.allocator.Reset() }
-            .map_err(|error| format!("Reset allocator failed: {error}"))?;
-        unsafe {
-            internal
-                .list
-                .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
-        }
-        .map_err(|error| format!("Reset list failed: {error}"))?;
-        let list_raw = Interface::as_raw(&internal.list);
-        let enhanced = internal.list.cast::<ID3D12GraphicsCommandList7>().ok();
-        for request in requests {
-            if request.desc.is_buffer() {
-                if request.desc.heap != md::HeapType::Default
-                    || request.desc.buffer_size().unwrap_or(0) == 0
-                {
-                    continue;
-                }
-                let Pending::Buffer { readback, size, .. } = &pending[pending_cursor] else {
-                    unreachable!()
-                };
-                let readback_raw = Interface::as_raw(readback);
-                pending_cursor += 1;
-                let state = request
-                    .states
-                    .first()
-                    .copied()
-                    .unwrap_or(request.desc.initial_state);
-                let request_raw = request.inner as *mut c_void;
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
-                    let barrier = transition_barrier(
-                        request_raw,
-                        0,
-                        state,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
-                    );
-                    unsafe { list_barrier(list_raw, &barrier) };
-                }
-                unsafe {
-                    list_copy_buffer(list_raw, readback_raw, 0, request_raw, 0, *size);
-                }
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
-                    let barrier = transition_barrier(
-                        request_raw,
-                        0,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
-                        state,
-                    );
-                    unsafe { list_barrier(list_raw, &barrier) };
-                }
-            } else {
-                let Pending::Texture {
-                    readback, layouts, ..
-                } = &pending[pending_cursor]
-                else {
-                    unreachable!()
-                };
-                pending_cursor += 1;
-                let readback_raw = Interface::as_raw(readback);
-                let request_raw = request.inner as *mut c_void;
-                for (index, layout) in layouts.iter().enumerate() {
+        let list_raw;
+        {
+            let Internal {
+                allocator,
+                list,
+                queue,
+                multisampler,
+                ..
+            } = &mut *internal;
+            let list: &ID3D12GraphicsCommandList = list;
+            list_raw = Interface::as_raw(list);
+            unsafe { allocator.Reset() }
+                .map_err(|error| format!("Reset allocator failed: {error}"))?;
+            unsafe { list.Reset(&*allocator, None::<&ID3D12PipelineState>) }
+                .map_err(|error| format!("Reset list failed: {error}"))?;
+            let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
+            for request in requests {
+                if request.desc.is_buffer() {
+                    if request.desc.heap != md::HeapType::Default
+                        || request.desc.buffer_size().unwrap_or(0) == 0
+                    {
+                        continue;
+                    }
+                    let Pending::Buffer { readback, size, .. } = &pending[pending_cursor] else {
+                        unreachable!()
+                    };
+                    let readback_raw = Interface::as_raw(readback);
+                    pending_cursor += 1;
                     let state = request
                         .states
-                        .get(index)
+                        .first()
                         .copied()
                         .unwrap_or(request.desc.initial_state);
-                    let enhanced_layout = request.layouts.get(index).copied().flatten();
-                    let copy_source_layout = matches!(enhanced_layout, Some(7 | 22 | 28));
-                    if let Some(enhanced_layout) = enhanced_layout {
-                        if !copy_source_layout {
-                            let Some(enhanced) = enhanced.as_ref() else {
-                                return Err(
-                                    "capture device does not expose ID3D12GraphicsCommandList7 for enhanced barrier reads"
-                                        .to_owned(),
-                                );
-                            };
-                            unsafe {
-                                list_enhanced_texture_barrier(
-                                    enhanced,
-                                    request_raw,
-                                    index as u32,
-                                    enhanced_layout,
-                                    7,
-                                    0,
-                                    D3D12_BARRIER_SYNC_COPY.0 as u32,
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
-                                    D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
-                                )
-                            };
-                        }
-                    } else if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+                    let request_raw = request.inner as *mut c_void;
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                         let barrier = transition_barrier(
                             request_raw,
-                            index as u32,
+                            0,
                             state,
                             D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
                         );
                         unsafe { list_barrier(list_raw, &barrier) };
                     }
-                    let destination =
-                        placed_location(readback_raw, layout.offset, layout.footprint.Footprint);
-                    let source = subresource_location(request_raw, index as u32);
-                    unsafe { list_copy_texture(list_raw, &destination, &source) };
-                    if let Some(enhanced_layout) = enhanced_layout {
-                        if !copy_source_layout {
-                            let Some(enhanced) = enhanced.as_ref() else {
-                                return Err(
-                                    "capture device does not expose ID3D12GraphicsCommandList7 for enhanced barrier reads"
-                                        .to_owned(),
-                                );
-                            };
-                            unsafe {
-                                list_enhanced_texture_barrier(
-                                    enhanced,
-                                    request_raw,
-                                    index as u32,
-                                    7,
-                                    enhanced_layout,
-                                    D3D12_BARRIER_SYNC_COPY.0 as u32,
-                                    0,
-                                    D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32,
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
-                                )
-                            };
-                        }
-                    } else if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+                    unsafe {
+                        list_copy_buffer(list_raw, readback_raw, 0, request_raw, 0, *size);
+                    }
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                         let barrier = transition_barrier(
                             request_raw,
-                            index as u32,
+                            0,
                             D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
                             state,
                         );
                         unsafe { list_barrier(list_raw, &barrier) };
+                    }
+                } else if request.desc.sample_count() > 1 {
+                    let Pending::Msaa {
+                        readback,
+                        output,
+                        temp,
+                        srvs,
+                        plan,
+                        ..
+                    } = &pending[pending_cursor]
+                    else {
+                        unreachable!()
+                    };
+                    pending_cursor += 1;
+                    let original_raw = request.inner as *mut c_void;
+                    if let Some(temp_resource) = temp.as_ref() {
+                        let copy_state = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+                        let copy_layout = 7u32;
+                        record_request_access(
+                            list_raw,
+                            enhanced.as_ref(),
+                            request,
+                            original_raw,
+                            copy_state,
+                            copy_layout,
+                        )?;
+                        let temp_raw = Interface::as_raw(temp_resource);
+                        let to_dest = transition_barrier(
+                            temp_raw,
+                            ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                        );
+                        unsafe { list_barrier(list_raw, &to_dest) };
+                        multisample::record_full_subresource_copy(
+                            list,
+                            original_raw,
+                            temp_resource,
+                            &request.desc,
+                        );
+                        record_request_restore(
+                            list_raw,
+                            enhanced.as_ref(),
+                            request,
+                            original_raw,
+                            copy_state,
+                            copy_layout,
+                        )?;
+                        let to_shader = transition_barrier(
+                            temp_raw,
+                            ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+                        );
+                        unsafe { list_barrier(list_raw, &to_shader) };
+                    } else {
+                        let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+                        let read_layout = 6u32;
+                        record_request_access(
+                            list_raw,
+                            enhanced.as_ref(),
+                            request,
+                            original_raw,
+                            read_state,
+                            read_layout,
+                        )?;
+                    }
+                    let output_raw = Interface::as_raw(output);
+                    let output_va = unsafe {
+                        ManuallyDrop::new(ID3D12Resource::from_raw(output_raw))
+                            .GetGPUVirtualAddress()
+                    };
+                    let to_uav = transition_barrier(
+                        output_raw,
+                        0,
+                        D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                    );
+                    unsafe { list_barrier(list_raw, &to_uav) };
+                    multisampler.record_extract(device, list, plan, srvs, output_va)?;
+                    let barrier = multisample::uav_barrier(output_raw);
+                    unsafe { list_barrier(list_raw, &barrier) };
+                    let to_copy = transition_barrier(
+                        output_raw,
+                        0,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                    );
+                    unsafe { list_barrier(list_raw, &to_copy) };
+                    let size = plan.layout.total_bytes;
+                    unsafe {
+                        list_copy_buffer(
+                            list_raw,
+                            Interface::as_raw(readback),
+                            0,
+                            output_raw,
+                            0,
+                            size,
+                        );
+                    }
+                    if temp.is_none() {
+                        let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+                        let read_layout = 6u32;
+                        record_request_restore(
+                            list_raw,
+                            enhanced.as_ref(),
+                            request,
+                            original_raw,
+                            read_state,
+                            read_layout,
+                        )?;
+                    }
+                } else {
+                    let Pending::Texture {
+                        readback, layouts, ..
+                    } = &pending[pending_cursor]
+                    else {
+                        unreachable!()
+                    };
+                    pending_cursor += 1;
+                    let readback_raw = Interface::as_raw(readback);
+                    let request_raw = request.inner as *mut c_void;
+                    for (index, layout) in layouts.iter().enumerate() {
+                        let state = request
+                            .states
+                            .get(index)
+                            .copied()
+                            .unwrap_or(request.desc.initial_state);
+                        let enhanced_layout = request.layouts.get(index).copied().flatten();
+                        let copy_source_layout = matches!(enhanced_layout, Some(7 | 22 | 28));
+                        if let Some(enhanced_layout) = enhanced_layout {
+                            if !copy_source_layout {
+                                let Some(enhanced) = enhanced.as_ref() else {
+                                    return Err(
+                                    "capture device does not expose ID3D12GraphicsCommandList7 for enhanced barrier reads"
+                                        .to_owned(),
+                                );
+                                };
+                                let (sync_before, access_before) =
+                                    layout_sync_access(enhanced_layout);
+                                let (sync_after, access_after) = layout_sync_access(7);
+                                unsafe {
+                                    list_enhanced_texture_barrier(
+                                        enhanced,
+                                        request_raw,
+                                        index as u32,
+                                        enhanced_layout,
+                                        7,
+                                        sync_before,
+                                        sync_after,
+                                        access_before,
+                                        access_after,
+                                    )
+                                };
+                            }
+                        } else if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+                            let barrier = transition_barrier(
+                                request_raw,
+                                index as u32,
+                                state,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                            );
+                            unsafe { list_barrier(list_raw, &barrier) };
+                        }
+                        let destination = placed_location(
+                            readback_raw,
+                            layout.offset,
+                            layout.footprint.Footprint,
+                        );
+                        let source = subresource_location(request_raw, index as u32);
+                        unsafe { list_copy_texture(list_raw, &destination, &source) };
+                        if let Some(enhanced_layout) = enhanced_layout {
+                            if !copy_source_layout {
+                                let Some(enhanced) = enhanced.as_ref() else {
+                                    return Err(
+                                    "capture device does not expose ID3D12GraphicsCommandList7 for enhanced barrier reads"
+                                        .to_owned(),
+                                );
+                                };
+                                let (sync_before, access_before) = layout_sync_access(7);
+                                let (sync_after, access_after) =
+                                    layout_sync_access(enhanced_layout);
+                                unsafe {
+                                    list_enhanced_texture_barrier(
+                                        enhanced,
+                                        request_raw,
+                                        index as u32,
+                                        7,
+                                        enhanced_layout,
+                                        sync_before,
+                                        sync_after,
+                                        access_before,
+                                        access_after,
+                                    )
+                                };
+                            }
+                        } else if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+                            let barrier = transition_barrier(
+                                request_raw,
+                                index as u32,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                                state,
+                            );
+                            unsafe { list_barrier(list_raw, &barrier) };
+                        }
                     }
                 }
             }
+            unsafe { list.Close() }
+                .map_err(|error| format!("Close internal list failed: {error}"))?;
+            let queue_raw = Interface::as_raw(queue);
+            unsafe { execute_queue(queue_raw, &[list_raw]) };
         }
-        unsafe { internal.list.Close() }
-            .map_err(|error| format!("Close internal list failed: {error}"))?;
-        let queue_raw = Interface::as_raw(&internal.queue);
-        unsafe { execute_queue(queue_raw, &[list_raw]) };
         wait_internal_idle(internal)?;
     }
     for item in pending {
@@ -6794,6 +7054,13 @@ fn read_live(
             } => {
                 let mapped = unsafe { map_read(Interface::as_raw(&readback), total)? };
                 let data = pack_canonical(&mapped, &layouts)?;
+                results.insert(id, data);
+            }
+            Pending::Msaa {
+                id, readback, plan, ..
+            } => {
+                let data =
+                    unsafe { map_read(Interface::as_raw(&readback), plan.layout.total_bytes)? };
                 results.insert(id, data);
             }
         }

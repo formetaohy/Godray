@@ -944,6 +944,49 @@ fn direct3d_planar_texture_subresource_count_includes_planes() {
 }
 
 #[test]
+fn direct3d_depth_stencil_and_multisample_subresource_counts_include_planes() {
+    let texture = |format, sample_count, depth_or_array_size, mip_levels, flags| md::ResourceDesc {
+        name: String::new(),
+        heap: md::HeapType::Default,
+        heap_flags: 0,
+        alignment: 0,
+        flags,
+        initial_state: 0,
+        clear: None,
+        kind: md::ResourceKind::Texture(md::TextureDesc {
+            dimension: md::TextureDimension::Texture2D,
+            width: 8,
+            height: 8,
+            depth_or_array_size,
+            mip_levels,
+            format,
+            sample_count,
+            sample_quality: 0,
+            layout: 0,
+        }),
+        placement: md::ResourcePlacement::Committed,
+    };
+    let single = texture(45, 1, 2, 1, md::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    assert_eq!(single.plane_count(), 2);
+    assert_eq!(single.subresource_count(), 4);
+    let multisampled = texture(45, 4, 2, 1, md::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    assert_eq!(multisampled.sample_count(), 4);
+    assert_eq!(multisampled.plane_count(), 2);
+    assert_eq!(multisampled.subresource_count(), 4);
+    let typeless_float = texture(53, 1, 1, 1, 0);
+    assert_eq!(
+        typeless_float.pixel_format(),
+        Some(lampas_image::PixelFormat::R16Sfloat)
+    );
+    let typeless_depth = texture(53, 4, 1, 1, md::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    assert_eq!(
+        typeless_depth.pixel_format(),
+        Some(lampas_image::PixelFormat::D16Unorm)
+    );
+    assert_eq!(typeless_depth.subresource_count(), 1);
+}
+
+#[test]
 fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
     let mut content = Vec::new();
     content.extend_from_slice(&1u32.to_le_bytes());

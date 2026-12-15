@@ -8,6 +8,8 @@ mod capture;
 #[cfg(windows)]
 mod export;
 #[cfg(windows)]
+mod multisample;
+#[cfg(windows)]
 mod replay;
 #[cfg(windows)]
 mod texture;
