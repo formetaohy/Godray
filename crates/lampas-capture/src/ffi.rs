@@ -1919,6 +1919,16 @@ pub struct DeviceNext {
     pub destroy_optical_flow_session: Option<vk::PFN_vkDestroyOpticalFlowSessionNV>,
     pub bind_optical_flow_session_image: Option<vk::PFN_vkBindOpticalFlowSessionImageNV>,
     pub cmd_optical_flow_execute: Option<vk::PFN_vkCmdOpticalFlowExecuteNV>,
+    pub create_video_session_khr: Option<vk::PFN_vkCreateVideoSessionKHR>,
+    pub destroy_video_session_khr: Option<vk::PFN_vkDestroyVideoSessionKHR>,
+    pub create_video_session_parameters_khr: Option<vk::PFN_vkCreateVideoSessionParametersKHR>,
+    pub update_video_session_parameters_khr: Option<vk::PFN_vkUpdateVideoSessionParametersKHR>,
+    pub destroy_video_session_parameters_khr: Option<vk::PFN_vkDestroyVideoSessionParametersKHR>,
+    pub cmd_begin_video_coding_khr: Option<vk::PFN_vkCmdBeginVideoCodingKHR>,
+    pub cmd_control_video_coding_khr: Option<vk::PFN_vkCmdControlVideoCodingKHR>,
+    pub cmd_decode_video_khr: Option<vk::PFN_vkCmdDecodeVideoKHR>,
+    pub cmd_encode_video_khr: Option<vk::PFN_vkCmdEncodeVideoKHR>,
+    pub cmd_end_video_coding_khr: Option<vk::PFN_vkCmdEndVideoCodingKHR>,
     pub create_cuda_module: Option<vk::PFN_vkCreateCudaModuleNV>,
     pub destroy_cuda_module: Option<vk::PFN_vkDestroyCudaModuleNV>,
     pub create_cuda_function: Option<vk::PFN_vkCreateCudaFunctionNV>,
@@ -2577,6 +2587,22 @@ impl DeviceNext {
                 destroy_optical_flow_session: load_optional!(c"vkDestroyOpticalFlowSessionNV"),
                 bind_optical_flow_session_image: load_optional!(c"vkBindOpticalFlowSessionImageNV"),
                 cmd_optical_flow_execute: load_optional!(c"vkCmdOpticalFlowExecuteNV"),
+                create_video_session_khr: load_optional!(c"vkCreateVideoSessionKHR"),
+                destroy_video_session_khr: load_optional!(c"vkDestroyVideoSessionKHR"),
+                create_video_session_parameters_khr: load_optional!(
+                    c"vkCreateVideoSessionParametersKHR"
+                ),
+                update_video_session_parameters_khr: load_optional!(
+                    c"vkUpdateVideoSessionParametersKHR"
+                ),
+                destroy_video_session_parameters_khr: load_optional!(
+                    c"vkDestroyVideoSessionParametersKHR"
+                ),
+                cmd_begin_video_coding_khr: load_optional!(c"vkCmdBeginVideoCodingKHR"),
+                cmd_control_video_coding_khr: load_optional!(c"vkCmdControlVideoCodingKHR"),
+                cmd_decode_video_khr: load_optional!(c"vkCmdDecodeVideoKHR"),
+                cmd_encode_video_khr: load_optional!(c"vkCmdEncodeVideoKHR"),
+                cmd_end_video_coding_khr: load_optional!(c"vkCmdEndVideoCodingKHR"),
                 create_cuda_module: load_optional!(c"vkCreateCudaModuleNV"),
                 destroy_cuda_module: load_optional!(c"vkDestroyCudaModuleNV"),
                 create_cuda_function: load_optional!(c"vkCreateCudaFunctionNV"),

@@ -1850,6 +1850,49 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |identifier| identifier.len().to_string())
         ),
+        Object::VideoSession(session) => format!(
+            "queueFamily={} flags={:#x} codec={:#x} format={} extent={}x{} referenceFormat={} dpbSlots={} activeReferences={}",
+            session.queue_family_index,
+            session.flags,
+            session.profile.codec_operation,
+            names::format(session.picture_format).unwrap_or("?"),
+            session.max_coded_extent[0],
+            session.max_coded_extent[1],
+            names::format(session.reference_picture_format).unwrap_or("?"),
+            session.max_dpb_slots,
+            session.max_active_reference_pictures
+        ),
+        Object::VideoSessionParameters(parameters) => {
+            let mut codecs = Vec::new();
+            if parameters.decode_h264.is_some() {
+                codecs.push("decodeH264");
+            }
+            if parameters.decode_h265.is_some() {
+                codecs.push("decodeH265");
+            }
+            if parameters.decode_av1.is_some() {
+                codecs.push("decodeAv1");
+            }
+            if parameters.encode_h264.is_some() {
+                codecs.push("encodeH264");
+            }
+            if parameters.encode_h265.is_some() {
+                codecs.push("encodeH265");
+            }
+            if parameters.encode_av1.is_some() {
+                codecs.push("encodeAv1");
+            }
+            format!(
+                "session={} template={} flags={:#x} codecs={}",
+                label(capture, parameters.session),
+                parameters
+                    .template
+                    .map(|template| label(capture, template))
+                    .unwrap_or_else(|| "-".to_owned()),
+                parameters.flags,
+                codecs.join(",")
+            )
+        }
         Object::DataGraphPipelineSession(session) => format!(
             "pipeline={} flags={:#x} neuralStatistics={} bindings={}",
             label(capture, session.pipeline),
@@ -2532,6 +2575,14 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         "bind {} to {} point {binding} layout {layout}",
                         label(capture, *view),
                         label(capture, *session)
+                    ),
+                    lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate {
+                        parameters,
+                        update,
+                    } => format!(
+                        "update {} video session parameters to sequence {}",
+                        label(capture, *parameters),
+                        update.update_sequence_count
                     ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));

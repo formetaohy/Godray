@@ -2740,6 +2740,21 @@ impl Replayer {
                 }
                 unsafe { call(buffer, session_handle, &info) };
             }
+            Command::BeginVideoCoding { info } => {
+                crate::video::begin(self.realm(), &self.scene, buffer, info)?;
+            }
+            Command::ControlVideoCoding { info } => {
+                crate::video::control(self.realm(), buffer, info)?;
+            }
+            Command::DecodeVideo { info } => {
+                crate::video::decode(self.realm(), &self.scene, buffer, info)?;
+            }
+            Command::EncodeVideo { info } => {
+                crate::video::encode(self.realm(), &self.scene, buffer, info)?;
+            }
+            Command::EndVideoCoding { flags } => {
+                crate::video::end(self.realm(), buffer, *flags)?;
+            }
             Command::CudaLaunchKernel {
                 function,
                 grid,
@@ -7282,6 +7297,15 @@ impl Replayer {
                 }
                 Ok(())
             }
+            lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate {
+                parameters,
+                update,
+            } => crate::video::update_session_parameters(
+                self.realm(),
+                &self.scene,
+                *parameters,
+                update,
+            ),
         }
     }
 
@@ -7636,6 +7660,7 @@ impl Replayer {
                     if matches!(
                         event.kind,
                         lampas_model::vulkan::HostEventKind::OpticalFlowBind { .. }
+                            | lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate { .. }
                     ) =>
                 {
                     Some(event)
@@ -7777,6 +7802,7 @@ impl Replayer {
                         event.kind,
                         lampas_model::vulkan::HostEventKind::Event { .. }
                             | lampas_model::vulkan::HostEventKind::EventWait { .. }
+                            | lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate { .. }
                     ) {
                         None
                     } else {
@@ -8345,6 +8371,7 @@ impl Replayer {
             | lampas_model::vulkan::QueryKind::PipelineStatistics => QueryProvenance::Compared,
             lampas_model::vulkan::QueryKind::Timestamp
             | lampas_model::vulkan::QueryKind::Performance
+            | lampas_model::vulkan::QueryKind::VideoEncodeFeedback
             | lampas_model::vulkan::QueryKind::Other => QueryProvenance::NotReproducible,
         }
     }

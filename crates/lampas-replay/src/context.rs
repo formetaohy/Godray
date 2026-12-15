@@ -122,6 +122,47 @@ pub type FnGetImageViewAddressNvx = unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnGetDeviceCombinedImageSamplerIndexNvx =
     unsafe extern "system" fn(vk::Device, u64, u64) -> u64;
+pub type FnVideoCreateSession = unsafe extern "system" fn(
+    vk::Device,
+    *const std::ffi::c_void,
+    *const std::ffi::c_void,
+    *mut vk::VideoSessionKHR,
+) -> vk::Result;
+pub type FnVideoDestroySession =
+    unsafe extern "system" fn(vk::Device, vk::VideoSessionKHR, *const std::ffi::c_void);
+pub type FnVideoGetSessionMemoryRequirements = unsafe extern "system" fn(
+    vk::Device,
+    vk::VideoSessionKHR,
+    *mut u32,
+    *mut std::ffi::c_void,
+) -> vk::Result;
+pub type FnVideoBindSessionMemory = unsafe extern "system" fn(
+    vk::Device,
+    vk::VideoSessionKHR,
+    u32,
+    *const std::ffi::c_void,
+) -> vk::Result;
+pub type FnVideoCreateSessionParameters = unsafe extern "system" fn(
+    vk::Device,
+    *const std::ffi::c_void,
+    *const std::ffi::c_void,
+    *mut vk::VideoSessionParametersKHR,
+) -> vk::Result;
+pub type FnVideoUpdateSessionParameters = unsafe extern "system" fn(
+    vk::Device,
+    vk::VideoSessionParametersKHR,
+    *const std::ffi::c_void,
+) -> vk::Result;
+pub type FnVideoDestroySessionParameters =
+    unsafe extern "system" fn(vk::Device, vk::VideoSessionParametersKHR, *const std::ffi::c_void);
+pub type FnVideoCmdBeginCoding =
+    unsafe extern "system" fn(vk::CommandBuffer, *const std::ffi::c_void);
+pub type FnVideoCmdControlCoding =
+    unsafe extern "system" fn(vk::CommandBuffer, *const std::ffi::c_void);
+pub type FnVideoCmdDecode = unsafe extern "system" fn(vk::CommandBuffer, *const std::ffi::c_void);
+pub type FnVideoCmdEncode = unsafe extern "system" fn(vk::CommandBuffer, *const std::ffi::c_void);
+pub type FnVideoCmdEndCoding =
+    unsafe extern "system" fn(vk::CommandBuffer, *const std::ffi::c_void);
 
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
@@ -301,6 +342,18 @@ pub struct OptionalCommands {
     pub get_image_view_address_nvx: Option<FnGetImageViewAddressNvx>,
     pub get_device_combined_image_sampler_index_nvx:
         Option<FnGetDeviceCombinedImageSamplerIndexNvx>,
+    pub create_video_session_khr: Option<FnVideoCreateSession>,
+    pub destroy_video_session_khr: Option<FnVideoDestroySession>,
+    pub get_video_session_memory_requirements_khr: Option<FnVideoGetSessionMemoryRequirements>,
+    pub bind_video_session_memory_khr: Option<FnVideoBindSessionMemory>,
+    pub create_video_session_parameters_khr: Option<FnVideoCreateSessionParameters>,
+    pub update_video_session_parameters_khr: Option<FnVideoUpdateSessionParameters>,
+    pub destroy_video_session_parameters_khr: Option<FnVideoDestroySessionParameters>,
+    pub cmd_begin_video_coding_khr: Option<FnVideoCmdBeginCoding>,
+    pub cmd_control_video_coding_khr: Option<FnVideoCmdControlCoding>,
+    pub cmd_decode_video_khr: Option<FnVideoCmdDecode>,
+    pub cmd_encode_video_khr: Option<FnVideoCmdEncode>,
+    pub cmd_end_video_coding_khr: Option<FnVideoCmdEndCoding>,
 }
 
 #[repr(C)]

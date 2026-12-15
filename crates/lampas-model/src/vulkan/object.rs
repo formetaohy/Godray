@@ -14,6 +14,7 @@ use crate::vulkan::indirect::{
 use crate::vulkan::mapping::{ShaderMapping, decode_mappings, encode_mappings};
 use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
+use crate::vulkan::video::{VideoProfile, VideoSession, VideoSessionParameters};
 
 pub const MAX_SUBRESOURCES: u64 = 1 << 16;
 pub const MAX_IMAGE_SUBRESOURCES: u64 = 1 << 20;
@@ -98,6 +99,8 @@ pub enum Object {
     TensorView(TensorView),
     DataGraphPipeline(Box<DataGraphPipeline>),
     DataGraphPipelineSession(DataGraphPipelineSession),
+    VideoSession(VideoSession),
+    VideoSessionParameters(Box<VideoSessionParameters>),
 }
 
 impl Object {
@@ -160,6 +163,8 @@ impl Object {
             Self::TensorView(_) => ObjectKind::TensorView,
             Self::DataGraphPipeline(_) => ObjectKind::DataGraphPipeline,
             Self::DataGraphPipelineSession(_) => ObjectKind::DataGraphPipelineSession,
+            Self::VideoSession(_) => ObjectKind::VideoSession,
+            Self::VideoSessionParameters(_) => ObjectKind::VideoSessionParameters,
         }
     }
 
@@ -239,8 +244,7 @@ impl Object {
             }
             Self::QueryPool(value) => {
                 writer.u8(18);
-                value.encode(writer);
-                Ok(())
+                value.encode(writer)
             }
             Self::Event(value) => {
                 writer.u8(19);
@@ -327,6 +331,14 @@ impl Object {
                 writer.u8(38);
                 value.encode(writer)
             }
+            Self::VideoSession(value) => {
+                writer.u8(39);
+                value.encode(writer)
+            }
+            Self::VideoSessionParameters(value) => {
+                writer.u8(40);
+                value.encode(writer)
+            }
         }
     }
 
@@ -373,6 +385,8 @@ impl Object {
             38 => Self::ExecutionGraphPipeline(Box::new(
                 crate::vulkan::ExecutionGraphPipeline::decode(reader)?,
             )),
+            39 => Self::VideoSession(VideoSession::decode(reader)?),
+            40 => Self::VideoSessionParameters(Box::new(VideoSessionParameters::decode(reader)?)),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -393,6 +407,7 @@ pub struct Buffer {
     pub queue_families: Vec<u32>,
     pub external_handle_types: u32,
     pub memory: MemoryBinding,
+    pub video_profiles: Vec<VideoProfile>,
 }
 
 impl Buffer {
@@ -416,6 +431,10 @@ impl Buffer {
         })?;
         writer.u32(self.external_handle_types);
         self.memory.encode(writer);
+        put_vec(writer, &self.video_profiles, |writer, profile| {
+            profile.encode(writer);
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -429,6 +448,7 @@ impl Buffer {
             queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
             external_handle_types: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
+            video_profiles: get_vec(reader, VideoProfile::decode)?,
         })
     }
 }
@@ -493,6 +513,7 @@ pub struct Image {
     pub optical_flow_usage: Option<u32>,
     pub initial_layout: u32,
     pub memory: MemoryBinding,
+    pub video_profiles: Vec<VideoProfile>,
 }
 
 impl Image {
@@ -555,6 +576,10 @@ impl Image {
         put_option_u32(writer, self.optical_flow_usage);
         writer.u32(self.initial_layout);
         self.memory.encode(writer);
+        put_vec(writer, &self.video_profiles, |writer, profile| {
+            profile.encode(writer);
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -618,6 +643,7 @@ impl Image {
             optical_flow_usage: get_option_u32(reader)?,
             initial_layout: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
+            video_profiles: get_vec(reader, VideoProfile::decode)?,
         })
     }
 }

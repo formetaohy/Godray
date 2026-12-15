@@ -93,6 +93,8 @@ pub enum ObjectKind {
     TensorView,
     DataGraphPipeline,
     DataGraphPipelineSession,
+    VideoSession,
+    VideoSessionParameters,
 }
 
 impl ObjectKind {
@@ -137,6 +139,8 @@ impl ObjectKind {
             Self::TensorView => "tensor view",
             Self::DataGraphPipeline => "data graph pipeline",
             Self::DataGraphPipelineSession => "data graph pipeline session",
+            Self::VideoSession => "video session",
+            Self::VideoSessionParameters => "video session parameters",
         }
     }
 }

@@ -1025,6 +1025,18 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_image_view_handle64_nvx: None,
         get_image_view_address_nvx: None,
         get_device_combined_image_sampler_index_nvx: None,
+        create_video_session_khr: None,
+        destroy_video_session_khr: None,
+        get_video_session_memory_requirements_khr: None,
+        bind_video_session_memory_khr: None,
+        create_video_session_parameters_khr: None,
+        update_video_session_parameters_khr: None,
+        destroy_video_session_parameters_khr: None,
+        cmd_begin_video_coding_khr: None,
+        cmd_control_video_coding_khr: None,
+        cmd_decode_video_khr: None,
+        cmd_encode_video_khr: None,
+        cmd_end_video_coding_khr: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1400,6 +1412,33 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_device_combined_image_sampler_index_nvx,
         c"vkGetDeviceCombinedImageSamplerIndexNVX"
     );
+    extended!(create_video_session_khr, c"vkCreateVideoSessionKHR");
+    extended!(destroy_video_session_khr, c"vkDestroyVideoSessionKHR");
+    extended!(
+        get_video_session_memory_requirements_khr,
+        c"vkGetVideoSessionMemoryRequirementsKHR"
+    );
+    extended!(
+        bind_video_session_memory_khr,
+        c"vkBindVideoSessionMemoryKHR"
+    );
+    extended!(
+        create_video_session_parameters_khr,
+        c"vkCreateVideoSessionParametersKHR"
+    );
+    extended!(
+        update_video_session_parameters_khr,
+        c"vkUpdateVideoSessionParametersKHR"
+    );
+    extended!(
+        destroy_video_session_parameters_khr,
+        c"vkDestroyVideoSessionParametersKHR"
+    );
+    extended!(cmd_begin_video_coding_khr, c"vkCmdBeginVideoCodingKHR");
+    extended!(cmd_control_video_coding_khr, c"vkCmdControlVideoCodingKHR");
+    extended!(cmd_decode_video_khr, c"vkCmdDecodeVideoKHR");
+    extended!(cmd_encode_video_khr, c"vkCmdEncodeVideoKHR");
+    extended!(cmd_end_video_coding_khr, c"vkCmdEndVideoCodingKHR");
     extended!(cmd_dispatch_data_graph_arm, c"vkCmdDispatchDataGraphARM");
     extended!(
         create_execution_graph_pipelines_amdx,

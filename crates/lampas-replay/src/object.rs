@@ -478,6 +478,8 @@ pub struct Scene {
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
     micromap_destroys: Vec<Option<vk::PFN_vkDestroyMicromapEXT>>,
     optical_flow_session_destroys: Vec<Option<vk::PFN_vkDestroyOpticalFlowSessionNV>>,
+    video_session_destroys: Vec<Option<crate::context::FnVideoDestroySession>>,
+    video_session_parameters_destroys: Vec<Option<crate::context::FnVideoDestroySessionParameters>>,
     cuda_module_destroys: Vec<Option<vk::PFN_vkDestroyCudaModuleNV>>,
     cuda_function_destroys: Vec<Option<vk::PFN_vkDestroyCudaFunctionNV>>,
     cu_module_destroys: Vec<Option<vk::PFN_vkDestroyCuModuleNVX>>,
@@ -498,6 +500,9 @@ pub struct Scene {
     pub acceleration_structures: HashMap<ObjectId, AccelerationStructureResources>,
     pub micromaps: HashMap<ObjectId, MicromapResources>,
     pub optical_flow_sessions: HashMap<ObjectId, vk::OpticalFlowSessionNV>,
+    pub video_sessions: HashMap<ObjectId, vk::VideoSessionKHR>,
+    pub video_session_parameters: HashMap<ObjectId, vk::VideoSessionParametersKHR>,
+    pub video_session_memories: HashMap<ObjectId, Vec<vk::DeviceMemory>>,
     pub cuda_modules: HashMap<ObjectId, vk::CudaModuleNV>,
     pub cuda_functions: HashMap<ObjectId, vk::CudaFunctionNV>,
     pub cu_modules: HashMap<ObjectId, vk::CuModuleNVX>,
@@ -643,6 +648,16 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_optical_flow_session)
                 .collect(),
+            video_session_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_video_session_khr)
+                .collect(),
+            video_session_parameters_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_video_session_parameters_khr)
+                .collect(),
             cuda_module_destroys: federation
                 .realms
                 .iter()
@@ -696,6 +711,9 @@ impl Scene {
             acceleration_structures: HashMap::new(),
             micromaps: HashMap::new(),
             optical_flow_sessions: HashMap::new(),
+            video_sessions: HashMap::new(),
+            video_session_parameters: HashMap::new(),
+            video_session_memories: HashMap::new(),
             cuda_modules: HashMap::new(),
             cuda_functions: HashMap::new(),
             cu_modules: HashMap::new(),
@@ -913,6 +931,21 @@ impl Scene {
                     entry.id,
                     session,
                 )?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::VideoSession(session) = &entry.object {
+                let context = federation.object_realm(capture, entry.id)?;
+                let (handle, memories) = crate::video::create_session(context, session)?;
+                scene.video_sessions.insert(entry.id, handle);
+                scene.video_session_memories.insert(entry.id, memories);
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::VideoSessionParameters(parameters) = &entry.object {
+                let context = federation.object_realm(capture, entry.id)?;
+                let handle = crate::video::create_session_parameters(context, &scene, parameters)?;
+                scene.video_session_parameters.insert(entry.id, handle);
             }
         }
         for entry in capture.objects.iter() {
@@ -2463,6 +2496,16 @@ impl Scene {
             info.p_next = (&usage2 as *const vk::BufferUsageFlags2CreateInfoKHR<'_>)
                 .cast::<std::ffi::c_void>();
         }
+        let mut video_profiles = if buffer.video_profiles.is_empty() {
+            None
+        } else {
+            Some(crate::video::VideoProfileList::build(
+                &buffer.video_profiles,
+            )?)
+        };
+        if let Some(profiles) = video_profiles.as_mut() {
+            info.p_next = profiles.attach(info.p_next);
+        }
         let handle = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
@@ -3273,6 +3316,16 @@ impl Scene {
         if let Some(info) = optical_flow.as_mut() {
             create = create.push_next(info);
         }
+        let mut video_profiles = if image.video_profiles.is_empty() {
+            None
+        } else {
+            Some(crate::video::VideoProfileList::build(
+                &image.video_profiles,
+            )?)
+        };
+        if let Some(profiles) = video_profiles.as_mut() {
+            create.p_next = profiles.attach(create.p_next);
+        }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
         })?;
@@ -3553,6 +3606,11 @@ impl Scene {
             }
             lampas_model::vulkan::QueryKind::Other => {
                 vk::QueryType::from_raw(pool.query_type as i32)
+            }
+            lampas_model::vulkan::QueryKind::VideoEncodeFeedback => {
+                let handle = crate::video::create_encode_feedback_query_pool(context, pool)?;
+                self.query_pools.insert(id, Some(handle));
+                return Ok(());
             }
             lampas_model::vulkan::QueryKind::Performance => {
                 warnings.push(format!(
@@ -4394,6 +4452,23 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn video_session(&self, id: ObjectId) -> Result<vk::VideoSessionKHR, Error> {
+        self.video_sessions
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn video_session_parameters(
+        &self,
+        id: ObjectId,
+    ) -> Result<vk::VideoSessionParametersKHR, Error> {
+        self.video_session_parameters
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
     fn create_optical_flow_session(
         &mut self,
         context: &crate::realm::Realm,
@@ -4922,6 +4997,23 @@ impl Scene {
                 let realm = owners.get(&id).copied().unwrap_or(0);
                 if let Some(destroy) = self.optical_flow_session_destroys[realm] {
                     destroy(devices[realm].handle(), session, std::ptr::null());
+                }
+            }
+            for (id, parameters) in std::mem::take(&mut self.video_session_parameters) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.video_session_parameters_destroys[realm] {
+                    destroy(devices[realm].handle(), parameters, std::ptr::null());
+                }
+            }
+            for (id, session) in std::mem::take(&mut self.video_sessions) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.video_session_destroys[realm] {
+                    destroy(devices[realm].handle(), session, std::ptr::null());
+                }
+                if let Some(memories) = self.video_session_memories.remove(&id) {
+                    for memory in memories {
+                        devices[realm].free_memory(memory, None);
+                    }
                 }
             }
             for (id, view) in std::mem::take(&mut self.views) {

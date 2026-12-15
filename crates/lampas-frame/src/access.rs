@@ -36,6 +36,8 @@ pub mod stage {
     pub const SUBPASS_SHADING: u64 = 1 << 39;
     pub const CLUSTER_CULLING: u64 = 1 << 40;
     pub const INVOCATION_MASK: u64 = 1 << 41;
+    pub const VIDEO_DECODE: u64 = 1 << 26;
+    pub const VIDEO_ENCODE: u64 = 1 << 27;
 
     pub const PRIMITIVE_CHAIN: [u64; 13] = [
         DRAW_INDIRECT,
@@ -94,7 +96,9 @@ pub mod stage {
         | RAY_TRACING_SHADER
         | SUBPASS_SHADING
         | CLUSTER_CULLING
-        | INVOCATION_MASK;
+        | INVOCATION_MASK
+        | VIDEO_DECODE
+        | VIDEO_ENCODE;
 }
 
 pub mod bits {
@@ -132,6 +136,10 @@ pub mod bits {
     pub const SAMPLER_HEAP_READ: u64 = 1 << 57;
     pub const RESOURCE_HEAP_READ: u64 = 1 << 58;
     pub const INVOCATION_MASK_READ: u64 = 1 << 59;
+    pub const VIDEO_DECODE_READ: u64 = 1 << 35;
+    pub const VIDEO_DECODE_WRITE: u64 = 1 << 36;
+    pub const VIDEO_ENCODE_READ: u64 = 1 << 37;
+    pub const VIDEO_ENCODE_WRITE: u64 = 1 << 38;
 
     pub const SHADER_READS: u64 = SHADER_SAMPLED_READ | SHADER_STORAGE_READ;
     pub const SHADER_WRITES: u64 = SHADER_STORAGE_WRITE;
@@ -153,7 +161,9 @@ pub mod bits {
         | FRAGMENT_SHADING_RATE_ATTACHMENT_READ
         | SAMPLER_HEAP_READ
         | RESOURCE_HEAP_READ
-        | INVOCATION_MASK_READ;
+        | INVOCATION_MASK_READ
+        | VIDEO_DECODE_READ
+        | VIDEO_ENCODE_READ;
     pub const DEVICE_WRITES: u64 = SHADER_WRITES
         | TRANSFORM_FEEDBACK_WRITE
         | TRANSFORM_FEEDBACK_COUNTER_WRITE
@@ -162,7 +172,9 @@ pub mod bits {
         | TRANSFER_WRITES
         | ACCELERATION_STRUCTURE_WRITE
         | MICROMAP_WRITE
-        | OPTICAL_FLOW_WRITE;
+        | OPTICAL_FLOW_WRITE
+        | VIDEO_DECODE_WRITE
+        | VIDEO_ENCODE_WRITE;
     pub const ATTACHMENT_ACCESSES: u64 = INPUT_ATTACHMENT_READ
         | COLOR_ATTACHMENT_READ
         | COLOR_ATTACHMENT_WRITE
@@ -450,6 +462,14 @@ pub const OPTICAL_FLOW_READ_DETAIL: AccessDetail =
     AccessDetail::of(stage::OPTICAL_FLOW, bits::OPTICAL_FLOW_READ, bits::NONE);
 pub const OPTICAL_FLOW_WRITE_DETAIL: AccessDetail =
     AccessDetail::of(stage::OPTICAL_FLOW, bits::NONE, bits::OPTICAL_FLOW_WRITE);
+pub const VIDEO_DECODE_READ_DETAIL: AccessDetail =
+    AccessDetail::of(stage::VIDEO_DECODE, bits::VIDEO_DECODE_READ, bits::NONE);
+pub const VIDEO_DECODE_WRITE_DETAIL: AccessDetail =
+    AccessDetail::of(stage::VIDEO_DECODE, bits::NONE, bits::VIDEO_DECODE_WRITE);
+pub const VIDEO_ENCODE_READ_DETAIL: AccessDetail =
+    AccessDetail::of(stage::VIDEO_ENCODE, bits::VIDEO_ENCODE_READ, bits::NONE);
+pub const VIDEO_ENCODE_WRITE_DETAIL: AccessDetail =
+    AccessDetail::of(stage::VIDEO_ENCODE, bits::NONE, bits::VIDEO_ENCODE_WRITE);
 
 pub fn shader_stage_bits(shader_stage: u32) -> u64 {
     match shader_stage {

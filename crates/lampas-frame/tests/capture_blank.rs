@@ -213,6 +213,7 @@ fn capture_table_tracks_content_objects_and_lossy_summary() {
             queue_families: Vec::new(),
             external_handle_types: 0,
             memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
         }),
     );
     assert_eq!(table.len(), 2);

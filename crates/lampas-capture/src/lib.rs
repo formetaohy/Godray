@@ -46,6 +46,7 @@ mod sparse;
 mod state;
 mod timelines;
 mod translate;
+mod video;
 mod wait;
 mod watch;
 mod writerproof;

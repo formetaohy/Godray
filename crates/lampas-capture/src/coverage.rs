@@ -19,51 +19,6 @@ macro_rules! forwarded_command {
 }
 
 forwarded_command!(
-    cmd_begin_video_coding_khr,
-    "vkCmdBeginVideoCodingKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_begin_info: *const vk::VideoBeginCodingInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_control_video_coding_khr,
-    "vkCmdControlVideoCodingKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_coding_control_info: *const vk::VideoCodingControlInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_decode_video_khr,
-    "vkCmdDecodeVideoKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_decode_info: *const vk::VideoDecodeInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_encode_video_khr,
-    "vkCmdEncodeVideoKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_encode_info: *const vk::VideoEncodeInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_end_video_coding_khr,
-    "vkCmdEndVideoCodingKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_end_coding_info: *const vk::VideoEndCodingInfoKHR<'static>
-    ]
-);
-forwarded_command!(
     cmd_refresh_objects_khr,
     "vkCmdRefreshObjectsKHR",
     (),
@@ -75,11 +30,6 @@ forwarded_command!(
 
 fn typed(name: &str) -> vk::PFN_vkVoidFunction {
     match name {
-        "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
-        "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
-        "vkCmdDecodeVideoKHR" => entry(cmd_decode_video_khr as *const ()),
-        "vkCmdEncodeVideoKHR" => entry(cmd_encode_video_khr as *const ()),
-        "vkCmdEndVideoCodingKHR" => entry(cmd_end_video_coding_khr as *const ()),
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
         _ => None,
     }

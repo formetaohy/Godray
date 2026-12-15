@@ -17,6 +17,7 @@ pub mod state;
 pub mod stats;
 pub mod submit;
 pub mod tensor;
+pub mod video;
 
 pub use acceleration::{
     AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,
@@ -102,4 +103,15 @@ pub use submit::{
     Recording, RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal,
     SparseBind, SparseBindBatch, SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission,
     SubmissionKind,
+};
+pub use video::{
+    StdBlob, StdPointer, VideoBeginCoding, VideoCodecProfile, VideoCodingControl, VideoDecode,
+    VideoDecodeAv1Picture, VideoDecodeH264Picture, VideoDecodeH265Picture, VideoDecodePicture,
+    VideoDecodeVp9Picture, VideoDownsampledPictures, VideoDpbSlot, VideoEncode,
+    VideoEncodeAv1Picture, VideoEncodeH264Picture, VideoEncodeH265Picture, VideoEncodePicture,
+    VideoEncodeRateControl, VideoGopRemaining, VideoInlineQuery, VideoInlineSessionParameters,
+    VideoLevel, VideoPictureResource, VideoProfile, VideoProfileUsage, VideoQuantizationMap,
+    VideoRateControl, VideoRateControlLayer, VideoRateControlLayerBounds,
+    VideoRateControlLayerCodec, VideoRateControlState, VideoReferenceSlot, VideoRgbConversion,
+    VideoSession, VideoSessionParameters, VideoSessionParametersUpdate, VideoStdHeader,
 };

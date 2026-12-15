@@ -4,6 +4,7 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::Result;
 use crate::vulkan::RenderPassTileShading;
+use crate::vulkan::video::VideoSessionParametersUpdate;
 
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
     put_option_u32(writer, value.map(|id| id.raw()));
@@ -551,6 +552,10 @@ pub enum HostEventKind {
         view: ObjectId,
         layout: u32,
     },
+    VideoSessionParametersUpdate {
+        parameters: ObjectId,
+        update: Box<VideoSessionParametersUpdate>,
+    },
 }
 
 impl HostEventKind {
@@ -562,6 +567,7 @@ impl HostEventKind {
     const FENCE_RESET: u8 = 5;
     const EVENT_WAIT: u8 = 6;
     const OPTICAL_FLOW_BIND: u8 = 7;
+    const VIDEO_SESSION_PARAMETERS_UPDATE: u8 = 8;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -618,6 +624,11 @@ impl HostEventKind {
                 writer.u32(view.raw());
                 writer.u32(*layout);
             }
+            Self::VideoSessionParametersUpdate { parameters, update } => {
+                writer.u8(Self::VIDEO_SESSION_PARAMETERS_UPDATE);
+                writer.u32(parameters.raw());
+                update.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -655,6 +666,10 @@ impl HostEventKind {
                 binding: reader.u32()?,
                 view: ObjectId::from_raw(reader.u32()?),
                 layout: reader.u32()?,
+            },
+            Self::VIDEO_SESSION_PARAMETERS_UPDATE => Self::VideoSessionParametersUpdate {
+                parameters: ObjectId::from_raw(reader.u32()?),
+                update: Box::new(VideoSessionParametersUpdate::decode(reader)?),
             },
             kind => {
                 return Err(crate::error::Error::UnknownTag {

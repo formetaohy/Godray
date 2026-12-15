@@ -400,6 +400,22 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroyOpticalFlowSessionNV" => {
             entry(crate::object::destroy_optical_flow_session as *const ())
         }
+        b"vkCreateVideoSessionKHR" => entry(crate::object::create_video_session as *const ()),
+        b"vkDestroyVideoSessionKHR" => entry(crate::object::destroy_video_session as *const ()),
+        b"vkCreateVideoSessionParametersKHR" => {
+            entry(crate::object::create_video_session_parameters as *const ())
+        }
+        b"vkUpdateVideoSessionParametersKHR" => {
+            entry(crate::object::update_video_session_parameters as *const ())
+        }
+        b"vkDestroyVideoSessionParametersKHR" => {
+            entry(crate::object::destroy_video_session_parameters as *const ())
+        }
+        b"vkCmdBeginVideoCodingKHR" => entry(crate::command::begin_video_coding as *const ()),
+        b"vkCmdControlVideoCodingKHR" => entry(crate::command::control_video_coding as *const ()),
+        b"vkCmdDecodeVideoKHR" => entry(crate::command::decode_video as *const ()),
+        b"vkCmdEncodeVideoKHR" => entry(crate::command::encode_video as *const ()),
+        b"vkCmdEndVideoCodingKHR" => entry(crate::command::end_video_coding as *const ()),
         b"vkBindOpticalFlowSessionImageNV" => {
             entry(crate::object::bind_optical_flow_session_image as *const ())
         }

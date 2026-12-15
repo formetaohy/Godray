@@ -332,6 +332,9 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
         ),
         external_handle_types,
         memory: lampas_model::vulkan::MemoryBinding::default(),
+        video_profiles: unsafe {
+            crate::video::capture_video_profile_list(info.p_next).unwrap_or_default()
+        },
     }
 }
 
@@ -427,6 +430,9 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         optical_flow_usage,
         initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
+        video_profiles: unsafe {
+            crate::video::capture_video_profile_list(info.p_next).unwrap_or_default()
+        },
     }
 }
 

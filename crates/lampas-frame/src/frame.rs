@@ -80,6 +80,7 @@ pub enum EventKind {
     HostWrite,
     Bind,
     Snapshot,
+    Video,
 }
 
 impl EventKind {
@@ -106,11 +107,15 @@ impl EventKind {
             Self::HostWrite => "host write",
             Self::Bind => "bind",
             Self::Snapshot => "snapshot",
+            Self::Video => "video",
         }
     }
 
     pub const fn is_action(self) -> bool {
-        matches!(self, Self::Draw | Self::Dispatch | Self::Copy | Self::Clear)
+        matches!(
+            self,
+            Self::Draw | Self::Dispatch | Self::Copy | Self::Clear | Self::Video
+        )
     }
 }
 
@@ -1474,6 +1479,11 @@ const fn mutates_state(command: &Command) -> bool {
             | Command::BindShaders { .. }
             | Command::BindShadingRateImage { .. }
             | Command::BindInvocationMask { .. }
+            | Command::BeginVideoCoding { .. }
+            | Command::ControlVideoCoding { .. }
+            | Command::DecodeVideo { .. }
+            | Command::EncodeVideo { .. }
+            | Command::EndVideoCoding { .. }
     )
 }
 
@@ -1990,7 +2000,8 @@ impl Frame {
                 | EventKind::HostImage
                 | EventKind::HostWrite
                 | EventKind::Bind
-                | EventKind::Snapshot => {}
+                | EventKind::Snapshot
+                | EventKind::Video => {}
             }
         }
         stats
@@ -2278,6 +2289,17 @@ impl<'a> Walker<'a> {
                                 "Bind {} to binding point {binding} of {} with layout {layout} on the host",
                                 capture.object_label(*view),
                                 capture.object_label(*session)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate {
+                            parameters,
+                            update,
+                        } => (
+                            EventKind::Video,
+                            format!(
+                                "Update {} video session parameters to sequence {} on the host",
+                                capture.object_label(*parameters),
+                                update.update_sequence_count
                             ),
                         ),
                     };
@@ -6054,6 +6076,140 @@ impl<'a> Walker<'a> {
                     )?;
                 }
             }
+            Command::BeginVideoCoding { info } => {
+                let label = format!(
+                    "BeginVideoCoding({}, {} reference slots, flags {:#x})",
+                    self.capture.object_label(info.session),
+                    info.reference_slots.len(),
+                    info.flags
+                );
+                self.push_leaf(EventKind::Video, label);
+            }
+            Command::ControlVideoCoding { info } => {
+                let label = format!("ControlVideoCoding(flags {:#x})", info.flags);
+                self.push_leaf(EventKind::Video, label);
+            }
+            Command::DecodeVideo { info } => {
+                let mut edges = Vec::new();
+                if !info.src_buffer.is_none() {
+                    let span = buffer_span(
+                        self.capture,
+                        info.src_buffer,
+                        info.src_buffer_offset,
+                        Some(info.src_buffer_range),
+                    )?;
+                    edges.push(
+                        ResourceEdge::read_span(info.src_buffer, span)
+                            .detailed(crate::access::VIDEO_DECODE_READ_DETAIL),
+                    );
+                }
+                let mut picture_write = |resource_view: ObjectId| {
+                    if let Some(image) = self.capture.image_of_view(resource_view) {
+                        edges.push(
+                            ResourceEdge::write_span(image, view_span(self.capture, resource_view))
+                                .detailed(crate::access::VIDEO_DECODE_WRITE_DETAIL),
+                        );
+                    }
+                };
+                picture_write(info.dst_picture.image_view);
+                if let Some(slot) = &info.setup_reference_slot
+                    && let Some(picture) = &slot.picture
+                {
+                    picture_write(picture.image_view);
+                }
+                for slot in &info.reference_slots {
+                    if let Some(picture) = &slot.picture
+                        && let Some(image) = self.capture.image_of_view(picture.image_view)
+                    {
+                        edges.push(
+                            ResourceEdge::read_span(
+                                image,
+                                view_span(self.capture, picture.image_view),
+                            )
+                            .detailed(crate::access::VIDEO_DECODE_READ_DETAIL),
+                        );
+                    }
+                }
+                let label = format!(
+                    "DecodeVideo({}, {:#x}, {} bytes, {} reference slots, view #{})",
+                    self.capture.object_label(info.src_buffer),
+                    info.flags,
+                    info.src_buffer_range,
+                    info.reference_slots.len(),
+                    info.dst_picture.image_view
+                );
+                self.push_leaf_with(EventKind::Video, label, merge_edges(edges));
+            }
+            Command::EncodeVideo { info } => {
+                let mut edges = Vec::new();
+                if !info.dst_buffer.is_none() && info.dst_buffer_range > 0 {
+                    let span = buffer_span(
+                        self.capture,
+                        info.dst_buffer,
+                        info.dst_buffer_offset,
+                        Some(info.dst_buffer_range),
+                    )?;
+                    edges.push(
+                        ResourceEdge::write_span(info.dst_buffer, span)
+                            .detailed(crate::access::VIDEO_ENCODE_WRITE_DETAIL),
+                    );
+                }
+                if let Some(image) = self.capture.image_of_view(info.src_picture.image_view) {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            image,
+                            view_span(self.capture, info.src_picture.image_view),
+                        )
+                        .detailed(crate::access::VIDEO_ENCODE_READ_DETAIL),
+                    );
+                }
+                if let Some(slot) = &info.setup_reference_slot
+                    && let Some(picture) = &slot.picture
+                    && let Some(image) = self.capture.image_of_view(picture.image_view)
+                {
+                    edges.push(
+                        ResourceEdge::write_span(
+                            image,
+                            view_span(self.capture, picture.image_view),
+                        )
+                        .detailed(crate::access::VIDEO_ENCODE_WRITE_DETAIL),
+                    );
+                }
+                let mut reference_read = |view: ObjectId| {
+                    if let Some(image) = self.capture.image_of_view(view) {
+                        edges.push(
+                            ResourceEdge::read_span(image, view_span(self.capture, view))
+                                .detailed(crate::access::VIDEO_ENCODE_READ_DETAIL),
+                        );
+                    }
+                };
+                for slot in &info.reference_slots {
+                    if let Some(picture) = &slot.picture {
+                        reference_read(picture.image_view);
+                    }
+                }
+                if let Some(map) = &info.quantization_map {
+                    reference_read(map.view);
+                }
+                if let Some(downsampled) = &info.downsampled {
+                    for picture in &downsampled.pictures {
+                        reference_read(picture.image_view);
+                    }
+                }
+                let label = format!(
+                    "EncodeVideo({}, {:#x}, {} bytes, {} reference slots, view #{})",
+                    self.capture.object_label(info.dst_buffer),
+                    info.flags,
+                    info.dst_buffer_range,
+                    info.reference_slots.len(),
+                    info.src_picture.image_view
+                );
+                self.push_leaf_with(EventKind::Video, label, merge_edges(edges));
+            }
+            Command::EndVideoCoding { flags } => {
+                let label = format!("EndVideoCoding(flags {flags:#x})");
+                self.push_leaf(EventKind::Video, label);
+            }
         }
         Ok(())
     }
@@ -7338,9 +7494,30 @@ impl<'a> Walker<'a> {
 fn view_subresource(capture: &Capture, view: ObjectId) -> Option<SubresourceRange> {
     let image_view = capture.image_view(view)?;
     let (mip_levels, array_layers) = capture.image_levels(image_view.image)?;
+    let aspect = match capture
+        .objects
+        .get(image_view.image)
+        .map(|entry| &entry.object)
+    {
+        Some(Object::Image(image)) => {
+            let format = lampas_image::PixelFormat::from_vulkan_raw(image.effective_format());
+            match format {
+                Some(format)
+                    if image_view.aspects & 1 != 0
+                        && format
+                            .plane_layout(lampas_image::ImageAspect::Plane0)
+                            .is_some() =>
+                {
+                    (image_view.aspects & !1) | lampas_model::vulkan::layout::aspect_mask(format)
+                }
+                _ => image_view.aspects,
+            }
+        }
+        _ => image_view.aspects,
+    };
     Some(
         SubresourceRange {
-            aspect: image_view.aspects,
+            aspect,
             base_mip_level: image_view.base_mip_level,
             level_count: image_view.level_count,
             base_array_layer: image_view.base_array_layer,

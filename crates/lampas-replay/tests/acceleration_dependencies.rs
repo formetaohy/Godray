@@ -238,6 +238,7 @@ fn pointer_capture() -> Capture {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
     }

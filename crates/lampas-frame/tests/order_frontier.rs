@@ -3,10 +3,11 @@ use lampas_frame::capture::FrameOp;
 use lampas_frame::{Capture, Frame};
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
-    Acquire, Buffer, BufferCopy, BufferImageCopy, Command, EventDependency, HostEvent,
-    HostEventKind, HostWrite, Image, ImageBarrier, MemoryBinding, Object, QueueInfo, Recording,
-    Semaphore, SemaphoreSignal, SparseBind, Submission, SubmissionKind, SubresourceLayers,
-    SubresourceRange,
+    Acquire, Buffer, BufferBarrier, BufferCopy, BufferImageCopy, Command, EventDependency,
+    HostEvent, HostEventKind, HostWrite, Image, ImageBarrier, MemoryBinding, Object, QueueInfo,
+    Recording, Semaphore, SemaphoreSignal, SparseBind, StdBlob, Submission, SubmissionKind,
+    SubresourceLayers, SubresourceRange, VideoDecode, VideoDecodeH264Picture, VideoDecodePicture,
+    VideoEncode, VideoEncodeH264Picture, VideoEncodePicture, VideoPictureResource,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -67,6 +68,7 @@ fn base_capture() -> Capture {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
     }
@@ -96,6 +98,7 @@ fn base_capture() -> Capture {
             optical_flow_usage: None,
             initial_layout: 0,
             memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
         }),
     );
     capture.objects.insert(
@@ -768,6 +771,7 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         submit(
@@ -789,4 +793,121 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
             .iter()
             .any(|warning| warning.contains("node count"))
     );
+}
+
+#[test]
+fn video_decode_and_encode_barriers_use_vulkan_stage_and_access_bits() {
+    let destination = id(24);
+    let mut capture = base_capture();
+    capture.objects.insert(
+        destination,
+        Some(0),
+        "encoded-copy".to_owned(),
+        Object::Buffer(Buffer {
+            size: 2048,
+            usage: 0,
+            usage_flags2: false,
+            flags: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            external_handle_types: 0,
+            memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
+        }),
+    );
+    let blob = StdBlob {
+        stride: 8,
+        count: 1,
+        data: vec![0; 8],
+        pointers: Vec::new(),
+    };
+    let picture = VideoPictureResource {
+        coded_offset: [0, 0],
+        coded_extent: [16, 16],
+        base_array_layer: 0,
+        image_view: ObjectId::NONE,
+    };
+    let barrier = |buffer: ObjectId,
+                   source_stage: u64,
+                   source_access: u64,
+                   destination_stage: u64,
+                   destination_access: u64| Command::Barrier {
+        dependency_flags: 0,
+        memory_barriers: Vec::new(),
+        buffer_barriers: vec![BufferBarrier {
+            buffer: Some(buffer),
+            offset: 0,
+            size: 16,
+            source_stage,
+            source_access,
+            destination_stage,
+            destination_access,
+            source_queue_family: u32::MAX,
+            destination_queue_family: u32::MAX,
+        }],
+        image_barriers: Vec::new(),
+        tensor_barriers: Vec::new(),
+        sync2: true,
+    };
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![
+            fill(buffer()),
+            barrier(buffer(), 1 << 32, 1 << 12, 0x0400_0000, 0x8_0000_0000),
+            Command::DecodeVideo {
+                info: VideoDecode {
+                    flags: 0,
+                    src_buffer: buffer(),
+                    src_buffer_offset: 0,
+                    src_buffer_range: 16,
+                    dst_picture: picture,
+                    setup_reference_slot: None,
+                    reference_slots: Vec::new(),
+                    picture: VideoDecodePicture::H264(VideoDecodeH264Picture {
+                        std_picture: blob.clone(),
+                        slice_offsets: Vec::new(),
+                    }),
+                    inline_query: None,
+                    inline_parameters: None,
+                },
+            },
+            Command::EncodeVideo {
+                info: VideoEncode {
+                    flags: 0,
+                    dst_buffer: second_buffer(),
+                    dst_buffer_offset: 0,
+                    dst_buffer_range: 16,
+                    src_picture: picture,
+                    setup_reference_slot: None,
+                    reference_slots: Vec::new(),
+                    picture: VideoEncodePicture::H264(VideoEncodeH264Picture {
+                        std_picture: blob,
+                        generate_prefix_nalu: false,
+                        slices: Vec::new(),
+                    }),
+                    inline_query: None,
+                    intra_refresh: None,
+                    quantization_map: None,
+                    rate_limited_quantization_map: None,
+                    downsampled: None,
+                    preceding_externally_encoded_bytes: 0,
+                },
+            },
+            barrier(
+                second_buffer(),
+                0x0800_0000,
+                0x40_0000_0000,
+                1 << 32,
+                1 << 11,
+            ),
+            copy_buffer(second_buffer(), destination),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(unordered_resources(&capture, 0).is_empty());
 }

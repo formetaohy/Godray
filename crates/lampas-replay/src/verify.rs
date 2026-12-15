@@ -312,6 +312,7 @@ pub fn write_coverage(
         match event.kind {
             lampas_frame::EventKind::Copy
             | lampas_frame::EventKind::Clear
+            | lampas_frame::EventKind::Video
             | lampas_frame::EventKind::HostWrite
             | lampas_frame::EventKind::HostImage => {
                 for edge in &event.edges {
@@ -2102,6 +2103,7 @@ mod tests {
                 optical_flow_usage: None,
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         capture
@@ -2131,6 +2133,176 @@ mod tests {
             last_use: 0,
             resolve_use: None,
         }
+    }
+
+    #[test]
+    fn video_events_cover_buffer_bytes_and_planar_image_planes() {
+        use lampas_frame::Frame;
+        use lampas_frame::capture::FrameOp;
+        use lampas_model::vulkan::video::{
+            StdBlob, VideoDecodeH264Picture, VideoEncodeH264Picture, VideoPictureResource,
+        };
+        use lampas_model::vulkan::{
+            Buffer, Command, ImageView, QueueInfo, Recording, Submission, SubmissionKind,
+            VideoDecode, VideoDecodePicture, VideoEncode, VideoEncodePicture,
+        };
+
+        let buffer = ObjectId::from_raw(21);
+        let image = ObjectId::from_raw(23);
+        let view = ObjectId::from_raw(24);
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.queues.insert(
+            0,
+            QueueInfo {
+                id: 0,
+                device: 0,
+                family: 0,
+                index: 0,
+            },
+        );
+        capture.objects.insert(
+            buffer,
+            Some(0),
+            "bitstream".to_owned(),
+            Object::Buffer(Buffer {
+                size: 128,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
+            }),
+        );
+        capture.objects.insert(
+            image,
+            Some(0),
+            "picture".to_owned(),
+            Object::Image(Image {
+                extent: [16, 16, 1],
+                format: 1_000_156_003,
+                external_format: None,
+                external_properties: None,
+                migration_format: None,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: 1,
+                usage: 0,
+                flags: 0,
+                tiling: 0,
+                image_type: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                view_formats: Vec::new(),
+                stencil_usage: None,
+                external_handle_types: 0,
+                downsample_factors: None,
+                optical_flow_usage: None,
+                initial_layout: 0,
+                memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
+            }),
+        );
+        capture.objects.insert(
+            view,
+            Some(0),
+            "picture view".to_owned(),
+            Object::ImageView(ImageView {
+                image,
+                format: 1_000_156_003,
+                view_type: 0,
+                aspects: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+                components: [0; 4],
+                flags: 0,
+                usage: None,
+                min_lod: None,
+                slice: None,
+                ycbcr_conversion: None,
+            }),
+        );
+        let blob = || StdBlob {
+            stride: 8,
+            count: 1,
+            data: vec![0; 8],
+            pointers: Vec::new(),
+        };
+        let picture = |view: ObjectId| VideoPictureResource {
+            coded_offset: [0, 0],
+            coded_extent: [16, 16],
+            base_array_layer: 0,
+            image_view: view,
+        };
+        capture.seed_commands(
+            1,
+            ObjectId::from_raw(101),
+            vec![
+                Command::DecodeVideo {
+                    info: VideoDecode {
+                        flags: 0,
+                        src_buffer: ObjectId::NONE,
+                        src_buffer_offset: 0,
+                        src_buffer_range: 0,
+                        dst_picture: picture(view),
+                        setup_reference_slot: None,
+                        reference_slots: Vec::new(),
+                        picture: VideoDecodePicture::H264(VideoDecodeH264Picture {
+                            std_picture: blob(),
+                            slice_offsets: Vec::new(),
+                        }),
+                        inline_query: None,
+                        inline_parameters: None,
+                    },
+                },
+                Command::EncodeVideo {
+                    info: VideoEncode {
+                        flags: 0,
+                        dst_buffer: buffer,
+                        dst_buffer_offset: 16,
+                        dst_buffer_range: 64,
+                        src_picture: picture(ObjectId::NONE),
+                        setup_reference_slot: None,
+                        reference_slots: Vec::new(),
+                        picture: VideoEncodePicture::H264(VideoEncodeH264Picture {
+                            std_picture: blob(),
+                            generate_prefix_nalu: false,
+                            slices: Vec::new(),
+                        }),
+                        inline_query: None,
+                        intra_refresh: None,
+                        quantization_map: None,
+                        rate_limited_quantization_map: None,
+                        downsampled: None,
+                        preceding_externally_encoded_bytes: 0,
+                    },
+                },
+            ],
+        );
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: vec![Recording {
+                buffer: ObjectId::from_raw(101),
+                recording: 1,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+        }));
+        let frame = Frame::build(&capture, 0).unwrap();
+        let coverage = write_coverage(&frame, &capture);
+        let buffer_coverage = coverage.get(&buffer).expect("buffer coverage");
+        assert_eq!(buffer_coverage.bytes, vec![(16, 80)]);
+        let image_coverage = coverage.get(&image).expect("image coverage");
+        assert_eq!(image_coverage.subresources, vec![(16, 0, 0), (32, 0, 0)]);
     }
 
     #[test]

@@ -89,6 +89,9 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
     let mut consumed: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
     for (index, operation) in operations.iter().enumerate() {
         for wait in operation.waits() {
+            if timeline.contains(&wait.semaphore) && wait.value == 0 {
+                continue;
+            }
             let producer = producers.get(&wait.semaphore).and_then(|candidates| {
                 if timeline.contains(&wait.semaphore) {
                     candidates
@@ -390,6 +393,22 @@ mod tests {
             crate::schedule::plan(&capture, 0, &operations),
             Err(Error::SubmissionCycle)
         ));
+    }
+
+    #[test]
+    fn timeline_wait_zero_does_not_create_dependency_or_cycle() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(47);
+        semaphore_object(&mut capture, semaphore, true);
+        let first = submission(1, 0, vec![signal(semaphore, 0)], vec![signal(semaphore, 2)]);
+        let second = submission(2, 1, vec![signal(semaphore, 2)], vec![signal(semaphore, 0)]);
+        let operations = [Operation::Submit(&first), Operation::Submit(&second)];
+        let plan = crate::schedule::plan(&capture, 0, &operations).unwrap();
+        assert_eq!(plan.order, vec![0, 1]);
+        assert!(plan.waits[0].is_empty());
+        assert!(plan.external[0].is_empty());
+        assert_eq!(plan.waits[1].len(), 1);
+        assert!(plan.external[1].is_empty());
     }
 
     #[test]

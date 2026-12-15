@@ -2695,7 +2695,10 @@ impl SubmissionOrder {
                     }
                     lampas_model::vulkan::HostEventKind::Event { .. }
                     | lampas_model::vulkan::HostEventKind::SemaphoreSignal { .. }
-                    | lampas_model::vulkan::HostEventKind::OpticalFlowBind { .. } => {}
+                    | lampas_model::vulkan::HostEventKind::OpticalFlowBind { .. }
+                    | lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate {
+                        ..
+                    } => {}
                 }
             }
         }

@@ -2398,6 +2398,7 @@ mod tests {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         if let Some((recording, ordinal, layout)) = layout {
@@ -2874,6 +2875,7 @@ mod tests {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         let token = |kind| NvIndirectCommandsToken {
@@ -3096,6 +3098,7 @@ mod tests {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         let mut data = vec![0u8; 64];
@@ -3260,6 +3263,7 @@ mod tests {
                     queue_families: Vec::new(),
                     external_handle_types: 0,
                     memory: MemoryBinding::default(),
+                    video_profiles: Vec::new(),
                 }),
             );
         }

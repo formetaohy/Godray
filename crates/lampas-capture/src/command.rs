@@ -7674,6 +7674,127 @@ pub unsafe extern "system" fn dispatch_data_graph_arm(
     );
 }
 
+pub unsafe extern "system" fn begin_video_coding(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::VideoBeginCodingInfoKHR<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) =
+                state::next_function(next.cmd_begin_video_coding_khr, "vkCmdBeginVideoCodingKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() || !state::tables().capturing() {
+                return;
+            }
+            let Some(captured) = (unsafe { crate::video::capture_begin(&*info) }) else {
+                return;
+            };
+            crate::emit::video::begin(entry, &captured);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn control_video_coding(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::VideoCodingControlInfoKHR<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_control_video_coding_khr,
+                "vkCmdControlVideoCodingKHR",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() || !state::tables().capturing() {
+                return;
+            }
+            let Some(captured) = (unsafe { crate::video::capture_control(&*info) }) else {
+                return;
+            };
+            crate::emit::video::control(entry, &captured);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn decode_video(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::VideoDecodeInfoKHR<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(next.cmd_decode_video_khr, "vkCmdDecodeVideoKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() || !state::tables().capturing() {
+                return;
+            }
+            let Some(captured) = (unsafe { crate::video::capture_decode(&*info) }) else {
+                return;
+            };
+            crate::emit::video::decode(entry, &captured);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn encode_video(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::VideoEncodeInfoKHR<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(next.cmd_encode_video_khr, "vkCmdEncodeVideoKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() || !state::tables().capturing() {
+                return;
+            }
+            let Some(captured) = (unsafe { crate::video::capture_encode(&*info) }) else {
+                return;
+            };
+            crate::emit::video::encode(entry, &captured);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn end_video_coding(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::VideoEndCodingInfoKHR<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) =
+                state::next_function(next.cmd_end_video_coding_khr, "vkCmdEndVideoCodingKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() || !state::tables().capturing() {
+                return;
+            }
+            crate::emit::video::end(entry, unsafe { (*info).flags.as_raw() });
+        },
+        || {},
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

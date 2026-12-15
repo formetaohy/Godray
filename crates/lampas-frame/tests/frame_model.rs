@@ -60,6 +60,7 @@ fn base_capture() -> Capture {
             queue_families: Vec::new(),
             external_handle_types: 0,
             memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
         }),
     );
     capture.objects.insert(
@@ -319,6 +320,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             optical_flow_usage: None,
             initial_layout: 1,
             memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
         }),
     );
     capture.objects.insert(
@@ -482,6 +484,7 @@ fn memory_indirect_and_decompression_commands_drive_frame_edges() {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         if let Some(address) = address {
@@ -727,6 +730,7 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
                 optical_flow_usage: Some(1),
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
         capture.objects.insert(
@@ -891,6 +895,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             optical_flow_usage: None,
             initial_layout: 0,
             memory: MemoryBinding::default(),
+            video_profiles: Vec::new(),
         }),
     );
     capture.objects.insert(
@@ -1394,6 +1399,7 @@ fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
     }
@@ -1892,6 +1898,7 @@ fn execution_graph_binds_dispatches_and_records_scratch_and_indirect_edges() {
                 queue_families: Vec::new(),
                 external_handle_types: 0,
                 memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
             }),
         );
     }

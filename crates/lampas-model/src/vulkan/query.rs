@@ -3,6 +3,7 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
+use crate::vulkan::video::VideoProfile;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QueryKind {
@@ -11,6 +12,7 @@ pub enum QueryKind {
     Timestamp,
     TransformFeedback,
     Performance,
+    VideoEncodeFeedback,
     Other,
 }
 
@@ -23,6 +25,7 @@ impl QueryKind {
             Self::TransformFeedback => 3,
             Self::Performance => 4,
             Self::Other => 5,
+            Self::VideoEncodeFeedback => 6,
         }
     }
 
@@ -34,6 +37,7 @@ impl QueryKind {
             3 => Some(Self::TransformFeedback),
             4 => Some(Self::Performance),
             5 => Some(Self::Other),
+            6 => Some(Self::VideoEncodeFeedback),
             _ => None,
         }
     }
@@ -45,6 +49,7 @@ impl QueryKind {
             Self::Timestamp => "timestamp",
             Self::TransformFeedback => "transform feedback",
             Self::Performance => "performance",
+            Self::VideoEncodeFeedback => "video encode feedback",
             Self::Other => "other",
         }
     }
@@ -54,9 +59,23 @@ impl QueryKind {
             Self::Occlusion | Self::Timestamp | Self::Performance | Self::Other => 1,
             Self::TransformFeedback => 2,
             Self::PipelineStatistics => statistics.count_ones(),
+            Self::VideoEncodeFeedback => 0,
         }
     }
 }
+
+const VIDEO_ENCODE_FEEDBACK_NAMES: [&str; 10] = [
+    "bitstream buffer offset",
+    "bitstream bytes written",
+    "bitstream has overrides",
+    "average quantization",
+    "min quantization",
+    "max quantization",
+    "intra pixels",
+    "inter pixels",
+    "skipped pixels",
+    "picture partition count",
+];
 
 pub const INPUT_ASSEMBLY_VERTICES: u32 = 0x0000_0001;
 pub const INPUT_ASSEMBLY_PRIMITIVES: u32 = 0x0000_0002;
@@ -104,11 +123,23 @@ pub struct QueryPool {
     pub query_type: u32,
     pub count: u32,
     pub statistics: u32,
+    pub video_profile: Option<VideoProfile>,
+    pub video_encode_feedback: Option<u32>,
 }
 
 impl QueryPool {
     pub fn counters(&self) -> u32 {
-        self.kind.counters(self.statistics)
+        match self.kind {
+            QueryKind::VideoEncodeFeedback => self
+                .video_encode_feedback
+                .map_or(0, |flags| flags.count_ones()),
+            QueryKind::Occlusion
+            | QueryKind::PipelineStatistics
+            | QueryKind::Timestamp
+            | QueryKind::TransformFeedback
+            | QueryKind::Performance
+            | QueryKind::Other => self.kind.counters(self.statistics),
+        }
     }
 
     pub fn counter_names(&self) -> Vec<&'static str> {
@@ -118,14 +149,39 @@ impl QueryPool {
             QueryKind::TransformFeedback => vec!["primitives written", "primitives generated"],
             QueryKind::Performance | QueryKind::Other => vec!["value"],
             QueryKind::PipelineStatistics => statistics_names(self.statistics),
+            QueryKind::VideoEncodeFeedback => {
+                let flags = self.video_encode_feedback.unwrap_or(0);
+                let mut names = Vec::new();
+                for (bit, name) in VIDEO_ENCODE_FEEDBACK_NAMES.into_iter().enumerate() {
+                    if flags & (1 << bit) != 0 {
+                        names.push(name);
+                    }
+                }
+                names
+            }
         }
     }
 
-    pub fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u8(self.kind.code());
         writer.u32(self.query_type);
         writer.u32(self.count);
         writer.u32(self.statistics);
+        match &self.video_profile {
+            Some(profile) => {
+                writer.bool(true);
+                profile.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match self.video_encode_feedback {
+            Some(flags) => {
+                writer.bool(true);
+                writer.u32(flags);
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -139,6 +195,16 @@ impl QueryPool {
             query_type: reader.u32()?,
             count: reader.u32()?,
             statistics: reader.u32()?,
+            video_profile: if reader.bool()? {
+                Some(VideoProfile::decode(reader)?)
+            } else {
+                None
+            },
+            video_encode_feedback: if reader.bool()? {
+                Some(reader.u32()?)
+            } else {
+                None
+            },
         })
     }
 }

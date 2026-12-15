@@ -58,6 +58,7 @@ fn sample_image() -> Image {
             offset: 128,
             size: 4096,
         },
+        video_profiles: Vec::new(),
     }
 }
 
@@ -243,6 +244,7 @@ fn buffer_round_trips_extended_usage_flags() {
         queue_families: Vec::new(),
         external_handle_types: 0,
         memory: MemoryBinding::default(),
+        video_profiles: Vec::new(),
     };
     assert!(buffer.contains_usage(0x100));
     assert!(buffer.contains_usage(0x1_0000_0000));

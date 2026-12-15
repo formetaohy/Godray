@@ -153,6 +153,7 @@ impl Timing {
                 | QueryKind::PipelineStatistics
                 | QueryKind::TransformFeedback
                 | QueryKind::Performance
+                | QueryKind::VideoEncodeFeedback
                 | QueryKind::Other => {
                     if annotation.phase != QueryPhase::End {
                         continue;

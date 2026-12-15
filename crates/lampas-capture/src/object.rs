@@ -3083,6 +3083,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             optical_flow_usage: None,
             initial_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),
+            video_profiles: Vec::new(),
         });
         let pixel_format = translate::pixel_format(format);
         let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
@@ -4063,7 +4064,18 @@ pub unsafe extern "system" fn create_query_pool(
         vk::QueryType::TIMESTAMP => QueryKind::Timestamp,
         vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT => QueryKind::TransformFeedback,
         vk::QueryType::PERFORMANCE_QUERY_KHR => QueryKind::Performance,
+        vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR => QueryKind::VideoEncodeFeedback,
         _ => QueryKind::Other,
+    };
+    let (video_profile, video_encode_feedback) = if kind == QueryKind::VideoEncodeFeedback {
+        let Some((profile, flags)) =
+            (unsafe { crate::video::capture_video_encode_feedback_query_pool(info) })
+        else {
+            return result;
+        };
+        (Some(profile), Some(flags))
+    } else {
+        (None, None)
     };
     state::register_object_shared(
         device,
@@ -4074,6 +4086,8 @@ pub unsafe extern "system" fn create_query_pool(
             query_type: info.query_type.as_raw() as u32,
             count: info.query_count,
             statistics: info.pipeline_statistics.as_raw(),
+            video_profile,
+            video_encode_feedback,
         }),
         ResourceEntry::Pool {
             device: device.as_raw() as usize,
@@ -6165,6 +6179,159 @@ pub unsafe extern "system" fn bind_data_graph_pipeline_session_memory(
         });
     }
     result
+}
+
+pub unsafe extern "system" fn create_video_session(
+    device: vk::Device,
+    create_info: *const vk::VideoSessionCreateInfoKHR<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    session: *mut vk::VideoSessionKHR,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) =
+        state::next_function(next.create_video_session_khr, "vkCreateVideoSessionKHR")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, session) };
+    if result != vk::Result::SUCCESS || create_info.is_null() || session.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let Some(info) = (unsafe { create_info.as_ref() }) else {
+        return result;
+    };
+    let Some(model) = (unsafe { crate::video::capture_session(info) }) else {
+        return result;
+    };
+    let created = unsafe { *session };
+    state::register_object_shared(
+        device,
+        ObjectKind::VideoSession,
+        handle_of(created),
+        Object::VideoSession(model),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_video_session(
+    device: vk::Device,
+    session: vk::VideoSessionKHR,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) =
+        state::next_function(next.destroy_video_session_khr, "vkDestroyVideoSessionKHR")
+    else {
+        return;
+    };
+    unsafe { destroy(device, session, allocator) };
+    state::destroy_object_shared(ObjectKind::VideoSession, handle_of(session));
+}
+
+pub unsafe extern "system" fn create_video_session_parameters(
+    device: vk::Device,
+    create_info: *const vk::VideoSessionParametersCreateInfoKHR<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    parameters: *mut vk::VideoSessionParametersKHR,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_video_session_parameters_khr,
+        "vkCreateVideoSessionParametersKHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, parameters) };
+    if result != vk::Result::SUCCESS || create_info.is_null() || parameters.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let Some(info) = (unsafe { create_info.as_ref() }) else {
+        return result;
+    };
+    let Some(model) = (unsafe { crate::video::capture_session_parameters(info) }) else {
+        return result;
+    };
+    let created = unsafe { *parameters };
+    state::register_object_shared(
+        device,
+        ObjectKind::VideoSessionParameters,
+        handle_of(created),
+        Object::VideoSessionParameters(Box::new(model)),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn update_video_session_parameters(
+    device: vk::Device,
+    parameters: vk::VideoSessionParametersKHR,
+    update_info: *const vk::VideoSessionParametersUpdateInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(update) = state::next_function(
+        next.update_video_session_parameters_khr,
+        "vkUpdateVideoSessionParametersKHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { update(device, parameters, update_info) };
+    if result != vk::Result::SUCCESS || !state::tables().capturing() {
+        return result;
+    }
+    let Some(info) = (unsafe { update_info.as_ref() }) else {
+        return result;
+    };
+    let Some(captured) = (unsafe { crate::video::capture_session_parameters_update(info) }) else {
+        return result;
+    };
+    let id = crate::video::session_parameters_id(parameters);
+    if id.is_none() {
+        state::warning_now(
+            "vkUpdateVideoSessionParametersKHR updated parameters whose creation the capture did not record"
+                .to_owned(),
+        );
+        return result;
+    }
+    state::layer().record_host_wait(
+        lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate {
+            parameters: id,
+            update: Box::new(captured),
+        },
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_video_session_parameters(
+    device: vk::Device,
+    parameters: vk::VideoSessionParametersKHR,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_video_session_parameters_khr,
+        "vkDestroyVideoSessionParametersKHR",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device, parameters, allocator) };
+    state::destroy_object_shared(ObjectKind::VideoSessionParameters, handle_of(parameters));
 }
 
 #[cfg(test)]

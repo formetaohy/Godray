@@ -12,6 +12,7 @@ use crate::vulkan::acceleration::{ClusterBuild, PartitionedBuild};
 use crate::vulkan::indirect::GeneratedCommandsInfo;
 use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
+use crate::vulkan::video::{VideoBeginCoding, VideoCodingControl, VideoDecode, VideoEncode};
 
 pub const RENDERING_SUSPENDING: u32 = 0x0000_0002;
 
@@ -290,6 +291,11 @@ pub mod tag {
     pub const DISPATCH_GRAPH: u8 = 115;
     pub const DISPATCH_GRAPH_INDIRECT: u8 = 116;
     pub const DISPATCH_GRAPH_INDIRECT_COUNT: u8 = 117;
+    pub const BEGIN_VIDEO_CODING: u8 = 118;
+    pub const CONTROL_VIDEO_CODING: u8 = 119;
+    pub const DECODE_VIDEO: u8 = 120;
+    pub const ENCODE_VIDEO: u8 = 121;
+    pub const END_VIDEO_CODING: u8 = 122;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1189,6 +1195,21 @@ pub enum Command {
         scratch: BufferSlice,
         scratch_size: u64,
         count_info: BufferSlice,
+    },
+    BeginVideoCoding {
+        info: VideoBeginCoding,
+    },
+    ControlVideoCoding {
+        info: VideoCodingControl,
+    },
+    DecodeVideo {
+        info: VideoDecode,
+    },
+    EncodeVideo {
+        info: VideoEncode,
+    },
+    EndVideoCoding {
+        flags: u32,
     },
 }
 
@@ -2670,6 +2691,11 @@ impl Command {
             | Self::InitializeGraphScratchMemory { .. }
             | Self::DispatchGraphIndirect { .. }
             | Self::DispatchGraphIndirectCount { .. } => 0,
+            Self::BeginVideoCoding { info } => info.deep_bytes(),
+            Self::ControlVideoCoding { info } => info.deep_bytes(),
+            Self::DecodeVideo { info } => info.deep_bytes(),
+            Self::EncodeVideo { info } => info.deep_bytes(),
+            Self::EndVideoCoding { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2745,6 +2771,8 @@ impl Command {
                 | Self::DispatchGraph { .. }
                 | Self::DispatchGraphIndirect { .. }
                 | Self::DispatchGraphIndirectCount { .. }
+                | Self::DecodeVideo { .. }
+                | Self::EncodeVideo { .. }
         )
     }
 
@@ -3436,6 +3464,21 @@ impl Command {
                 scratch: get_buffer_slice(reader)?,
                 scratch_size: reader.u64()?,
                 count_info: get_buffer_slice(reader)?,
+            },
+            tag::BEGIN_VIDEO_CODING => Self::BeginVideoCoding {
+                info: VideoBeginCoding::decode_body(reader)?,
+            },
+            tag::CONTROL_VIDEO_CODING => Self::ControlVideoCoding {
+                info: VideoCodingControl::decode_body(reader)?,
+            },
+            tag::DECODE_VIDEO => Self::DecodeVideo {
+                info: VideoDecode::decode_body(reader)?,
+            },
+            tag::ENCODE_VIDEO => Self::EncodeVideo {
+                info: VideoEncode::decode_body(reader)?,
+            },
+            tag::END_VIDEO_CODING => Self::EndVideoCoding {
+                flags: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -4418,6 +4461,37 @@ impl std::fmt::Display for Command {
                 "DispatchGraphIndirectCount(#{}+{}, size {scratch_size}, count info #{}+{})",
                 scratch.buffer, scratch.offset, count_info.buffer, count_info.offset
             ),
+            Self::BeginVideoCoding { info } => write!(
+                formatter,
+                "BeginVideoCoding(#{}, {} refs, flags {:#x})",
+                info.session,
+                info.reference_slots.len(),
+                info.flags
+            ),
+            Self::ControlVideoCoding { info } => {
+                write!(formatter, "ControlVideoCoding(flags {:#x})", info.flags)
+            }
+            Self::DecodeVideo { info } => write!(
+                formatter,
+                "DecodeVideo(#{}+{}, range {}, {} refs, dst view #{})",
+                info.src_buffer,
+                info.src_buffer_offset,
+                info.src_buffer_range,
+                info.reference_slots.len(),
+                info.dst_picture.image_view
+            ),
+            Self::EncodeVideo { info } => write!(
+                formatter,
+                "EncodeVideo(#{}+{}, range {}, {} refs, src view #{})",
+                info.dst_buffer,
+                info.dst_buffer_offset,
+                info.dst_buffer_range,
+                info.reference_slots.len(),
+                info.src_picture.image_view
+            ),
+            Self::EndVideoCoding { flags } => {
+                write!(formatter, "EndVideoCoding(flags {flags:#x})")
+            }
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(
                     formatter,

@@ -26,6 +26,7 @@ pub mod scan;
 pub mod schedule;
 pub mod transfer;
 pub mod verify;
+pub mod video;
 
 pub use device::DevicePlan;
 pub use error::Error;

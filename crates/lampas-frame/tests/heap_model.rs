@@ -62,6 +62,7 @@ fn buffer(size: u64, memory: MemoryBinding) -> Object {
         queue_families: Vec::new(),
         external_handle_types: 0,
         memory,
+        video_profiles: Vec::new(),
     })
 }
 
