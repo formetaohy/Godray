@@ -713,9 +713,13 @@ name = "lampas-minimize"
 version = "0.1.0"
 dependencies = [
  "lampas-core",
+ "lampas-direct3d",
  "lampas-format",
  "lampas-frame",
+ "lampas-metal",
  "lampas-model",
+ "lampas-query",
+ "lampas-query-adapter",
  "thiserror",
 ]
 

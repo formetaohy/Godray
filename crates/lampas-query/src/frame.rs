@@ -64,6 +64,33 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    pub const fn is_action(self) -> bool {
+        matches!(
+            self,
+            Self::Draw
+                | Self::Dispatch
+                | Self::DispatchMesh
+                | Self::DispatchRays
+                | Self::DispatchGraph
+                | Self::Clear
+                | Self::Copy
+                | Self::CopyTexture
+                | Self::CopyTiles
+                | Self::Resolve
+                | Self::ResolveRegion
+                | Self::ResolveQuery
+                | Self::WriteImmediate
+                | Self::ExecuteIndirect
+                | Self::AtomicCopy
+                | Self::Discard
+                | Self::BuildAccelerationStructure
+                | Self::EmitPostbuild
+                | Self::CopyAccelerationStructure
+                | Self::Convert
+                | Self::AccelerationStructureOperation
+        )
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Draw => "draw",

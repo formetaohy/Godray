@@ -530,6 +530,15 @@ fn build_guard(
                 Ok(register)
             };
             let vertex_register = find_sgv(NAME_VERTEX_ID, tokens, new_decls, used_inputs)?;
+            signature_inputs.push(SignatureInput {
+                name: "SV_VertexID",
+                semantic_index: 0,
+                system_value_type: NAME_VERTEX_ID,
+                component_type: 1,
+                register: vertex_register,
+                mask: 1,
+                used_mask: 1,
+            });
             emit(
                 &mut out,
                 OP_INE,
@@ -541,6 +550,15 @@ fn build_guard(
                 ],
             );
             let instance_register = find_sgv(NAME_INSTANCE_ID, tokens, new_decls, used_inputs)?;
+            signature_inputs.push(SignatureInput {
+                name: "SV_InstanceID",
+                semantic_index: 0,
+                system_value_type: NAME_INSTANCE_ID,
+                component_type: 1,
+                register: instance_register,
+                mask: 1,
+                used_mask: 1,
+            });
             emit(
                 &mut out,
                 OP_INE,
@@ -1418,6 +1436,27 @@ mod tests {
         assert_eq!(result.points.len(), 1);
         let tokens = shex_tokens(&result.bytecode);
         assert!(tokens.iter().any(|token| token == &0x0400_0060));
+        let offset = result
+            .bytecode
+            .windows(4)
+            .position(|window| window == b"ISGN")
+            .expect("vertex input signature");
+        let size = u32::from_le_bytes(
+            result.bytecode[offset + 4..offset + 8]
+                .try_into()
+                .expect("signature size"),
+        ) as usize;
+        let payload = &result.bytecode[offset + 8..offset + 8 + size];
+        let count = u32::from_le_bytes(payload[0..4].try_into().expect("count")) as usize;
+        assert_eq!(count, 2);
+        for (index, system_value) in [6u32, 8].into_iter().enumerate() {
+            let base = 8 + index * 24;
+            let system =
+                u32::from_le_bytes(payload[base + 8..base + 12].try_into().expect("system"));
+            let mask = u32::from_le_bytes(payload[base + 20..base + 24].try_into().expect("mask"));
+            assert_eq!(system, system_value);
+            assert_eq!(mask, 0x101);
+        }
     }
 
     #[test]

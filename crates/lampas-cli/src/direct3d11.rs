@@ -518,7 +518,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let _ = data.select_frame(*frame)?;
             Ok(Some(lampas_query_adapter::direct3d11::timing_text()))
         }
-        Command::Minimize { capture, .. } => unsupported_if_direct3d11(capture, "minimize"),
+        Command::Minimize { .. } => Ok(None),
         Command::ShaderTrace {
             capture,
             event,
@@ -650,14 +650,6 @@ fn shaders_text(
         eprintln!("dxbcasm {} files={written}", directory.display());
     }
     Ok(out)
-}
-
-fn unsupported_if_direct3d11(path: &Path, command: &'static str) -> Result<Option<String>, Error> {
-    if is_direct3d11(path)? {
-        Err(Error::Direct3D11Unsupported { command })
-    } else {
-        Ok(None)
-    }
 }
 
 fn is_draw(command: &md::Command) -> bool {

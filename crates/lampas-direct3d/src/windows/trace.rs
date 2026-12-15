@@ -55,6 +55,79 @@ fn reject_dxil(bytecode: &[u8], stage: TraceStage) -> Result<(), Error> {
     Ok(())
 }
 
+fn supports_dxbc_stage(stage: TraceStage) -> bool {
+    matches!(
+        stage,
+        TraceStage::Vertex
+            | TraceStage::TessellationControl
+            | TraceStage::TessellationEvaluation
+            | TraceStage::Geometry
+            | TraceStage::Fragment
+            | TraceStage::Compute
+    )
+}
+
+fn is_graphics_stage(stage: TraceStage) -> bool {
+    stage != TraceStage::Compute
+}
+
+fn graphics_stage_shader(graphics: &md::GraphicsPipeline, stage: TraceStage) -> &[u8] {
+    match stage {
+        TraceStage::Vertex => &graphics.vs,
+        TraceStage::TessellationControl => &graphics.hs,
+        TraceStage::TessellationEvaluation => &graphics.ds,
+        TraceStage::Geometry => &graphics.gs,
+        TraceStage::Fragment => &graphics.ps,
+        _ => &[],
+    }
+}
+
+fn stream_stage_shader(stream: &md::StreamPipeline, stage: TraceStage) -> Option<&[u8]> {
+    stream
+        .subobjects
+        .iter()
+        .find_map(|subobject| match (stage, subobject) {
+            (TraceStage::Vertex, md::PipelineSubobject::VertexShader(bytes))
+            | (TraceStage::TessellationControl, md::PipelineSubobject::HullShader(bytes))
+            | (TraceStage::TessellationEvaluation, md::PipelineSubobject::DomainShader(bytes))
+            | (TraceStage::Geometry, md::PipelineSubobject::GeometryShader(bytes))
+            | (TraceStage::Fragment, md::PipelineSubobject::PixelShader(bytes))
+            | (TraceStage::Compute, md::PipelineSubobject::ComputeShader(bytes)) => {
+                Some(bytes.as_slice())
+            }
+            _ => None,
+        })
+}
+
+fn pipeline_bytecode(
+    pipeline: ObjectId,
+    stage: TraceStage,
+    description: &md::PipelineDesc,
+) -> Result<Vec<u8>, Error> {
+    let bytecode = match description {
+        md::PipelineDesc::Graphics(graphics) if is_graphics_stage(stage) => {
+            graphics_stage_shader(graphics, stage)
+        }
+        md::PipelineDesc::Compute(compute) if stage == TraceStage::Compute => &compute.cs,
+        md::PipelineDesc::Stream(stream) => stream_stage_shader(stream, stage).unwrap_or(&[]),
+        _ => {
+            return Err(windows_error(format!(
+                "Direct3D 12 pipeline {} cannot run a {} shader trace",
+                pipeline.raw(),
+                stage.name()
+            )));
+        }
+    };
+    if bytecode.is_empty() {
+        return Err(windows_error(format!(
+            "Direct3D 12 pipeline {} has no {} shader",
+            pipeline.raw(),
+            stage.name()
+        )));
+    }
+    Ok(bytecode.to_vec())
+}
+
 fn scan_binding(
     commands: &[&md::Command],
     index: usize,
@@ -103,10 +176,10 @@ fn scan_binding(
             stage.name()
         ))
     })?;
-    let root_signature = match stage {
-        TraceStage::Fragment => graphics_root,
-        TraceStage::Compute => compute_root,
-        _ => unreachable!("validated trace stage"),
+    let root_signature = if is_graphics_stage(stage) {
+        graphics_root
+    } else {
+        compute_root
     }
     .ok_or_else(|| {
         windows_error(format!(
@@ -125,9 +198,9 @@ pub(super) fn plan_trace(
     invocation: Invocation,
     capacity: u32,
 ) -> Result<TracePlan, Error> {
-    if !matches!(stage, TraceStage::Fragment | TraceStage::Compute) {
+    if !supports_dxbc_stage(stage) {
         return Err(windows_error(format!(
-            "Direct3D 12 shader trace supports only fragment and compute stages, not {}",
+            "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages, not {}",
             stage.name()
         )));
     }
@@ -149,19 +222,28 @@ pub(super) fn plan_trace(
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
     let command = commands[index];
     match stage {
-        TraceStage::Fragment
+        TraceStage::Compute
             if !matches!(
                 command,
-                md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. }
+                md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
             ) =>
         {
             return Err(windows_error(format!(
-                "Direct3D 12 fragment shader trace requires a draw event, but event {event} is not a draw"
+                "Direct3D 12 compute shader trace requires a dispatch event, but event {event} is not a dispatch"
             )));
         }
-        TraceStage::Compute if !matches!(command, md::Command::Dispatch { .. }) => {
+        stage
+            if is_graphics_stage(stage)
+                && !matches!(
+                    command,
+                    md::Command::DrawInstanced { .. }
+                        | md::Command::DrawIndexedInstanced { .. }
+                        | md::Command::ExecuteIndirect { .. }
+                ) =>
+        {
             return Err(windows_error(format!(
-                "Direct3D 12 compute shader trace requires a dispatch event, but event {event} is not a dispatch"
+                "Direct3D 12 {} shader trace requires a draw event, but event {event} is not a draw",
+                stage.name()
             )));
         }
         _ => {}
@@ -173,33 +255,7 @@ pub(super) fn plan_trace(
         .ok_or(Error::MissingPipeline {
             pipeline: pipeline.raw(),
         })?;
-    let bytecode = match (stage, pipeline_desc) {
-        (TraceStage::Fragment, md::PipelineDesc::Graphics(graphics)) => {
-            if graphics.ps.is_empty() {
-                return Err(windows_error(format!(
-                    "Direct3D 12 pipeline {} has no pixel shader",
-                    pipeline.raw()
-                )));
-            }
-            graphics.ps.clone()
-        }
-        (TraceStage::Compute, md::PipelineDesc::Compute(compute)) => {
-            if compute.cs.is_empty() {
-                return Err(windows_error(format!(
-                    "Direct3D 12 pipeline {} has no compute shader",
-                    pipeline.raw()
-                )));
-            }
-            compute.cs.clone()
-        }
-        _ => {
-            return Err(windows_error(format!(
-                "Direct3D 12 pipeline {} cannot run a {} shader trace",
-                pipeline.raw(),
-                stage.name()
-            )));
-        }
-    };
+    let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc)?;
     reject_dxil(&bytecode, stage)?;
     let root = capture
         .root_signatures

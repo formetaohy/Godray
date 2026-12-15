@@ -667,10 +667,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let _ = data.select_frame(*frame)?;
             Ok(Some(lampas_query_adapter::metal::timing_text()))
         }
-        Command::Minimize { capture, .. } => unsupported_if_metal(capture, "minimize"),
         Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
         Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
-        Command::Diff { .. } => Ok(None),
+        Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
         }

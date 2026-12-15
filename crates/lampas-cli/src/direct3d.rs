@@ -537,11 +537,19 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 return Ok(None);
             }
             let trace_stage = match stage {
+                crate::ShaderTraceArg::Vertex => lampas_shader::trace::TraceStage::Vertex,
+                crate::ShaderTraceArg::TessellationControl => {
+                    lampas_shader::trace::TraceStage::TessellationControl
+                }
+                crate::ShaderTraceArg::TessellationEvaluation => {
+                    lampas_shader::trace::TraceStage::TessellationEvaluation
+                }
+                crate::ShaderTraceArg::Geometry => lampas_shader::trace::TraceStage::Geometry,
                 crate::ShaderTraceArg::Fragment => lampas_shader::trace::TraceStage::Fragment,
                 crate::ShaderTraceArg::Compute => lampas_shader::trace::TraceStage::Compute,
                 _ => {
                     return Err(Error::Direct3D(FileError::Windows(
-                        "Direct3D 12 shader trace supports only fragment and compute stages"
+                        "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages"
                             .to_owned(),
                     )));
                 }
@@ -621,19 +629,10 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 *force,
             )?))
         }
-        Command::Minimize { capture, .. } => unsupported_if_direct3d(capture, "minimize"),
-        Command::Diff { .. } => Ok(None),
+        Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
         }
-    }
-}
-
-fn unsupported_if_direct3d(path: &Path, command: &'static str) -> Result<Option<String>, Error> {
-    if is_direct3d(path)? {
-        Err(Error::Direct3DUnsupported { command })
-    } else {
-        Ok(None)
     }
 }
 

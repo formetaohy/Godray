@@ -1348,6 +1348,24 @@ impl BuiltStreamPipeline {
         resolve_root: &mut dyn FnMut(ObjectId) -> *mut c_void,
         resolve_session: &mut dyn FnMut(ObjectId) -> *mut c_void,
     ) -> Result<Self, String> {
+        Self::build_inner(desc, None, resolve_root, resolve_session)
+    }
+
+    pub fn build_with_root(
+        desc: &md::PipelineDesc,
+        root_override: *mut c_void,
+        resolve_root: &mut dyn FnMut(ObjectId) -> *mut c_void,
+        resolve_session: &mut dyn FnMut(ObjectId) -> *mut c_void,
+    ) -> Result<Self, String> {
+        Self::build_inner(desc, Some(root_override), resolve_root, resolve_session)
+    }
+
+    fn build_inner(
+        desc: &md::PipelineDesc,
+        root_override: Option<*mut c_void>,
+        resolve_root: &mut dyn FnMut(ObjectId) -> *mut c_void,
+        resolve_session: &mut dyn FnMut(ObjectId) -> *mut c_void,
+    ) -> Result<Self, String> {
         use d3d12::*;
         let md::PipelineDesc::Stream(stream) = desc else {
             return Err("expected a pipeline state stream".to_owned());
@@ -1356,7 +1374,10 @@ impl BuiltStreamPipeline {
         for subobject in &stream.subobjects {
             match subobject {
                 md::PipelineSubobject::RootSignature { root_signature } => {
-                    let raw = root_signature.map_or(std::ptr::null_mut(), &mut *resolve_root);
+                    let raw = match root_override {
+                        Some(raw) => raw,
+                        None => root_signature.map_or(std::ptr::null_mut(), &mut *resolve_root),
+                    };
                     writer.push(0, raw);
                 }
                 md::PipelineSubobject::VertexShader(bytes) => {

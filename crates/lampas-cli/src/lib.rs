@@ -1246,8 +1246,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             no_validate,
             ..
         } => {
-            let plan =
-                lampas_minimize::CapturePlan::load(&capture, frame).map_err(Error::Minimize)?;
+            let plan = lampas_minimize::load_plan(&capture, frame).map_err(Error::Minimize)?;
             let kind = if oracle.is_empty() {
                 lampas_minimize::OracleKind::Replay {
                     property: property.into(),
@@ -1262,7 +1261,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             };
             let mut tester = lampas_minimize::ProcessOracle::new(kind);
             let outcome = lampas_minimize::minimize_limited(
-                &plan,
+                plan.as_ref(),
                 &capture,
                 &out,
                 &mut tester,

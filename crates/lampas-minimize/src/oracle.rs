@@ -8,6 +8,17 @@ pub enum Error {
     Format(#[from] lampas_format::Error),
     #[error("frame: {0}")]
     Frame(#[from] lampas_frame::Error),
+    #[error("direct3d: {0}")]
+    Direct3D(#[from] lampas_direct3d::file::Error),
+    #[error("metal: {0}")]
+    Metal(#[from] lampas_metal::file::Error),
+    #[error("query: {0}")]
+    Query(#[from] lampas_query_adapter::Error),
+    #[error("capture names graphics API {actual}, expected {expected}")]
+    UnexpectedApi {
+        actual: lampas_core::GraphicsApi,
+        expected: lampas_core::GraphicsApi,
+    },
     #[error("recording {recording} command stream: {source}")]
     Recording {
         recording: u32,

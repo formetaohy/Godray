@@ -289,6 +289,51 @@ impl CapturePlan {
     }
 }
 
+impl crate::backend::Plan for CapturePlan {
+    fn frame(&self) -> u32 {
+        CapturePlan::frame(self)
+    }
+
+    fn roots(&self) -> &[u32] {
+        &self.roots
+    }
+
+    fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    fn full(&self) -> Selection {
+        CapturePlan::full(self)
+    }
+
+    fn selection_from_roots(&self, roots: &BTreeSet<u32>) -> Selection {
+        CapturePlan::selection_from_roots(self, roots)
+    }
+
+    fn kept_recordings(&self, roots: &BTreeSet<u32>) -> BTreeSet<u32> {
+        CapturePlan::kept_recordings(self, roots)
+    }
+
+    fn recording_closure(&self, root: u32) -> BTreeSet<u32> {
+        self.closures.get(&root).cloned().unwrap_or_default()
+    }
+
+    fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
+        CapturePlan::live_resources(self, selection)
+    }
+
+    fn rewrite(
+        &self,
+        input: &std::path::Path,
+        output: &std::path::Path,
+        selection: &Selection,
+        prune_dead: bool,
+        max_bytes: Option<u64>,
+    ) -> Result<crate::transform::Rewrite, crate::oracle::Error> {
+        crate::transform::rewrite_capture(input, output, self, selection, prune_dead, max_bytes)
+    }
+}
+
 fn absorb(structural: &mut BTreeSet<ObjectId>, event: &lampas_frame::Event) {
     for edge in &event.edges {
         insert_resource(structural, edge.resource);

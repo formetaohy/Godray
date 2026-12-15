@@ -8,9 +8,13 @@ repository.workspace = true
 
 [dependencies]
 lampas-core = { workspace = true }
+lampas-direct3d = { workspace = true }
 lampas-format = { workspace = true }
 lampas-frame = { workspace = true }
+lampas-metal = { workspace = true }
 lampas-model = { workspace = true }
+lampas-query = { workspace = true }
+lampas-query-adapter = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

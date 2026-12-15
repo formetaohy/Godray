@@ -499,20 +499,19 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     write_vulkan_capture(&vulkan);
     let quoted_capture = quoted(&capture);
     let out = dir.path().join("out.bin");
-    let lines = [(
-        "minimize",
-        format!(
-            "minimize {quoted_capture} --out {}",
-            quoted(&dir.path().join("small.lcap"))
-        ),
-    )];
-    for (command, line) in lines {
-        let reply = run_command(line);
-        assert_failure(
-            &reply,
-            &format!("Direct3D 12 captures do not support {command} yet"),
-        );
-    }
+    let small = dir.path().join("small.lcap");
+    let oracle = if cfg!(windows) {
+        "cmd /C exit 0"
+    } else {
+        "sh -c \"exit 0\""
+    };
+    let reply = run_command(format!(
+        "minimize {quoted_capture} --out {} --oracle {oracle}",
+        quoted(&small)
+    ));
+    assert_success(&reply, &format!("minimized {}", small.display()));
+    assert_success(&reply, "recordings 1/1");
+    assert_success(&reply, "commands 1/1");
     let same = run_command(format!("diff {quoted_capture} {quoted_capture}"));
     assert_success(&same, "identical 1");
     let other = dir.path().join("other.lcap");
@@ -2458,12 +2457,14 @@ fn shader_trace_rejects_unsupported_direct3d_stage() {
     write_direct3d_capture(&capture, None);
     let quoted_capture = quoted(&capture);
     let reply = run_command(format!(
-        "shader-trace {quoted_capture} 1 --stage vertex --vertex 0"
+        "shader-trace {quoted_capture} 1 --stage mesh --invocation 0 0 0"
     ));
     assert_failure(
         &reply,
-        "Direct3D 12 shader trace supports only fragment and compute stages",
+        "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages",
     );
+    let reply = run_command(format!("shader-trace {quoted_capture} 1 --stage vertex"));
+    assert_failure(&reply, "vertex tracing requires --vertex");
 }
 
 #[test]

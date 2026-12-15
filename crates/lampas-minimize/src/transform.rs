@@ -8,6 +8,7 @@ use lampas_format::{
 };
 use lampas_model::Record;
 
+use crate::backend::Plan;
 use crate::oracle::Error;
 use crate::scan::{CapturePlan, Selection};
 use crate::splice::{BlockWriter, ordinal_remap, splice_block};
@@ -19,7 +20,18 @@ pub struct Rewrite {
     pub recordings_total: usize,
 }
 
-pub fn rewrite(
+pub fn rewrite<P: Plan + ?Sized>(
+    input: &Path,
+    output: &Path,
+    plan: &P,
+    selection: &Selection,
+    prune_dead: bool,
+    max_bytes: Option<u64>,
+) -> Result<Rewrite, Error> {
+    plan.rewrite(input, output, selection, prune_dead, max_bytes)
+}
+
+pub(crate) fn rewrite_capture(
     input: &Path,
     output: &Path,
     plan: &CapturePlan,

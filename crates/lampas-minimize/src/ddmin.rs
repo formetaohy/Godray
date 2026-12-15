@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::backend::Plan;
 use crate::oracle::{Error, Oracle, Verdict};
-use crate::scan::{CapturePlan, Selection};
-use crate::transform::rewrite;
+use crate::scan::Selection;
 
 pub struct Progress {
     pub iterations: usize,
@@ -22,7 +22,7 @@ pub struct Outcome {
 }
 
 pub fn minimize(
-    plan: &CapturePlan,
+    plan: &dyn Plan,
     input: &std::path::Path,
     output: &std::path::Path,
     oracle: &mut dyn Oracle,
@@ -31,13 +31,13 @@ pub fn minimize(
 }
 
 pub fn minimize_limited(
-    plan: &CapturePlan,
+    plan: &dyn Plan,
     input: &std::path::Path,
     output: &std::path::Path,
     oracle: &mut dyn Oracle,
     max_bytes: Option<u64>,
 ) -> Result<Outcome, Error> {
-    if plan.roots.is_empty() {
+    if plan.roots().is_empty() {
         return Err(Error::EmptyUniverse);
     }
     if output.exists() {
@@ -56,7 +56,7 @@ pub fn minimize_limited(
 }
 
 fn run(
-    plan: &CapturePlan,
+    plan: &dyn Plan,
     input: &std::path::Path,
     output: &std::path::Path,
     oracle: &mut dyn Oracle,
@@ -69,7 +69,7 @@ fn run(
 
     let full_selection = plan.full();
     let pruned_input = scratch.join("frame-pruned.lcap");
-    rewrite(input, &pruned_input, plan, &full_selection, false, None)?;
+    plan.rewrite(input, &pruned_input, &full_selection, false, None)?;
     iterations += 1;
     if oracle.test(&pruned_input) != Verdict::Holds {
         return Err(Error::PruneUnsound);
@@ -78,13 +78,13 @@ fn run(
 
     let mut probe = |selection: &Selection, probe_index: usize| -> Result<Verdict, Error> {
         let path = scratch.join(format!("candidate-{probe_index}.lcap"));
-        rewrite(&pruned_input, &path, plan, selection, true, None)?;
+        plan.rewrite(&pruned_input, &path, selection, true, None)?;
         let verdict = oracle.test(&path);
         let _ = std::fs::remove_file(&path);
         Ok(verdict)
     };
 
-    let root_order: Vec<u32> = plan.roots.clone();
+    let root_order: Vec<u32> = plan.roots().to_vec();
     let mut kept_roots: BTreeSet<u32> = root_order.iter().copied().collect();
     if root_order.len() >= 2 {
         let mut stage_probe = |kept: &BTreeSet<u32>| -> Result<Verdict, Error> {
@@ -96,7 +96,7 @@ fn run(
 
     let surviving: BTreeSet<u32> = plan.kept_recordings(&kept_roots);
     let unit_order: Vec<(u32, u32)> = plan
-        .units
+        .units()
         .iter()
         .filter(|unit| surviving.contains(&unit.key.0))
         .map(|unit| unit.key)
@@ -123,9 +123,7 @@ fn run(
             continue;
         }
         let mut closure = BTreeSet::from([root]);
-        if let Some(tree) = plan.closures.get(&root) {
-            closure.extend(tree.iter().copied());
-        }
+        closure.extend(plan.recording_closure(root));
         if kept_actions
             .iter()
             .any(|(recording, _)| closure.contains(recording))
@@ -151,10 +149,9 @@ fn run(
         actions: kept_actions.clone(),
     };
     let final_path = scratch.join("final.lcap");
-    let result = rewrite(
+    let result = plan.rewrite(
         &pruned_input,
         &final_path,
-        plan,
         &final_selection,
         true,
         max_bytes,
@@ -171,9 +168,9 @@ fn run(
     log.push(format!(
         "minimized to {} recording(s) of {}, {} command(s) of {}, {} bytes of {}",
         kept_roots.len(),
-        plan.roots.len(),
+        plan.roots().len(),
         kept_actions.len(),
-        plan.units.len(),
+        plan.units().len(),
         result.written,
         original_bytes
     ));
@@ -182,9 +179,9 @@ fn run(
         progress: Progress {
             iterations,
             kept: kept_roots.len(),
-            total: plan.roots.len(),
+            total: plan.roots().len(),
             units_kept: kept_actions.len(),
-            units_total: plan.units.len(),
+            units_total: plan.units().len(),
             bytes: result.written,
             original_bytes,
             log,
