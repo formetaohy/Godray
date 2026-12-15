@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
@@ -7,7 +9,7 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLOrigin, MTLSize,
+    MTLOrigin, MTLRegion, MTLResource, MTLSize, MTLStorageMode, MTLTexture,
 };
 
 use super::hook;
@@ -30,6 +32,7 @@ struct BufferTask {
 struct TextureSliceTask {
     mip: u32,
     layer: u32,
+    sample: u32,
     width: u32,
     height: u32,
     depth: u32,
@@ -39,6 +42,7 @@ struct TextureSliceTask {
     padded_row: u64,
     bytes_per_image: u64,
     staging_offset: u64,
+    offset: u64,
 }
 
 struct TextureTask {
@@ -46,6 +50,8 @@ struct TextureTask {
     pointer: usize,
     slices: Vec<TextureSliceTask>,
     canonical_len: u64,
+    cpu_read: bool,
+    samples: u32,
 }
 
 enum Task {
@@ -112,28 +118,51 @@ fn build_tasks(resources: &[(ObjectId, md::ResourceKind, usize)]) -> (Vec<Task>,
                         continue;
                     }
                 };
+                let cpu_read = desc.sample_count > 1;
+                let samples = desc.sample_count.max(1);
                 let mut slice_tasks = Vec::with_capacity(slices.len());
                 let mut canonical_len = 0u64;
                 for slice in slices {
-                    let padded_row = align_up(u64::from(slice.row_bytes), ALIGNMENT);
-                    let bytes_per_image = padded_row.saturating_mul(u64::from(slice.rows));
-                    let read_len = bytes_per_image.saturating_mul(u64::from(slice.slices));
-                    staging_offset = align_up(staging_offset, ALIGNMENT);
-                    let offset = staging_offset;
-                    staging_offset = align_up(staging_offset.saturating_add(read_len), ALIGNMENT);
-                    slice_tasks.push(TextureSliceTask {
-                        mip: slice.mip,
-                        layer: slice.layer,
-                        width: slice.width,
-                        height: slice.height,
-                        depth: slice.depth,
-                        row_bytes: slice.row_bytes,
-                        rows: slice.rows,
-                        slices: slice.slices,
-                        padded_row,
-                        bytes_per_image,
-                        staging_offset: offset,
-                    });
+                    if cpu_read {
+                        slice_tasks.push(TextureSliceTask {
+                            mip: slice.mip,
+                            layer: slice.layer,
+                            sample: slice.sample,
+                            width: slice.width,
+                            height: slice.height,
+                            depth: slice.depth,
+                            row_bytes: slice.row_bytes,
+                            rows: slice.rows,
+                            slices: slice.slices,
+                            padded_row: 0,
+                            bytes_per_image: 0,
+                            staging_offset: 0,
+                            offset: slice.offset,
+                        });
+                    } else {
+                        let padded_row = align_up(u64::from(slice.row_bytes), ALIGNMENT);
+                        let bytes_per_image = padded_row.saturating_mul(u64::from(slice.rows));
+                        let read_len = bytes_per_image.saturating_mul(u64::from(slice.slices));
+                        staging_offset = align_up(staging_offset, ALIGNMENT);
+                        let offset = staging_offset;
+                        staging_offset =
+                            align_up(staging_offset.saturating_add(read_len), ALIGNMENT);
+                        slice_tasks.push(TextureSliceTask {
+                            mip: slice.mip,
+                            layer: slice.layer,
+                            sample: slice.sample,
+                            width: slice.width,
+                            height: slice.height,
+                            depth: slice.depth,
+                            row_bytes: slice.row_bytes,
+                            rows: slice.rows,
+                            slices: slice.slices,
+                            padded_row,
+                            bytes_per_image,
+                            staging_offset: offset,
+                            offset: slice.offset,
+                        });
+                    }
                     canonical_len = canonical_len.saturating_add(slice.len);
                 }
                 tasks.push(Task::Texture(TextureTask {
@@ -141,8 +170,11 @@ fn build_tasks(resources: &[(ObjectId, md::ResourceKind, usize)]) -> (Vec<Task>,
                     pointer,
                     slices: slice_tasks,
                     canonical_len,
+                    cpu_read,
+                    samples,
                 }));
             }
+            md::ResourceKind::IndirectCommandBuffer(_) => {}
         }
     }
     (tasks, blockers)
@@ -176,7 +208,11 @@ pub fn snapshot(
             }
         }
     }
-    if total == 0 {
+    if total == 0
+        && !tasks
+            .iter()
+            .any(|task| matches!(task, Task::Texture(task) if task.cpu_read))
+    {
         return Ok(Snapshot {
             contents: BTreeMap::new(),
             blockers,
@@ -184,15 +220,19 @@ pub fn snapshot(
     }
     let total_usize = usize::try_from(total)
         .map_err(|_| format!("Metal capture snapshot size {total} exceeds addressable memory"))?;
-    let staging_pointer = unsafe { raw_staging_buffer(device, total_usize, 0) };
-    if staging_pointer.is_null() {
-        return Err(format!(
-            "Metal capture could not allocate a {total_usize}-byte staging buffer"
-        ));
-    }
-    let staging: Retained<ProtocolObject<dyn MTLBuffer>> = unsafe {
-        Retained::from_raw(staging_pointer as *mut ProtocolObject<dyn MTLBuffer>)
-            .ok_or_else(|| "Metal staging buffer pointer is null".to_owned())?
+    let staging = if total > 0 {
+        let staging_pointer = unsafe { raw_staging_buffer(device, total_usize, 0) };
+        if staging_pointer.is_null() {
+            return Err(format!(
+                "Metal capture could not allocate a {total_usize}-byte staging buffer"
+            ));
+        }
+        Some(unsafe {
+            Retained::from_raw(staging_pointer as *mut ProtocolObject<dyn MTLBuffer>)
+                .ok_or_else(|| "Metal staging buffer pointer is null".to_owned())?
+        })
+    } else {
+        None
     };
     let command_buffer_pointer = unsafe { raw_command_buffer(queue) };
     if command_buffer_pointer.is_null() {
@@ -208,18 +248,41 @@ pub fn snapshot(
     for task in &tasks {
         match task {
             Task::Buffer(task) => {
+                let staging = staging
+                    .as_ref()
+                    .expect("staged tasks allocated a staging buffer");
                 let source = unsafe { metadata::buffer(task.pointer as *mut AnyObject) };
                 unsafe {
                     encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         source,
                         0,
-                        &staging,
+                        staging,
                         task.staging_offset as usize,
                         task.length as usize,
                     );
                 }
             }
+            Task::Texture(task) if task.cpu_read => {
+                let texture = unsafe { metadata::texture(task.pointer as *mut AnyObject) };
+                if texture.storageMode() != MTLStorageMode::Shared {
+                    return Err(format!(
+                        "Metal multisample texture {} is not shared, so its samples cannot be read back",
+                        task.id.raw()
+                    ));
+                }
+                for layer in task
+                    .slices
+                    .iter()
+                    .map(|slice| slice.layer)
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    unsafe { encoder.synchronizeTexture_slice_level(texture, layer as usize, 0) };
+                }
+            }
             Task::Texture(task) => {
+                let staging = staging
+                    .as_ref()
+                    .expect("staged tasks allocated a staging buffer");
                 let texture = unsafe { metadata::texture(task.pointer as *mut AnyObject) };
                 for slice in &task.slices {
                     let image_stride = if slice.slices > 1 {
@@ -239,7 +302,7 @@ pub fn snapshot(
                                     height: slice.height as usize,
                                     depth: slice.depth as usize,
                                 },
-                                &staging,
+                                staging,
                                 slice.staging_offset as usize,
                                 slice.padded_row as usize,
                                 image_stride,
@@ -262,15 +325,21 @@ pub fn snapshot(
             "Metal capture snapshot command buffer failed: {detail}"
         ));
     }
-    let contents_pointer = staging.contents().as_ptr() as *const u8;
-    if contents_pointer.is_null() {
-        return Err("Metal staging buffer has no CPU contents".to_owned());
-    }
-    let staging_bytes = unsafe { std::slice::from_raw_parts(contents_pointer, total_usize) };
+    let staging_bytes = match staging.as_ref() {
+        Some(staging) => {
+            let contents_pointer = staging.contents().as_ptr() as *const u8;
+            if contents_pointer.is_null() {
+                return Err("Metal staging buffer has no CPU contents".to_owned());
+            }
+            Some(unsafe { std::slice::from_raw_parts(contents_pointer, total_usize) })
+        }
+        None => None,
+    };
     let mut contents = BTreeMap::new();
     for task in &tasks {
         match task {
             Task::Buffer(task) => {
+                let staging_bytes = staging_bytes.expect("staged tasks allocated a staging buffer");
                 let start = usize::try_from(task.staging_offset)
                     .map_err(|_| "Metal snapshot offset overflow".to_owned())?;
                 let len = usize::try_from(task.length)
@@ -283,7 +352,12 @@ pub fn snapshot(
                     .ok_or_else(|| "Metal snapshot staging range is truncated".to_owned())?;
                 contents.insert(task.id, data.to_vec());
             }
+            Task::Texture(task) if task.cpu_read => {
+                let data = read_multisample_texture(task)?;
+                contents.insert(task.id, data);
+            }
             Task::Texture(task) => {
+                let staging_bytes = staging_bytes.expect("staged tasks allocated a staging buffer");
                 let len = usize::try_from(task.canonical_len)
                     .map_err(|_| "Metal texture snapshot length overflow".to_owned())?;
                 let mut data = Vec::with_capacity(len);
@@ -324,4 +398,87 @@ pub fn snapshot(
         }
     }
     Ok(Snapshot { contents, blockers })
+}
+
+fn read_multisample_texture(task: &TextureTask) -> Result<Vec<u8>, String> {
+    let texture = unsafe { metadata::texture(task.pointer as *mut AnyObject) };
+    let len = usize::try_from(task.canonical_len)
+        .map_err(|_| "Metal multisample texture snapshot length overflow".to_owned())?;
+    let mut data = vec![0u8; len];
+    let layers: std::collections::BTreeSet<u32> =
+        task.slices.iter().map(|slice| slice.layer).collect();
+    for layer in layers {
+        let Some(first) = task.slices.iter().find(|slice| slice.layer == layer) else {
+            continue;
+        };
+        let width = first.width as usize;
+        let height = first.height as usize;
+        if width == 0 || height == 0 || !(first.row_bytes as usize).is_multiple_of(width) {
+            return Err(format!(
+                "Metal multisample texture {} has an invalid row size",
+                task.id.raw()
+            ));
+        }
+        let pixel_bytes = first.row_bytes as usize / width;
+        let samples = task.samples as usize;
+        let interleaved_row = first
+            .row_bytes
+            .checked_mul(task.samples)
+            .ok_or_else(|| "Metal multisample texture row overflow".to_owned())?
+            as usize;
+        let layer_bytes = interleaved_row
+            .checked_mul(height)
+            .ok_or_else(|| "Metal multisample texture layer overflow".to_owned())?;
+        let mut interleaved = vec![0u8; layer_bytes];
+        let pointer = NonNull::new(interleaved.as_mut_ptr().cast::<c_void>())
+            .ok_or_else(|| "Metal multisample texture read pointer is null".to_owned())?;
+        unsafe {
+            texture.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                pointer,
+                interleaved_row,
+                layer_bytes,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                },
+                0,
+                layer as usize,
+            );
+        }
+        for slice in task.slices.iter().filter(|slice| slice.layer == layer) {
+            let base = usize::try_from(slice.offset)
+                .map_err(|_| "Metal multisample texture snapshot offset overflow".to_owned())?;
+            let sample = slice.sample as usize;
+            if sample >= samples {
+                return Err(format!(
+                    "Metal multisample texture {} sample {sample} exceeds {samples} samples",
+                    task.id.raw()
+                ));
+            }
+            for y in 0..height {
+                for x in 0..width {
+                    let source = ((y * width + x) * samples + sample) * pixel_bytes;
+                    let destination = base + (y * width + x) * pixel_bytes;
+                    let end = source
+                        .checked_add(pixel_bytes)
+                        .ok_or_else(|| "Metal multisample texture source overflow".to_owned())?;
+                    let target_end = destination.checked_add(pixel_bytes).ok_or_else(|| {
+                        "Metal multisample texture destination overflow".to_owned()
+                    })?;
+                    let source_bytes = interleaved.get(source..end).ok_or_else(|| {
+                        "Metal multisample texture readback staging range is truncated".to_owned()
+                    })?;
+                    let target = data.get_mut(destination..target_end).ok_or_else(|| {
+                        "Metal multisample texture snapshot range overflow".to_owned()
+                    })?;
+                    target.copy_from_slice(source_bytes);
+                }
+            }
+        }
+    }
+    Ok(data)
 }

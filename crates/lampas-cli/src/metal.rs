@@ -158,11 +158,6 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     }
                 }
                 md::ResourceKind::Texture(texture) => {
-                    if *sample != 0 && texture.sample_count > 1 {
-                        return Err(metal_error(format!(
-                            "Metal multisampled texture {resource} has no canonical content"
-                        )));
-                    }
                     let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
                         metal_error(format!(
                             "Metal texture format {} has no pixel decoder",
@@ -192,6 +187,12 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                         }
                     };
                     let slices = layout::texture_layout(texture).map_err(metal_error)?;
+                    let multisample = texture.sample_count > 1;
+                    if !multisample && *sample != 0 {
+                        return Err(metal_error(format!(
+                            "Metal texture {resource} has no sample {sample}"
+                        )));
+                    }
                     if let Some(directory) = dir {
                         std::fs::create_dir_all(directory)?;
                         let mut files = 0usize;
@@ -241,12 +242,22 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                                 files += 1;
                                 bytes += plane_bytes as u64;
                             } else {
-                                let path = directory.join(format!(
-                                    "{}-mip{}-layer{}.raw",
-                                    resource.raw(),
-                                    slice_layout.mip,
-                                    slice_layout.layer
-                                ));
+                                let path = if multisample {
+                                    directory.join(format!(
+                                        "{}-sample{}-mip{}-layer{}.raw",
+                                        resource.raw(),
+                                        slice_layout.sample,
+                                        slice_layout.mip,
+                                        slice_layout.layer
+                                    ))
+                                } else {
+                                    directory.join(format!(
+                                        "{}-mip{}-layer{}.raw",
+                                        resource.raw(),
+                                        slice_layout.mip,
+                                        slice_layout.layer
+                                    ))
+                                };
                                 crate::content::write_file(&path, data, *force)?;
                                 files += 1;
                                 bytes += data.len() as u64;
@@ -258,14 +269,39 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                             crate::format::bytes(bytes)
                         )))
                     } else {
-                        let selected = slices
-                            .iter()
-                            .find(|candidate| candidate.mip == *mip && candidate.layer == *layer)
-                            .ok_or(Error::MissingSubresource {
-                                id: resource.raw(),
-                                mip: *mip,
-                                layer: *layer,
-                            })?;
+                        let selected = if multisample {
+                            slices
+                                .iter()
+                                .find(|candidate| {
+                                    candidate.mip == *mip
+                                        && candidate.layer == *layer
+                                        && candidate.sample == *sample
+                                })
+                                .ok_or_else(|| {
+                                    if *sample >= texture.sample_count {
+                                        metal_error(format!(
+                                            "Metal multisampled texture {resource} has no sample {sample}"
+                                        ))
+                                    } else {
+                                        Error::MissingSubresource {
+                                            id: resource.raw(),
+                                            mip: *mip,
+                                            layer: *layer,
+                                        }
+                                    }
+                                })?
+                        } else {
+                            slices
+                                .iter()
+                                .find(|candidate| {
+                                    candidate.mip == *mip && candidate.layer == *layer
+                                })
+                                .ok_or(Error::MissingSubresource {
+                                    id: resource.raw(),
+                                    mip: *mip,
+                                    layer: *layer,
+                                })?
+                        };
                         let start = selected.offset as usize;
                         let end = start + selected.len as usize;
                         let data = content
@@ -352,6 +388,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                         }
                     }
                 }
+                md::ResourceKind::IndirectCommandBuffer(_) => Err(metal_error(format!(
+                    "Metal resource {resource} is an indirect command buffer and has no content"
+                ))),
             }
         }
         Command::Screenshot {
@@ -583,6 +622,7 @@ fn is_draw(command: &md::Command) -> bool {
             | md::Command::DrawIndexedPrimitives(_)
             | md::Command::DrawPrimitivesIndirect { .. }
             | md::Command::DrawIndexedPrimitivesIndirect { .. }
+            | md::Command::ExecuteIndirect { .. }
             | md::Command::DispatchThreadgroups { .. }
             | md::Command::DispatchThreadgroupsIndirect { .. }
             | md::Command::DispatchThreads { .. }
@@ -772,6 +812,21 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             threads_per_threadgroup[1],
             threads_per_threadgroup[2]
         ),
+        md::Command::ExecuteIndirect { buffer, range } => match range {
+            md::IndirectRange::Range { location, length } => format!(
+                "execute-indirect {} commands {location}..{}",
+                buffer.raw(),
+                location.saturating_add(*length)
+            ),
+            md::IndirectRange::Buffer {
+                buffer: range_buffer,
+                offset,
+            } => format!(
+                "execute-indirect {} range-buffer {}@{offset}",
+                buffer.raw(),
+                range_buffer.raw()
+            ),
+        },
     }
 }
 
@@ -831,7 +886,75 @@ pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
             out.push(*destination);
         }
         md::Command::FillBuffer { buffer, .. } => out.push(*buffer),
+        md::Command::ExecuteIndirect { buffer, range } => {
+            out.push(*buffer);
+            if let md::IndirectRange::Buffer {
+                buffer: range_buffer,
+                ..
+            } = range
+            {
+                out.push(*range_buffer);
+            }
+        }
         _ => {}
+    }
+    out
+}
+
+fn collect_indirect_resources(command: &md::IndirectCommand, out: &mut Vec<ObjectId>) {
+    match command {
+        md::IndirectCommand::Render(command) => match command {
+            md::IndirectRenderCommand::SetRenderPipelineState(Some(pipeline)) => {
+                out.push(*pipeline);
+            }
+            md::IndirectRenderCommand::SetVertexBuffer {
+                resource: Some(resource),
+                ..
+            }
+            | md::IndirectRenderCommand::SetFragmentBuffer {
+                resource: Some(resource),
+                ..
+            }
+            | md::IndirectRenderCommand::SetObjectBuffer {
+                resource: Some(resource),
+                ..
+            }
+            | md::IndirectRenderCommand::SetMeshBuffer {
+                resource: Some(resource),
+                ..
+            } => out.push(*resource),
+            md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
+                if let Some(buffer) = draw.index_buffer {
+                    out.push(buffer);
+                }
+            }
+            md::IndirectRenderCommand::SetDepthStencilState(Some(state)) => out.push(*state),
+            _ => {}
+        },
+        md::IndirectCommand::Compute(command) => match command {
+            md::IndirectComputeCommand::SetComputePipelineState(Some(pipeline)) => {
+                out.push(*pipeline);
+            }
+            md::IndirectComputeCommand::SetKernelBuffer {
+                resource: Some(resource),
+                ..
+            } => out.push(*resource),
+            _ => {}
+        },
+    }
+}
+
+fn selected_resources(capture: &Capture, frame: u32, command: &md::Command) -> Vec<ObjectId> {
+    let mut out = command_resources(command);
+    if let md::Command::ExecuteIndirect { buffer, .. } = command
+        && let Some(entry) = capture.frames.get(&frame)
+        && let Some(slots) = entry.indirect_commands.get(buffer)
+    {
+        for slot in slots {
+            for command in slot {
+                collect_indirect_resources(command, &mut out);
+            }
+        }
     }
     out
 }
@@ -881,6 +1004,9 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
             md::ResourceKind::Texture(texture) => {
                 kind == "texture" || kind == texture_type_name(texture.texture_type)
             }
+            md::ResourceKind::IndirectCommandBuffer(_) => {
+                kind == "indirect-command-buffer" || kind == "icb"
+            }
         },
     }
 }
@@ -902,7 +1028,9 @@ fn resources_text(
             .then(|| commands.get(event as usize - 1).copied())
             .flatten()
     });
-    let selected_resources: Vec<ObjectId> = selected.map(command_resources).unwrap_or_default();
+    let selected_resources: Vec<ObjectId> = selected
+        .map(|command| selected_resources(capture, frame, command))
+        .unwrap_or_default();
     let mut out = String::new();
     for resource in capture.resources.values() {
         if !kind_matches(kind, &resource.resource) {
@@ -939,6 +1067,20 @@ fn resources_text(
                     texture.pixel_format,
                     texture.usage,
                     texture.options
+                );
+            }
+            md::ResourceKind::IndirectCommandBuffer(buffer) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind indirect-command-buffer commands {} types {:#x} vertexBinds {} fragmentBinds {} kernelBinds {} threadgroupBinds {} options {:#x}",
+                    resource.id.raw(),
+                    buffer.max_command_count,
+                    buffer.command_types,
+                    buffer.max_vertex_buffer_bind_count,
+                    buffer.max_fragment_buffer_bind_count,
+                    buffer.max_kernel_buffer_bind_count,
+                    buffer.max_kernel_threadgroup_memory_bind_count,
+                    buffer.options
                 );
             }
         }

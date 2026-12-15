@@ -13,16 +13,18 @@ use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
     MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState,
-    MTLDevice, MTLFunction, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
-    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
-    MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor,
-    MTLStencilOperation, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLTriangleFillMode, MTLVertexAttributeDescriptor,
-    MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
-    MTLViewport, MTLWinding,
+    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
+    MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLIndirectCommandBuffer,
+    MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType, MTLIndirectComputeCommand,
+    MTLIndirectRenderCommand, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode, MTLSamplerState,
+    MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLTriangleFillMode,
+    MTLVertexAttributeDescriptor, MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor,
+    MTLVertexFormat, MTLVertexStepFunction, MTLViewport, MTLWinding,
 };
 
 use crate::file;
@@ -146,6 +148,9 @@ fn read_texture_content(
     texture: &ProtocolObject<dyn MTLTexture>,
     desc: &md::TextureDesc,
 ) -> Result<Vec<u8>, String> {
+    if desc.sample_count > 1 {
+        return read_multisample_texture(device, queue, texture, desc);
+    }
     let slices = layout::texture_layout(desc)?;
     let mut offsets = Vec::with_capacity(slices.len());
     let mut total = 0u64;
@@ -234,6 +239,161 @@ fn read_texture_content(
     Ok(content)
 }
 
+fn read_multisample_texture(
+    _device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    texture: &ProtocolObject<dyn MTLTexture>,
+    desc: &md::TextureDesc,
+) -> Result<Vec<u8>, String> {
+    let slices = layout::texture_layout(desc)?;
+    let total = slices
+        .last()
+        .map_or(0, |slice| (slice.offset + slice.len) as usize);
+    let command_buffer = queue
+        .commandBuffer()
+        .ok_or_else(|| "Metal could not create a multisample readback command buffer".to_owned())?;
+    let encoder = command_buffer
+        .blitCommandEncoder()
+        .ok_or_else(|| "Metal could not create a multisample readback blit encoder".to_owned())?;
+    for layer in slices
+        .iter()
+        .map(|slice| slice.layer)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        unsafe { encoder.synchronizeTexture_slice_level(texture, layer as usize, 0) };
+    }
+    encoder.endEncoding();
+    command_buffer.commit();
+    command_buffer.waitUntilCompleted();
+    if command_buffer.status() != MTLCommandBufferStatus::Completed {
+        let detail = command_buffer
+            .error()
+            .map(|error| ns_error(&error))
+            .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+        return Err(format!(
+            "Metal multisample readback command buffer failed: {detail}"
+        ));
+    }
+    let samples = desc.sample_count.max(1) as usize;
+    let mut content = vec![0u8; total];
+    for layer in slices
+        .iter()
+        .map(|slice| slice.layer)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let Some(first) = slices.iter().find(|slice| slice.layer == layer) else {
+            continue;
+        };
+        let width = first.width as usize;
+        let height = first.height as usize;
+        if width == 0 || height == 0 || !(first.row_bytes as usize).is_multiple_of(width) {
+            return Err("Metal multisample texture has an invalid row size".to_owned());
+        }
+        let pixel_bytes = first.row_bytes as usize / width;
+        let interleaved_row = first.row_bytes as usize * samples;
+        let layer_bytes = interleaved_row
+            .checked_mul(height)
+            .ok_or_else(|| "Metal multisample texture layer overflow".to_owned())?;
+        let mut interleaved = vec![0u8; layer_bytes];
+        let pointer = NonNull::new(interleaved.as_mut_ptr().cast::<c_void>())
+            .ok_or_else(|| "Metal multisample texture read pointer is null".to_owned())?;
+        unsafe {
+            texture.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                pointer,
+                interleaved_row,
+                layer_bytes,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                },
+                0,
+                layer as usize,
+            );
+        }
+        for slice in slices.iter().filter(|slice| slice.layer == layer) {
+            let base = slice.offset as usize;
+            let sample = slice.sample as usize;
+            for y in 0..height {
+                for x in 0..width {
+                    let source = ((y * width + x) * samples + sample) * pixel_bytes;
+                    let destination = base + (y * width + x) * pixel_bytes;
+                    content[destination..destination + pixel_bytes]
+                        .copy_from_slice(&interleaved[source..source + pixel_bytes]);
+                }
+            }
+        }
+    }
+    Ok(content)
+}
+
+fn upload_multisample_texture(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    desc: &md::TextureDesc,
+    data: &[u8],
+) -> Result<(), file::Error> {
+    let slices = layout::texture_layout(desc).map_err(metal)?;
+    let samples = desc.sample_count.max(1) as usize;
+    for layer in slices
+        .iter()
+        .map(|slice| slice.layer)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let Some(first) = slices.iter().find(|slice| slice.layer == layer) else {
+            continue;
+        };
+        let width = first.width as usize;
+        let height = first.height as usize;
+        if width == 0 || height == 0 || !(first.row_bytes as usize).is_multiple_of(width) {
+            return Err(metal("Metal multisample texture has an invalid row size"));
+        }
+        let pixel_bytes = first.row_bytes as usize / width;
+        let interleaved_row = first.row_bytes as usize * samples;
+        let layer_bytes = interleaved_row
+            .checked_mul(height)
+            .ok_or_else(|| metal("Metal multisample texture layer overflow"))?;
+        let mut interleaved = vec![0u8; layer_bytes];
+        for slice in slices.iter().filter(|slice| slice.layer == layer) {
+            let base = slice.offset as usize;
+            let sample = slice.sample as usize;
+            for y in 0..height {
+                for x in 0..width {
+                    let source = base + (y * width + x) * pixel_bytes;
+                    let destination = ((y * width + x) * samples + sample) * pixel_bytes;
+                    let source_bytes = data.get(source..source + pixel_bytes).ok_or_else(|| {
+                        metal("Metal multisample texture start content is truncated")
+                    })?;
+                    interleaved[destination..destination + pixel_bytes]
+                        .copy_from_slice(source_bytes);
+                }
+            }
+        }
+        let pointer = NonNull::new(interleaved.as_mut_ptr().cast::<c_void>())
+            .ok_or_else(|| metal("Metal multisample texture upload pointer is null"))?;
+        unsafe {
+            texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                },
+                0,
+                layer as usize,
+                pointer,
+                interleaved_row,
+                layer_bytes,
+            );
+        }
+    }
+    Ok(())
+}
+
 enum ReplayEncoder {
     Render(Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>),
     Compute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
@@ -255,6 +415,7 @@ struct Replay {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLBuffer>>>,
     textures: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTexture>>>,
+    indirect_buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
     libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLLibrary>>>,
     functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunction>>>,
     render_pipelines: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
@@ -275,6 +436,7 @@ impl Replay {
             queue,
             buffers: BTreeMap::new(),
             textures: BTreeMap::new(),
+            indirect_buffers: BTreeMap::new(),
             libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
@@ -360,6 +522,57 @@ impl Replay {
                                 metal(format!("Metal could not recreate texture {}", id.raw()))
                             })?;
                     replay.textures.insert(id, texture);
+                }
+                md::ResourceKind::IndirectCommandBuffer(desc) => {
+                    let descriptor = MTLIndirectCommandBufferDescriptor::new();
+                    descriptor.setCommandTypes(MTLIndirectCommandType(desc.command_types as usize));
+                    descriptor.setInheritPipelineState(desc.inherit_pipeline_state);
+                    descriptor.setInheritBuffers(desc.inherit_buffers);
+                    descriptor.setInheritDepthStencilState(desc.inherit_depth_stencil_state);
+                    descriptor.setInheritDepthBias(desc.inherit_depth_bias);
+                    descriptor.setInheritDepthClipMode(desc.inherit_depth_clip_mode);
+                    descriptor.setInheritCullMode(desc.inherit_cull_mode);
+                    descriptor.setInheritFrontFacingWinding(desc.inherit_front_facing_winding);
+                    descriptor.setInheritTriangleFillMode(desc.inherit_triangle_fill_mode);
+                    descriptor
+                        .setMaxVertexBufferBindCount(desc.max_vertex_buffer_bind_count as usize);
+                    descriptor.setMaxFragmentBufferBindCount(
+                        desc.max_fragment_buffer_bind_count as usize,
+                    );
+                    descriptor
+                        .setMaxKernelBufferBindCount(desc.max_kernel_buffer_bind_count as usize);
+                    unsafe {
+                        descriptor.setMaxKernelThreadgroupMemoryBindCount(
+                            desc.max_kernel_threadgroup_memory_bind_count as usize,
+                        );
+                        descriptor.setMaxObjectBufferBindCount(
+                            desc.max_object_buffer_bind_count as usize,
+                        );
+                        descriptor
+                            .setMaxMeshBufferBindCount(desc.max_mesh_buffer_bind_count as usize);
+                        descriptor.setMaxObjectThreadgroupMemoryBindCount(
+                            desc.max_object_threadgroup_memory_bind_count as usize,
+                        );
+                    }
+                    descriptor.setSupportRayTracing(desc.support_ray_tracing);
+                    descriptor
+                        .setSupportDynamicAttributeStride(desc.support_dynamic_attribute_stride);
+                    descriptor
+                        .setSupportColorAttachmentMapping(desc.support_color_attachment_mapping);
+                    let buffer = unsafe {
+                        device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
+                            &descriptor,
+                            desc.max_command_count as usize,
+                            MTLResourceOptions(desc.options as usize),
+                        )
+                    }
+                    .ok_or_else(|| {
+                        metal(format!(
+                            "Metal could not recreate indirect command buffer {}",
+                            id.raw()
+                        ))
+                    })?;
+                    replay.indirect_buffers.insert(id, buffer);
                 }
             }
         }
@@ -551,6 +764,21 @@ impl Replay {
             .ok_or_else(|| metal(format!("Metal replay has no compute pipeline {}", id.raw())))
     }
 
+    fn indirect(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLIndirectCommandBuffer>, file::Error> {
+        self.indirect_buffers
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal replay has no indirect command buffer {}",
+                    id.raw()
+                ))
+            })
+    }
+
     fn depth_stencil(
         &self,
         id: ObjectId,
@@ -601,6 +829,10 @@ impl Replay {
                 }
                 md::ResourceKind::Texture(desc) => {
                     let texture = self.texture(id)?;
+                    if desc.sample_count > 1 {
+                        upload_multisample_texture(texture, desc, data)?;
+                        continue;
+                    }
                     let slices = layout::texture_layout(desc).map_err(metal)?;
                     let mut offset = 0usize;
                     for slice in slices {
@@ -652,6 +884,7 @@ impl Replay {
                         encoded = true;
                     }
                 }
+                md::ResourceKind::IndirectCommandBuffer(_) => {}
             }
         }
         encoder.endEncoding();
@@ -685,6 +918,270 @@ impl Replay {
             }
         }
         Ok(buffer)
+    }
+
+    fn apply_indirect_commands(
+        &self,
+        capture: &file::Capture,
+        frame: u32,
+    ) -> Result<(), file::Error> {
+        let Some(frame_data) = capture.frames.get(&frame) else {
+            return Ok(());
+        };
+        for (&buffer_id, slots) in &frame_data.indirect_commands {
+            let buffer = self.indirect(buffer_id)?;
+            let resource = capture
+                .resource(buffer_id)
+                .map_err(|error| metal(error.to_string()))?;
+            let md::ResourceKind::IndirectCommandBuffer(desc) = resource.resource.kind else {
+                return Err(metal(format!(
+                    "Metal replay indirect command buffer {} is not an indirect command buffer",
+                    buffer_id.raw()
+                )));
+            };
+            for (slot, commands) in slots.iter().enumerate() {
+                if commands.is_empty() {
+                    continue;
+                }
+                if desc.compute() {
+                    let command = unsafe { buffer.indirectComputeCommandAtIndex(slot) };
+                    for item in commands {
+                        let md::IndirectCommand::Compute(data) = item else {
+                            return Err(metal(format!(
+                                "Metal replay indirect command buffer {} mixes render commands into a compute buffer",
+                                buffer_id.raw()
+                            )));
+                        };
+                        self.apply_indirect_compute(&command, data)?;
+                    }
+                } else {
+                    let command = unsafe { buffer.indirectRenderCommandAtIndex(slot) };
+                    for item in commands {
+                        let md::IndirectCommand::Render(data) = item else {
+                            return Err(metal(format!(
+                                "Metal replay indirect command buffer {} mixes compute commands into a render buffer",
+                                buffer_id.raw()
+                            )));
+                        };
+                        self.apply_indirect_render(&command, data)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_indirect_render(
+        &self,
+        command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
+        data: &md::IndirectRenderCommand,
+    ) -> Result<(), file::Error> {
+        match data {
+            md::IndirectRenderCommand::SetRenderPipelineState(pipeline) => {
+                let pipeline = pipeline.ok_or_else(|| {
+                    metal("Metal replay indirect render command binds an uncaptured pipeline")
+                })?;
+                command.setRenderPipelineState(self.render_pipeline(pipeline)?);
+            }
+            md::IndirectRenderCommand::SetVertexBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                let buffer = self.required_indirect_buffer(*resource, "vertex buffer")?;
+                unsafe {
+                    command.setVertexBuffer_offset_atIndex(
+                        buffer,
+                        *offset as usize,
+                        *index as usize,
+                    );
+                }
+            }
+            md::IndirectRenderCommand::SetFragmentBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                let buffer = self.required_indirect_buffer(*resource, "fragment buffer")?;
+                unsafe {
+                    command.setFragmentBuffer_offset_atIndex(
+                        buffer,
+                        *offset as usize,
+                        *index as usize,
+                    );
+                }
+            }
+            md::IndirectRenderCommand::SetObjectBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                let buffer = self.required_indirect_buffer(*resource, "object buffer")?;
+                unsafe {
+                    command.setObjectBuffer_offset_atIndex(
+                        buffer,
+                        *offset as usize,
+                        *index as usize,
+                    );
+                }
+            }
+            md::IndirectRenderCommand::SetMeshBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                let buffer = self.required_indirect_buffer(*resource, "mesh buffer")?;
+                unsafe {
+                    command.setMeshBuffer_offset_atIndex(buffer, *offset as usize, *index as usize);
+                }
+            }
+            md::IndirectRenderCommand::SetObjectThreadgroupMemoryLength { length, index } => unsafe {
+                command.setObjectThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
+            },
+            md::IndirectRenderCommand::DrawPrimitives(draw) => unsafe {
+                command.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType(draw.primitive_type as usize),
+                    draw.vertex_start as usize,
+                    draw.vertex_count as usize,
+                    draw.instance_count as usize,
+                    draw.base_instance as usize,
+                );
+            },
+            md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
+                let buffer = draw.index_buffer.ok_or_else(|| {
+                    metal("Metal replay indirect indexed draw has no index buffer")
+                })?;
+                let buffer = self.buffer(buffer)?;
+                unsafe {
+                    command.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                        MTLPrimitiveType(draw.primitive_type as usize),
+                        draw.index_count as usize,
+                        MTLIndexType(draw.index_type as usize),
+                        buffer,
+                        draw.index_buffer_offset as usize,
+                        draw.instance_count as usize,
+                        draw.base_vertex as isize,
+                        draw.base_instance as usize,
+                    );
+                }
+            }
+            md::IndirectRenderCommand::SetBarrier => command.setBarrier(),
+            md::IndirectRenderCommand::ClearBarrier => command.clearBarrier(),
+            md::IndirectRenderCommand::SetDepthStencilState(state) => {
+                let state = match state {
+                    Some(id) => Some(self.depth_stencil(*id)?),
+                    None => None,
+                };
+                command.setDepthStencilState(state);
+            }
+            md::IndirectRenderCommand::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            } => {
+                command.setDepthBias_slopeScale_clamp(*depth_bias, *slope_scale, *clamp);
+            }
+            md::IndirectRenderCommand::SetDepthClipMode(mode) => {
+                command.setDepthClipMode(MTLDepthClipMode(*mode as usize));
+            }
+            md::IndirectRenderCommand::SetCullMode(mode) => {
+                command.setCullMode(MTLCullMode(*mode as usize));
+            }
+            md::IndirectRenderCommand::SetFrontFacingWinding(winding) => {
+                command.setFrontFacingWinding(MTLWinding(*winding as usize));
+            }
+            md::IndirectRenderCommand::SetTriangleFillMode(mode) => {
+                command.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+            }
+            md::IndirectRenderCommand::Reset => command.reset(),
+        }
+        Ok(())
+    }
+
+    fn apply_indirect_compute(
+        &self,
+        command: &ProtocolObject<dyn MTLIndirectComputeCommand>,
+        data: &md::IndirectComputeCommand,
+    ) -> Result<(), file::Error> {
+        match data {
+            md::IndirectComputeCommand::SetComputePipelineState(pipeline) => {
+                let pipeline = pipeline.ok_or_else(|| {
+                    metal("Metal replay indirect compute command binds an uncaptured pipeline")
+                })?;
+                command.setComputePipelineState(self.compute_pipeline(pipeline)?);
+            }
+            md::IndirectComputeCommand::SetKernelBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                let buffer = self.required_indirect_buffer(*resource, "kernel buffer")?;
+                unsafe {
+                    command.setKernelBuffer_offset_atIndex(
+                        buffer,
+                        *offset as usize,
+                        *index as usize,
+                    );
+                }
+            }
+            md::IndirectComputeCommand::SetThreadgroupMemoryLength { length, index } => unsafe {
+                command.setThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
+            },
+            md::IndirectComputeCommand::DispatchThreadgroups {
+                groups,
+                threads_per_threadgroup,
+            } => {
+                command.concurrentDispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: groups[0] as usize,
+                        height: groups[1] as usize,
+                        depth: groups[2] as usize,
+                    },
+                    MTLSize {
+                        width: threads_per_threadgroup[0] as usize,
+                        height: threads_per_threadgroup[1] as usize,
+                        depth: threads_per_threadgroup[2] as usize,
+                    },
+                );
+            }
+            md::IndirectComputeCommand::DispatchThreads {
+                threads,
+                threads_per_threadgroup,
+            } => {
+                command.concurrentDispatchThreads_threadsPerThreadgroup(
+                    MTLSize {
+                        width: threads[0] as usize,
+                        height: threads[1] as usize,
+                        depth: threads[2] as usize,
+                    },
+                    MTLSize {
+                        width: threads_per_threadgroup[0] as usize,
+                        height: threads_per_threadgroup[1] as usize,
+                        depth: threads_per_threadgroup[2] as usize,
+                    },
+                );
+            }
+            md::IndirectComputeCommand::SetBarrier => command.setBarrier(),
+            md::IndirectComputeCommand::ClearBarrier => command.clearBarrier(),
+            md::IndirectComputeCommand::SetImageblockWidthHeight { width, height } => {
+                command.setImageblockWidth_height(*width as usize, *height as usize);
+            }
+            md::IndirectComputeCommand::Reset => command.reset(),
+        }
+        Ok(())
+    }
+
+    fn required_indirect_buffer(
+        &self,
+        resource: Option<ObjectId>,
+        label: &'static str,
+    ) -> Result<&ProtocolObject<dyn MTLBuffer>, file::Error> {
+        let id = resource.ok_or_else(|| {
+            metal(format!(
+                "Metal replay indirect command {label} references a missing buffer"
+            ))
+        })?;
+        self.buffer(id)
     }
 
     fn render_pass_descriptor(
@@ -1039,6 +1536,68 @@ impl Replay {
                     }
                 }
                 (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::ExecuteIndirect { buffer, range },
+                ) => {
+                    let buffer = self.indirect(*buffer)?;
+                    match range {
+                        md::IndirectRange::Range { location, length } => unsafe {
+                            encoder.executeCommandsInBuffer_withRange(
+                                buffer,
+                                NSRange {
+                                    location: *location as usize,
+                                    length: *length as usize,
+                                },
+                            );
+                        },
+                        md::IndirectRange::Buffer {
+                            buffer: range_buffer,
+                            offset,
+                        } => {
+                            let range_buffer = self.buffer(*range_buffer)?;
+                            unsafe {
+                                encoder
+                                    .executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
+                                        buffer,
+                                        range_buffer,
+                                        *offset as usize,
+                                    );
+                            }
+                        }
+                    }
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::ExecuteIndirect { buffer, range },
+                ) => {
+                    let buffer = self.indirect(*buffer)?;
+                    match range {
+                        md::IndirectRange::Range { location, length } => unsafe {
+                            encoder.executeCommandsInBuffer_withRange(
+                                buffer,
+                                NSRange {
+                                    location: *location as usize,
+                                    length: *length as usize,
+                                },
+                            );
+                        },
+                        md::IndirectRange::Buffer {
+                            buffer: range_buffer,
+                            offset,
+                        } => {
+                            let range_buffer = self.buffer(*range_buffer)?;
+                            unsafe {
+                                encoder
+                                    .executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
+                                        buffer,
+                                        range_buffer,
+                                        *offset as usize,
+                                    );
+                            }
+                        }
+                    }
+                }
+                (
                     ReplayEncoder::Compute(encoder),
                     md::Command::SetComputePipelineState(Some(id)),
                 ) => {
@@ -1239,6 +1798,10 @@ impl Replay {
                     .ok_or_else(|| format!("Metal replay has no texture {}", id.raw()))?;
                 read_texture_content(&self.device, &self.queue, texture, desc)
             }
+            md::ResourceKind::IndirectCommandBuffer(_) => Err(format!(
+                "Metal replay does not read indirect command buffer {} content",
+                id.raw()
+            )),
         }
     }
 
@@ -1301,6 +1864,7 @@ pub fn replay(
         .ok_or(file::Error::MissingFrame { frame })?;
     let replay = Replay::create(capture)?;
     replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
     replay.execute(&frame_data.commands)?;
     let mut comparison = Comparison {
         resources: 0,

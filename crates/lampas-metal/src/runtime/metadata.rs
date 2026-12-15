@@ -1,13 +1,15 @@
+use std::collections::BTreeMap;
+
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSBundle, NSString, NSURL};
 use objc2_metal::{
-    MTLBuffer, MTLDepthStencilDescriptor, MTLDevice, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
-    MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineDescriptor, MTLResource,
-    MTLSamplerDescriptor, MTLStencilDescriptor, MTLTexture, MTLVertexDescriptor,
+    MTLBuffer, MTLDepthStencilDescriptor, MTLDevice, MTLIndirectCommandBufferDescriptor,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
+    MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineDescriptor,
+    MTLResource, MTLSamplerDescriptor, MTLStencilDescriptor, MTLTexture, MTLVertexDescriptor,
 };
 
 use super::state::{Capturer, ObjectKind, RetainedObject};
@@ -46,6 +48,12 @@ pub unsafe fn sampler_descriptor<'a>(pointer: *mut AnyObject) -> &'a MTLSamplerD
 
 pub unsafe fn render_pass_descriptor<'a>(pointer: *mut AnyObject) -> &'a MTLRenderPassDescriptor {
     unsafe { &*(pointer as *const MTLRenderPassDescriptor) }
+}
+
+pub unsafe fn indirect_command_buffer_descriptor<'a>(
+    pointer: *mut AnyObject,
+) -> &'a MTLIndirectCommandBufferDescriptor {
+    unsafe { &*(pointer as *const MTLIndirectCommandBufferDescriptor) }
 }
 
 pub unsafe fn nsstring<'a>(pointer: *mut AnyObject) -> &'a NSString {
@@ -121,6 +129,69 @@ pub fn register_buffer(
         resource: md::ResourceDesc {
             name: String::new(),
             kind: md::ResourceKind::Buffer(desc),
+        },
+    });
+    id
+}
+
+pub fn indirect_command_buffer_desc(
+    pointer: *mut AnyObject,
+    max_command_count: u32,
+    options: u64,
+) -> md::IndirectCommandBufferDesc {
+    let descriptor = unsafe { indirect_command_buffer_descriptor(pointer) };
+    md::IndirectCommandBufferDesc {
+        command_types: descriptor.commandTypes().0 as u64,
+        inherit_pipeline_state: descriptor.inheritPipelineState(),
+        inherit_buffers: descriptor.inheritBuffers(),
+        inherit_depth_stencil_state: descriptor.inheritDepthStencilState(),
+        inherit_depth_bias: descriptor.inheritDepthBias(),
+        inherit_depth_clip_mode: descriptor.inheritDepthClipMode(),
+        inherit_cull_mode: descriptor.inheritCullMode(),
+        inherit_front_facing_winding: descriptor.inheritFrontFacingWinding(),
+        inherit_triangle_fill_mode: descriptor.inheritTriangleFillMode(),
+        max_command_count,
+        max_vertex_buffer_bind_count: descriptor.maxVertexBufferBindCount() as u32,
+        max_fragment_buffer_bind_count: descriptor.maxFragmentBufferBindCount() as u32,
+        max_kernel_buffer_bind_count: descriptor.maxKernelBufferBindCount() as u32,
+        max_kernel_threadgroup_memory_bind_count: descriptor.maxKernelThreadgroupMemoryBindCount()
+            as u32,
+        max_object_buffer_bind_count: descriptor.maxObjectBufferBindCount() as u32,
+        max_mesh_buffer_bind_count: descriptor.maxMeshBufferBindCount() as u32,
+        max_object_threadgroup_memory_bind_count: descriptor.maxObjectThreadgroupMemoryBindCount()
+            as u32,
+        support_ray_tracing: descriptor.supportRayTracing(),
+        support_dynamic_attribute_stride: descriptor.supportDynamicAttributeStride(),
+        support_color_attachment_mapping: descriptor.supportColorAttachmentMapping(),
+        options,
+    }
+}
+
+pub fn register_indirect_command_buffer(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::IndirectCommandBufferDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::IndirectCommandBuffer) {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer
+        .objects
+        .insert(raw, (id, ObjectKind::IndirectCommandBuffer));
+    capturer
+        .object_kinds
+        .insert(id, ObjectKind::IndirectCommandBuffer);
+    retain(capturer, pointer);
+    capturer.indirect_commands.insert(id, BTreeMap::new());
+    let created = capturer.frames_presented.saturating_add(1);
+    capturer.record(md::Record::Resource {
+        id,
+        created,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind: md::ResourceKind::IndirectCommandBuffer(desc),
         },
     });
     id

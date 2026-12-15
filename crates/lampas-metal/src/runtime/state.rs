@@ -29,12 +29,20 @@ impl Drop for RetainedObject {
 pub enum ObjectKind {
     Buffer,
     Texture,
+    IndirectCommandBuffer,
     Library,
     Function,
     RenderPipeline,
     ComputePipeline,
     DepthStencilState,
     Sampler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectTarget {
+    pub buffer: ObjectId,
+    pub slot: u32,
+    pub compute: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -48,6 +56,7 @@ pub struct Pending {
 pub struct FrameCapture {
     pub frame: u32,
     pub commands: Vec<md::Command>,
+    pub indirect_commands: BTreeMap<ObjectId, Vec<Vec<md::IndirectCommand>>>,
     pub present_texture: Option<ObjectId>,
     pub resources: Vec<(ObjectId, md::ResourceKind, usize)>,
     pub resource_ids: BTreeSet<ObjectId>,
@@ -64,6 +73,8 @@ pub struct Capturer {
     pub object_kinds: BTreeMap<ObjectId, ObjectKind>,
     pub resource_ptrs: BTreeMap<ObjectId, usize>,
     pub resource_kinds: BTreeMap<ObjectId, md::ResourceKind>,
+    pub indirect_commands: BTreeMap<ObjectId, BTreeMap<u32, Vec<md::IndirectCommand>>>,
+    pub indirect_targets: BTreeMap<usize, IndirectTarget>,
     pub pending: BTreeMap<usize, Pending>,
     pub frame_capture: Option<FrameCapture>,
     pub encoder_owner: BTreeMap<usize, usize>,
@@ -141,6 +152,8 @@ impl Capturer {
             object_kinds: BTreeMap::new(),
             resource_ptrs: BTreeMap::new(),
             resource_kinds: BTreeMap::new(),
+            indirect_commands: BTreeMap::new(),
+            indirect_targets: BTreeMap::new(),
             pending: BTreeMap::new(),
             frame_capture: None,
             encoder_owner: BTreeMap::new(),

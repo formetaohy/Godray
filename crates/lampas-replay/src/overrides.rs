@@ -86,21 +86,29 @@ pub(crate) fn apply_scene(
             .objects
             .get(id)
             .ok_or(Error::MissingObject(id.raw()))?;
-        if !matches!(entry.object, Object::Shader(_)) {
-            return Err(Error::InvalidOverride(format!(
-                "object {} is not a shader module",
-                id.raw()
-            )));
-        }
         let context = federation.object_realm(capture, id)?;
-        if let Some(handle) = scene.shaders.remove(&id) {
-            unsafe { context.device.destroy_shader_module(handle, None) };
+        match &entry.object {
+            Object::Shader(_) => {
+                if let Some(handle) = scene.shaders.remove(&id) {
+                    unsafe { context.device.destroy_shader_module(handle, None) };
+                }
+                let info = vk::ShaderModuleCreateInfo::default().code(words);
+                let handle = check("vkCreateShaderModule", unsafe {
+                    context.device.create_shader_module(&info, None)
+                })?;
+                scene.shaders.insert(id, handle);
+            }
+            Object::ShaderObject(shader) => {
+                let replacement = shader_object_replacement(id, shader, words)?;
+                scene.replace_shader_object(context, id, &replacement)?;
+            }
+            _ => {
+                return Err(Error::InvalidOverride(format!(
+                    "object {} is not a shader module or shader object",
+                    id.raw()
+                )));
+            }
         }
-        let info = vk::ShaderModuleCreateInfo::default().code(words);
-        let handle = check("vkCreateShaderModule", unsafe {
-            context.device.create_shader_module(&info, None)
-        })?;
-        scene.shaders.insert(id, handle);
     }
     for (id, bytes) in overrides.contents() {
         let entry = capture
@@ -114,6 +122,23 @@ pub(crate) fn apply_scene(
         scene.start_contents.insert(id, snapshot);
     }
     Ok(())
+}
+
+fn shader_object_replacement(
+    id: ObjectId,
+    shader: &lampas_model::vulkan::ShaderObject,
+    words: &[u32],
+) -> Result<lampas_model::vulkan::ShaderObject, Error> {
+    if shader.code_type != 0 {
+        return Err(Error::InvalidOverride(format!(
+            "shader object {} uses code type {}, which is not SPIR-V and cannot be replaced with SPIR-V",
+            id.raw(),
+            shader.code_type
+        )));
+    }
+    let mut replacement = shader.clone();
+    replacement.code = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    Ok(replacement)
 }
 
 fn override_content(
@@ -252,6 +277,40 @@ mod tests {
             overrides.summary(),
             vec!["shader 5 words=5", "content 7 bytes=4"]
         );
+    }
+
+    #[test]
+    fn shader_object_replacement_requires_spirv_and_replaces_code_bytes() {
+        let id = ObjectId::from_raw(10);
+        let mut shader = lampas_model::vulkan::ShaderObject {
+            flags: 0,
+            stage: 0x10,
+            next_stage: 0,
+            code_type: 0,
+            code: vec![],
+            entry_point: "main".to_owned(),
+            set_layouts: Vec::new(),
+            push_constants: Vec::new(),
+            specialization: lampas_model::vulkan::Specialization {
+                constants: Vec::new(),
+                data: Vec::new(),
+            },
+            required_subgroup_size: None,
+            mappings: Vec::new(),
+        };
+        let words = vec![0x0723_0203, 0x0001_0000, 0, 4, 0];
+        let replacement = shader_object_replacement(id, &shader, &words).unwrap();
+        assert_eq!(
+            replacement.code,
+            words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<u8>>()
+        );
+        assert_eq!(replacement.entry_point, "main");
+        shader.code_type = 1;
+        let error = shader_object_replacement(id, &shader, &words).unwrap_err();
+        assert!(error.to_string().contains("not SPIR-V"));
     }
 
     #[test]

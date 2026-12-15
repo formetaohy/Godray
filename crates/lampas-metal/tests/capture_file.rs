@@ -343,6 +343,325 @@ fn metal_capture_layout_covers_compressed_block_formats() {
 }
 
 #[test]
+fn metal_capture_layout_orders_multisample_slices() {
+    let mut desc = texture_desc();
+    desc.texture_type = layout::TEXTURE_TYPE_2D_MULTISAMPLE;
+    desc.sample_count = 4;
+    desc.mipmap_level_count = 1;
+    let slices = layout::texture_layout(&desc).unwrap();
+    assert_eq!(slices.len(), 4);
+    for (index, slice) in slices.iter().enumerate() {
+        assert_eq!(slice.sample, index as u32);
+        assert_eq!(slice.mip, 0);
+        assert_eq!(slice.layer, 0);
+        assert_eq!(slice.offset, index as u64 * 16);
+        assert_eq!(slice.len, 16);
+    }
+    assert_eq!(
+        layout::content_size(&md::ResourceDesc {
+            name: "msaa".to_owned(),
+            kind: md::ResourceKind::Texture(desc),
+        })
+        .unwrap(),
+        64
+    );
+    let mut array = desc;
+    array.texture_type = layout::TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY;
+    array.array_length = 2;
+    let slices = layout::texture_layout(&array).unwrap();
+    assert_eq!(slices.len(), 8);
+    assert_eq!(
+        slices
+            .iter()
+            .map(|slice| (slice.layer, slice.sample, slice.offset))
+            .collect::<Vec<_>>(),
+        (0..2u32)
+            .flat_map(|layer| {
+                (0..4u32).map(move |sample| (layer, sample, u64::from(layer * 4 + sample) * 16))
+            })
+            .collect::<Vec<_>>()
+    );
+    let mut wrong_type = desc;
+    wrong_type.texture_type = layout::TEXTURE_TYPE_2D;
+    assert!(layout::texture_layout(&wrong_type).is_err());
+    let mut wrong_samples = desc;
+    wrong_samples.sample_count = 1;
+    assert!(layout::texture_layout(&wrong_samples).is_err());
+    let mut mips = desc;
+    mips.mipmap_level_count = 2;
+    assert!(layout::texture_layout(&mips).is_err());
+    let mut compressed = desc;
+    compressed.pixel_format = 130;
+    assert!(layout::texture_layout(&compressed).is_err());
+}
+
+fn indirect_capture_records() -> Vec<md::Record> {
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let icb = md::IndirectCommandBufferDesc {
+        command_types: 1,
+        inherit_pipeline_state: false,
+        inherit_buffers: false,
+        inherit_depth_stencil_state: false,
+        inherit_depth_bias: false,
+        inherit_depth_clip_mode: false,
+        inherit_cull_mode: false,
+        inherit_front_facing_winding: false,
+        inherit_triangle_fill_mode: false,
+        max_command_count: 3,
+        max_vertex_buffer_bind_count: 1,
+        max_fragment_buffer_bind_count: 0,
+        max_kernel_buffer_bind_count: 0,
+        max_kernel_threadgroup_memory_bind_count: 0,
+        max_object_buffer_bind_count: 0,
+        max_mesh_buffer_bind_count: 0,
+        max_object_threadgroup_memory_bind_count: 0,
+        support_ray_tracing: false,
+        support_dynamic_attribute_stride: false,
+        support_color_attachment_mapping: false,
+        options: 0,
+    };
+    let size = layout::content_size(&md::ResourceDesc {
+        name: "image".to_owned(),
+        kind: md::ResourceKind::Texture(texture),
+    })
+    .unwrap() as usize;
+    vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "vertex".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "icb".to_owned(),
+                kind: md::ResourceKind::IndirectCommandBuffer(icb),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Resource {
+            id: id(4),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "range".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 8,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Library {
+            id: id(5),
+            library: md::Library {
+                source: true,
+                data: b"vertex float4 v(uint id [[vertex_id]]) { return float4(1); }".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(6),
+            function: md::Function {
+                library: id(5),
+                name: "v".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(7),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(6),
+                fragment_function: None,
+                vertex_descriptor: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(3),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0; 4],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 2,
+                    render_target_height: 2,
+                }),
+                md::Command::ExecuteIndirect {
+                    buffer: id(2),
+                    range: md::IndirectRange::Range {
+                        location: 0,
+                        length: 1,
+                    },
+                },
+                md::Command::ExecuteIndirect {
+                    buffer: id(2),
+                    range: md::IndirectRange::Buffer {
+                        buffer: id(4),
+                        offset: 0,
+                    },
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::IndirectCommands {
+            frame: 1,
+            buffer: id(2),
+            slots: vec![vec![
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                    Some(id(7)),
+                )),
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetVertexBuffer {
+                    index: 0,
+                    resource: Some(id(1)),
+                    offset: 0,
+                }),
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPrimitives(
+                    md::DrawArguments {
+                        primitive_type: 3,
+                        vertex_start: 0,
+                        vertex_count: 3,
+                        instance_count: 1,
+                        base_instance: 0,
+                    },
+                )),
+            ]],
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(3),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(3),
+            data: (0..size).map(|value| value as u8).collect(),
+        },
+    ]
+}
+
+#[test]
+fn metal_capture_validates_indirect_command_buffers() {
+    let dir = TempDir::new("indirect");
+    let path = dir.path().join("capture.lcap");
+    file::write(&path, &indirect_capture_records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let frame = &capture.frames[&1];
+    assert_eq!(frame.commands.len(), 4);
+    assert_eq!(frame.indirect_commands[&id(2)].len(), 1);
+    assert_eq!(frame.indirect_commands[&id(2)][0].len(), 3);
+    let summary = file::summary(&capture);
+    assert!(summary.contains("resources 4"));
+
+    let mut mixed = indirect_capture_records();
+    for record in &mut mixed {
+        if let md::Record::IndirectCommands { slots, .. } = record {
+            slots[0].push(md::IndirectCommand::Compute(
+                md::IndirectComputeCommand::SetBarrier,
+            ));
+            break;
+        }
+    }
+    let path = dir.path().join("mixed.lcap");
+    file::write(&path, &mixed).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("mixes render and compute"));
+
+    let mut overflow = indirect_capture_records();
+    for record in &mut overflow {
+        if let md::Record::Commands { commands, .. } = record
+            && let Some(md::Command::ExecuteIndirect { range, .. }) = commands
+                .iter_mut()
+                .find(|command| matches!(command, md::Command::ExecuteIndirect { .. }))
+        {
+            *range = md::IndirectRange::Range {
+                location: 2,
+                length: 4,
+            };
+        }
+    }
+    let path = dir.path().join("overflow.lcap");
+    file::write(&path, &overflow).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("exceeds"));
+
+    let mut outside = indirect_capture_records();
+    outside.push(md::Record::Content {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: id(2),
+        data: Vec::new(),
+    });
+    let path = dir.path().join("icb-content.lcap");
+    file::write(&path, &outside).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("indirect command buffer"));
+}
+
+#[test]
 fn metal_capture_rejects_corrupt_records() {
     let dir = TempDir::new("corrupt");
     let path = dir.path().join("bad-content.lcap");

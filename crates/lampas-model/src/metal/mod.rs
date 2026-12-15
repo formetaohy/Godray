@@ -7,18 +7,24 @@ use crate::error::{Error, Result};
 use crate::stage::ContentStage;
 
 pub mod command;
+pub mod indirect;
 pub mod pipeline;
 pub mod resource;
 
 pub use command::{
-    Command, DrawArguments, DrawIndexedArguments, RenderPassAttachment, RenderPassDesc,
-    ScissorRect, Viewport,
+    Command, DrawArguments, DrawIndexedArguments, IndirectRange, RenderPassAttachment,
+    RenderPassDesc, ScissorRect, Viewport,
 };
+pub use indirect::{IndirectCommand, IndirectComputeCommand, IndirectRenderCommand};
 pub use pipeline::{
     ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, RenderPipelineDesc, SamplerDesc,
     StencilDesc, VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc,
 };
-pub use resource::{BufferDesc, Function, Library, ResourceDesc, ResourceKind, TextureDesc};
+pub use resource::{
+    BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
+    INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, Library, ResourceDesc,
+    ResourceKind, TextureDesc,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureInfo {
@@ -106,6 +112,11 @@ pub enum Record {
         frame: u32,
         commands: Vec<Command>,
     },
+    IndirectCommands {
+        frame: u32,
+        buffer: ObjectId,
+        slots: Vec<Vec<IndirectCommand>>,
+    },
     Present {
         frame: u32,
         texture: ObjectId,
@@ -136,6 +147,7 @@ impl Record {
             Self::FrameBegin(_) => ids::METAL_FRAME_BEGIN,
             Self::FrameEnd(_) => ids::METAL_FRAME_END,
             Self::Commands { .. } => ids::METAL_COMMANDS,
+            Self::IndirectCommands { .. } => ids::METAL_INDIRECT_COMMANDS,
             Self::Present { .. } => ids::METAL_PRESENT,
             Self::Content { .. } => ids::METAL_CONTENT,
             Self::Blocker(_) => ids::METAL_BLOCKER,
@@ -145,7 +157,9 @@ impl Record {
 
     pub fn category(&self) -> lampas_format::Category {
         match self {
-            Self::Commands { .. } => lampas_format::Category::Command,
+            Self::Commands { .. } | Self::IndirectCommands { .. } => {
+                lampas_format::Category::Command
+            }
             Self::Content { .. } => lampas_format::Category::Texture,
             _ => lampas_format::Category::Metadata,
         }
@@ -193,6 +207,15 @@ impl Record {
             Self::Commands { frame, commands } => {
                 writer.u32(*frame);
                 command::encode_commands(&mut writer, commands)?;
+            }
+            Self::IndirectCommands {
+                frame,
+                buffer,
+                slots,
+            } => {
+                writer.u32(*frame);
+                writer.u32(buffer.raw());
+                indirect::encode_slots(&mut writer, slots)?;
             }
             Self::Present { frame, texture } => {
                 writer.u32(*frame);
@@ -265,6 +288,15 @@ impl Record {
             let frame = reader.u32()?;
             let commands = command::decode_commands(&mut reader)?;
             Self::Commands { frame, commands }
+        } else if id == ids::METAL_INDIRECT_COMMANDS {
+            let frame = reader.u32()?;
+            let buffer = ObjectId::from_raw(reader.u32()?);
+            let slots = indirect::decode_slots(&mut reader)?;
+            Self::IndirectCommands {
+                frame,
+                buffer,
+                slots,
+            }
         } else if id == ids::METAL_PRESENT {
             Self::Present {
                 frame: reader.u32()?,

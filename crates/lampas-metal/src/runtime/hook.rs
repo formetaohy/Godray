@@ -7,13 +7,16 @@ use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, ProtocolObject, Sel};
 use objc2::sel;
-use objc2_foundation::NSURL;
-use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLScissorRect, MTLViewport};
+use objc2_foundation::{NSRange, NSURL};
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLRegion, MTLScissorRect, MTLStorageMode,
+    MTLTextureDescriptor, MTLViewport,
+};
 use objc2_quartz_core::CAMetalDrawable;
 
 use super::metadata;
 use super::snapshot;
-use super::state::{self, Capturer, ObjectKind, Pending};
+use super::state::{self, Capturer, IndirectTarget, ObjectKind, Pending};
 
 struct Originals {
     by_class: BTreeMap<(usize, &'static str), usize>,
@@ -128,6 +131,12 @@ fn install_device(device: *mut AnyObject) {
         "newTextureWithDescriptor:",
         sel!(newTextureWithDescriptor:),
         replacement_new_texture as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
+        sel!(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:),
+        replacement_new_indirect_command_buffer as *const () as usize,
     );
     let _ = install(
         device,
@@ -407,6 +416,18 @@ fn install_render_encoder(encoder: *mut AnyObject) {
     );
     let _ = install(
         encoder,
+        "executeCommandsInBuffer:withRange:",
+        sel!(executeCommandsInBuffer:withRange:),
+        replacement_execute_indirect_range as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
+        sel!(executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:),
+        replacement_execute_indirect_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
         "endEncoding",
         sel!(endEncoding),
         replacement_end_encoding as *const () as usize,
@@ -464,6 +485,18 @@ fn install_compute_encoder(encoder: *mut AnyObject) {
     );
     let _ = install(
         encoder,
+        "executeCommandsInBuffer:withRange:",
+        sel!(executeCommandsInBuffer:withRange:),
+        replacement_execute_indirect_range as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
+        sel!(executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:),
+        replacement_execute_indirect_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
         "endEncoding",
         sel!(endEncoding),
         replacement_end_encoding as *const () as usize,
@@ -488,6 +521,210 @@ fn install_blit_encoder(encoder: *mut AnyObject) {
         "endEncoding",
         sel!(endEncoding),
         replacement_end_encoding as *const () as usize,
+    );
+}
+
+fn install_indirect_command_buffer(buffer: *mut AnyObject) {
+    let _ = install(
+        buffer,
+        "indirectRenderCommandAtIndex:",
+        sel!(indirectRenderCommandAtIndex:),
+        replacement_indirect_render_at_index as *const () as usize,
+    );
+    let _ = install(
+        buffer,
+        "indirectComputeCommandAtIndex:",
+        sel!(indirectComputeCommandAtIndex:),
+        replacement_indirect_compute_at_index as *const () as usize,
+    );
+    let _ = install(
+        buffer,
+        "resetWithRange:",
+        sel!(resetWithRange:),
+        replacement_indirect_reset_range as *const () as usize,
+    );
+}
+
+fn install_indirect_render_command(command: *mut AnyObject) {
+    macro_rules! hook_sel {
+        ($sel:expr, $selector:literal, $replacement:ident) => {
+            let _ = install(command, $selector, $sel, $replacement as *const () as usize);
+        };
+    }
+    hook_sel!(
+        sel!(setRenderPipelineState:),
+        "setRenderPipelineState:",
+        replacement_indirect_set_render_pipeline
+    );
+    hook_sel!(
+        sel!(setVertexBuffer:offset:atIndex:),
+        "setVertexBuffer:offset:atIndex:",
+        replacement_indirect_set_vertex_buffer
+    );
+    hook_sel!(
+        sel!(setFragmentBuffer:offset:atIndex:),
+        "setFragmentBuffer:offset:atIndex:",
+        replacement_indirect_set_fragment_buffer
+    );
+    hook_sel!(
+        sel!(setObjectBuffer:offset:atIndex:),
+        "setObjectBuffer:offset:atIndex:",
+        replacement_indirect_set_object_buffer
+    );
+    hook_sel!(
+        sel!(setMeshBuffer:offset:atIndex:),
+        "setMeshBuffer:offset:atIndex:",
+        replacement_indirect_set_mesh_buffer
+    );
+    hook_sel!(
+        sel!(setObjectThreadgroupMemoryLength:atIndex:),
+        "setObjectThreadgroupMemoryLength:atIndex:",
+        replacement_indirect_set_object_threadgroup_memory
+    );
+    hook_sel!(
+        sel!(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:),
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+        replacement_indirect_draw_primitives
+    );
+    hook_sel!(
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:),
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+        replacement_indirect_draw_indexed
+    );
+    hook_sel!(
+        sel!(setBarrier),
+        "setBarrier",
+        replacement_indirect_set_barrier
+    );
+    hook_sel!(
+        sel!(clearBarrier),
+        "clearBarrier",
+        replacement_indirect_clear_barrier
+    );
+    hook_sel!(
+        sel!(setDepthStencilState:),
+        "setDepthStencilState:",
+        replacement_indirect_set_depth_stencil
+    );
+    hook_sel!(
+        sel!(setDepthBias:slopeScale:clamp:),
+        "setDepthBias:slopeScale:clamp:",
+        replacement_indirect_set_depth_bias
+    );
+    hook_sel!(
+        sel!(setDepthClipMode:),
+        "setDepthClipMode:",
+        replacement_indirect_set_depth_clip_mode
+    );
+    hook_sel!(
+        sel!(setCullMode:),
+        "setCullMode:",
+        replacement_indirect_set_cull_mode
+    );
+    hook_sel!(
+        sel!(setFrontFacingWinding:),
+        "setFrontFacingWinding:",
+        replacement_indirect_set_front_facing
+    );
+    hook_sel!(
+        sel!(setTriangleFillMode:),
+        "setTriangleFillMode:",
+        replacement_indirect_set_fill_mode
+    );
+    hook_sel!(sel!(reset), "reset", replacement_indirect_reset_command);
+    hook_sel!(
+        sel!(setVertexBuffer:offset:attributeStride:atIndex:),
+        "setVertexBuffer:offset:attributeStride:atIndex:",
+        replacement_indirect_unsupported_attribute_stride
+    );
+    hook_sel!(
+        sel!(drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:),
+        "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:",
+        replacement_indirect_unsupported_patches
+    );
+    hook_sel!(
+        sel!(drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:),
+        "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:",
+        replacement_indirect_unsupported_indexed_patches
+    );
+    hook_sel!(
+        sel!(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        replacement_indirect_unsupported_mesh_groups
+    );
+    hook_sel!(
+        sel!(drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        replacement_indirect_unsupported_mesh_threads
+    );
+}
+
+fn install_indirect_compute_command(command: *mut AnyObject) {
+    let _ = install(
+        command,
+        "setComputePipelineState:",
+        sel!(setComputePipelineState:),
+        replacement_indirect_set_compute_pipeline as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "setKernelBuffer:offset:atIndex:",
+        sel!(setKernelBuffer:offset:atIndex:),
+        replacement_indirect_set_kernel_buffer as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "concurrentDispatchThreadgroups:threadsPerThreadgroup:",
+        sel!(concurrentDispatchThreadgroups:threadsPerThreadgroup:),
+        replacement_indirect_dispatch_threadgroups as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "concurrentDispatchThreads:threadsPerThreadgroup:",
+        sel!(concurrentDispatchThreads:threadsPerThreadgroup:),
+        replacement_indirect_dispatch_threads as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "setBarrier",
+        sel!(setBarrier),
+        replacement_indirect_set_barrier as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "clearBarrier",
+        sel!(clearBarrier),
+        replacement_indirect_clear_barrier as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "setImageblockWidth:height:",
+        sel!(setImageblockWidth:height:),
+        replacement_indirect_set_imageblock as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "reset",
+        sel!(reset),
+        replacement_indirect_reset_command as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "setThreadgroupMemoryLength:atIndex:",
+        sel!(setThreadgroupMemoryLength:atIndex:),
+        replacement_indirect_set_threadgroup_memory as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "setKernelBuffer:offset:attributeStride:atIndex:",
+        sel!(setKernelBuffer:offset:attributeStride:atIndex:),
+        replacement_indirect_compute_unsupported_attribute_stride as *const () as usize,
+    );
+    let _ = install(
+        command,
+        "setStageInRegion:",
+        sel!(setStageInRegion:),
+        replacement_indirect_unsupported_stage_region as *const () as usize,
     );
 }
 
@@ -610,7 +847,60 @@ fn collect_resource_ids(command: &md::Command, out: &mut BTreeSet<lampas_core::O
         } => {
             out.insert(*indirect_buffer);
         }
+        md::Command::ExecuteIndirect { buffer, range } => {
+            out.insert(*buffer);
+            if let md::IndirectRange::Buffer {
+                buffer: range_buffer,
+                ..
+            } = range
+            {
+                out.insert(*range_buffer);
+            }
+        }
         _ => {}
+    }
+}
+
+fn collect_indirect_resources(
+    command: &md::IndirectCommand,
+    out: &mut BTreeSet<lampas_core::ObjectId>,
+) {
+    match command {
+        md::IndirectCommand::Render(command) => match command {
+            md::IndirectRenderCommand::SetVertexBuffer {
+                resource: Some(resource),
+                ..
+            }
+            | md::IndirectRenderCommand::SetFragmentBuffer {
+                resource: Some(resource),
+                ..
+            }
+            | md::IndirectRenderCommand::SetObjectBuffer {
+                resource: Some(resource),
+                ..
+            }
+            | md::IndirectRenderCommand::SetMeshBuffer {
+                resource: Some(resource),
+                ..
+            } => {
+                out.insert(*resource);
+            }
+            md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
+                if let Some(buffer) = draw.index_buffer {
+                    out.insert(buffer);
+                }
+            }
+            _ => {}
+        },
+        md::IndirectCommand::Compute(command) => {
+            if let md::IndirectComputeCommand::SetKernelBuffer {
+                resource: Some(resource),
+                ..
+            } = command
+            {
+                out.insert(*resource);
+            }
+        }
     }
 }
 
@@ -762,11 +1052,81 @@ unsafe extern "C-unwind" fn replacement_new_texture(
         this,
         unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
     );
+    let mut restore_storage = None;
+    if !descriptor.is_null() && state::state().is_some() {
+        let descriptor = unsafe { &*(descriptor as *const MTLTextureDescriptor) };
+        if descriptor.sampleCount() > 1 {
+            restore_storage = Some(descriptor.storageMode());
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+        }
+    }
     let result = unsafe { call(this, sel, descriptor) };
+    if let Some(storage) = restore_storage
+        && !descriptor.is_null()
+    {
+        let descriptor = unsafe { &*(descriptor as *const MTLTextureDescriptor) };
+        descriptor.setStorageMode(storage);
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             metadata::register_texture(capturer, result);
         });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_indirect_command_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    max_command_count: usize,
+    options: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, max_command_count, options) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let count = u32::try_from(max_command_count).unwrap_or(u32::MAX);
+            let desc = if descriptor.is_null() {
+                md::IndirectCommandBufferDesc {
+                    command_types: 0,
+                    inherit_pipeline_state: false,
+                    inherit_buffers: false,
+                    inherit_depth_stencil_state: false,
+                    inherit_depth_bias: false,
+                    inherit_depth_clip_mode: false,
+                    inherit_cull_mode: false,
+                    inherit_front_facing_winding: false,
+                    inherit_triangle_fill_mode: false,
+                    max_command_count: count,
+                    max_vertex_buffer_bind_count: 0,
+                    max_fragment_buffer_bind_count: 0,
+                    max_kernel_buffer_bind_count: 0,
+                    max_kernel_threadgroup_memory_bind_count: 0,
+                    max_object_buffer_bind_count: 0,
+                    max_mesh_buffer_bind_count: 0,
+                    max_object_threadgroup_memory_bind_count: 0,
+                    support_ray_tracing: false,
+                    support_dynamic_attribute_stride: false,
+                    support_color_attachment_mapping: false,
+                    options: options as u64,
+                }
+            } else {
+                metadata::indirect_command_buffer_desc(descriptor, count, options as u64)
+            };
+            metadata::register_indirect_command_buffer(capturer, result, desc);
+        });
+        install_indirect_command_buffer(result);
     }
     result
 }
@@ -1261,6 +1621,7 @@ struct CommitPlan {
     queue: usize,
     device: usize,
     commands: Vec<md::Command>,
+    indirect_commands: Vec<(lampas_core::ObjectId, Vec<Vec<md::IndirectCommand>>)>,
     present_texture: Option<lampas_core::ObjectId>,
     new_resources: Vec<(lampas_core::ObjectId, md::ResourceKind, usize)>,
 }
@@ -1287,6 +1648,37 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         for command in &pending.commands {
             collect_resource_ids(command, &mut ids);
         }
+        let mut indirect_commands = Vec::new();
+        for command in &pending.commands {
+            let md::Command::ExecuteIndirect { buffer, .. } = command else {
+                continue;
+            };
+            if indirect_commands.iter().any(
+                |(id, _): &(lampas_core::ObjectId, Vec<Vec<md::IndirectCommand>>)| id == buffer,
+            ) {
+                continue;
+            }
+            let slots = capturer
+                .indirect_commands
+                .get(buffer)
+                .map(|commands| {
+                    let max_slot = commands.keys().next_back().copied();
+                    let mut slots = max_slot
+                        .map(|max| vec![Vec::new(); max as usize + 1])
+                        .unwrap_or_default();
+                    for (slot, commands) in commands {
+                        for command in commands {
+                            collect_indirect_resources(command, &mut ids);
+                        }
+                        if let Some(entry) = slots.get_mut(*slot as usize) {
+                            *entry = commands.clone();
+                        }
+                    }
+                    slots
+                })
+                .unwrap_or_default();
+            indirect_commands.push((*buffer, slots));
+        }
         if let Some(present) = pending.present_texture {
             ids.insert(present);
         }
@@ -1311,6 +1703,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             queue: pending.queue,
             device: capturer.device_ptr,
             commands: pending.commands,
+            indirect_commands,
             present_texture: pending.present_texture,
             new_resources,
         });
@@ -1354,6 +1747,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         }
         let snapshot = start_snapshot.take();
         let commands = plan_ref.commands.clone();
+        let indirect_commands = plan_ref.indirect_commands.clone();
         let new_resources = plan_ref.new_resources.clone();
         let present_texture = plan_ref.present_texture;
         let frame = plan_ref.frame;
@@ -1374,6 +1768,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                 ));
                 return;
             }
+            let mut changed = Vec::new();
             let active = capturer
                 .frame_capture
                 .get_or_insert_with(|| state::FrameCapture {
@@ -1388,6 +1783,22 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             }
             if present_texture.is_some() {
                 active.present_texture = present_texture;
+            }
+            for (buffer, slots) in indirect_commands {
+                if active
+                    .indirect_commands
+                    .get(&buffer)
+                    .is_some_and(|existing| *existing != slots)
+                {
+                    changed.push(buffer);
+                }
+                active.indirect_commands.insert(buffer, slots);
+            }
+            for buffer in changed {
+                capturer.note_blocker(format!(
+                    "Metal indirect command buffer {} changed between command buffers of frame {frame}; replay uses the last encoded contents",
+                    buffer.raw()
+                ));
             }
         });
         if plan_ref.present_texture.is_some() {
@@ -1425,6 +1836,13 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             frame,
                             commands: active.commands,
                         });
+                        for (buffer, slots) in active.indirect_commands {
+                            capturer.record(md::Record::IndirectCommands {
+                                frame,
+                                buffer,
+                                slots,
+                            });
+                        }
                         capturer.record(md::Record::Present {
                             frame,
                             texture: present,
@@ -2491,6 +2909,1002 @@ unsafe extern "C-unwind" fn replacement_fill_buffer(
                     location: range.location as u64,
                     length: range.length as u64,
                     value,
+                },
+            );
+        }
+    });
+}
+
+fn push_indirect_command(
+    capturer: &mut Capturer,
+    this: *mut AnyObject,
+    command: md::IndirectCommand,
+) {
+    let Some(target) = capturer.indirect_targets.get(&(this as usize)).copied() else {
+        capturer.note_blocker(
+            "Metal indirect command was encoded on an indirect command buffer that capture did not create",
+        );
+        return;
+    };
+    capturer
+        .indirect_commands
+        .entry(target.buffer)
+        .or_default()
+        .entry(target.slot)
+        .or_default()
+        .push(command);
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_render_at_index(
+    this: *mut AnyObject,
+    sel: Sel,
+    index: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "indirectRenderCommandAtIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, index) };
+    if !result.is_null() {
+        install_indirect_render_command(result);
+        state::observe(|capturer| {
+            if let Some(buffer) = capturer.lookup(this as usize, ObjectKind::IndirectCommandBuffer)
+            {
+                capturer.indirect_targets.insert(
+                    result as usize,
+                    IndirectTarget {
+                        buffer,
+                        slot: index as u32,
+                        compute: false,
+                    },
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_compute_at_index(
+    this: *mut AnyObject,
+    sel: Sel,
+    index: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "indirectComputeCommandAtIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, index) };
+    if !result.is_null() {
+        install_indirect_compute_command(result);
+        state::observe(|capturer| {
+            if let Some(buffer) = capturer.lookup(this as usize, ObjectKind::IndirectCommandBuffer)
+            {
+                capturer.indirect_targets.insert(
+                    result as usize,
+                    IndirectTarget {
+                        buffer,
+                        slot: index as u32,
+                        compute: true,
+                    },
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_reset_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    range: NSRange,
+) {
+    let call = original!(
+        "resetWithRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRange)
+    );
+    unsafe { call(this, sel, range) };
+    state::observe(|capturer| {
+        if let Some(buffer) = capturer.lookup(this as usize, ObjectKind::IndirectCommandBuffer)
+            && let Some(slots) = capturer.indirect_commands.get_mut(&buffer)
+        {
+            let start = range.location;
+            let end = start.saturating_add(range.length);
+            slots.retain(|slot, _| {
+                let slot = *slot as usize;
+                slot < start || slot >= end
+            });
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_reset_command(this: *mut AnyObject, sel: Sel) {
+    let call = original!(
+        "reset",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        if let Some(target) = capturer.indirect_targets.get(&(this as usize)).copied()
+            && let Some(slots) = capturer.indirect_commands.get_mut(&target.buffer)
+        {
+            slots.remove(&target.slot);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = original!(
+        "setRenderPipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    state::observe(|capturer| {
+        let pipeline = resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::RenderPipeline,
+            "indirect render pipeline state",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                pipeline,
+            )),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_compute_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = original!(
+        "setComputePipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    state::observe(|capturer| {
+        let pipeline = resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::ComputePipeline,
+            "indirect compute pipeline state",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetComputePipelineState(
+                pipeline,
+            )),
+        );
+    });
+}
+
+macro_rules! indirect_buffer_replacement {
+    ($function:ident, $selector:literal, $label:literal, $variant:ident) => {
+        unsafe extern "C-unwind" fn $function(
+            this: *mut AnyObject,
+            sel: Sel,
+            buffer: *mut AnyObject,
+            offset: usize,
+            index: usize,
+        ) {
+            let call = original!(
+                $selector,
+                this,
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+            );
+            unsafe { call(this, sel, buffer, offset, index) };
+            state::observe(|capturer| {
+                let resource = resource_option(capturer, buffer, ObjectKind::Buffer, $label);
+                push_indirect_command(
+                    capturer,
+                    this,
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::$variant {
+                        index: index as u32,
+                        resource,
+                        offset: offset as u64,
+                    }),
+                );
+            });
+        }
+    };
+}
+
+indirect_buffer_replacement!(
+    replacement_indirect_set_vertex_buffer,
+    "setVertexBuffer:offset:atIndex:",
+    "indirect vertex buffer",
+    SetVertexBuffer
+);
+indirect_buffer_replacement!(
+    replacement_indirect_set_fragment_buffer,
+    "setFragmentBuffer:offset:atIndex:",
+    "indirect fragment buffer",
+    SetFragmentBuffer
+);
+indirect_buffer_replacement!(
+    replacement_indirect_set_object_buffer,
+    "setObjectBuffer:offset:atIndex:",
+    "indirect object buffer",
+    SetObjectBuffer
+);
+indirect_buffer_replacement!(
+    replacement_indirect_set_mesh_buffer,
+    "setMeshBuffer:offset:atIndex:",
+    "indirect mesh buffer",
+    SetMeshBuffer
+);
+
+unsafe extern "C-unwind" fn replacement_indirect_set_kernel_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setKernelBuffer:offset:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, index) };
+    state::observe(|capturer| {
+        let resource = resource_option(
+            capturer,
+            buffer,
+            ObjectKind::Buffer,
+            "indirect kernel buffer",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetKernelBuffer {
+                index: index as u32,
+                resource,
+                offset: offset as u64,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_object_threadgroup_memory(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setObjectThreadgroupMemoryLength:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, length, index) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(
+                md::IndirectRenderCommand::SetObjectThreadgroupMemoryLength {
+                    length: length as u64,
+                    index: index as u32,
+                },
+            ),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_threadgroup_memory(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setThreadgroupMemoryLength:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, length, index) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetThreadgroupMemoryLength {
+                length: length as u64,
+                index: index as u32,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_draw_primitives(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+    instance_count: usize,
+    base_instance: usize,
+) {
+    let call = original!(
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, usize, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
+        )
+    };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPrimitives(
+                md::DrawArguments {
+                    primitive_type: primitive_type as u32,
+                    vertex_start: vertex_start as u32,
+                    vertex_count: vertex_count as u32,
+                    instance_count: instance_count as u32,
+                    base_instance: base_instance as u32,
+                },
+            )),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_draw_indexed(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: *mut AnyObject,
+    index_buffer_offset: usize,
+    instance_count: usize,
+    base_vertex: isize,
+    base_instance: usize,
+) {
+    let call = original!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            isize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            instance_count,
+            base_vertex,
+            base_instance,
+        )
+    };
+    state::observe(|capturer| {
+        let buffer = resource_option(
+            capturer,
+            index_buffer,
+            ObjectKind::Buffer,
+            "indirect index buffer",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::DrawIndexedPrimitives(
+                md::DrawIndexedArguments {
+                    primitive_type: primitive_type as u32,
+                    index_count: index_count as u32,
+                    index_type: index_type as u32,
+                    index_buffer: buffer,
+                    index_buffer_offset: index_buffer_offset as u64,
+                    instance_count: instance_count as u32,
+                    base_vertex: base_vertex as i32,
+                    base_instance: base_instance as u32,
+                },
+            )),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_barrier(this: *mut AnyObject, sel: Sel) {
+    let call = original!(
+        "setBarrier",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        let compute = capturer
+            .indirect_targets
+            .get(&(this as usize))
+            .is_some_and(|target| target.compute);
+        let command = if compute {
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetBarrier)
+        } else {
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetBarrier)
+        };
+        push_indirect_command(capturer, this, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_clear_barrier(this: *mut AnyObject, sel: Sel) {
+    let call = original!(
+        "clearBarrier",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        let compute = capturer
+            .indirect_targets
+            .get(&(this as usize))
+            .is_some_and(|target| target.compute);
+        let command = if compute {
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::ClearBarrier)
+        } else {
+            md::IndirectCommand::Render(md::IndirectRenderCommand::ClearBarrier)
+        };
+        push_indirect_command(capturer, this, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_depth_stencil(
+    this: *mut AnyObject,
+    sel: Sel,
+    state: *mut AnyObject,
+) {
+    let call = original!(
+        "setDepthStencilState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, state) };
+    state::observe(|capturer| {
+        let id = resource_option(
+            capturer,
+            state,
+            ObjectKind::DepthStencilState,
+            "indirect depth stencil state",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetDepthStencilState(id)),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_depth_bias(
+    this: *mut AnyObject,
+    sel: Sel,
+    depth_bias: f32,
+    slope_scale: f32,
+    clamp: f32,
+) {
+    let call = original!(
+        "setDepthBias:slopeScale:clamp:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32, f32, f32)
+    );
+    unsafe { call(this, sel, depth_bias, slope_scale, clamp) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_depth_clip_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = original!(
+        "setDepthClipMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetDepthClipMode(mode as u32)),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_cull_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = original!(
+        "setCullMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetCullMode(mode as u32)),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_front_facing(
+    this: *mut AnyObject,
+    sel: Sel,
+    winding: usize,
+) {
+    let call = original!(
+        "setFrontFacingWinding:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, winding) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetFrontFacingWinding(
+                winding as u32,
+            )),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_fill_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = original!(
+        "setTriangleFillMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetTriangleFillMode(
+                mode as u32,
+            )),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_dispatch_threadgroups(
+    this: *mut AnyObject,
+    sel: Sel,
+    groups: objc2_metal::MTLSize,
+    threads: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "concurrentDispatchThreadgroups:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, groups, threads) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::DispatchThreadgroups {
+                groups: [
+                    groups.width as u32,
+                    groups.height as u32,
+                    groups.depth as u32,
+                ],
+                threads_per_threadgroup: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_dispatch_threads(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads: objc2_metal::MTLSize,
+    threads_per_threadgroup: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "concurrentDispatchThreads:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, threads, threads_per_threadgroup) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::DispatchThreads {
+                threads: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+                threads_per_threadgroup: [
+                    threads_per_threadgroup.width as u32,
+                    threads_per_threadgroup.height as u32,
+                    threads_per_threadgroup.depth as u32,
+                ],
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_set_imageblock(
+    this: *mut AnyObject,
+    sel: Sel,
+    width: usize,
+    height: usize,
+) {
+    let call = original!(
+        "setImageblockWidth:height:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, width, height) };
+    state::observe(|capturer| {
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetImageblockWidthHeight {
+                width: width as u32,
+                height: height as u32,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_unsupported_attribute_stride(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    stride: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setVertexBuffer:offset:attributeStride:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, stride, index) };
+    state::observe(|capturer| {
+        capturer.note_blocker(
+            "Metal indirect command attribute-stride buffer binding is not captured yet",
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_compute_unsupported_attribute_stride(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    stride: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setKernelBuffer:offset:attributeStride:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, stride, index) };
+    state::observe(|capturer| {
+        capturer.note_blocker(
+            "Metal indirect command attribute-stride buffer binding is not captured yet",
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_unsupported_patches(
+    this: *mut AnyObject,
+    sel: Sel,
+    control_points: usize,
+    patch_start: usize,
+    patch_count: usize,
+    patch_index_buffer: *mut AnyObject,
+    patch_index_buffer_offset: usize,
+    instance_count: usize,
+    base_instance: usize,
+    factor_buffer: *mut AnyObject,
+    factor_offset: usize,
+    factor_stride: usize,
+) {
+    let call = original!(
+        "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            control_points,
+            patch_start,
+            patch_count,
+            patch_index_buffer,
+            patch_index_buffer_offset,
+            instance_count,
+            base_instance,
+            factor_buffer,
+            factor_offset,
+            factor_stride,
+        )
+    };
+    state::observe(|capturer| {
+        capturer.note_blocker("Metal indirect patch draws are not captured yet");
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_unsupported_indexed_patches(
+    this: *mut AnyObject,
+    sel: Sel,
+    control_points: usize,
+    patch_start: usize,
+    patch_count: usize,
+    patch_index_buffer: *mut AnyObject,
+    patch_index_buffer_offset: usize,
+    control_point_index_buffer: *mut AnyObject,
+    control_point_index_buffer_offset: usize,
+    instance_count: usize,
+    base_instance: usize,
+    factor_buffer: *mut AnyObject,
+    factor_offset: usize,
+    factor_stride: usize,
+) {
+    let call = original!(
+        "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            control_points,
+            patch_start,
+            patch_count,
+            patch_index_buffer,
+            patch_index_buffer_offset,
+            control_point_index_buffer,
+            control_point_index_buffer_offset,
+            instance_count,
+            base_instance,
+            factor_buffer,
+            factor_offset,
+            factor_stride,
+        )
+    };
+    state::observe(|capturer| {
+        capturer.note_blocker("Metal indirect indexed patch draws are not captured yet");
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_unsupported_mesh_groups(
+    this: *mut AnyObject,
+    sel: Sel,
+    groups: objc2_metal::MTLSize,
+    object_threads: objc2_metal::MTLSize,
+    mesh_threads: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, groups, object_threads, mesh_threads) };
+    state::observe(|capturer| {
+        capturer.note_blocker("Metal indirect mesh draws are not captured yet");
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_unsupported_mesh_threads(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads: objc2_metal::MTLSize,
+    object_threads: objc2_metal::MTLSize,
+    mesh_threads: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, threads, object_threads, mesh_threads) };
+    state::observe(|capturer| {
+        capturer.note_blocker("Metal indirect mesh draws are not captured yet");
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_indirect_unsupported_stage_region(
+    this: *mut AnyObject,
+    sel: Sel,
+    region: MTLRegion,
+) {
+    let call = original!(
+        "setStageInRegion:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLRegion)
+    );
+    unsafe { call(this, sel, region) };
+    state::observe(|capturer| {
+        capturer.note_blocker("Metal indirect stage-in-region commands are not captured yet");
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_execute_indirect_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    range: NSRange,
+) {
+    let call = original!(
+        "executeCommandsInBuffer:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, NSRange)
+    );
+    unsafe { call(this, sel, buffer, range) };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(
+            capturer,
+            buffer,
+            ObjectKind::IndirectCommandBuffer,
+            "indirect command buffer",
+        );
+        if let Some(buffer) = buffer {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::ExecuteIndirect {
+                    buffer,
+                    range: md::IndirectRange::Range {
+                        location: u32::try_from(range.location).unwrap_or(u32::MAX),
+                        length: u32::try_from(range.length).unwrap_or(u32::MAX),
+                    },
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_execute_indirect_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    range_buffer: *mut AnyObject,
+    offset: usize,
+) {
+    let call = original!(
+        "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, buffer, range_buffer, offset) };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(
+            capturer,
+            buffer,
+            ObjectKind::IndirectCommandBuffer,
+            "indirect command buffer",
+        );
+        let range_buffer = resource_option(
+            capturer,
+            range_buffer,
+            ObjectKind::Buffer,
+            "indirect range buffer",
+        );
+        if let (Some(buffer), Some(range_buffer)) = (buffer, range_buffer) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::ExecuteIndirect {
+                    buffer,
+                    range: md::IndirectRange::Buffer {
+                        buffer: range_buffer,
+                        offset: offset as u64,
+                    },
                 },
             );
         }

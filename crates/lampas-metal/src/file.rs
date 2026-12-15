@@ -49,6 +49,7 @@ pub struct Resource {
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub commands: Vec<md::Command>,
+    pub indirect_commands: BTreeMap<ObjectId, Vec<Vec<md::IndirectCommand>>>,
     pub present: Option<ObjectId>,
     pub begun: bool,
     pub ended: bool,
@@ -212,6 +213,19 @@ impl Capture {
                         .commands
                         .extend(commands);
                 }
+                md::Record::IndirectCommands {
+                    frame,
+                    buffer,
+                    slots,
+                } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.indirect_commands.insert(buffer, slots).is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "indirect commands",
+                        });
+                    }
+                }
                 md::Record::Present { frame, texture } => {
                     let entry = capture.frames.entry(frame).or_default();
                     if entry.present.is_some() {
@@ -293,6 +307,15 @@ impl Capture {
         }
         for ((frame, resource, _), data) in &self.contents {
             let entry = self.require_resource(*resource)?;
+            if matches!(
+                entry.resource.kind,
+                md::ResourceKind::IndirectCommandBuffer(_)
+            ) {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} holds content for indirect command buffer {}",
+                    resource.raw()
+                )));
+            }
             let expected = layout::content_size(&entry.resource).map_err(Error::Metal)?;
             if data.len() as u64 != expected {
                 return Err(Error::Metal(format!(
@@ -336,8 +359,128 @@ impl Capture {
             for command in &entry.commands {
                 self.validate_command(frame, command)?;
             }
+            for (&buffer, slots) in &entry.indirect_commands {
+                self.validate_indirect_commands(frame, buffer, slots)?;
+            }
         }
         Ok(())
+    }
+
+    fn validate_indirect_commands(
+        &self,
+        frame: u32,
+        buffer: ObjectId,
+        slots: &[Vec<md::IndirectCommand>],
+    ) -> Result<(), Error> {
+        let entry = self.require_resource(buffer)?;
+        let md::ResourceKind::IndirectCommandBuffer(desc) = entry.resource.kind else {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} holds indirect commands for resource {}, which is not an indirect command buffer",
+                buffer.raw()
+            )));
+        };
+        if slots.len() > desc.max_command_count as usize {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} indirect command buffer {} holds {} command slots, but its descriptor allows {}",
+                buffer.raw(),
+                slots.len(),
+                desc.max_command_count
+            )));
+        }
+        for commands in slots {
+            for command in commands {
+                if command.is_compute() != desc.compute() {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} indirect command buffer {} mixes render and compute commands",
+                        buffer.raw()
+                    )));
+                }
+                match command {
+                    md::IndirectCommand::Render(command) => match command {
+                        md::IndirectRenderCommand::SetRenderPipelineState(Some(pipeline))
+                            if !self.render_pipelines.contains_key(pipeline) =>
+                        {
+                            return Err(Error::MissingObject {
+                                kind: "render pipeline",
+                                id: pipeline.raw(),
+                            });
+                        }
+                        md::IndirectRenderCommand::SetVertexBuffer {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        }
+                        | md::IndirectRenderCommand::SetFragmentBuffer {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        }
+                        | md::IndirectRenderCommand::SetObjectBuffer {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        }
+                        | md::IndirectRenderCommand::SetMeshBuffer {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        } => {
+                            self.validate_buffer_offset(*resource, *offset)?;
+                        }
+                        md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
+                            if let Some(buffer) = draw.index_buffer {
+                                self.validate_buffer_offset(buffer, draw.index_buffer_offset)?;
+                            }
+                        }
+                        md::IndirectRenderCommand::SetDepthStencilState(Some(state))
+                            if !self.depth_stencil_states.contains_key(state) =>
+                        {
+                            return Err(Error::MissingObject {
+                                kind: "depth stencil state",
+                                id: state.raw(),
+                            });
+                        }
+                        _ => {}
+                    },
+                    md::IndirectCommand::Compute(command) => match command {
+                        md::IndirectComputeCommand::SetComputePipelineState(Some(pipeline))
+                            if !self.compute_pipelines.contains_key(pipeline) =>
+                        {
+                            return Err(Error::MissingObject {
+                                kind: "compute pipeline",
+                                id: pipeline.raw(),
+                            });
+                        }
+                        md::IndirectComputeCommand::SetKernelBuffer {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        } => {
+                            self.validate_buffer_offset(*resource, *offset)?;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_buffer_offset(&self, resource: ObjectId, offset: u64) -> Result<(), Error> {
+        let entry = self.require_buffer(resource)?;
+        match entry.resource.kind {
+            md::ResourceKind::Buffer(desc) => {
+                if offset > desc.length {
+                    return Err(Error::Metal(format!(
+                        "metal indirect command binds buffer {} at offset {offset} beyond its {}-byte length",
+                        resource.raw(),
+                        desc.length
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn validate_command(&self, frame: u32, command: &md::Command) -> Result<(), Error> {
@@ -393,11 +536,8 @@ impl Capture {
                 offset,
                 ..
             } => {
-                let entry = self.require_buffer(*resource)?;
-                let length = match entry.resource.kind {
-                    md::ResourceKind::Buffer(desc) => desc.length,
-                    md::ResourceKind::Texture(_) => 0,
-                };
+                let _ = self.require_buffer(*resource)?;
+                let length = self.buffer_length(*resource)?;
                 if *offset > length {
                     return Err(Error::Metal(format!(
                         "metal frame {frame} binds buffer {} at offset {offset} beyond its {length}-byte length",
@@ -448,11 +588,7 @@ impl Capture {
             }
             md::Command::DrawIndexedPrimitives(draw) => {
                 if let Some(buffer) = draw.index_buffer {
-                    let entry = self.require_buffer(buffer)?;
-                    let length = match entry.resource.kind {
-                        md::ResourceKind::Buffer(desc) => desc.length,
-                        md::ResourceKind::Texture(_) => 0,
-                    };
+                    let length = self.buffer_length(buffer)?;
                     if draw.index_buffer_offset > length {
                         return Err(Error::Metal(format!(
                             "metal frame {frame} draws indexed from buffer {} at offset {} beyond its {length}-byte length",
@@ -542,6 +678,43 @@ impl Capture {
                     )));
                 }
             }
+            md::Command::ExecuteIndirect { buffer, range } => {
+                let entry = self.require_resource(*buffer)?;
+                let md::ResourceKind::IndirectCommandBuffer(desc) = entry.resource.kind else {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} executes resource {} which is not an indirect command buffer",
+                        buffer.raw()
+                    )));
+                };
+                match range {
+                    md::IndirectRange::Range { location, length } => {
+                        let end = location.checked_add(*length).ok_or_else(|| {
+                            Error::Metal(format!(
+                                "metal frame {frame} indirect command range overflows"
+                            ))
+                        })?;
+                        if end > desc.max_command_count {
+                            return Err(Error::Metal(format!(
+                                "metal frame {frame} indirect command range {location}+{length} exceeds the {} commands of buffer {}",
+                                desc.max_command_count,
+                                buffer.raw()
+                            )));
+                        }
+                    }
+                    md::IndirectRange::Buffer {
+                        buffer: range_buffer,
+                        offset,
+                    } => {
+                        let length = self.buffer_length(*range_buffer)?;
+                        if offset.checked_add(8).is_none_or(|end| end > length) {
+                            return Err(Error::Metal(format!(
+                                "metal frame {frame} indirect command range buffer {} at offset {offset} does not hold an 8-byte execution range within its {length}-byte length",
+                                range_buffer.raw()
+                            )));
+                        }
+                    }
+                }
+            }
             md::Command::SetRenderPipelineState(None)
             | md::Command::SetComputePipelineState(None)
             | md::Command::SetVertexBuffer { resource: None, .. }
@@ -606,10 +779,13 @@ impl Capture {
 
     fn buffer_length(&self, resource: ObjectId) -> Result<u64, Error> {
         let entry = self.require_buffer(resource)?;
-        match entry.resource.kind {
-            md::ResourceKind::Buffer(desc) => Ok(desc.length),
-            md::ResourceKind::Texture(_) => Ok(0),
-        }
+        let md::ResourceKind::Buffer(desc) = entry.resource.kind else {
+            return Err(Error::Metal(format!(
+                "metal resource {} is not a buffer",
+                resource.raw()
+            )));
+        };
+        Ok(desc.length)
     }
 
     fn require_function(&self, function: ObjectId, kind: &'static str) -> Result<(), Error> {
@@ -677,7 +853,9 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
         let payload = record.encode()?;
         let spool = match record {
             md::Record::Content { .. } => &mut contents,
-            md::Record::Commands { .. } | md::Record::Present { .. } => &mut recordings,
+            md::Record::Commands { .. }
+            | md::Record::IndirectCommands { .. }
+            | md::Record::Present { .. } => &mut recordings,
             md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
             _ => &mut objects,
         };

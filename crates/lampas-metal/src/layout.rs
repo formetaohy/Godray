@@ -15,6 +15,7 @@ pub const TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY: u32 = 8;
 pub struct SubresourceLayout {
     pub mip: u32,
     pub layer: u32,
+    pub sample: u32,
     pub width: u32,
     pub height: u32,
     pub depth: u32,
@@ -175,12 +176,6 @@ fn layer_count(desc: &md::TextureDesc) -> u32 {
 }
 
 pub fn texture_layout(desc: &md::TextureDesc) -> Result<Vec<SubresourceLayout>, String> {
-    if desc.sample_count > 1 {
-        return Err(format!(
-            "Metal multisampled texture with {} samples has no canonical content layout",
-            desc.sample_count
-        ));
-    }
     let format = pixel_format(desc.pixel_format).ok_or_else(|| {
         format!(
             "Metal texture pixel format {} has no pixel layout",
@@ -188,6 +183,28 @@ pub fn texture_layout(desc: &md::TextureDesc) -> Result<Vec<SubresourceLayout>, 
         )
     })?;
     let block = format.block();
+    let sample_count = desc.sample_count.max(1);
+    let multisample = matches!(
+        desc.texture_type,
+        TEXTURE_TYPE_2D_MULTISAMPLE | TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY
+    );
+    if multisample != (sample_count > 1) {
+        return Err(format!(
+            "Metal texture type {} with {sample_count} sample(s) is not a valid multisample texture",
+            desc.texture_type
+        ));
+    }
+    if sample_count > 1 && desc.mipmap_level_count.max(1) > 1 {
+        return Err(format!(
+            "Metal multisampled texture has {} mip levels",
+            desc.mipmap_level_count
+        ));
+    }
+    if sample_count > 1 && (block.width != 1 || block.height != 1 || block.depth != 1) {
+        return Err(format!(
+            "Metal multisampled texture format {format} is compressed"
+        ));
+    }
     let mips = desc.mipmap_level_count.max(1);
     let layers = layer_count(desc);
     let three_d = desc.texture_type == TEXTURE_TYPE_3D;
@@ -217,22 +234,25 @@ pub fn texture_layout(desc: &md::TextureDesc) -> Result<Vec<SubresourceLayout>, 
                 .checked_mul(u64::from(rows))
                 .and_then(|value| value.checked_mul(u64::from(slices_along_depth)))
                 .ok_or_else(|| "Metal texture subresource size overflow".to_owned())?;
-            let end = offset
-                .checked_add(len)
-                .ok_or_else(|| "Metal texture content size overflow".to_owned())?;
-            slices.push(SubresourceLayout {
-                mip,
-                layer,
-                width,
-                height,
-                depth,
-                row_bytes,
-                rows,
-                slices: slices_along_depth,
-                offset,
-                len,
-            });
-            offset = end;
+            for sample in 0..sample_count {
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| "Metal texture content size overflow".to_owned())?;
+                slices.push(SubresourceLayout {
+                    mip,
+                    layer,
+                    sample,
+                    width,
+                    height,
+                    depth,
+                    row_bytes,
+                    rows,
+                    slices: slices_along_depth,
+                    offset,
+                    len,
+                });
+                offset = end;
+            }
         }
     }
     Ok(slices)
@@ -245,6 +265,7 @@ pub fn content_size(resource: &md::ResourceDesc) -> Result<u64, String> {
             let slices = texture_layout(desc)?;
             Ok(slices.last().map_or(0, |slice| slice.offset + slice.len))
         }
+        md::ResourceKind::IndirectCommandBuffer(_) => Ok(0),
     }
 }
 

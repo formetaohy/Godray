@@ -475,7 +475,7 @@ enum Command {
         #[arg(
             long,
             value_name = "ID=FILE",
-            help = "Replace a captured SPIR-V shader module with a SPIR-V file; may be repeated"
+            help = "Replace a captured SPIR-V shader module or shader object with a SPIR-V file; may be repeated"
         )]
         shader: Vec<String>,
         #[arg(

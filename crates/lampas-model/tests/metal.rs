@@ -173,16 +173,18 @@ fn sample_command(index: usize) -> md::Command {
             indirect_buffer: id(31),
             indirect_buffer_offset: 24,
         },
-        _ => md::Command::DispatchThreadgroupsIndirect {
-            indirect_buffer: id(32),
-            indirect_buffer_offset: 32,
-            threads_per_threadgroup: [8, 4, 2],
+        _ => md::Command::ExecuteIndirect {
+            buffer: id(33),
+            range: md::IndirectRange::Buffer {
+                buffer: id(30),
+                offset: 24,
+            },
         },
     }
 }
 
 fn records() -> Vec<md::Record> {
-    let commands = (0..34).map(sample_command).collect();
+    let commands = (0..35).map(sample_command).collect();
     vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -342,6 +344,38 @@ fn records() -> Vec<md::Record> {
         },
         md::Record::FrameBegin(1),
         md::Record::Commands { frame: 1, commands },
+        md::Record::IndirectCommands {
+            frame: 1,
+            buffer: id(9),
+            slots: vec![
+                vec![
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                        Some(id(5)),
+                    )),
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetVertexBuffer {
+                        index: 0,
+                        resource: Some(id(1)),
+                        offset: 8,
+                    }),
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPrimitives(
+                        md::DrawArguments {
+                            primitive_type: 3,
+                            vertex_start: 0,
+                            vertex_count: 3,
+                            instance_count: 1,
+                            base_instance: 0,
+                        },
+                    )),
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetBarrier),
+                ],
+                vec![md::IndirectCommand::Compute(
+                    md::IndirectComputeCommand::DispatchThreadgroups {
+                        groups: [1, 2, 3],
+                        threads_per_threadgroup: [4, 5, 6],
+                    },
+                )],
+            ],
+        },
         md::Record::Present {
             frame: 1,
             texture: id(2),
@@ -376,9 +410,152 @@ fn metal_chunk_ids_are_registered() {
 
 #[test]
 fn metal_record_rejects_unknown_tags() {
-    let payload = vec![34];
+    let payload = vec![35];
     let error = md::Command::decode(&mut lampas_core::binary::Reader::new(&payload)).unwrap_err();
     assert!(matches!(error, lampas_model::Error::UnknownTag { .. }));
+}
+
+#[test]
+fn metal_records_round_trip_every_indirect_command_variant() {
+    let render = vec![
+        md::IndirectRenderCommand::SetRenderPipelineState(Some(id(1))),
+        md::IndirectRenderCommand::SetVertexBuffer {
+            index: 0,
+            resource: Some(id(2)),
+            offset: 4,
+        },
+        md::IndirectRenderCommand::SetFragmentBuffer {
+            index: 1,
+            resource: None,
+            offset: 8,
+        },
+        md::IndirectRenderCommand::SetObjectBuffer {
+            index: 2,
+            resource: Some(id(3)),
+            offset: 12,
+        },
+        md::IndirectRenderCommand::SetMeshBuffer {
+            index: 3,
+            resource: Some(id(4)),
+            offset: 16,
+        },
+        md::IndirectRenderCommand::SetObjectThreadgroupMemoryLength {
+            length: 64,
+            index: 1,
+        },
+        md::IndirectRenderCommand::DrawPrimitives(md::DrawArguments {
+            primitive_type: 3,
+            vertex_start: 1,
+            vertex_count: 4,
+            instance_count: 2,
+            base_instance: 1,
+        }),
+        md::IndirectRenderCommand::DrawIndexedPrimitives(md::DrawIndexedArguments {
+            primitive_type: 3,
+            index_count: 6,
+            index_type: 1,
+            index_buffer: Some(id(5)),
+            index_buffer_offset: 4,
+            instance_count: 1,
+            base_vertex: -1,
+            base_instance: 2,
+        }),
+        md::IndirectRenderCommand::SetBarrier,
+        md::IndirectRenderCommand::ClearBarrier,
+        md::IndirectRenderCommand::SetDepthStencilState(Some(id(6))),
+        md::IndirectRenderCommand::SetDepthBias {
+            depth_bias: 0.5,
+            slope_scale: 1.5,
+            clamp: 2.0,
+        },
+        md::IndirectRenderCommand::SetDepthClipMode(1),
+        md::IndirectRenderCommand::SetCullMode(2),
+        md::IndirectRenderCommand::SetFrontFacingWinding(1),
+        md::IndirectRenderCommand::SetTriangleFillMode(1),
+        md::IndirectRenderCommand::Reset,
+    ];
+    let compute = vec![
+        md::IndirectComputeCommand::SetComputePipelineState(Some(id(7))),
+        md::IndirectComputeCommand::SetKernelBuffer {
+            index: 0,
+            resource: Some(id(2)),
+            offset: 16,
+        },
+        md::IndirectComputeCommand::SetThreadgroupMemoryLength {
+            length: 128,
+            index: 2,
+        },
+        md::IndirectComputeCommand::DispatchThreadgroups {
+            groups: [1, 2, 3],
+            threads_per_threadgroup: [4, 5, 6],
+        },
+        md::IndirectComputeCommand::DispatchThreads {
+            threads: [8, 9, 10],
+            threads_per_threadgroup: [4, 5, 6],
+        },
+        md::IndirectComputeCommand::SetBarrier,
+        md::IndirectComputeCommand::ClearBarrier,
+        md::IndirectComputeCommand::SetImageblockWidthHeight {
+            width: 16,
+            height: 32,
+        },
+        md::IndirectComputeCommand::Reset,
+    ];
+    let slots = vec![
+        render
+            .into_iter()
+            .map(md::IndirectCommand::Render)
+            .collect(),
+        compute
+            .into_iter()
+            .map(md::IndirectCommand::Compute)
+            .collect(),
+    ];
+    let record = md::Record::IndirectCommands {
+        frame: 1,
+        buffer: id(9),
+        slots,
+    };
+    let payload = record.encode().unwrap();
+    let decoded = md::Record::decode(record.chunk_id(), &payload).unwrap();
+    assert_eq!(decoded, record);
+    let desc = md::IndirectCommandBufferDesc {
+        command_types: md::INDIRECT_COMMAND_CONCURRENT_DISPATCH,
+        inherit_pipeline_state: true,
+        inherit_buffers: false,
+        inherit_depth_stencil_state: true,
+        inherit_depth_bias: false,
+        inherit_depth_clip_mode: true,
+        inherit_cull_mode: false,
+        inherit_front_facing_winding: true,
+        inherit_triangle_fill_mode: false,
+        max_command_count: 8,
+        max_vertex_buffer_bind_count: 4,
+        max_fragment_buffer_bind_count: 3,
+        max_kernel_buffer_bind_count: 2,
+        max_kernel_threadgroup_memory_bind_count: 1,
+        max_object_buffer_bind_count: 4,
+        max_mesh_buffer_bind_count: 5,
+        max_object_threadgroup_memory_bind_count: 1,
+        support_ray_tracing: false,
+        support_dynamic_attribute_stride: true,
+        support_color_attachment_mapping: false,
+        options: 0,
+    };
+    assert!(desc.compute());
+    let resource = md::Record::Resource {
+        id: id(9),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: "icb".to_owned(),
+            kind: md::ResourceKind::IndirectCommandBuffer(desc),
+        },
+    };
+    let payload = resource.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(ids::METAL_RESOURCE, &payload).unwrap(),
+        resource
+    );
 }
 
 #[test]

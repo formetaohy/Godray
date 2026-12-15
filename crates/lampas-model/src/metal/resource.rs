@@ -68,9 +68,96 @@ impl TextureDesc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectCommandBufferDesc {
+    pub command_types: u64,
+    pub inherit_pipeline_state: bool,
+    pub inherit_buffers: bool,
+    pub inherit_depth_stencil_state: bool,
+    pub inherit_depth_bias: bool,
+    pub inherit_depth_clip_mode: bool,
+    pub inherit_cull_mode: bool,
+    pub inherit_front_facing_winding: bool,
+    pub inherit_triangle_fill_mode: bool,
+    pub max_command_count: u32,
+    pub max_vertex_buffer_bind_count: u32,
+    pub max_fragment_buffer_bind_count: u32,
+    pub max_kernel_buffer_bind_count: u32,
+    pub max_kernel_threadgroup_memory_bind_count: u32,
+    pub max_object_buffer_bind_count: u32,
+    pub max_mesh_buffer_bind_count: u32,
+    pub max_object_threadgroup_memory_bind_count: u32,
+    pub support_ray_tracing: bool,
+    pub support_dynamic_attribute_stride: bool,
+    pub support_color_attachment_mapping: bool,
+    pub options: u64,
+}
+
+pub const INDIRECT_COMMAND_CONCURRENT_DISPATCH: u64 = 16;
+pub const INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS: u64 = 32;
+
+impl IndirectCommandBufferDesc {
+    pub const fn compute(&self) -> bool {
+        self.command_types
+            & (INDIRECT_COMMAND_CONCURRENT_DISPATCH | INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS)
+            != 0
+    }
+
+    fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.command_types);
+        writer.bool(self.inherit_pipeline_state);
+        writer.bool(self.inherit_buffers);
+        writer.bool(self.inherit_depth_stencil_state);
+        writer.bool(self.inherit_depth_bias);
+        writer.bool(self.inherit_depth_clip_mode);
+        writer.bool(self.inherit_cull_mode);
+        writer.bool(self.inherit_front_facing_winding);
+        writer.bool(self.inherit_triangle_fill_mode);
+        writer.u32(self.max_command_count);
+        writer.u32(self.max_vertex_buffer_bind_count);
+        writer.u32(self.max_fragment_buffer_bind_count);
+        writer.u32(self.max_kernel_buffer_bind_count);
+        writer.u32(self.max_kernel_threadgroup_memory_bind_count);
+        writer.u32(self.max_object_buffer_bind_count);
+        writer.u32(self.max_mesh_buffer_bind_count);
+        writer.u32(self.max_object_threadgroup_memory_bind_count);
+        writer.bool(self.support_ray_tracing);
+        writer.bool(self.support_dynamic_attribute_stride);
+        writer.bool(self.support_color_attachment_mapping);
+        writer.u64(self.options);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            command_types: reader.u64()?,
+            inherit_pipeline_state: reader.bool()?,
+            inherit_buffers: reader.bool()?,
+            inherit_depth_stencil_state: reader.bool()?,
+            inherit_depth_bias: reader.bool()?,
+            inherit_depth_clip_mode: reader.bool()?,
+            inherit_cull_mode: reader.bool()?,
+            inherit_front_facing_winding: reader.bool()?,
+            inherit_triangle_fill_mode: reader.bool()?,
+            max_command_count: reader.u32()?,
+            max_vertex_buffer_bind_count: reader.u32()?,
+            max_fragment_buffer_bind_count: reader.u32()?,
+            max_kernel_buffer_bind_count: reader.u32()?,
+            max_kernel_threadgroup_memory_bind_count: reader.u32()?,
+            max_object_buffer_bind_count: reader.u32()?,
+            max_mesh_buffer_bind_count: reader.u32()?,
+            max_object_threadgroup_memory_bind_count: reader.u32()?,
+            support_ray_tracing: reader.bool()?,
+            support_dynamic_attribute_stride: reader.bool()?,
+            support_color_attachment_mapping: reader.bool()?,
+            options: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Buffer(BufferDesc),
     Texture(TextureDesc),
+    IndirectCommandBuffer(IndirectCommandBufferDesc),
 }
 
 impl ResourceKind {
@@ -78,6 +165,7 @@ impl ResourceKind {
         match self {
             Self::Buffer(_) => "buffer",
             Self::Texture(_) => "texture",
+            Self::IndirectCommandBuffer(_) => "indirect command buffer",
         }
     }
 
@@ -91,6 +179,10 @@ impl ResourceKind {
                 writer.u8(1);
                 desc.encode(writer);
             }
+            Self::IndirectCommandBuffer(desc) => {
+                writer.u8(2);
+                desc.encode(writer);
+            }
         }
     }
 
@@ -98,6 +190,9 @@ impl ResourceKind {
         match reader.u8()? {
             0 => Ok(Self::Buffer(BufferDesc::decode(reader)?)),
             1 => Ok(Self::Texture(TextureDesc::decode(reader)?)),
+            2 => Ok(Self::IndirectCommandBuffer(
+                IndirectCommandBufferDesc::decode(reader)?,
+            )),
             value => Err(Error::UnknownTag {
                 kind: "metal resource kind",
                 value: u32::from(value),

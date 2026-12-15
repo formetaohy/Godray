@@ -3632,6 +3632,36 @@ impl Scene {
         Ok(())
     }
 
+    pub(crate) fn replace_shader_object(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        shader: &lampas_model::vulkan::ShaderObject,
+    ) -> Result<(), Error> {
+        let owner = self.owner(id)?;
+        let old = self.shader_objects.remove(&id);
+        match self.create_shader_object(context, id, shader) {
+            Ok(()) => {
+                if let Some(old) = old {
+                    let destroy = self
+                        .shader_object_destroys
+                        .get(owner)
+                        .copied()
+                        .flatten()
+                        .ok_or(Error::UnsupportedCommand("destroying shader objects"))?;
+                    unsafe { destroy(context.device.handle(), old, std::ptr::null()) };
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(old) = old {
+                    self.shader_objects.insert(id, old);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn create_shader_object(
         &mut self,
         context: &Context,

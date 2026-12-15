@@ -211,6 +211,43 @@ pub struct DrawIndexedArguments {
     pub base_instance: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndirectRange {
+    Range { location: u32, length: u32 },
+    Buffer { buffer: ObjectId, offset: u64 },
+}
+
+impl IndirectRange {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Range { location, length } => {
+                writer.u8(0);
+                writer.u32(*location);
+                writer.u32(*length);
+            }
+            Self::Buffer { buffer, offset } => {
+                writer.u8(1);
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Range {
+                location: reader.u32()?,
+                length: reader.u32()?,
+            }),
+            1 => Ok(Self::Buffer {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+            }),
+            value => Err(super::pipeline::unknown_tag("metal indirect range", value)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     BeginRenderPass(RenderPassDesc),
@@ -317,6 +354,10 @@ pub enum Command {
         indirect_buffer: ObjectId,
         indirect_buffer_offset: u64,
         threads_per_threadgroup: [u32; 3],
+    },
+    ExecuteIndirect {
+        buffer: ObjectId,
+        range: IndirectRange,
     },
 }
 
@@ -556,6 +597,11 @@ impl Command {
                     writer.u32(*value);
                 }
             }
+            Self::ExecuteIndirect { buffer, range } => {
+                writer.u8(34);
+                writer.u32(buffer.raw());
+                range.encode(writer);
+            }
         }
         Ok(())
     }
@@ -682,6 +728,10 @@ impl Command {
                 indirect_buffer: ObjectId::from_raw(reader.u32()?),
                 indirect_buffer_offset: reader.u64()?,
                 threads_per_threadgroup: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            34 => Self::ExecuteIndirect {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                range: IndirectRange::decode(reader)?,
             },
             value => return Err(unknown_tag("metal command", value)),
         };

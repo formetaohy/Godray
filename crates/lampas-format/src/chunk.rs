@@ -170,12 +170,13 @@ pub mod ids {
     pub const METAL_FRAME_BEGIN: ChunkId = chunk_id(b"MTFB");
     pub const METAL_FRAME_END: ChunkId = chunk_id(b"MTFE");
     pub const METAL_COMMANDS: ChunkId = chunk_id(b"MTCM");
+    pub const METAL_INDIRECT_COMMANDS: ChunkId = chunk_id(b"MTIC");
     pub const METAL_PRESENT: ChunkId = chunk_id(b"MTPR");
     pub const METAL_CONTENT: ChunkId = chunk_id(b"MTCT");
     pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
     pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
 
-    pub const KNOWN: [ChunkId; 132] = [
+    pub const KNOWN: [ChunkId; 133] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -304,6 +305,7 @@ pub mod ids {
         METAL_FRAME_BEGIN,
         METAL_FRAME_END,
         METAL_COMMANDS,
+        METAL_INDIRECT_COMMANDS,
         METAL_PRESENT,
         METAL_CONTENT,
         METAL_BLOCKER,
