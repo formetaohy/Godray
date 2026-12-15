@@ -43,6 +43,7 @@ pub(crate) fn pipeline_id(handle: u64) -> ObjectId {
     for kind in [
         ObjectKind::GraphicsPipeline,
         ObjectKind::ComputePipeline,
+        ObjectKind::ExecutionGraphPipeline,
         ObjectKind::RayTracingPipeline,
     ] {
         if state::object_known_shared(kind, handle as usize) {

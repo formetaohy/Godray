@@ -926,6 +926,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
                 entry_point: "main".to_owned(),
                 specialization: Default::default(),
                 mappings: Vec::new(),
+                node: None,
             },
             flags: 0,
             flags2: 0,
@@ -1544,7 +1545,7 @@ fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
 #[test]
 fn data_graph_dispatch_uses_data_graph_pipeline_and_tensor_edges() {
     use lampas_model::vulkan::{
-        DataGraphPipeline, DataGraphPipelineSession, DataGraphResource, DataGraphShader,
+        DataGraphPipeline, DataGraphPipelineSession, DataGraphPipelineSource, DataGraphResource,
         PipelineLayout, Shader, Specialization, Tensor, TensorView,
     };
     let mut capture = base_capture();
@@ -1637,15 +1638,19 @@ fn data_graph_dispatch_uses_data_graph_pipeline_and_tensor_edges() {
                 descriptor_set: 0,
                 binding: 0,
                 array_element: 0,
+                image_layout: None,
+                tensor: None,
             }],
-            shader: DataGraphShader {
+            source: DataGraphPipelineSource::Shader(lampas_model::vulkan::DataGraphShader {
                 module: module_id,
                 entry_point: "graph".to_owned(),
                 specialization: Specialization::default(),
                 constants: Vec::new(),
-            },
+            }),
             compiler_options: None,
             engines: None,
+            neural_statistics: None,
+            identifier: None,
         })),
     );
     capture.objects.insert(
@@ -1656,6 +1661,7 @@ fn data_graph_dispatch_uses_data_graph_pipeline_and_tensor_edges() {
             flags: 0,
             pipeline: pipeline_id,
             bindings: Vec::new(),
+            neural_statistics: None,
         }),
     );
     capture.descriptor_snapshots.insert(
@@ -1684,6 +1690,7 @@ fn data_graph_dispatch_uses_data_graph_pipeline_and_tensor_edges() {
             Command::DataGraphDispatch {
                 session: session_id,
                 flags: 0x1,
+                optical_flow: None,
             },
         ],
     );
@@ -1708,5 +1715,329 @@ fn data_graph_dispatch_uses_data_graph_pipeline_and_tensor_edges() {
     assert_eq!(
         edge.detail.stage,
         lampas_frame::access::stage::COMPUTE_SHADER
+    );
+}
+
+#[test]
+fn single_node_data_graph_optical_flow_dispatch_uses_bound_pipeline() {
+    use lampas_model::vulkan::{
+        DataGraphNodeConnection, DataGraphOpticalFlow, DataGraphOpticalFlowDispatch,
+        DataGraphPipeline, DataGraphPipelineSession, DataGraphPipelineSource, DataGraphSingleNode,
+        PipelineLayout,
+    };
+    let mut capture = base_capture();
+    let layout = id(70);
+    let pipeline = id(72);
+    let session = id(75);
+    capture.objects.insert(
+        layout,
+        Some(0),
+        "graph-layout".to_owned(),
+        Object::PipelineLayout(PipelineLayout {
+            flags: 0,
+            set_layouts: Vec::new(),
+            push_constants: Vec::new(),
+        }),
+    );
+    capture.objects.insert(
+        pipeline,
+        Some(0),
+        "optical-flow-pipeline".to_owned(),
+        Object::DataGraphPipeline(Box::new(DataGraphPipeline {
+            flags: 0,
+            layout,
+            resources: Vec::new(),
+            source: DataGraphPipelineSource::SingleNode(DataGraphSingleNode {
+                node_type: lampas_model::vulkan::data_graph::DATA_GRAPH_PIPELINE_NODE_TYPE_OPTICAL_FLOW_ARM
+                    as u32,
+                connections: vec![DataGraphNodeConnection {
+                    set: 0,
+                    binding: 0,
+                    connection: lampas_model::vulkan::data_graph::DATA_GRAPH_PIPELINE_SESSION_BIND_POINT_OPTICAL_FLOW_CACHE_ARM
+                        as u32,
+                }],
+                optical_flow: Some(DataGraphOpticalFlow {
+                    width: 640,
+                    height: 480,
+                    image_format: 37,
+                    flow_vector_format: 100,
+                    cost_format: 0,
+                    output_grid_size: 4,
+                    hint_grid_size: 0,
+                    performance_level: 2,
+                    flags: 1,
+                }),
+            }),
+            compiler_options: None,
+            engines: None,
+            neural_statistics: Some(true),
+            identifier: Some(vec![1, 2, 3]),
+        })),
+    );
+    capture.objects.insert(
+        session,
+        Some(0),
+        "optical-flow-session".to_owned(),
+        Object::DataGraphPipelineSession(DataGraphPipelineSession {
+            flags: lampas_model::vulkan::data_graph::DATA_GRAPH_PIPELINE_SESSION_CREATE_OPTICAL_FLOW_CACHE_BIT_ARM,
+            pipeline,
+            bindings: Vec::new(),
+            neural_statistics: Some(1),
+        }),
+    );
+    submit(
+        &mut capture,
+        vec![
+            Command::BindPipeline {
+                bind_point: lampas_model::vulkan::data_graph::PIPELINE_BIND_POINT_DATA_GRAPH_ARM,
+                pipeline,
+            },
+            Command::DataGraphDispatch {
+                session,
+                flags: 0x1,
+                optical_flow: Some(DataGraphOpticalFlowDispatch {
+                    flags: 0x8,
+                    mean_flow_l1_norm_hint: 12,
+                }),
+            },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let dispatch = frame
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Dispatch)
+        .expect("data graph dispatch event");
+    assert_eq!(
+        dispatch.label,
+        "DataGraphDispatch(optical-flow-session, flags 0x1, optical flow flags 0x8 hint 12)"
+    );
+    assert_eq!(
+        dispatch.bind_point,
+        lampas_model::vulkan::data_graph::PIPELINE_BIND_POINT_DATA_GRAPH_ARM
+    );
+    assert_eq!(dispatch.pipeline, Some(pipeline));
+}
+
+#[test]
+fn execution_graph_binds_dispatches_and_records_scratch_and_indirect_edges() {
+    use lampas_model::vulkan::{
+        Buffer, ExecutionGraphPipeline, GraphDispatchInfo, PipelineLayout, PipelineStage, Shader,
+        Specialization,
+    };
+    const EXECUTION_GRAPH_BIND_POINT: u32 = 1_000_134_000;
+    let mut capture = base_capture();
+    let pipeline_layout = id(70);
+    let pipeline = id(71);
+    let scratch = id(72);
+    let infos_buffer = id(73);
+    let count_info_buffer = id(74);
+    let shader = id(75);
+    capture.objects.insert(
+        pipeline_layout,
+        Some(0),
+        "graph-layout".to_owned(),
+        Object::PipelineLayout(PipelineLayout {
+            flags: 0,
+            set_layouts: vec![layout()],
+            push_constants: Vec::new(),
+        }),
+    );
+    capture.objects.insert(
+        shader,
+        Some(0),
+        "graph-shader".to_owned(),
+        Object::Shader(Shader { code: Vec::new() }),
+    );
+    capture.objects.insert(
+        pipeline,
+        Some(0),
+        "execution-graph".to_owned(),
+        Object::ExecutionGraphPipeline(Box::new(ExecutionGraphPipeline {
+            layout: pipeline_layout,
+            stages: vec![PipelineStage {
+                stage: 0x20,
+                module: shader,
+                entry_point: "main".to_owned(),
+                specialization: Specialization::default(),
+                mappings: Vec::new(),
+                node: None,
+            }],
+            libraries: Vec::new(),
+            base_pipeline: None,
+            flags: 0,
+            flags2: 0,
+            nodes: vec![lampas_model::vulkan::ExecutionGraphNode {
+                node_index: 7,
+                name: "root".to_owned(),
+                index: 0,
+            }],
+        })),
+    );
+    for (id_value, name, size) in [
+        (scratch, "scratch", 512u64),
+        (infos_buffer, "infos", 256),
+        (count_info_buffer, "count-info", 128),
+    ] {
+        capture.objects.insert(
+            id_value,
+            Some(0),
+            name.to_owned(),
+            Object::Buffer(Buffer {
+                size,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+    }
+    submit(
+        &mut capture,
+        vec![
+            Command::BindPipeline {
+                bind_point: EXECUTION_GRAPH_BIND_POINT,
+                pipeline,
+            },
+            Command::BindDescriptorSets {
+                bind_point: EXECUTION_GRAPH_BIND_POINT,
+                layout: pipeline_layout,
+                first_set: 0,
+                sets: vec![set()],
+                dynamic_offsets: vec![16, 32],
+            },
+            Command::InitializeGraphScratchMemory {
+                pipeline,
+                scratch: BufferSlice {
+                    buffer: scratch,
+                    offset: 64,
+                },
+                scratch_size: 128,
+            },
+            Command::DispatchGraph {
+                scratch: BufferSlice {
+                    buffer: scratch,
+                    offset: 0,
+                },
+                scratch_size: 128,
+                infos: vec![GraphDispatchInfo {
+                    node_index: 7,
+                    payload_stride: 8,
+                    payloads: vec![vec![1, 2, 3, 4, 5, 6, 7, 8]],
+                }],
+            },
+            Command::DispatchGraphIndirect {
+                scratch: BufferSlice {
+                    buffer: scratch,
+                    offset: 0,
+                },
+                scratch_size: 128,
+                count: 2,
+                infos: BufferSlice {
+                    buffer: infos_buffer,
+                    offset: 32,
+                },
+                stride: 32,
+            },
+            Command::DispatchGraphIndirectCount {
+                scratch: BufferSlice {
+                    buffer: scratch,
+                    offset: 0,
+                },
+                scratch_size: 128,
+                count_info: BufferSlice {
+                    buffer: count_info_buffer,
+                    offset: 16,
+                },
+            },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let initialize = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("InitializeGraphScratchMemory"))
+        .expect("initialize scratch event");
+    assert_eq!(initialize.kind, EventKind::Copy);
+    let edge = initialize
+        .edges
+        .iter()
+        .find(|edge| edge.resource == scratch)
+        .expect("scratch edge");
+    assert_eq!(edge.access, ResourceAccess::ReadWrite);
+    assert_eq!(
+        edge.detail.stage,
+        lampas_frame::access::stage::COMPUTE_SHADER
+    );
+    assert_eq!(
+        edge.detail.reads,
+        lampas_frame::access::bits::SHADER_STORAGE_READ
+    );
+    assert_eq!(
+        edge.detail.writes,
+        lampas_frame::access::bits::SHADER_STORAGE_WRITE
+    );
+    assert_eq!(
+        initialize
+            .edges
+            .iter()
+            .filter(|edge| edge.resource == buffer())
+            .count(),
+        0
+    );
+
+    let dispatch = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("DispatchGraph("))
+        .expect("host dispatch event");
+    assert_eq!(dispatch.kind, EventKind::Dispatch);
+    assert_eq!(dispatch.bind_point, EXECUTION_GRAPH_BIND_POINT);
+    assert_eq!(dispatch.pipeline, Some(pipeline));
+    assert!(
+        dispatch
+            .edges
+            .iter()
+            .any(|edge| { edge.resource == scratch && edge.access == ResourceAccess::ReadWrite })
+    );
+    let descriptor_edge = dispatch
+        .edges
+        .iter()
+        .find(|edge| edge.resource == buffer())
+        .expect("execution graph descriptor edge");
+    assert_eq!(descriptor_edge.access, ResourceAccess::Read);
+    assert_eq!(
+        descriptor_edge.detail.stage,
+        lampas_frame::access::stage::COMPUTE_SHADER
+    );
+
+    let indirect = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("DispatchGraphIndirect("))
+        .expect("indirect dispatch event");
+    assert_eq!(indirect.bind_point, EXECUTION_GRAPH_BIND_POINT);
+    assert_eq!(indirect.pipeline, Some(pipeline));
+    assert!(
+        indirect
+            .edges
+            .iter()
+            .any(|edge| { edge.resource == infos_buffer && edge.access == ResourceAccess::Read })
+    );
+
+    let indirect_count = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("DispatchGraphIndirectCount("))
+        .expect("indirect count dispatch event");
+    assert_eq!(indirect_count.bind_point, EXECUTION_GRAPH_BIND_POINT);
+    assert_eq!(indirect_count.pipeline, Some(pipeline));
+    assert!(
+        indirect_count.edges.iter().any(|edge| {
+            edge.resource == count_info_buffer && edge.access == ResourceAccess::Read
+        })
     );
 }

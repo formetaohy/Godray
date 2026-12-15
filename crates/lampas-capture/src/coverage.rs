@@ -46,39 +46,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_dispatch_graph_amdx,
-    "vkCmdDispatchGraphAMDX",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        scratch: vk::DeviceAddress,
-        scratch_size: vk::DeviceSize,
-        p_count_info: *const vk::DispatchGraphCountInfoAMDX
-    ]
-);
-forwarded_command!(
-    cmd_dispatch_graph_indirect_amdx,
-    "vkCmdDispatchGraphIndirectAMDX",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        scratch: vk::DeviceAddress,
-        scratch_size: vk::DeviceSize,
-        p_count_info: *const vk::DispatchGraphCountInfoAMDX
-    ]
-);
-forwarded_command!(
-    cmd_dispatch_graph_indirect_count_amdx,
-    "vkCmdDispatchGraphIndirectCountAMDX",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        scratch: vk::DeviceAddress,
-        scratch_size: vk::DeviceSize,
-        count_info: vk::DeviceAddress
-    ]
-);
-forwarded_command!(
     cmd_encode_video_khr,
     "vkCmdEncodeVideoKHR",
     (),
@@ -97,17 +64,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_initialize_graph_scratch_memory_amdx,
-    "vkCmdInitializeGraphScratchMemoryAMDX",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        execution_graph: vk::Pipeline,
-        scratch: vk::DeviceAddress,
-        scratch_size: vk::DeviceSize
-    ]
-);
-forwarded_command!(
     cmd_refresh_objects_khr,
     "vkCmdRefreshObjectsKHR",
     (),
@@ -122,16 +78,8 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
         "vkCmdDecodeVideoKHR" => entry(cmd_decode_video_khr as *const ()),
-        "vkCmdDispatchGraphAMDX" => entry(cmd_dispatch_graph_amdx as *const ()),
-        "vkCmdDispatchGraphIndirectAMDX" => entry(cmd_dispatch_graph_indirect_amdx as *const ()),
-        "vkCmdDispatchGraphIndirectCountAMDX" => {
-            entry(cmd_dispatch_graph_indirect_count_amdx as *const ())
-        }
         "vkCmdEncodeVideoKHR" => entry(cmd_encode_video_khr as *const ()),
         "vkCmdEndVideoCodingKHR" => entry(cmd_end_video_coding_khr as *const ()),
-        "vkCmdInitializeGraphScratchMemoryAMDX" => {
-            entry(cmd_initialize_graph_scratch_memory_amdx as *const ())
-        }
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
         _ => None,
     }

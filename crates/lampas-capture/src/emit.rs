@@ -12,6 +12,7 @@ pub mod data_graph;
 pub mod descriptor;
 pub mod draw;
 pub mod dynamic;
+pub mod execution_graph;
 pub mod indirect;
 pub mod marker;
 pub mod memory_indirect;

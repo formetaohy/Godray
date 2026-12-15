@@ -762,6 +762,7 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
             entry_point: "main".to_owned(),
             specialization: Specialization::default(),
             mappings: Vec::new(),
+            node: None,
         },
         flags: 1,
         flags2: 2,
@@ -1662,20 +1663,172 @@ fn tensors_and_cuda_extras_round_trip_through_command_encoding() {
 
 #[test]
 fn data_graph_dispatch_round_trips() {
+    use lampas_model::vulkan::DataGraphOpticalFlowDispatch;
     use lampas_model::vulkan::command::{put_object, tag};
     let mut writer = Writer::new();
     writer.u8(tag::DATA_GRAPH_DISPATCH);
     put_object(&mut writer, ObjectId::from_raw(17));
     writer.u64(0x2);
+    writer.bool(true);
+    DataGraphOpticalFlowDispatch {
+        flags: 0x8,
+        mean_flow_l1_norm_hint: 12,
+    }
+    .encode(&mut writer);
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
     let command = Command::decode(&mut reader).unwrap();
     reader.finish().unwrap();
-    let Command::DataGraphDispatch { session, flags } = &command else {
+    let Command::DataGraphDispatch {
+        session,
+        flags,
+        optical_flow,
+    } = &command
+    else {
         panic!("unexpected command {command:?}");
     };
     assert_eq!(*session, ObjectId::from_raw(17));
     assert_eq!(*flags, 0x2);
+    assert_eq!(
+        *optical_flow,
+        Some(DataGraphOpticalFlowDispatch {
+            flags: 0x8,
+            mean_flow_l1_norm_hint: 12,
+        })
+    );
     assert!(command.is_action());
-    assert_eq!(command.to_string(), "DataGraphDispatch(#17, flags 0x2)");
+    assert_eq!(
+        command.to_string(),
+        "DataGraphDispatch(#17, flags 0x2, optical flow flags 0x8 hint 12)"
+    );
+}
+
+#[test]
+fn execution_graph_commands_round_trip_all_variants() {
+    use lampas_model::vulkan::GraphDispatchInfo;
+    use lampas_model::vulkan::command::{put_buffer_slice, put_object, tag};
+    let slice = |buffer: u32, offset: u64| BufferSlice {
+        buffer: ObjectId::from_raw(buffer),
+        offset,
+    };
+    let decode = |writer: Writer| {
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        let command = Command::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        command
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::INITIALIZE_GRAPH_SCRATCH_MEMORY);
+    put_object(&mut writer, ObjectId::from_raw(9));
+    put_buffer_slice(&mut writer, &slice(4, 64));
+    writer.u64(256);
+    let command = decode(writer);
+    let Command::InitializeGraphScratchMemory {
+        pipeline,
+        scratch,
+        scratch_size,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*pipeline, ObjectId::from_raw(9));
+    assert_eq!(*scratch, slice(4, 64));
+    assert_eq!(*scratch_size, 256);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "InitializeGraphScratchMemory(#9, #4+64, size 256)"
+    );
+
+    let infos = vec![
+        GraphDispatchInfo {
+            node_index: 7,
+            payload_stride: 16,
+            payloads: vec![vec![1; 16], vec![2; 16]],
+        },
+        GraphDispatchInfo {
+            node_index: 11,
+            payload_stride: 0,
+            payloads: Vec::new(),
+        },
+    ];
+    let mut writer = Writer::new();
+    writer.u8(tag::DISPATCH_GRAPH);
+    put_buffer_slice(&mut writer, &slice(5, 0));
+    writer.u64(512);
+    writer.count(infos.len()).unwrap();
+    for info in &infos {
+        info.encode(&mut writer).unwrap();
+    }
+    let command = decode(writer);
+    let Command::DispatchGraph {
+        scratch,
+        scratch_size,
+        infos: decoded_infos,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*scratch, slice(5, 0));
+    assert_eq!(*scratch_size, 512);
+    assert_eq!(*decoded_infos, infos);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "DispatchGraph(#5+0, size 512, 2 infos)"
+    );
+    assert!(command.deep_bytes() > std::mem::size_of::<Command>() as u64);
+
+    let mut writer = Writer::new();
+    writer.u8(tag::DISPATCH_GRAPH_INDIRECT);
+    put_buffer_slice(&mut writer, &slice(6, 8));
+    writer.u64(1024);
+    writer.u32(3);
+    put_buffer_slice(&mut writer, &slice(7, 16));
+    writer.u64(32);
+    let command = decode(writer);
+    let Command::DispatchGraphIndirect {
+        scratch,
+        scratch_size,
+        count,
+        infos,
+        stride,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*scratch, slice(6, 8));
+    assert_eq!(*scratch_size, 1024);
+    assert_eq!(*count, 3);
+    assert_eq!(*infos, slice(7, 16));
+    assert_eq!(*stride, 32);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "DispatchGraphIndirect(#6+8, size 1024, 3 infos at #7+16 stride 32)"
+    );
+
+    let mut writer = Writer::new();
+    writer.u8(tag::DISPATCH_GRAPH_INDIRECT_COUNT);
+    put_buffer_slice(&mut writer, &slice(8, 32));
+    writer.u64(2048);
+    put_buffer_slice(&mut writer, &slice(10, 48));
+    let command = decode(writer);
+    let Command::DispatchGraphIndirectCount {
+        scratch,
+        scratch_size,
+        count_info,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*scratch, slice(8, 32));
+    assert_eq!(*scratch_size, 2048);
+    assert_eq!(*count_info, slice(10, 48));
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "DispatchGraphIndirectCount(#8+32, size 2048, count info #10+48)"
+    );
 }

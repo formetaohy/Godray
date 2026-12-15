@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, FrameOp};
@@ -34,18 +34,20 @@ pub struct Span {
 
 pub type MemorySegments = Vec<(u64, Vec<u8>)>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PatchKind {
     Handle,
     Reference,
     Address,
     AddressOptional,
+    NodeIndex,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PatchPosition {
     offset: u64,
     kind: PatchKind,
+    node: u32,
 }
 
 impl PatchPosition {
@@ -54,6 +56,7 @@ impl PatchPosition {
             PatchKind::Handle => handle_size as u64,
             PatchKind::Reference => INSTANCE_REFERENCE_BYTES,
             PatchKind::Address | PatchKind::AddressOptional => DEVICE_ADDRESS_BYTES,
+            PatchKind::NodeIndex => 4,
         }
     }
 }
@@ -162,6 +165,7 @@ struct HandleTable {
 struct Translated {
     offset: u64,
     kind: PatchKind,
+    node: u32,
 }
 
 impl Translated {
@@ -170,6 +174,7 @@ impl Translated {
             PatchKind::Handle => handle_size as u64,
             PatchKind::Reference => INSTANCE_REFERENCE_BYTES,
             PatchKind::Address | PatchKind::AddressOptional => DEVICE_ADDRESS_BYTES,
+            PatchKind::NodeIndex => 4,
         }
     }
 }
@@ -243,8 +248,18 @@ impl Patcher {
             }
             let mut stream = capture.command_stream(recording)?;
             let mut ordinal = 0usize;
+            let mut bound_execution_graph = None;
             while let Some(command) = stream.next_command() {
                 let command = command?;
+                if let Command::BindPipeline {
+                    bind_point,
+                    pipeline,
+                } = &*command
+                    && *bind_point
+                        == lampas_model::vulkan::execution_graph::PIPELINE_BIND_POINT_EXECUTION_GRAPH_AMDX
+                {
+                    bound_execution_graph = Some(*pipeline);
+                }
                 declare_positions(
                     capture,
                     recording,
@@ -255,6 +270,8 @@ impl Patcher {
                     &addresses,
                     &handle_tables,
                     &references,
+                    Some(&scene.execution_graph_nodes),
+                    bound_execution_graph,
                     &mut positions,
                 )?;
                 ordinal += 1;
@@ -270,6 +287,7 @@ impl Patcher {
                 .push(PatchPosition {
                     offset: patch.offset,
                     kind: PatchKind::Address,
+                    node: 0,
                 });
         }
         for chain in capture.acceleration_builds.values() {
@@ -416,6 +434,7 @@ impl Patcher {
                     Translated {
                         offset,
                         kind: position.kind,
+                        node: position.node,
                     },
                 ));
             }
@@ -604,6 +623,7 @@ impl Patcher {
                     None
                 }
             }
+            PatchKind::NodeIndex => Some(position.node.to_le_bytes().to_vec()),
         };
         let Some(replacement) = replacement else {
             return Ok(());
@@ -719,6 +739,19 @@ impl<'a> VirtualMemory<'a> {
         self.bytes_at(buffer, ContentStage::Start)
     }
 
+    fn bytes_any(&mut self, buffer: ObjectId) -> Result<Option<&[u8]>, Error> {
+        let has_start = match self.bytes_at(buffer, ContentStage::Start) {
+            Ok(Some(_)) => true,
+            Ok(None) | Err(Error::IncompleteContent(..)) => false,
+            Err(error) => return Err(error),
+        };
+        if has_start {
+            self.bytes_at(buffer, ContentStage::Start)
+        } else {
+            self.bytes_at(buffer, ContentStage::End)
+        }
+    }
+
     fn bytes_at(&mut self, buffer: ObjectId, stage: ContentStage) -> Result<Option<&[u8]>, Error> {
         let key = (buffer, stage);
         if !self.buffers.contains_key(&key) {
@@ -807,6 +840,8 @@ fn declare_positions(
     addresses: &AddressSpace,
     handle_tables: &BTreeMap<usize, HandleTable>,
     references: &BTreeMap<u64, u64>,
+    execution_graph_nodes: Option<&HashMap<ObjectId, HashMap<u32, u32>>>,
+    bound_pipeline: Option<ObjectId>,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
     if let Some(regions) = command.sbt_regions() {
@@ -850,6 +885,7 @@ fn declare_positions(
                     .push(PatchPosition {
                         offset: patch.offset,
                         kind: PatchKind::Address,
+                        node: 0,
                     });
             }
         }
@@ -876,6 +912,7 @@ fn declare_positions(
                     .push(PatchPosition {
                         offset,
                         kind: PatchKind::Address,
+                        node: 0,
                     });
                 table_positions(
                     capture,
@@ -922,6 +959,7 @@ fn declare_positions(
                     entries.push(PatchPosition {
                         offset: base + field,
                         kind: PatchKind::Address,
+                        node: 0,
                     });
                 }
             }
@@ -956,6 +994,7 @@ fn declare_positions(
                 entries.push(PatchPosition {
                     offset: base,
                     kind: PatchKind::Address,
+                    node: 0,
                 });
             }
         }
@@ -1003,6 +1042,7 @@ fn declare_positions(
                     entries.push(PatchPosition {
                         offset: base + field,
                         kind: PatchKind::AddressOptional,
+                        node: 0,
                     });
                 }
             }
@@ -1026,6 +1066,99 @@ fn declare_positions(
                 .or_default()
                 .extend(serialized_positions(content, source.offset, kind)?);
         }
+        Command::DispatchGraphIndirect {
+            count,
+            infos,
+            stride,
+            ..
+        } => {
+            if infos.buffer.is_none() || *count == 0 {
+                return Ok(());
+            }
+            declare_graph_infos(
+                capture,
+                memory,
+                addresses,
+                execution_graph_nodes,
+                bound_pipeline,
+                infos.buffer,
+                infos.offset,
+                *count,
+                *stride,
+                positions,
+            )?;
+        }
+        Command::DispatchGraphIndirectCount { count_info, .. } => {
+            if count_info.buffer.is_none() {
+                return Ok(());
+            }
+            let count;
+            let infos_address;
+            let stride;
+            {
+                let Some(content) = memory.bytes_any(count_info.buffer)? else {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "buffer #{} has no captured content for an execution graph indirect count info, so replay cannot relocate it",
+                        count_info.buffer.raw()
+                    )));
+                };
+                let start = usize::try_from(count_info.offset).map_err(|_| {
+                    Error::UnsupportedCapture(
+                        "an execution graph indirect count info offset does not fit this host"
+                            .to_owned(),
+                    )
+                })?;
+                let bytes = content.get(start..start.saturating_add(24)).ok_or_else(|| {
+                    Error::UnsupportedCapture(format!(
+                        "buffer #{} captured content does not cover an execution graph indirect count info at offset {}",
+                        count_info.buffer.raw(),
+                        count_info.offset
+                    ))
+                })?;
+                count = u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes"));
+                infos_address = u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes"));
+                stride = u64::from_le_bytes(bytes[16..24].try_into().expect("eight bytes"));
+            }
+            let kind = if count == 0 {
+                PatchKind::AddressOptional
+            } else {
+                PatchKind::Address
+            };
+            positions
+                .entry(count_info.buffer)
+                .or_default()
+                .push(PatchPosition {
+                    offset: count_info.offset + 8,
+                    kind,
+                    node: 0,
+                });
+            if count == 0 {
+                return Ok(());
+            }
+            let Some(device) = addresses.device_of(count_info.buffer) else {
+                return Err(Error::UnsupportedCapture(
+                    "an execution graph indirect count info belongs to a buffer without a captured device, so replay cannot relocate its infos address"
+                        .to_owned(),
+                ));
+            };
+            let Some((infos_buffer, infos_offset)) = addresses.locate(infos_address, device) else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "an execution graph indirect count info points at device address {infos_address:#x}, which no captured buffer on the same device owns, so replay cannot relocate the infos"
+                )));
+            };
+            declare_graph_infos(
+                capture,
+                memory,
+                addresses,
+                execution_graph_nodes,
+                bound_pipeline,
+                infos_buffer,
+                infos_offset,
+                count,
+                stride,
+                positions,
+            )?;
+        }
         _ => {}
     }
     Ok(())
@@ -1036,6 +1169,181 @@ fn acceleration_structure_kind(capture: &Capture, structure: ObjectId) -> Option
         Some(Object::AccelerationStructure(structure)) => Some(structure.kind),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+struct GraphDispatchInfoBytes {
+    node_index: u32,
+    payload_count: u32,
+    payloads: u64,
+    payload_stride: u64,
+}
+
+fn graph_dispatch_info_at(content: &[u8], offset: u64) -> Result<GraphDispatchInfoBytes, Error> {
+    let start = usize::try_from(offset).map_err(|_| {
+        Error::UnsupportedCapture(
+            "an execution graph dispatch info offset does not fit this host".to_owned(),
+        )
+    })?;
+    let end = start.checked_add(24).ok_or_else(|| {
+        Error::UnsupportedCapture(
+            "an execution graph dispatch info offset overflows its own byte space".to_owned(),
+        )
+    })?;
+    let bytes = content.get(start..end).ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "captured buffer content does not cover an execution graph dispatch info at offset {offset}"
+        ))
+    })?;
+    Ok(GraphDispatchInfoBytes {
+        node_index: u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")),
+        payload_count: u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")),
+        payloads: u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes")),
+        payload_stride: u64::from_le_bytes(bytes[16..24].try_into().expect("eight bytes")),
+    })
+}
+
+fn declare_graph_infos(
+    capture: &Capture,
+    memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
+    execution_graph_nodes: Option<&HashMap<ObjectId, HashMap<u32, u32>>>,
+    bound_pipeline: Option<ObjectId>,
+    buffer: ObjectId,
+    offset: u64,
+    count: u32,
+    stride: u64,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    if count == 0 {
+        return Ok(());
+    }
+    if stride < 24 {
+        return Err(Error::UnsupportedCapture(
+            "an execution graph dispatch infos stride is smaller than its dispatch info structure"
+                .to_owned(),
+        ));
+    }
+    let total = u64::from(count).checked_mul(stride).ok_or_else(|| {
+        Error::UnsupportedCapture(
+            "an execution graph dispatch infos byte count overflows its own byte space".to_owned(),
+        )
+    })?;
+    let size = buffer_size(capture, buffer)?;
+    if offset.checked_add(total).is_none_or(|end| end > size) {
+        return Err(Error::UnsupportedCapture(format!(
+            "execution graph dispatch infos in buffer #{} reach past its {size} captured bytes",
+            buffer.raw()
+        )));
+    }
+    let mut infos = Vec::with_capacity((count as usize).min(1 << 16));
+    {
+        let Some(content) = memory.bytes_any(buffer)? else {
+            return Err(Error::UnsupportedCapture(format!(
+                "buffer #{} has no captured content for execution graph dispatch infos, so replay cannot relocate them",
+                buffer.raw()
+            )));
+        };
+        for index in 0..u64::from(count) {
+            let info_offset = offset.checked_add(index * stride).ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "an execution graph dispatch info offset overflows its own byte space"
+                        .to_owned(),
+                )
+            })?;
+            infos.push(graph_dispatch_info_at(content, info_offset)?);
+        }
+    }
+    let Some(pipeline) = bound_pipeline else {
+        return Err(Error::UnsupportedCapture(
+            "an execution graph dispatch command ran without a bound execution graph pipeline, so replay cannot map its node indices"
+                .to_owned(),
+        ));
+    };
+    let device = addresses.device_of(buffer);
+    for (index, info) in infos.iter().enumerate() {
+        let info_offset = offset + index as u64 * stride;
+        let replay_node = execution_graph_nodes
+            .and_then(|nodes| nodes.get(&pipeline))
+            .and_then(|nodes| nodes.get(&info.node_index).copied())
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "an execution graph dispatch info names captured node index {}, which the captured pipeline never queried for a node index",
+                    info.node_index
+                ))
+            })?;
+        {
+            let entries = positions.entry(buffer).or_default();
+            entries.push(PatchPosition {
+                offset: info_offset,
+                kind: PatchKind::NodeIndex,
+                node: replay_node,
+            });
+            entries.push(PatchPosition {
+                offset: info_offset + 8,
+                kind: if info.payload_count == 0 {
+                    PatchKind::AddressOptional
+                } else {
+                    PatchKind::Address
+                },
+                node: 0,
+            });
+        }
+        if info.payload_count == 0 {
+            continue;
+        }
+        if info.payload_stride == 0 {
+            return Err(Error::UnsupportedCapture(
+                "an execution graph dispatch info declares payloads with a zero stride".to_owned(),
+            ));
+        }
+        if info.payloads == 0 {
+            return Err(Error::UnsupportedCapture(
+                "an execution graph dispatch info declares payloads with a null device address"
+                    .to_owned(),
+            ));
+        }
+        let Some((target, target_offset)) =
+            device.and_then(|device| addresses.locate(info.payloads, device))
+        else {
+            return Err(Error::UnsupportedCapture(format!(
+                "an execution graph dispatch info points its payloads at device address {:#x}, which no captured buffer on the same device owns, so replay cannot relocate them",
+                info.payloads
+            )));
+        };
+        let payload_bytes = u64::from(info.payload_count)
+            .checked_mul(info.payload_stride)
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "execution graph dispatch payload bytes overflow their own byte space"
+                        .to_owned(),
+                )
+            })?;
+        let target_size = buffer_size(capture, target)?;
+        if target_offset
+            .checked_add(payload_bytes)
+            .is_none_or(|end| end > target_size)
+        {
+            return Err(Error::UnsupportedCapture(format!(
+                "execution graph dispatch payloads in buffer #{} reach past its {target_size} captured bytes",
+                target.raw()
+            )));
+        }
+        let entries = positions.entry(target).or_default();
+        for payload in 0..u64::from(info.payload_count) {
+            let start = target_offset + payload * info.payload_stride;
+            let mut word = 0u64;
+            while word + 8 <= info.payload_stride {
+                entries.push(PatchPosition {
+                    offset: start + word,
+                    kind: PatchKind::AddressOptional,
+                    node: 0,
+                });
+                word += 8;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dgc_positions(
@@ -1084,6 +1392,7 @@ fn dgc_positions(
                     entries.push(PatchPosition {
                         offset,
                         kind: PatchKind::Address,
+                        node: 0,
                     });
                 }
             }
@@ -1137,7 +1446,11 @@ fn dgc_positions(
                                 stream.buffer.raw()
                             )));
                         }
-                        entries.push(PatchPosition { offset, kind });
+                        entries.push(PatchPosition {
+                            offset,
+                            kind,
+                            node: 0,
+                        });
                     }
                 }
             }
@@ -1207,6 +1520,7 @@ fn serialized_positions(data: &[u8], base: u64, kind: u32) -> Result<Vec<PatchPo
             .map(|index| PatchPosition {
                 offset: base + SERIALIZED_HEADER_BYTES + index * DEVICE_ADDRESS_BYTES,
                 kind: PatchKind::Reference,
+                node: 0,
             })
             .collect());
     }
@@ -1258,6 +1572,7 @@ fn serialized_positions(data: &[u8], base: u64, kind: u32) -> Result<Vec<PatchPo
             positions.push(PatchPosition {
                 offset: base + cursor + index * DEVICE_ADDRESS_BYTES,
                 kind: PatchKind::Address,
+                node: 0,
             });
         }
         cursor += payload;
@@ -1280,6 +1595,7 @@ fn record_positions(
     entries.push(PatchPosition {
         offset,
         kind: PatchKind::Handle,
+        node: 0,
     });
     if handle_size == 0 || length <= handle_size {
         return Ok(());
@@ -1315,6 +1631,7 @@ fn record_positions(
                 entries.push(PatchPosition {
                     offset: slot,
                     kind: PatchKind::Address,
+                    node: 0,
                 });
             }
         }
@@ -1589,6 +1906,7 @@ fn direct_instance_reference_span(
         entries.push(PatchPosition {
             offset: at,
             kind: PatchKind::Reference,
+            node: 0,
         });
     }
     Ok(())
@@ -1665,6 +1983,7 @@ fn pointer_array_span(
             .push(PatchPosition {
                 offset,
                 kind: PatchKind::Address,
+                node: 0,
             });
         let pointer = u64::from_le_bytes(*bytes);
         if pointer == 0 {
@@ -1697,6 +2016,7 @@ fn pointer_array_span(
         positions.entry(target).or_default().push(PatchPosition {
             offset: at,
             kind: PatchKind::Reference,
+            node: 0,
         });
     }
     Ok(())
@@ -1815,6 +2135,9 @@ fn apply(
                 let address = addresses.replay_address(target)?.saturating_add(offset);
                 slice.copy_from_slice(&address.to_le_bytes());
             }
+        }
+        PatchKind::NodeIndex => {
+            slice.copy_from_slice(&position.node.to_le_bytes());
         }
     }
     Ok(())
@@ -1944,6 +2267,7 @@ fn propagate_positions(
             PatchKind::Reference => 1,
             PatchKind::Address => 2,
             PatchKind::AddressOptional => 3,
+            PatchKind::NodeIndex => 4,
         }
     }
     let mut by_destination: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
@@ -1984,6 +2308,7 @@ fn propagate_positions(
                     mapped.push(PatchPosition {
                         offset,
                         kind: position.kind,
+                        node: position.node,
                     });
                 }
                 if mapped.is_empty() {
@@ -1992,12 +2317,12 @@ fn propagate_positions(
                 let mut grew = false;
                 {
                     let entry = positions.entry(edge.source).or_default();
-                    let known: BTreeSet<(u64, u8)> = entry
+                    let known: BTreeSet<(u64, u8, u32)> = entry
                         .iter()
-                        .map(|position| (position.offset, kind_code(position.kind)))
+                        .map(|position| (position.offset, kind_code(position.kind), position.node))
                         .collect();
                     for position in mapped {
-                        let key = (position.offset, kind_code(position.kind));
+                        let key = (position.offset, kind_code(position.kind), position.node);
                         if known.contains(&key) {
                             continue;
                         }
@@ -2152,6 +2477,7 @@ mod tests {
             vec![PatchPosition {
                 offset: 0x10,
                 kind: PatchKind::Address,
+                node: 0,
             }],
         )]);
         let bindings = BTreeMap::from([(buffer(), (memory, 0x100))]);
@@ -2172,6 +2498,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Handle,
+                node: 0,
             },
             8,
             &tokens,
@@ -2188,6 +2515,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Handle,
+                node: 0,
             },
             8,
             &tokens,
@@ -2204,6 +2532,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Handle,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2221,6 +2550,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Reference,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2236,6 +2566,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Reference,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2252,6 +2583,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Reference,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2268,6 +2600,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Reference,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2297,6 +2630,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Address,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2312,6 +2646,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Address,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2328,6 +2663,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Address,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2344,6 +2680,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Address,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2389,6 +2726,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Address,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2405,6 +2743,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Address,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2422,6 +2761,7 @@ mod tests {
             vec![PatchPosition {
                 offset: 16,
                 kind: PatchKind::Handle,
+                node: 0,
             }],
         )]);
         let edges = vec![
@@ -2439,6 +2779,7 @@ mod tests {
             vec![PatchPosition {
                 offset: 8,
                 kind: PatchKind::Reference,
+                node: 0,
             }],
         )]);
         let edges = vec![edge(2, 1, 0, 0, 64), edge(1, 2, 8, 0, 64)];
@@ -2451,6 +2792,7 @@ mod tests {
             vec![PatchPosition {
                 offset: 8,
                 kind: PatchKind::Address,
+                node: 0,
             }],
         )]);
         let edges = vec![edge(1, 2, u64::MAX, 0, 16)];
@@ -2479,6 +2821,8 @@ mod tests {
             &AddressSpace::default(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            None,
+            None,
             &mut positions,
         )
         .unwrap();
@@ -2504,6 +2848,8 @@ mod tests {
             &AddressSpace::default(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            None,
+            None,
             &mut positions,
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
@@ -2710,6 +3056,7 @@ mod tests {
                     vec![PatchPosition {
                         offset: 0,
                         kind: PatchKind::Handle,
+                        node: 0,
                     }],
                 ),
                 (
@@ -2717,6 +3064,7 @@ mod tests {
                     vec![PatchPosition {
                         offset: 0,
                         kind: PatchKind::Handle,
+                        node: 0,
                     }],
                 ),
             ]),
@@ -2861,6 +3209,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Reference,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2877,6 +3226,7 @@ mod tests {
             PatchPosition {
                 offset: 0,
                 kind: PatchKind::Reference,
+                node: 0,
             },
             8,
             &BTreeMap::new(),
@@ -2887,5 +3237,233 @@ mod tests {
             storage,
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+    }
+
+    #[test]
+    fn execution_graph_indirect_patches_relocate_node_indices_and_payload_addresses() {
+        let infos = ObjectId::from_raw(20);
+        let payload = ObjectId::from_raw(21);
+        let count_info = ObjectId::from_raw(22);
+        let pipeline = ObjectId::from_raw(30);
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        for (id, size) in [(infos, 128u64), (payload, 64), (count_info, 128)] {
+            capture.objects.insert(
+                id,
+                Some(0),
+                String::new(),
+                Object::Buffer(Buffer {
+                    size,
+                    usage: 0,
+                    usage_flags2: false,
+                    flags: 0,
+                    sharing_mode: 0,
+                    queue_families: Vec::new(),
+                    external_handle_types: 0,
+                    memory: MemoryBinding::default(),
+                }),
+            );
+        }
+        let mut infos_data = vec![0u8; 128];
+        infos_data[8..12].copy_from_slice(&100u32.to_le_bytes());
+        infos_data[12..16].copy_from_slice(&1u32.to_le_bytes());
+        infos_data[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        infos_data[24..32].copy_from_slice(&16u64.to_le_bytes());
+        let mut payload_data = vec![0u8; 64];
+        payload_data[0..8].copy_from_slice(&0x1008u64.to_le_bytes());
+        payload_data[8..16].copy_from_slice(&123u64.to_le_bytes());
+        let mut count_data = vec![0u8; 128];
+        count_data[4..8].copy_from_slice(&1u32.to_le_bytes());
+        count_data[12..20].copy_from_slice(&0x2008u64.to_le_bytes());
+        count_data[20..28].copy_from_slice(&32u64.to_le_bytes());
+        for (id, data) in [
+            (infos, infos_data.clone()),
+            (payload, payload_data.clone()),
+            (count_info, count_data.clone()),
+        ] {
+            let mut content = ResourceContent::default();
+            content.insert(snapshot(id, data));
+            capture.contents.insert((0, id), content);
+        }
+        let spaces = AddressSpace {
+            captured: BTreeMap::from([(
+                0,
+                vec![
+                    CapturedRange {
+                        base: 0x1000,
+                        end: 0x1040,
+                        buffer: payload,
+                    },
+                    CapturedRange {
+                        base: 0x2000,
+                        end: 0x2080,
+                        buffer: infos,
+                    },
+                    CapturedRange {
+                        base: 0x3000,
+                        end: 0x3080,
+                        buffer: count_info,
+                    },
+                ],
+            )]),
+            replay: BTreeMap::from([
+                (infos, 0x9000u64),
+                (payload, 0xa000u64),
+                (count_info, 0xb000u64),
+            ]),
+            replay_ranges: vec![(0x9000, 0x9080), (0xa000, 0xa040), (0xb000, 0xb080)],
+            devices: BTreeMap::from([(infos, 0), (payload, 0), (count_info, 0)]),
+        };
+        let nodes = HashMap::from([(pipeline, HashMap::from([(100u32, 7u32)]))]);
+        let empty_tables = BTreeMap::new();
+        let empty_references = BTreeMap::new();
+        let command = Command::DispatchGraphIndirect {
+            scratch: BufferSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+            scratch_size: 0,
+            count: 1,
+            infos: BufferSlice {
+                buffer: infos,
+                offset: 8,
+            },
+            stride: 32,
+        };
+        let mut positions = BTreeMap::new();
+        declare_positions(
+            &capture,
+            1,
+            0,
+            &command,
+            &FrameScan::default(),
+            &mut VirtualMemory::new(&capture, 0),
+            &spaces,
+            &empty_tables,
+            &empty_references,
+            Some(&nodes),
+            Some(pipeline),
+            &mut positions,
+        )
+        .unwrap();
+        let info_positions = positions.get(&infos).unwrap();
+        assert_eq!(
+            info_positions
+                .iter()
+                .map(|position| (position.offset, position.kind, position.node))
+                .collect::<Vec<_>>(),
+            vec![(8, PatchKind::NodeIndex, 7), (16, PatchKind::Address, 0)]
+        );
+        let payload_positions = positions.get(&payload).unwrap();
+        assert_eq!(
+            payload_positions
+                .iter()
+                .map(|position| (position.offset, position.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, PatchKind::AddressOptional),
+                (8, PatchKind::AddressOptional)
+            ]
+        );
+        let empty = BTreeMap::new();
+        let mut patched_infos = infos_data.clone();
+        for position in info_positions {
+            apply(
+                *position,
+                0,
+                &empty,
+                &empty_references,
+                &spaces,
+                0,
+                &mut patched_infos,
+                infos,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            u32::from_le_bytes(patched_infos[8..12].try_into().unwrap()),
+            7
+        );
+        assert_eq!(
+            u64::from_le_bytes(patched_infos[16..24].try_into().unwrap()),
+            0xa000
+        );
+        let mut patched_payload = payload_data.clone();
+        for position in payload_positions {
+            apply(
+                *position,
+                0,
+                &empty,
+                &empty_references,
+                &spaces,
+                0,
+                &mut patched_payload,
+                payload,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            u64::from_le_bytes(patched_payload[0..8].try_into().unwrap()),
+            0xa008
+        );
+        assert_eq!(
+            u64::from_le_bytes(patched_payload[8..16].try_into().unwrap()),
+            123
+        );
+
+        let command = Command::DispatchGraphIndirectCount {
+            scratch: BufferSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+            scratch_size: 0,
+            count_info: BufferSlice {
+                buffer: count_info,
+                offset: 4,
+            },
+        };
+        let mut positions = BTreeMap::new();
+        declare_positions(
+            &capture,
+            1,
+            0,
+            &command,
+            &FrameScan::default(),
+            &mut VirtualMemory::new(&capture, 0),
+            &spaces,
+            &empty_tables,
+            &empty_references,
+            Some(&nodes),
+            Some(pipeline),
+            &mut positions,
+        )
+        .unwrap();
+        let count_positions = positions.get(&count_info).unwrap();
+        assert_eq!(
+            count_positions
+                .iter()
+                .map(|position| (position.offset, position.kind))
+                .collect::<Vec<_>>(),
+            vec![(12, PatchKind::Address)]
+        );
+        let mut patched_count = count_data.clone();
+        for position in count_positions {
+            apply(
+                *position,
+                0,
+                &empty,
+                &empty_references,
+                &spaces,
+                0,
+                &mut patched_count,
+                count_info,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            u64::from_le_bytes(patched_count[12..20].try_into().unwrap()),
+            0x9008
+        );
+        assert!(positions.contains_key(&infos));
+        assert!(positions.contains_key(&payload));
     }
 }

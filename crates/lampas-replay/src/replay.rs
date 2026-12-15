@@ -444,6 +444,74 @@ fn capture_has_ray_tracing(capture: &Capture) -> bool {
     })
 }
 
+fn capture_has_execution_graph(capture: &Capture) -> bool {
+    capture.objects.iter().any(|entry| {
+        matches!(
+            entry.object,
+            lampas_model::vulkan::Object::ExecutionGraphPipeline(_)
+        )
+    })
+}
+
+fn adopt_execution_graph_nodes(
+    scene: &mut Scene,
+    capture: &Capture,
+    federation: &crate::federation::Federation,
+) -> Result<(), Error> {
+    use lampas_model::vulkan::execution_graph as eg;
+    for entry in capture.objects.iter() {
+        let Object::ExecutionGraphPipeline(pipeline) = &entry.object else {
+            continue;
+        };
+        let Some(handle) = scene.execution_graph_pipelines.get(&entry.id).copied() else {
+            continue;
+        };
+        let realm = scene.owner(entry.id)?;
+        let Some(query) = federation.realms[realm]
+            .optional
+            .get_execution_graph_pipeline_node_index_amdx
+        else {
+            if pipeline.nodes.is_empty() {
+                continue;
+            }
+            return Err(Error::MissingExtension("VK_AMDX_shader_enqueue"));
+        };
+        let mut nodes = HashMap::new();
+        for node in &pipeline.nodes {
+            let name = std::ffi::CString::new(node.name.as_bytes()).map_err(|_| {
+                Error::UnsupportedCapture(
+                    "a captured execution graph node name contains an interior null byte"
+                        .to_owned(),
+                )
+            })?;
+            let info = eg::PipelineShaderStageNodeCreateInfoAmdx {
+                s_type: eg::STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NODE_CREATE_INFO_AMDX,
+                p_next: std::ptr::null(),
+                p_name: name.as_ptr(),
+                index: node.index,
+            };
+            let mut replay = 0u32;
+            let result = unsafe {
+                query(
+                    federation.realms[realm].device.handle(),
+                    handle,
+                    &info,
+                    &mut replay,
+                )
+            };
+            if result != vk::Result::SUCCESS {
+                return Err(Error::Vulkan {
+                    call: "vkGetExecutionGraphPipelineNodeIndexAMDX",
+                    source: result,
+                });
+            }
+            nodes.insert(node.node_index, replay);
+        }
+        scene.execution_graph_nodes.insert(entry.id, nodes);
+    }
+    Ok(())
+}
+
 fn execute_core(
     capture: &Capture,
     options: &Options,
@@ -542,8 +610,9 @@ fn execute_core_with(
             ));
         }
     }
-    let needs_early_compilation =
-        instrumentation.is_some() || !compiling.is_empty() && capture_has_ray_tracing(capture);
+    let needs_early_compilation = instrumentation.is_some()
+        || !compiling.is_empty()
+            && (capture_has_ray_tracing(capture) || capture_has_execution_graph(capture));
     if needs_early_compilation {
         for (_, worker) in std::mem::take(&mut compiling) {
             trace("join pipeline compilation");
@@ -551,6 +620,9 @@ fn execute_core_with(
                 .join()
                 .expect("lampas pipeline compilation thread must not panic")?;
             scene.adopt_pipelines(&compiled, capture)?;
+        }
+        if capture_has_execution_graph(capture) {
+            adopt_execution_graph_nodes(&mut scene, capture, &federation)?;
         }
     }
     for (realm_index, realm) in federation.realms.iter().enumerate() {
@@ -1980,6 +2052,14 @@ impl Replayer {
                     *self
                         .scene
                         .compute_pipelines
+                        .get(pipeline)
+                        .ok_or(Error::MissingObject(pipeline.raw()))?
+                } else if *bind_point
+                    == lampas_model::vulkan::execution_graph::PIPELINE_BIND_POINT_EXECUTION_GRAPH_AMDX
+                {
+                    *self
+                        .scene
+                        .execution_graph_pipelines
                         .get(pipeline)
                         .ok_or(Error::MissingObject(pipeline.raw()))?
                 } else {
@@ -3483,15 +3563,189 @@ impl Replayer {
                         .cmd_copy_buffer(buffer, source, destination, &regions)
                 };
             }
-            Command::DataGraphDispatch { session, flags } => {
+            Command::InitializeGraphScratchMemory {
+                pipeline,
+                scratch,
+                scratch_size,
+            } => {
+                let Some(call) = self
+                    .realm()
+                    .optional
+                    .cmd_initialize_graph_scratch_memory_amdx
+                else {
+                    return Err(Error::MissingExtension("VK_AMDX_shader_enqueue"));
+                };
+                let handle = self.scene.pipeline(*pipeline)?;
+                let address = self.scene.buffer_address(scratch.buffer)? + scratch.offset;
+                unsafe { call(buffer, handle, address, *scratch_size) };
+            }
+            Command::DispatchGraph {
+                scratch,
+                scratch_size,
+                infos,
+            } => {
+                let Some(call) = self.realm().optional.cmd_dispatch_graph_amdx else {
+                    return Err(Error::MissingExtension("VK_AMDX_shader_enqueue"));
+                };
+                let bind_point =
+                    lampas_model::vulkan::execution_graph::PIPELINE_BIND_POINT_EXECUTION_GRAPH_AMDX;
+                let bound = *self
+                    .bound_pipelines
+                    .get(&(buffer, bind_point))
+                    .ok_or_else(|| {
+                        Error::UnsupportedCapture(
+                            "vkCmdDispatchGraphAMDX ran without a bound execution graph pipeline"
+                                .to_owned(),
+                        )
+                    })?;
+                let mut payload_buffers: Vec<Vec<u8>> = Vec::with_capacity(infos.len());
+                let mut raw_infos = Vec::with_capacity(infos.len());
+                for info in infos {
+                    let node_index = self
+                        .scene
+                        .execution_graph_node(bound, info.node_index)
+                        .ok_or_else(|| {
+                            Error::UnsupportedCapture(format!(
+                                "vkCmdDispatchGraphAMDX dispatched captured node index {}, which the captured pipeline never queried for a node index",
+                                info.node_index
+                            ))
+                        })?;
+                    let mut flat = Vec::new();
+                    if !info.payloads.is_empty() && info.payload_stride == 0 {
+                        return Err(Error::UnsupportedCapture(
+                            "a captured graph dispatch carries payloads with a zero payload stride"
+                                .to_owned(),
+                        ));
+                    }
+                    for payload in &info.payloads {
+                        if payload.len() as u64 != info.payload_stride {
+                            return Err(Error::UnsupportedCapture(
+                                "a captured graph dispatch payload does not match its payload stride"
+                                    .to_owned(),
+                            ));
+                        }
+                        flat.extend_from_slice(payload);
+                    }
+                    self.patcher
+                        .relocate_addresses(&mut flat, self.recording_realm)?;
+                    let payload_count = u32::try_from(info.payloads.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "a graph dispatch carries more payloads than the API can express"
+                                .to_owned(),
+                        )
+                    })?;
+                    payload_buffers.push(flat);
+                    let payloads = if payload_count == 0 {
+                        0
+                    } else {
+                        payload_buffers
+                            .last()
+                            .map_or(0, |buffer| buffer.as_ptr() as usize as u64)
+                    };
+                    raw_infos.push(
+                        lampas_model::vulkan::execution_graph::DispatchGraphInfoAmdx {
+                            node_index,
+                            payload_count,
+                            payloads,
+                            payload_stride: info.payload_stride,
+                        },
+                    );
+                }
+                let count_info =
+                    lampas_model::vulkan::execution_graph::DispatchGraphCountInfoAmdx {
+                        count: u32::try_from(raw_infos.len()).map_err(|_| {
+                            Error::UnsupportedCapture(
+                                "a graph dispatch carries more infos than the API can express"
+                                    .to_owned(),
+                            )
+                        })?,
+                        infos: if raw_infos.is_empty() {
+                            0
+                        } else {
+                            raw_infos.as_ptr() as usize as u64
+                        },
+                        stride: std::mem::size_of::<
+                            lampas_model::vulkan::execution_graph::DispatchGraphInfoAmdx,
+                        >() as u64,
+                    };
+                let address = self.scene.buffer_address(scratch.buffer)? + scratch.offset;
+                unsafe { call(buffer, address, *scratch_size, &count_info) };
+            }
+            Command::DispatchGraphIndirect {
+                scratch,
+                scratch_size,
+                count,
+                infos,
+                stride,
+            } => {
+                let Some(call) = self.realm().optional.cmd_dispatch_graph_indirect_amdx else {
+                    return Err(Error::MissingExtension("VK_AMDX_shader_enqueue"));
+                };
+                if *count > 0 && *stride < 24 {
+                    return Err(Error::UnsupportedCapture(
+                        "vkCmdDispatchGraphIndirectAMDX dispatched infos with a stride smaller than its dispatch info structure"
+                            .to_owned(),
+                    ));
+                }
+                let address = self.scene.buffer_address(scratch.buffer)? + scratch.offset;
+                let infos_address = if infos.buffer.is_none() {
+                    if *count != 0 {
+                        return Err(Error::UnsupportedCapture(
+                            "vkCmdDispatchGraphIndirectAMDX dispatched infos without a captured buffer"
+                                .to_owned(),
+                        ));
+                    }
+                    0
+                } else {
+                    self.scene.buffer_address(infos.buffer)? + infos.offset
+                };
+                let count_info =
+                    lampas_model::vulkan::execution_graph::DispatchGraphCountInfoAmdx {
+                        count: *count,
+                        infos: infos_address,
+                        stride: *stride,
+                    };
+                unsafe { call(buffer, address, *scratch_size, &count_info) };
+            }
+            Command::DispatchGraphIndirectCount {
+                scratch,
+                scratch_size,
+                count_info,
+            } => {
+                let Some(call) = self.realm().optional.cmd_dispatch_graph_indirect_count_amdx
+                else {
+                    return Err(Error::MissingExtension("VK_AMDX_shader_enqueue"));
+                };
+                let address = self.scene.buffer_address(scratch.buffer)? + scratch.offset;
+                let count_info_address =
+                    self.scene.buffer_address(count_info.buffer)? + count_info.offset;
+                unsafe { call(buffer, address, *scratch_size, count_info_address) };
+            }
+            Command::DataGraphDispatch {
+                session,
+                flags,
+                optical_flow,
+            } => {
                 let Some(call) = self.realm().optional.cmd_dispatch_data_graph_arm else {
                     return Err(Error::MissingExtension("VK_ARM_data_graph"));
                 };
                 let session = self.scene.data_graph_session(*session)?;
+                let mut optical_flow = optical_flow.map(|flow| {
+                    lampas_model::vulkan::data_graph::DataGraphPipelineOpticalFlowDispatchInfoArm {
+                        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_DISPATCH_INFO_ARM,
+                        p_next: std::ptr::null_mut(),
+                        flags: flow.flags,
+                        mean_flow_l1_norm_hint: flow.mean_flow_l1_norm_hint,
+                    }
+                });
                 let info =
                     lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm {
                         s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM,
-                        p_next: std::ptr::null_mut(),
+                        p_next: optical_flow
+                            .as_mut()
+                            .map_or(std::ptr::null_mut(), |flow| {
+                                std::ptr::from_mut(flow).cast::<std::ffi::c_void>()
+                            }),
                         flags: *flags,
                     };
                 unsafe { call(buffer, session, &info) };
@@ -6888,6 +7142,7 @@ impl Replayer {
             lampas_model::vulkan::Object::ComputePipeline(pipeline) => pipeline.layout,
             lampas_model::vulkan::Object::RayTracingPipeline(pipeline) => pipeline.layout,
             lampas_model::vulkan::Object::DataGraphPipeline(pipeline) => pipeline.layout,
+            lampas_model::vulkan::Object::ExecutionGraphPipeline(pipeline) => pipeline.layout,
             _ => {
                 return Err(Error::UnsupportedObject {
                     id: pipeline.raw(),

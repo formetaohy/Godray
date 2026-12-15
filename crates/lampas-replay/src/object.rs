@@ -499,6 +499,8 @@ pub struct Scene {
     pub tensor_views: HashMap<ObjectId, u64>,
     pub data_graph_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub data_graph_sessions: HashMap<ObjectId, u64>,
+    pub execution_graph_pipelines: HashMap<ObjectId, vk::Pipeline>,
+    pub execution_graph_nodes: HashMap<ObjectId, HashMap<u32, u32>>,
     pub micromap_pnext:
         std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
@@ -690,6 +692,8 @@ impl Scene {
             tensor_views: HashMap::new(),
             data_graph_pipelines: HashMap::new(),
             data_graph_sessions: HashMap::new(),
+            execution_graph_pipelines: HashMap::new(),
+            execution_graph_nodes: HashMap::new(),
             micromap_pnext: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
@@ -1130,8 +1134,15 @@ impl Scene {
             .or_else(|| self.compute_pipelines.get(&id))
             .or_else(|| self.ray_tracing_pipelines.get(&id))
             .or_else(|| self.data_graph_pipelines.get(&id))
+            .or_else(|| self.execution_graph_pipelines.get(&id))
             .copied()
             .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn execution_graph_node(&self, pipeline: ObjectId, node_index: u32) -> Option<u32> {
+        self.execution_graph_nodes
+            .get(&pipeline)
+            .and_then(|nodes| nodes.get(&node_index).copied())
     }
 
     pub fn data_graph_session(&self, id: ObjectId) -> Result<u64, Error> {
@@ -1168,10 +1179,21 @@ impl Scene {
                 .data_graph_pipelines
                 .get(&session.pipeline)
                 .ok_or(Error::MissingObject(session.pipeline.raw()))?;
+            let neural = session.neural_statistics.map(|mode| {
+                lampas_model::vulkan::data_graph::DataGraphPipelineSessionNeuralStatisticsCreateInfoArm {
+                    s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_NEURAL_STATISTICS_CREATE_INFO_ARM,
+                    p_next: std::ptr::null(),
+                    mode: mode as i32,
+                }
+            });
             let create_info =
                 lampas_model::vulkan::data_graph::DataGraphPipelineSessionCreateInfoArm {
                     s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_CREATE_INFO_ARM,
-                    p_next: std::ptr::null(),
+                    p_next: neural
+                        .as_ref()
+                        .map_or(std::ptr::null(), |info| {
+                            std::ptr::from_ref(info).cast::<std::ffi::c_void>()
+                        }),
                     flags: session.flags,
                     data_graph_pipeline: pipeline.as_raw(),
                 };
@@ -4647,6 +4669,9 @@ impl Scene {
                 }
             }
             for (id, pipeline) in std::mem::take(&mut self.data_graph_pipelines) {
+                device_of(id).destroy_pipeline(pipeline, None);
+            }
+            for (id, pipeline) in std::mem::take(&mut self.execution_graph_pipelines) {
                 device_of(id).destroy_pipeline(pipeline, None);
             }
             for (id, view) in std::mem::take(&mut self.tensor_views) {

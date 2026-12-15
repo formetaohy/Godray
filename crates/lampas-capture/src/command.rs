@@ -7294,6 +7294,345 @@ pub unsafe extern "system" fn build_partitioned_acceleration_structures_nv(
     );
 }
 
+pub unsafe extern "system" fn initialize_graph_scratch_memory(
+    command_buffer: vk::CommandBuffer,
+    execution_graph: vk::Pipeline,
+    scratch: vk::DeviceAddress,
+    scratch_size: vk::DeviceSize,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(initialize) = state::next_function(
+                next.cmd_initialize_graph_scratch_memory_amdx,
+                "vkCmdInitializeGraphScratchMemoryAMDX",
+            ) else {
+                crate::coverage::abort_unresolved("vkCmdInitializeGraphScratchMemoryAMDX");
+            };
+            unsafe { initialize(command_buffer, execution_graph, scratch, scratch_size) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let pipeline = state::object_id_of(
+                ObjectKind::ExecutionGraphPipeline,
+                handle_of(execution_graph),
+            );
+            if pipeline.is_none() {
+                return;
+            }
+            let Some(scratch) = crate::emit::rt::buffer_slice(
+                scratch,
+                "vkCmdInitializeGraphScratchMemoryAMDX scratch",
+            ) else {
+                state::blocker_now(
+                    "vkCmdInitializeGraphScratchMemoryAMDX used a null scratch address".to_owned(),
+                );
+                return;
+            };
+            if scratch.buffer.is_none() {
+                return;
+            }
+            crate::emit::execution_graph::initialize_scratch(
+                entry,
+                pipeline,
+                scratch,
+                scratch_size,
+            );
+        },
+        || {},
+    );
+}
+
+unsafe fn dispatch_infos(
+    count: u32,
+    stride: u64,
+    infos: *const std::ffi::c_void,
+) -> Option<Vec<lampas_model::vulkan::GraphDispatchInfo>> {
+    use lampas_model::vulkan::execution_graph::DispatchGraphInfoAmdx;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if infos.is_null() {
+        state::blocker_now(
+            "vkCmdDispatchGraphAMDX declared dispatch infos with a null host array".to_owned(),
+        );
+        return None;
+    }
+    if stride < std::mem::size_of::<DispatchGraphInfoAmdx>() as u64 {
+        state::blocker_now(
+            "vkCmdDispatchGraphAMDX declared an infos stride smaller than its dispatch info structure"
+                .to_owned(),
+        );
+        return None;
+    }
+    let stride_size = match usize::try_from(stride) {
+        Ok(value) => value,
+        Err(_) => {
+            state::blocker_now(
+                "vkCmdDispatchGraphAMDX declared an infos stride that does not fit this host"
+                    .to_owned(),
+            );
+            return None;
+        }
+    };
+    let count_size = count as usize;
+    let mut result = Vec::with_capacity(count_size.min(1 << 16));
+    for index in 0..count_size {
+        let offset = match index.checked_mul(stride_size) {
+            Some(offset) => offset,
+            None => {
+                state::blocker_now(
+                    "vkCmdDispatchGraphAMDX infos offset overflows host memory".to_owned(),
+                );
+                return None;
+            }
+        };
+        let pointer = unsafe { infos.cast::<u8>().add(offset) };
+        let info = unsafe { std::ptr::read_unaligned(pointer.cast::<DispatchGraphInfoAmdx>()) };
+        let payload_count = info.payload_count as usize;
+        if payload_count == 0 {
+            result.push(lampas_model::vulkan::GraphDispatchInfo {
+                node_index: info.node_index,
+                payload_stride: info.payload_stride,
+                payloads: Vec::new(),
+            });
+            continue;
+        }
+        if info.payload_stride == 0 {
+            state::blocker_now(
+                "vkCmdDispatchGraphAMDX declared payloads with a zero payload stride".to_owned(),
+            );
+            return None;
+        }
+        if info.payloads == 0 {
+            state::blocker_now(
+                "vkCmdDispatchGraphAMDX declared payloads with a null host pointer".to_owned(),
+            );
+            return None;
+        }
+        let payload_stride = match usize::try_from(info.payload_stride) {
+            Ok(value) => value,
+            Err(_) => {
+                state::blocker_now(
+                    "vkCmdDispatchGraphAMDX declared a payload stride that does not fit this host"
+                        .to_owned(),
+                );
+                return None;
+            }
+        };
+        let total = match payload_count.checked_mul(payload_stride) {
+            Some(total) => total,
+            None => {
+                state::blocker_now(
+                    "vkCmdDispatchGraphAMDX payload byte count overflows host memory".to_owned(),
+                );
+                return None;
+            }
+        };
+        let data =
+            unsafe { std::slice::from_raw_parts(info.payloads as usize as *const u8, total) };
+        let payloads = data
+            .chunks_exact(payload_stride)
+            .map(<[u8]>::to_vec)
+            .collect();
+        result.push(lampas_model::vulkan::GraphDispatchInfo {
+            node_index: info.node_index,
+            payload_stride: info.payload_stride,
+            payloads,
+        });
+    }
+    Some(result)
+}
+
+pub unsafe extern "system" fn dispatch_graph_amdx(
+    command_buffer: vk::CommandBuffer,
+    scratch: vk::DeviceAddress,
+    scratch_size: vk::DeviceSize,
+    count_info: *const lampas_model::vulkan::execution_graph::DispatchGraphCountInfoAmdx,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(dispatch) =
+                state::next_function(next.cmd_dispatch_graph_amdx, "vkCmdDispatchGraphAMDX")
+            else {
+                crate::coverage::abort_unresolved("vkCmdDispatchGraphAMDX");
+            };
+            unsafe { dispatch(command_buffer, scratch, scratch_size, count_info) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(scratch) =
+                crate::emit::rt::buffer_slice(scratch, "vkCmdDispatchGraphAMDX scratch")
+            else {
+                state::blocker_now("vkCmdDispatchGraphAMDX used a null scratch address".to_owned());
+                return;
+            };
+            if scratch.buffer.is_none() {
+                return;
+            }
+            if count_info.is_null() {
+                state::blocker_now("vkCmdDispatchGraphAMDX carried a null count info".to_owned());
+                return;
+            }
+            let info = unsafe { std::ptr::read_unaligned(count_info) };
+            let Some(infos) = (unsafe {
+                dispatch_infos(
+                    info.count,
+                    info.stride,
+                    info.infos as usize as *const std::ffi::c_void,
+                )
+            }) else {
+                return;
+            };
+            crate::emit::execution_graph::dispatch_graph(entry, scratch, scratch_size, &infos);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn dispatch_graph_indirect_amdx(
+    command_buffer: vk::CommandBuffer,
+    scratch: vk::DeviceAddress,
+    scratch_size: vk::DeviceSize,
+    count_info: *const lampas_model::vulkan::execution_graph::DispatchGraphCountInfoAmdx,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(dispatch) = state::next_function(
+                next.cmd_dispatch_graph_indirect_amdx,
+                "vkCmdDispatchGraphIndirectAMDX",
+            ) else {
+                crate::coverage::abort_unresolved("vkCmdDispatchGraphIndirectAMDX");
+            };
+            unsafe { dispatch(command_buffer, scratch, scratch_size, count_info) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(scratch) =
+                crate::emit::rt::buffer_slice(scratch, "vkCmdDispatchGraphIndirectAMDX scratch")
+            else {
+                state::blocker_now(
+                    "vkCmdDispatchGraphIndirectAMDX used a null scratch address".to_owned(),
+                );
+                return;
+            };
+            if scratch.buffer.is_none() {
+                return;
+            }
+            if count_info.is_null() {
+                state::blocker_now(
+                    "vkCmdDispatchGraphIndirectAMDX carried a null count info".to_owned(),
+                );
+                return;
+            }
+            let info = unsafe { std::ptr::read_unaligned(count_info) };
+            if info.count > 0 && info.stride < 24 {
+                state::blocker_now(
+                    "vkCmdDispatchGraphIndirectAMDX declared an infos stride smaller than its dispatch info structure"
+                        .to_owned(),
+                );
+                return;
+            }
+            let infos = if info.infos == 0 && info.count == 0 {
+                lampas_model::vulkan::BufferSlice {
+                    buffer: lampas_core::ObjectId::NONE,
+                    offset: 0,
+                }
+            } else {
+                match crate::emit::rt::buffer_slice(
+                    info.infos,
+                    "vkCmdDispatchGraphIndirectAMDX infos",
+                ) {
+                    Some(infos) => {
+                        if infos.buffer.is_none() && (info.count > 0 || info.infos != 0) {
+                            return;
+                        }
+                        infos
+                    }
+                    None => {
+                        if info.count > 0 {
+                            state::blocker_now(
+                                "vkCmdDispatchGraphIndirectAMDX declared infos with a null device address"
+                                    .to_owned(),
+                            );
+                            return;
+                        }
+                        lampas_model::vulkan::BufferSlice {
+                            buffer: lampas_core::ObjectId::NONE,
+                            offset: 0,
+                        }
+                    }
+                }
+            };
+            crate::emit::execution_graph::dispatch_graph_indirect(
+                entry,
+                scratch,
+                scratch_size,
+                info.count,
+                infos,
+                info.stride,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn dispatch_graph_indirect_count_amdx(
+    command_buffer: vk::CommandBuffer,
+    scratch: vk::DeviceAddress,
+    scratch_size: vk::DeviceSize,
+    count_info: vk::DeviceAddress,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(dispatch) = state::next_function(
+                next.cmd_dispatch_graph_indirect_count_amdx,
+                "vkCmdDispatchGraphIndirectCountAMDX",
+            ) else {
+                crate::coverage::abort_unresolved("vkCmdDispatchGraphIndirectCountAMDX");
+            };
+            unsafe { dispatch(command_buffer, scratch, scratch_size, count_info) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let Some(scratch) = crate::emit::rt::buffer_slice(
+                scratch,
+                "vkCmdDispatchGraphIndirectCountAMDX scratch",
+            ) else {
+                state::blocker_now(
+                    "vkCmdDispatchGraphIndirectCountAMDX used a null scratch address".to_owned(),
+                );
+                return;
+            };
+            if scratch.buffer.is_none() {
+                return;
+            }
+            let Some(count_info) = crate::emit::rt::buffer_slice(
+                count_info,
+                "vkCmdDispatchGraphIndirectCountAMDX count info",
+            ) else {
+                state::blocker_now(
+                    "vkCmdDispatchGraphIndirectCountAMDX used a null count info address".to_owned(),
+                );
+                return;
+            };
+            if count_info.buffer.is_none() {
+                return;
+            }
+            crate::emit::execution_graph::dispatch_graph_indirect_count(
+                entry,
+                scratch,
+                scratch_size,
+                count_info,
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn dispatch_data_graph_arm(
     command_buffer: vk::CommandBuffer,
     session: u64,
@@ -7312,28 +7651,14 @@ pub unsafe extern "system" fn dispatch_data_graph_arm(
             if !state::tables().capturing() {
                 return;
             }
-            let flags = if info.is_null() {
-                0
-            } else {
-                let info = unsafe { &*info };
-                if info.s_type
-                    != lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM
-                {
-                    state::blocker_now(format!(
-                        "vkCmdDispatchDataGraphARM carried dispatch info structure type {}",
-                        info.s_type
-                    ));
-                    return;
-                }
-                if !info.p_next.is_null() {
-                    state::blocker_now(
-                        "vkCmdDispatchDataGraphARM carried pNext structures, which lampas does not model"
-                            .to_owned(),
-                    );
-                    return;
-                }
-                info.flags
-            };
+            let (flags, optical_flow) =
+                match unsafe { crate::data_graph::dispatch_info(info.as_ref()) } {
+                    Ok(parsed) => parsed,
+                    Err(message) => {
+                        state::blocker_now(message);
+                        return;
+                    }
+                };
             let session =
                 state::object_id_of(ObjectKind::DataGraphPipelineSession, session as usize);
             if session.is_none() {
@@ -7343,8 +7668,67 @@ pub unsafe extern "system" fn dispatch_data_graph_arm(
                 );
                 return;
             }
-            crate::emit::data_graph::dispatch(entry, session, flags);
+            crate::emit::data_graph::dispatch(entry, session, flags, optical_flow);
         },
         || {},
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_dispatch_infos_copy_strided_payloads_and_reject_invalid_buffers() {
+        use lampas_model::vulkan::execution_graph::DispatchGraphInfoAmdx;
+
+        let payloads = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let payloads2 = [21u8, 22, 23, 24, 25, 26, 27, 28];
+        let mut infos = [0u8; 64];
+        let first = DispatchGraphInfoAmdx {
+            node_index: 7,
+            payload_count: 2,
+            payloads: payloads.as_ptr() as usize as u64,
+            payload_stride: 8,
+        };
+        let second = DispatchGraphInfoAmdx {
+            node_index: 9,
+            payload_count: 1,
+            payloads: payloads2.as_ptr() as usize as u64,
+            payload_stride: 8,
+        };
+        unsafe {
+            infos
+                .as_mut_ptr()
+                .cast::<DispatchGraphInfoAmdx>()
+                .write_unaligned(first);
+            infos
+                .as_mut_ptr()
+                .add(32)
+                .cast::<DispatchGraphInfoAmdx>()
+                .write_unaligned(second);
+        }
+        let parsed =
+            unsafe { dispatch_infos(2, 32, infos.as_ptr().cast::<std::ffi::c_void>()) }.unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].node_index, 7);
+        assert_eq!(parsed[0].payload_stride, 8);
+        assert_eq!(
+            parsed[0].payloads,
+            vec![
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+                vec![9, 10, 11, 12, 13, 14, 15, 16]
+            ]
+        );
+        assert_eq!(parsed[1].node_index, 9);
+        assert_eq!(
+            parsed[1].payloads,
+            vec![vec![21, 22, 23, 24, 25, 26, 27, 28]]
+        );
+        assert!(
+            unsafe { dispatch_infos(0, 0, std::ptr::null()) }
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

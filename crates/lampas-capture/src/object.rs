@@ -1861,6 +1861,164 @@ pub unsafe extern "system" fn create_compute_pipelines(
     result
 }
 
+pub unsafe extern "system" fn create_execution_graph_pipelines(
+    device: vk::Device,
+    pipeline_cache: vk::PipelineCache,
+    count: u32,
+    create_infos: *const lampas_model::vulkan::execution_graph::ExecutionGraphPipelineCreateInfoAmdx,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    pipelines: *mut vk::Pipeline,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_execution_graph_pipelines_amdx,
+        "vkCreateExecutionGraphPipelinesAMDX",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe {
+        create(
+            device,
+            pipeline_cache,
+            count,
+            create_infos,
+            allocator,
+            pipelines,
+        )
+    };
+    if pipelines.is_null() || create_infos.is_null() || count == 0 || !state::tables().capturing() {
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
+    let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
+    for (index, (info, pipeline)) in infos.iter().zip(created.iter()).enumerate() {
+        if pipeline.as_raw() == 0 {
+            continue;
+        }
+        let mut model = translate::execution_graph_pipeline(info);
+        if info.flags & vk::PipelineCreateFlags::DERIVATIVE.as_raw() != 0 {
+            let base = if info.base_pipeline_handle != 0 {
+                state::object_id_of(
+                    ObjectKind::ExecutionGraphPipeline,
+                    info.base_pipeline_handle as usize,
+                )
+            } else if info.base_pipeline_index >= 0 {
+                let Ok(base_index) = usize::try_from(info.base_pipeline_index) else {
+                    state::blocker_now(
+                        "vkCreateExecutionGraphPipelinesAMDX derived from a negative base pipeline index"
+                            .to_owned(),
+                    );
+                    continue;
+                };
+                if base_index >= index {
+                    state::blocker_now(
+                        "vkCreateExecutionGraphPipelinesAMDX derived from a base pipeline index that does not precede the derived pipeline"
+                            .to_owned(),
+                    );
+                    continue;
+                }
+                let base_handle = created[base_index];
+                if base_handle.as_raw() == 0 {
+                    state::blocker_now(
+                        "vkCreateExecutionGraphPipelinesAMDX derived from a base pipeline that creation did not produce"
+                            .to_owned(),
+                    );
+                    continue;
+                }
+                state::object_id_of(ObjectKind::ExecutionGraphPipeline, handle_of(base_handle))
+            } else {
+                state::blocker_now(
+                    "vkCreateExecutionGraphPipelinesAMDX requested a derivative pipeline without naming a base pipeline"
+                        .to_owned(),
+                );
+                continue;
+            };
+            if base.is_none() {
+                continue;
+            }
+            model.base_pipeline = Some(base);
+        }
+        let object = Object::ExecutionGraphPipeline(Box::new(model));
+        state::register_object_shared(
+            device,
+            ObjectKind::ExecutionGraphPipeline,
+            handle_of(*pipeline),
+            object,
+            ResourceEntry::Other,
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_execution_graph_pipeline_node_index(
+    device: vk::Device,
+    pipeline: vk::Pipeline,
+    node_info: *const lampas_model::vulkan::execution_graph::PipelineShaderStageNodeCreateInfoAmdx,
+    node_index: *mut u32,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(query) = state::next_function(
+        next.get_execution_graph_pipeline_node_index_amdx,
+        "vkGetExecutionGraphPipelineNodeIndexAMDX",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { query(device, pipeline, node_info, node_index) };
+    if result != vk::Result::SUCCESS
+        || node_info.is_null()
+        || node_index.is_null()
+        || !state::tables().capturing()
+    {
+        return result;
+    }
+    let info = unsafe { &*node_info };
+    let id = state::object_id_of(ObjectKind::ExecutionGraphPipeline, handle_of(pipeline));
+    if id.is_none() {
+        return result;
+    }
+    if info.s_type
+        != lampas_model::vulkan::execution_graph::STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NODE_CREATE_INFO_AMDX
+    {
+        state::blocker_now(format!(
+            "vkGetExecutionGraphPipelineNodeIndexAMDX queried node info with structure type {}",
+            info.s_type
+        ));
+        return result;
+    }
+    if info.p_name.is_null() {
+        state::blocker_now(
+            "vkGetExecutionGraphPipelineNodeIndexAMDX queried a node without a name, which lampas cannot record for replay"
+                .to_owned(),
+        );
+        return result;
+    }
+    let name = match unsafe { std::ffi::CStr::from_ptr(info.p_name) }.to_str() {
+        Ok(name) => name.to_owned(),
+        Err(_) => {
+            state::blocker_now(
+                "vkGetExecutionGraphPipelineNodeIndexAMDX queried a node name that is not UTF-8"
+                    .to_owned(),
+            );
+            return result;
+        }
+    };
+    let index = unsafe { *node_index };
+    state::update_object_shared(id, |object| {
+        if let Object::ExecutionGraphPipeline(pipeline) = object {
+            pipeline.record_node(lampas_model::vulkan::ExecutionGraphNode {
+                node_index: index,
+                name,
+                index: info.index,
+            });
+        }
+    });
+    result
+}
+
 pub unsafe extern "system" fn destroy_pipeline(
     device: vk::Device,
     pipeline: vk::Pipeline,
@@ -5505,7 +5663,44 @@ pub unsafe extern "system" fn create_data_graph_pipelines(
             continue;
         }
         match unsafe { crate::data_graph::translate_pipeline(info) } {
-            Ok(model) => {
+            Ok(mut model) => {
+                if let Some(identifier) = unsafe { data_graph_identifier(&next, device, *pipeline) }
+                {
+                    model.identifier = Some(identifier);
+                }
+                let creation_identifier = match &model.source {
+                    lampas_model::vulkan::DataGraphPipelineSource::Identifier(identifier) => {
+                        Some(identifier.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(identifier) = creation_identifier.as_deref() {
+                    let Some((source, resources)) =
+                        state::data_graph_pipeline_with_identifier(identifier)
+                    else {
+                        state::blocker_now(
+                            "vkCreateDataGraphPipelinesARM recreated a data graph pipeline from an identifier that no captured pipeline was created with, so replay cannot rebuild it without the original pipeline cache"
+                                .to_owned(),
+                        );
+                        continue;
+                    };
+                    model.source = source;
+                    model.resources = resources;
+                }
+                if let Some(identifier) = model.identifier.as_deref() {
+                    state::remember_data_graph_identifier(
+                        identifier,
+                        &model.source,
+                        &model.resources,
+                    );
+                }
+                if let Some(identifier) = creation_identifier.as_deref() {
+                    state::remember_data_graph_identifier(
+                        identifier,
+                        &model.source,
+                        &model.resources,
+                    );
+                }
                 state::register_object_shared(
                     device,
                     ObjectKind::DataGraphPipeline,
@@ -5518,6 +5713,48 @@ pub unsafe extern "system" fn create_data_graph_pipelines(
         }
     }
     result
+}
+
+unsafe fn data_graph_identifier(
+    next: &crate::ffi::DeviceNext,
+    device: vk::Device,
+    pipeline: vk::Pipeline,
+) -> Option<Vec<u8>> {
+    let query = next.get_data_graph_pipeline_properties_arm?;
+    let info = lampas_model::vulkan::data_graph::DataGraphPipelineInfoArm {
+        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_INFO_ARM,
+        p_next: std::ptr::null(),
+        data_graph_pipeline: pipeline.as_raw(),
+    };
+    let mut result =
+        lampas_model::vulkan::data_graph::DataGraphPipelinePropertyQueryResultArm {
+            s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_PROPERTY_QUERY_RESULT_ARM,
+            p_next: std::ptr::null_mut(),
+            property: lampas_model::vulkan::data_graph::DATA_GRAPH_PIPELINE_PROPERTY_IDENTIFIER_ARM,
+            is_text: 0,
+            data_size: 0,
+            p_data: std::ptr::null_mut(),
+        };
+    let status = unsafe { query(device, &info, 1, &mut result) };
+    if status != vk::Result::SUCCESS || result.data_size == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; result.data_size];
+    result.p_data = bytes.as_mut_ptr().cast();
+    result.data_size = bytes.len();
+    let status = unsafe { query(device, &info, 1, &mut result) };
+    if status == vk::Result::SUCCESS {
+        bytes.truncate(result.data_size.min(bytes.len()));
+        Some(bytes)
+    } else if status == vk::Result::INCOMPLETE
+        && result.data_size > 0
+        && result.data_size <= bytes.len()
+    {
+        bytes.truncate(result.data_size);
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 pub unsafe extern "system" fn create_data_graph_pipeline_session(
@@ -5545,7 +5782,7 @@ pub unsafe extern "system" fn create_data_graph_pipeline_session(
     }
     let info = unsafe { &*create_info };
     match unsafe { crate::data_graph::session_created(info) } {
-        Ok((flags, pipeline)) => {
+        Ok((flags, pipeline, neural_statistics)) => {
             state::register_object_shared(
                 device,
                 ObjectKind::DataGraphPipelineSession,
@@ -5554,6 +5791,7 @@ pub unsafe extern "system" fn create_data_graph_pipeline_session(
                     flags,
                     pipeline,
                     bindings: Vec::new(),
+                    neural_statistics,
                 }),
                 ResourceEntry::Other,
             );

@@ -413,6 +413,7 @@ fn tile_shading_render_pass_and_subpass_shading_pipeline_round_trip() {
             entry_point: "main".to_owned(),
             specialization: Default::default(),
             mappings: Vec::new(),
+            node: None,
         },
         flags: 1,
         flags2: 2,
@@ -547,9 +548,17 @@ fn tensor_objects_views_descriptors_and_dedicated_memory_round_trip() {
 #[test]
 fn data_graph_pipeline_and_session_round_trip() {
     use lampas_model::vulkan::{
-        DataGraphConstant, DataGraphEngine, DataGraphPipeline, DataGraphPipelineSession,
-        DataGraphResource, DataGraphSessionBinding, DataGraphShader, DataGraphSparsity,
+        DataGraphConstant, DataGraphEngine, DataGraphNodeConnection, DataGraphOpticalFlow,
+        DataGraphPipeline, DataGraphPipelineSession, DataGraphPipelineSource, DataGraphResource,
+        DataGraphSessionBinding, DataGraphShader, DataGraphSingleNode, DataGraphSparsity,
         DataGraphTensorDescription, Specialization, SpecializationConstant,
+    };
+    let tensor = DataGraphTensorDescription {
+        tiling: 1,
+        format: 100,
+        dimensions: vec![4, 8, 2],
+        strides: Vec::new(),
+        usage: 0x20,
     };
     let pipeline = DataGraphPipeline {
         flags: 0x1_0000_0000,
@@ -558,8 +567,10 @@ fn data_graph_pipeline_and_session_round_trip() {
             descriptor_set: 1,
             binding: 4,
             array_element: 2,
+            image_layout: Some(3),
+            tensor: Some(tensor.clone()),
         }],
-        shader: DataGraphShader {
+        source: DataGraphPipelineSource::Shader(DataGraphShader {
             module: ObjectId::from_raw(8),
             entry_point: "main_graph".to_owned(),
             specialization: Specialization {
@@ -573,25 +584,21 @@ fn data_graph_pipeline_and_session_round_trip() {
             constants: vec![DataGraphConstant {
                 id: 7,
                 data: vec![0x11; 64],
-                tensor: Some(DataGraphTensorDescription {
-                    tiling: 1,
-                    format: 100,
-                    dimensions: vec![4, 8, 2],
-                    strides: Vec::new(),
-                    usage: 0x20,
-                }),
+                tensor: Some(tensor.clone()),
                 sparsity: vec![DataGraphSparsity {
                     dimension: 0,
                     zero_count: 2,
                     group_size: 4,
                 }],
             }],
-        },
+        }),
         compiler_options: Some("--enable-fast".to_owned()),
         engines: Some(vec![DataGraphEngine {
             ty: 0,
             is_foreign: false,
         }]),
+        neural_statistics: Some(true),
+        identifier: Some(vec![9, 8, 7, 6]),
     };
     let Object::DataGraphPipeline(decoded) =
         round_trip_object(Object::DataGraphPipeline(Box::new(pipeline.clone())))
@@ -601,34 +608,107 @@ fn data_graph_pipeline_and_session_round_trip() {
     assert_eq!(decoded.flags, pipeline.flags);
     assert_eq!(decoded.layout, pipeline.layout);
     assert_eq!(decoded.resources, pipeline.resources);
-    assert_eq!(decoded.shader.module, pipeline.shader.module);
-    assert_eq!(decoded.shader.entry_point, pipeline.shader.entry_point);
+    let DataGraphPipelineSource::Shader(shader) = &decoded.source else {
+        panic!("expected shader source");
+    };
+    assert_eq!(shader.module, ObjectId::from_raw(8));
+    assert_eq!(shader.entry_point, "main_graph");
+    assert_eq!(shader.specialization.constants.len(), 1);
     assert_eq!(
-        decoded.shader.specialization.constants.len(),
-        pipeline.shader.specialization.constants.len()
+        shader.specialization.data,
+        pipeline_shader_specialization_data()
     );
-    assert_eq!(
-        decoded.shader.specialization.data,
-        pipeline.shader.specialization.data
-    );
-    assert_eq!(decoded.shader.constants, pipeline.shader.constants);
+    assert_eq!(shader.constants.len(), 1);
     assert_eq!(decoded.compiler_options, pipeline.compiler_options);
     assert_eq!(decoded.engines, pipeline.engines);
+    assert_eq!(decoded.neural_statistics, Some(true));
+    assert_eq!(decoded.identifier, Some(vec![9, 8, 7, 6]));
     assert_eq!(
         Object::DataGraphPipeline(decoded).kind(),
         ObjectKind::DataGraphPipeline
+    );
+
+    let optical_flow = DataGraphOpticalFlow {
+        width: 640,
+        height: 480,
+        image_format: 37,
+        flow_vector_format: 100,
+        cost_format: 0,
+        output_grid_size: 4,
+        hint_grid_size: 0,
+        performance_level: 2,
+        flags: 1,
+    };
+    let single_node_pipeline = DataGraphPipeline {
+        flags: 0,
+        layout: ObjectId::from_raw(4),
+        resources: Vec::new(),
+        source: DataGraphPipelineSource::SingleNode(DataGraphSingleNode {
+            node_type: 1_000_631_000,
+            connections: vec![
+                DataGraphNodeConnection {
+                    set: 0,
+                    binding: 0,
+                    connection: 1_000_631_000,
+                },
+                DataGraphNodeConnection {
+                    set: 0,
+                    binding: 1,
+                    connection: 1_000_631_003,
+                },
+            ],
+            optical_flow: Some(optical_flow),
+        }),
+        compiler_options: None,
+        engines: None,
+        neural_statistics: Some(false),
+        identifier: None,
+    };
+    let Object::DataGraphPipeline(decoded) = round_trip_object(Object::DataGraphPipeline(
+        Box::new(single_node_pipeline.clone()),
+    )) else {
+        panic!("expected single node pipeline");
+    };
+    let DataGraphPipelineSource::SingleNode(node) = &decoded.source else {
+        panic!("expected single node source");
+    };
+    assert_eq!(node.node_type, 1_000_631_000);
+    assert_eq!(node.connections.len(), 2);
+    assert_eq!(node.optical_flow, Some(optical_flow));
+    assert_eq!(decoded.neural_statistics, Some(false));
+    assert_eq!(decoded.identifier, None);
+
+    let identifier_pipeline = DataGraphPipeline {
+        flags: 0x100,
+        layout: ObjectId::from_raw(5),
+        resources: Vec::new(),
+        source: DataGraphPipelineSource::Identifier(vec![1, 2, 3]),
+        compiler_options: None,
+        engines: None,
+        neural_statistics: None,
+        identifier: Some(vec![1, 2, 3]),
+    };
+    let Object::DataGraphPipeline(decoded) =
+        round_trip_object(Object::DataGraphPipeline(Box::new(identifier_pipeline)))
+    else {
+        panic!("expected identifier pipeline");
+    };
+    assert_eq!(
+        decoded.source,
+        DataGraphPipelineSource::Identifier(vec![1, 2, 3])
     );
 
     let session = DataGraphPipelineSession {
         flags: 0x2,
         pipeline: ObjectId::from_raw(9),
         bindings: vec![DataGraphSessionBinding {
-            bind_point: 0,
+            bind_point: 1_000_631_001,
             object_index: 1,
             memory: ObjectId::from_raw(10),
             offset: 4096,
             size: 65536,
         }],
+        neural_statistics: Some(2),
     };
     let Object::DataGraphPipelineSession(decoded) =
         round_trip_object(Object::DataGraphPipelineSession(session.clone()))
@@ -638,21 +718,202 @@ fn data_graph_pipeline_and_session_round_trip() {
     assert_eq!(decoded.flags, session.flags);
     assert_eq!(decoded.pipeline, session.pipeline);
     assert_eq!(decoded.bindings, session.bindings);
+    assert_eq!(decoded.neural_statistics, Some(2));
     assert_eq!(
         Object::DataGraphPipelineSession(decoded).kind(),
         ObjectKind::DataGraphPipelineSession
     );
 
+    assert_eq!(tensor.byte_size().unwrap(), 256);
+}
+
+fn pipeline_shader_specialization_data() -> Vec<u8> {
+    vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+}
+
+#[test]
+fn execution_graph_pipeline_round_trips_stages_libraries_base_and_nodes() {
+    use lampas_model::vulkan::{
+        ExecutionGraphNode, ExecutionGraphPipeline, PipelineStage, PipelineStageNode,
+        Specialization, SpecializationConstant,
+    };
+    let pipeline = ExecutionGraphPipeline {
+        layout: ObjectId::from_raw(2),
+        stages: vec![
+            PipelineStage {
+                stage: 0x20,
+                module: ObjectId::from_raw(8),
+                entry_point: "main".to_owned(),
+                specialization: Specialization {
+                    constants: vec![SpecializationConstant {
+                        id: 3,
+                        offset: 4,
+                        size: 8,
+                    }],
+                    data: vec![7; 12],
+                },
+                mappings: Vec::new(),
+                node: Some(PipelineStageNode {
+                    name: Some("root".to_owned()),
+                    index: 7,
+                }),
+            },
+            PipelineStage {
+                stage: 0x20,
+                module: ObjectId::from_raw(9),
+                entry_point: "leaf".to_owned(),
+                specialization: Specialization::default(),
+                mappings: Vec::new(),
+                node: Some(PipelineStageNode {
+                    name: None,
+                    index: u32::MAX,
+                }),
+            },
+            PipelineStage {
+                stage: 0x20,
+                module: ObjectId::from_raw(10),
+                entry_point: "implicit".to_owned(),
+                specialization: Specialization::default(),
+                mappings: Vec::new(),
+                node: None,
+            },
+        ],
+        libraries: vec![ObjectId::from_raw(3), ObjectId::from_raw(4)],
+        base_pipeline: Some(ObjectId::from_raw(5)),
+        flags: 0x4,
+        flags2: 0x1_0000_0000,
+        nodes: vec![
+            ExecutionGraphNode {
+                node_index: 11,
+                name: "root".to_owned(),
+                index: 7,
+            },
+            ExecutionGraphNode {
+                node_index: 12,
+                name: "implicit".to_owned(),
+                index: 0,
+            },
+        ],
+    };
+    let Object::ExecutionGraphPipeline(decoded) =
+        round_trip_object(Object::ExecutionGraphPipeline(Box::new(pipeline.clone())))
+    else {
+        panic!("expected execution graph pipeline object");
+    };
+    assert_eq!(decoded.layout, pipeline.layout);
+    assert_eq!(decoded.libraries, pipeline.libraries);
+    assert_eq!(decoded.base_pipeline, pipeline.base_pipeline);
+    assert_eq!(decoded.flags, pipeline.flags);
+    assert_eq!(decoded.flags2, pipeline.flags2);
+    assert_eq!(decoded.nodes, pipeline.nodes);
+    assert_eq!(decoded.stages.len(), 3);
+    assert_eq!(decoded.stages[0].stage, 0x20);
+    assert_eq!(decoded.stages[0].module, ObjectId::from_raw(8));
+    assert_eq!(decoded.stages[0].entry_point, "main");
     assert_eq!(
-        DataGraphTensorDescription {
-            tiling: 1,
-            format: 100,
-            dimensions: vec![4, 8, 2],
-            strides: Vec::new(),
-            usage: 0x20,
-        }
-        .byte_size()
-        .unwrap(),
-        256
+        decoded.stages[0].specialization,
+        pipeline.stages[0].specialization
+    );
+    assert_eq!(decoded.stages[0].node, pipeline.stages[0].node);
+    assert_eq!(decoded.stages[1].node, pipeline.stages[1].node);
+    assert_eq!(decoded.stages[2].node, None);
+    assert_eq!(
+        Object::ExecutionGraphPipeline(decoded).kind(),
+        ObjectKind::ExecutionGraphPipeline
+    );
+}
+
+#[test]
+fn execution_graph_and_data_graph_raw_structures_match_the_vulkan_abi() {
+    use lampas_model::vulkan::data_graph as dg;
+    use lampas_model::vulkan::execution_graph as eg;
+    use std::mem::{offset_of, size_of};
+
+    assert_eq!(size_of::<eg::ExecutionGraphPipelineCreateInfoAmdx>(), 64);
+    assert_eq!(
+        offset_of!(eg::ExecutionGraphPipelineCreateInfoAmdx, flags),
+        16
+    );
+    assert_eq!(
+        offset_of!(eg::ExecutionGraphPipelineCreateInfoAmdx, p_library_info),
+        32
+    );
+    assert_eq!(
+        offset_of!(
+            eg::ExecutionGraphPipelineCreateInfoAmdx,
+            base_pipeline_index
+        ),
+        56
+    );
+    assert_eq!(size_of::<eg::PipelineShaderStageNodeCreateInfoAmdx>(), 32);
+    assert_eq!(
+        offset_of!(eg::PipelineShaderStageNodeCreateInfoAmdx, index),
+        24
+    );
+    assert_eq!(size_of::<eg::ExecutionGraphPipelineScratchSizeAmdx>(), 40);
+    assert_eq!(size_of::<eg::DispatchGraphInfoAmdx>(), 24);
+    assert_eq!(offset_of!(eg::DispatchGraphInfoAmdx, payloads), 8);
+    assert_eq!(offset_of!(eg::DispatchGraphInfoAmdx, payload_stride), 16);
+    assert_eq!(size_of::<eg::DispatchGraphCountInfoAmdx>(), 24);
+    assert_eq!(offset_of!(eg::DispatchGraphCountInfoAmdx, infos), 8);
+    assert_eq!(offset_of!(eg::DispatchGraphCountInfoAmdx, stride), 16);
+
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineOpticalFlowDispatchInfoArm>(),
+        24
+    );
+    assert_eq!(
+        offset_of!(dg::DataGraphPipelineOpticalFlowDispatchInfoArm, flags),
+        16
+    );
+    assert_eq!(
+        offset_of!(
+            dg::DataGraphPipelineOpticalFlowDispatchInfoArm,
+            mean_flow_l1_norm_hint
+        ),
+        20
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineOpticalFlowCreateInfoArm>(),
+        56
+    );
+    assert_eq!(
+        offset_of!(dg::DataGraphPipelineOpticalFlowCreateInfoArm, flags),
+        48
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineSingleNodeCreateInfoArm>(),
+        32
+    );
+    assert_eq!(
+        offset_of!(dg::DataGraphPipelineSingleNodeCreateInfoArm, p_connections),
+        24
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineSingleNodeConnectionArm>(),
+        32
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineNeuralStatisticsCreateInfoArm>(),
+        24
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineSessionNeuralStatisticsCreateInfoArm>(),
+        24
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineResourceInfoImageLayoutArm>(),
+        24
+    );
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineIdentifierCreateInfoArm>(),
+        32
+    );
+    assert_eq!(size_of::<dg::DataGraphPipelinePropertyQueryResultArm>(), 40);
+    assert_eq!(size_of::<dg::DataGraphPipelineCreateInfoArm>(), 48);
+    assert_eq!(size_of::<dg::DataGraphPipelineDispatchInfoArm>(), 24);
+    assert_eq!(
+        size_of::<dg::DataGraphPipelineOpticalFlowDispatchInfoArm>(),
+        24
     );
 }

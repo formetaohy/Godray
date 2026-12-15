@@ -82,6 +82,35 @@ pub type FnCmdDispatchDataGraphArm = unsafe extern "system" fn(
     u64,
     *const lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm,
 );
+pub type FnCreateExecutionGraphPipelinesAmdx = unsafe extern "system" fn(
+    vk::Device,
+    vk::PipelineCache,
+    u32,
+    *const lampas_model::vulkan::execution_graph::ExecutionGraphPipelineCreateInfoAmdx,
+    *const std::ffi::c_void,
+    *mut vk::Pipeline,
+) -> vk::Result;
+pub type FnGetExecutionGraphPipelineNodeIndexAmdx = unsafe extern "system" fn(
+    vk::Device,
+    vk::Pipeline,
+    *const lampas_model::vulkan::execution_graph::PipelineShaderStageNodeCreateInfoAmdx,
+    *mut u32,
+) -> vk::Result;
+pub type FnCmdInitializeGraphScratchMemoryAmdx =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Pipeline, vk::DeviceAddress, vk::DeviceSize);
+pub type FnCmdDispatchGraphAmdx = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::DeviceAddress,
+    vk::DeviceSize,
+    *const lampas_model::vulkan::execution_graph::DispatchGraphCountInfoAmdx,
+);
+pub type FnCmdDispatchGraphIndirectAmdx = FnCmdDispatchGraphAmdx;
+pub type FnCmdDispatchGraphIndirectCountAmdx = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::DeviceAddress,
+    vk::DeviceSize,
+    vk::DeviceAddress,
+);
 
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
@@ -249,6 +278,13 @@ pub struct OptionalCommands {
     pub bind_data_graph_pipeline_session_memory_arm:
         Option<FnBindDataGraphPipelineSessionMemoryArm>,
     pub cmd_dispatch_data_graph_arm: Option<FnCmdDispatchDataGraphArm>,
+    pub create_execution_graph_pipelines_amdx: Option<FnCreateExecutionGraphPipelinesAmdx>,
+    pub get_execution_graph_pipeline_node_index_amdx:
+        Option<FnGetExecutionGraphPipelineNodeIndexAmdx>,
+    pub cmd_initialize_graph_scratch_memory_amdx: Option<FnCmdInitializeGraphScratchMemoryAmdx>,
+    pub cmd_dispatch_graph_amdx: Option<FnCmdDispatchGraphAmdx>,
+    pub cmd_dispatch_graph_indirect_amdx: Option<FnCmdDispatchGraphIndirectAmdx>,
+    pub cmd_dispatch_graph_indirect_count_amdx: Option<FnCmdDispatchGraphIndirectCountAmdx>,
 }
 
 #[repr(C)]

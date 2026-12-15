@@ -1445,6 +1445,11 @@ fn binary(semaphore: ObjectId) -> bool {
 
 pub type OpticalFlowBindings = [Option<(ObjectId, u32)>; 9];
 
+pub type DataGraphIdentifierOrigin = (
+    lampas_model::vulkan::DataGraphPipelineSource,
+    Vec<lampas_model::vulkan::DataGraphResource>,
+);
+
 pub struct Tables {
     pub spool: SpoolTarget,
     pub request: Option<CaptureRequest>,
@@ -1489,6 +1494,7 @@ pub struct Tables {
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub micromap_builds: RwLock<BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>,
     pub optical_flow_sessions: RwLock<HashMap<ObjectId, OpticalFlowBindings>>,
+    pub data_graph_identifiers: RwLock<HashMap<Vec<u8>, DataGraphIdentifierOrigin>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
     pub blockers: Mutex<(HashSet<String>, Vec<String>)>,
@@ -1594,6 +1600,7 @@ impl Tables {
             acceleration_builds: RwLock::new(BTreeMap::new()),
             micromap_builds: RwLock::new(BTreeMap::new()),
             optical_flow_sessions: RwLock::new(HashMap::new()),
+            data_graph_identifiers: RwLock::new(HashMap::new()),
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
             blockers: Mutex::new((HashSet::new(), Vec::new())),
@@ -2542,6 +2549,28 @@ fn unknown_object(kind: &str, handle: usize) {
 
 pub fn allocate_object_id(kind: ObjectKind, handle: usize) -> ObjectId {
     tables().handles().register(kind, handle)
+}
+
+pub fn remember_data_graph_identifier(
+    identifier: &[u8],
+    source: &lampas_model::vulkan::DataGraphPipelineSource,
+    resources: &[lampas_model::vulkan::DataGraphResource],
+) {
+    tables()
+        .data_graph_identifiers
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(identifier.to_vec())
+        .or_insert_with(|| (source.clone(), resources.to_vec()));
+}
+
+pub fn data_graph_pipeline_with_identifier(identifier: &[u8]) -> Option<DataGraphIdentifierOrigin> {
+    tables()
+        .data_graph_identifiers
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(identifier)
+        .cloned()
 }
 
 pub fn object_clone_of(id: ObjectId) -> Option<Object> {
@@ -4588,6 +4617,9 @@ pub fn pipeline_kind_shared(handle: usize) -> Option<ObjectKind> {
     }
     if handles.contains(ObjectKind::ComputePipeline, handle) {
         return Some(ObjectKind::ComputePipeline);
+    }
+    if handles.contains(ObjectKind::ExecutionGraphPipeline, handle) {
+        return Some(ObjectKind::ExecutionGraphPipeline);
     }
     if handles.contains(ObjectKind::RayTracingPipeline, handle) {
         return Some(ObjectKind::RayTracingPipeline);

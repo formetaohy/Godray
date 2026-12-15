@@ -1009,6 +1009,12 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_data_graph_pipeline_session_memory_requirements_arm: None,
         bind_data_graph_pipeline_session_memory_arm: None,
         cmd_dispatch_data_graph_arm: None,
+        create_execution_graph_pipelines_amdx: None,
+        get_execution_graph_pipeline_node_index_amdx: None,
+        cmd_initialize_graph_scratch_memory_amdx: None,
+        cmd_dispatch_graph_amdx: None,
+        cmd_dispatch_graph_indirect_amdx: None,
+        cmd_dispatch_graph_indirect_count_amdx: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1378,5 +1384,26 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         c"vkBindDataGraphPipelineSessionMemoryARM"
     );
     extended!(cmd_dispatch_data_graph_arm, c"vkCmdDispatchDataGraphARM");
+    extended!(
+        create_execution_graph_pipelines_amdx,
+        c"vkCreateExecutionGraphPipelinesAMDX"
+    );
+    extended!(
+        get_execution_graph_pipeline_node_index_amdx,
+        c"vkGetExecutionGraphPipelineNodeIndexAMDX"
+    );
+    extended!(
+        cmd_initialize_graph_scratch_memory_amdx,
+        c"vkCmdInitializeGraphScratchMemoryAMDX"
+    );
+    extended!(cmd_dispatch_graph_amdx, c"vkCmdDispatchGraphAMDX");
+    extended!(
+        cmd_dispatch_graph_indirect_amdx,
+        c"vkCmdDispatchGraphIndirectAMDX"
+    );
+    extended!(
+        cmd_dispatch_graph_indirect_count_amdx,
+        c"vkCmdDispatchGraphIndirectCountAMDX"
+    );
     optional
 }

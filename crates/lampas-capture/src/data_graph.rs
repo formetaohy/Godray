@@ -5,23 +5,35 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::vulkan::data_graph::{
     DataGraphPipelineCompilerControlCreateInfoArm, DataGraphPipelineConstantArm,
     DataGraphPipelineConstantTensorSemiStructuredSparsityInfoArm, DataGraphPipelineCreateInfoArm,
-    DataGraphPipelineIdentifierCreateInfoArm, DataGraphPipelineResourceInfoArm,
-    DataGraphPipelineShaderModuleCreateInfoArm, DataGraphProcessingEngineArm,
-    DataGraphProcessingEngineCreateInfoArm,
+    DataGraphPipelineIdentifierCreateInfoArm, DataGraphPipelineNeuralStatisticsCreateInfoArm,
+    DataGraphPipelineOpticalFlowCreateInfoArm, DataGraphPipelineOpticalFlowDispatchInfoArm,
+    DataGraphPipelineResourceInfoArm, DataGraphPipelineResourceInfoImageLayoutArm,
+    DataGraphPipelineSessionCreateInfoArm, DataGraphPipelineSessionNeuralStatisticsCreateInfoArm,
+    DataGraphPipelineShaderModuleCreateInfoArm, DataGraphPipelineSingleNodeCreateInfoArm,
+    DataGraphProcessingEngineArm, DataGraphProcessingEngineCreateInfoArm,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_COMPILER_CONTROL_CREATE_INFO_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CONSTANT_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CONSTANT_TENSOR_SEMI_STRUCTURED_SPARSITY_INFO_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CREATE_INFO_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_IDENTIFIER_CREATE_INFO_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_NEURAL_STATISTICS_CREATE_INFO_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_CREATE_INFO_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_DISPATCH_INFO_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_IMAGE_LAYOUT_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_CREATE_INFO_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_NEURAL_STATISTICS_CREATE_INFO_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SHADER_MODULE_CREATE_INFO_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CONNECTION_ARM,
+    STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CREATE_INFO_ARM,
     STRUCTURE_TYPE_DATA_GRAPH_PROCESSING_ENGINE_CREATE_INFO_ARM,
 };
 use lampas_model::vulkan::tensor::{STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM, TensorDescriptionArm};
 use lampas_model::vulkan::{
-    DataGraphConstant, DataGraphEngine, DataGraphPipeline, DataGraphResource, DataGraphShader,
-    DataGraphSparsity, DataGraphTensorDescription, Specialization, SpecializationConstant,
+    DataGraphConstant, DataGraphEngine, DataGraphNodeConnection, DataGraphOpticalFlow,
+    DataGraphOpticalFlowDispatch, DataGraphPipeline, DataGraphPipelineSource, DataGraphResource,
+    DataGraphShader, DataGraphSingleNode, DataGraphSparsity, DataGraphTensorDescription,
+    Specialization, SpecializationConstant,
 };
 
 #[repr(C)]
@@ -93,20 +105,42 @@ unsafe fn resource_info(
             info.s_type
         ));
     }
+    let mut tensor = None;
+    let mut image_layout = None;
     let mut node = info.p_next.cast::<ChainHeader>();
     while !node.is_null() {
         let header = unsafe { &*node };
-        if header.s_type != STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM {
-            return Err(format!(
-                "vkCreateDataGraphPipelinesARM resource info carried structure type {}, which lampas does not model",
-                header.s_type
-            ));
-        }
-        unsafe {
-            tensor_description(
-                node.cast::<TensorDescriptionArm>(),
-                "vkCreateDataGraphPipelinesARM resource info",
-            )?;
+        match header.s_type {
+            STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM => {
+                if tensor.is_some() {
+                    return Err(
+                        "vkCreateDataGraphPipelinesARM resource info repeated its tensor description"
+                            .to_owned(),
+                    );
+                }
+                tensor = Some(unsafe {
+                    tensor_description(
+                        node.cast::<TensorDescriptionArm>(),
+                        "vkCreateDataGraphPipelinesARM resource info",
+                    )?
+                });
+            }
+            STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_IMAGE_LAYOUT_ARM => {
+                if image_layout.is_some() {
+                    return Err(
+                        "vkCreateDataGraphPipelinesARM resource info repeated its image layout"
+                            .to_owned(),
+                    );
+                }
+                let layout =
+                    unsafe { &*node.cast::<DataGraphPipelineResourceInfoImageLayoutArm>() };
+                image_layout = Some(layout.layout as u32);
+            }
+            other => {
+                return Err(format!(
+                    "vkCreateDataGraphPipelinesARM resource info carried structure type {other}, which lampas does not model"
+                ));
+            }
         }
         node = header.p_next.cast::<ChainHeader>();
     }
@@ -114,6 +148,8 @@ unsafe fn resource_info(
         descriptor_set: info.descriptor_set,
         binding: info.binding,
         array_element: info.array_element,
+        image_layout,
+        tensor,
     })
 }
 
@@ -195,11 +231,11 @@ unsafe fn constant_info(info: &DataGraphPipelineConstantArm) -> Result<DataGraph
 unsafe fn shader_module(
     info: &DataGraphPipelineShaderModuleCreateInfoArm,
 ) -> Result<DataGraphShader, String> {
-    if !info.p_next.is_null() {
-        return Err(
-            "vkCreateDataGraphPipelinesARM shader module info carried nested pNext structures, which lampas does not model"
-                .to_owned(),
-        );
+    if info.s_type != STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SHADER_MODULE_CREATE_INFO_ARM {
+        return Err(format!(
+            "vkCreateDataGraphPipelinesARM shader module info carried structure type {}",
+            info.s_type
+        ));
     }
     if info.module == 0 {
         return Err(
@@ -272,6 +308,71 @@ unsafe fn shader_module(
     })
 }
 
+fn optical_flow_create(
+    info: &DataGraphPipelineOpticalFlowCreateInfoArm,
+) -> Result<DataGraphOpticalFlow, String> {
+    if info.s_type != STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_CREATE_INFO_ARM {
+        return Err(format!(
+            "vkCreateDataGraphPipelinesARM optical flow info carried structure type {}",
+            info.s_type
+        ));
+    }
+    Ok(DataGraphOpticalFlow {
+        width: info.width,
+        height: info.height,
+        image_format: info.image_format as u32,
+        flow_vector_format: info.flow_vector_format as u32,
+        cost_format: info.cost_format as u32,
+        output_grid_size: info.output_grid_size,
+        hint_grid_size: info.hint_grid_size,
+        performance_level: info.performance_level as u32,
+        flags: info.flags,
+    })
+}
+
+fn single_node_create(
+    info: &DataGraphPipelineSingleNodeCreateInfoArm,
+) -> Result<DataGraphSingleNode, String> {
+    if info.s_type != STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CREATE_INFO_ARM {
+        return Err(format!(
+            "vkCreateDataGraphPipelinesARM single node info carried structure type {}",
+            info.s_type
+        ));
+    }
+    if info.connection_count == 0 || info.p_connections.is_null() {
+        return Err(
+            "vkCreateDataGraphPipelinesARM single node info carried no connections".to_owned(),
+        );
+    }
+    let raw =
+        unsafe { std::slice::from_raw_parts(info.p_connections, info.connection_count as usize) };
+    let mut connections = Vec::with_capacity(raw.len());
+    for connection in raw {
+        if connection.s_type != STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CONNECTION_ARM {
+            return Err(format!(
+                "vkCreateDataGraphPipelinesARM single node connection carried structure type {}",
+                connection.s_type
+            ));
+        }
+        if !connection.p_next.is_null() {
+            return Err(
+                "vkCreateDataGraphPipelinesARM single node connection carried nested pNext structures, which lampas does not model"
+                    .to_owned(),
+            );
+        }
+        connections.push(DataGraphNodeConnection {
+            set: connection.set,
+            binding: connection.binding,
+            connection: connection.connection as u32,
+        });
+    }
+    Ok(DataGraphSingleNode {
+        node_type: info.node_type as u32,
+        connections,
+        optical_flow: None,
+    })
+}
+
 pub unsafe fn translate_pipeline(
     info: &DataGraphPipelineCreateInfoArm,
 ) -> Result<DataGraphPipeline, String> {
@@ -311,6 +412,10 @@ pub unsafe fn translate_pipeline(
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut shader = None;
+    let mut identifier = None;
+    let mut single_node = None;
+    let mut optical_flow = None;
+    let mut neural_statistics = None;
     let mut compiler_options = None;
     let mut engines = None;
     let mut node = info.p_next.cast::<ChainHeader>();
@@ -331,12 +436,6 @@ pub unsafe fn translate_pipeline(
             STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_COMPILER_CONTROL_CREATE_INFO_ARM => {
                 let info =
                     unsafe { &*node.cast::<DataGraphPipelineCompilerControlCreateInfoArm>() };
-                if !info.p_next.is_null() {
-                    return Err(
-                        "vkCreateDataGraphPipelinesARM compiler control carried nested pNext structures, which lampas does not model"
-                            .to_owned(),
-                    );
-                }
                 compiler_options = if info.p_vendor_options.is_null() {
                     None
                 } else {
@@ -356,12 +455,6 @@ pub unsafe fn translate_pipeline(
                     );
                 }
                 let info = unsafe { &*node.cast::<DataGraphProcessingEngineCreateInfoArm>() };
-                if !info.p_next.is_null() {
-                    return Err(
-                        "vkCreateDataGraphPipelinesARM processing engine info carried nested pNext structures, which lampas does not model"
-                            .to_owned(),
-                    );
-                }
                 if info.processing_engine_count != 0 && info.p_processing_engines.is_null() {
                     return Err(
                         "vkCreateDataGraphPipelinesARM processing engine info carried a null engine array"
@@ -394,17 +487,58 @@ pub unsafe fn translate_pipeline(
                 );
             }
             STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_IDENTIFIER_CREATE_INFO_ARM => {
-                let info = unsafe { &*node.cast::<DataGraphPipelineIdentifierCreateInfoArm>() };
-                if info.identifier_size != 0 && info.p_identifier.is_null() {
+                if identifier.is_some() {
                     return Err(
-                        "vkCreateDataGraphPipelinesARM identifier carried a null byte pointer"
+                        "vkCreateDataGraphPipelinesARM carried more than one graph identifier info"
                             .to_owned(),
                     );
                 }
-                return Err(
-                    "vkCreateDataGraphPipelinesARM creates pipelines from graph identifiers and pipeline caches, which lampas does not model"
-                        .to_owned(),
+                let info = unsafe { &*node.cast::<DataGraphPipelineIdentifierCreateInfoArm>() };
+                if info.identifier_size == 0 || info.p_identifier.is_null() {
+                    return Err(
+                        "vkCreateDataGraphPipelinesARM identifier carried a null or empty byte array"
+                            .to_owned(),
+                    );
+                }
+                identifier = Some(
+                    unsafe {
+                        std::slice::from_raw_parts(info.p_identifier, info.identifier_size as usize)
+                    }
+                    .to_vec(),
                 );
+            }
+            STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_CREATE_INFO_ARM => {
+                if optical_flow.is_some() {
+                    return Err(
+                        "vkCreateDataGraphPipelinesARM carried more than one optical flow info"
+                            .to_owned(),
+                    );
+                }
+                optical_flow = Some(optical_flow_create(unsafe {
+                    &*node.cast::<DataGraphPipelineOpticalFlowCreateInfoArm>()
+                })?);
+            }
+            STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CREATE_INFO_ARM => {
+                if single_node.is_some() {
+                    return Err(
+                        "vkCreateDataGraphPipelinesARM carried more than one single node info"
+                            .to_owned(),
+                    );
+                }
+                single_node = Some(single_node_create(unsafe {
+                    &*node.cast::<DataGraphPipelineSingleNodeCreateInfoArm>()
+                })?);
+            }
+            STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_NEURAL_STATISTICS_CREATE_INFO_ARM => {
+                if neural_statistics.is_some() {
+                    return Err(
+                        "vkCreateDataGraphPipelinesARM carried more than one neural statistics info"
+                            .to_owned(),
+                    );
+                }
+                let info =
+                    unsafe { &*node.cast::<DataGraphPipelineNeuralStatisticsCreateInfoArm>() };
+                neural_statistics = Some(info.allow_neural_statistics != 0);
             }
             // Pipeline creation feedback is output-only and does not affect replay state.
             s_type
@@ -418,36 +552,80 @@ pub unsafe fn translate_pipeline(
         }
         node = header.p_next.cast::<ChainHeader>();
     }
-    let Some(shader) = shader else {
-        return Err(
-            "vkCreateDataGraphPipelinesARM carried no graph shader module info, so replay cannot recreate the pipeline"
-                .to_owned(),
-        );
+    let source_count = usize::from(shader.is_some())
+        + usize::from(identifier.is_some())
+        + usize::from(single_node.is_some());
+    if source_count != 1 {
+        return Err(format!(
+            "vkCreateDataGraphPipelinesARM carried {source_count} graph sources, but replay requires exactly one of a shader module, identifier or single node"
+        ));
+    }
+    let source = if let Some(shader) = shader {
+        if optical_flow.is_some() {
+            return Err(
+                "vkCreateDataGraphPipelinesARM carried optical flow info without a single node source"
+                    .to_owned(),
+            );
+        }
+        DataGraphPipelineSource::Shader(shader)
+    } else if let Some(identifier) = identifier {
+        if optical_flow.is_some() {
+            return Err(
+                "vkCreateDataGraphPipelinesARM carried optical flow info with an identifier source"
+                    .to_owned(),
+            );
+        }
+        DataGraphPipelineSource::Identifier(identifier)
+    } else {
+        let mut node = single_node.expect("exactly one source exists");
+        node.optical_flow = optical_flow;
+        DataGraphPipelineSource::SingleNode(node)
     };
     Ok(DataGraphPipeline {
         flags: info.flags,
         layout,
         resources,
-        shader,
+        source,
         compiler_options,
         engines,
+        neural_statistics,
+        identifier: None,
     })
 }
 
 pub unsafe fn session_created(
-    info: &lampas_model::vulkan::data_graph::DataGraphPipelineSessionCreateInfoArm,
-) -> Result<(u64, ObjectId), String> {
+    info: &DataGraphPipelineSessionCreateInfoArm,
+) -> Result<(u64, ObjectId, Option<u32>), String> {
     if info.s_type != STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_CREATE_INFO_ARM {
         return Err(format!(
             "vkCreateDataGraphPipelineSessionARM create info carried structure type {}",
             info.s_type
         ));
     }
-    if !info.p_next.is_null() {
-        return Err(
-            "vkCreateDataGraphPipelineSessionARM carried pNext structures, which lampas does not model"
-                .to_owned(),
-        );
+    let mut neural_statistics = None;
+    let mut node = info.p_next.cast::<ChainHeader>();
+    while !node.is_null() {
+        let header = unsafe { &*node };
+        match header.s_type {
+            STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_NEURAL_STATISTICS_CREATE_INFO_ARM => {
+                if neural_statistics.is_some() {
+                    return Err(
+                        "vkCreateDataGraphPipelineSessionARM repeated its neural statistics create info"
+                            .to_owned(),
+                    );
+                }
+                let info = unsafe {
+                    &*node.cast::<DataGraphPipelineSessionNeuralStatisticsCreateInfoArm>()
+                };
+                neural_statistics = Some(info.mode as u32);
+            }
+            other => {
+                return Err(format!(
+                    "vkCreateDataGraphPipelineSessionARM carried pNext structure type {other}, which lampas does not model"
+                ));
+            }
+        }
+        node = header.p_next.cast::<ChainHeader>();
     }
     let pipeline = crate::state::object_id_of(
         ObjectKind::DataGraphPipeline,
@@ -459,5 +637,122 @@ pub unsafe fn session_created(
                 .to_owned(),
         );
     }
-    Ok((info.flags, pipeline))
+    Ok((info.flags, pipeline, neural_statistics))
+}
+
+pub unsafe fn dispatch_info(
+    info: Option<&lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm>,
+) -> Result<(u64, Option<DataGraphOpticalFlowDispatch>), String> {
+    let Some(info) = info else {
+        return Ok((0, None));
+    };
+    if info.s_type
+        != lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM
+    {
+        return Err(format!(
+            "vkCmdDispatchDataGraphARM carried dispatch info structure type {}",
+            info.s_type
+        ));
+    }
+    let mut optical_flow = None;
+    let mut node = info.p_next as *const ChainHeader;
+    while !node.is_null() {
+        let header = unsafe { &*node };
+        match header.s_type {
+            STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_DISPATCH_INFO_ARM => {
+                if optical_flow.is_some() {
+                    return Err(
+                        "vkCmdDispatchDataGraphARM repeated its optical flow dispatch info"
+                            .to_owned(),
+                    );
+                }
+                let flow = unsafe { &*node.cast::<DataGraphPipelineOpticalFlowDispatchInfoArm>() };
+                optical_flow = Some(DataGraphOpticalFlowDispatch {
+                    flags: flow.flags,
+                    mean_flow_l1_norm_hint: flow.mean_flow_l1_norm_hint,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "vkCmdDispatchDataGraphARM carried pNext structure type {other}, which lampas does not model"
+                ));
+            }
+        }
+        node = header.p_next.cast::<ChainHeader>();
+    }
+    Ok((info.flags, optical_flow))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_model::vulkan::data_graph::{
+        DataGraphPipelineDispatchInfoArm, STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM,
+    };
+
+    #[test]
+    fn dispatch_info_reads_optical_flow_chain_and_rejects_invalid_chains() {
+        let flow = DataGraphPipelineOpticalFlowDispatchInfoArm {
+            s_type: STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_DISPATCH_INFO_ARM,
+            p_next: std::ptr::null_mut(),
+            flags: 0x8,
+            mean_flow_l1_norm_hint: 12,
+        };
+        let info = DataGraphPipelineDispatchInfoArm {
+            s_type: STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM,
+            p_next: (&flow as *const DataGraphPipelineOpticalFlowDispatchInfoArm)
+                .cast_mut()
+                .cast(),
+            flags: 0x1,
+        };
+        let (flags, parsed) = unsafe { dispatch_info(Some(&info)) }.unwrap();
+        assert_eq!(flags, 0x1);
+        assert_eq!(
+            parsed,
+            Some(DataGraphOpticalFlowDispatch {
+                flags: 0x8,
+                mean_flow_l1_norm_hint: 12,
+            })
+        );
+        assert_eq!(unsafe { dispatch_info(None) }.unwrap(), (0, None));
+
+        let duplicate = DataGraphPipelineOpticalFlowDispatchInfoArm {
+            s_type: STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_DISPATCH_INFO_ARM,
+            p_next: (&flow as *const DataGraphPipelineOpticalFlowDispatchInfoArm)
+                .cast_mut()
+                .cast(),
+            flags: 0,
+            mean_flow_l1_norm_hint: 0,
+        };
+        let duplicate_info = DataGraphPipelineDispatchInfoArm {
+            s_type: STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM,
+            p_next: (&duplicate as *const DataGraphPipelineOpticalFlowDispatchInfoArm)
+                .cast_mut()
+                .cast(),
+            flags: 0,
+        };
+        assert!(unsafe { dispatch_info(Some(&duplicate_info)) }.is_err());
+
+        let unknown = DataGraphPipelineOpticalFlowDispatchInfoArm {
+            s_type: 123,
+            p_next: std::ptr::null_mut(),
+            flags: 0,
+            mean_flow_l1_norm_hint: 0,
+        };
+        let unknown_info = DataGraphPipelineDispatchInfoArm {
+            s_type: STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM,
+            p_next: (&unknown as *const DataGraphPipelineOpticalFlowDispatchInfoArm)
+                .cast_mut()
+                .cast(),
+            flags: 0,
+        };
+        assert!(unsafe { dispatch_info(Some(&unknown_info)) }.is_err());
+
+        let wrong = DataGraphPipelineDispatchInfoArm {
+            s_type: 42,
+            p_next: std::ptr::null_mut(),
+            flags: 0,
+        };
+        assert!(unsafe { dispatch_info(Some(&wrong)) }.is_err());
+    }
 }

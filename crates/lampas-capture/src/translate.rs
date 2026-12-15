@@ -1382,6 +1382,26 @@ fn pipeline_flags2(chain: *const std::ffi::c_void) -> u64 {
     }
 }
 
+fn pipeline_stage_node(
+    next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::PipelineStageNode> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::execution_graph::PipelineShaderStageNodeCreateInfoAmdx>(
+            next,
+            lampas_model::vulkan::execution_graph::STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NODE_CREATE_INFO_AMDX,
+        )
+    }?;
+    let node = unsafe { &*pointer };
+    Some(lampas_model::vulkan::PipelineStageNode {
+        name: if node.p_name.is_null() {
+            None
+        } else {
+            Some(c_string(node.p_name))
+        },
+        index: node.index,
+    })
+}
+
 fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStage {
     PipelineStage {
         stage: stage.stage.as_raw(),
@@ -1389,6 +1409,63 @@ fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStag
         entry_point: c_string(stage.p_name),
         specialization: specialization(stage.p_specialization_info),
         mappings: shader_mappings(stage.p_next),
+        node: pipeline_stage_node(stage.p_next),
+    }
+}
+
+pub fn execution_graph_pipeline(
+    info: &lampas_model::vulkan::execution_graph::ExecutionGraphPipelineCreateInfoAmdx,
+) -> lampas_model::vulkan::ExecutionGraphPipeline {
+    use lampas_model::vulkan::ExecutionGraphPipeline;
+    let stages = if info.p_stages.is_null() || info.stage_count == 0 {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_stages
+                    .cast::<vk::PipelineShaderStageCreateInfo<'_>>(),
+                info.stage_count as usize,
+            )
+        }
+        .iter()
+        .map(pipeline_stage)
+        .collect()
+    };
+    let libraries = unsafe {
+        info.p_library_info
+            .cast::<vk::PipelineLibraryCreateInfoKHR<'_>>()
+            .as_ref()
+    }
+    .filter(|library| !library.p_libraries.is_null() && library.library_count != 0)
+    .map(|library| {
+        unsafe { std::slice::from_raw_parts(library.p_libraries, library.library_count as usize) }
+            .iter()
+            .map(|handle| crate::dgc::pipeline_id(handle.as_raw()))
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    if libraries.iter().any(|id| id.is_none()) {
+        crate::state::blocker_now(
+            "vkCreateExecutionGraphPipelinesAMDX referenced a pipeline library the capture never created, so the execution graph cannot be replayed"
+                .to_owned(),
+        );
+    }
+    unmodeled_chain(
+        "vkCreateExecutionGraphPipelinesAMDX",
+        info.p_next,
+        &[
+            vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
+            vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+        ],
+    );
+    ExecutionGraphPipeline {
+        layout: crate::state::object_id_of(ObjectKind::PipelineLayout, info.layout as usize),
+        stages,
+        libraries,
+        base_pipeline: None,
+        flags: info.flags,
+        flags2: pipeline_flags2(info.p_next),
+        nodes: Vec::new(),
     }
 }
 

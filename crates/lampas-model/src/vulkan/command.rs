@@ -286,6 +286,10 @@ pub mod tag {
     pub const CU_LAUNCH_KERNEL: u8 = 111;
     pub const COPY_TENSOR: u8 = 112;
     pub const DATA_GRAPH_DISPATCH: u8 = 113;
+    pub const INITIALIZE_GRAPH_SCRATCH_MEMORY: u8 = 114;
+    pub const DISPATCH_GRAPH: u8 = 115;
+    pub const DISPATCH_GRAPH_INDIRECT: u8 = 116;
+    pub const DISPATCH_GRAPH_INDIRECT_COUNT: u8 = 117;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1162,6 +1166,29 @@ pub enum Command {
     DataGraphDispatch {
         session: ObjectId,
         flags: u64,
+        optical_flow: Option<crate::vulkan::DataGraphOpticalFlowDispatch>,
+    },
+    InitializeGraphScratchMemory {
+        pipeline: ObjectId,
+        scratch: BufferSlice,
+        scratch_size: u64,
+    },
+    DispatchGraph {
+        scratch: BufferSlice,
+        scratch_size: u64,
+        infos: Vec<crate::vulkan::GraphDispatchInfo>,
+    },
+    DispatchGraphIndirect {
+        scratch: BufferSlice,
+        scratch_size: u64,
+        count: u32,
+        infos: BufferSlice,
+        stride: u64,
+    },
+    DispatchGraphIndirectCount {
+        scratch: BufferSlice,
+        scratch_size: u64,
+        count_info: BufferSlice,
     },
 }
 
@@ -2564,6 +2591,13 @@ impl Command {
             Self::CopyTensor { regions, .. } => regions.iter().fold(0u64, |total, region| {
                 total.saturating_add(region.deep_bytes())
             }),
+            Self::DispatchGraph { infos, .. } => {
+                heap_vec(infos).saturating_add(infos.iter().fold(0u64, |total, info| {
+                    total.saturating_add(info.payloads.iter().fold(0u64, |total, payload| {
+                        total.saturating_add(heap_vec(payload))
+                    }))
+                }))
+            }
             Self::CopyMemoryToImageIndirect { subresources, .. } => heap_vec(subresources),
             Self::DecompressMemory { regions } => heap_vec(regions),
             Self::CopyMemoryIndirect { .. }
@@ -2632,7 +2666,10 @@ impl Command {
             | Self::CopyAccelerationStructureToMemory { .. }
             | Self::CopyMemoryToAccelerationStructure { .. }
             | Self::ExecuteGeneratedCommands { .. }
-            | Self::DataGraphDispatch { .. } => 0,
+            | Self::DataGraphDispatch { .. }
+            | Self::InitializeGraphScratchMemory { .. }
+            | Self::DispatchGraphIndirect { .. }
+            | Self::DispatchGraphIndirectCount { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2704,6 +2741,10 @@ impl Command {
                 | Self::CuLaunchKernel { .. }
                 | Self::CopyTensor { .. }
                 | Self::DataGraphDispatch { .. }
+                | Self::InitializeGraphScratchMemory { .. }
+                | Self::DispatchGraph { .. }
+                | Self::DispatchGraphIndirect { .. }
+                | Self::DispatchGraphIndirectCount { .. }
         )
     }
 
@@ -3369,6 +3410,32 @@ impl Command {
             tag::DATA_GRAPH_DISPATCH => Self::DataGraphDispatch {
                 session: get_object(reader)?,
                 flags: reader.u64()?,
+                optical_flow: reader
+                    .bool()?
+                    .then(|| crate::vulkan::DataGraphOpticalFlowDispatch::decode(reader))
+                    .transpose()?,
+            },
+            tag::INITIALIZE_GRAPH_SCRATCH_MEMORY => Self::InitializeGraphScratchMemory {
+                pipeline: get_object(reader)?,
+                scratch: get_buffer_slice(reader)?,
+                scratch_size: reader.u64()?,
+            },
+            tag::DISPATCH_GRAPH => Self::DispatchGraph {
+                scratch: get_buffer_slice(reader)?,
+                scratch_size: reader.u64()?,
+                infos: get_vec(reader, crate::vulkan::GraphDispatchInfo::decode)?,
+            },
+            tag::DISPATCH_GRAPH_INDIRECT => Self::DispatchGraphIndirect {
+                scratch: get_buffer_slice(reader)?,
+                scratch_size: reader.u64()?,
+                count: reader.u32()?,
+                infos: get_buffer_slice(reader)?,
+                stride: reader.u64()?,
+            },
+            tag::DISPATCH_GRAPH_INDIRECT_COUNT => Self::DispatchGraphIndirectCount {
+                scratch: get_buffer_slice(reader)?,
+                scratch_size: reader.u64()?,
+                count_info: get_buffer_slice(reader)?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -4296,9 +4363,61 @@ impl std::fmt::Display for Command {
                 "CopyTensor(#{source}, #{destination}, {} regions)",
                 regions.len()
             ),
-            Self::DataGraphDispatch { session, flags } => {
-                write!(formatter, "DataGraphDispatch(#{session}, flags {flags:#x})")
+            Self::DataGraphDispatch {
+                session,
+                flags,
+                optical_flow,
+            } => {
+                write!(formatter, "DataGraphDispatch(#{session}, flags {flags:#x}")?;
+                if let Some(optical_flow) = optical_flow {
+                    write!(
+                        formatter,
+                        ", optical flow flags {:#x} hint {}",
+                        optical_flow.flags, optical_flow.mean_flow_l1_norm_hint
+                    )?;
+                }
+                formatter.write_str(")")
             }
+            Self::InitializeGraphScratchMemory {
+                pipeline,
+                scratch,
+                scratch_size,
+            } => write!(
+                formatter,
+                "InitializeGraphScratchMemory(#{pipeline}, #{}+{}, size {scratch_size})",
+                scratch.buffer, scratch.offset
+            ),
+            Self::DispatchGraph {
+                scratch,
+                scratch_size,
+                infos,
+            } => write!(
+                formatter,
+                "DispatchGraph(#{}+{}, size {scratch_size}, {} infos)",
+                scratch.buffer,
+                scratch.offset,
+                infos.len()
+            ),
+            Self::DispatchGraphIndirect {
+                scratch,
+                scratch_size,
+                count,
+                infos,
+                stride,
+            } => write!(
+                formatter,
+                "DispatchGraphIndirect(#{}+{}, size {scratch_size}, {count} infos at #{}+{} stride {stride})",
+                scratch.buffer, scratch.offset, infos.buffer, infos.offset
+            ),
+            Self::DispatchGraphIndirectCount {
+                scratch,
+                scratch_size,
+                count_info,
+            } => write!(
+                formatter,
+                "DispatchGraphIndirectCount(#{}+{}, size {scratch_size}, count info #{}+{})",
+                scratch.buffer, scratch.offset, count_info.buffer, count_info.offset
+            ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(
                     formatter,

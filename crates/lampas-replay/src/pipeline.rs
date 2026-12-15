@@ -19,6 +19,7 @@ pub struct CompileTarget {
     pub pipeline_cache: vk::PipelineCache,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
     pub data_graph: Option<crate::context::FnCreateDataGraphPipelinesArm>,
+    pub execution_graph: Option<crate::context::FnCreateExecutionGraphPipelinesAmdx>,
 }
 
 impl CompileTarget {
@@ -28,6 +29,7 @@ impl CompileTarget {
             pipeline_cache: context.pipeline_cache,
             ray_tracing: context.ray_tracing.clone(),
             data_graph: context.optional.create_data_graph_pipelines_arm,
+            execution_graph: context.optional.create_execution_graph_pipelines_amdx,
         }
     }
 }
@@ -58,6 +60,7 @@ pub fn split_by_realm(
             compute: Vec::new(),
             ray_tracing: Vec::new(),
             data_graph: Vec::new(),
+            execution_graph: Vec::new(),
         })
     }
     let mut grouped: std::collections::BTreeMap<usize, PipelineInputs> =
@@ -78,6 +81,12 @@ pub fn split_by_realm(
     for (id, pipeline) in inputs.data_graph {
         let realm = attributed(scene, id, realms)?;
         group(&mut grouped, realm).data_graph.push((id, pipeline));
+    }
+    for (id, pipeline) in inputs.execution_graph {
+        let realm = attributed(scene, id, realms)?;
+        group(&mut grouped, realm)
+            .execution_graph
+            .push((id, pipeline));
     }
     let mut result = Vec::new();
     for (realm, mut inputs) in grouped {
@@ -159,6 +168,7 @@ pub struct PipelineInputs {
     pub compute: Vec<(ObjectId, lampas_model::vulkan::ComputePipeline)>,
     pub ray_tracing: Vec<(ObjectId, lampas_model::vulkan::RayTracingPipeline)>,
     pub data_graph: Vec<(ObjectId, lampas_model::vulkan::DataGraphPipeline)>,
+    pub execution_graph: Vec<(ObjectId, lampas_model::vulkan::ExecutionGraphPipeline)>,
 }
 
 fn include_libraries(capture: &Capture, used: &mut std::collections::BTreeSet<ObjectId>) {
@@ -171,6 +181,12 @@ fn include_libraries(capture: &Capture, used: &mut std::collections::BTreeSet<Ob
                 references
             }
             Some(Object::RayTracingPipeline(pipeline)) => pipeline.libraries.clone(),
+            Some(Object::ExecutionGraphPipeline(pipeline)) => pipeline
+                .libraries
+                .iter()
+                .copied()
+                .chain(pipeline.base_pipeline)
+                .collect(),
             _ => continue,
         };
         for reference in references {
@@ -225,10 +241,14 @@ impl PipelineInputs {
         let mut compute = Vec::new();
         let mut ray_tracing = Vec::new();
         for entry in capture.objects.iter() {
-            if matches!(&entry.object, Object::DataGraphPipeline(_)) {
+            if matches!(
+                &entry.object,
+                Object::DataGraphPipeline(_) | Object::ExecutionGraphPipeline(_)
+            ) {
                 bound.insert(entry.id);
             }
         }
+        include_libraries(capture, &mut bound);
         for entry in capture.objects.iter() {
             if !bound.contains(&entry.id) {
                 continue;
@@ -250,6 +270,12 @@ impl PipelineInputs {
                 data_graph.push((entry.id, pipeline.as_ref().clone()));
             }
         }
+        let mut execution_graph = Vec::new();
+        for entry in capture.objects.iter() {
+            if let Object::ExecutionGraphPipeline(pipeline) = &entry.object {
+                execution_graph.push((entry.id, pipeline.as_ref().clone()));
+            }
+        }
         let referenced: std::collections::BTreeSet<ObjectId> = graphics
             .iter()
             .flat_map(|(_, pipeline)| pipeline.referenced_pipelines.iter().copied())
@@ -264,6 +290,7 @@ impl PipelineInputs {
             && compute.is_empty()
             && ray_tracing.is_empty()
             && data_graph.is_empty()
+            && execution_graph.is_empty()
         {
             return Ok(None);
         }
@@ -299,6 +326,7 @@ impl PipelineInputs {
             compute,
             ray_tracing,
             data_graph,
+            execution_graph,
         }))
     }
 
@@ -307,6 +335,7 @@ impl PipelineInputs {
             && self.compute.is_empty()
             && self.ray_tracing.is_empty()
             && self.data_graph.is_empty()
+            && self.execution_graph.is_empty()
     }
 }
 
@@ -316,6 +345,7 @@ pub struct CompiledPipelines {
     pub compute: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
     pub ray_tracing: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
     pub data_graph: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    pub execution_graph: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
 }
 
 #[derive(Clone, Copy)]
@@ -324,6 +354,7 @@ enum CompileTask {
     Compute(usize),
     RayTracing(usize),
     DataGraph(usize),
+    ExecutionGraph(usize),
 }
 
 impl CompileTask {
@@ -333,6 +364,7 @@ impl CompileTask {
             Self::Compute(_) => 1,
             Self::RayTracing(_) => 2,
             Self::DataGraph(_) => 3,
+            Self::ExecutionGraph(_) => 4,
         }
     }
 
@@ -341,7 +373,8 @@ impl CompileTask {
             Self::Graphics(position)
             | Self::Compute(position)
             | Self::RayTracing(position)
-            | Self::DataGraph(position) => position,
+            | Self::DataGraph(position)
+            | Self::ExecutionGraph(position) => position,
         }
     }
 }
@@ -445,6 +478,74 @@ fn schedule(inputs: &PipelineInputs) -> Vec<Vec<CompileTask>> {
             .or_default()
             .push(CompileTask::DataGraph(position));
     }
+    let mut known_depths: std::collections::HashMap<ObjectId, u32> =
+        std::collections::HashMap::new();
+    for (id, _) in &inputs.compute {
+        known_depths.insert(*id, 0);
+    }
+    for (position, (id, _)) in inputs.graphics.iter().enumerate() {
+        let depth = depths(&graphics_ids, &graphics_libraries)[position];
+        known_depths.insert(*id, depth);
+    }
+    let ray_depths = depths(&ray_tracing_ids, &ray_tracing_libraries);
+    for (position, (id, _)) in inputs.ray_tracing.iter().enumerate() {
+        known_depths.insert(*id, ray_depths[position]);
+    }
+    for (id, _) in &inputs.data_graph {
+        known_depths.insert(*id, 0);
+    }
+    let mut execution_depths: std::collections::HashMap<ObjectId, u32> =
+        std::collections::HashMap::new();
+    fn execution_depth(
+        id: ObjectId,
+        inputs: &PipelineInputs,
+        known: &std::collections::HashMap<ObjectId, u32>,
+        resolved: &mut std::collections::HashMap<ObjectId, u32>,
+        visiting: &mut std::collections::HashSet<ObjectId>,
+    ) -> u32 {
+        if let Some(depth) = resolved.get(&id) {
+            return *depth;
+        }
+        if let Some(depth) = known.get(&id) {
+            return *depth;
+        }
+        let Some((_, pipeline)) = inputs
+            .execution_graph
+            .iter()
+            .find(|(entry, _)| *entry == id)
+        else {
+            return 0;
+        };
+        if !visiting.insert(id) {
+            return 0;
+        }
+        let mut depth = 0;
+        for library in &pipeline.libraries {
+            let library_depth = execution_depth(*library, inputs, known, resolved, visiting) + 1;
+            depth = depth.max(library_depth);
+        }
+        if let Some(base) = pipeline.base_pipeline {
+            depth = depth.max(execution_depth(base, inputs, known, resolved, visiting) + 1);
+        }
+        visiting.remove(&id);
+        resolved.insert(id, depth);
+        depth
+    }
+    let mut visiting = std::collections::HashSet::new();
+    for position in 0..inputs.execution_graph.len() {
+        let id = inputs.execution_graph[position].0;
+        let depth = execution_depth(
+            id,
+            inputs,
+            &known_depths,
+            &mut execution_depths,
+            &mut visiting,
+        );
+        waves
+            .entry(depth)
+            .or_default()
+            .push(CompileTask::ExecutionGraph(position));
+    }
     waves.into_values().collect()
 }
 
@@ -455,6 +556,7 @@ struct CompileShares<'a> {
     target: &'a CompileTarget,
     graphics_linked: std::sync::RwLock<Linked>,
     ray_tracing_linked: std::sync::RwLock<Linked>,
+    linked: std::sync::RwLock<Linked>,
 }
 
 impl CompileShares<'_> {
@@ -492,6 +594,15 @@ impl CompileShares<'_> {
             CompileTask::DataGraph(position) => {
                 let (_, pipeline) = &self.inputs.data_graph[position];
                 compile_data_graph(&self.inputs.tables, self.target, pipeline)
+            }
+            CompileTask::ExecutionGraph(position) => {
+                let (_, pipeline) = &self.inputs.execution_graph[position];
+                let linked = self
+                    .linked
+                    .read()
+                    .expect("lampas pipeline compilation links lock")
+                    .clone();
+                compile_execution_graph(&self.inputs.tables, &linked, self.target, pipeline)
             }
         }
     }
@@ -543,8 +654,11 @@ pub fn compile_pipelines(
         (0..inputs.ray_tracing.len()).map(|_| None).collect();
     let mut data_graph: Vec<Option<Result<vk::Pipeline, Error>>> =
         (0..inputs.data_graph.len()).map(|_| None).collect();
+    let mut execution_graph: Vec<Option<Result<vk::Pipeline, Error>>> =
+        (0..inputs.execution_graph.len()).map(|_| None).collect();
     let mut graphics_compiled: Linked = Linked::new();
     let mut ray_tracing_compiled: Linked = Linked::new();
+    let mut all_compiled: Linked = Linked::new();
     let counters: Vec<std::sync::atomic::AtomicUsize> = waves
         .iter()
         .map(|_| std::sync::atomic::AtomicUsize::new(0))
@@ -555,6 +669,7 @@ pub fn compile_pipelines(
         target,
         graphics_linked: std::sync::RwLock::new(Linked::new()),
         ray_tracing_linked: std::sync::RwLock::new(Linked::new()),
+        linked: std::sync::RwLock::new(Linked::new()),
     };
     let barrier = std::sync::Barrier::new(workers);
     std::thread::scope(|scope| {
@@ -584,19 +699,30 @@ pub fn compile_pipelines(
                     match outcome.kind {
                         0 => {
                             graphics_compiled.insert(inputs.graphics[outcome.position].0, handle);
+                            all_compiled.insert(inputs.graphics[outcome.position].0, handle);
+                        }
+                        1 => {
+                            all_compiled.insert(inputs.compute[outcome.position].0, handle);
                         }
                         2 => {
                             ray_tracing_compiled
                                 .insert(inputs.ray_tracing[outcome.position].0, handle);
+                            all_compiled.insert(inputs.ray_tracing[outcome.position].0, handle);
                         }
-                        _ => {}
+                        3 => {
+                            all_compiled.insert(inputs.data_graph[outcome.position].0, handle);
+                        }
+                        _ => {
+                            all_compiled.insert(inputs.execution_graph[outcome.position].0, handle);
+                        }
                     }
                 }
                 let slot = match outcome.kind {
                     0 => &mut graphics[outcome.position],
                     1 => &mut compute[outcome.position],
                     2 => &mut ray_tracing[outcome.position],
-                    _ => &mut data_graph[outcome.position],
+                    3 => &mut data_graph[outcome.position],
+                    _ => &mut execution_graph[outcome.position],
                 };
                 *slot = Some(outcome.result);
             }
@@ -615,6 +741,10 @@ pub fn compile_pipelines(
                     .write()
                     .expect("lampas pipeline compilation ray tracing links lock") =
                     ray_tracing_compiled.clone();
+                *shares
+                    .linked
+                    .write()
+                    .expect("lampas pipeline compilation links lock") = all_compiled.clone();
             }
             barrier.wait();
         }
@@ -628,6 +758,7 @@ pub fn compile_pipelines(
         &mut compute,
         &mut ray_tracing,
         &mut data_graph,
+        &mut execution_graph,
     ] {
         for outcome in outcomes.iter_mut() {
             if matches!(outcome, Some(Err(_)))
@@ -664,6 +795,13 @@ pub fn compile_pipelines(
                 .insert(inputs.data_graph[position].0, *handle);
         }
     }
+    for (position, outcome) in execution_graph.iter().enumerate() {
+        if let Some(Ok(handle)) = outcome {
+            compiled
+                .execution_graph
+                .insert(inputs.execution_graph[position].0, *handle);
+        }
+    }
     Ok(compiled)
 }
 impl Scene {
@@ -683,6 +821,9 @@ impl Scene {
         }
         for (id, handle) in &compiled.data_graph {
             self.data_graph_pipelines.insert(*id, *handle);
+        }
+        for (id, handle) in &compiled.execution_graph {
+            self.execution_graph_pipelines.insert(*id, *handle);
         }
         for (id, handle) in &compiled.ray_tracing {
             let Some(entry) = capture.objects.get(*id) else {
@@ -2113,41 +2254,111 @@ fn compile_compute(
     Ok(pipelines[0])
 }
 
+struct DataGraphResourceNodes {
+    _layouts: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineResourceInfoImageLayoutArm>,
+    _tensors: Vec<lampas_model::vulkan::tensor::TensorDescriptionArm>,
+    infos: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineResourceInfoArm>,
+}
+
+fn data_graph_resource_nodes(
+    pipeline: &lampas_model::vulkan::DataGraphPipeline,
+) -> Result<DataGraphResourceNodes, Error> {
+    use lampas_model::vulkan::data_graph as dg;
+    use lampas_model::vulkan::tensor as tm;
+    let mut layouts = Vec::with_capacity(pipeline.resources.len());
+    let mut tensors = Vec::with_capacity(pipeline.resources.len());
+    let mut infos = Vec::with_capacity(pipeline.resources.len());
+    for resource in &pipeline.resources {
+        let tensor = match &resource.tensor {
+            Some(tensor) => {
+                tensors.push(tm::TensorDescriptionArm {
+                    s_type: tm::STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM,
+                    p_next: std::ptr::null(),
+                    tiling: tensor.tiling as i32,
+                    format: tensor.format as i32,
+                    dimension_count: u32::try_from(tensor.dimensions.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "a data graph resource tensor carries more dimensions than replay can express"
+                                .to_owned(),
+                        )
+                    })?,
+                    p_dimensions: tensor.dimensions.as_ptr(),
+                    p_strides: if tensor.strides.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        tensor.strides.as_ptr()
+                    },
+                    usage: tensor.usage,
+                });
+                let pointer = std::ptr::from_ref(tensors.last().expect("tensor was inserted"))
+                    .cast::<std::ffi::c_void>();
+                Some(pointer)
+            }
+            None => None,
+        };
+        let layout = match resource.image_layout {
+            Some(layout) => {
+                layouts.push(dg::DataGraphPipelineResourceInfoImageLayoutArm {
+                    s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_IMAGE_LAYOUT_ARM,
+                    p_next: tensor.unwrap_or(std::ptr::null()),
+                    layout: layout as i32,
+                });
+                let pointer = std::ptr::from_ref(layouts.last().expect("layout was inserted"))
+                    .cast::<std::ffi::c_void>();
+                Some(pointer)
+            }
+            None => tensor,
+        };
+        infos.push(dg::DataGraphPipelineResourceInfoArm {
+            s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_ARM,
+            p_next: layout.unwrap_or(std::ptr::null()),
+            descriptor_set: resource.descriptor_set,
+            binding: resource.binding,
+            array_element: resource.array_element,
+        });
+    }
+    Ok(DataGraphResourceNodes {
+        _layouts: layouts,
+        _tensors: tensors,
+        infos,
+    })
+}
+
 fn compile_data_graph(
     tables: &PipelineTables,
     target: &CompileTarget,
     pipeline: &lampas_model::vulkan::DataGraphPipeline,
 ) -> Result<vk::Pipeline, Error> {
+    use lampas_model::vulkan::DataGraphPipelineSource;
+    let graph_shader = match &pipeline.source {
+        DataGraphPipelineSource::Shader(shader) => shader,
+        DataGraphPipelineSource::Identifier(_) => {
+            return Err(Error::UnsupportedCapture(
+                "a data graph pipeline was created from an identifier that capture did not resolve to a defining pipeline"
+                    .to_owned(),
+            ));
+        }
+        DataGraphPipelineSource::SingleNode(node) => {
+            return compile_data_graph_single_node(tables, target, pipeline, node);
+        }
+    };
     let create = target
         .data_graph
         .ok_or(Error::MissingExtension("VK_ARM_data_graph"))?;
     let module = tables
         .shaders
-        .get(&pipeline.shader.module)
+        .get(&graph_shader.module)
         .copied()
-        .ok_or(Error::MissingObject(pipeline.shader.module.raw()))?;
+        .ok_or(Error::MissingObject(graph_shader.module.raw()))?;
     let layout = pipeline_layout(tables, pipeline.layout)?;
-    let entry = c_string(&pipeline.shader.entry_point)?;
-    let resources: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineResourceInfoArm> =
-        pipeline
-            .resources
-            .iter()
-            .map(
-                |resource| lampas_model::vulkan::data_graph::DataGraphPipelineResourceInfoArm {
-                    s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_ARM,
-                    p_next: std::ptr::null(),
-                    descriptor_set: resource.descriptor_set,
-                    binding: resource.binding,
-                    array_element: resource.array_element,
-                },
-            )
-            .collect();
+    let entry = c_string(&graph_shader.entry_point)?;
+    let resource_nodes = data_graph_resource_nodes(pipeline)?;
+    let resources = &resource_nodes.infos;
     let mut sparsities: Vec<
         Vec<
             lampas_model::vulkan::data_graph::DataGraphPipelineConstantTensorSemiStructuredSparsityInfoArm,
         >,
-    > = pipeline
-        .shader
+    > = graph_shader
         .constants
         .iter()
         .map(|constant| {
@@ -2172,8 +2383,7 @@ fn compile_data_graph(
             list[index].p_next = next.cast();
         }
     }
-    let tensors: Vec<lampas_model::vulkan::tensor::TensorDescriptionArm> = pipeline
-        .shader
+    let tensors: Vec<lampas_model::vulkan::tensor::TensorDescriptionArm> = graph_shader
         .constants
         .iter()
         .enumerate()
@@ -2210,9 +2420,9 @@ fn compile_data_graph(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let constants: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineConstantArm> = pipeline
-        .shader
-        .constants
+    let constants: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineConstantArm> =
+        graph_shader
+            .constants
         .iter()
         .enumerate()
         .map(
@@ -2228,7 +2438,7 @@ fn compile_data_graph(
             },
         )
         .collect();
-    let specialization = SpecializationBuild::from_specialization(&pipeline.shader.specialization);
+    let specialization = SpecializationBuild::from_specialization(&graph_shader.specialization);
     let specialization_entries: Vec<lampas_model::vulkan::data_graph::SpecializationMapEntryArm> =
         specialization
             .entries
@@ -2321,7 +2531,18 @@ fn compile_data_graph(
             constants.as_ptr()
         },
     };
+    let mut neural = pipeline.neural_statistics.map(|allow| {
+        lampas_model::vulkan::data_graph::DataGraphPipelineNeuralStatisticsCreateInfoArm {
+            s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_NEURAL_STATISTICS_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+            allow_neural_statistics: u32::from(allow),
+        }
+    });
     let mut head: *const std::ffi::c_void = std::ptr::null();
+    if let Some(info) = neural.as_mut() {
+        info.p_next = head;
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
     if let Some(info) = compiler.as_mut() {
         info.p_next = head;
         head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
@@ -2365,6 +2586,327 @@ fn compile_data_graph(
     if result != vk::Result::SUCCESS {
         return Err(Error::Vulkan {
             call: "vkCreateDataGraphPipelinesARM",
+            source: result,
+        });
+    }
+    Ok(handle)
+}
+
+fn compile_data_graph_single_node(
+    tables: &PipelineTables,
+    target: &CompileTarget,
+    pipeline: &lampas_model::vulkan::DataGraphPipeline,
+    node: &lampas_model::vulkan::DataGraphSingleNode,
+) -> Result<vk::Pipeline, Error> {
+    use lampas_model::vulkan::data_graph as dg;
+    let create = target
+        .data_graph
+        .ok_or(Error::MissingExtension("VK_ARM_data_graph"))?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
+    let resource_nodes = data_graph_resource_nodes(pipeline)?;
+    let resources = &resource_nodes.infos;
+    let connections: Vec<dg::DataGraphPipelineSingleNodeConnectionArm> = node
+        .connections
+        .iter()
+        .map(|connection| dg::DataGraphPipelineSingleNodeConnectionArm {
+            s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CONNECTION_ARM,
+            p_next: std::ptr::null_mut(),
+            set: connection.set,
+            binding: connection.binding,
+            connection: connection.connection as i32,
+        })
+        .collect();
+    let mut single_node = dg::DataGraphPipelineSingleNodeCreateInfoArm {
+        s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SINGLE_NODE_CREATE_INFO_ARM,
+        p_next: std::ptr::null_mut(),
+        node_type: node.node_type as i32,
+        connection_count: u32::try_from(connections.len()).map_err(|_| {
+            Error::UnsupportedCapture(
+                "a data graph single node carries more connections than replay can express"
+                    .to_owned(),
+            )
+        })?,
+        p_connections: if connections.is_empty() {
+            std::ptr::null()
+        } else {
+            connections.as_ptr()
+        },
+    };
+    let mut optical_flow =
+        node.optical_flow
+            .map(|flow| dg::DataGraphPipelineOpticalFlowCreateInfoArm {
+                s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_OPTICAL_FLOW_CREATE_INFO_ARM,
+                p_next: std::ptr::null_mut(),
+                width: flow.width,
+                height: flow.height,
+                image_format: flow.image_format as i32,
+                flow_vector_format: flow.flow_vector_format as i32,
+                cost_format: flow.cost_format as i32,
+                output_grid_size: flow.output_grid_size,
+                hint_grid_size: flow.hint_grid_size,
+                performance_level: flow.performance_level as i32,
+                flags: flow.flags,
+            });
+    let compiler_options = pipeline
+        .compiler_options
+        .as_ref()
+        .map(|options| c_string(options))
+        .transpose()?;
+    let mut compiler = compiler_options.as_ref().map(|options| {
+        dg::DataGraphPipelineCompilerControlCreateInfoArm {
+            s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_COMPILER_CONTROL_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+            p_vendor_options: options.as_ptr(),
+        }
+    });
+    let engines: Vec<dg::DataGraphProcessingEngineArm> = pipeline
+        .engines
+        .as_ref()
+        .map(|engines| {
+            engines
+                .iter()
+                .map(|engine| dg::DataGraphProcessingEngineArm {
+                    ty: engine.ty,
+                    is_foreign: u32::from(engine.is_foreign),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut engine_info =
+        pipeline
+            .engines
+            .as_ref()
+            .map(|_| dg::DataGraphProcessingEngineCreateInfoArm {
+                s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PROCESSING_ENGINE_CREATE_INFO_ARM,
+                p_next: std::ptr::null(),
+                processing_engine_count: u32::try_from(engines.len()).unwrap_or(u32::MAX),
+                p_processing_engines: if engines.is_empty() {
+                    std::ptr::null()
+                } else {
+                    engines.as_ptr()
+                },
+            });
+    let mut neural = pipeline.neural_statistics.map(|allow| {
+        dg::DataGraphPipelineNeuralStatisticsCreateInfoArm {
+            s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_NEURAL_STATISTICS_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+            allow_neural_statistics: u32::from(allow),
+        }
+    });
+    let mut head: *const std::ffi::c_void = std::ptr::null();
+    if let Some(info) = neural.as_mut() {
+        info.p_next = head;
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
+    if let Some(info) = compiler.as_mut() {
+        info.p_next = head;
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
+    if let Some(info) = engine_info.as_mut() {
+        info.p_next = head;
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
+    if let Some(info) = optical_flow.as_mut() {
+        info.p_next = head.cast_mut();
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
+    single_node.p_next = head.cast_mut();
+    head = std::ptr::from_ref(&single_node).cast::<std::ffi::c_void>();
+    let info = dg::DataGraphPipelineCreateInfoArm {
+        s_type: dg::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CREATE_INFO_ARM,
+        p_next: head,
+        flags: pipeline.flags,
+        layout: layout.as_raw(),
+        resource_info_count: u32::try_from(resources.len()).map_err(|_| {
+            Error::UnsupportedCapture(
+                "a data graph pipeline carries more resource infos than replay can express"
+                    .to_owned(),
+            )
+        })?,
+        p_resource_infos: if resources.is_empty() {
+            std::ptr::null()
+        } else {
+            resources.as_ptr()
+        },
+    };
+    let mut handle = vk::Pipeline::null();
+    let result = unsafe {
+        create(
+            target.device.handle().as_raw(),
+            vk::DeferredOperationKHR::null(),
+            target.pipeline_cache,
+            1,
+            &info,
+            std::ptr::null(),
+            &mut handle,
+        )
+    };
+    if result != vk::Result::SUCCESS {
+        return Err(Error::Vulkan {
+            call: "vkCreateDataGraphPipelinesARM",
+            source: result,
+        });
+    }
+    Ok(handle)
+}
+
+fn compile_execution_graph(
+    tables: &PipelineTables,
+    linked: &std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    target: &CompileTarget,
+    pipeline: &lampas_model::vulkan::ExecutionGraphPipeline,
+) -> Result<vk::Pipeline, Error> {
+    use lampas_model::vulkan::execution_graph as eg;
+    let create = target
+        .execution_graph
+        .ok_or(Error::MissingExtension("VK_AMDX_shader_enqueue"))?;
+    let entry_points: Vec<CString> = pipeline
+        .stages
+        .iter()
+        .map(|stage| c_string(&stage.entry_point))
+        .collect::<Result<_, Error>>()?;
+    let node_names: Vec<Option<CString>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| -> Result<Option<CString>, Error> {
+            match stage.node.as_ref().and_then(|node| node.name.as_ref()) {
+                Some(name) => CString::new(name.as_bytes()).map(Some).map_err(|_| {
+                    Error::UnsupportedCapture(
+                        "an execution graph stage node name contains an interior null byte"
+                            .to_owned(),
+                    )
+                }),
+                None => Ok(None),
+            }
+        })
+        .collect::<Result<_, Error>>()?;
+    let specializations: Vec<SpecializationBuild> = pipeline
+        .stages
+        .iter()
+        .map(SpecializationBuild::from)
+        .collect();
+    let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
+        .iter()
+        .map(SpecializationBuild::info)
+        .collect();
+    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| {
+            crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+        })
+        .collect::<Result<_, Error>>()?;
+    let mut node_infos: Vec<Option<Box<eg::PipelineShaderStageNodeCreateInfoAmdx>>> = pipeline
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| {
+            stage.node.as_ref().map(|node| {
+                Box::new(eg::PipelineShaderStageNodeCreateInfoAmdx {
+                    s_type: eg::STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NODE_CREATE_INFO_AMDX,
+                    p_next: std::ptr::null(),
+                    p_name: node_names[index]
+                        .as_ref()
+                        .map_or(std::ptr::null(), |name| name.as_ptr()),
+                    index: node.index,
+                })
+            })
+        })
+        .collect();
+    let mut stages: Vec<vk::PipelineShaderStageCreateInfo> =
+        Vec::with_capacity(pipeline.stages.len());
+    for (index, stage) in pipeline.stages.iter().enumerate() {
+        let module = tables
+            .shaders
+            .get(&stage.module)
+            .copied()
+            .ok_or(Error::MissingObject(stage.module.raw()))?;
+        let mut info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(raw_stage_flags(stage.stage))
+            .module(module)
+            .name(entry_points[index].as_c_str());
+        if let Some(specialization) = specialization_infos[index].as_ref() {
+            info = info.specialization_info(specialization);
+        }
+        let mapping = mapping_builds[index]
+            .as_ref()
+            .map(|mapping| mapping.as_ptr());
+        if let Some(node) = node_infos[index].as_mut() {
+            node.p_next = mapping.unwrap_or(std::ptr::null());
+            info.p_next = std::ptr::from_ref(&**node).cast();
+        } else if let Some(mapping) = mapping {
+            info.p_next = mapping;
+        }
+        stages.push(info);
+    }
+    let library_handles: Vec<vk::Pipeline> = pipeline
+        .libraries
+        .iter()
+        .map(|library| {
+            linked
+                .get(library)
+                .copied()
+                .ok_or(Error::MissingObject(library.raw()))
+        })
+        .collect::<Result<_, Error>>()?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
+    let base_pipeline = pipeline
+        .base_pipeline
+        .map(|base| {
+            linked
+                .get(&base)
+                .copied()
+                .ok_or(Error::MissingObject(base.raw()))
+        })
+        .transpose()?;
+    let library_info = if library_handles.is_empty() {
+        None
+    } else {
+        Some(vk::PipelineLibraryCreateInfoKHR::default().libraries(&library_handles))
+    };
+    let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
+    let mut p_next = std::ptr::null();
+    if pipeline.flags2 != 0 {
+        flags2.p_next = p_next;
+        p_next = std::ptr::from_ref(&flags2).cast();
+    }
+    let info = eg::ExecutionGraphPipelineCreateInfoAmdx {
+        s_type: eg::STRUCTURE_TYPE_EXECUTION_GRAPH_PIPELINE_CREATE_INFO_AMDX,
+        p_next,
+        flags: replay_pipeline_flags(pipeline.flags).as_raw(),
+        stage_count: u32::try_from(stages.len()).map_err(|_| {
+            Error::UnsupportedCapture(
+                "an execution graph pipeline carries more stages than replay can express"
+                    .to_owned(),
+            )
+        })?,
+        p_stages: if stages.is_empty() {
+            std::ptr::null()
+        } else {
+            stages.as_ptr().cast()
+        },
+        p_library_info: library_info.as_ref().map_or(std::ptr::null(), |library| {
+            std::ptr::from_ref(library).cast()
+        }),
+        layout: layout.as_raw(),
+        base_pipeline_handle: base_pipeline.map_or(0, vk::Pipeline::as_raw),
+        base_pipeline_index: -1,
+    };
+    let mut handle = vk::Pipeline::null();
+    let result = unsafe {
+        create(
+            target.device.handle(),
+            target.pipeline_cache,
+            1,
+            &info,
+            std::ptr::null(),
+            &mut handle,
+        )
+    };
+    if result != vk::Result::SUCCESS {
+        return Err(Error::Vulkan {
+            call: "vkCreateExecutionGraphPipelinesAMDX",
             source: result,
         });
     }
@@ -2441,6 +2983,7 @@ mod tests {
     use super::*;
     use lampas_core::GraphicsApi;
     use lampas_frame::Capture;
+    use lampas_model::vulkan::ExecutionGraphPipeline;
     use lampas_model::vulkan::RayTracingPipeline;
 
     fn ray_pipeline(libraries: Vec<ObjectId>) -> RayTracingPipeline {
@@ -2487,5 +3030,86 @@ mod tests {
             used,
             std::collections::BTreeSet::from([root, library, nested])
         );
+    }
+
+    fn execution_graph(
+        libraries: Vec<ObjectId>,
+        base_pipeline: Option<ObjectId>,
+    ) -> ExecutionGraphPipeline {
+        ExecutionGraphPipeline {
+            layout: ObjectId::NONE,
+            stages: Vec::new(),
+            libraries,
+            base_pipeline,
+            flags: 0,
+            flags2: 0,
+            nodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn execution_graph_libraries_and_base_pipelines_are_included_and_scheduled() {
+        let root = ObjectId::from_raw(21);
+        let library = ObjectId::from_raw(22);
+        let nested = ObjectId::from_raw(23);
+        let base = ObjectId::from_raw(24);
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.objects.insert(
+            root,
+            Some(0),
+            "root".to_owned(),
+            Object::ExecutionGraphPipeline(Box::new(execution_graph(vec![library], Some(base)))),
+        );
+        capture.objects.insert(
+            library,
+            Some(0),
+            "library".to_owned(),
+            Object::ExecutionGraphPipeline(Box::new(execution_graph(vec![nested], None))),
+        );
+        capture.objects.insert(
+            nested,
+            Some(0),
+            "nested".to_owned(),
+            Object::ExecutionGraphPipeline(Box::new(execution_graph(Vec::new(), None))),
+        );
+        capture.objects.insert(
+            base,
+            Some(0),
+            "base".to_owned(),
+            Object::ExecutionGraphPipeline(Box::new(execution_graph(Vec::new(), None))),
+        );
+        let mut used = std::collections::BTreeSet::from([root]);
+        include_libraries(&capture, &mut used);
+        assert_eq!(
+            used,
+            std::collections::BTreeSet::from([root, library, nested, base])
+        );
+
+        let inputs = PipelineInputs {
+            tables: PipelineTables::default(),
+            graphics: Vec::new(),
+            compute: Vec::new(),
+            ray_tracing: Vec::new(),
+            data_graph: Vec::new(),
+            execution_graph: vec![
+                (nested, execution_graph(Vec::new(), None)),
+                (library, execution_graph(vec![nested], None)),
+                (base, execution_graph(vec![library], None)),
+                (root, execution_graph(Vec::new(), Some(base))),
+            ],
+        };
+        let waves = schedule(&inputs);
+        assert_eq!(waves.len(), 4);
+        for (depth, wave) in waves.iter().enumerate() {
+            assert_eq!(wave.len(), 1);
+            match wave[0] {
+                CompileTask::ExecutionGraph(position) => {
+                    let id = inputs.execution_graph[position].0;
+                    let expected = [nested, library, base, root][depth];
+                    assert_eq!(id, expected);
+                }
+                _ => panic!("unexpected task in execution graph schedule"),
+            }
+        }
     }
 }

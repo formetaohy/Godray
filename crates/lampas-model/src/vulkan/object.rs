@@ -67,6 +67,7 @@ pub enum Object {
     Shader(Shader),
     GraphicsPipeline(Box<GraphicsPipeline>),
     ComputePipeline(ComputePipeline),
+    ExecutionGraphPipeline(Box<crate::vulkan::ExecutionGraphPipeline>),
     RenderPass(RenderPass),
     Framebuffer(Framebuffer),
     DescriptorSetLayout(DescriptorSetLayout),
@@ -128,6 +129,7 @@ impl Object {
             Self::Shader(_) => ObjectKind::Shader,
             Self::GraphicsPipeline(_) => ObjectKind::GraphicsPipeline,
             Self::ComputePipeline(_) => ObjectKind::ComputePipeline,
+            Self::ExecutionGraphPipeline(_) => ObjectKind::ExecutionGraphPipeline,
             Self::RenderPass(_) => ObjectKind::RenderPass,
             Self::Framebuffer(_) => ObjectKind::Framebuffer,
             Self::DescriptorSetLayout(_) => ObjectKind::DescriptorSetLayout,
@@ -321,6 +323,10 @@ impl Object {
                 writer.u8(37);
                 value.encode(writer)
             }
+            Self::ExecutionGraphPipeline(value) => {
+                writer.u8(38);
+                value.encode(writer)
+            }
         }
     }
 
@@ -364,6 +370,9 @@ impl Object {
             35 => Self::TensorView(TensorView::decode(reader)?),
             36 => Self::DataGraphPipeline(Box::new(DataGraphPipeline::decode(reader)?)),
             37 => Self::DataGraphPipelineSession(DataGraphPipelineSession::decode(reader)?),
+            38 => Self::ExecutionGraphPipeline(Box::new(
+                crate::vulkan::ExecutionGraphPipeline::decode(reader)?,
+            )),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -904,14 +913,14 @@ impl Shader {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecializationConstant {
     pub id: u32,
     pub offset: u32,
     pub size: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Specialization {
     pub constants: Vec<SpecializationConstant>,
     pub data: Vec<u8>,
@@ -924,10 +933,11 @@ pub struct PipelineStage {
     pub entry_point: String,
     pub specialization: Specialization,
     pub mappings: Vec<ShaderMapping>,
+    pub node: Option<crate::vulkan::PipelineStageNode>,
 }
 
 impl PipelineStage {
-    fn encode(&self, writer: &mut Writer) -> Result<()> {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.stage);
         writer.u32(self.module.raw());
         writer.string(&self.entry_point)?;
@@ -942,10 +952,18 @@ impl PipelineStage {
             },
         )?;
         put_bytes(writer, &self.specialization.data)?;
-        encode_mappings(writer, &self.mappings)
+        encode_mappings(writer, &self.mappings)?;
+        match &self.node {
+            Some(node) => {
+                writer.bool(true);
+                node.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             stage: reader.u32()?,
             module: ObjectId::from_raw(reader.u32()?),
@@ -961,6 +979,10 @@ impl PipelineStage {
                 data: get_bytes(reader)?,
             },
             mappings: decode_mappings(reader)?,
+            node: reader
+                .bool()?
+                .then(|| crate::vulkan::PipelineStageNode::decode(reader))
+                .transpose()?,
         })
     }
 }
@@ -3494,7 +3516,7 @@ impl TensorView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DataGraphTensorDescription {
     pub tiling: u32,
     pub format: u32,
@@ -3607,18 +3629,29 @@ impl DataGraphTensorDescription {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DataGraphResource {
     pub descriptor_set: u32,
     pub binding: u32,
     pub array_element: u32,
+    pub image_layout: Option<u32>,
+    pub tensor: Option<DataGraphTensorDescription>,
 }
 
 impl DataGraphResource {
-    fn encode(&self, writer: &mut Writer) {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.descriptor_set);
         writer.u32(self.binding);
         writer.u32(self.array_element);
+        put_option_u32(writer, self.image_layout);
+        match &self.tensor {
+            Some(tensor) => {
+                writer.bool(true);
+                tensor.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -3626,6 +3659,11 @@ impl DataGraphResource {
             descriptor_set: reader.u32()?,
             binding: reader.u32()?,
             array_element: reader.u32()?,
+            image_layout: get_option_u32(reader)?,
+            tensor: reader
+                .bool()?
+                .then(|| DataGraphTensorDescription::decode(reader))
+                .transpose()?,
         })
     }
 }
@@ -3691,7 +3729,7 @@ impl DataGraphConstant {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataGraphShader {
     pub module: ObjectId,
     pub entry_point: String,
@@ -3758,14 +3796,154 @@ impl DataGraphEngine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataGraphOpticalFlow {
+    pub width: u32,
+    pub height: u32,
+    pub image_format: u32,
+    pub flow_vector_format: u32,
+    pub cost_format: u32,
+    pub output_grid_size: u32,
+    pub hint_grid_size: u32,
+    pub performance_level: u32,
+    pub flags: u32,
+}
+
+impl DataGraphOpticalFlow {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.width);
+        writer.u32(self.height);
+        writer.u32(self.image_format);
+        writer.u32(self.flow_vector_format);
+        writer.u32(self.cost_format);
+        writer.u32(self.output_grid_size);
+        writer.u32(self.hint_grid_size);
+        writer.u32(self.performance_level);
+        writer.u32(self.flags);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            width: reader.u32()?,
+            height: reader.u32()?,
+            image_format: reader.u32()?,
+            flow_vector_format: reader.u32()?,
+            cost_format: reader.u32()?,
+            output_grid_size: reader.u32()?,
+            hint_grid_size: reader.u32()?,
+            performance_level: reader.u32()?,
+            flags: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataGraphNodeConnection {
+    pub set: u32,
+    pub binding: u32,
+    pub connection: u32,
+}
+
+impl DataGraphNodeConnection {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.set);
+        writer.u32(self.binding);
+        writer.u32(self.connection);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            set: reader.u32()?,
+            binding: reader.u32()?,
+            connection: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataGraphSingleNode {
+    pub node_type: u32,
+    pub connections: Vec<DataGraphNodeConnection>,
+    pub optical_flow: Option<DataGraphOpticalFlow>,
+}
+
+impl DataGraphSingleNode {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.node_type);
+        put_vec(writer, &self.connections, |writer, connection| {
+            connection.encode(writer);
+            Ok(())
+        })?;
+        match &self.optical_flow {
+            Some(optical_flow) => {
+                writer.bool(true);
+                optical_flow.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            node_type: reader.u32()?,
+            connections: get_vec(reader, DataGraphNodeConnection::decode)?,
+            optical_flow: reader
+                .bool()?
+                .then(|| DataGraphOpticalFlow::decode(reader))
+                .transpose()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataGraphPipelineSource {
+    Shader(DataGraphShader),
+    Identifier(Vec<u8>),
+    SingleNode(DataGraphSingleNode),
+}
+
+impl DataGraphPipelineSource {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Shader(shader) => {
+                writer.u8(0);
+                shader.encode(writer)
+            }
+            Self::Identifier(identifier) => {
+                writer.u8(1);
+                put_bytes(writer, identifier)
+            }
+            Self::SingleNode(node) => {
+                writer.u8(2);
+                node.encode(writer)
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Shader(DataGraphShader::decode(reader)?)),
+            1 => Ok(Self::Identifier(get_bytes(reader)?)),
+            2 => Ok(Self::SingleNode(DataGraphSingleNode::decode(reader)?)),
+            value => Err(Error::UnknownTag {
+                kind: "data graph pipeline source",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DataGraphPipeline {
     pub flags: u64,
     pub layout: ObjectId,
     pub resources: Vec<DataGraphResource>,
-    pub shader: DataGraphShader,
+    pub source: DataGraphPipelineSource,
     pub compiler_options: Option<String>,
     pub engines: Option<Vec<DataGraphEngine>>,
+    pub neural_statistics: Option<bool>,
+    pub identifier: Option<Vec<u8>>,
 }
 
 impl DataGraphPipeline {
@@ -3773,10 +3951,9 @@ impl DataGraphPipeline {
         writer.u64(self.flags);
         writer.u32(self.layout.raw());
         put_vec(writer, &self.resources, |writer, resource| {
-            resource.encode(writer);
-            Ok(())
+            resource.encode(writer)
         })?;
-        self.shader.encode(writer)?;
+        self.source.encode(writer)?;
         match &self.compiler_options {
             Some(options) => {
                 writer.bool(true);
@@ -3794,6 +3971,20 @@ impl DataGraphPipeline {
             }
             None => writer.bool(false),
         }
+        match self.neural_statistics {
+            Some(allow) => {
+                writer.bool(true);
+                writer.bool(allow);
+            }
+            None => writer.bool(false),
+        }
+        match &self.identifier {
+            Some(identifier) => {
+                writer.bool(true);
+                put_bytes(writer, identifier)?;
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -3801,19 +3992,43 @@ impl DataGraphPipeline {
         let flags = reader.u64()?;
         let layout = ObjectId::from_raw(reader.u32()?);
         let resources = get_vec(reader, DataGraphResource::decode)?;
-        let shader = DataGraphShader::decode(reader)?;
+        let source = DataGraphPipelineSource::decode(reader)?;
         let compiler_options = reader.bool()?.then(|| reader.string()).transpose()?;
         let engines = reader
             .bool()?
             .then(|| get_vec(reader, DataGraphEngine::decode))
             .transpose()?;
+        let neural_statistics = reader.bool()?.then(|| reader.bool()).transpose()?;
+        let identifier = reader.bool()?.then(|| get_bytes(reader)).transpose()?;
         Ok(Self {
             flags,
             layout,
             resources,
-            shader,
+            source,
             compiler_options,
             engines,
+            neural_statistics,
+            identifier,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataGraphOpticalFlowDispatch {
+    pub flags: u32,
+    pub mean_flow_l1_norm_hint: u32,
+}
+
+impl DataGraphOpticalFlowDispatch {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.flags);
+        writer.u32(self.mean_flow_l1_norm_hint);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            mean_flow_l1_norm_hint: reader.u32()?,
         })
     }
 }
@@ -3852,6 +4067,7 @@ pub struct DataGraphPipelineSession {
     pub flags: u64,
     pub pipeline: ObjectId,
     pub bindings: Vec<DataGraphSessionBinding>,
+    pub neural_statistics: Option<u32>,
 }
 
 impl DataGraphPipelineSession {
@@ -3871,7 +4087,9 @@ impl DataGraphPipelineSession {
         put_vec(writer, &self.bindings, |writer, binding| {
             binding.encode(writer);
             Ok(())
-        })
+        })?;
+        put_option_u32(writer, self.neural_statistics);
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -3879,6 +4097,7 @@ impl DataGraphPipelineSession {
             flags: reader.u64()?,
             pipeline: ObjectId::from_raw(reader.u32()?),
             bindings: get_vec(reader, DataGraphSessionBinding::decode)?,
+            neural_statistics: get_option_u32(reader)?,
         })
     }
 }

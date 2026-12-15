@@ -412,6 +412,7 @@ mod tests {
                     entry_point: "main".to_owned(),
                     specialization: Default::default(),
                     mappings: Default::default(),
+                    node: None,
                 },
                 flags: 0,
                 flags2: 0,

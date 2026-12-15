@@ -73,6 +73,22 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::object::create_graphics_pipelines as *const ())
         }
         b"vkCreateComputePipelines" => entry(crate::object::create_compute_pipelines as *const ()),
+        b"vkCreateExecutionGraphPipelinesAMDX" => {
+            entry(crate::object::create_execution_graph_pipelines as *const ())
+        }
+        b"vkGetExecutionGraphPipelineNodeIndexAMDX" => {
+            entry(crate::object::get_execution_graph_pipeline_node_index as *const ())
+        }
+        b"vkCmdInitializeGraphScratchMemoryAMDX" => {
+            entry(crate::command::initialize_graph_scratch_memory as *const ())
+        }
+        b"vkCmdDispatchGraphAMDX" => entry(crate::command::dispatch_graph_amdx as *const ()),
+        b"vkCmdDispatchGraphIndirectAMDX" => {
+            entry(crate::command::dispatch_graph_indirect_amdx as *const ())
+        }
+        b"vkCmdDispatchGraphIndirectCountAMDX" => {
+            entry(crate::command::dispatch_graph_indirect_count_amdx as *const ())
+        }
         b"vkDestroyPipeline" => entry(crate::object::destroy_pipeline as *const ()),
         b"vkAllocateDescriptorSets" => entry(crate::object::allocate_descriptor_sets as *const ()),
         b"vkFreeDescriptorSets" => entry(crate::object::free_descriptor_sets as *const ()),

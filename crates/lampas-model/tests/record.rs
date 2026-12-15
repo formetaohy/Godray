@@ -352,6 +352,7 @@ fn object_created_record_round_trips_wrapped_objects() {
                     entry_point: "main".to_owned(),
                     specialization: Specialization::default(),
                     mappings: Vec::<ShaderMapping>::new(),
+                    node: None,
                 },
                 flags: 1,
                 flags2: 2,

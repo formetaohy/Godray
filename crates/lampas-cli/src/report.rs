@@ -1037,19 +1037,56 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 pipeline.flags
             ));
         }
-        Some(Object::DataGraphPipeline(pipeline)) => {
+        Some(Object::ExecutionGraphPipeline(pipeline)) => {
+            let stages = pipeline
+                .stages
+                .iter()
+                .map(|stage| {
+                    format!(
+                        "{}:{}@{}",
+                        names::shader_stage(stage.stage),
+                        stage.entry_point,
+                        stage.module.raw()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             out.push_str(&format!(
-                "pipeline {} dataGraph {}:{}@{} layout={} resources={} constants={}\n",
+                "pipeline {} executionGraph stages={stages} nodes={} layout={} flags={:#x}/{:#x}\n",
                 label(
                     capture,
                     event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
                 ),
-                "graph",
-                pipeline.shader.entry_point,
-                pipeline.shader.module.raw(),
+                pipeline.nodes.len(),
                 label(capture, pipeline.layout),
-                pipeline.resources.len(),
-                pipeline.shader.constants.len()
+                pipeline.flags,
+                pipeline.flags2
+            ));
+        }
+        Some(Object::DataGraphPipeline(pipeline)) => {
+            let source = match &pipeline.source {
+                lampas_model::vulkan::DataGraphPipelineSource::Shader(shader) => {
+                    format!("{}:{}@{}", "graph", shader.entry_point, shader.module.raw())
+                }
+                lampas_model::vulkan::DataGraphPipelineSource::Identifier(identifier) => {
+                    format!("identifier={} bytes", identifier.len())
+                }
+                lampas_model::vulkan::DataGraphPipelineSource::SingleNode(node) => format!(
+                    "singleNode type={} connections={} opticalFlow={}",
+                    node.node_type,
+                    node.connections.len(),
+                    node.optical_flow.is_some()
+                ),
+            };
+            out.push_str(&format!(
+                "pipeline {} dataGraph {} layout={} resources={}\n",
+                label(
+                    capture,
+                    event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
+                ),
+                source,
+                label(capture, pipeline.layout),
+                pipeline.resources.len()
             ));
         }
         _ => out.push_str("pipeline -\n"),
@@ -1477,6 +1514,8 @@ pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
             Object::GraphicsPipeline(_)
                 | Object::ComputePipeline(_)
                 | Object::RayTracingPipeline(_)
+                | Object::DataGraphPipeline(_)
+                | Object::ExecutionGraphPipeline(_)
         ),
         "acceleration" => matches!(entry.object, Object::AccelerationStructure(_)),
         "micromap" => matches!(entry.object, Object::Micromap(_)),
@@ -1651,6 +1690,19 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             pipeline.groups.len(),
             pipeline.max_recursion_depth
         ),
+        Object::ExecutionGraphPipeline(pipeline) => format!(
+            "stages={} nodes={} libraries={} flags={:#x}/{:#x}",
+            names::shader_stage(
+                pipeline
+                    .stages
+                    .iter()
+                    .fold(0, |mask, stage| mask | stage.stage)
+            ),
+            pipeline.nodes.len(),
+            pipeline.libraries.len(),
+            pipeline.flags,
+            pipeline.flags2
+        ),
         Object::AccelerationStructure(structure) => {
             let builds = capture
                 .acceleration_builds
@@ -1733,23 +1785,48 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             view.flags
         ),
         Object::DataGraphPipeline(pipeline) => format!(
-            "entry={} module={} layout={} resources={} constants={} compiler={} engines={}",
-            quote(&pipeline.shader.entry_point),
-            label(capture, pipeline.shader.module),
+            "source={} layout={} resources={} compiler={} engines={} neuralStatistics={} identifier={}",
+            match &pipeline.source {
+                lampas_model::vulkan::DataGraphPipelineSource::Shader(shader) => format!(
+                    "shader {}:{}@{} constants={}",
+                    quote(&shader.entry_point),
+                    "graph",
+                    label(capture, shader.module),
+                    shader.constants.len()
+                ),
+                lampas_model::vulkan::DataGraphPipelineSource::Identifier(identifier) => {
+                    format!("identifier {} bytes", identifier.len())
+                }
+                lampas_model::vulkan::DataGraphPipelineSource::SingleNode(node) => format!(
+                    "singleNode type={} connections={} opticalFlow={}",
+                    node.node_type,
+                    node.connections.len(),
+                    node.optical_flow.is_some()
+                ),
+            },
             label(capture, pipeline.layout),
             pipeline.resources.len(),
-            pipeline.shader.constants.len(),
             pipeline
                 .compiler_options
                 .as_ref()
                 .map(|options| quote(options))
                 .unwrap_or_else(|| "-".to_owned()),
-            pipeline.engines.as_ref().map_or(0, Vec::len)
+            pipeline.engines.as_ref().map_or(0, Vec::len),
+            pipeline
+                .neural_statistics
+                .map_or_else(|| "-".to_owned(), |allow| allow.to_string()),
+            pipeline
+                .identifier
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |identifier| identifier.len().to_string())
         ),
         Object::DataGraphPipelineSession(session) => format!(
-            "pipeline={} flags={:#x} bindings={}",
+            "pipeline={} flags={:#x} neuralStatistics={} bindings={}",
             label(capture, session.pipeline),
             session.flags,
+            session
+                .neural_statistics
+                .map_or_else(|| "-".to_owned(), |mode| mode.to_string()),
             session
                 .bindings
                 .iter()
@@ -2063,6 +2140,18 @@ pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String>
                     }
                 }
             }
+            Object::ExecutionGraphPipeline(graph) => {
+                for stage in &graph.stages {
+                    if stage.module == id {
+                        used.push(format!(
+                            "{}:{}@{}",
+                            names::shader_stage(stage.stage),
+                            stage.entry_point,
+                            pipeline.id.raw()
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2181,16 +2270,65 @@ pub fn pipelines(capture: &Capture) -> String {
                 ));
                 rows += 1;
             }
-            Object::DataGraphPipeline(pipeline) => {
+            Object::ExecutionGraphPipeline(pipeline) => {
+                let stages = pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        format!(
+                            "{}:{}@{}",
+                            names::shader_stage(stage.stage),
+                            stage.entry_point,
+                            stage.module.raw()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut details = format!(
+                    "layout={} nodes={} flags={:#x}/{:#x}",
+                    label(capture, pipeline.layout),
+                    pipeline.nodes.len(),
+                    pipeline.flags,
+                    pipeline.flags2
+                );
+                if !pipeline.libraries.is_empty() {
+                    details.push_str(&format!(
+                        " libraries={}",
+                        pipeline
+                            .libraries
+                            .iter()
+                            .map(|library| label(capture, *library))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
                 out.push_str(&format!(
-                    "{} dataGraph {}:{}@{} layout={} resources={} constants={}\n",
+                    "{} executionGraph {} {details}\n",
                     entry.id.raw(),
-                    "graph",
-                    pipeline.shader.entry_point,
-                    pipeline.shader.module.raw(),
+                    if stages.is_empty() { "-" } else { &stages }
+                ));
+                rows += 1;
+            }
+            Object::DataGraphPipeline(pipeline) => {
+                let source = match &pipeline.source {
+                    lampas_model::vulkan::DataGraphPipelineSource::Shader(shader) => {
+                        format!("{}:{}@{}", shader.entry_point, "graph", shader.module.raw())
+                    }
+                    lampas_model::vulkan::DataGraphPipelineSource::Identifier(identifier) => {
+                        format!("{}:identifier@{}", "graph", identifier.len())
+                    }
+                    lampas_model::vulkan::DataGraphPipelineSource::SingleNode(node) => format!(
+                        "singleNode:{}:type={}",
+                        node.node_type,
+                        node.connections.len()
+                    ),
+                };
+                out.push_str(&format!(
+                    "{} dataGraph {} layout={} resources={}\n",
+                    entry.id.raw(),
+                    source,
                     label(capture, pipeline.layout),
                     pipeline.resources.len(),
-                    pipeline.shader.constants.len()
                 ));
                 rows += 1;
             }

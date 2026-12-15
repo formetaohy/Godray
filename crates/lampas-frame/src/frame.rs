@@ -14,6 +14,7 @@ pub(crate) const COMPUTE_BIND_POINT: u32 = 1;
 pub(crate) const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
 pub(crate) const SUBPASS_SHADING_BIND_POINT: u32 = 1_000_369_003;
 pub(crate) const DATA_GRAPH_BIND_POINT: u32 = 1_000_507_000;
+pub(crate) const EXECUTION_GRAPH_BIND_POINT: u32 = 1_000_134_000;
 
 pub const fn bind_point_name(bind_point: u32) -> &'static str {
     match bind_point {
@@ -22,6 +23,7 @@ pub const fn bind_point_name(bind_point: u32) -> &'static str {
         RAY_TRACING_BIND_POINT => "ray tracing",
         SUBPASS_SHADING_BIND_POINT => "subpass shading",
         DATA_GRAPH_BIND_POINT => "data graph",
+        EXECUTION_GRAPH_BIND_POINT => "execution graph",
         _ => "unknown",
     }
 }
@@ -34,6 +36,7 @@ const fn binds_descriptors(bind_point: u32) -> bool {
             | RAY_TRACING_BIND_POINT
             | SUBPASS_SHADING_BIND_POINT
             | DATA_GRAPH_BIND_POINT
+            | EXECUTION_GRAPH_BIND_POINT
     )
 }
 
@@ -374,12 +377,14 @@ pub struct DrawState {
     pub ray_tracing_pipeline: Option<ObjectId>,
     pub subpass_pipeline: Option<ObjectId>,
     pub data_graph_pipeline: Option<ObjectId>,
+    pub execution_graph_pipeline: Option<ObjectId>,
     pub shader_objects: BTreeMap<u32, ObjectId>,
     pub descriptor_sets: Vec<DescriptorSlotState>,
     pub compute_descriptor_sets: Vec<DescriptorSlotState>,
     pub ray_tracing_descriptor_sets: Vec<DescriptorSlotState>,
     pub subpass_descriptor_sets: Vec<DescriptorSlotState>,
     pub data_graph_descriptor_sets: Vec<DescriptorSlotState>,
+    pub execution_graph_descriptor_sets: Vec<DescriptorSlotState>,
     pub invocation_mask: Option<ShadingRateImageState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
@@ -488,6 +493,7 @@ impl DrawState {
             RAY_TRACING_BIND_POINT => self.ray_tracing_pipeline,
             SUBPASS_SHADING_BIND_POINT => self.subpass_pipeline,
             DATA_GRAPH_BIND_POINT => self.data_graph_pipeline,
+            EXECUTION_GRAPH_BIND_POINT => self.execution_graph_pipeline,
             _ => None,
         }
     }
@@ -498,6 +504,7 @@ impl DrawState {
             RAY_TRACING_BIND_POINT => &self.ray_tracing_descriptor_sets,
             SUBPASS_SHADING_BIND_POINT => &self.subpass_descriptor_sets,
             DATA_GRAPH_BIND_POINT => &self.data_graph_descriptor_sets,
+            EXECUTION_GRAPH_BIND_POINT => &self.execution_graph_descriptor_sets,
             _ => &self.descriptor_sets,
         }
     }
@@ -509,6 +516,7 @@ impl DrawState {
             RAY_TRACING_BIND_POINT => Some(&mut self.ray_tracing_descriptor_sets),
             SUBPASS_SHADING_BIND_POINT => Some(&mut self.subpass_descriptor_sets),
             DATA_GRAPH_BIND_POINT => Some(&mut self.data_graph_descriptor_sets),
+            EXECUTION_GRAPH_BIND_POINT => Some(&mut self.execution_graph_descriptor_sets),
             _ => None,
         }
     }
@@ -2943,6 +2951,9 @@ impl<'a> Walker<'a> {
                     RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
                     SUBPASS_SHADING_BIND_POINT => self.state.subpass_pipeline = Some(*pipeline),
                     DATA_GRAPH_BIND_POINT => self.state.data_graph_pipeline = Some(*pipeline),
+                    EXECUTION_GRAPH_BIND_POINT => {
+                        self.state.execution_graph_pipeline = Some(*pipeline)
+                    }
                     _ => {}
                 }
                 self.state.shader_groups.insert(*bind_point, *group);
@@ -2952,13 +2963,176 @@ impl<'a> Walker<'a> {
                     Vec::new(),
                 );
             }
-            Command::DataGraphDispatch { session, flags } => {
-                let label = format!(
-                    "DataGraphDispatch({}, flags {flags:#x})",
+            Command::DataGraphDispatch {
+                session,
+                flags,
+                optical_flow,
+            } => {
+                let mut label = format!(
+                    "DataGraphDispatch({}, flags {flags:#x}",
                     self.capture.object_label(*session)
                 );
+                if let Some(flow) = optical_flow {
+                    label.push_str(&format!(
+                        ", optical flow flags {:#x} hint {}",
+                        flow.flags, flow.mean_flow_l1_norm_hint
+                    ));
+                }
+                label.push(')');
                 let edges = self.dispatch_edges(DATA_GRAPH_BIND_POINT)?;
                 self.push_leaf_with_at(EventKind::Dispatch, label, edges, DATA_GRAPH_BIND_POINT);
+            }
+            Command::InitializeGraphScratchMemory {
+                pipeline,
+                scratch,
+                scratch_size,
+            } => {
+                let mut edges = Vec::new();
+                if !scratch.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::accessed_span(
+                            scratch.buffer,
+                            ResourceAccess::ReadWrite,
+                            buffer_span(
+                                self.capture,
+                                scratch.buffer,
+                                scratch.offset,
+                                Some(*scratch_size),
+                            )?,
+                        )
+                        .detailed(crate::access::storage_readwrite_detail(
+                            crate::access::stage::COMPUTE_SHADER,
+                        )),
+                    );
+                }
+                let label = format!(
+                    "InitializeGraphScratchMemory({}, #{}+{}, size {scratch_size})",
+                    self.capture.object_label(*pipeline),
+                    scratch.buffer,
+                    scratch.offset
+                );
+                self.push_leaf_with(EventKind::Copy, label, edges);
+            }
+            Command::DispatchGraph {
+                scratch,
+                scratch_size,
+                infos,
+            } => {
+                let mut edges = self.dispatch_edges(EXECUTION_GRAPH_BIND_POINT)?;
+                if !scratch.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::accessed_span(
+                            scratch.buffer,
+                            ResourceAccess::ReadWrite,
+                            buffer_span(
+                                self.capture,
+                                scratch.buffer,
+                                scratch.offset,
+                                Some(*scratch_size),
+                            )?,
+                        )
+                        .detailed(crate::access::storage_readwrite_detail(
+                            crate::access::stage::COMPUTE_SHADER,
+                        )),
+                    );
+                }
+                let label = format!(
+                    "DispatchGraph(#{}+{}, size {scratch_size}, {} infos)",
+                    scratch.buffer,
+                    scratch.offset,
+                    infos.len()
+                );
+                let index =
+                    self.push_leaf_at(EventKind::Dispatch, label, EXECUTION_GRAPH_BIND_POINT);
+                self.events[index].edges = merge_edges(edges);
+            }
+            Command::DispatchGraphIndirect {
+                scratch,
+                scratch_size,
+                count,
+                infos,
+                stride,
+            } => {
+                let mut edges = self.dispatch_edges(EXECUTION_GRAPH_BIND_POINT)?;
+                if !scratch.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::accessed_span(
+                            scratch.buffer,
+                            ResourceAccess::ReadWrite,
+                            buffer_span(
+                                self.capture,
+                                scratch.buffer,
+                                scratch.offset,
+                                Some(*scratch_size),
+                            )?,
+                        )
+                        .detailed(crate::access::storage_readwrite_detail(
+                            crate::access::stage::COMPUTE_SHADER,
+                        )),
+                    );
+                }
+                if !infos.buffer.is_none() && *count > 0 {
+                    let size = u64::from(*count).checked_mul(*stride);
+                    edges.push(
+                        ResourceEdge::read_span(
+                            infos.buffer,
+                            buffer_span(self.capture, infos.buffer, infos.offset, size)?,
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    );
+                }
+                let label = format!(
+                    "DispatchGraphIndirect(#{}+{}, size {scratch_size}, {count} infos at #{}+{} stride {stride})",
+                    scratch.buffer, scratch.offset, infos.buffer, infos.offset
+                );
+                let index =
+                    self.push_leaf_at(EventKind::Dispatch, label, EXECUTION_GRAPH_BIND_POINT);
+                self.events[index].edges = merge_edges(edges);
+            }
+            Command::DispatchGraphIndirectCount {
+                scratch,
+                scratch_size,
+                count_info,
+            } => {
+                let mut edges = self.dispatch_edges(EXECUTION_GRAPH_BIND_POINT)?;
+                if !scratch.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::accessed_span(
+                            scratch.buffer,
+                            ResourceAccess::ReadWrite,
+                            buffer_span(
+                                self.capture,
+                                scratch.buffer,
+                                scratch.offset,
+                                Some(*scratch_size),
+                            )?,
+                        )
+                        .detailed(crate::access::storage_readwrite_detail(
+                            crate::access::stage::COMPUTE_SHADER,
+                        )),
+                    );
+                }
+                if !count_info.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            count_info.buffer,
+                            buffer_span(
+                                self.capture,
+                                count_info.buffer,
+                                count_info.offset,
+                                Some(24),
+                            )?,
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    );
+                }
+                let label = format!(
+                    "DispatchGraphIndirectCount(#{}+{}, size {scratch_size}, count info #{}+{})",
+                    scratch.buffer, scratch.offset, count_info.buffer, count_info.offset
+                );
+                let index =
+                    self.push_leaf_at(EventKind::Dispatch, label, EXECUTION_GRAPH_BIND_POINT);
+                self.events[index].edges = merge_edges(edges);
             }
             Command::BindPipeline {
                 bind_point,
@@ -2983,6 +3157,10 @@ impl<'a> Walker<'a> {
                 }
                 DATA_GRAPH_BIND_POINT => {
                     self.state.data_graph_pipeline = Some(*pipeline);
+                    self.state.shader_groups.remove(bind_point);
+                }
+                EXECUTION_GRAPH_BIND_POINT => {
+                    self.state.execution_graph_pipeline = Some(*pipeline);
                     self.state.shader_groups.remove(bind_point);
                 }
                 _ => self.warning(format!(
@@ -6798,6 +6976,43 @@ impl<'a> Walker<'a> {
             }
             Some(lampas_model::vulkan::Object::DataGraphPipeline(_)) => {
                 crate::access::stage::COMPUTE_SHADER
+            }
+            Some(lampas_model::vulkan::Object::ExecutionGraphPipeline(graph)) => {
+                let mut stages = graph
+                    .stages
+                    .iter()
+                    .fold(crate::access::stage::NONE, |bits, stage| {
+                        bits | crate::access::shader_stage_bits(stage.stage)
+                    });
+                let mut pending = graph.libraries.clone();
+                let mut visited = std::collections::BTreeSet::new();
+                while let Some(library) = pending.pop() {
+                    if !visited.insert(library) {
+                        continue;
+                    }
+                    match self.capture.objects.get(library).map(|entry| &entry.object) {
+                        Some(lampas_model::vulkan::Object::GraphicsPipeline(library)) => {
+                            for stage in &library.stages {
+                                stages |= crate::access::shader_stage_bits(stage.stage);
+                            }
+                        }
+                        Some(lampas_model::vulkan::Object::ComputePipeline(library)) => {
+                            stages |= crate::access::shader_stage_bits(library.stage.stage);
+                        }
+                        Some(lampas_model::vulkan::Object::ExecutionGraphPipeline(library)) => {
+                            for stage in &library.stages {
+                                stages |= crate::access::shader_stage_bits(stage.stage);
+                            }
+                            pending.extend(library.libraries.iter().copied());
+                        }
+                        _ => {}
+                    }
+                }
+                if stages == crate::access::stage::NONE {
+                    crate::access::stage::COMPUTE_SHADER
+                } else {
+                    stages
+                }
             }
             _ => match bind_point {
                 COMPUTE_BIND_POINT => crate::access::stage::COMPUTE_SHADER,

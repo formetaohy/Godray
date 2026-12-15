@@ -152,6 +152,7 @@ fn capture_with_mapping(mapping: ShaderMapping) -> Capture {
                 entry_point: "main".to_owned(),
                 specialization: Specialization::default(),
                 mappings: vec![mapping],
+                node: None,
             },
             flags: 0,
             flags2: 0,
@@ -398,6 +399,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
                 entry_point: "main".to_owned(),
                 specialization: Specialization::default(),
                 mappings: vec![mapping],
+                node: None,
             }],
             groups: vec![ShaderGroup {
                 kind: 0,
