@@ -10,6 +10,7 @@ mod coverage;
 mod dedup;
 mod descblob;
 mod dgc;
+mod dgctarget;
 mod dirty;
 mod dispatch;
 mod emit;

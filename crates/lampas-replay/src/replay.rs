@@ -500,6 +500,29 @@ fn execute_core_with(
     let mut warnings = capture.warnings.clone();
     warnings.extend(federation.warnings.iter().cloned());
     let mut scene = Scene::create(&federation, capture, frame, &mut warnings)?;
+    for entry in capture.objects.iter() {
+        if !matches!(entry.object, Object::Buffer(_)) {
+            continue;
+        }
+        let Some(content) = capture.resource_content(frame, entry.id) else {
+            continue;
+        };
+        let Some(end) = content.at(lampas_model::vulkan::ContentStage::End) else {
+            continue;
+        };
+        if content
+            .at(lampas_model::vulkan::ContentStage::Start)
+            .is_some()
+            || !end.is_complete()
+            || scan.write_positions().contains_key(&entry.id)
+            || scan.unpositioned_writers().contains(&entry.id)
+        {
+            continue;
+        }
+        let mut start = end.clone();
+        start.stage = lampas_model::vulkan::ContentStage::Start;
+        scene.start_contents.insert(entry.id, start);
+    }
     let pipeline_inputs = crate::pipeline::PipelineInputs::collect(&scene, capture)?;
     let mut compiling: Vec<(
         usize,
@@ -535,7 +558,7 @@ fn execute_core_with(
             Ok::<(), Error>(())
         })??;
     }
-    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, scan.recordings())?;
+    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, &scan)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &federation, capture)?;
     trace("upload contents");
@@ -2073,13 +2096,16 @@ impl Replayer {
                     .optional
                     .cmd_push_data
                     .ok_or(Error::UnsupportedCommand("descriptor heap push data"))?;
+                let mut patched = data.clone();
+                self.patcher
+                    .relocate_addresses(&mut patched, self.recording_realm)?;
                 let info = PushDataInfo {
                     s_type: 1_000_135_004,
                     p_next: std::ptr::null(),
                     offset: *offset,
                     data: HostAddressRangeConst {
-                        address: data.as_ptr().cast(),
-                        size: data.len(),
+                        address: patched.as_ptr().cast(),
+                        size: patched.len(),
                     },
                 };
                 unsafe { push(buffer, &info) };

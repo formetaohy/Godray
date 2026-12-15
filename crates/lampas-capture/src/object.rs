@@ -1336,6 +1336,14 @@ unsafe fn capture_resource_descriptors(
             size: range.size as u64,
         });
     }
+    for target in &targets {
+        let resource = match target {
+            ResourceDescriptor::Buffer { buffer, .. } => *buffer,
+            ResourceDescriptor::Image { image, .. } => *image,
+            ResourceDescriptor::AccelerationStructure { structure, .. } => *structure,
+        };
+        state::note_host_descriptor_resource(resource);
+    }
     state::record_host_descriptor(HostDescriptorWrite {
         sequence: 0,
         frame_index: 0,

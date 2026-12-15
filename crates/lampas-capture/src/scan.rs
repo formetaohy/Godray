@@ -16,6 +16,7 @@ pub struct SubmitScan {
     pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     pub indirect: Vec<crate::indirect::IndirectScan>,
     pub instance_pointers: Vec<(ObjectId, u64, u64)>,
+    pub dgc_tokens: Vec<crate::state::DgcTokenRange>,
 }
 
 pub struct DescriptorBufferScan {
@@ -61,11 +62,13 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
     let mut queries: BTreeMap<ObjectId, BTreeSet<u32>> = BTreeMap::new();
     let mut indirect = Vec::new();
     let mut instance_pointers = Vec::new();
+    let mut dgc_tokens = Vec::new();
     for (recording, scan) in scans.iter() {
         collected.extend(scan.resources.iter().copied());
         sets.extend(scan.descriptor_sets.iter().copied());
         triplets.extend(scan.descriptor_buffers.iter().copied());
         instance_pointers.extend(scan.instance_pointers.iter().copied());
+        dgc_tokens.extend(scan.dgc_tokens.iter().copied());
         for (pool, indices) in scan.queries.iter() {
             queries
                 .entry(*pool)
@@ -98,6 +101,8 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
     collected.dedup();
     instance_pointers.sort_unstable();
     instance_pointers.dedup();
+    dgc_tokens.sort_unstable();
+    dgc_tokens.dedup();
     let mut resources: BTreeSet<ObjectId> = collected.into_iter().collect();
     let write_generation = crate::state::descriptor_write_generation();
     let mut descriptor_sets = Vec::new();
@@ -148,6 +153,7 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
         queries,
         indirect,
         instance_pointers,
+        dgc_tokens,
     }
 }
 
@@ -167,6 +173,28 @@ pub fn scan_submit(submits: &[crate::frame::SubmitCapture]) -> SubmitScan {
 pub fn frame_resource_set(recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
     let scans = scan_recordings(recordings.iter().copied());
     resource_set_of(&scans)
+}
+
+pub fn frame_instance_pointers(recordings: &BTreeSet<u32>) -> Vec<(ObjectId, u64, u64)> {
+    let scans = scan_recordings(recordings.iter().copied());
+    let mut pointers = Vec::new();
+    for scan in scans.values() {
+        pointers.extend(scan.instance_pointers.iter().copied());
+    }
+    pointers.sort_unstable();
+    pointers.dedup();
+    pointers
+}
+
+pub fn frame_dgc_tokens(recordings: &BTreeSet<u32>) -> Vec<crate::state::DgcTokenRange> {
+    let scans = scan_recordings(recordings.iter().copied());
+    let mut tokens = Vec::new();
+    for scan in scans.values() {
+        tokens.extend(scan.dgc_tokens.iter().copied());
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
 }
 
 pub fn resource_set_of(scans: &BTreeMap<u32, Arc<RecordingScan>>) -> BTreeSet<ObjectId> {

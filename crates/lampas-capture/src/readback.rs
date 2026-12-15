@@ -126,6 +126,7 @@ pub struct CaptureJob {
     pub frame_index: u32,
     pub terminal: bool,
     pub instance_pointers: Vec<(ObjectId, u64, u64)>,
+    pub dgc_tokens: Vec<crate::state::DgcTokenRange>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

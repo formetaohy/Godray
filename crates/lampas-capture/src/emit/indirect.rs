@@ -17,6 +17,45 @@ pub fn execute_generated_commands(
         Object::IndirectCommandsLayoutNv(layout) => layout.action(),
         _ => None,
     });
+    let dgc_tokens = match info {
+        GeneratedCommandsInfo::Nv(info) => {
+            let mut ranges = Vec::new();
+            if let Some(Object::IndirectCommandsLayoutNv(layout)) =
+                state::object_clone_of(info.layout)
+            {
+                for (index, stream) in info.streams.iter().enumerate() {
+                    if stream.buffer.is_none() || info.sequences_count == 0 {
+                        continue;
+                    }
+                    let Some(stride) = layout.stream_strides.get(index).copied() else {
+                        continue;
+                    };
+                    for token in layout
+                        .tokens
+                        .iter()
+                        .filter(|token| token.stream as usize == index)
+                        .filter(|token| {
+                            matches!(
+                                token.kind,
+                                lampas_model::vulkan::indirect::TOKEN_NV_INDEX_BUFFER
+                                    | lampas_model::vulkan::indirect::TOKEN_NV_VERTEX_BUFFER
+                            )
+                        })
+                    {
+                        ranges.push(state::DgcTokenRange {
+                            stream: stream.buffer,
+                            base: stream.offset,
+                            stride: u64::from(stride),
+                            sequences: info.sequences_count,
+                            token_offset: token.offset,
+                        });
+                    }
+                }
+            }
+            ranges
+        }
+        GeneratedCommandsInfo::Ext(_) => Vec::new(),
+    };
     emit_command(entry, |state, writer| {
         writer.u8(tag::EXECUTE_GENERATED_COMMANDS);
         info.encode(writer)
@@ -45,6 +84,9 @@ pub fn execute_generated_commands(
                     if !buffer.buffer.is_none() {
                         state.use_resource(buffer.buffer);
                     }
+                }
+                for range in dgc_tokens {
+                    state.dgc_tokens.push(range);
                 }
             }
         }

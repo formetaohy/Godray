@@ -64,20 +64,9 @@ fn reads_by_device(
             ));
             continue;
         };
-        let Some(memory) = object.memory.memory else {
+        if object.memory.memory.is_none() {
             warnings.push(format!(
                 "acceleration structure instance pointers in buffer #{buffer} cannot be read because the buffer is not bound to memory"
-            ));
-            continue;
-        };
-        let memory_start = object.memory.offset.saturating_add(start);
-        let memory_end = memory_start.saturating_add(bytes);
-        if crate::writerproof::write_overlaps(memory, memory_start, memory_end)
-            .iter()
-            .any(|(_, _, writer)| *writer != crate::writerproof::OverlapWriter::Host)
-        {
-            state::blocker_now(format!(
-                "acceleration structure instance pointers in buffer #{buffer} are written by device commands inside the captured frame, so the build-time pointer values cannot be proven"
             ));
             continue;
         }
@@ -113,7 +102,7 @@ fn add_target(
         ));
         return;
     };
-    state::note_instance_target(target);
+    state::note_discovered_target(target);
     job.snapshots[snapshot].buffers.push(request);
 }
 

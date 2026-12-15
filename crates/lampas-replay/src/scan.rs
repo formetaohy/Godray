@@ -24,6 +24,7 @@ pub struct FrameScan {
     recordings: BTreeSet<u32>,
     events: BTreeMap<u32, Vec<BuildEvent>>,
     write_positions: std::collections::BTreeMap<ObjectId, Vec<BuildPosition>>,
+    build_positions: BTreeMap<(u32, u32), BuildPosition>,
     positioned_builds: Vec<(BuildPosition, AccelerationStructureBuild)>,
     unpositioned_writers: BTreeSet<ObjectId>,
     deserialized: BTreeSet<ObjectId>,
@@ -78,6 +79,8 @@ impl FrameScan {
                         }
                     }
                     Command::BuildAccelerationStructures { builds } => {
+                        scan.build_positions
+                            .insert((recording, step.saturating_sub(1)), position);
                         for build in builds {
                             scan.positioned_builds.push((position, build.clone()));
                         }
@@ -190,7 +193,9 @@ fn needs_scan(capture: &Capture) -> bool {
         || capture.objects.iter().any(|entry| match &entry.object {
             Object::AccelerationStructure(_)
             | Object::RayTracingPipeline(_)
-            | Object::Micromap(_) => true,
+            | Object::Micromap(_)
+            | Object::IndirectCommandsLayoutExt(_)
+            | Object::IndirectCommandsLayoutNv(_) => true,
             Object::ComputePipeline(pipeline) => pipeline.indirect.is_some(),
             _ => false,
         })
@@ -240,6 +245,10 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
 impl FrameScan {
     pub fn write_positions(&self) -> &std::collections::BTreeMap<ObjectId, Vec<BuildPosition>> {
         &self.write_positions
+    }
+
+    pub fn build_position(&self, recording: u32, ordinal: u32) -> Option<BuildPosition> {
+        self.build_positions.get(&(recording, ordinal)).copied()
     }
 
     pub fn positioned_builds(&self) -> &[(BuildPosition, AccelerationStructureBuild)] {
@@ -717,4 +726,44 @@ pub fn acceleration_dependencies(
         }
     }
     Ok(dependencies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_scan;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_frame::Capture;
+    use lampas_model::vulkan::Object;
+    use lampas_model::vulkan::indirect::{ExtIndirectCommandsLayout, NvIndirectCommandsLayout};
+
+    #[test]
+    fn generated_command_layouts_enable_recording_scan_for_relocation() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        assert!(!needs_scan(&capture));
+        capture.objects.insert(
+            ObjectId::from_raw(1),
+            Some(0),
+            "layout".to_owned(),
+            Object::IndirectCommandsLayoutNv(NvIndirectCommandsLayout {
+                flags: 0,
+                bind_point: 0,
+                stream_strides: Vec::new(),
+                tokens: Vec::new(),
+            }),
+        );
+        assert!(needs_scan(&capture));
+        capture.objects.insert(
+            ObjectId::from_raw(2),
+            Some(0),
+            "ext".to_owned(),
+            Object::IndirectCommandsLayoutExt(ExtIndirectCommandsLayout {
+                flags: 0,
+                shader_stages: 0,
+                stride: 0,
+                pipeline_layout: ObjectId::NONE,
+                tokens: Vec::new(),
+            }),
+        );
+        assert!(needs_scan(&capture));
+    }
 }

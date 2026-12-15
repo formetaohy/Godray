@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, FrameOp};
-use lampas_model::vulkan::{BuildGeometry, BuildRanges, Command, Content, Object, SbtRegion};
+use lampas_model::vulkan::{
+    BuildGeometry, BuildRanges, Command, Content, ContentStage, Object, SbtRegion,
+};
 
 use crate::error::Error;
 use crate::object::Scene;
-use crate::scan::indirect_build_range;
+use crate::scan::{BuildPosition, FrameScan, indirect_build_range};
 
 const INSTANCE_BYTES: u64 = 64;
 const INSTANCE_REFERENCE_OFFSET: u64 = 56;
@@ -205,8 +207,9 @@ impl Patcher {
         capture: &Capture,
         frame: u32,
         scene: &Scene,
-        recordings: &BTreeSet<u32>,
+        scan: &FrameScan,
     ) -> Result<Self, Error> {
+        let recordings = scan.recordings();
         let handle_tables = build_handle_tables(capture, &scene.ray_tracing_handles)?;
         let mut references = BTreeMap::new();
         for (id, structure) in &scene.acceleration_structures {
@@ -232,19 +235,20 @@ impl Patcher {
         }
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::new();
         let mut memory: VirtualMemory = VirtualMemory::new(capture, frame);
-        for recording in recordings {
-            if !capture.recordings.contains_key(recording) {
+        for &recording in recordings {
+            if !capture.recordings.contains_key(&recording) {
                 continue;
             }
-            let mut stream = capture.command_stream(*recording)?;
+            let mut stream = capture.command_stream(recording)?;
             let mut ordinal = 0usize;
             while let Some(command) = stream.next_command() {
                 let command = command?;
                 declare_positions(
                     capture,
-                    *recording,
+                    recording,
                     ordinal as u32,
                     &command,
+                    scan,
                     &mut memory,
                     &addresses,
                     &mut positions,
@@ -254,8 +258,23 @@ impl Patcher {
         }
         for chain in capture.acceleration_builds.values() {
             for build in chain {
-                direct_instance_positions(capture, &mut memory, &addresses, build, &mut positions)?;
-                indirect_instance_positions(&mut memory, &addresses, build, &mut positions)?;
+                direct_instance_positions(
+                    capture,
+                    scan,
+                    None,
+                    &mut memory,
+                    &addresses,
+                    build,
+                    &mut positions,
+                )?;
+                indirect_instance_positions(
+                    scan,
+                    None,
+                    &mut memory,
+                    &addresses,
+                    build,
+                    &mut positions,
+                )?;
             }
         }
         propagate_copies(capture, recordings, &mut positions)?;
@@ -618,7 +637,7 @@ fn build_handle_tables(
 struct VirtualMemory<'a> {
     capture: &'a Capture,
     frame: u32,
-    buffers: BTreeMap<ObjectId, Option<Vec<u8>>>,
+    buffers: BTreeMap<(ObjectId, ContentStage), Option<Vec<u8>>>,
 }
 
 impl<'a> VirtualMemory<'a> {
@@ -631,21 +650,26 @@ impl<'a> VirtualMemory<'a> {
     }
 
     fn bytes(&mut self, buffer: ObjectId) -> Result<Option<&[u8]>, Error> {
-        if !self.buffers.contains_key(&buffer) {
-            let content = self.reconstruct(buffer)?;
-            self.buffers.insert(buffer, content);
+        self.bytes_at(buffer, ContentStage::Start)
+    }
+
+    fn bytes_at(&mut self, buffer: ObjectId, stage: ContentStage) -> Result<Option<&[u8]>, Error> {
+        let key = (buffer, stage);
+        if !self.buffers.contains_key(&key) {
+            let content = self.reconstruct(buffer, stage)?;
+            self.buffers.insert(key, content);
         }
         Ok(self
             .buffers
-            .get(&buffer)
+            .get(&key)
             .and_then(|content| content.as_deref()))
     }
 
-    fn reconstruct(&self, buffer: ObjectId) -> Result<Option<Vec<u8>>, Error> {
+    fn reconstruct(&self, buffer: ObjectId, stage: ContentStage) -> Result<Option<Vec<u8>>, Error> {
         let snapshot = self
             .capture
             .resource_content(self.frame, buffer)
-            .and_then(|content| content.start.as_ref());
+            .and_then(|content| content.at(stage));
         let Some(snapshot) = snapshot else {
             return Ok(None);
         };
@@ -712,6 +736,7 @@ fn declare_positions(
     recording: u32,
     ordinal: u32,
     command: &Command,
+    scan: &FrameScan,
     memory: &mut VirtualMemory,
     addresses: &AddressSpace,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
@@ -724,9 +749,12 @@ fn declare_positions(
     }
     match command {
         Command::BuildAccelerationStructures { builds } => {
+            let position = scan.build_position(recording, ordinal);
             for build in builds {
-                direct_instance_positions(capture, memory, addresses, build, positions)?;
-                indirect_instance_positions(memory, addresses, build, positions)?;
+                direct_instance_positions(
+                    capture, scan, position, memory, addresses, build, positions,
+                )?;
+                indirect_instance_positions(scan, position, memory, addresses, build, positions)?;
             }
         }
         Command::TraceRaysIndirect2 { dispatch } => {
@@ -1070,8 +1098,33 @@ fn table_positions(
     Ok(())
 }
 
+fn build_content_stage(
+    scan: &FrameScan,
+    position: Option<BuildPosition>,
+    build: &lampas_model::vulkan::AccelerationStructureBuild,
+    buffer: ObjectId,
+) -> Result<ContentStage, Error> {
+    let Some(position) = position else {
+        return Ok(ContentStage::Start);
+    };
+    let writes = scan
+        .write_positions()
+        .get(&buffer)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    crate::scan::build_instance_stage(
+        writes,
+        position,
+        build.destination,
+        buffer,
+        scan.unpositioned_writers().contains(&buffer),
+    )
+}
+
 fn direct_instance_positions(
     capture: &Capture,
+    scan: &FrameScan,
+    position: Option<BuildPosition>,
     memory: &mut VirtualMemory,
     addresses: &AddressSpace,
     build: &lampas_model::vulkan::AccelerationStructureBuild,
@@ -1095,11 +1148,13 @@ fn direct_instance_positions(
                 build.destination.raw()
             ))
         })?;
+        let stage = build_content_stage(scan, position, build, instances.buffer)?;
         instance_span(
             capture,
             memory,
             addresses,
             *instances,
+            stage,
             u64::from(range.primitive_offset),
             u64::from(range.primitive_count),
             *array_of_pointers,
@@ -1110,6 +1165,8 @@ fn direct_instance_positions(
 }
 
 fn indirect_instance_positions(
+    scan: &FrameScan,
+    position: Option<BuildPosition>,
     memory: &mut VirtualMemory,
     addresses: &AddressSpace,
     build: &lampas_model::vulkan::AccelerationStructureBuild,
@@ -1134,7 +1191,8 @@ fn indirect_instance_positions(
     if instances.is_empty() {
         return Ok(());
     }
-    let Some(content) = memory.bytes(indirect.address.buffer)? else {
+    let range_stage = build_content_stage(scan, position, build, indirect.address.buffer)?;
+    let Some(content) = memory.bytes_at(indirect.address.buffer, range_stage)? else {
         return Err(Error::UnsupportedCapture(format!(
             "buffer #{} holds indirect build ranges with no captured content, so acceleration structure instances cannot be rebuilt",
             indirect.address.buffer
@@ -1143,11 +1201,13 @@ fn indirect_instance_positions(
     let content = content.to_vec();
     for (index, instance, array_of_pointers) in instances {
         let range = indirect_build_range(indirect, index, &content)?;
+        let stage = build_content_stage(scan, position, build, instance.buffer)?;
         instance_span(
             memory.capture,
             memory,
             addresses,
             instance,
+            stage,
             u64::from(range.primitive_offset),
             u64::from(range.primitive_count),
             array_of_pointers,
@@ -1162,6 +1222,7 @@ fn instance_span(
     memory: &mut VirtualMemory,
     addresses: &AddressSpace,
     slice: lampas_model::vulkan::BufferSlice,
+    stage: ContentStage,
     primitive_offset: u64,
     primitive_count: u64,
     array_of_pointers: bool,
@@ -1176,6 +1237,7 @@ fn instance_span(
             memory,
             addresses,
             slice,
+            stage,
             primitive_offset,
             primitive_count,
             positions,
@@ -1240,6 +1302,7 @@ fn pointer_array_span(
     memory: &mut VirtualMemory,
     addresses: &AddressSpace,
     slice: lampas_model::vulkan::BufferSlice,
+    stage: ContentStage,
     primitive_offset: u64,
     primitive_count: u64,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
@@ -1275,7 +1338,7 @@ fn pointer_array_span(
             slice.buffer.raw()
         )));
     }
-    let Some(content) = memory.bytes(slice.buffer)? else {
+    let Some(content) = memory.bytes_at(slice.buffer, stage)? else {
         return Err(Error::UnsupportedCapture(format!(
             "instance pointer buffer #{} has no captured content, so replay cannot rebuild the instance array",
             slice.buffer.raw()
@@ -1435,14 +1498,17 @@ fn verify_contents(
 ) -> Result<(), Error> {
     for buffer in positions.keys() {
         let handle_size = handle_sizes.get(buffer).copied().unwrap_or(0);
-        let snapshot = capture
-            .resource_content(frame, *buffer)
-            .and_then(|content| content.start.as_ref());
-        if !snapshot.is_some_and(|snapshot| snapshot.is_complete()) {
+        let content = capture.resource_content(frame, *buffer);
+        let snapshot = content.and_then(|content| {
+            content
+                .at(ContentStage::Start)
+                .or_else(|| content.at(ContentStage::End))
+        });
+        let Some(snapshot) = snapshot.filter(|snapshot| snapshot.is_complete()) else {
             return Err(Error::MissingContent(*buffer));
-        }
-        let buffer_bytes = match snapshot.map(|snapshot| &snapshot.content) {
-            Some(Content::Buffer { data, .. }) => Some(data.len() as u64),
+        };
+        let buffer_bytes = match &snapshot.content {
+            Content::Buffer { data, .. } => Some(data.len() as u64),
             _ => None,
         };
         let memory_ranges: Vec<(u64, u64)> = memory_coverage(capture, frame, *buffer);
@@ -2065,6 +2131,7 @@ mod ray_indirect_tests {
             1,
             0,
             &command,
+            &FrameScan::default(),
             &mut memory,
             &AddressSpace::default(),
             &mut positions,
@@ -2079,6 +2146,94 @@ mod ray_indirect_tests {
             entries
                 .iter()
                 .all(|position| matches!(position.kind, PatchKind::Address))
+        );
+    }
+
+    #[test]
+    fn nv_generated_graphics_tokens_relocate_every_sequence_address() {
+        use lampas_model::vulkan::indirect::{
+            LAYOUT_NV_INDEXED_SEQUENCES, NvGeneratedCommandsInfo, NvIndirectCommandsLayout,
+            NvIndirectCommandsToken, TOKEN_NV_DRAW_INDEXED, TOKEN_NV_INDEX_BUFFER,
+            TOKEN_NV_VERTEX_BUFFER,
+        };
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let stream = ObjectId::from_raw(7);
+        capture.objects.insert(
+            stream,
+            Some(0),
+            "stream".to_owned(),
+            Object::Buffer(Buffer {
+                size: 256,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        let token = |kind| NvIndirectCommandsToken {
+            kind,
+            stream: 0,
+            offset: match kind {
+                TOKEN_NV_VERTEX_BUFFER => 0,
+                TOKEN_NV_INDEX_BUFFER => 16,
+                _ => 32,
+            },
+            vertex_binding_unit: 0,
+            vertex_dynamic_stride: false,
+            push_constant: None,
+            indirect_state_flags: 0,
+            index_types: Vec::new(),
+            index_type_values: Vec::new(),
+        };
+        let layout_id = ObjectId::from_raw(8);
+        capture.objects.insert(
+            layout_id,
+            Some(0),
+            "layout".to_owned(),
+            Object::IndirectCommandsLayoutNv(NvIndirectCommandsLayout {
+                flags: LAYOUT_NV_INDEXED_SEQUENCES,
+                bind_point: 0,
+                stream_strides: vec![64],
+                tokens: vec![
+                    token(TOKEN_NV_VERTEX_BUFFER),
+                    token(TOKEN_NV_INDEX_BUFFER),
+                    token(TOKEN_NV_DRAW_INDEXED),
+                ],
+            }),
+        );
+        let info = lampas_model::vulkan::GeneratedCommandsInfo::Nv(NvGeneratedCommandsInfo {
+            bind_point: 0,
+            pipeline: ObjectId::NONE,
+            layout: layout_id,
+            streams: vec![BufferSlice {
+                buffer: stream,
+                offset: 0,
+            }],
+            sequences_count: 2,
+            preprocess: BufferSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+            preprocess_size: 0,
+            count_buffer: None,
+            index_buffer: Some(BufferSlice {
+                buffer: ObjectId::from_raw(9),
+                offset: 0,
+            }),
+            is_preprocessed: false,
+        });
+        let mut positions = BTreeMap::new();
+        dgc_positions(&capture, &info, &mut positions).unwrap();
+        let entries = positions.get(&stream).expect("stream addresses");
+        let mut offsets: Vec<u64> = entries.iter().map(|entry| entry.offset).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, vec![0, 16, 64, 80]);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| matches!(entry.kind, PatchKind::Address))
         );
     }
 
@@ -2098,6 +2253,7 @@ mod ray_indirect_tests {
             1,
             0,
             &command,
+            &FrameScan::default(),
             &mut memory,
             &AddressSpace::default(),
             &mut positions,

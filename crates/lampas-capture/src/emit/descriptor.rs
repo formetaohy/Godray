@@ -533,13 +533,21 @@ pub fn push_data(entry: &crate::state::RecordingEntry, offset: u32, data: &[u8])
     if !tables().capturing() {
         return;
     }
-    emit_command(entry, |_state, writer| {
+    emit_command(entry, |state, writer| {
         writer.u8(tag::PUSH_DATA);
         writer.u32(offset);
         writer
             .count(data.len())
             .expect("lampas push data size fits the capture format");
         writer.bytes(data);
+        for chunk in data.as_chunks::<8>().0 {
+            let address = u64::from_le_bytes(*chunk);
+            if address != 0
+                && let Some((buffer, _)) = state::buffer_at_address(address)
+            {
+                state.use_resource(buffer);
+            }
+        }
     });
 }
 

@@ -657,6 +657,15 @@ impl QueryJournal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DgcTokenRange {
+    pub stream: lampas_core::ObjectId,
+    pub base: u64,
+    pub stride: u64,
+    pub sequences: u32,
+    pub token_offset: u32,
+}
+
 pub struct RecordingScan {
     pub generation: u32,
     pub resources: JournalSnapshot<ObjectId>,
@@ -669,6 +678,7 @@ pub struct RecordingScan {
     pub indirect2: JournalSnapshot<(u32, lampas_model::vulkan::BufferSlice)>,
     pub range_arrays: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
     pub instance_pointers: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
+    pub dgc_tokens: JournalSnapshot<DgcTokenRange>,
     pub transfer_writes: JournalSnapshot<WriteNote>,
     pub shader_writes: bool,
 }
@@ -732,6 +742,7 @@ pub struct RecordingState {
     pub indirect2: JournalVec<(u32, lampas_model::vulkan::BufferSlice)>,
     pub range_arrays: JournalVec<(lampas_core::ObjectId, u64, u64)>,
     pub instance_pointers: JournalVec<(lampas_core::ObjectId, u64, u64)>,
+    pub dgc_tokens: JournalVec<DgcTokenRange>,
     pub transfer_writes: JournalVec<WriteNote>,
     pub shader_writes: bool,
     pub commands: u32,
@@ -752,6 +763,7 @@ impl RecordingState {
             indirect2: JournalVec::new(),
             range_arrays: JournalVec::new(),
             instance_pointers: JournalVec::new(),
+            dgc_tokens: JournalVec::new(),
             transfer_writes: JournalVec::new(),
             shader_writes: false,
             commands: 0,
@@ -820,6 +832,7 @@ impl RecordingBuffer {
             indirect2: self.state.indirect2.seal(),
             range_arrays: self.state.range_arrays.seal(),
             instance_pointers: self.state.instance_pointers.seal(),
+            dgc_tokens: self.state.dgc_tokens.seal(),
             transfer_writes: self.state.transfer_writes.seal(),
             shader_writes: self.state.shader_writes,
         });
@@ -4229,25 +4242,49 @@ pub fn image_format_supports_shared(
     answer
 }
 
-static INSTANCE_TARGETS: std::sync::Mutex<BTreeSet<lampas_core::ObjectId>> =
+static DISCOVERED_TARGETS: std::sync::Mutex<BTreeSet<lampas_core::ObjectId>> =
     std::sync::Mutex::new(BTreeSet::new());
 
-pub fn note_instance_target(target: lampas_core::ObjectId) {
-    INSTANCE_TARGETS
+pub fn note_discovered_target(target: lampas_core::ObjectId) {
+    DISCOVERED_TARGETS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(target);
 }
 
-pub fn instance_targets() -> BTreeSet<ObjectId> {
-    INSTANCE_TARGETS
+pub fn discovered_targets() -> BTreeSet<ObjectId> {
+    DISCOVERED_TARGETS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
 }
 
-pub fn clear_instance_targets() {
-    INSTANCE_TARGETS
+pub fn clear_discovered_targets() {
+    DISCOVERED_TARGETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+static HOST_DESCRIPTOR_RESOURCES: std::sync::Mutex<BTreeSet<ObjectId>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+pub fn note_host_descriptor_resource(resource: ObjectId) {
+    HOST_DESCRIPTOR_RESOURCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(resource);
+}
+
+pub fn host_descriptor_resources() -> BTreeSet<ObjectId> {
+    HOST_DESCRIPTOR_RESOURCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+pub fn clear_host_descriptor_resources() {
+    HOST_DESCRIPTOR_RESOURCES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();

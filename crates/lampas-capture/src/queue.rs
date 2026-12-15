@@ -285,6 +285,7 @@ pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
     state::account_drain(started.elapsed());
     read_queries(&job, &mut warnings);
     warnings.extend(crate::instance::discover(&mut job));
+    warnings.extend(crate::dgctarget::discover(&mut job));
     crate::readback::readback().stage_job(job, warnings)
 }
 

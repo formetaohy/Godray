@@ -481,6 +481,11 @@ impl Layer {
                     targets.insert(id);
                 }
             }
+            for id in crate::state::host_descriptor_resources() {
+                if self.frame.insert(id) {
+                    targets.insert(id);
+                }
+            }
             crate::state::acceleration_inputs(&mut targets);
             crate::state::micromap_inputs(&mut targets);
             targets
@@ -516,6 +521,11 @@ impl Layer {
         } else {
             Vec::new()
         };
+        let dgc_tokens = if captures_frame {
+            scan.dgc_tokens.clone()
+        } else {
+            Vec::new()
+        };
         let mut reserve = Box::new(SubmitReserve {
             sequences,
             queue: queue_id,
@@ -528,7 +538,7 @@ impl Layer {
             scans: scan.scans,
             job: None,
         });
-        if !reserve.targets.is_empty() || !instance_pointers.is_empty() {
+        if !reserve.targets.is_empty() || !instance_pointers.is_empty() || !dgc_tokens.is_empty() {
             let mut job = self.snapshot_job(
                 reserve.targets.clone(),
                 Some(queue),
@@ -538,6 +548,7 @@ impl Layer {
                 self.frame_index,
             );
             job.instance_pointers = instance_pointers;
+            job.dgc_tokens = dgc_tokens;
             reserve.job = Some(job);
         }
         SubmitPlan::Reserved(reserve)
@@ -911,7 +922,7 @@ impl Layer {
     }
 
     fn rotate_frame(&mut self) {
-        crate::state::clear_instance_targets();
+        crate::state::clear_discovered_targets();
         if self.captures_frame() {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
             self.frame_recordings.clear();
@@ -949,21 +960,24 @@ impl Layer {
         let mut targets: BTreeSet<ObjectId> = self.frame.iter().collect();
         targets.extend(self.host_written.iter().copied());
         targets.extend(Self::bda_targets());
-        targets.extend(crate::state::instance_targets());
+        targets.extend(crate::state::discovered_targets());
         crate::state::acceleration_inputs(&mut targets);
         crate::state::micromap_inputs(&mut targets);
         if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
             targets.insert(presented);
         }
         warnings.extend(self.out_of_frame_resources(&targets));
-        self.snapshot_job(
+        let mut job = self.snapshot_job(
             targets,
             trigger,
             ContentStage::End,
             warnings,
             flush,
             self.frame_index,
-        )
+        );
+        job.instance_pointers = crate::scan::frame_instance_pointers(&self.frame_recordings);
+        job.dgc_tokens = crate::scan::frame_dgc_tokens(&self.frame_recordings);
+        job
     }
 
     fn out_of_frame_resources(&self, targets: &BTreeSet<ObjectId>) -> Vec<String> {
@@ -1344,6 +1358,7 @@ impl Layer {
             frame_index,
             terminal: flush || (stage == ContentStage::End && frame_index >= self.capture_last()),
             instance_pointers: Vec::new(),
+            dgc_tokens: Vec::new(),
         }
     }
 
@@ -1883,6 +1898,7 @@ impl Layer {
         tables().reset_object_spools();
         tables().recordings_write().clear();
         crate::state::clear_descriptor_resolve_cache();
+        crate::state::clear_host_descriptor_resources();
         self.frame_recordings.clear();
         self.last_frame_recordings.clear();
         self.submitted_recordings.clear();
