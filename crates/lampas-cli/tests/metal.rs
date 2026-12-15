@@ -678,8 +678,8 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
         assert!(replay.text.contains("only available on macOS"));
     }
     let draw = run_command(format!("draw {quoted_capture} 4"));
-    assert_eq!(draw.code, 1);
-    assert!(draw.text.contains("Metal captures do not support draw yet"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    assert!(draw.text.contains("pipeline 5"), "{}", draw.text);
     let event = run_command(format!("replay {quoted_capture} --event 4"));
     assert_eq!(event.code, 1);
     assert!(event.text.contains("does not support --event"));
@@ -778,6 +778,323 @@ fn write_minimal_capture(path: &Path, fill: u8) {
         },
     ];
     metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions() {
+    let dir = TempDir::new("query");
+    let capture = dir.path().join("metal.lcap");
+    let mut vertices = Vec::new();
+    for vertex in [[0.0f32, 0.0], [0.5, 1.0], [1.0, 0.0]] {
+        for component in vertex {
+            vertices.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let indices: Vec<u8> = [0u16, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let start_image: Vec<u8> = [10u8, 20, 30, 255]
+        .iter()
+        .cycle()
+        .take(16)
+        .copied()
+        .collect();
+    let end_image: Vec<u8> = [40u8, 80, 120, 255]
+        .iter()
+        .cycle()
+        .take(16)
+        .copied()
+        .collect();
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let records = vec![
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "vertices".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 24,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "indices".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 6,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "target".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(4),
+            library: md::Library {
+                source: true,
+                data: b"source".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(5),
+            function: md::Function {
+                library: id(4),
+                name: "main".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(6),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(5),
+                fragment_function: None,
+                vertex_descriptor: Some(md::VertexDescriptorDesc {
+                    attributes: vec![Some(md::VertexAttributeDesc {
+                        format: 28,
+                        offset: 0,
+                        buffer_index: 0,
+                    })],
+                    layouts: vec![md::VertexBufferLayoutDesc {
+                        stride: 8,
+                        step_function: 1,
+                        step_rate: 1,
+                    }],
+                }),
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(3),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 2,
+                    render_target_height: 2,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(6))),
+                md::Command::SetVertexBuffer {
+                    index: 0,
+                    resource: Some(id(1)),
+                    offset: 0,
+                },
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::DrawIndexedPrimitives(md::DrawIndexedArguments {
+                    primitive_type: 3,
+                    index_count: 3,
+                    index_type: 0,
+                    index_buffer: Some(id(2)),
+                    index_buffer_offset: 0,
+                    instance_count: 1,
+                    base_vertex: 0,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(3),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: vertices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(2),
+            data: indices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(3),
+            data: start_image,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(3),
+            data: end_image,
+        },
+    ];
+    metal_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+
+    let draw = run_command(format!("draw {quoted_capture} 4"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    for expected in [
+        "frame 1 event 4",
+        "command draw primitives 3 vertex 0..3 instances 1 base 0",
+        "pipeline 6",
+        "pipeline-render vertex=5:main fragment=none samples=1 topology=0 colors=1 blendTargets=0 attributes=1 layouts=1 alphaToCoverage=false raster=true",
+        "render-targets 3 depth none",
+        "topology 3 vertex-buffers 1 index-buffer none viewports 0 scissors 0 stencil-ref 0",
+        "vertex-buffer 0 resource 1 offset 0 stride 8",
+        "depth-stencil-state none",
+    ] {
+        assert!(
+            draw.text.contains(expected),
+            "missing {expected:?} in {}",
+            draw.text
+        );
+    }
+
+    let usage = run_command(format!("usage {quoted_capture} 3"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(
+        usage.text.contains("resource 3 texture2d target"),
+        "{}",
+        usage.text
+    );
+    assert!(
+        usage
+            .text
+            .contains("1 write begin-render-pass colors 1 depth none stencil none"),
+        "{}",
+        usage.text
+    );
+    let used = run_command(format!("resources {quoted_capture} --used-by 1"));
+    assert!(
+        used.text.contains("resource 3 kind texture2d"),
+        "{}",
+        used.text
+    );
+    assert!(
+        !used.text.contains("resource 1 kind buffer"),
+        "{}",
+        used.text
+    );
+
+    let history = run_command(format!("history {quoted_capture} --x 1 --y 0"));
+    assert_eq!(history.code, 0, "{}", history.text);
+    for expected in [
+        "image 3 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 1,0",
+        "mip=0 layer=0 aspect=color samples=1 writers=1",
+        "event 1 render-pass \"begin-render-pass colors 1 depth none stencil none\"",
+        "firstChange -",
+    ] {
+        assert!(
+            history.text.contains(expected),
+            "missing {expected:?} in {}",
+            history.text
+        );
+    }
+
+    let geometry = run_command(format!("geometry {quoted_capture} 4"));
+    assert_eq!(geometry.code, 0, "{}", geometry.text);
+    for expected in [
+        "event 4 draw \"draw primitives 3 vertex 0..3 instances 1 base 0\"",
+        "sub=0 of 1 vertices elements=3 instances=1 firstInstance=0 firstElement=0 vertexOffset=0 instance=0 shown=3 skipped=0",
+        "column location=0 binding=0 format=R32G32_SFLOAT components=2",
+        "index vertex a0",
+        "- 0 0,0",
+        "- 1 0.5,1",
+        "- 2 1,0",
+    ] {
+        assert!(
+            geometry.text.contains(expected),
+            "missing {expected:?} in {}",
+            geometry.text
+        );
+    }
+    let indexed = run_command(format!("geometry {quoted_capture} 5"));
+    assert_eq!(indexed.code, 0, "{}", indexed.text);
+    for expected in ["indexed", "0 0 0,0", "1 1 0.5,1", "2 2 1,0"] {
+        assert!(
+            indexed.text.contains(expected),
+            "missing {expected:?} in {}",
+            indexed.text
+        );
+    }
+
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert!(
+        pipelines
+            .text
+            .contains("6 render vertex=5:main fragment=none samples=1 topology=0 colors=1 blendTargets=0 attributes=1 layouts=1 alphaToCoverage=false raster=true"),
+        "{}",
+        pipelines.text
+    );
+    let submissions = run_command(format!("submissions {quoted_capture}"));
+    assert!(
+        submissions.text.contains("1 execute 0 commands 6"),
+        "{}",
+        submissions.text
+    );
+    assert!(
+        submissions.text.contains("2 present - texture 3"),
+        "{}",
+        submissions.text
+    );
+    let timing = run_command(format!("timing {quoted_capture}"));
+    assert!(timing.text.contains("timing 0"), "{}", timing.text);
 }
 
 #[test]

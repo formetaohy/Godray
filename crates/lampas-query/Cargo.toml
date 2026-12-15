@@ -1,0 +1,15 @@
+[package]
+name = "lampas-query"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lampas-core = { workspace = true }
+lampas-image = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -562,18 +562,100 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(shaders_text(&data, dump.as_deref(), *force)?))
         }
-        Command::Draw { capture, .. }
-        | Command::Usage { capture, .. }
-        | Command::Geometry { capture, .. }
-        | Command::History { capture, .. }
-        | Command::Pipelines { capture }
-        | Command::Submissions { capture, .. }
-        | Command::Timing { capture, .. }
-        | Command::Profile { capture, .. }
-        | Command::Minimize { capture, .. }
-        | Command::ShaderTrace { capture, .. } => {
-            unsupported_if_metal(capture, command_name(command))
+        Command::Draw {
+            capture,
+            event,
+            frame,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::metal_report::draw_text(&data, index, *event)?))
         }
+        Command::Usage {
+            capture,
+            resource,
+            frame,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::metal_report::usage_text(
+                &data,
+                index,
+                ObjectId::from_raw(*resource),
+            )?))
+        }
+        Command::Geometry {
+            capture,
+            event,
+            instance,
+            sub,
+            first,
+            count,
+            frame,
+            ..
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::metal_report::geometry_text(
+                &data, index, *event, *instance, *sub, *first, *count,
+            )?))
+        }
+        Command::History {
+            capture,
+            x,
+            y,
+            id,
+            aspect,
+            mip,
+            layer,
+            events,
+            validate,
+            frame,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::metal_report::history_text(
+                &data, index, *x, *y, *id, *aspect, *mip, *layer, *events, *validate,
+            )?))
+        }
+        Command::Pipelines { capture } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            Ok(Some(crate::metal_report::pipelines_text(&data)))
+        }
+        Command::Submissions { capture, frame } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::metal_report::submissions_text(&data, index)))
+        }
+        Command::Timing { capture, frame } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let _ = data.select_frame(*frame)?;
+            Ok(Some(crate::metal_report::timing_text()))
+        }
+        Command::Minimize { capture, .. } => unsupported_if_metal(capture, "minimize"),
+        Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
+        Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
         Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
@@ -678,23 +760,6 @@ fn write_presented(
         .get(start..end)
         .ok_or(Error::IncompleteContent(image.raw()))?;
     write_texture_image(slice.width, slice.height, format, aspect, data, out, force)
-}
-
-fn command_name(command: &Command) -> &'static str {
-    match command {
-        Command::Draw { .. } => "draw",
-        Command::Usage { .. } => "usage",
-        Command::Geometry { .. } => "geometry",
-        Command::History { .. } => "history",
-        Command::Shaders { .. } => "shaders",
-        Command::Pipelines { .. } => "pipelines",
-        Command::Submissions { .. } => "submissions",
-        Command::Timing { .. } => "timing",
-        Command::Profile { .. } => "profile",
-        Command::Minimize { .. } => "minimize",
-        Command::ShaderTrace { .. } => "shader-trace",
-        _ => "command",
-    }
 }
 
 fn unsupported_if_metal(path: &Path, command: &'static str) -> Result<Option<String>, Error> {
@@ -920,135 +985,6 @@ pub(crate) fn command_description(command: &md::Command) -> String {
     }
 }
 
-pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
-    let mut out = Vec::new();
-    fn push_option(out: &mut Vec<ObjectId>, value: Option<ObjectId>) {
-        if let Some(id) = value {
-            out.push(id);
-        }
-    }
-    match command {
-        md::Command::BeginRenderPass(desc) => {
-            for attachment in desc.color_attachments.iter().flatten() {
-                out.push(attachment.texture);
-                push_option(&mut out, attachment.resolve_texture);
-            }
-            if let Some(attachment) = &desc.depth_attachment {
-                out.push(attachment.texture);
-                push_option(&mut out, attachment.resolve_texture);
-            }
-            if let Some(attachment) = &desc.stencil_attachment {
-                out.push(attachment.texture);
-                push_option(&mut out, attachment.resolve_texture);
-            }
-        }
-        md::Command::SetVertexBuffer { resource, .. }
-        | md::Command::SetFragmentBuffer { resource, .. }
-        | md::Command::SetComputeBuffer { resource, .. } => push_option(&mut out, *resource),
-        md::Command::SetVertexTexture { texture, .. }
-        | md::Command::SetFragmentTexture { texture, .. }
-        | md::Command::SetComputeTexture { texture, .. } => push_option(&mut out, *texture),
-        md::Command::SetVertexSampler { sampler, .. }
-        | md::Command::SetFragmentSampler { sampler, .. }
-        | md::Command::SetComputeSampler { sampler, .. } => push_option(&mut out, *sampler),
-        md::Command::SetDepthStencilState(state) => push_option(&mut out, *state),
-        md::Command::DrawIndexedPrimitives(draw) => push_option(&mut out, draw.index_buffer),
-        md::Command::DrawPrimitivesIndirect {
-            indirect_buffer, ..
-        } => out.push(*indirect_buffer),
-        md::Command::DrawIndexedPrimitivesIndirect {
-            index_buffer,
-            indirect_buffer,
-            ..
-        } => {
-            push_option(&mut out, *index_buffer);
-            out.push(*indirect_buffer);
-        }
-        md::Command::DispatchThreadgroupsIndirect {
-            indirect_buffer, ..
-        } => out.push(*indirect_buffer),
-        md::Command::CopyBufferToBuffer {
-            source,
-            destination,
-            ..
-        } => {
-            out.push(*source);
-            out.push(*destination);
-        }
-        md::Command::FillBuffer { buffer, .. } => out.push(*buffer),
-        md::Command::ExecuteIndirect { buffer, range } => {
-            out.push(*buffer);
-            if let md::IndirectRange::Buffer {
-                buffer: range_buffer,
-                ..
-            } = range
-            {
-                out.push(*range_buffer);
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-fn collect_indirect_resources(command: &md::IndirectCommand, out: &mut Vec<ObjectId>) {
-    match command {
-        md::IndirectCommand::Render(command) => match command {
-            md::IndirectRenderCommand::SetRenderPipelineState(Some(pipeline)) => {
-                out.push(*pipeline);
-            }
-            md::IndirectRenderCommand::SetVertexBuffer {
-                resource: Some(resource),
-                ..
-            }
-            | md::IndirectRenderCommand::SetFragmentBuffer {
-                resource: Some(resource),
-                ..
-            }
-            | md::IndirectRenderCommand::SetObjectBuffer {
-                resource: Some(resource),
-                ..
-            }
-            | md::IndirectRenderCommand::SetMeshBuffer {
-                resource: Some(resource),
-                ..
-            } => out.push(*resource),
-            md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
-                if let Some(buffer) = draw.index_buffer {
-                    out.push(buffer);
-                }
-            }
-            md::IndirectRenderCommand::SetDepthStencilState(Some(state)) => out.push(*state),
-            _ => {}
-        },
-        md::IndirectCommand::Compute(command) => match command {
-            md::IndirectComputeCommand::SetComputePipelineState(Some(pipeline)) => {
-                out.push(*pipeline);
-            }
-            md::IndirectComputeCommand::SetKernelBuffer {
-                resource: Some(resource),
-                ..
-            } => out.push(*resource),
-            _ => {}
-        },
-    }
-}
-
-fn selected_resources(capture: &Capture, frame: u32, command: &md::Command) -> Vec<ObjectId> {
-    let mut out = command_resources(command);
-    if let md::Command::ExecuteIndirect { buffer, .. } = command
-        && let Some(entry) = capture.frames.get(&frame)
-        && let Some(slots) = entry.indirect_commands.get(buffer)
-    {
-        for slot in slots {
-            for command in slot {
-                collect_indirect_resources(command, &mut out);
-            }
-        }
-    }
-    out
-}
-
 fn events_text(capture: &Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1108,25 +1044,33 @@ fn resources_text(
     used_by: Option<u32>,
 ) -> String {
     use std::fmt::Write as _;
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands.iter().collect())
-        .unwrap_or_default();
-    let selected = used_by.and_then(|event| {
-        (event as usize > 0)
-            .then(|| commands.get(event as usize - 1).copied())
-            .flatten()
-    });
-    let selected_resources: Vec<ObjectId> = selected
-        .map(|command| selected_resources(capture, frame, command))
-        .unwrap_or_default();
+    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
+        used_by.and_then(|event| {
+            if event == 0 {
+                return None;
+            }
+            let query = crate::metal_report::query_frame(capture, frame);
+            query
+                .events
+                .iter()
+                .find(|candidate| candidate.id == event)
+                .map(|event| {
+                    event
+                        .accesses
+                        .iter()
+                        .map(|access| access.resource)
+                        .collect()
+                })
+        });
     let mut out = String::new();
     for resource in capture.resources.values() {
         if !kind_matches(kind, &resource.resource) {
             continue;
         }
-        if selected.is_some() && !selected_resources.contains(&resource.id) {
+        if selected_resources
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(&resource.id))
+        {
             continue;
         }
         match &resource.resource.kind {

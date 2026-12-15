@@ -858,6 +858,328 @@ fn write_minimal_capture(path: &Path, fill: u8) {
 }
 
 #[test]
+fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions() {
+    let dir = TempDir::new("query");
+    let capture = dir.path().join("capture.lcap");
+    let mut vertices = Vec::new();
+    for vertex in [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]] {
+        for component in vertex {
+            vertices.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let indices: Vec<u8> = [2u16, 1, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let start_pixel = [10u8, 20, 30, 255];
+    let end_pixel = [40u8, 80, 120, 255];
+    let start_image: Vec<u8> = start_pixel.iter().cycle().take(16).copied().collect();
+    let end_image: Vec<u8> = end_pixel.iter().cycle().take(16).copied().collect();
+    let records = vec![
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 36,
+                    usage: 0,
+                    bind_flags: 1,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 6,
+                    usage: 0,
+                    bind_flags: 2,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(4),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 2,
+                    height: 2,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 32,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::View {
+            id: id(5),
+            view: md::View {
+                resource: id(4),
+                kind: md::ViewKind::RenderTarget,
+                desc: md::ViewDesc::default(),
+            },
+        },
+        md::Record::Shader {
+            id: id(6),
+            shader: md::Shader {
+                stage: md::ShaderStage::Vertex,
+                bytecode: vec![1, 2],
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::Shader {
+            id: id(7),
+            shader: md::Shader {
+                stage: md::ShaderStage::Pixel,
+                bytecode: vec![3],
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::InputLayout {
+            id: id(8),
+            layout: md::InputLayout {
+                elements: vec![md::InputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    format: 6,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                }],
+                shader_bytecode: vec![1, 2],
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetInputLayout(Some(id(8))),
+                md::Command::SetVertexBuffers {
+                    start_slot: 0,
+                    slots: vec![Some(md::VertexBufferSlot {
+                        resource: id(1),
+                        offset: 0,
+                        stride: 12,
+                    })],
+                },
+                md::Command::SetIndexBuffer {
+                    resource: Some(id(2)),
+                    format: 57,
+                    offset: 0,
+                },
+                md::Command::SetPrimitiveTopology(4),
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Vertex,
+                    shader: Some(id(6)),
+                    class_instances: Vec::new(),
+                },
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Pixel,
+                    shader: Some(id(7)),
+                    class_instances: Vec::new(),
+                },
+                md::Command::SetRenderTargets {
+                    render_targets: vec![Some(id(5))],
+                    depth_stencil: None,
+                },
+                md::Command::SetViewports(vec![lampas_model::direct3d::Viewport {
+                    top_left_x: 0.0,
+                    top_left_y: 0.0,
+                    width: 2.0,
+                    height: 2.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]),
+                md::Command::DrawIndexed {
+                    index_count: 3,
+                    start_index: 0,
+                    base_vertex: 0,
+                },
+                md::Command::ClearRenderTargetView {
+                    view: id(5),
+                    color: [0.0, 0.0, 0.0, 1.0],
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Present {
+            frame: 1,
+            present: md::Present {
+                swapchain: id(9),
+                image_index: 1,
+                image: id(4),
+                sync_interval: 1,
+                flags: 0,
+            },
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: vertices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(2),
+            data: indices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(4),
+            data: start_image,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(4),
+            data: end_image,
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+
+    let draw = run_command(format!("draw {quoted_capture} 9"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    for expected in [
+        "frame 1 event 9",
+        "command draw-indexed indices 3 first-index 0 base-vertex 0",
+        "pipeline 6",
+        "pipeline-graphics vs=6 ps=7 gs=none hs=none ds=none cs=none input=8 topology=4",
+        "render-targets view:5(resource 4) depth none",
+        "topology 4 vertex-buffers 1 index-buffer 2@0 format 57 viewports 1 scissors 0 stencil-ref 0",
+        "vertex-buffer 0 resource 1 offset 0 stride 12",
+    ] {
+        assert!(
+            draw.text.contains(expected),
+            "missing {expected:?} in {}",
+            draw.text
+        );
+    }
+
+    let usage = run_command(format!("usage {quoted_capture} 4"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(
+        usage.text.contains("resource 4 texture2d -"),
+        "{}",
+        usage.text
+    );
+    assert!(
+        usage.text.contains("7 write render-targets 1 depth none"),
+        "{}",
+        usage.text
+    );
+    assert!(
+        usage
+            .text
+            .contains("10 write clear-render-target 5 color 0 0 0 1"),
+        "{}",
+        usage.text
+    );
+    let buffer_usage = run_command(format!("usage {quoted_capture} 1"));
+    assert!(
+        buffer_usage
+            .text
+            .contains("2 read vertex-buffers slot 0 count 1"),
+        "{}",
+        buffer_usage.text
+    );
+    let used = run_command(format!("resources {quoted_capture} --used-by 7"));
+    assert!(
+        used.text.contains("resource 4 kind texture2d"),
+        "{}",
+        used.text
+    );
+    assert!(
+        !used.text.contains("resource 1 kind buffer"),
+        "{}",
+        used.text
+    );
+
+    let history = run_command(format!("history {quoted_capture} --x 1 --y 0"));
+    assert_eq!(history.code, 0, "{}", history.text);
+    for expected in [
+        "image 4 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 1,0",
+        "mip=0 layer=0 aspect=color samples=1 writers=2",
+        "event 7 event \"render-targets 1 depth none\"",
+        "event 10 clear",
+        "firstChange -",
+    ] {
+        assert!(
+            history.text.contains(expected),
+            "missing {expected:?} in {}",
+            history.text
+        );
+    }
+
+    let geometry = run_command(format!("geometry {quoted_capture} 9"));
+    assert_eq!(geometry.code, 0, "{}", geometry.text);
+    for expected in [
+        "event 9 draw \"draw-indexed indices 3 first-index 0 base-vertex 0\"",
+        "sub=0 of 1 indices elements=3 instances=1 firstInstance=0 firstElement=0 vertexOffset=0 instance=0 shown=3 skipped=0",
+        "column location=0 binding=0 format=R32G32B32_SFLOAT components=3",
+        "index vertex a0",
+        "2 2 7,8,9",
+        "1 1 4,5,6",
+        "0 0 1,2,3",
+    ] {
+        assert!(
+            geometry.text.contains(expected),
+            "missing {expected:?} in {}",
+            geometry.text
+        );
+    }
+
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert!(
+        pipelines.text.contains("6 shader stage=vs bytes=2"),
+        "{}",
+        pipelines.text
+    );
+    assert!(
+        pipelines.text.contains("7 shader stage=ps bytes=1"),
+        "{}",
+        pipelines.text
+    );
+    let submissions = run_command(format!("submissions {quoted_capture}"));
+    assert!(
+        submissions.text.contains("1 execute 0 commands 10"),
+        "{}",
+        submissions.text
+    );
+    assert!(
+        submissions
+            .text
+            .contains("2 present - swapchain 9 image 4 image-index 1 sync 1 flags 0x0"),
+        "{}",
+        submissions.text
+    );
+    let timing = run_command(format!("timing {quoted_capture}"));
+    assert!(timing.text.contains("timing 0"), "{}", timing.text);
+}
+
+#[test]
 fn direct3d11_diff_compares_captures_and_content() {
     let dir = TempDir::new("diff");
     let left = dir.path().join("left.lcap");

@@ -326,16 +326,102 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 *force,
             )?))
         }
-        Command::Draw { capture, .. }
-        | Command::Usage { capture, .. }
-        | Command::Geometry { capture, .. }
-        | Command::History { capture, .. }
-        | Command::Pipelines { capture }
-        | Command::Submissions { capture, .. }
-        | Command::Timing { capture, .. }
-        | Command::Minimize { capture, .. } => {
-            unsupported_if_direct3d11(capture, command_name(command))
+        Command::Draw {
+            capture,
+            event,
+            frame,
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d11_report::draw_text(
+                &data, index, *event,
+            )?))
         }
+        Command::Usage {
+            capture,
+            resource,
+            frame,
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d11_report::usage_text(
+                &data,
+                index,
+                ObjectId::from_raw(*resource),
+            )?))
+        }
+        Command::History {
+            capture,
+            x,
+            y,
+            id,
+            aspect,
+            mip,
+            layer,
+            events,
+            validate,
+            frame,
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d11_report::history_text(
+                &data, index, *x, *y, *id, *aspect, *mip, *layer, *events, *validate,
+            )?))
+        }
+        Command::Geometry {
+            capture,
+            event,
+            instance,
+            sub,
+            first,
+            count,
+            frame,
+            ..
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d11_report::geometry_text(
+                &data, index, *event, *instance, *sub, *first, *count,
+            )?))
+        }
+        Command::Pipelines { capture } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            Ok(Some(crate::direct3d11_report::pipelines_text(&data)))
+        }
+        Command::Submissions { capture, frame } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d11_report::submissions_text(
+                &data, index,
+            )))
+        }
+        Command::Timing { capture, frame } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let _ = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d11_report::timing_text()))
+        }
+        Command::Minimize { capture, .. } => unsupported_if_direct3d11(capture, "minimize"),
         Command::ShaderTrace { capture, .. } => unsupported_if_direct3d11(capture, "shader-trace"),
         Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
@@ -409,22 +495,6 @@ fn shaders_text(
         eprintln!("dxbcasm {} files={written}", directory.display());
     }
     Ok(out)
-}
-
-fn command_name(command: &Command) -> &'static str {
-    match command {
-        Command::Draw { .. } => "draw",
-        Command::Usage { .. } => "usage",
-        Command::Geometry { .. } => "geometry",
-        Command::History { .. } => "history",
-        Command::Shaders { .. } => "shaders",
-        Command::Pipelines { .. } => "pipelines",
-        Command::Submissions { .. } => "submissions",
-        Command::Timing { .. } => "timing",
-        Command::Minimize { .. } => "minimize",
-        Command::ShaderTrace { .. } => "shader-trace",
-        _ => "command",
-    }
 }
 
 fn unsupported_if_direct3d11(path: &Path, command: &'static str) -> Result<Option<String>, Error> {
@@ -881,181 +951,6 @@ pub(crate) fn command_description(command: &md::Command) -> String {
     }
 }
 
-pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
-    let mut out = Vec::new();
-    fn push_option(out: &mut Vec<ObjectId>, value: Option<ObjectId>) {
-        if let Some(id) = value {
-            out.push(id);
-        }
-    }
-    match command {
-        md::Command::SetInputLayout(layout) | md::Command::SetRasterizerState(layout) => {
-            if let Some(id) = layout {
-                out.push(*id);
-            }
-        }
-        md::Command::SetVertexBuffers { slots, .. } => {
-            for slot in slots.iter().flatten() {
-                out.push(slot.resource);
-            }
-        }
-        md::Command::SetIndexBuffer {
-            resource: Some(resource),
-            ..
-        } => out.push(*resource),
-        md::Command::SetShader {
-            shader: Some(shader),
-            class_instances,
-            ..
-        } => {
-            out.push(*shader);
-            out.extend(class_instances.iter().flatten());
-        }
-        md::Command::SetConstantBuffers { buffers, .. }
-        | md::Command::SetShaderResources { views: buffers, .. }
-        | md::Command::SetSamplers {
-            samplers: buffers, ..
-        }
-        | md::Command::SetUnorderedAccessViews { views: buffers, .. } => {
-            out.extend(buffers.iter().flatten());
-        }
-        md::Command::SetRenderTargets {
-            render_targets,
-            depth_stencil,
-        } => {
-            out.extend(render_targets.iter().flatten());
-            push_option(&mut out, *depth_stencil);
-        }
-        md::Command::SetRenderTargetsAndUnorderedAccessViews {
-            render_targets,
-            depth_stencil,
-            uavs,
-            ..
-        } => {
-            if let Some(render_targets) = render_targets {
-                out.extend(render_targets.iter().flatten());
-            }
-            if let Some(uavs) = uavs {
-                out.extend(uavs.iter().flatten());
-            }
-            push_option(&mut out, *depth_stencil);
-        }
-        md::Command::SetBlendState { state, .. }
-        | md::Command::SetDepthStencilState { state, .. } => {
-            if let Some(id) = state {
-                out.push(*id);
-            }
-        }
-        md::Command::ClearRenderTargetView { view, .. }
-        | md::Command::ClearDepthStencilView { view, .. }
-        | md::Command::ClearUnorderedAccessViewUint { view, .. }
-        | md::Command::ClearUnorderedAccessViewFloat { view, .. }
-        | md::Command::GenerateMips(view) => out.push(*view),
-        md::Command::CopyResource {
-            destination,
-            source,
-        } => {
-            out.push(*destination);
-            out.push(*source);
-        }
-        md::Command::CopySubresourceRegion {
-            destination,
-            source,
-            ..
-        }
-        | md::Command::ResolveSubresource {
-            destination,
-            source,
-            ..
-        } => {
-            out.push(*destination);
-            out.push(*source);
-        }
-        md::Command::UpdateSubresource { destination, .. }
-        | md::Command::UpdateSubresource1 { destination, .. }
-        | md::Command::MapWrite {
-            resource: destination,
-            ..
-        }
-        | md::Command::DiscardResource(destination)
-        | md::Command::SetResourceMinLOD {
-            resource: destination,
-            ..
-        } => out.push(*destination),
-        md::Command::CopySubresourceRegion1 {
-            destination,
-            source,
-            ..
-        } => {
-            out.push(*destination);
-            out.push(*source);
-        }
-        md::Command::SetConstantBufferRanges { buffers, .. } => {
-            out.extend(buffers.iter().flatten());
-        }
-        md::Command::SetStreamOutputTargets { targets } => {
-            out.extend(targets.iter().flatten().map(|target| target.buffer));
-        }
-        md::Command::DrawInstancedIndirect { buffer, .. }
-        | md::Command::DrawIndexedInstancedIndirect { buffer, .. }
-        | md::Command::DispatchIndirect { buffer, .. } => out.push(*buffer),
-        md::Command::BeginQuery(query) | md::Command::EndQuery(query) => out.push(*query),
-        md::Command::SetPredication { predicate, .. } => push_option(&mut out, *predicate),
-        md::Command::CopyStructureCount {
-            destination,
-            source,
-            ..
-        } => {
-            out.push(*destination);
-            out.push(*source);
-        }
-        md::Command::ClearView { view, .. } | md::Command::DiscardView { view, .. } => {
-            out.push(*view);
-        }
-        md::Command::ExecuteCommandList { list, .. } => out.push(*list),
-        md::Command::SwapDeviceContextState { state } => out.push(*state),
-        md::Command::SignalFence { fence, .. } | md::Command::WaitFence { fence, .. } => {
-            out.push(*fence);
-        }
-        md::Command::UpdateTileMappings { update } => {
-            out.push(update.resource);
-            push_option(&mut out, update.tile_pool);
-        }
-        md::Command::CopyTileMappings { copy } => {
-            out.push(copy.destination);
-            out.push(copy.source);
-        }
-        md::Command::CopyTiles {
-            tiled_resource,
-            buffer,
-            ..
-        } => {
-            out.push(*tiled_resource);
-            out.push(*buffer);
-        }
-        md::Command::UpdateTiles { destination, .. }
-        | md::Command::WriteSubresource {
-            resource: destination,
-            ..
-        }
-        | md::Command::AcquireKeyedMutex {
-            resource: destination,
-            ..
-        }
-        | md::Command::ReleaseKeyedMutex {
-            resource: destination,
-            ..
-        } => out.push(*destination),
-        md::Command::ResizeTilePool { tile_pool, .. } => out.push(*tile_pool),
-        md::Command::TiledResourceBarrier { before, after } => {
-            push_option(&mut out, *before);
-            push_option(&mut out, *after);
-        }
-        _ => {}
-    }
-    out
-}
-
 fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1112,24 +1007,34 @@ fn resources_text(
     used_by: Option<u32>,
 ) -> String {
     use std::fmt::Write as _;
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands.iter().collect())
-        .unwrap_or_default();
-    let selected = used_by.and_then(|event| {
-        (event as usize > 0)
-            .then(|| commands.get(event as usize - 1).copied())
-            .flatten()
-    });
-    let selected_resources: Vec<ObjectId> = selected.map(command_resources).unwrap_or_default();
+    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
+        used_by.and_then(|event| {
+            if event == 0 {
+                return None;
+            }
+            let query = crate::direct3d11_report::query_frame(capture, frame);
+            query
+                .events
+                .iter()
+                .find(|candidate| candidate.id == event)
+                .map(|event| {
+                    event
+                        .accesses
+                        .iter()
+                        .map(|access| access.resource)
+                        .collect()
+                })
+        });
     let mut out = String::new();
     let mut count = 0usize;
     for resource in capture.resources.values() {
         if !kind_matches(kind, &resource.resource) {
             continue;
         }
-        if selected.is_some() && !selected_resources.contains(&resource.id) {
+        if selected_resources
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(&resource.id))
+        {
             continue;
         }
         match &resource.resource.kind {

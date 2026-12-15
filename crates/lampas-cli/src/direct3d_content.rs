@@ -2,7 +2,9 @@ use std::path::Path;
 
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{self, Capture};
-use lampas_image::{ImageAspect, ImageView, PixelFormat, encode_exr, encode_png, mip_extent};
+use lampas_image::{
+    ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png, mip_extent, recombine,
+};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
@@ -296,8 +298,119 @@ pub(crate) fn export(
         ))
     })?;
     let slices = texture_slices(&entry.resource, data)?;
+    if selection.aspect == Some(AspectChoice::Recombined) {
+        return export_recombined(
+            resource,
+            &entry.resource,
+            &slices,
+            selection,
+            extension,
+            out,
+            force,
+        );
+    }
     let selected = select_slice(&slices, resource.raw(), selection)?;
     write_slice(selected, extension, selection.depth_slice, out, force)
+}
+
+fn export_recombined(
+    resource: ObjectId,
+    desc: &md::ResourceDesc,
+    slices: &[TextureSlice<'_>],
+    selection: Selection,
+    extension: Extension,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    let format = desc.pixel_format().ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 12 texture format has no pixel decoder for resource {}",
+            resource.raw()
+        ))
+    })?;
+    if format.plane_count().is_none() {
+        return Err(Error::MissingAspect {
+            id: resource.raw(),
+            aspect: "plane",
+        });
+    }
+    if selection.depth_slice.is_some() {
+        return Err(Error::NotImage);
+    }
+    let find = |aspect: ImageAspect| {
+        slices.iter().find(|slice| {
+            slice.mip == selection.mip_level
+                && slice.layer == selection.array_layer
+                && slice.sample == selection.sample
+                && slice.aspect == aspect
+        })
+    };
+    let plane = |aspect: ImageAspect, name: &'static str| -> Result<ImageView<'_>, Error> {
+        let slice = find(aspect).ok_or(Error::MissingSubresourceAspect {
+            id: resource.raw(),
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+            aspect: name,
+        })?;
+        ImageView::new(format, aspect, slice.extent, slice.row_pitch, slice.data)
+            .map_err(|error| d3d_error(format!("Direct3D 12 texture view failed: {error}")))
+    };
+    let luma = plane(ImageAspect::Plane0, "plane 0")?;
+    let blue = plane(ImageAspect::Plane1, "plane 1")?;
+    let red = match find(ImageAspect::Plane2) {
+        Some(slice) => ImageView::new(
+            format,
+            ImageAspect::Plane2,
+            slice.extent,
+            slice.row_pitch,
+            slice.data,
+        )
+        .map_err(|error| d3d_error(format!("Direct3D 12 texture view failed: {error}")))?,
+        None if format.plane_count() == Some(3) => {
+            return Err(Error::MissingSubresourceAspect {
+                id: resource.raw(),
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+                aspect: "plane 2",
+            });
+        }
+        None => plane(ImageAspect::Plane1, "plane 1")?,
+    };
+    let converted = recombine(&luma, &blue, &red, Ycbcr::default())?;
+    match extension {
+        Extension::Raw => {
+            let bytes = rgba8(&converted);
+            crate::content::write_file(out, &bytes, force)?;
+            Ok(Exported {
+                bytes: bytes.len() as u64,
+                format: "image",
+            })
+        }
+        Extension::Png => {
+            let encoded = encode_png(converted.width, converted.height, &rgba8(&converted))?;
+            crate::content::write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "png",
+            })
+        }
+        Extension::Exr => {
+            let encoded = encode_exr(converted.width, converted.height, &converted.pixels)?;
+            crate::content::write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "exr",
+            })
+        }
+    }
+}
+
+fn rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
+    image
+        .pixels
+        .iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
 }
 
 fn select_slice<'a, 'b>(

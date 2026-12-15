@@ -1,0 +1,1550 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use lampas_core::ObjectId;
+use lampas_image::{ImageAspect, ImageView, PixelFormat};
+use lampas_metal::file::{Capture, Error as FileError};
+use lampas_metal::layout;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+use lampas_query::{
+    Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame,
+    HistoryRequest, IndexStream, PipelineInfo, PixelInfo, QueryError, ResourceAccess, ResourceInfo,
+    SubmissionInfo, VertexStream,
+};
+
+use crate::content::Selection;
+use crate::{Error, ImageAspectArg};
+
+fn metal_error(message: impl Into<String>) -> Error {
+    Error::Metal(FileError::Metal(message.into()))
+}
+
+fn function_label(capture: &Capture, id: ObjectId) -> String {
+    capture.functions.get(&id).map_or_else(
+        || id.raw().to_string(),
+        |function| format!("{}:{}", id.raw(), function.name),
+    )
+}
+
+fn pixel_info(texture: &md::TextureDesc) -> (Option<PixelInfo>, Option<String>) {
+    let format = layout::pixel_format(texture.pixel_format);
+    let info = format.map(|format| {
+        let extent = if texture.texture_type == layout::TEXTURE_TYPE_3D {
+            [
+                texture.width.max(1),
+                texture.height.max(1),
+                texture.depth.max(1),
+            ]
+        } else {
+            [texture.width.max(1), texture.height.max(1), 1]
+        };
+        let layers = match texture.texture_type {
+            layout::TEXTURE_TYPE_3D | layout::TEXTURE_TYPE_2D_MULTISAMPLE => 1,
+            _ => texture.array_length.max(1),
+        };
+        PixelInfo {
+            format,
+            format_name: format.name().to_owned(),
+            extent,
+            mip_levels: texture.mipmap_level_count.max(1),
+            layers,
+            samples: texture.sample_count.max(1),
+        }
+    });
+    let unreadable = if info.is_none() {
+        Some(format!("0x{:x}", texture.pixel_format))
+    } else {
+        None
+    };
+    (info, unreadable)
+}
+
+pub(crate) fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
+    let mut result = QueryFrame {
+        frame,
+        events: Vec::new(),
+        resources: BTreeMap::new(),
+        presented: capture.presented_image(frame),
+    };
+    for resource in capture.resources.values() {
+        let (pixel, unreadable_format) = match &resource.resource.kind {
+            md::ResourceKind::Buffer(_) => (None, None),
+            md::ResourceKind::Texture(texture) => pixel_info(texture),
+            md::ResourceKind::IndirectCommandBuffer(_) => (None, None),
+        };
+        result.resources.insert(
+            resource.id,
+            ResourceInfo {
+                id: resource.id,
+                kind: match &resource.resource.kind {
+                    md::ResourceKind::Buffer(_) => "buffer".to_owned(),
+                    md::ResourceKind::Texture(texture) => {
+                        texture_kind_name(texture.texture_type).to_owned()
+                    }
+                    md::ResourceKind::IndirectCommandBuffer(_) => {
+                        "indirect-command-buffer".to_owned()
+                    }
+                },
+                name: resource.resource.name.clone(),
+                pixel,
+                unreadable_format,
+            },
+        );
+    }
+    let Some(entry) = capture.frames.get(&frame) else {
+        return result;
+    };
+    for (index, command) in entry.commands.iter().enumerate() {
+        let accesses = command_accesses(capture, frame, command);
+        let mut event = Event::new(
+            index as u32 + 1,
+            event_kind(command),
+            crate::metal::command_description(command),
+        )
+        .with_accesses(accesses);
+        if let Some(draw) = direct_draw_parameters(command) {
+            event.draw = Some(draw);
+        }
+        result.events.push(event);
+    }
+    result
+}
+
+fn texture_kind_name(texture_type: u32) -> &'static str {
+    match texture_type {
+        layout::TEXTURE_TYPE_1D => "texture1d",
+        layout::TEXTURE_TYPE_1D_ARRAY => "texture1d-array",
+        layout::TEXTURE_TYPE_2D => "texture2d",
+        layout::TEXTURE_TYPE_2D_ARRAY => "texture2d-array",
+        layout::TEXTURE_TYPE_2D_MULTISAMPLE => "texture2d-multisample",
+        layout::TEXTURE_TYPE_CUBE => "texturecube",
+        layout::TEXTURE_TYPE_CUBE_ARRAY => "texturecube-array",
+        layout::TEXTURE_TYPE_3D => "texture3d",
+        layout::TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY => "texture2d-multisample-array",
+        _ => "texture",
+    }
+}
+
+fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
+    match command {
+        md::Command::DrawPrimitives(draw) => Some(DrawParameters::direct(
+            draw.vertex_count,
+            0,
+            draw.instance_count,
+            draw.vertex_start,
+            0,
+            0,
+            draw.base_instance,
+        )),
+        md::Command::DrawIndexedPrimitives(draw) => Some(DrawParameters::direct(
+            0,
+            draw.index_count,
+            draw.instance_count,
+            0,
+            0,
+            draw.base_vertex,
+            draw.base_instance,
+        )),
+        _ => None,
+    }
+}
+
+fn event_kind(command: &md::Command) -> EventKind {
+    match command {
+        md::Command::DrawPrimitives(_) | md::Command::DrawIndexedPrimitives(_) => EventKind::Draw,
+        md::Command::DrawPrimitivesIndirect { .. }
+        | md::Command::DrawIndexedPrimitivesIndirect { .. } => EventKind::ExecuteIndirect,
+        md::Command::DispatchThreadgroups { .. }
+        | md::Command::DispatchThreads { .. }
+        | md::Command::DispatchThreadgroupsIndirect { .. } => EventKind::Dispatch,
+        md::Command::ExecuteIndirect { .. } => EventKind::ExecuteIndirect,
+        md::Command::CopyBufferToBuffer { .. } => EventKind::Copy,
+        md::Command::FillBuffer { .. } => EventKind::Clear,
+        md::Command::BeginRenderPass(_) => EventKind::RenderPass,
+        _ => EventKind::Other,
+    }
+}
+
+fn push_access(out: &mut Vec<ResourceAccess>, resource: ObjectId, access: Access) {
+    if resource.is_none() {
+        return;
+    }
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|candidate| candidate.resource == resource)
+    {
+        existing.access = combine_access(existing.access, access);
+    } else {
+        out.push(ResourceAccess { resource, access });
+    }
+}
+
+fn combine_access(left: Access, right: Access) -> Access {
+    let read = matches!(left, Access::Read | Access::ReadWrite)
+        || matches!(right, Access::Read | Access::ReadWrite);
+    let write = matches!(left, Access::Write | Access::ReadWrite)
+        || matches!(right, Access::Write | Access::ReadWrite);
+    match (read, write) {
+        (true, true) => Access::ReadWrite,
+        (true, false) => Access::Read,
+        (false, true) => Access::Write,
+        (false, false) => Access::State,
+    }
+}
+
+fn indirect_command_accesses(
+    capture: &Capture,
+    frame: u32,
+    buffer: ObjectId,
+    slot_range: Option<(usize, usize)>,
+    out: &mut Vec<ResourceAccess>,
+) {
+    let Some(slots) = capture
+        .frames
+        .get(&frame)
+        .and_then(|entry| entry.indirect_commands.get(&buffer))
+    else {
+        return;
+    };
+    let (start, end) = slot_range.unwrap_or((0, slots.len()));
+    for slot in slots.iter().skip(start).take(end.saturating_sub(start)) {
+        for command in slot {
+            match command {
+                md::IndirectCommand::Render(command) => match command {
+                    md::IndirectRenderCommand::SetVertexBuffer {
+                        resource: Some(resource),
+                        ..
+                    }
+                    | md::IndirectRenderCommand::SetFragmentBuffer {
+                        resource: Some(resource),
+                        ..
+                    }
+                    | md::IndirectRenderCommand::SetObjectBuffer {
+                        resource: Some(resource),
+                        ..
+                    }
+                    | md::IndirectRenderCommand::SetMeshBuffer {
+                        resource: Some(resource),
+                        ..
+                    } => push_access(out, *resource, Access::Read),
+                    md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
+                        if let Some(buffer) = draw.index_buffer {
+                            push_access(out, buffer, Access::Read);
+                        }
+                    }
+                    _ => {}
+                },
+                md::IndirectCommand::Compute(command) => {
+                    if let md::IndirectComputeCommand::SetKernelBuffer {
+                        resource: Some(resource),
+                        ..
+                    } = command
+                    {
+                        push_access(out, *resource, Access::Read);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec<ResourceAccess> {
+    let mut out = Vec::new();
+    match command {
+        md::Command::BeginRenderPass(desc) => {
+            for attachment in desc.color_attachments.iter().flatten() {
+                push_access(&mut out, attachment.texture, Access::Write);
+                if let Some(resolve) = attachment.resolve_texture {
+                    push_access(&mut out, resolve, Access::Write);
+                }
+            }
+            if let Some(attachment) = &desc.depth_attachment {
+                push_access(&mut out, attachment.texture, Access::Write);
+                if let Some(resolve) = attachment.resolve_texture {
+                    push_access(&mut out, resolve, Access::Write);
+                }
+            }
+            if let Some(attachment) = &desc.stencil_attachment {
+                push_access(&mut out, attachment.texture, Access::Write);
+                if let Some(resolve) = attachment.resolve_texture {
+                    push_access(&mut out, resolve, Access::Write);
+                }
+            }
+        }
+        md::Command::SetVertexBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetFragmentBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeBuffer {
+            resource: Some(resource),
+            ..
+        } => push_access(&mut out, *resource, Access::Read),
+        md::Command::SetVertexTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetFragmentTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetComputeTexture {
+            texture: Some(texture),
+            ..
+        } => push_access(&mut out, *texture, Access::Read),
+        md::Command::DrawIndexedPrimitives(draw) => {
+            if let Some(buffer) = draw.index_buffer {
+                push_access(&mut out, buffer, Access::Read);
+            }
+        }
+        md::Command::CopyBufferToBuffer {
+            source,
+            destination,
+            ..
+        } => {
+            push_access(&mut out, *source, Access::Read);
+            push_access(&mut out, *destination, Access::Write);
+        }
+        md::Command::FillBuffer { buffer, .. } => push_access(&mut out, *buffer, Access::Write),
+        md::Command::DrawPrimitivesIndirect {
+            indirect_buffer, ..
+        } => push_access(&mut out, *indirect_buffer, Access::Read),
+        md::Command::DrawIndexedPrimitivesIndirect {
+            index_buffer,
+            indirect_buffer,
+            ..
+        } => {
+            if let Some(buffer) = index_buffer {
+                push_access(&mut out, *buffer, Access::Read);
+            }
+            push_access(&mut out, *indirect_buffer, Access::Read);
+        }
+        md::Command::DispatchThreadgroupsIndirect {
+            indirect_buffer, ..
+        } => push_access(&mut out, *indirect_buffer, Access::Read),
+        md::Command::ExecuteIndirect { buffer, range } => {
+            push_access(&mut out, *buffer, Access::Read);
+            let slots = capture
+                .frames
+                .get(&frame)
+                .and_then(|entry| entry.indirect_commands.get(buffer))
+                .map_or(0, Vec::len);
+            let range = match range {
+                md::IndirectRange::Range { location, length } => Some((
+                    *location as usize,
+                    (*location as usize).saturating_add(*length as usize),
+                )),
+                md::IndirectRange::Buffer {
+                    buffer: range_buffer,
+                    offset,
+                } => {
+                    push_access(&mut out, *range_buffer, Access::Read);
+                    range_from_buffer(capture, frame, *range_buffer, *offset)
+                }
+            };
+            if let Some((start, end)) = range {
+                let (start, end) = (start.min(slots), end.min(slots));
+                indirect_command_accesses(capture, frame, *buffer, Some((start, end)), &mut out);
+            } else {
+                indirect_command_accesses(capture, frame, *buffer, None, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn range_from_buffer(
+    capture: &Capture,
+    frame: u32,
+    buffer: ObjectId,
+    offset: u64,
+) -> Option<(usize, usize)> {
+    let data = capture.content(frame, buffer, ContentStage::Start)?;
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(8)?;
+    let bytes = data.get(start..end)?;
+    let location = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let length = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    Some((
+        location as usize,
+        (location as usize).saturating_add(length as usize),
+    ))
+}
+
+pub(crate) fn usage_text(
+    capture: &Capture,
+    frame: u32,
+    resource: ObjectId,
+) -> Result<String, Error> {
+    let query = query_frame(capture, frame);
+    let usage = lampas_query::usage(&query, resource).map_err(|_| Error::MissingResource {
+        path: capture.path.clone(),
+        resource: resource.raw(),
+    })?;
+    Ok(crate::query_report::usage_text(&usage))
+}
+
+struct MetalState {
+    render_targets: Vec<Option<ObjectId>>,
+    depth_target: Option<ObjectId>,
+    stencil_target: Option<ObjectId>,
+    render_pipeline: Option<ObjectId>,
+    compute_pipeline: Option<ObjectId>,
+    depth_stencil_state: Option<ObjectId>,
+    vertex_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    fragment_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    compute_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    vertex_bytes: BTreeMap<u32, usize>,
+    fragment_bytes: BTreeMap<u32, usize>,
+    compute_bytes: BTreeMap<u32, usize>,
+    viewport: Option<md::Viewport>,
+    scissor: Option<md::ScissorRect>,
+    blend_color: Option<[f32; 4]>,
+    cull_mode: Option<u32>,
+    winding: Option<u32>,
+    fill_mode: Option<u32>,
+}
+
+fn metal_state(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Result<(MetalState, &md::Command), Error> {
+    let commands: Vec<&md::Command> = capture
+        .frames
+        .get(&frame)
+        .map(|entry| entry.commands.iter().collect())
+        .unwrap_or_default();
+    if event == 0 || event as usize > commands.len() {
+        return Err(Error::MissingEvent {
+            path: capture.path.clone(),
+            event,
+        });
+    }
+    let mut state = MetalState {
+        render_targets: Vec::new(),
+        depth_target: None,
+        stencil_target: None,
+        render_pipeline: None,
+        compute_pipeline: None,
+        depth_stencil_state: None,
+        vertex_buffers: BTreeMap::new(),
+        fragment_buffers: BTreeMap::new(),
+        compute_buffers: BTreeMap::new(),
+        vertex_bytes: BTreeMap::new(),
+        fragment_bytes: BTreeMap::new(),
+        compute_bytes: BTreeMap::new(),
+        viewport: None,
+        scissor: None,
+        blend_color: None,
+        cull_mode: None,
+        winding: None,
+        fill_mode: None,
+    };
+    for command in commands.iter().take(event as usize) {
+        match command {
+            md::Command::BeginRenderPass(desc) => {
+                state.render_targets = desc
+                    .color_attachments
+                    .iter()
+                    .map(|attachment| attachment.as_ref().map(|attachment| attachment.texture))
+                    .collect();
+                state.depth_target = desc
+                    .depth_attachment
+                    .as_ref()
+                    .map(|attachment| attachment.texture);
+                state.stencil_target = desc
+                    .stencil_attachment
+                    .as_ref()
+                    .map(|attachment| attachment.texture);
+                state.render_pipeline = None;
+                state.vertex_buffers.clear();
+                state.fragment_buffers.clear();
+                state.vertex_bytes.clear();
+                state.fragment_bytes.clear();
+                state.viewport = None;
+                state.scissor = None;
+                state.blend_color = None;
+                state.cull_mode = None;
+                state.winding = None;
+                state.fill_mode = None;
+            }
+            md::Command::BeginCompute => {
+                state.compute_pipeline = None;
+                state.compute_buffers.clear();
+                state.compute_bytes.clear();
+            }
+            md::Command::BeginBlit => {}
+            md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
+            md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
+            md::Command::SetDepthStencilState(value) => state.depth_stencil_state = *value,
+            md::Command::SetVertexBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                state.vertex_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetFragmentBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                state.fragment_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetComputeBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                state.compute_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetVertexBytes { index, data } => {
+                state.vertex_bytes.insert(*index, data.len());
+            }
+            md::Command::SetFragmentBytes { index, data } => {
+                state.fragment_bytes.insert(*index, data.len());
+            }
+            md::Command::SetComputeBytes { index, data } => {
+                state.compute_bytes.insert(*index, data.len());
+            }
+            md::Command::SetViewport(viewport) => state.viewport = Some(*viewport),
+            md::Command::SetScissorRect(rect) => state.scissor = Some(*rect),
+            md::Command::SetBlendColor(color) => state.blend_color = Some(*color),
+            md::Command::SetCullMode(mode) => state.cull_mode = Some(*mode),
+            md::Command::SetFrontFacingWinding(winding) => state.winding = Some(*winding),
+            md::Command::SetTriangleFillMode(mode) => state.fill_mode = Some(*mode),
+            _ => {}
+        }
+    }
+    Ok((state, commands[event as usize - 1]))
+}
+
+pub(crate) fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+    let (state, command) = metal_state(capture, frame, event)?;
+    let mut report =
+        lampas_query::DrawReport::new(frame, event, crate::metal::command_description(command));
+    let compute = matches!(
+        command,
+        md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreads { .. }
+            | md::Command::DispatchThreadgroupsIndirect { .. }
+            | md::Command::ExecuteIndirect { .. }
+    ) && state.compute_pipeline.is_some()
+        && state.render_pipeline.is_none();
+    report.pipeline = if compute {
+        state.compute_pipeline
+    } else {
+        state.render_pipeline
+    };
+    if let Some(pipeline_id) = state.render_pipeline
+        && !compute
+        && let Some(pipeline) = capture.render_pipelines.get(&pipeline_id)
+    {
+        report.pipeline_kind = Some("pipeline-render".to_owned());
+        let vertex = function_label(capture, pipeline.vertex_function);
+        let fragment = pipeline
+            .fragment_function
+            .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+        let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
+            descriptor.attributes.iter().filter(|a| a.is_some()).count()
+        });
+        let layouts = pipeline
+            .vertex_descriptor
+            .as_ref()
+            .map_or(0, |descriptor| descriptor.layouts.len());
+        let blend_targets = pipeline
+            .color_attachments
+            .iter()
+            .flatten()
+            .filter(|attachment| attachment.blending_enabled)
+            .count();
+        report.pipeline_detail = Some(format!(
+            "vertex={vertex} fragment={fragment} samples={} topology={} colors={} blendTargets={blend_targets} attributes={attributes} layouts={layouts} alphaToCoverage={} raster={}",
+            pipeline.sample_count,
+            pipeline.input_primitive_topology,
+            pipeline.color_attachments.iter().flatten().count(),
+            pipeline.alpha_to_coverage_enabled,
+            pipeline.rasterization_enabled
+        ));
+    } else if compute
+        && let Some(pipeline) = state.compute_pipeline
+        && let Some(desc) = capture.compute_pipelines.get(&pipeline)
+    {
+        report.pipeline_kind = Some("pipeline-compute".to_owned());
+        report.pipeline_detail = Some(format!(
+            "function={}",
+            function_label(capture, desc.function)
+        ));
+    }
+    for target in state.render_targets.iter().flatten() {
+        report.render_targets.push(AttachmentReport {
+            label: target.raw().to_string(),
+            resource: Some(*target),
+        });
+    }
+    if let Some(depth) = state.depth_target.or(state.stencil_target) {
+        report.depth = Some(AttachmentReport {
+            label: depth.raw().to_string(),
+            resource: Some(depth),
+        });
+    }
+    report.topology = match command {
+        md::Command::DrawPrimitives(draw) => Some(draw.primitive_type),
+        md::Command::DrawIndexedPrimitives(draw) => Some(draw.primitive_type),
+        md::Command::DrawPrimitivesIndirect { primitive_type, .. }
+        | md::Command::DrawIndexedPrimitivesIndirect { primitive_type, .. } => {
+            Some(*primitive_type)
+        }
+        _ => state
+            .render_pipeline
+            .and_then(|id| capture.render_pipelines.get(&id))
+            .map(|pipeline| pipeline.input_primitive_topology),
+    };
+    report.viewports = usize::from(state.viewport.is_some());
+    report.scissors = usize::from(state.scissor.is_some());
+    report.blend_factor = state.blend_color;
+    report.index_buffer = match command {
+        md::Command::DrawIndexedPrimitives(draw) => draw.index_buffer.map(|resource| IndexStream {
+            resource,
+            offset: draw.index_buffer_offset,
+            format: draw.index_type,
+        }),
+        md::Command::DrawIndexedPrimitivesIndirect {
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            ..
+        } => index_buffer.map(|resource| IndexStream {
+            resource,
+            offset: *index_buffer_offset,
+            format: *index_type,
+        }),
+        _ => None,
+    };
+    let layout = state
+        .render_pipeline
+        .and_then(|id| capture.render_pipelines.get(&id))
+        .and_then(|pipeline| pipeline.vertex_descriptor.as_ref());
+    for (slot, (resource, offset)) in &state.vertex_buffers {
+        let Some(resource) = resource else {
+            continue;
+        };
+        let stride = layout
+            .and_then(|descriptor| descriptor.layouts.get(*slot as usize))
+            .map_or(0, |layout| layout.stride);
+        report.vertex_buffers.push(VertexStream {
+            binding: *slot,
+            resource: *resource,
+            offset: *offset,
+            size: None,
+            stride,
+        });
+    }
+    report.extra.push(format!(
+        "depth-stencil-state {}",
+        state
+            .depth_stencil_state
+            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+    ));
+    if let Some(cull) = state.cull_mode {
+        report.extra.push(format!("cull-mode {cull}"));
+    }
+    if let Some(winding) = state.winding {
+        report.extra.push(format!("front-facing-winding {winding}"));
+    }
+    if let Some(fill) = state.fill_mode {
+        report.extra.push(format!("triangle-fill-mode {fill}"));
+    }
+    if !state.vertex_bytes.is_empty() {
+        let bytes = state
+            .vertex_bytes
+            .iter()
+            .map(|(index, len)| format!("{index}:{len}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        report.extra.push(format!("vertex-bytes {bytes}"));
+    }
+    if !state.fragment_buffers.is_empty() {
+        let count = state
+            .fragment_buffers
+            .values()
+            .filter(|(resource, _)| resource.is_some())
+            .count();
+        report.extra.push(format!("fragment-buffers {count}"));
+    }
+    if !state.fragment_bytes.is_empty() {
+        let bytes = state
+            .fragment_bytes
+            .iter()
+            .map(|(index, len)| format!("{index}:{len}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        report.extra.push(format!("fragment-bytes {bytes}"));
+    }
+    let accesses = command_accesses(capture, frame, command);
+    let unique: BTreeSet<u32> = accesses
+        .iter()
+        .map(|access| access.resource.raw())
+        .collect();
+    report.resources = unique.into_iter().map(ObjectId::from_raw).collect();
+    Ok(crate::query_report::draw_text(&report))
+}
+
+pub(crate) fn history_text(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspectArg,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    let aspect: ImageAspect = aspect.into();
+    let resource = match id {
+        Some(id) => ObjectId::from_raw(id),
+        None => capture
+            .presented_image(frame)
+            .ok_or_else(|| Error::NoPresentedImage(capture.path.clone()))?,
+    };
+    if !capture.resources.contains_key(&resource) {
+        return Err(Error::MissingResource {
+            path: capture.path.clone(),
+            resource: resource.raw(),
+        });
+    }
+    let query = query_frame(capture, frame);
+    let request = HistoryRequest {
+        image: resource,
+        x,
+        y,
+        mip_level: mip,
+        array_layer: layer,
+        aspect,
+    };
+    let mut history = lampas_query::history(&query, request, None, None)
+        .map_err(|error| map_history_error(error, &capture.path, resource, aspect))?;
+    let selection = Selection {
+        mip_level: mip,
+        array_layer: layer,
+        sample: 0,
+        aspect: Some(crate::content::AspectChoice::Aspect(aspect)),
+        depth_slice: None,
+    };
+    history.initial = sample_pixel(
+        capture,
+        resource,
+        ContentStage::Start,
+        frame,
+        selection,
+        x,
+        y,
+    )?;
+    history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
+    let mut out = crate::query_report::history_text(&history, events_limit);
+    if validate {
+        let output = lampas_metal::replay(capture, frame, false, true, None)?;
+        if let Some(validation) = output.comparison.validation {
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "validation errors {}", validation.errors);
+            for message in &validation.messages {
+                let _ = writeln!(out, "validation {message}");
+            }
+            if validation.errors > 0 {
+                return Err(Error::MetalValidation {
+                    count: validation.errors,
+                    messages: validation.messages.join("\n"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn map_history_error(
+    error: QueryError,
+    path: &std::path::Path,
+    resource: ObjectId,
+    aspect: ImageAspect,
+) -> Error {
+    match error {
+        QueryError::MissingResource(_) => Error::MissingResource {
+            path: path.to_path_buf(),
+            resource: resource.raw(),
+        },
+        QueryError::NotImage(_) => metal_error(format!(
+            "Metal resource {} is a buffer and has no pixels",
+            resource.raw()
+        )),
+        QueryError::UnreadableFormat { image, format } => metal_error(format!(
+            "Metal texture {} uses format {format}, which pixel history cannot read",
+            image.raw()
+        )),
+        QueryError::MissingSubresource { image, mip, layer } => Error::MissingSubresource {
+            id: image.raw(),
+            mip,
+            layer,
+        },
+        QueryError::PixelOutside {
+            extent, mip, x, y, ..
+        } => metal_error(format!(
+            "pixel {x},{y} is outside {}x{} mip {mip}",
+            extent[0], extent[1]
+        )),
+        QueryError::MissingAspect { image, .. } => Error::MissingSubresourceAspect {
+            id: image.raw(),
+            mip: 0,
+            layer: 0,
+            aspect: aspect.name(),
+        },
+    }
+}
+
+pub(crate) fn sample_pixel(
+    capture: &Capture,
+    resource: ObjectId,
+    stage: ContentStage,
+    frame: u32,
+    selection: Selection,
+    x: u32,
+    y: u32,
+) -> Result<Option<[f32; 4]>, Error> {
+    let entry = capture.resource(resource)?;
+    let md::ResourceKind::Texture(texture) = &entry.resource.kind else {
+        return Err(metal_error(format!(
+            "Metal resource {} is not a texture and has no pixels",
+            resource.raw()
+        )));
+    };
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return Ok(None);
+    };
+    let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
+        metal_error(format!(
+            "Metal texture format {} has no pixel decoder",
+            texture.pixel_format
+        ))
+    })?;
+    let primary = layout::primary_aspect(format).ok_or_else(|| {
+        metal_error(format!(
+            "Metal texture format {format} has no readable aspect"
+        ))
+    })?;
+    let aspect = match selection.aspect {
+        Some(crate::content::AspectChoice::Aspect(aspect)) => aspect,
+        Some(crate::content::AspectChoice::Recombined) => {
+            return Err(metal_error(format!(
+                "Metal texture {resource} cannot recombine planes"
+            )));
+        }
+        None => primary,
+    };
+    if format.aspect_layout(aspect).is_none() {
+        return Err(Error::MissingSubresourceAspect {
+            id: resource.raw(),
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+            aspect: aspect.name(),
+        });
+    }
+    let slices = layout::texture_layout(texture).map_err(metal_error)?;
+    let slice = slices
+        .iter()
+        .find(|slice| {
+            slice.mip == selection.mip_level
+                && slice.layer == selection.array_layer
+                && slice.sample == selection.sample
+        })
+        .ok_or(Error::MissingSubresource {
+            id: resource.raw(),
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+        })?;
+    let start = slice.offset as usize;
+    let end = start + slice.len as usize;
+    let bytes = data
+        .get(start..end)
+        .ok_or(Error::IncompleteContent(resource.raw()))?;
+    let view = ImageView::new(
+        format,
+        aspect,
+        [slice.width, slice.height, slice.depth],
+        slice.row_bytes,
+        bytes,
+    )
+    .map_err(|error| metal_error(format!("Metal texture view failed: {error}")))?;
+    let value = view
+        .texel_rgba32f([x, y])
+        .map_err(|error| metal_error(format!("Metal pixel read failed: {error}")))?;
+    Ok(Some(value))
+}
+
+pub(crate) fn geometry_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+) -> Result<String, Error> {
+    let input = geometry_input(capture, frame, event)?;
+    let contents = geometry_contents(capture, frame, &input, event)?;
+    let selection = lampas_query::geometry::Selection {
+        instance,
+        sub: sub.unwrap_or(0),
+        first,
+        count,
+    };
+    let text = match sub {
+        Some(_) => crate::query_report::geometry_text(&input.decode(&contents, selection)?),
+        None if input.draws.len() == 1 => {
+            crate::query_report::geometry_text(&input.decode(&contents, selection)?)
+        }
+        None => {
+            let mut text = crate::query_report::geometry_draws_text(&input.draw_list());
+            if let Some(count) = count {
+                for sub in 0..input.draws.len() as u32 {
+                    let geometry = input.decode(
+                        &contents,
+                        lampas_query::geometry::Selection {
+                            instance,
+                            sub,
+                            first,
+                            count: Some(count),
+                        },
+                    )?;
+                    text.push_str(&crate::query_report::geometry_text(&geometry));
+                }
+            }
+            text
+        }
+    };
+    Ok(text)
+}
+
+fn geometry_contents(
+    capture: &Capture,
+    frame: u32,
+    input: &lampas_query::geometry::Input,
+    event: u32,
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let buffers = input.ranges();
+    let query = query_frame(capture, frame);
+    for buffer in &buffers {
+        if query.events.iter().any(|candidate| {
+            candidate.id < event
+                && candidate
+                    .accesses
+                    .iter()
+                    .any(|access| access.resource == *buffer && access.access.is_write())
+        }) {
+            return Err(metal_error(format!(
+                "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
+                buffer.raw()
+            )));
+        }
+    }
+    let mut contents = BTreeMap::new();
+    for buffer in buffers {
+        let data =
+            capture
+                .content(frame, buffer, ContentStage::Start)
+                .ok_or(Error::GeometryQuery(
+                    lampas_query::geometry::Error::MissingBufferContent { buffer },
+                ))?;
+        contents.insert(buffer, data.to_vec());
+    }
+    Ok(contents)
+}
+
+fn mtl_vertex_format(code: u32) -> Option<PixelFormat> {
+    match code {
+        1 => Some(PixelFormat::R8G8Uint),
+        2 => Some(PixelFormat::R8G8B8Uint),
+        3 => Some(PixelFormat::R8G8B8A8Uint),
+        4 => Some(PixelFormat::R8G8Sint),
+        5 => Some(PixelFormat::R8G8B8Sint),
+        6 => Some(PixelFormat::R8G8B8A8Sint),
+        7 => Some(PixelFormat::R8G8Unorm),
+        8 => Some(PixelFormat::R8G8B8Unorm),
+        9 => Some(PixelFormat::R8G8B8A8Unorm),
+        10 => Some(PixelFormat::R8G8Snorm),
+        11 => Some(PixelFormat::R8G8B8Snorm),
+        12 => Some(PixelFormat::R8G8B8A8Snorm),
+        13 => Some(PixelFormat::R16G16Uint),
+        14 => Some(PixelFormat::R16G16B16Uint),
+        15 => Some(PixelFormat::R16G16B16A16Uint),
+        16 => Some(PixelFormat::R16G16Sint),
+        17 => Some(PixelFormat::R16G16B16Sint),
+        18 => Some(PixelFormat::R16G16B16A16Sint),
+        19 => Some(PixelFormat::R16G16Unorm),
+        20 => Some(PixelFormat::R16G16B16Unorm),
+        21 => Some(PixelFormat::R16G16B16A16Unorm),
+        22 => Some(PixelFormat::R16G16Snorm),
+        23 => Some(PixelFormat::R16G16B16Snorm),
+        24 => Some(PixelFormat::R16G16B16A16Snorm),
+        25 => Some(PixelFormat::R16G16Sfloat),
+        26 => Some(PixelFormat::R16G16B16Sfloat),
+        27 => Some(PixelFormat::R16G16B16A16Sfloat),
+        28 => Some(PixelFormat::R32G32Sfloat),
+        29 => Some(PixelFormat::R32G32B32Sfloat),
+        30 => Some(PixelFormat::R32G32B32A32Sfloat),
+        31 => Some(PixelFormat::R32G32Sint),
+        32 => Some(PixelFormat::R32G32B32Sint),
+        33 => Some(PixelFormat::R32G32B32A32Sint),
+        34 => Some(PixelFormat::R32G32Uint),
+        35 => Some(PixelFormat::R32G32B32Uint),
+        36 => Some(PixelFormat::R32G32B32A32Uint),
+        37 => Some(PixelFormat::A2B10G10R10SnormPack32),
+        38 => Some(PixelFormat::A2B10G10R10UnormPack32),
+        39 => Some(PixelFormat::B8G8R8A8Unorm),
+        40 => Some(PixelFormat::R8Uint),
+        41 => Some(PixelFormat::R8Sint),
+        42 => Some(PixelFormat::R8Unorm),
+        43 => Some(PixelFormat::R8Snorm),
+        44 => Some(PixelFormat::R16Uint),
+        45 => Some(PixelFormat::R16Sint),
+        46 => Some(PixelFormat::R16Unorm),
+        47 => Some(PixelFormat::R16Snorm),
+        48 => Some(PixelFormat::R16Sfloat),
+        49 => Some(PixelFormat::R32Sfloat),
+        50 => Some(PixelFormat::R32Uint),
+        51 => Some(PixelFormat::R32Sint),
+        _ => None,
+    }
+}
+
+fn buffer_start(
+    capture: &Capture,
+    frame: u32,
+    buffer: ObjectId,
+    event: u32,
+) -> Result<&[u8], Error> {
+    let query = query_frame(capture, frame);
+    if query.events.iter().any(|candidate| {
+        candidate.id < event
+            && candidate
+                .accesses
+                .iter()
+                .any(|access| access.resource == buffer && access.access.is_write())
+    }) {
+        return Err(metal_error(format!(
+            "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
+            buffer.raw()
+        )));
+    }
+    capture
+        .content(frame, buffer, ContentStage::Start)
+        .ok_or(Error::GeometryQuery(
+            lampas_query::geometry::Error::MissingBufferContent { buffer },
+        ))
+}
+
+fn read_words(
+    data: &[u8],
+    offset: u64,
+    count: usize,
+    buffer: ObjectId,
+    event: u32,
+) -> Result<Vec<u32>, Error> {
+    let start = usize::try_from(offset)
+        .map_err(|_| metal_error(format!("Metal indirect draw {event} offset overflow")))?;
+    let end = start
+        .checked_add(count * 4)
+        .ok_or_else(|| metal_error(format!("Metal indirect draw {event} offset overflow")))?;
+    if end > data.len() {
+        return Err(metal_error(format!(
+            "Metal indirect draw {event} reads past the {}-byte buffer {}",
+            data.len(),
+            buffer.raw()
+        )));
+    }
+    Ok((0..count)
+        .map(|index| {
+            let at = start + index * 4;
+            u32::from_le_bytes(data[at..at + 4].try_into().expect("four bytes"))
+        })
+        .collect())
+}
+
+fn geometry_input(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Result<lampas_query::geometry::Input, Error> {
+    let (state, command) = metal_state(capture, frame, event)?;
+    let mut pipeline_id = state.render_pipeline;
+    let mut vertex_buffers = state.vertex_buffers.clone();
+    enum PendingDraw {
+        Direct(md::DrawArguments),
+        DirectIndexed(md::DrawIndexedArguments),
+        Indirect {
+            indirect_buffer: ObjectId,
+            offset: u64,
+        },
+        IndirectIndexed {
+            index_type: u32,
+            index_buffer: Option<ObjectId>,
+            index_buffer_offset: u64,
+            indirect_buffer: ObjectId,
+            offset: u64,
+        },
+        Execute {
+            buffer: ObjectId,
+            range: md::IndirectRange,
+        },
+    }
+    let pending = vec![match command {
+        md::Command::DrawPrimitives(draw) => PendingDraw::Direct(*draw),
+        md::Command::DrawIndexedPrimitives(draw) => PendingDraw::DirectIndexed(*draw),
+        md::Command::DrawPrimitivesIndirect {
+            indirect_buffer,
+            indirect_buffer_offset,
+            ..
+        } => PendingDraw::Indirect {
+            indirect_buffer: *indirect_buffer,
+            offset: *indirect_buffer_offset,
+        },
+        md::Command::DrawIndexedPrimitivesIndirect {
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            indirect_buffer,
+            indirect_buffer_offset,
+            ..
+        } => PendingDraw::IndirectIndexed {
+            index_type: *index_type,
+            index_buffer: *index_buffer,
+            index_buffer_offset: *index_buffer_offset,
+            indirect_buffer: *indirect_buffer,
+            offset: *indirect_buffer_offset,
+        },
+        md::Command::ExecuteIndirect { buffer, range } => PendingDraw::Execute {
+            buffer: *buffer,
+            range: *range,
+        },
+        _ => return Err(metal_error(format!("event {event} is not a draw"))),
+    }];
+    let mut indexed = false;
+    let mut indirect = false;
+    let mut draws = Vec::new();
+    let mut index_resource: Option<ObjectId> = None;
+    let mut index_offset = 0u64;
+    let mut index_format: Option<u32> = None;
+    let mut defer_index = |resource: Option<ObjectId>,
+                           offset: u64,
+                           format: u32,
+                           event: u32|
+     -> Result<(), Error> {
+        let resource = resource.ok_or(Error::GeometryQuery(
+            lampas_query::geometry::Error::MissingIndexBuffer { event },
+        ))?;
+        match (index_resource, index_format) {
+            (None, _) => {
+                index_resource = Some(resource);
+                index_offset = offset;
+                index_format = Some(format);
+                Ok(())
+            }
+            (Some(existing), Some(existing_format))
+                if existing == resource && existing_format == format =>
+            {
+                if index_offset != offset {
+                    return Err(metal_error(format!(
+                        "Metal indexed draws use different index buffer offsets in event {event}"
+                    )));
+                }
+                Ok(())
+            }
+            _ => Err(metal_error(format!(
+                "Metal indirect draws rebind index buffers within event {event}"
+            ))),
+        }
+    };
+    for item in pending {
+        match item {
+            PendingDraw::Direct(draw) => {
+                draws.push(DrawParameters::direct(
+                    draw.vertex_count,
+                    0,
+                    draw.instance_count,
+                    draw.vertex_start,
+                    0,
+                    0,
+                    draw.base_instance,
+                ));
+            }
+            PendingDraw::DirectIndexed(draw) => {
+                indexed = true;
+                defer_index(
+                    draw.index_buffer,
+                    draw.index_buffer_offset,
+                    draw.index_type,
+                    event,
+                )?;
+                draws.push(DrawParameters::direct(
+                    0,
+                    draw.index_count,
+                    draw.instance_count,
+                    0,
+                    0,
+                    draw.base_vertex,
+                    draw.base_instance,
+                ));
+            }
+            PendingDraw::Indirect {
+                indirect_buffer,
+                offset,
+                ..
+            } => {
+                let data = buffer_start(capture, frame, indirect_buffer, event)?;
+                let words = read_words(data, offset, 4, indirect_buffer, event)?;
+                indirect = true;
+                draws.push(DrawParameters::direct(
+                    words[0], 0, words[1], words[2], 0, 0, words[3],
+                ));
+            }
+            PendingDraw::IndirectIndexed {
+                index_type,
+                index_buffer,
+                index_buffer_offset,
+                indirect_buffer,
+                offset,
+                ..
+            } => {
+                let data = buffer_start(capture, frame, indirect_buffer, event)?;
+                indexed = true;
+                defer_index(index_buffer, index_buffer_offset, index_type, event)?;
+                let words = read_words(data, offset, 5, indirect_buffer, event)?;
+                indirect = true;
+                draws.push(DrawParameters::direct(
+                    0,
+                    words[0],
+                    words[1],
+                    0,
+                    words[2],
+                    words[3] as i32,
+                    words[4],
+                ));
+            }
+            PendingDraw::Execute { buffer, range } => {
+                indirect = true;
+                let slots = capture
+                    .frames
+                    .get(&frame)
+                    .and_then(|entry| entry.indirect_commands.get(&buffer))
+                    .ok_or_else(|| {
+                        metal_error(format!(
+                            "Metal indirect command buffer {} has no captured commands",
+                            buffer.raw()
+                        ))
+                    })?;
+                let (start, end) = match range {
+                    md::IndirectRange::Range { location, length } => {
+                        let start = location as usize;
+                        let end = start.saturating_add(length as usize);
+                        if end > slots.len() {
+                            return Err(metal_error(format!(
+                                "Metal indirect command range {start}+{length} exceeds {} captured commands",
+                                slots.len()
+                            )));
+                        }
+                        (start, end)
+                    }
+                    md::IndirectRange::Buffer {
+                        buffer: range_buffer,
+                        offset,
+                    } => {
+                        let data = buffer_start(capture, frame, range_buffer, event)?;
+                        let words = read_words(data, offset, 2, range_buffer, event)?;
+                        let start = words[0] as usize;
+                        let end = start.saturating_add(words[1] as usize);
+                        if end > slots.len() {
+                            return Err(metal_error(format!(
+                                "Metal indirect command range buffer selects {start}..{end}, beyond {} captured commands",
+                                slots.len()
+                            )));
+                        }
+                        (start, end)
+                    }
+                };
+                for slot in slots.iter().take(end).skip(start) {
+                    let mut local_pipeline = pipeline_id;
+                    let mut local_buffers = vertex_buffers.clone();
+                    for inner in slot {
+                        match inner {
+                            md::IndirectCommand::Render(
+                                md::IndirectRenderCommand::SetRenderPipelineState(value),
+                            ) => local_pipeline = *value,
+                            md::IndirectCommand::Render(
+                                md::IndirectRenderCommand::SetVertexBuffer {
+                                    index,
+                                    resource,
+                                    offset,
+                                },
+                            ) => {
+                                local_buffers.insert(*index, (*resource, *offset));
+                            }
+                            md::IndirectCommand::Render(
+                                md::IndirectRenderCommand::DrawPrimitives(draw),
+                            ) => {
+                                if pipeline_id.is_none() {
+                                    pipeline_id = local_pipeline;
+                                    vertex_buffers = local_buffers.clone();
+                                } else if local_pipeline != pipeline_id {
+                                    return Err(metal_error(
+                                        "Metal indirect draws switch render pipelines within one event"
+                                            .to_owned(),
+                                    ));
+                                }
+                                draws.push(DrawParameters::direct(
+                                    draw.vertex_count,
+                                    0,
+                                    draw.instance_count,
+                                    draw.vertex_start,
+                                    0,
+                                    0,
+                                    draw.base_instance,
+                                ));
+                            }
+                            md::IndirectCommand::Render(
+                                md::IndirectRenderCommand::DrawIndexedPrimitives(draw),
+                            ) => {
+                                if pipeline_id.is_none() {
+                                    pipeline_id = local_pipeline;
+                                    vertex_buffers = local_buffers.clone();
+                                } else if local_pipeline != pipeline_id {
+                                    return Err(metal_error(
+                                        "Metal indirect draws switch render pipelines within one event"
+                                            .to_owned(),
+                                    ));
+                                }
+                                indexed = true;
+                                defer_index(
+                                    draw.index_buffer,
+                                    draw.index_buffer_offset,
+                                    draw.index_type,
+                                    event,
+                                )?;
+                                draws.push(DrawParameters::direct(
+                                    0,
+                                    draw.index_count,
+                                    draw.instance_count,
+                                    0,
+                                    0,
+                                    draw.base_vertex,
+                                    draw.base_instance,
+                                ));
+                            }
+                            md::IndirectCommand::Render(_) => {}
+                            md::IndirectCommand::Compute(_) => {
+                                return Err(metal_error(
+                                    "Metal compute indirect commands are not draws".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pipeline_id =
+        pipeline_id.ok_or_else(|| metal_error(format!("event {event} has no render pipeline")))?;
+    let Some(pipeline) = capture.render_pipelines.get(&pipeline_id) else {
+        return Err(metal_error(format!(
+            "Metal render pipeline {} is missing",
+            pipeline_id.raw()
+        )));
+    };
+    let descriptor = pipeline.vertex_descriptor.as_ref().ok_or_else(|| {
+        metal_error(format!(
+            "Metal render pipeline {} has no vertex descriptor",
+            pipeline_id.raw()
+        ))
+    })?;
+    let mut attributes = Vec::new();
+    for (location, attribute) in descriptor.attributes.iter().enumerate() {
+        let Some(attribute) = attribute else {
+            continue;
+        };
+        let format = mtl_vertex_format(attribute.format).ok_or_else(|| {
+            metal_error(format!(
+                "vertex attribute {location} uses Metal format {}, which geometry cannot decode",
+                attribute.format
+            ))
+        })?;
+        attributes.push(lampas_query::geometry::Attribute {
+            location: location as u32,
+            binding: attribute.buffer_index,
+            offset: attribute.offset,
+            format,
+        });
+    }
+    let mut bindings = Vec::new();
+    for (slot, (resource, offset)) in &vertex_buffers {
+        let Some(resource) = resource else {
+            continue;
+        };
+        let layout = descriptor
+            .layouts
+            .get(*slot as usize)
+            .copied()
+            .unwrap_or(md::VertexBufferLayoutDesc::DEFAULT);
+        bindings.push(lampas_query::geometry::Binding {
+            binding: *slot,
+            buffer: *resource,
+            offset: *offset,
+            stride: layout.stride,
+            per_instance: layout.step_function == 2,
+            divisor: u32::try_from(layout.step_rate.max(1)).unwrap_or(u32::MAX),
+        });
+    }
+    let index = if indexed {
+        let resource = index_resource.ok_or(Error::GeometryQuery(
+            lampas_query::geometry::Error::MissingIndexBuffer { event },
+        ))?;
+        let format = match index_format {
+            Some(0) => lampas_query::geometry::IndexFormat::U16,
+            Some(1) => lampas_query::geometry::IndexFormat::U32,
+            Some(code) => {
+                return Err(Error::GeometryQuery(
+                    lampas_query::geometry::Error::UnsupportedIndexType { event, bytes: code },
+                ));
+            }
+            None => {
+                return Err(Error::GeometryQuery(
+                    lampas_query::geometry::Error::MissingIndexBuffer { event },
+                ));
+            }
+        };
+        Some(lampas_query::geometry::IndexBinding {
+            buffer: resource,
+            offset: index_offset,
+            format,
+        })
+    } else {
+        None
+    };
+    Ok(lampas_query::geometry::Input {
+        event,
+        label: crate::metal::command_description(command),
+        indexed,
+        indirect,
+        draws,
+        attributes,
+        bindings,
+        index,
+        restart: None,
+    })
+}
+
+pub(crate) fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
+    let mut pipelines = Vec::new();
+    for (id, pipeline) in &capture.render_pipelines {
+        let vertex = function_label(capture, pipeline.vertex_function);
+        let fragment = pipeline
+            .fragment_function
+            .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+        let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
+            descriptor.attributes.iter().filter(|a| a.is_some()).count()
+        });
+        let layouts = pipeline
+            .vertex_descriptor
+            .as_ref()
+            .map_or(0, |descriptor| descriptor.layouts.len());
+        let blend_targets = pipeline
+            .color_attachments
+            .iter()
+            .flatten()
+            .filter(|attachment| attachment.blending_enabled)
+            .count();
+        let color_targets = pipeline.color_attachments.iter().flatten().count();
+        let mut fields = vec![
+            ("vertex".to_owned(), vertex),
+            ("fragment".to_owned(), fragment),
+            ("samples".to_owned(), pipeline.sample_count.to_string()),
+            (
+                "topology".to_owned(),
+                pipeline.input_primitive_topology.to_string(),
+            ),
+            ("colors".to_owned(), color_targets.to_string()),
+            ("blendTargets".to_owned(), blend_targets.to_string()),
+            ("attributes".to_owned(), attributes.to_string()),
+            ("layouts".to_owned(), layouts.to_string()),
+            (
+                "alphaToCoverage".to_owned(),
+                pipeline.alpha_to_coverage_enabled.to_string(),
+            ),
+            (
+                "raster".to_owned(),
+                pipeline.rasterization_enabled.to_string(),
+            ),
+        ];
+        if let Some(format) = pipeline.depth_attachment_format {
+            fields.push(("depthFormat".to_owned(), format.to_string()));
+        }
+        if let Some(format) = pipeline.stencil_attachment_format {
+            fields.push(("stencilFormat".to_owned(), format.to_string()));
+        }
+        pipelines.push(PipelineInfo {
+            id: *id,
+            kind: "render".to_owned(),
+            fields,
+        });
+    }
+    for (id, pipeline) in &capture.compute_pipelines {
+        pipelines.push(PipelineInfo {
+            id: *id,
+            kind: "compute".to_owned(),
+            fields: vec![(
+                "function".to_owned(),
+                function_label(capture, pipeline.function),
+            )],
+        });
+    }
+    pipelines
+}
+
+pub(crate) fn pipelines_text(capture: &Capture) -> String {
+    crate::query_report::pipelines_text(&pipelines(capture))
+}
+
+pub(crate) fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if !entry.commands.is_empty() {
+        rows.push(SubmissionInfo {
+            sequence: 1,
+            kind: "execute".to_owned(),
+            queue: "0".to_owned(),
+            detail: format!("commands {}", entry.commands.len()),
+        });
+    }
+    if let Some(texture) = entry.present {
+        rows.push(SubmissionInfo {
+            sequence: rows.len() as u64 + 1,
+            kind: "present".to_owned(),
+            queue: "-".to_owned(),
+            detail: format!("texture {}", texture.raw()),
+        });
+    }
+    rows
+}
+
+pub(crate) fn submissions_text(capture: &Capture, frame: u32) -> String {
+    crate::query_report::submissions_text(&submissions(capture, frame))
+}
+
+pub(crate) fn timing_text() -> String {
+    crate::query_report::timing_text(None)
+}

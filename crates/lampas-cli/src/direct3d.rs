@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use lampas_core::{GraphicsApi, ObjectId};
@@ -340,7 +339,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(submissions_text(&data, index)))
+            Ok(Some(crate::direct3d_report::submissions_text(&data, index)))
         }
         Command::Timing { capture, frame } => {
             if !is_direct3d(capture)? {
@@ -348,14 +347,14 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(timing_text(&data, index)))
+            Ok(Some(crate::direct3d_report::timing_text(&data, index)))
         }
         Command::Pipelines { capture } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            Ok(Some(pipelines_text(&data)))
+            Ok(Some(crate::direct3d_report::pipelines_text(&data)))
         }
         Command::Draw {
             capture,
@@ -409,7 +408,25 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             Ok(Some(text))
         }
-        Command::Geometry { capture, .. } => unsupported_if_direct3d(capture, "geometry"),
+        Command::Geometry {
+            capture,
+            event,
+            instance,
+            sub,
+            first,
+            count,
+            frame,
+            ..
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d_report::geometry_text(
+                &data, index, *event, *instance, *sub, *first, *count,
+            )?))
+        }
         Command::ShaderTrace { capture, .. } => unsupported_if_direct3d(capture, "shader-trace"),
         Command::History {
             capture,
@@ -1794,327 +1811,6 @@ fn calls_text(capture: &Capture, frame: u32) -> String {
     out
 }
 
-fn submissions_text(capture: &Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("seq kind queue detail\n");
-    let mut rows = 0usize;
-    if let Some(entry) = capture.frames.get(&frame) {
-        for (index, submission) in entry.submissions.iter().enumerate() {
-            let sequence = index + 1;
-            match submission {
-                md::Submission::Execute { queue, commands } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} execute {} commands {}",
-                        queue.raw(),
-                        commands.len()
-                    );
-                }
-                md::Submission::Signal {
-                    queue,
-                    fence,
-                    value,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} signal {} fence {} value {value}",
-                        queue.raw(),
-                        fence.raw()
-                    );
-                }
-                md::Submission::Wait {
-                    queue,
-                    fence,
-                    value,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} wait {} fence {} value {value}",
-                        queue.raw(),
-                        fence.raw()
-                    );
-                }
-                md::Submission::Marker { queue, marker } => {
-                    let kind = match marker.kind {
-                        md::MarkerKind::Set => "marker",
-                        md::MarkerKind::Begin => "marker-begin",
-                        md::MarkerKind::End => "marker-end",
-                    };
-                    let _ = writeln!(
-                        out,
-                        "{sequence} {kind} {} metadata {} bytes {}",
-                        queue.raw(),
-                        marker.metadata,
-                        marker.data.len()
-                    );
-                }
-                md::Submission::UpdateTileMappings { queue, update } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} update-tile-mappings {} resource {} regions {} ranges {}",
-                        queue.raw(),
-                        update.resource.raw(),
-                        update.regions.len(),
-                        update.ranges.len()
-                    );
-                }
-                md::Submission::CopyTileMappings { queue, copy } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} copy-tile-mappings {} {} -> {} tiles {}",
-                        queue.raw(),
-                        copy.source.raw(),
-                        copy.destination.raw(),
-                        copy.region_size.num_tiles
-                    );
-                }
-                md::Submission::HostWrite {
-                    resource,
-                    offset,
-                    data,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} host-write host {}@{offset} bytes {}",
-                        resource.raw(),
-                        data.len()
-                    );
-                }
-            }
-            rows += 1;
-        }
-        if let Some(present) = entry.present {
-            let _ = writeln!(
-                out,
-                "{} present - swapchain {} image {} image-index {} sync {} flags {:#x}",
-                entry.submissions.len() + 1,
-                present.swapchain.raw(),
-                present.image.raw(),
-                present.image_index,
-                present.sync_interval,
-                present.flags
-            );
-            rows += 1;
-        }
-    }
-    if rows == 0 {
-        out.push_str("submissions 0\n");
-    }
-    out
-}
-
-fn pipelines_text(capture: &Capture) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("id kind stages detail\n");
-    let mut rows = 0usize;
-    for (id, pipeline) in &capture.pipelines {
-        match pipeline {
-            md::PipelineDesc::Graphics(graphics) => {
-                let root = graphics
-                    .root_signature
-                    .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
-                let mut channels = 0usize;
-                for target in &graphics.blend_state.render_targets {
-                    if target.blend_enable {
-                        channels += 1;
-                    }
-                }
-                let _ = writeln!(
-                    out,
-                    "{} graphics vs={} ps={} ds={} hs={} gs={} root={root} topology={} fill={} cull={} depth={}/{}/{} blendTargets={channels} samples={}x{} rtvs={} dsv=0x{:x} inputs={} so={}/{} flags={:#x} nodeMask={}",
-                    id.raw(),
-                    graphics.vs.len(),
-                    graphics.ps.len(),
-                    graphics.ds.len(),
-                    graphics.hs.len(),
-                    graphics.gs.len(),
-                    graphics.primitive_topology_type,
-                    graphics.rasterizer_state.fill_mode,
-                    graphics.rasterizer_state.cull_mode,
-                    u8::from(graphics.depth_stencil_state.depth_enable),
-                    graphics.depth_stencil_state.depth_write_mask,
-                    graphics.depth_stencil_state.depth_func,
-                    graphics.sample_count,
-                    graphics.sample_quality,
-                    graphics.num_render_targets,
-                    graphics.dsv_format,
-                    graphics.input_layout.len(),
-                    graphics.stream_output.entries.len(),
-                    graphics.stream_output.buffer_strides.len(),
-                    graphics.flags,
-                    graphics.node_mask
-                );
-            }
-            md::PipelineDesc::Compute(compute) => {
-                let root = compute
-                    .root_signature
-                    .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
-                let _ = writeln!(
-                    out,
-                    "{} compute cs={} root={root} flags={:#x} nodeMask={}",
-                    id.raw(),
-                    compute.cs.len(),
-                    compute.flags,
-                    compute.node_mask
-                );
-            }
-            md::PipelineDesc::Stream(stream) => {
-                let mut stages = Vec::new();
-                let mut root = "none".to_owned();
-                let mut flags = 0u32;
-                let mut node_mask = 0u32;
-                for subobject in &stream.subobjects {
-                    match subobject {
-                        md::PipelineSubobject::RootSignature { root_signature } => {
-                            root = root_signature
-                                .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
-                        }
-                        md::PipelineSubobject::VertexShader(bytes) => {
-                            stages.push(format!("vs={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::PixelShader(bytes) => {
-                            stages.push(format!("ps={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::DomainShader(bytes) => {
-                            stages.push(format!("ds={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::HullShader(bytes) => {
-                            stages.push(format!("hs={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::GeometryShader(bytes) => {
-                            stages.push(format!("gs={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::ComputeShader(bytes) => {
-                            stages.push(format!("cs={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::AmplificationShader(bytes) => {
-                            stages.push(format!("as={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::MeshShader(bytes) => {
-                            stages.push(format!("ms={}", bytes.len()));
-                        }
-                        md::PipelineSubobject::Flags(value) => flags = *value,
-                        md::PipelineSubobject::NodeMask(value) => node_mask = *value,
-                        _ => {}
-                    }
-                }
-                let _ = writeln!(
-                    out,
-                    "{} stream {} root={root} flags={flags:#x} nodeMask={node_mask}",
-                    id.raw(),
-                    stages.join(" ")
-                );
-            }
-        }
-        rows += 1;
-    }
-    if rows == 0 {
-        out.push_str("pipelines 0\n");
-    }
-    out
-}
-
-fn timing_text(capture: &Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let Some(entry) = capture.frames.get(&frame) else {
-        return "timing 0\n".to_owned();
-    };
-    let mut query_queues: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
-    let mut events = Vec::new();
-    let mut event = 0usize;
-    for submission in &entry.submissions {
-        let md::Submission::Execute { queue, commands } = submission else {
-            continue;
-        };
-        for command in commands {
-            event += 1;
-            match command {
-                md::Command::BeginQuery {
-                    heap,
-                    query_type,
-                    index,
-                }
-                | md::Command::EndQuery {
-                    heap,
-                    query_type,
-                    index,
-                } => {
-                    query_queues.insert(*heap, *queue);
-                    if *query_type == 2 {
-                        events.push((event, *heap, *query_type, *index));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if entry.query_results.is_empty() {
-        return "timing 0\n".to_owned();
-    }
-    let fallback_frequency = capture
-        .queues
-        .values()
-        .map(|queue| queue.timestamp_frequency)
-        .find(|frequency| *frequency != 0)
-        .unwrap_or(1);
-    let mut out = String::new();
-    let mut timestamps = Vec::new();
-    for (event, heap, _, index) in &events {
-        let Some(result) = entry.query_results.get(heap) else {
-            continue;
-        };
-        let counters = result.counters.max(1) as usize;
-        let Some(ticks) = result.values.get(*index as usize * counters).copied() else {
-            continue;
-        };
-        let frequency = query_queues
-            .get(heap)
-            .and_then(|queue| capture.queues.get(queue))
-            .map(|queue| queue.timestamp_frequency)
-            .filter(|frequency| *frequency != 0)
-            .unwrap_or(fallback_frequency);
-        let ns = if frequency == 0 {
-            0.0
-        } else {
-            ticks as f64 * 1_000_000_000.0 / frequency as f64
-        };
-        timestamps.push((*event, *heap, *index, ticks, frequency, ns));
-    }
-    let frequency = timestamps
-        .first()
-        .map_or(fallback_frequency, |entry| entry.4);
-    let _ = writeln!(out, "timestamp-frequency {frequency}");
-    if !timestamps.is_empty() {
-        let _ = writeln!(out, "event heap query ticks ns");
-        for (event, heap, index, ticks, _, ns) in &timestamps {
-            let _ = writeln!(
-                out,
-                "{event} {} {index} {ticks} {}",
-                heap.raw(),
-                crate::format::decimal(*ns, 3)
-            );
-        }
-    }
-    let _ = writeln!(out, "timestamps {}", timestamps.len());
-    let _ = writeln!(out, "queries {}", entry.query_results.len());
-    for (heap, result) in &entry.query_results {
-        let _ = writeln!(
-            out,
-            "query {} type {} counters {} values {}",
-            heap.raw(),
-            result.query_type,
-            result.counters,
-            result
-                .values
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-    }
-    out
-}
-
 fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
     let Some(kind) = kind else {
         return true;
@@ -2150,26 +1846,34 @@ fn resources_text(
     used_by: Option<u32>,
 ) -> String {
     use std::fmt::Write as _;
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands().collect())
-        .unwrap_or_default();
-    let selected = used_by.and_then(|event| {
-        (event as usize > 0)
-            .then(|| commands.get(event as usize - 1).copied())
-            .flatten()
-    });
-    let selected_resources: Vec<ObjectId> = selected
-        .map(|command| command_resources(capture, frame, command))
-        .unwrap_or_default();
+    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
+        used_by.and_then(|event| {
+            if event == 0 {
+                return None;
+            }
+            let query = crate::direct3d_report::query_frame(capture, frame);
+            query
+                .events
+                .iter()
+                .find(|candidate| candidate.id == event)
+                .map(|event| {
+                    event
+                        .accesses
+                        .iter()
+                        .map(|access| access.resource)
+                        .collect()
+                })
+        });
     let mut out = String::new();
     let mut count = 0usize;
     for resource in capture.resources.values() {
         if !kind_matches(kind, &resource.resource) {
             continue;
         }
-        if selected.is_some() && !selected_resources.contains(&resource.id) {
+        if selected_resources
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(&resource.id))
+        {
             continue;
         }
         match &resource.resource.kind {

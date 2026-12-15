@@ -13,10 +13,13 @@ pub mod content;
 mod diff;
 mod direct3d;
 mod direct3d11;
+mod direct3d11_report;
 mod direct3d_content;
 mod direct3d_report;
 pub mod format;
 mod metal;
+mod metal_report;
+mod query_report;
 pub mod report;
 pub mod session;
 pub mod shader;
@@ -28,6 +31,8 @@ pub enum Error {
     Frame(#[from] lampas_frame::Error),
     #[error("{0}")]
     Geometry(#[from] lampas_frame::geometry::Error),
+    #[error("{0}")]
+    GeometryQuery(#[from] lampas_query::geometry::Error),
     #[error("{0}")]
     MeshGeometry(#[from] lampas_frame::meshgeom::Error),
     #[error("{0}")]

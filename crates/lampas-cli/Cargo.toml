@@ -20,6 +20,7 @@ lampas-direct3d = { workspace = true }
 lampas-diff = { workspace = true }
 lampas-metal = { workspace = true }
 lampas-minimize = { workspace = true }
+lampas-query = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 flate2 = { workspace = true }

@@ -615,6 +615,7 @@ dependencies = [
  "lampas-metal",
  "lampas-minimize",
  "lampas-model",
+ "lampas-query",
  "lampas-replay",
  "lampas-shader",
  "semver",
@@ -733,6 +734,15 @@ dependencies = [
  "ash",
  "lampas-image",
  "naga",
+]
+
+[[package]]
+name = "lampas-query"
+version = "0.1.0"
+dependencies = [
+ "lampas-core",
+ "lampas-image",
+ "thiserror",
 ]
 
 [[package]]
