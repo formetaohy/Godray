@@ -9,9 +9,9 @@ use lampas_model::vulkan::{
     RenderPassSubpass, SubresourceRange, Viewport, pipeline_state,
 };
 
-const GRAPHICS_BIND_POINT: u32 = 0;
-const COMPUTE_BIND_POINT: u32 = 1;
-const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
+pub(crate) const GRAPHICS_BIND_POINT: u32 = 0;
+pub(crate) const COMPUTE_BIND_POINT: u32 = 1;
+pub(crate) const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
 
 pub const fn bind_point_name(bind_point: u32) -> &'static str {
     match bind_point {
@@ -372,6 +372,8 @@ pub struct DrawState {
     pub push_constants: Vec<PushConstantRange>,
     pub dynamic: Vec<DynamicState>,
     pub shading_rate_image: Option<ShadingRateImageState>,
+    pub(crate) heap: crate::heap::HeapState,
+    pub(crate) shader_groups: BTreeMap<u32, u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1138,7 +1140,7 @@ fn validate_event_bindings(capture: &Capture, events: &[Event]) -> Result<(), cr
     Ok(())
 }
 
-fn buffer_span(
+pub(crate) fn buffer_span(
     capture: &Capture,
     buffer: ObjectId,
     offset: u64,
@@ -1308,7 +1310,11 @@ fn copy_buffer_region_span(
     buffer_span(capture, buffer, region.buffer_offset, Some(end))
 }
 
-fn image_span(capture: &Capture, image: ObjectId, range: Option<SubresourceRange>) -> ResourceSpan {
+pub(crate) fn image_span(
+    capture: &Capture,
+    image: ObjectId,
+    range: Option<SubresourceRange>,
+) -> ResourceSpan {
     let Some(range) = range else {
         return ResourceSpan::Whole;
     };
@@ -1928,6 +1934,7 @@ struct Walker<'a> {
     warnings: Vec<String>,
     warning_seen: std::collections::HashSet<String>,
     bda: crate::bda::BdaModel,
+    heap: crate::heap::HeapModel,
 }
 
 impl<'a> Walker<'a> {
@@ -1972,6 +1979,7 @@ impl<'a> Walker<'a> {
             warnings: Vec::new(),
             warning_seen: std::collections::HashSet::new(),
             bda: crate::bda::BdaModel::build(capture),
+            heap: crate::heap::HeapModel::new(capture),
         }
     }
 
@@ -2764,6 +2772,7 @@ impl<'a> Walker<'a> {
                     RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
                     _ => {}
                 }
+                self.state.shader_groups.insert(*bind_point, *group);
                 self.push_leaf_with(
                     EventKind::Bind,
                     format!("BindPipelineShaderGroup(#{pipeline}, {group})"),
@@ -2776,10 +2785,17 @@ impl<'a> Walker<'a> {
             } => match *bind_point {
                 GRAPHICS_BIND_POINT => {
                     self.state.pipeline = Some(*pipeline);
+                    self.state.shader_groups.remove(bind_point);
                     self.seed_viewport_state(*pipeline);
                 }
-                COMPUTE_BIND_POINT => self.state.compute_pipeline = Some(*pipeline),
-                RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
+                COMPUTE_BIND_POINT => {
+                    self.state.compute_pipeline = Some(*pipeline);
+                    self.state.shader_groups.remove(bind_point);
+                }
+                RAY_TRACING_BIND_POINT => {
+                    self.state.ray_tracing_pipeline = Some(*pipeline);
+                    self.state.shader_groups.remove(bind_point);
+                }
                 _ => self.warning(format!(
                     "BindPipeline used {} bind point {}, which the frame model does not hold",
                     *bind_point,
@@ -2801,6 +2817,7 @@ impl<'a> Walker<'a> {
                     ));
                     return Ok(());
                 }
+                self.state.heap.invalidate_heaps();
                 let mut counts: Vec<u32> = Vec::with_capacity(sets.len());
                 for set in sets {
                     match self.capture.dynamic_count(*set) {
@@ -2864,6 +2881,7 @@ impl<'a> Walker<'a> {
                     ));
                     return Ok(());
                 }
+                self.state.heap.invalidate_heaps();
                 for set in sets.iter() {
                     self.state.install_slot(
                         *bind_point,
@@ -2893,6 +2911,7 @@ impl<'a> Walker<'a> {
                     ));
                     return Ok(());
                 }
+                self.state.heap.invalidate_heaps();
                 self.state.install_slot(
                     *bind_point,
                     DescriptorSlotState {
@@ -2917,6 +2936,8 @@ impl<'a> Walker<'a> {
                     ));
                     return Ok(());
                 }
+                self.state.heap.invalidate_heaps();
+                self.state.heap.invalidate_push_data();
                 let slot = *set;
                 let target = self
                     .state
@@ -3029,6 +3050,7 @@ impl<'a> Walker<'a> {
                 data,
                 ..
             } => {
+                self.state.heap.invalidate_push_data();
                 push_constant_ranges(&mut self.state.push_constants, *stages, *offset, data);
             }
             Command::SetViewport {
@@ -3478,7 +3500,9 @@ impl<'a> Walker<'a> {
                 height,
                 depth,
             } => {
-                let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT)?;
+                let regions = [*raygen, *miss, *hit, *callable];
+                let mut edges =
+                    self.dispatch_edges_with_sbt(RAY_TRACING_BIND_POINT, Some(&regions))?;
                 for region in [raygen, miss, hit, callable] {
                     if !region.buffer.is_none() {
                         edges.push(
@@ -3509,7 +3533,9 @@ impl<'a> Walker<'a> {
                 callable,
                 dispatch,
             } => {
-                let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT)?;
+                let regions = [*raygen, *miss, *hit, *callable];
+                let mut edges =
+                    self.dispatch_edges_with_sbt(RAY_TRACING_BIND_POINT, Some(&regions))?;
                 for region in [raygen, miss, hit, callable] {
                     if !region.buffer.is_none() {
                         edges.push(
@@ -3546,7 +3572,14 @@ impl<'a> Walker<'a> {
                 self.events[index].edges = merge_edges(edges);
             }
             Command::TraceRaysIndirect2 { dispatch } => {
-                let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT)?;
+                let declaration = self
+                    .command_key
+                    .and_then(|key| self.capture.indirect2_layouts.get(&key));
+                let declared_regions = declaration.map(|declaration| declaration.regions());
+                let mut edges = self.dispatch_edges_with_sbt(
+                    RAY_TRACING_BIND_POINT,
+                    declared_regions.as_ref().map(|regions| regions.as_slice()),
+                )?;
                 if !dispatch.buffer.is_none() {
                     edges.push(
                         ResourceEdge::read_span(
@@ -3556,9 +3589,6 @@ impl<'a> Walker<'a> {
                         .detailed(crate::access::INDIRECT_READ),
                     );
                 }
-                let declaration = self
-                    .command_key
-                    .and_then(|key| self.capture.indirect2_layouts.get(&key));
                 let mut label = format!(
                     "TraceRaysIndirect2(#{}, +{})",
                     dispatch.buffer, dispatch.offset
@@ -4524,9 +4554,57 @@ impl<'a> Walker<'a> {
             }
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
             Command::BindDescriptorBuffers { .. } => {}
-            Command::BindResourceHeap { .. }
-            | Command::BindSamplerHeap { .. }
-            | Command::PushData { .. } => {}
+            Command::BindResourceHeap {
+                buffer,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => {
+                self.state
+                    .heap
+                    .bind_resource_heap(crate::heap::HeapBinding {
+                        buffer: *buffer,
+                        offset: *offset,
+                        size: *size,
+                        reserved_offset: *reserved_offset,
+                        reserved_size: *reserved_size,
+                    });
+                self.state.descriptor_sets.clear();
+                self.state.compute_descriptor_sets.clear();
+                self.state.ray_tracing_descriptor_sets.clear();
+            }
+            Command::BindSamplerHeap {
+                buffer,
+                offset,
+                size,
+                reserved_offset,
+                reserved_size,
+            } => {
+                self.state.heap.bind_sampler_heap(crate::heap::HeapBinding {
+                    buffer: *buffer,
+                    offset: *offset,
+                    size: *size,
+                    reserved_offset: *reserved_offset,
+                    reserved_size: *reserved_size,
+                });
+                self.state.descriptor_sets.clear();
+                self.state.compute_descriptor_sets.clear();
+                self.state.ray_tracing_descriptor_sets.clear();
+            }
+            Command::PushData { offset, data } => {
+                self.state.push_constants.clear();
+                for slots in [
+                    &mut self.state.descriptor_sets,
+                    &mut self.state.compute_descriptor_sets,
+                    &mut self.state.ray_tracing_descriptor_sets,
+                ] {
+                    for slot in slots.iter_mut() {
+                        slot.pushed.clear();
+                    }
+                }
+                self.state.heap.push_data(*offset, data);
+            }
             Command::BindShaders { stages, shaders } => {
                 for (stage, shader) in stages.iter().zip(shaders.iter()) {
                     if shader.is_none() {
@@ -5099,11 +5177,28 @@ impl<'a> Walker<'a> {
     }
 
     fn dispatch_edges(&self, bind_point: u32) -> Result<Vec<ResourceEdge>, crate::Error> {
+        self.dispatch_edges_with_sbt(bind_point, None)
+    }
+
+    fn dispatch_edges_with_sbt(
+        &self,
+        bind_point: u32,
+        sbt_regions: Option<&[lampas_model::vulkan::SbtRegion]>,
+    ) -> Result<Vec<ResourceEdge>, crate::Error> {
         let mut edges = Vec::new();
         for slot in self.state.slots_at(bind_point) {
             self.slot_edges(slot, bind_point, &mut edges)?;
         }
         self.bda_edges(bind_point, &mut edges);
+        self.heap.add_edges(
+            self.capture,
+            &self.state,
+            bind_point,
+            self.capture_frame,
+            self.submission,
+            sbt_regions,
+            &mut edges,
+        )?;
         Ok(edges)
     }
 
@@ -5783,6 +5878,15 @@ impl<'a> Walker<'a> {
             self.slot_edges(slot, GRAPHICS_BIND_POINT, &mut edges)?;
         }
         self.bda_edges(GRAPHICS_BIND_POINT, &mut edges);
+        self.heap.add_edges(
+            self.capture,
+            &self.state,
+            GRAPHICS_BIND_POINT,
+            self.capture_frame,
+            self.submission,
+            None,
+            &mut edges,
+        )?;
         Ok(edges)
     }
 

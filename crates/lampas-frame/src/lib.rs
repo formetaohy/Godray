@@ -5,6 +5,7 @@ pub mod digest;
 pub mod frame;
 pub mod frontier;
 pub mod geometry;
+pub mod heap;
 pub mod history;
 pub mod meshgeom;
 pub mod order;

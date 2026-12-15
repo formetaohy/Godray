@@ -251,6 +251,8 @@ impl Patcher {
                     scan,
                     &mut memory,
                     &addresses,
+                    &handle_tables,
+                    &references,
                     &mut positions,
                 )?;
                 ordinal += 1;
@@ -522,27 +524,35 @@ impl Patcher {
                     u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
                 match captured {
                     0 => None,
-                    _ => match self
-                        .addresses
-                        .device_of(buffer)
-                        .and_then(|device| self.addresses.locate(captured, device))
-                    {
-                        Some((target, offset)) => Some(
-                            self.addresses
-                                .replay_address(target)?
-                                .saturating_add(offset)
-                                .to_le_bytes()
-                                .to_vec(),
-                        ),
-                        None if self.addresses.is_replay_address(captured) => None,
-                        None => {
-                            return Err(Error::UnsupportedCapture(format!(
-                                "buffer #{} holds a device address {captured:#x} at memory offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
-                                buffer.raw(),
-                                position.offset
-                            )));
+                    _ => {
+                        if let Some(replacement) = self.references.get(&captured) {
+                            Some(replacement.to_le_bytes().to_vec())
+                        } else if self.references.values().any(|value| *value == captured) {
+                            None
+                        } else {
+                            match self
+                                .addresses
+                                .device_of(buffer)
+                                .and_then(|device| self.addresses.locate(captured, device))
+                            {
+                                Some((target, offset)) => Some(
+                                    self.addresses
+                                        .replay_address(target)?
+                                        .saturating_add(offset)
+                                        .to_le_bytes()
+                                        .to_vec(),
+                                ),
+                                None if self.addresses.is_replay_address(captured) => None,
+                                None => {
+                                    return Err(Error::UnsupportedCapture(format!(
+                                        "buffer #{} holds a device address {captured:#x} at memory offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
+                                        buffer.raw(),
+                                        position.offset
+                                    )));
+                                }
+                            }
                         }
-                    },
+                    }
                 }
             }
         };
@@ -562,7 +572,9 @@ impl Patcher {
     }
 
     pub fn relocate_addresses(&self, data: &mut [u8], device: usize) -> Result<(), Error> {
-        if self.addresses.captured.is_empty() || data.len() < DEVICE_ADDRESS_BYTES as usize {
+        if (self.addresses.captured.is_empty() && self.references.is_empty())
+            || data.len() < DEVICE_ADDRESS_BYTES as usize
+        {
             return Ok(());
         }
         for index in 0..=data.len() - DEVICE_ADDRESS_BYTES as usize {
@@ -572,6 +584,11 @@ impl Patcher {
                     .expect("eight bytes"),
             );
             if captured == 0 {
+                continue;
+            }
+            if let Some(replacement) = self.references.get(&captured) {
+                data[index..index + DEVICE_ADDRESS_BYTES as usize]
+                    .copy_from_slice(&replacement.to_le_bytes());
                 continue;
             }
             let Some((target, offset)) = self.addresses.locate(captured, device) else {
@@ -739,11 +756,21 @@ fn declare_positions(
     scan: &FrameScan,
     memory: &mut VirtualMemory,
     addresses: &AddressSpace,
+    handle_tables: &BTreeMap<usize, HandleTable>,
+    references: &BTreeMap<u64, u64>,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
     if let Some(regions) = command.sbt_regions() {
         for region in regions {
-            table_positions(capture, region, positions)?;
+            table_positions(
+                capture,
+                region,
+                memory,
+                addresses,
+                handle_tables,
+                references,
+                positions,
+            )?;
         }
         return Ok(());
     }
@@ -781,7 +808,15 @@ fn declare_positions(
                         offset,
                         kind: PatchKind::Address,
                     });
-                table_positions(capture, region, positions)?;
+                table_positions(
+                    capture,
+                    region,
+                    memory,
+                    addresses,
+                    handle_tables,
+                    references,
+                    positions,
+                )?;
             }
         }
         Command::ExecuteGeneratedCommands { info } => {
@@ -1045,15 +1080,83 @@ fn serialized_positions(data: &[u8], base: u64, kind: u32) -> Result<Vec<PatchPo
     Ok(positions)
 }
 
+fn record_positions(
+    buffer: ObjectId,
+    device: Option<usize>,
+    offset: u64,
+    length: u64,
+    handle_size: u64,
+    content: Option<&[u8]>,
+    addresses: &AddressSpace,
+    references: &BTreeMap<u64, u64>,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    let entries = positions.entry(buffer).or_default();
+    entries.push(PatchPosition {
+        offset,
+        kind: PatchKind::Handle,
+    });
+    if handle_size == 0 || length <= handle_size {
+        return Ok(());
+    }
+    let Some(content) = content else {
+        return Ok(());
+    };
+    let payload_start = offset.checked_add(handle_size).ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "shader binding table record of buffer #{} overflows its own byte space",
+            buffer.raw()
+        ))
+    })?;
+    let payload_end = offset.checked_add(length).ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "shader binding table record of buffer #{} overflows its own byte space",
+            buffer.raw()
+        ))
+    })?;
+    let mut slot = payload_start.div_ceil(DEVICE_ADDRESS_BYTES) * DEVICE_ADDRESS_BYTES;
+    while let Some(end) = slot.checked_add(DEVICE_ADDRESS_BYTES) {
+        if end > payload_end {
+            break;
+        }
+        let start_index = usize::try_from(slot).expect("captured offset fits this address space");
+        let end_index = usize::try_from(end).expect("captured offset fits this address space");
+        if let Some(bytes) = content.get(start_index..end_index) {
+            let value = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+            let located = device
+                .and_then(|device| addresses.locate(value, device))
+                .is_some();
+            if value != 0 && (located || references.contains_key(&value)) {
+                entries.push(PatchPosition {
+                    offset: slot,
+                    kind: PatchKind::Address,
+                });
+            }
+        }
+        slot = end;
+    }
+    Ok(())
+}
+
 fn table_positions(
     capture: &Capture,
     region: &SbtRegion,
+    memory: &mut VirtualMemory,
+    addresses: &AddressSpace,
+    handle_tables: &BTreeMap<usize, HandleTable>,
+    references: &BTreeMap<u64, u64>,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
     if region.buffer.is_none() || region.size == 0 {
         return Ok(());
     }
     let size = buffer_size(capture, region.buffer)?;
+    let device = addresses.device_of(region.buffer);
+    let handle_size = device
+        .and_then(|device| handle_tables.get(&device))
+        .map(|table| table.handle_size as u64)
+        .unwrap_or(0);
+    let content = memory.bytes(region.buffer)?.map(|bytes| bytes.to_vec());
     if region.stride == 0 {
         if region.offset >= size {
             return Err(Error::UnsupportedCapture(format!(
@@ -1063,17 +1166,19 @@ fn table_positions(
                 size
             )));
         }
-        positions
-            .entry(region.buffer)
-            .or_default()
-            .push(PatchPosition {
-                offset: region.offset,
-                kind: PatchKind::Handle,
-            });
-        return Ok(());
+        return record_positions(
+            region.buffer,
+            device,
+            region.offset,
+            region.size.min(size.saturating_sub(region.offset)),
+            handle_size,
+            content.as_deref(),
+            addresses,
+            references,
+            positions,
+        );
     }
     let count = region.size / region.stride;
-    let entries = positions.entry(region.buffer).or_default();
     for index in 0..count {
         let offset = index
             .checked_mul(region.stride)
@@ -1090,10 +1195,17 @@ fn table_positions(
                 region.buffer.raw()
             )));
         }
-        entries.push(PatchPosition {
+        record_positions(
+            region.buffer,
+            device,
             offset,
-            kind: PatchKind::Handle,
-        });
+            region.stride,
+            handle_size,
+            content.as_deref(),
+            addresses,
+            references,
+            positions,
+        )?;
     }
     Ok(())
 }
@@ -1468,7 +1580,11 @@ fn apply(
         }
         PatchKind::Address => {
             let captured = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
-            if captured == 0 {
+            if captured == 0 || references.values().any(|value| *value == captured) {
+                return Ok(());
+            }
+            if let Some(replacement) = references.get(&captured) {
+                slice.copy_from_slice(&replacement.to_le_bytes());
                 return Ok(());
             }
             let Some((target, offset)) = addresses
@@ -2134,6 +2250,8 @@ mod ray_indirect_tests {
             &FrameScan::default(),
             &mut memory,
             &AddressSpace::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
             &mut positions,
         )
         .unwrap();
@@ -2256,6 +2374,8 @@ mod ray_indirect_tests {
             &FrameScan::default(),
             &mut memory,
             &AddressSpace::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
             &mut positions,
         );
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
@@ -2465,5 +2585,133 @@ mod ray_indirect_tests {
         patcher.patch(buffer_b, 0, &mut data_b).unwrap();
         assert_eq!(data_a, vec![9, 9, 9, 9]);
         assert_eq!(data_b, vec![8, 8, 8, 8]);
+    }
+}
+
+#[cfg(test)]
+mod sbt_address_tests {
+    use super::*;
+    use lampas_core::GraphicsApi;
+    use lampas_frame::capture::ResourceContent;
+    use lampas_model::vulkan::{
+        Buffer, Completeness, Content, ContentSnapshot, ContentStage, MemoryBinding,
+    };
+
+    fn snapshot(buffer: ObjectId, data: Vec<u8>) -> ContentSnapshot {
+        ContentSnapshot {
+            stage: ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Buffer { buffer, data },
+            completeness: Completeness::complete(),
+        }
+    }
+
+    #[test]
+    fn shader_record_embedded_addresses_relocate_without_touching_user_data() {
+        let sbt = ObjectId::from_raw(7);
+        let target = ObjectId::from_raw(9);
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.objects.insert(
+            sbt,
+            Some(0),
+            "sbt".to_owned(),
+            Object::Buffer(Buffer {
+                size: 256,
+                usage: 0,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        let mut data = vec![0u8; 64];
+        data[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        data[8..16].copy_from_slice(&0x1010u64.to_le_bytes());
+        data[16..24].copy_from_slice(&0x7000u64.to_le_bytes());
+        data[24..32].copy_from_slice(&12345u64.to_le_bytes());
+        let mut content = ResourceContent::default();
+        content.insert(snapshot(sbt, data.clone()));
+        capture.contents.insert((0, sbt), content);
+        let mut addresses = AddressSpace::default();
+        addresses.devices.insert(sbt, 0);
+        addresses.devices.insert(target, 0);
+        addresses.captured.insert(
+            0,
+            vec![CapturedRange {
+                base: 0x1000,
+                end: 0x1100,
+                buffer: target,
+            }],
+        );
+        addresses.replay.insert(target, 0x9000);
+        addresses.replay_ranges.push((0x9000, 0x9100));
+        let references = BTreeMap::from([(0x7000u64, 0xa000u64)]);
+        let handle_tables = BTreeMap::from([(
+            0usize,
+            HandleTable {
+                handle_size: 8,
+                tokens: BTreeMap::from([(vec![1, 2, 3, 4, 5, 6, 7, 8], vec![8; 8])]),
+            },
+        )]);
+        let region = SbtRegion {
+            buffer: sbt,
+            offset: 0,
+            stride: 32,
+            size: 32,
+        };
+        let mut memory = VirtualMemory::new(&capture, 0);
+        let mut positions = BTreeMap::new();
+        table_positions(
+            &capture,
+            &region,
+            &mut memory,
+            &addresses,
+            &handle_tables,
+            &references,
+            &mut positions,
+        )
+        .unwrap();
+        let entries = positions.get(&sbt).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| { entry.offset == 0 && matches!(entry.kind, PatchKind::Handle) })
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, PatchKind::Address))
+                .map(|entry| entry.offset)
+                .collect::<Vec<_>>(),
+            vec![8, 16]
+        );
+        let mut patched = data;
+        for entry in entries {
+            apply(
+                *entry,
+                8,
+                &handle_tables[&0].tokens,
+                &references,
+                &addresses,
+                0,
+                &mut patched,
+                sbt,
+            )
+            .unwrap();
+        }
+        assert_eq!(&patched[0..8], &[8; 8]);
+        assert_eq!(
+            u64::from_le_bytes(patched[8..16].try_into().unwrap()),
+            0x9010
+        );
+        assert_eq!(
+            u64::from_le_bytes(patched[16..24].try_into().unwrap()),
+            0xa000
+        );
+        assert_eq!(
+            u64::from_le_bytes(patched[24..32].try_into().unwrap()),
+            12345
+        );
     }
 }

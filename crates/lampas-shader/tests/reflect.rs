@@ -1,4 +1,4 @@
-use lampas_shader::{Disassembly, Error, Reflection, ShaderStage};
+use lampas_shader::{ArrayShape, BindingKind, Disassembly, Error, Reflection, ShaderStage};
 
 const OP_CAPABILITY: u32 = 17;
 const OP_MEMORY_MODEL: u32 = 14;
@@ -9,6 +9,8 @@ const OP_NAME: u32 = 5;
 const OP_TYPE_INT: u32 = 21;
 const OP_TYPE_STRUCT: u32 = 30;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_ACCELERATION_STRUCTURE: u32 = 5341;
 const OP_CONSTANT: u32 = 43;
 const OP_VARIABLE: u32 = 59;
 const OP_DECORATE: u32 = 71;
@@ -18,6 +20,8 @@ const MODE_LOCAL_SIZE_ID: u32 = 38;
 const DECORATION_OFFSET: u32 = 35;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
+const DECORATION_NON_WRITABLE: u32 = 24;
+const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_UNIFORM: u32 = 2;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
@@ -236,6 +240,53 @@ fn parse_rejects_push_constant_without_layout() {
         Reflection::parse(&words),
         Err(Error::UnsupportedLayout { type_id: 3 })
     ));
+}
+
+#[test]
+fn parse_collects_acceleration_structure_binding() {
+    let mut words = entry_module(5, "main", &[5]);
+    words.extend(inst(OP_TYPE_ACCELERATION_STRUCTURE, &[2]));
+    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_UNIFORM_CONSTANT, 2]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
+    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_UNIFORM_CONSTANT]));
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.bindings.len(), 1);
+    assert_eq!(
+        reflection.bindings[0].kind,
+        BindingKind::AccelerationStructure
+    );
+    assert_eq!(reflection.bindings[0].array, ArrayShape::Scalar);
+}
+
+#[test]
+fn parse_collects_fixed_descriptor_array_shape_and_readonly_storage_image() {
+    let mut words = entry_module(5, "main", &[5]);
+    words.extend(inst(OP_TYPE_INT, &[2, 32, 0]));
+    words.extend(inst(OP_TYPE_STRUCT, &[3, 2]));
+    words.extend(inst(OP_CONSTANT, &[2, 6, 8]));
+    words.extend(inst(OP_TYPE_ARRAY, &[7, 3, 6]));
+    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_STORAGE_BUFFER, 7]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
+    words.extend(inst(OP_MEMBER_DECORATE, &[3, 0, DECORATION_OFFSET, 0]));
+    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_STORAGE_BUFFER]));
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.bindings.len(), 1);
+    assert_eq!(reflection.bindings[0].array, ArrayShape::Fixed(8));
+
+    let mut words = entry_module(5, "main", &[5]);
+    words.extend(inst(25, &[2, 2, 1, 0, 0, 0, 2, 0]));
+    words.extend(inst(OP_TYPE_POINTER, &[4, STORAGE_UNIFORM_CONSTANT, 2]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_DESCRIPTOR_SET, 0]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_BINDING, 0]));
+    words.extend(inst(OP_DECORATE, &[5, DECORATION_NON_WRITABLE]));
+    words.extend(inst(OP_VARIABLE, &[4, 5, STORAGE_UNIFORM_CONSTANT]));
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(
+        reflection.bindings[0].kind,
+        BindingKind::StorageImage { read_only: true }
+    );
 }
 
 #[test]

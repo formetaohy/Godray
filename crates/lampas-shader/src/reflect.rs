@@ -4,7 +4,7 @@ use rspirv::binary::Disassemble;
 use rspirv::dr::Module;
 use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
-use crate::binding::{Binding, BindingKind};
+use crate::binding::{ArrayShape, Binding, BindingKind};
 use crate::error::{Error, Result};
 use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_module};
 
@@ -258,6 +258,7 @@ fn collect_bindings(
             names,
             decorations,
             &comparison_samplers,
+            constants,
             &mut solver,
         )? {
             bindings.push(binding);
@@ -345,6 +346,7 @@ fn variable_binding(
     names: &HashMap<u32, String>,
     decorations: &DecorationIndex,
     comparison_samplers: &HashSet<u32>,
+    constants: &ConstantIndex,
     solver: &mut LayoutSolver<'_>,
 ) -> Result<Option<Binding>> {
     let (Some(group), Some(binding)) = (
@@ -355,6 +357,7 @@ fn variable_binding(
     };
     let pointer = types.pointee(pointer_type);
     let layout_type = layout_type_of(types, pointer);
+    let array = array_shape(types, pointer, constants);
     let kind = match storage {
         StorageClass::Uniform => {
             if layout_type.is_some_and(|ty| decorations.has(ty, Decoration::BufferBlock)) {
@@ -369,7 +372,8 @@ fn variable_binding(
             read_only: is_read_only(decorations, types, variable, layout_type),
         },
         StorageClass::UniformConstant => {
-            match uniform_constant_kind(types, pointer, variable, comparison_samplers) {
+            match uniform_constant_kind(types, pointer, variable, comparison_samplers, decorations)
+            {
                 Some(kind) => kind,
                 None => return Ok(None),
             }
@@ -384,10 +388,22 @@ fn variable_binding(
         group,
         binding,
         kind,
+        array,
         variable,
         name: names.get(&variable).cloned().unwrap_or_default(),
         buffer_size,
     }))
+}
+
+fn array_shape(types: &TypeIndex, pointee: Option<u32>, constants: &ConstantIndex) -> ArrayShape {
+    match pointee.and_then(|type_id| types.node(type_id)) {
+        Some(TypeNode::Array { length, .. }) => match constants.u32(*length) {
+            Some(length) => ArrayShape::Fixed(length),
+            None => ArrayShape::Runtime,
+        },
+        Some(TypeNode::RuntimeArray { .. }) => ArrayShape::Runtime,
+        _ => ArrayShape::Scalar,
+    }
 }
 
 fn layout_type_of(types: &TypeIndex, pointee: Option<u32>) -> Option<u32> {
@@ -399,6 +415,7 @@ fn uniform_constant_kind(
     pointee: Option<u32>,
     variable: u32,
     comparison_samplers: &HashSet<u32>,
+    decorations: &DecorationIndex,
 ) -> Option<BindingKind> {
     let pointee = peel_array(types, pointee?)?;
     match types.node(pointee)? {
@@ -407,31 +424,54 @@ fn uniform_constant_kind(
             depth,
             arrayed,
             multisampled,
-        } => Some(image_kind(*sampled, *depth, *arrayed, *multisampled)),
+        } => Some(image_kind(
+            *sampled,
+            *depth,
+            *arrayed,
+            *multisampled,
+            false,
+            decorations.has(variable, Decoration::NonWritable),
+        )),
         TypeNode::SampledImage { image } => match types.node(peel_array(types, *image)?)? {
             TypeNode::Image {
                 sampled,
                 depth,
                 arrayed,
                 multisampled,
-            } => Some(image_kind(*sampled, *depth, *arrayed, *multisampled)),
+            } => Some(image_kind(
+                *sampled,
+                *depth,
+                *arrayed,
+                *multisampled,
+                true,
+                decorations.has(variable, Decoration::NonWritable),
+            )),
             _ => None,
         },
         TypeNode::Sampler => Some(BindingKind::Sampler {
             comparison: comparison_samplers.contains(&variable),
         }),
+        TypeNode::AccelerationStructure => Some(BindingKind::AccelerationStructure),
         _ => None,
     }
 }
 
-fn image_kind(sampled: u32, depth: u32, arrayed: bool, multisampled: bool) -> BindingKind {
+fn image_kind(
+    sampled: u32,
+    depth: u32,
+    arrayed: bool,
+    multisampled: bool,
+    combined: bool,
+    read_only: bool,
+) -> BindingKind {
     if sampled == 2 {
-        return BindingKind::StorageImage;
+        return BindingKind::StorageImage { read_only };
     }
     BindingKind::SampledImage {
         depth: depth == 1 || depth == 2,
         arrayed,
         multisampled,
+        combined,
     }
 }
 
@@ -561,7 +601,10 @@ impl<'a> LayoutSolver<'a> {
             }
             TypeNode::Pointer { pointee, .. } => self.size(pointee),
             TypeNode::RuntimeArray { .. } => Some(0),
-            TypeNode::Image { .. } | TypeNode::Sampler | TypeNode::SampledImage { .. } => None,
+            TypeNode::Image { .. }
+            | TypeNode::Sampler
+            | TypeNode::SampledImage { .. }
+            | TypeNode::AccelerationStructure => None,
             TypeNode::Bool => Some(4),
             TypeNode::Vector { .. } | TypeNode::Void | TypeNode::Other => None,
         }
@@ -595,6 +638,7 @@ impl<'a> LayoutSolver<'a> {
             TypeNode::Image { .. }
             | TypeNode::Sampler
             | TypeNode::SampledImage { .. }
+            | TypeNode::AccelerationStructure
             | TypeNode::Vector { .. }
             | TypeNode::Void
             | TypeNode::Other => None,

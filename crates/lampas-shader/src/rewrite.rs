@@ -49,6 +49,7 @@ pub enum TypeNode {
     SampledImage {
         image: u32,
     },
+    AccelerationStructure,
     Other,
 }
 
@@ -194,6 +195,7 @@ impl TypeIndex {
                     };
                     TypeNode::SampledImage { image: *image }
                 }
+                Op::TypeAccelerationStructureKHR => TypeNode::AccelerationStructure,
                 _ => continue,
             };
             index.nodes.insert(result_id, node);

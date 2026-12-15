@@ -8,11 +8,15 @@ pub enum BindingKind {
         depth: bool,
         arrayed: bool,
         multisampled: bool,
+        combined: bool,
     },
-    StorageImage,
+    StorageImage {
+        read_only: bool,
+    },
     Sampler {
         comparison: bool,
     },
+    AccelerationStructure,
 }
 
 impl BindingKind {
@@ -23,9 +27,10 @@ impl BindingKind {
             BindingKind::StorageBuffer { read_only: false } => "storage buffer",
             BindingKind::SampledImage { depth: true, .. } => "depth image",
             BindingKind::SampledImage { depth: false, .. } => "sampled image",
-            BindingKind::StorageImage => "storage image",
+            BindingKind::StorageImage { .. } => "storage image",
             BindingKind::Sampler { comparison: true } => "comparison sampler",
             BindingKind::Sampler { comparison: false } => "sampler",
+            BindingKind::AccelerationStructure => "acceleration structure",
         }
     }
 
@@ -39,12 +44,20 @@ impl BindingKind {
 
 pub type BufferSize = u32;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArrayShape {
+    Scalar,
+    Fixed(u32),
+    Runtime,
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub group: u32,
     pub binding: u32,
     pub variable: u32,
     pub kind: BindingKind,
+    pub array: ArrayShape,
     pub name: String,
     pub buffer_size: Option<BufferSize>,
 }

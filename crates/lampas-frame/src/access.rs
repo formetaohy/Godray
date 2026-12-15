@@ -119,6 +119,8 @@ pub mod bits {
     pub const ACCELERATION_STRUCTURE_WRITE: u64 = 1 << 42;
     pub const MICROMAP_READ: u64 = 1 << 44;
     pub const MICROMAP_WRITE: u64 = 1 << 45;
+    pub const SAMPLER_HEAP_READ: u64 = 1 << 57;
+    pub const RESOURCE_HEAP_READ: u64 = 1 << 58;
 
     pub const SHADER_READS: u64 = SHADER_SAMPLED_READ | SHADER_STORAGE_READ;
     pub const SHADER_WRITES: u64 = SHADER_STORAGE_WRITE;
@@ -136,7 +138,9 @@ pub mod bits {
         | TRANSFER_READS
         | ACCELERATION_STRUCTURE_READ
         | MICROMAP_READ
-        | FRAGMENT_SHADING_RATE_ATTACHMENT_READ;
+        | FRAGMENT_SHADING_RATE_ATTACHMENT_READ
+        | SAMPLER_HEAP_READ
+        | RESOURCE_HEAP_READ;
     pub const DEVICE_WRITES: u64 = SHADER_WRITES
         | TRANSFORM_FEEDBACK_WRITE
         | TRANSFORM_FEEDBACK_COUNTER_WRITE
@@ -461,4 +465,12 @@ pub fn storage_readwrite_detail(stages: u64) -> AccessDetail {
         bits::SHADER_STORAGE_READ,
         bits::SHADER_STORAGE_WRITE,
     )
+}
+
+pub fn resource_heap_read_detail(stages: u64) -> AccessDetail {
+    AccessDetail::of(stages, bits::RESOURCE_HEAP_READ, bits::NONE)
+}
+
+pub fn sampler_heap_read_detail(stages: u64) -> AccessDetail {
+    AccessDetail::of(stages, bits::SAMPLER_HEAP_READ, bits::NONE)
 }

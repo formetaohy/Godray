@@ -1,0 +1,1543 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use lampas_core::ObjectId;
+use lampas_model::vulkan::{
+    Content, ContentStage, DescriptorKind, MappingSource, Object, ResourceDescriptor, SbtRegion,
+    ShaderMapping,
+};
+use lampas_shader::{ArrayShape, Binding, BindingKind, Reflection};
+
+use crate::access::{self, AccessDetail};
+use crate::capture::{Capture, FrameOp};
+use crate::frame::{
+    COMPUTE_BIND_POINT, DrawState, GRAPHICS_BIND_POINT, RAY_TRACING_BIND_POINT, ResourceAccess,
+    ResourceEdge,
+};
+use crate::span::ResourceSpan;
+
+const RESOURCE_TYPE_SAMPLER: u32 = 0x1;
+const RESOURCE_TYPE_SAMPLED_IMAGE: u32 = 0x2;
+const RESOURCE_TYPE_READ_ONLY_IMAGE: u32 = 0x4;
+const RESOURCE_TYPE_READ_WRITE_IMAGE: u32 = 0x8;
+const RESOURCE_TYPE_COMBINED_SAMPLED_IMAGE: u32 = 0x10;
+const RESOURCE_TYPE_UNIFORM_BUFFER: u32 = 0x20;
+const RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER: u32 = 0x40;
+const RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER: u32 = 0x80;
+const RESOURCE_TYPE_ACCELERATION_STRUCTURE: u32 = 0x100;
+
+const RAYGEN_STAGE: u32 = 0x100;
+const ANY_HIT_STAGE: u32 = 0x200;
+const CLOSEST_HIT_STAGE: u32 = 0x400;
+const MISS_STAGE: u32 = 0x800;
+const INTERSECTION_STAGE: u32 = 0x1000;
+const CALLABLE_STAGE: u32 = 0x2000;
+
+const ARRAY_ENUMERATION_LIMIT: u32 = 4096;
+const SPIRV_CODE_TYPE: u32 = 1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct HeapBinding {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+    pub reserved_offset: u64,
+    pub reserved_size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PushDataRange {
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HeapState {
+    pub resource_heap: Option<HeapBinding>,
+    pub sampler_heap: Option<HeapBinding>,
+    pub push_data: Vec<PushDataRange>,
+}
+
+impl HeapState {
+    pub fn bind_resource_heap(&mut self, binding: HeapBinding) {
+        self.resource_heap = Some(binding);
+    }
+
+    pub fn bind_sampler_heap(&mut self, binding: HeapBinding) {
+        self.sampler_heap = Some(binding);
+    }
+
+    pub fn invalidate_heaps(&mut self) {
+        self.resource_heap = None;
+        self.sampler_heap = None;
+    }
+
+    pub fn push_data(&mut self, offset: u32, data: &[u8]) {
+        let end = u64::from(offset) + data.len() as u64;
+        let mut replaced = Vec::with_capacity(self.push_data.len() + 1);
+        for existing in self.push_data.drain(..) {
+            let start = u64::from(existing.offset);
+            let stop = start + existing.data.len() as u64;
+            if stop <= u64::from(offset) || start >= end {
+                replaced.push(existing);
+                continue;
+            }
+            if start < u64::from(offset) {
+                let keep = usize::try_from(u64::from(offset) - start).unwrap_or(0);
+                replaced.push(PushDataRange {
+                    offset: existing.offset,
+                    data: existing.data[..keep].to_vec(),
+                });
+            }
+            if stop > end {
+                let skip = usize::try_from(end - start).unwrap_or(0);
+                replaced.push(PushDataRange {
+                    offset: u32::try_from(end).unwrap_or(u32::MAX),
+                    data: existing.data[skip..].to_vec(),
+                });
+            }
+        }
+        replaced.push(PushDataRange {
+            offset,
+            data: data.to_vec(),
+        });
+        replaced.sort_by_key(|range| range.offset);
+        self.push_data = replaced;
+    }
+
+    pub fn invalidate_push_data(&mut self) {
+        self.push_data.clear();
+    }
+
+    pub fn read_bytes(&self, offset: u32, length: u32) -> Option<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(length as usize);
+        for index in 0..length {
+            let position = offset.checked_add(index)?;
+            let range = self.push_data.iter().find(|range| {
+                position >= range.offset
+                    && position < range.offset.saturating_add(range.data.len() as u32)
+            })?;
+            bytes.push(range.data[(position - range.offset) as usize]);
+        }
+        Some(bytes)
+    }
+
+    fn read_u32(&self, offset: u32) -> Option<u32> {
+        let bytes = self.read_bytes(offset, 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    fn read_u64(&self, offset: u32) -> Option<u64> {
+        let bytes = self.read_bytes(offset, 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    }
+}
+
+#[derive(Clone)]
+struct DescriptorRecord {
+    sequence: u64,
+    range_size: u64,
+    resource: ResourceDescriptor,
+}
+
+struct SbtRecord {
+    buffer: ObjectId,
+    data_offset: u64,
+    data_length: u64,
+}
+
+struct Stage<'a> {
+    stage_flags: u32,
+    entry_point: &'a str,
+    module: ObjectId,
+    object: bool,
+    mappings: &'a [ShaderMapping],
+    device: Option<u32>,
+}
+
+type BufferContentCache = BTreeMap<(u32, u64, ObjectId), Option<Rc<Vec<u8>>>>;
+
+pub struct HeapModel {
+    descriptors: BTreeMap<(ObjectId, u64), Vec<DescriptorRecord>>,
+    reflections: RefCell<BTreeMap<ObjectId, Option<Rc<Reflection>>>>,
+    contents: RefCell<BufferContentCache>,
+}
+
+impl HeapModel {
+    pub fn new(capture: &Capture) -> Self {
+        let mut descriptors: BTreeMap<(ObjectId, u64), Vec<DescriptorRecord>> = BTreeMap::new();
+        for write in &capture.host_descriptor_writes {
+            for (resource, range) in write.resources.iter().zip(&write.ranges) {
+                descriptors
+                    .entry((range.memory, range.offset))
+                    .or_default()
+                    .push(DescriptorRecord {
+                        sequence: write.sequence,
+                        range_size: range.size,
+                        resource: resource.clone(),
+                    });
+            }
+        }
+        for records in descriptors.values_mut() {
+            records.sort_by_key(|record| record.sequence);
+        }
+        Self {
+            descriptors,
+            reflections: RefCell::new(BTreeMap::new()),
+            contents: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn add_edges(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        bind_point: u32,
+        frame: u32,
+        sequence: u64,
+        sbt_regions: Option<&[SbtRegion]>,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        let stages = active_stages(capture, state, bind_point);
+        for stage in stages {
+            if stage.mappings.is_empty() {
+                continue;
+            }
+            let stages_bits = access::shader_stage_bits(stage.stage_flags);
+            let Some(reflection) = self.reflection(capture, stage.module, stage.object) else {
+                self.fallback_mappings(
+                    capture,
+                    state,
+                    stage.mappings,
+                    stages_bits,
+                    sequence,
+                    edges,
+                )?;
+                continue;
+            };
+            let bindings = entry_bindings(&reflection, stage.entry_point);
+            let records = if stage.mappings.iter().any(|mapping| {
+                matches!(
+                    mapping.source,
+                    MappingSource::ShaderRecordIndex { .. }
+                        | MappingSource::ShaderRecordData { .. }
+                        | MappingSource::ShaderRecordAddress { .. }
+                )
+            }) {
+                sbt_records(capture, state, &stage, sbt_regions)
+            } else {
+                Vec::new()
+            };
+            for binding in bindings {
+                let Some(mapping) = stage
+                    .mappings
+                    .iter()
+                    .find(|mapping| mapping_covers(mapping, &binding))
+                else {
+                    continue;
+                };
+                let uses_record = matches!(
+                    mapping.source,
+                    MappingSource::ShaderRecordIndex { .. }
+                        | MappingSource::ShaderRecordData { .. }
+                        | MappingSource::ShaderRecordAddress { .. }
+                );
+                let indices = match binding.array {
+                    ArrayShape::Scalar => Some(vec![0]),
+                    ArrayShape::Fixed(length) if length <= ARRAY_ENUMERATION_LIMIT => {
+                        Some((0..length).collect())
+                    }
+                    ArrayShape::Fixed(_) | ArrayShape::Runtime => None,
+                };
+                let Some(indices) = indices else {
+                    self.fallback_binding(capture, state, &binding, stages_bits, sequence, edges)?;
+                    continue;
+                };
+                if uses_record && records.is_empty() {
+                    if matches!(mapping.source, MappingSource::ShaderRecordIndex { .. }) {
+                        self.fallback_binding(
+                            capture,
+                            state,
+                            &binding,
+                            stages_bits,
+                            sequence,
+                            edges,
+                        )?;
+                    }
+                    continue;
+                }
+                let sources = if uses_record {
+                    records
+                        .iter()
+                        .map(Some)
+                        .collect::<Vec<Option<&SbtRecord>>>()
+                } else {
+                    vec![None]
+                };
+                for record in sources {
+                    for &array_index in &indices {
+                        self.resolve_binding(
+                            capture,
+                            state,
+                            &stage,
+                            &binding,
+                            mapping,
+                            array_index,
+                            record,
+                            frame,
+                            sequence,
+                            stages_bits,
+                            edges,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reflection(
+        &self,
+        capture: &Capture,
+        module: ObjectId,
+        object: bool,
+    ) -> Option<Rc<Reflection>> {
+        if let Some(cached) = self.reflections.borrow().get(&module) {
+            return cached.clone();
+        }
+        let parsed = capture
+            .objects
+            .get(module)
+            .and_then(|entry| match &entry.object {
+                Object::Shader(shader) if !object => Reflection::parse(&shader.code).ok(),
+                Object::ShaderObject(shader) if object && shader.code_type == SPIRV_CODE_TYPE => {
+                    if !shader.code.len().is_multiple_of(4) || shader.code.is_empty() {
+                        return None;
+                    }
+                    let words: Vec<u32> = shader
+                        .code
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| u32::from_le_bytes(*chunk))
+                        .collect();
+                    Reflection::parse(&words).ok()
+                }
+                _ => None,
+            })
+            .map(Rc::new);
+        self.reflections.borrow_mut().insert(module, parsed.clone());
+        parsed
+    }
+
+    fn buffer_content(
+        &self,
+        capture: &Capture,
+        frame: u32,
+        sequence: u64,
+        buffer: ObjectId,
+    ) -> Option<Rc<Vec<u8>>> {
+        let key = (frame, sequence, buffer);
+        if let Some(cached) = self.contents.borrow().get(&key) {
+            return cached.clone();
+        }
+        let content = capture
+            .resource_content(frame, buffer)
+            .and_then(|content| {
+                content
+                    .at(ContentStage::Start)
+                    .or_else(|| content.at(ContentStage::End))
+            })
+            .filter(|snapshot| snapshot.is_complete())
+            .and_then(|snapshot| match &snapshot.content {
+                Content::Buffer { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+            .map(|mut data| {
+                let binding = capture.objects.get(buffer).and_then(|entry| {
+                    if let Object::Buffer(buffer) = &entry.object {
+                        Some(buffer.memory)
+                    } else {
+                        None
+                    }
+                });
+                for operation in capture.frame_ops_for(frame) {
+                    let FrameOp::HostWrite(write) = operation else {
+                        continue;
+                    };
+                    if write.sequence >= sequence {
+                        continue;
+                    }
+                    let (start, source) = if write.resource == buffer {
+                        (write.offset, 0u64)
+                    } else {
+                        let Some(binding) = binding else {
+                            continue;
+                        };
+                        let Some(memory) = binding.memory else {
+                            continue;
+                        };
+                        if memory != write.memory || binding.size == 0 {
+                            continue;
+                        }
+                        let first = write.memory_offset.max(binding.offset);
+                        let last = write
+                            .memory_offset
+                            .saturating_add(write.data.len() as u64)
+                            .min(binding.offset.saturating_add(binding.size));
+                        if last <= first {
+                            continue;
+                        }
+                        (first - binding.offset, first - write.memory_offset)
+                    };
+                    let Ok(start) = usize::try_from(start) else {
+                        continue;
+                    };
+                    let Ok(source) = usize::try_from(source) else {
+                        continue;
+                    };
+                    let available = write.data.len().saturating_sub(source);
+                    let end = start.saturating_add(available);
+                    if end > data.len() {
+                        continue;
+                    }
+                    data[start..end].copy_from_slice(&write.data[source..source + end - start]);
+                }
+                Rc::new(data)
+            });
+        self.contents.borrow_mut().insert(key, content.clone());
+        content
+    }
+
+    fn read_buffer_u32(
+        &self,
+        capture: &Capture,
+        frame: u32,
+        sequence: u64,
+        buffer: ObjectId,
+        offset: u64,
+    ) -> Option<u32> {
+        let content = self.buffer_content(capture, frame, sequence, buffer)?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(4)?;
+        let bytes = content.get(start..end)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    fn read_buffer_u64(
+        &self,
+        capture: &Capture,
+        frame: u32,
+        sequence: u64,
+        buffer: ObjectId,
+        offset: u64,
+    ) -> Option<u64> {
+        let content = self.buffer_content(capture, frame, sequence, buffer)?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(8)?;
+        let bytes = content.get(start..end)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    fn latest(&self, memory: ObjectId, offset: u64, sequence: u64) -> Option<&DescriptorRecord> {
+        let records = self.descriptors.get(&(memory, offset))?;
+        let index = records.partition_point(|record| record.sequence < sequence);
+        records.get(index.checked_sub(1)?)
+    }
+
+    fn resolve_binding(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        stage: &Stage<'_>,
+        binding: &Binding,
+        mapping: &ShaderMapping,
+        array_index: u32,
+        record: Option<&SbtRecord>,
+        frame: u32,
+        sequence: u64,
+        stages: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        let shader_index =
+            u64::from(binding.binding - mapping.first_binding) + u64::from(array_index);
+        let embedded_sampler = mapping_embedded_sampler(&mapping.source);
+        let sampler_mapping = matches!(binding.kind, BindingKind::Sampler { .. })
+            || matches!(
+                binding.kind,
+                BindingKind::SampledImage { combined: true, .. }
+            );
+        if sampler_mapping
+            && !embedded_sampler
+            && let Some(heap) = state.heap.sampler_heap
+        {
+            push_whole_heap_read(capture, heap, stages, edges, false)?;
+        }
+        match &mapping.source {
+            MappingSource::ConstantOffset {
+                heap_offset,
+                heap_array_stride,
+                ..
+            } => {
+                if matches!(binding.kind, BindingKind::Sampler { .. }) {
+                    return Ok(());
+                }
+                let offset = u64::from(*heap_offset)
+                    .saturating_add(shader_index.saturating_mul(u64::from(*heap_array_stride)));
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    offset,
+                    stages,
+                    sequence,
+                    edges,
+                )
+            }
+            MappingSource::PushIndex {
+                heap_offset,
+                push_offset,
+                heap_index_stride,
+                heap_array_stride,
+                use_combined_image_sampler_index,
+                ..
+            } => {
+                let Some(raw) = state.heap.read_u32(*push_offset) else {
+                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                };
+                let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
+                let offset = u64::from(*heap_offset)
+                    .saturating_add(u64::from(index).saturating_mul(u64::from(*heap_index_stride)))
+                    .saturating_add(shader_index.saturating_mul(u64::from(*heap_array_stride)));
+                if matches!(binding.kind, BindingKind::Sampler { .. }) {
+                    return Ok(());
+                }
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    offset,
+                    stages,
+                    sequence,
+                    edges,
+                )
+            }
+            MappingSource::IndirectIndex {
+                heap_offset,
+                push_offset,
+                address_offset,
+                heap_index_stride,
+                heap_array_stride,
+                use_combined_image_sampler_index,
+                ..
+            } => {
+                let Some(address) = state.heap.read_u64(*push_offset) else {
+                    return Ok(());
+                };
+                let Some((buffer, buffer_offset)) =
+                    buffer_at_address(capture, address, stage.device)
+                else {
+                    return Ok(());
+                };
+                let index_offset = buffer_offset.saturating_add(u64::from(*address_offset));
+                push_buffer_read(
+                    capture,
+                    buffer,
+                    index_offset,
+                    4,
+                    AccessDetail::of(
+                        stages,
+                        access::bits::SHADER_STORAGE_READ,
+                        access::bits::NONE,
+                    ),
+                    edges,
+                )?;
+                let Some(raw) =
+                    self.read_buffer_u32(capture, frame, sequence, buffer, index_offset)
+                else {
+                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                };
+                let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
+                let offset = u64::from(*heap_offset)
+                    .saturating_add(u64::from(index).saturating_mul(u64::from(*heap_index_stride)))
+                    .saturating_add(shader_index.saturating_mul(u64::from(*heap_array_stride)));
+                if matches!(binding.kind, BindingKind::Sampler { .. }) {
+                    return Ok(());
+                }
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    offset,
+                    stages,
+                    sequence,
+                    edges,
+                )
+            }
+            MappingSource::IndirectIndexArray {
+                heap_offset,
+                push_offset,
+                address_offset,
+                heap_index_stride,
+                use_combined_image_sampler_index,
+                ..
+            } => {
+                let Some(address) = state.heap.read_u64(*push_offset) else {
+                    return Ok(());
+                };
+                let Some((buffer, buffer_offset)) =
+                    buffer_at_address(capture, address, stage.device)
+                else {
+                    return Ok(());
+                };
+                let index_offset = buffer_offset
+                    .saturating_add(u64::from(*address_offset))
+                    .saturating_add(shader_index.saturating_mul(4));
+                push_buffer_read(
+                    capture,
+                    buffer,
+                    index_offset,
+                    4,
+                    AccessDetail::of(
+                        stages,
+                        access::bits::SHADER_STORAGE_READ,
+                        access::bits::NONE,
+                    ),
+                    edges,
+                )?;
+                let Some(raw) =
+                    self.read_buffer_u32(capture, frame, sequence, buffer, index_offset)
+                else {
+                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                };
+                let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
+                let offset = u64::from(*heap_offset)
+                    .saturating_add(u64::from(index).saturating_mul(u64::from(*heap_index_stride)));
+                if matches!(binding.kind, BindingKind::Sampler { .. }) {
+                    return Ok(());
+                }
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    offset,
+                    stages,
+                    sequence,
+                    edges,
+                )
+            }
+            MappingSource::ResourceHeapData {
+                heap_offset,
+                push_offset,
+            } => {
+                let Some(heap) = state.heap.resource_heap else {
+                    return Ok(());
+                };
+                let Some(extra) = state.heap.read_u32(*push_offset) else {
+                    return push_whole_heap_read(capture, heap, stages, edges, true);
+                };
+                let start = u64::from(*heap_offset).saturating_add(u64::from(extra));
+                let available = heap.size.saturating_sub(start);
+                let length = binding
+                    .buffer_size
+                    .map(u64::from)
+                    .unwrap_or(available)
+                    .min(available);
+                push_heap_range(capture, heap, start, length, stages, true, edges)
+            }
+            MappingSource::PushData { .. } => Ok(()),
+            MappingSource::PushAddress { offset } => {
+                let Some(address) = state.heap.read_u64(*offset) else {
+                    return Ok(());
+                };
+                push_resolved_address(capture, address, stage.device, binding.kind, stages, edges)
+            }
+            MappingSource::IndirectAddress {
+                push_offset,
+                address_offset,
+            } => {
+                let Some(address) = state.heap.read_u64(*push_offset) else {
+                    return Ok(());
+                };
+                let Some((buffer, buffer_offset)) =
+                    buffer_at_address(capture, address, stage.device)
+                else {
+                    return Ok(());
+                };
+                let target_offset = buffer_offset.saturating_add(u64::from(*address_offset));
+                push_buffer_read(
+                    capture,
+                    buffer,
+                    target_offset,
+                    8,
+                    AccessDetail::of(
+                        stages,
+                        access::bits::SHADER_STORAGE_READ,
+                        access::bits::NONE,
+                    ),
+                    edges,
+                )?;
+                let Some(target) =
+                    self.read_buffer_u64(capture, frame, sequence, buffer, target_offset)
+                else {
+                    return Ok(());
+                };
+                push_resolved_address(capture, target, stage.device, binding.kind, stages, edges)
+            }
+            MappingSource::ShaderRecordIndex {
+                heap_offset,
+                shader_record_offset,
+                heap_index_stride,
+                heap_array_stride,
+                use_combined_image_sampler_index,
+                ..
+            } => {
+                let Some(record) = record else {
+                    return Ok(());
+                };
+                let field_offset = record
+                    .data_offset
+                    .checked_add(u64::from(*shader_record_offset))
+                    .filter(|offset| {
+                        offset.saturating_add(4).saturating_sub(record.data_offset)
+                            <= record.data_length
+                    });
+                let Some(field_offset) = field_offset else {
+                    return Ok(());
+                };
+                push_buffer_read(
+                    capture,
+                    record.buffer,
+                    field_offset,
+                    4,
+                    AccessDetail::of(
+                        stages,
+                        access::bits::SHADER_STORAGE_READ,
+                        access::bits::NONE,
+                    ),
+                    edges,
+                )?;
+                let Some(raw) =
+                    self.read_buffer_u32(capture, frame, sequence, record.buffer, field_offset)
+                else {
+                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                };
+                let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
+                let offset = u64::from(*heap_offset)
+                    .saturating_add(u64::from(index).saturating_mul(u64::from(*heap_index_stride)))
+                    .saturating_add(shader_index.saturating_mul(u64::from(*heap_array_stride)));
+                if matches!(binding.kind, BindingKind::Sampler { .. }) {
+                    return Ok(());
+                }
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    offset,
+                    stages,
+                    sequence,
+                    edges,
+                )
+            }
+            MappingSource::ShaderRecordData { offset } => {
+                let Some(record) = record else {
+                    return Ok(());
+                };
+                let start = u64::from(*offset);
+                let Some(remaining) = record.data_length.checked_sub(start) else {
+                    return Ok(());
+                };
+                let length = binding
+                    .buffer_size
+                    .map(u64::from)
+                    .unwrap_or(remaining)
+                    .min(remaining);
+                let Some(absolute) = record.data_offset.checked_add(start) else {
+                    return Ok(());
+                };
+                push_buffer_read(
+                    capture,
+                    record.buffer,
+                    absolute,
+                    length,
+                    access::uniform_read_detail(stages),
+                    edges,
+                )
+            }
+            MappingSource::ShaderRecordAddress { offset } => {
+                let Some(record) = record else {
+                    return Ok(());
+                };
+                let field_offset =
+                    record
+                        .data_offset
+                        .checked_add(u64::from(*offset))
+                        .filter(|offset| {
+                            offset.saturating_add(8).saturating_sub(record.data_offset)
+                                <= record.data_length
+                        });
+                let Some(field_offset) = field_offset else {
+                    return Ok(());
+                };
+                push_buffer_read(
+                    capture,
+                    record.buffer,
+                    field_offset,
+                    8,
+                    AccessDetail::of(
+                        stages,
+                        access::bits::SHADER_STORAGE_READ,
+                        access::bits::NONE,
+                    ),
+                    edges,
+                )?;
+                let Some(address) =
+                    self.read_buffer_u64(capture, frame, sequence, record.buffer, field_offset)
+                else {
+                    return Ok(());
+                };
+                push_resolved_address(capture, address, stage.device, binding.kind, stages, edges)
+            }
+        }
+    }
+
+    fn push_descriptor_at(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        kind: BindingKind,
+        descriptor_offset: u64,
+        stages: u64,
+        sequence: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        let Some(heap) = state.heap.resource_heap else {
+            return Ok(());
+        };
+        if matches!(kind, BindingKind::Sampler { .. }) {
+            return Ok(());
+        }
+        let Some((memory, memory_offset)) = heap_memory_offset(capture, heap, descriptor_offset)
+        else {
+            return self.fallback_kind(capture, state, kind, stages, sequence, edges);
+        };
+        let Some(record) = self.latest(memory, memory_offset, sequence) else {
+            return self.fallback_kind(capture, state, kind, stages, sequence, edges);
+        };
+        if !descriptor_matches(kind, &record.resource) {
+            return self.fallback_kind(capture, state, kind, stages, sequence, edges);
+        }
+        push_heap_range(
+            capture,
+            heap,
+            descriptor_offset,
+            record.range_size,
+            stages,
+            true,
+            edges,
+        )?;
+        let (access, detail) = kind_detail(kind, stages);
+        push_resource_descriptor(capture, &record.resource, access, detail, edges)
+    }
+
+    fn fallback_binding(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        binding: &Binding,
+        stages: u64,
+        sequence: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        self.fallback_kind(capture, state, binding.kind, stages, sequence, edges)
+    }
+
+    fn fallback_kind(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        kind: BindingKind,
+        stages: u64,
+        sequence: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        let Some(heap) = state.heap.resource_heap else {
+            return Ok(());
+        };
+        if matches!(kind, BindingKind::Sampler { .. }) {
+            return Ok(());
+        }
+        let Some((memory, start, end)) = heap_memory_range(capture, heap) else {
+            return Ok(());
+        };
+        push_whole_heap_read(capture, heap, stages, edges, true)?;
+        let (access, detail) = kind_detail(kind, stages);
+        for ((candidate, _), records) in self.descriptors.range((memory, start)..(memory, end)) {
+            if *candidate != memory {
+                continue;
+            }
+            let Some(record) = records
+                .iter()
+                .rev()
+                .find(|record| record.sequence < sequence)
+            else {
+                continue;
+            };
+            if !descriptor_matches(kind, &record.resource) {
+                continue;
+            }
+            push_resource_descriptor(capture, &record.resource, access, detail, edges)?;
+        }
+        Ok(())
+    }
+
+    fn fallback_mappings(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        mappings: &[ShaderMapping],
+        stages: u64,
+        sequence: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        let heap_used = mappings.iter().any(|mapping| {
+            matches!(
+                mapping.source,
+                MappingSource::ConstantOffset { .. }
+                    | MappingSource::PushIndex { .. }
+                    | MappingSource::IndirectIndex { .. }
+                    | MappingSource::IndirectIndexArray { .. }
+                    | MappingSource::ShaderRecordIndex { .. }
+                    | MappingSource::ResourceHeapData { .. }
+            )
+        });
+        if !heap_used {
+            return Ok(());
+        }
+        let Some(heap) = state.heap.resource_heap else {
+            return Ok(());
+        };
+        let Some((memory, start, end)) = heap_memory_range(capture, heap) else {
+            return Ok(());
+        };
+        push_whole_heap_read(capture, heap, stages, edges, true)?;
+        if let Some(sampler_heap) = state.heap.sampler_heap {
+            push_whole_heap_read(capture, sampler_heap, stages, edges, false)?;
+        }
+        for ((candidate, _), records) in self.descriptors.range((memory, start)..(memory, end)) {
+            if *candidate != memory {
+                continue;
+            }
+            let Some(record) = records
+                .iter()
+                .rev()
+                .find(|record| record.sequence < sequence)
+            else {
+                continue;
+            };
+            let (access, detail) = descriptor_detail(&record.resource, stages);
+            push_resource_descriptor(capture, &record.resource, access, detail, edges)?;
+        }
+        Ok(())
+    }
+}
+
+fn active_stages<'a>(
+    capture: &'a Capture,
+    state: &'a DrawState,
+    bind_point: u32,
+) -> Vec<Stage<'a>> {
+    let mut stages = Vec::new();
+    match bind_point {
+        GRAPHICS_BIND_POINT => {
+            if let Some(pipeline) = state.pipeline
+                && let Some(entry) = capture.objects.get(pipeline)
+                && let Object::GraphicsPipeline(record) = &entry.object
+            {
+                let mut visiting = BTreeSet::new();
+                collect_graphics_stages(capture, record, entry.device, &mut stages, &mut visiting);
+                if let Some(group) = state.shader_groups.get(&GRAPHICS_BIND_POINT)
+                    && let Some(group) = record.shader_groups.get(*group as usize)
+                {
+                    for stage in &group.stages {
+                        stages.push(Stage {
+                            stage_flags: stage.stage,
+                            entry_point: &stage.entry_point,
+                            module: stage.module,
+                            object: false,
+                            mappings: &stage.mappings,
+                            device: entry.device,
+                        });
+                    }
+                }
+            }
+        }
+        COMPUTE_BIND_POINT => {
+            if let Some(pipeline) = state.compute_pipeline
+                && let Some(entry) = capture.objects.get(pipeline)
+                && let Object::ComputePipeline(record) = &entry.object
+            {
+                stages.push(Stage {
+                    stage_flags: record.stage.stage,
+                    entry_point: &record.stage.entry_point,
+                    module: record.stage.module,
+                    object: false,
+                    mappings: &record.stage.mappings,
+                    device: entry.device,
+                });
+            }
+        }
+        RAY_TRACING_BIND_POINT => {
+            if let Some(pipeline) = state.ray_tracing_pipeline
+                && let Some(entry) = capture.objects.get(pipeline)
+                && let Object::RayTracingPipeline(record) = &entry.object
+            {
+                let mut visiting = BTreeSet::new();
+                collect_ray_stages(capture, record, entry.device, &mut stages, &mut visiting);
+            }
+        }
+        _ => {}
+    }
+    for (stage_flags, id) in &state.shader_objects {
+        if let Some(entry) = capture.objects.get(*id)
+            && let Object::ShaderObject(object) = &entry.object
+        {
+            stages.push(Stage {
+                stage_flags: *stage_flags,
+                entry_point: &object.entry_point,
+                module: *id,
+                object: true,
+                mappings: &object.mappings,
+                device: entry.device,
+            });
+        }
+    }
+    stages
+}
+
+fn collect_graphics_stages<'a>(
+    capture: &'a Capture,
+    pipeline: &'a lampas_model::vulkan::GraphicsPipeline,
+    device: Option<u32>,
+    stages: &mut Vec<Stage<'a>>,
+    visiting: &mut BTreeSet<ObjectId>,
+) {
+    for stage in &pipeline.stages {
+        stages.push(Stage {
+            stage_flags: stage.stage,
+            entry_point: &stage.entry_point,
+            module: stage.module,
+            object: false,
+            mappings: &stage.mappings,
+            device,
+        });
+    }
+    for library in &pipeline.libraries {
+        if !visiting.insert(*library) {
+            continue;
+        }
+        if let Some(entry) = capture.objects.get(*library)
+            && let Object::GraphicsPipeline(library_pipeline) = &entry.object
+        {
+            collect_graphics_stages(capture, library_pipeline, entry.device, stages, visiting);
+        }
+    }
+}
+
+fn collect_ray_stages<'a>(
+    capture: &'a Capture,
+    pipeline: &'a lampas_model::vulkan::RayTracingPipeline,
+    device: Option<u32>,
+    stages: &mut Vec<Stage<'a>>,
+    visiting: &mut BTreeSet<ObjectId>,
+) {
+    for stage in &pipeline.stages {
+        stages.push(Stage {
+            stage_flags: stage.stage,
+            entry_point: &stage.entry_point,
+            module: stage.module,
+            object: false,
+            mappings: &stage.mappings,
+            device,
+        });
+    }
+    for library in &pipeline.libraries {
+        if !visiting.insert(*library) {
+            continue;
+        }
+        if let Some(entry) = capture.objects.get(*library)
+            && let Object::RayTracingPipeline(library_pipeline) = &entry.object
+        {
+            collect_ray_stages(capture, library_pipeline, entry.device, stages, visiting);
+        }
+    }
+}
+
+fn entry_bindings(reflection: &Reflection, entry_point: &str) -> Vec<Binding> {
+    let index = reflection
+        .entry_points
+        .iter()
+        .position(|entry| entry.name == entry_point)
+        .or_else(|| (reflection.entry_points.len() == 1).then_some(0));
+    let bindings = index
+        .and_then(|index| reflection.bindings_of(index))
+        .map(|bindings| bindings.into_iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if bindings.is_empty() && !reflection.bindings.is_empty() && index.is_none() {
+        return reflection.bindings.clone();
+    }
+    bindings
+}
+
+fn mapping_covers(mapping: &ShaderMapping, binding: &Binding) -> bool {
+    mapping.descriptor_set == binding.group
+        && binding.binding >= mapping.first_binding
+        && binding.binding < mapping.first_binding.saturating_add(mapping.binding_count)
+        && mask_matches(mapping.resource_mask, binding.kind)
+}
+
+fn mask_matches(mask: u32, kind: BindingKind) -> bool {
+    let bit = match kind {
+        BindingKind::Sampler { .. } => RESOURCE_TYPE_SAMPLER,
+        BindingKind::SampledImage { combined: true, .. } => RESOURCE_TYPE_COMBINED_SAMPLED_IMAGE,
+        BindingKind::SampledImage {
+            combined: false, ..
+        } => RESOURCE_TYPE_SAMPLED_IMAGE,
+        BindingKind::StorageImage { read_only: true } => RESOURCE_TYPE_READ_ONLY_IMAGE,
+        BindingKind::StorageImage { read_only: false } => RESOURCE_TYPE_READ_WRITE_IMAGE,
+        BindingKind::UniformBuffer => RESOURCE_TYPE_UNIFORM_BUFFER,
+        BindingKind::StorageBuffer { read_only: true } => RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER,
+        BindingKind::StorageBuffer { read_only: false } => RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER,
+        BindingKind::AccelerationStructure => RESOURCE_TYPE_ACCELERATION_STRUCTURE,
+    };
+    mask & bit != 0
+}
+
+fn mapping_embedded_sampler(source: &MappingSource) -> bool {
+    match source {
+        MappingSource::ConstantOffset { sampler, .. }
+        | MappingSource::PushIndex { sampler, .. }
+        | MappingSource::IndirectIndex { sampler, .. }
+        | MappingSource::IndirectIndexArray { sampler, .. }
+        | MappingSource::ShaderRecordIndex { sampler, .. } => sampler.is_some(),
+        _ => false,
+    }
+}
+
+fn decode_index(raw: u32, combined: bool, kind: BindingKind) -> u32 {
+    if combined && matches!(kind, BindingKind::SampledImage { combined: true, .. }) {
+        raw & 0x000F_FFFF
+    } else {
+        raw
+    }
+}
+
+fn kind_detail(kind: BindingKind, stages: u64) -> (ResourceAccess, AccessDetail) {
+    match kind {
+        BindingKind::UniformBuffer => (ResourceAccess::Read, access::uniform_read_detail(stages)),
+        BindingKind::StorageBuffer { read_only: true } => {
+            (ResourceAccess::Read, access::storage_read_detail(stages))
+        }
+        BindingKind::StorageBuffer { read_only: false } => (
+            ResourceAccess::ReadWrite,
+            access::storage_readwrite_detail(stages),
+        ),
+        BindingKind::SampledImage { .. } | BindingKind::Sampler { .. } => {
+            (ResourceAccess::Read, access::sampled_read_detail(stages))
+        }
+        BindingKind::StorageImage { read_only: true } => {
+            (ResourceAccess::Read, access::storage_read_detail(stages))
+        }
+        BindingKind::StorageImage { read_only: false } => (
+            ResourceAccess::ReadWrite,
+            access::storage_readwrite_detail(stages),
+        ),
+        BindingKind::AccelerationStructure => (
+            ResourceAccess::Read,
+            AccessDetail::of(
+                stages,
+                access::bits::ACCELERATION_STRUCTURE_READ,
+                access::bits::NONE,
+            ),
+        ),
+    }
+}
+
+fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAccess, AccessDetail) {
+    let descriptor_type = match resource {
+        ResourceDescriptor::Buffer {
+            descriptor_type, ..
+        }
+        | ResourceDescriptor::Image {
+            descriptor_type, ..
+        }
+        | ResourceDescriptor::AccelerationStructure {
+            descriptor_type, ..
+        } => *descriptor_type,
+    };
+    match DescriptorKind::from_vulkan(descriptor_type) {
+        Some(DescriptorKind::UniformBuffer | DescriptorKind::UniformBufferDynamic) => {
+            (ResourceAccess::Read, access::uniform_read_detail(stages))
+        }
+        Some(DescriptorKind::StorageBuffer | DescriptorKind::StorageBufferDynamic) => (
+            ResourceAccess::ReadWrite,
+            access::storage_readwrite_detail(stages),
+        ),
+        Some(DescriptorKind::StorageImage | DescriptorKind::StorageTexelBuffer) => (
+            ResourceAccess::ReadWrite,
+            access::storage_readwrite_detail(stages),
+        ),
+        Some(DescriptorKind::AccelerationStructure) => (
+            ResourceAccess::Read,
+            AccessDetail::of(
+                stages,
+                access::bits::ACCELERATION_STRUCTURE_READ,
+                access::bits::NONE,
+            ),
+        ),
+        _ => (ResourceAccess::Read, access::sampled_read_detail(stages)),
+    }
+}
+
+fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool {
+    let descriptor_type = match resource {
+        ResourceDescriptor::Buffer {
+            descriptor_type, ..
+        }
+        | ResourceDescriptor::Image {
+            descriptor_type, ..
+        }
+        | ResourceDescriptor::AccelerationStructure {
+            descriptor_type, ..
+        } => *descriptor_type,
+    };
+    let Some(descriptor) = DescriptorKind::from_vulkan(descriptor_type) else {
+        return true;
+    };
+    match kind {
+        BindingKind::UniformBuffer => matches!(
+            descriptor,
+            DescriptorKind::UniformBuffer | DescriptorKind::UniformBufferDynamic
+        ),
+        BindingKind::StorageBuffer { .. } => matches!(
+            descriptor,
+            DescriptorKind::StorageBuffer | DescriptorKind::StorageBufferDynamic
+        ),
+        BindingKind::SampledImage { .. } => matches!(
+            descriptor,
+            DescriptorKind::SampledImage | DescriptorKind::CombinedImageSampler
+        ),
+        BindingKind::StorageImage { .. } => matches!(descriptor, DescriptorKind::StorageImage),
+        BindingKind::Sampler { .. } => matches!(
+            descriptor,
+            DescriptorKind::Sampler | DescriptorKind::CombinedImageSampler
+        ),
+        BindingKind::AccelerationStructure => {
+            matches!(descriptor, DescriptorKind::AccelerationStructure)
+        }
+    }
+}
+
+fn push_resource_descriptor(
+    capture: &Capture,
+    resource: &ResourceDescriptor,
+    access: ResourceAccess,
+    detail: AccessDetail,
+    edges: &mut Vec<ResourceEdge>,
+) -> Result<(), crate::Error> {
+    match resource {
+        ResourceDescriptor::Buffer {
+            buffer,
+            offset,
+            size,
+            ..
+        } => {
+            if buffer.is_none() {
+                return Ok(());
+            }
+            let span = crate::frame::buffer_span(capture, *buffer, *offset, Some(*size))?;
+            edges.push(ResourceEdge::accessed_span(*buffer, access, span).detailed(detail));
+        }
+        ResourceDescriptor::Image {
+            image, subresource, ..
+        } => {
+            if image.is_none() {
+                return Ok(());
+            }
+            let span = crate::frame::image_span(capture, *image, Some(*subresource));
+            edges.push(ResourceEdge::accessed_span(*image, access, span).detailed(detail));
+        }
+        ResourceDescriptor::AccelerationStructure { structure, .. } => {
+            if structure.is_none() {
+                return Ok(());
+            }
+            edges.push(
+                ResourceEdge::accessed_span(*structure, ResourceAccess::Read, ResourceSpan::Whole)
+                    .detailed(detail),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn heap_memory_offset(
+    capture: &Capture,
+    heap: HeapBinding,
+    descriptor_offset: u64,
+) -> Option<(ObjectId, u64)> {
+    let entry = capture.objects.get(heap.buffer)?;
+    let Object::Buffer(buffer) = &entry.object else {
+        return None;
+    };
+    let memory = buffer.memory.memory?;
+    let buffer_offset = heap.offset.checked_add(descriptor_offset)?;
+    if buffer_offset < heap.offset || buffer_offset >= heap.offset.saturating_add(heap.size) {
+        return None;
+    }
+    let memory_offset = buffer.memory.offset.checked_add(buffer_offset)?;
+    Some((memory, memory_offset))
+}
+
+fn heap_memory_range(capture: &Capture, heap: HeapBinding) -> Option<(ObjectId, u64, u64)> {
+    let entry = capture.objects.get(heap.buffer)?;
+    let Object::Buffer(buffer) = &entry.object else {
+        return None;
+    };
+    let memory = buffer.memory.memory?;
+    let start = buffer.memory.offset.checked_add(heap.offset)?;
+    let end = start.checked_add(heap.size)?;
+    Some((memory, start, end))
+}
+
+fn push_whole_heap_read(
+    capture: &Capture,
+    heap: HeapBinding,
+    stages: u64,
+    edges: &mut Vec<ResourceEdge>,
+    resource: bool,
+) -> Result<(), crate::Error> {
+    if heap.buffer.is_none() || heap.size == 0 {
+        return Ok(());
+    }
+    let span = crate::frame::buffer_span(capture, heap.buffer, heap.offset, Some(heap.size))?;
+    let detail = if resource {
+        access::resource_heap_read_detail(stages)
+    } else {
+        access::sampler_heap_read_detail(stages)
+    };
+    edges.push(ResourceEdge::read_span(heap.buffer, span).detailed(detail));
+    Ok(())
+}
+
+fn push_heap_range(
+    capture: &Capture,
+    heap: HeapBinding,
+    offset: u64,
+    length: u64,
+    stages: u64,
+    resource: bool,
+    edges: &mut Vec<ResourceEdge>,
+) -> Result<(), crate::Error> {
+    if heap.buffer.is_none() || length == 0 {
+        return Ok(());
+    }
+    if offset.saturating_add(length) > heap.size {
+        return push_whole_heap_read(capture, heap, stages, edges, resource);
+    }
+    let span = crate::frame::buffer_span(
+        capture,
+        heap.buffer,
+        heap.offset.saturating_add(offset),
+        Some(length),
+    )?;
+    let detail = if resource {
+        access::resource_heap_read_detail(stages)
+    } else {
+        access::sampler_heap_read_detail(stages)
+    };
+    edges.push(ResourceEdge::read_span(heap.buffer, span).detailed(detail));
+    Ok(())
+}
+
+fn push_buffer_read(
+    capture: &Capture,
+    buffer: ObjectId,
+    offset: u64,
+    length: u64,
+    detail: AccessDetail,
+    edges: &mut Vec<ResourceEdge>,
+) -> Result<(), crate::Error> {
+    if buffer.is_none() || length == 0 {
+        return Ok(());
+    }
+    let span = crate::frame::buffer_span(capture, buffer, offset, Some(length))?;
+    edges.push(ResourceEdge::read_span(buffer, span).detailed(detail));
+    Ok(())
+}
+
+fn buffer_at_address(
+    capture: &Capture,
+    address: u64,
+    device: Option<u32>,
+) -> Option<(ObjectId, u64)> {
+    let mut found = None;
+    for (&buffer, &base) in &capture.buffer_addresses {
+        let Some(entry) = capture.objects.get(buffer) else {
+            continue;
+        };
+        if let Some(device) = device
+            && entry.device != Some(device)
+        {
+            continue;
+        }
+        let Object::Buffer(record) = &entry.object else {
+            continue;
+        };
+        if address >= base && address < base.saturating_add(record.size) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((buffer, address - base));
+        }
+    }
+    found
+}
+
+fn acceleration_at_address(
+    capture: &Capture,
+    address: u64,
+    device: Option<u32>,
+) -> Option<ObjectId> {
+    let mut found = None;
+    for entry in capture.objects.iter() {
+        if let Some(device) = device
+            && entry.device != Some(device)
+        {
+            continue;
+        }
+        if let Object::AccelerationStructure(structure) = &entry.object
+            && structure.device_address == address
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(entry.id);
+        }
+    }
+    found
+}
+
+fn push_resolved_address(
+    capture: &Capture,
+    address: u64,
+    device: Option<u32>,
+    kind: BindingKind,
+    stages: u64,
+    edges: &mut Vec<ResourceEdge>,
+) -> Result<(), crate::Error> {
+    if address == 0 {
+        return Ok(());
+    }
+    if matches!(kind, BindingKind::AccelerationStructure) {
+        let Some(structure) = acceleration_at_address(capture, address, device) else {
+            return Ok(());
+        };
+        edges.push(
+            ResourceEdge::accessed_span(structure, ResourceAccess::Read, ResourceSpan::Whole)
+                .detailed(AccessDetail::of(
+                    stages,
+                    access::bits::ACCELERATION_STRUCTURE_READ,
+                    access::bits::NONE,
+                )),
+        );
+        return Ok(());
+    }
+    let Some((buffer, offset)) = buffer_at_address(capture, address, device) else {
+        return Ok(());
+    };
+    let (access, detail) = kind_detail(kind, stages);
+    let span = crate::frame::buffer_span(capture, buffer, offset, None)?;
+    edges.push(ResourceEdge::accessed_span(buffer, access, span).detailed(detail));
+    Ok(())
+}
+
+fn sbt_records(
+    capture: &Capture,
+    state: &DrawState,
+    stage: &Stage<'_>,
+    regions: Option<&[SbtRegion]>,
+) -> Vec<SbtRecord> {
+    let Some(regions) = regions else {
+        return Vec::new();
+    };
+    let Some(index) = stage_region_index(stage.stage_flags) else {
+        return Vec::new();
+    };
+    let Some(region) = regions.get(index) else {
+        return Vec::new();
+    };
+    if region.buffer.is_none() || region.size == 0 {
+        return Vec::new();
+    }
+    let Some(pipeline) = state.ray_tracing_pipeline else {
+        return Vec::new();
+    };
+    let handle_size = shader_group_handle_size(capture, pipeline);
+    let Some(handle_size) = handle_size else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    let (count, stride) = region
+        .size
+        .checked_div(region.stride)
+        .map_or((1, region.size), |count| (count, region.stride));
+    for index in 0..count {
+        let Some(offset) = index
+            .checked_mul(stride)
+            .and_then(|shift| region.offset.checked_add(shift))
+        else {
+            continue;
+        };
+        let Some(data_offset) = offset.checked_add(u64::from(handle_size)) else {
+            continue;
+        };
+        let data_length = stride.saturating_sub(u64::from(handle_size));
+        if data_length == 0 {
+            continue;
+        }
+        records.push(SbtRecord {
+            buffer: region.buffer,
+            data_offset,
+            data_length,
+        });
+    }
+    records
+}
+
+fn shader_group_handle_size(capture: &Capture, pipeline: ObjectId) -> Option<u32> {
+    let ranges = capture.shader_group_handles.get(&pipeline)?;
+    for (groups, data) in ranges.values() {
+        if *groups != 0 && data.len().is_multiple_of(*groups as usize) {
+            let size = data.len() / *groups as usize;
+            if size != 0 {
+                return u32::try_from(size).ok();
+            }
+        }
+    }
+    None
+}
+
+fn stage_region_index(stage_flags: u32) -> Option<usize> {
+    if stage_flags & RAYGEN_STAGE != 0 {
+        Some(0)
+    } else if stage_flags & MISS_STAGE != 0 {
+        Some(1)
+    } else if stage_flags & (ANY_HIT_STAGE | CLOSEST_HIT_STAGE | INTERSECTION_STAGE) != 0 {
+        Some(2)
+    } else if stage_flags & CALLABLE_STAGE != 0 {
+        Some(3)
+    } else {
+        None
+    }
+}

@@ -98,6 +98,7 @@ fn binding_kind_name_covers_every_variant() {
             depth: true,
             arrayed: false,
             multisampled: false,
+            combined: false,
         }
         .name(),
         "depth image"
@@ -107,16 +108,24 @@ fn binding_kind_name_covers_every_variant() {
             depth: false,
             arrayed: true,
             multisampled: true,
+            combined: true,
         }
         .name(),
         "sampled image"
     );
-    assert_eq!(BindingKind::StorageImage.name(), "storage image");
+    assert_eq!(
+        BindingKind::StorageImage { read_only: false }.name(),
+        "storage image"
+    );
     assert_eq!(
         BindingKind::Sampler { comparison: true }.name(),
         "comparison sampler"
     );
     assert_eq!(BindingKind::Sampler { comparison: false }.name(), "sampler");
+    assert_eq!(
+        BindingKind::AccelerationStructure.name(),
+        "acceleration structure"
+    );
 }
 
 #[test]
@@ -129,9 +138,11 @@ fn binding_kind_buffered_only_for_buffers() {
             depth: false,
             arrayed: false,
             multisampled: false,
+            combined: false,
         }
         .buffered()
     );
-    assert!(!BindingKind::StorageImage.buffered());
+    assert!(!BindingKind::StorageImage { read_only: false }.buffered());
     assert!(!BindingKind::Sampler { comparison: false }.buffered());
+    assert!(!BindingKind::AccelerationStructure.buffered());
 }
