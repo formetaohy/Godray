@@ -277,6 +277,7 @@ pub struct ResourceDesc {
 }
 
 pub const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
+pub const RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x100;
 
 impl ResourceDesc {
     pub fn pixel_format(&self) -> Option<PixelFormat> {
@@ -348,6 +349,10 @@ impl ResourceDesc {
 
     pub fn is_texture(&self) -> bool {
         matches!(self.kind, ResourceKind::Texture(_))
+    }
+
+    pub fn is_acceleration_structure_buffer(&self) -> bool {
+        self.is_buffer() && self.flags & RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE != 0
     }
 
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {

@@ -210,14 +210,19 @@ pub(super) unsafe fn install(hooks: &[ExportHook]) -> Result<(), String> {
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or_else(|| format!("{library}: export relay escapes module RVA range"))?;
             write_relay(stub, hook.replacement);
-            hook.original
+            match hook
+                .original
                 .compare_exchange(0, original, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| {
-                    format!(
+            {
+                Ok(_) => {}
+                Err(existing) if existing == original => {}
+                Err(_) => {
+                    return Err(format!(
                         "{library}: export hook for {} was already installed with a different entry",
                         String::from_utf8_lossy(hook.name)
-                    )
-                })?;
+                    ));
+                }
+            }
             let mut protection = PAGE_PROTECTION_FLAGS(0);
             let slot_pointer = slot as *mut c_void;
             unsafe {

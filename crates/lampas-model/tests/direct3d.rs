@@ -1054,3 +1054,491 @@ fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
         Err(Error::UnknownChunk(_))
     ));
 }
+
+#[test]
+fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
+    let address = md::BufferAddress {
+        resource: id(1),
+        offset: 16,
+    };
+    let stream = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+        subobjects: vec![
+            md::PipelineSubobject::RootSignature {
+                root_signature: Some(id(8)),
+            },
+            md::PipelineSubobject::VertexShader(vec![1, 2]),
+            md::PipelineSubobject::PixelShader(vec![3]),
+            md::PipelineSubobject::DomainShader(vec![4]),
+            md::PipelineSubobject::HullShader(vec![5]),
+            md::PipelineSubobject::GeometryShader(vec![6]),
+            md::PipelineSubobject::ComputeShader(vec![7]),
+            md::PipelineSubobject::AmplificationShader(vec![8]),
+            md::PipelineSubobject::MeshShader(vec![9, 10]),
+            md::PipelineSubobject::StreamOutput(md::StreamOutput {
+                entries: vec![md::StreamOutputEntry {
+                    stream: 0,
+                    semantic_name: "SV_Position".to_owned(),
+                    semantic_index: 0,
+                    start_component: 0,
+                    component_count: 4,
+                    output_slot: 0,
+                }],
+                buffer_strides: vec![16],
+                rasterized_stream: 0,
+            }),
+            md::PipelineSubobject::Blend(Box::new(md::BlendDesc {
+                alpha_to_coverage_enable: false,
+                independent_blend_enable: false,
+                render_targets: [md::RenderTargetBlend {
+                    blend_enable: false,
+                    logic_op_enable: false,
+                    src_blend: 1,
+                    dest_blend: 2,
+                    blend_op: 1,
+                    src_blend_alpha: 1,
+                    dest_blend_alpha: 2,
+                    blend_op_alpha: 1,
+                    logic_op: 0,
+                    render_target_write_mask: 0xf,
+                }; 8],
+            })),
+            md::PipelineSubobject::SampleMask(0xffff_ffff),
+            md::PipelineSubobject::Rasterizer(md::RasterizerDesc {
+                fill_mode: 3,
+                cull_mode: 1,
+                front_counter_clockwise: false,
+                depth_bias: 0,
+                depth_bias_clamp: 0.0,
+                slope_scaled_depth_bias: 0.0,
+                depth_clip_enable: true,
+                multisample_enable: false,
+                antialiased_line_enable: false,
+                forced_sample_count: 0,
+                conservative_raster: 0,
+            }),
+            md::PipelineSubobject::DepthStencil(md::DepthStencilDesc {
+                depth_enable: true,
+                depth_write_mask: 1,
+                depth_func: 2,
+                stencil_enable: false,
+                stencil_read_mask: 0xff,
+                stencil_write_mask: 0xff,
+                front_face: md::DepthStencilOp {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 3,
+                    stencil_func: 2,
+                },
+                back_face: md::DepthStencilOp {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 3,
+                    stencil_func: 2,
+                },
+            }),
+            md::PipelineSubobject::InputLayout(vec![md::InputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                format: 6,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            }]),
+            md::PipelineSubobject::IbStripCutValue(0),
+            md::PipelineSubobject::PrimitiveTopology(3),
+            md::PipelineSubobject::RenderTargetFormats {
+                num_render_targets: 1,
+                formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            },
+            md::PipelineSubobject::DepthStencilFormat(45),
+            md::PipelineSubobject::SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            md::PipelineSubobject::NodeMask(1),
+            md::PipelineSubobject::CachedPso(vec![11, 12]),
+            md::PipelineSubobject::Flags(1),
+            md::PipelineSubobject::DepthStencil1(md::DepthStencilDesc1 {
+                depth_enable: true,
+                depth_write_mask: 1,
+                depth_func: 2,
+                stencil_enable: false,
+                stencil_read_mask: 0xff,
+                stencil_write_mask: 0xff,
+                front_face: md::DepthStencilOp {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 3,
+                    stencil_func: 2,
+                },
+                back_face: md::DepthStencilOp {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 3,
+                    stencil_func: 2,
+                },
+                depth_bounds_test_enable: true,
+            }),
+            md::PipelineSubobject::ViewInstancing {
+                locations: vec![md::ViewInstanceLocation {
+                    viewport_array_index: 0,
+                    render_target_array_index: 1,
+                }],
+                flags: 1,
+            },
+            md::PipelineSubobject::DepthStencil2(md::DepthStencilDesc2 {
+                depth_enable: true,
+                depth_write_mask: 1,
+                depth_func: 2,
+                stencil_enable: true,
+                front_face: md::DepthStencilOp1 {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 3,
+                    stencil_func: 2,
+                    stencil_read_mask: 0x0f,
+                    stencil_write_mask: 0xf0,
+                },
+                back_face: md::DepthStencilOp1 {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 3,
+                    stencil_func: 2,
+                    stencil_read_mask: 0x0f,
+                    stencil_write_mask: 0xf0,
+                },
+                depth_bounds_test_enable: true,
+            }),
+            md::PipelineSubobject::Rasterizer1(md::RasterizerDesc1 {
+                fill_mode: 3,
+                cull_mode: 1,
+                front_counter_clockwise: false,
+                depth_bias: 1.0,
+                depth_bias_clamp: 2.0,
+                slope_scaled_depth_bias: 3.0,
+                depth_clip_enable: true,
+                multisample_enable: false,
+                antialiased_line_enable: false,
+                forced_sample_count: 0,
+                conservative_raster: 0,
+            }),
+            md::PipelineSubobject::Rasterizer2(md::RasterizerDesc2 {
+                fill_mode: 3,
+                cull_mode: 1,
+                front_counter_clockwise: false,
+                depth_bias: 1.0,
+                depth_bias_clamp: 2.0,
+                slope_scaled_depth_bias: 3.0,
+                depth_clip_enable: true,
+                line_rasterization_mode: 1,
+                forced_sample_count: 0,
+                conservative_raster: 0,
+            }),
+        ],
+    }));
+    round_trip(md::Record::Pipeline {
+        id: id(9),
+        pipeline: stream,
+    });
+
+    let subobjects = vec![
+        md::StateSubobject::StateObjectConfig { flags: 0 },
+        md::StateSubobject::GlobalRootSignature {
+            root_signature: Some(id(8)),
+        },
+        md::StateSubobject::LocalRootSignature {
+            root_signature: None,
+        },
+        md::StateSubobject::DxilLibrary {
+            library: vec![1, 2, 3],
+            exports: vec![md::ShaderExport {
+                name: "RayGen".to_owned(),
+                rename: Some("OldRayGen".to_owned()),
+                flags: 0,
+            }],
+        },
+        md::StateSubobject::ExistingCollection {
+            collection: Some(id(7)),
+        },
+        md::StateSubobject::SubobjectToExportsAssociation {
+            subobject: 1,
+            exports: vec!["RayGen".to_owned()],
+        },
+        md::StateSubobject::DxilSubobjectToExportsAssociation {
+            subobject_name: "Subobject".to_owned(),
+            exports: vec!["Miss".to_owned()],
+        },
+        md::StateSubobject::HitGroup {
+            export_name: "HitGroup".to_owned(),
+            kind: 0,
+            any_hit: None,
+            closest_hit: Some("ClosestHit".to_owned()),
+            intersection: Some("Intersection".to_owned()),
+        },
+        md::StateSubobject::RaytracingShaderConfig {
+            max_payload_size: 16,
+            max_attribute_size: 8,
+        },
+        md::StateSubobject::RaytracingPipelineConfig {
+            max_trace_recursion_depth: 2,
+        },
+        md::StateSubobject::RaytracingPipelineConfig1 {
+            max_trace_recursion_depth: 3,
+            flags: 1,
+        },
+        md::StateSubobject::NodeMask { node_mask: 1 },
+        md::StateSubobject::Flags { flags: 0 },
+        md::StateSubobject::GenericProgram {
+            program_name: "Program".to_owned(),
+            exports: vec!["Node".to_owned()],
+            subobjects: vec![1, 2],
+        },
+        md::StateSubobject::WorkGraph {
+            program_name: "Program".to_owned(),
+            flags: 1,
+            entrypoints: vec![md::NodeId {
+                name: "Node".to_owned(),
+                array_index: 0,
+            }],
+            nodes: vec![md::WorkGraphNode {
+                node_type: 0,
+                shader: "NodeShader".to_owned(),
+                overrides_type: 1,
+                overrides: md::NodeOverrides {
+                    local_root_arguments_table_index: Some(2),
+                    program_entry: Some(true),
+                    new_name: Some(md::NodeId {
+                        name: "Renamed".to_owned(),
+                        array_index: 1,
+                    }),
+                    share_input_of: Some(md::NodeId {
+                        name: "Other".to_owned(),
+                        array_index: 2,
+                    }),
+                    dispatch_grid: Some([1, 2, 3]),
+                    max_dispatch_grid: Some([4, 5, 6]),
+                    output_overrides: vec![md::NodeOutputOverride {
+                        output_index: 0,
+                        new_name: Some(md::NodeId {
+                            name: "Out".to_owned(),
+                            array_index: 3,
+                        }),
+                        allow_sparse_nodes: Some(true),
+                        max_records: Some(8),
+                        max_records_shared_with_output_index: None,
+                    }],
+                },
+            }],
+        },
+    ];
+    let root_count = subobjects.len() as u32;
+    round_trip(md::Record::StateObject {
+        id: id(10),
+        state_object: md::StateObject {
+            base: Some(id(7)),
+            desc: md::StateObjectDesc {
+                object_type: 4,
+                roots: (0..root_count).collect(),
+                subobjects,
+            },
+        },
+    });
+    round_trip(md::Record::StateObjectIdentifier(
+        md::StateObjectIdentifier {
+            state_object: id(10),
+            kind: md::IdentifierKind::Shader,
+            name: "RayGen".to_owned(),
+            data: vec![9; 32],
+        },
+    ));
+    round_trip(md::Record::StateObjectIdentifier(
+        md::StateObjectIdentifier {
+            state_object: id(10),
+            kind: md::IdentifierKind::Program,
+            name: "Program".to_owned(),
+            data: vec![8; 32],
+        },
+    ));
+    round_trip(md::Record::BufferAddress {
+        resource: id(1),
+        address: 0x1234_5678_9abc_0000,
+    });
+    round_trip(md::Record::Descriptor {
+        frame: 1,
+        heap: id(20),
+        index: 1,
+        descriptor: md::Descriptor::ShaderResourceView {
+            resource: None,
+            desc: Some(md::SrvDesc {
+                format: 0,
+                component_mapping: 0x1688,
+                dimension: md::SrvDimension::AccelerationStructure {
+                    location: Some(address),
+                },
+            }),
+        },
+    });
+
+    let commands = vec![
+        md::Command::SetStateObject {
+            state_object: Some(id(10)),
+        },
+        md::Command::SetStateObject { state_object: None },
+        md::Command::BuildRaytracingAccelerationStructure {
+            build: md::AccelerationStructureBuild {
+                destination: address,
+                inputs: md::AccelerationStructureInputs::BottomLevel {
+                    flags: 4,
+                    descs_layout: 0,
+                    geometries: vec![
+                        md::AccelerationStructureGeometry::Triangles {
+                            flags: 1,
+                            triangles: md::TrianglesGeometry {
+                                transform: Some(address),
+                                index_format: 57,
+                                vertex_format: 6,
+                                index_count: 3,
+                                vertex_count: 3,
+                                index_buffer: Some(address),
+                                vertex_buffer: Some(md::BufferStride {
+                                    address,
+                                    stride: 12,
+                                }),
+                            },
+                        },
+                        md::AccelerationStructureGeometry::Aabbs {
+                            flags: 0,
+                            aabbs: md::AabbGeometry {
+                                count: 2,
+                                aabbs: Some(md::BufferStride {
+                                    address,
+                                    stride: 24,
+                                }),
+                            },
+                        },
+                    ],
+                },
+                source: None,
+                scratch: Some(md::BufferAddress {
+                    resource: id(2),
+                    offset: 256,
+                }),
+                postbuild: vec![md::PostbuildInfo {
+                    destination: address,
+                    info_type: 0,
+                }],
+            },
+        },
+        md::Command::BuildRaytracingAccelerationStructure {
+            build: md::AccelerationStructureBuild {
+                destination: address,
+                inputs: md::AccelerationStructureInputs::TopLevel {
+                    flags: 4,
+                    descs_layout: 0,
+                    num_descs: 1,
+                    instance_descs: Some(address),
+                },
+                source: Some(address),
+                scratch: None,
+                postbuild: vec![],
+            },
+        },
+        md::Command::EmitRaytracingPostbuildInfo {
+            emit: md::AccelerationStructureEmit {
+                destination: address,
+                info_type: 2,
+                sources: vec![address],
+            },
+        },
+        md::Command::CopyRaytracingAccelerationStructure {
+            copy: md::AccelerationStructureCopy {
+                destination: address,
+                source: md::BufferAddress {
+                    resource: id(2),
+                    offset: 0,
+                },
+                mode: 1,
+            },
+        },
+        md::Command::DispatchRays {
+            desc: md::DispatchRaysDesc {
+                ray_generation: Some(md::BufferRange { address, size: 32 }),
+                miss: Some(md::BufferRangeStride {
+                    address,
+                    size: 32,
+                    stride: 32,
+                }),
+                hit_group: Some(md::BufferRangeStride {
+                    address,
+                    size: 64,
+                    stride: 32,
+                }),
+                callable: None,
+                width: 2,
+                height: 3,
+                depth: 4,
+            },
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::GenericPipeline {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [1, 2, 3, 4],
+                },
+            },
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::RaytracingPipeline {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [5, 6, 7, 8],
+                },
+            },
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::WorkGraph {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [9, 10, 11, 12],
+                },
+                flags: 1,
+                backing_memory: Some(md::BufferRange {
+                    address,
+                    size: 4096,
+                }),
+                node_local_root_arguments_table: Some(md::BufferRangeStride {
+                    address,
+                    size: 64,
+                    stride: 16,
+                }),
+            },
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::NodeCpu(md::NodeCpuInput {
+                entrypoint_index: 1,
+                num_records: 2,
+                record_stride: 8,
+                records: vec![1; 16],
+            }),
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::NodeGpu(address),
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::MultiNodeCpu(vec![md::NodeCpuInput {
+                entrypoint_index: 0,
+                num_records: 1,
+                record_stride: 4,
+                records: vec![2; 4],
+            }]),
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::MultiNodeGpu(address),
+        },
+    ];
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Execute {
+            queue: id(20),
+            commands,
+        },
+    });
+}

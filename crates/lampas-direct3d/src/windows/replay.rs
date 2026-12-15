@@ -18,7 +18,7 @@ use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
 };
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
-use crate::windows::translate::{pipeline, resource, signature, view};
+use crate::windows::translate::{pipeline, resource, signature, state_object, view};
 
 #[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
@@ -34,6 +34,143 @@ pub struct Comparison {
     pub differing_resources: Vec<u32>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
+}
+
+#[derive(Default)]
+struct Relocation {
+    addresses: BTreeMap<u64, (u64, u64)>,
+    inverse_addresses: BTreeMap<u64, (u64, u64)>,
+    identifiers: BTreeMap<[u8; 32], [u8; 32]>,
+    inverse_identifiers: BTreeMap<[u8; 32], [u8; 32]>,
+}
+
+fn lookup_address(map: &BTreeMap<u64, (u64, u64)>, value: u64) -> Option<u64> {
+    let (&base, &(size, target)) = map.range(..=value).next_back()?;
+    if size == 0 {
+        return (value == base).then_some(target);
+    }
+    let offset = value - base;
+    (offset < size).then_some(target + offset)
+}
+
+impl Relocation {
+    fn insert_address(&mut self, captured: u64, replay: u64, size: u64) -> Result<(), Error> {
+        if self.addresses.contains_key(&captured) || self.inverse_addresses.contains_key(&replay) {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 replay buffer address relocation conflicts at 0x{captured:x} -> 0x{replay:x}"
+            )));
+        }
+        self.addresses.insert(captured, (size, replay));
+        self.inverse_addresses.insert(replay, (size, captured));
+        Ok(())
+    }
+
+    fn insert_identifier(&mut self, captured: &[u8], replay: &[u8]) -> Result<(), Error> {
+        if captured.len() != 32 || replay.len() != 32 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 replay identifier has {}/{} bytes, expected 32",
+                captured.len(),
+                replay.len()
+            )));
+        }
+        let captured: [u8; 32] = captured.try_into().expect("checked identifier length");
+        let replay: [u8; 32] = replay.try_into().expect("checked identifier length");
+        if let Some(existing) = self.identifiers.get(&captured)
+            && *existing != replay
+        {
+            return Err(Error::Windows(
+                "Direct3D 12 replay shader identifier relocation conflicts".to_owned(),
+            ));
+        }
+        if let Some(existing) = self.inverse_identifiers.get(&replay)
+            && *existing != captured
+        {
+            return Err(Error::Windows(
+                "Direct3D 12 replay shader identifier inverse relocation conflicts".to_owned(),
+            ));
+        }
+        self.identifiers.insert(captured, replay);
+        self.inverse_identifiers.insert(replay, captured);
+        Ok(())
+    }
+
+    fn rewrite(
+        data: &mut [u8],
+        base_offset: u64,
+        addresses: &BTreeMap<u64, (u64, u64)>,
+        identifiers: &BTreeMap<[u8; 32], [u8; 32]>,
+    ) {
+        if addresses.is_empty() && identifiers.is_empty() {
+            return;
+        }
+        let alignment = ((8 - (base_offset % 8)) % 8) as usize;
+        let mut offset = alignment;
+        while offset + 8 <= data.len() {
+            if !addresses.is_empty() {
+                let value = u64::from_le_bytes(
+                    data[offset..offset + 8]
+                        .try_into()
+                        .expect("eight byte address slice"),
+                );
+                if let Some(target) = lookup_address(addresses, value) {
+                    data[offset..offset + 8].copy_from_slice(&target.to_le_bytes());
+                }
+            }
+            if !identifiers.is_empty() && offset + 32 <= data.len() {
+                let key: [u8; 32] = data[offset..offset + 32]
+                    .try_into()
+                    .expect("thirty-two byte identifier slice");
+                if let Some(target) = identifiers.get(&key) {
+                    data[offset..offset + 32].copy_from_slice(target);
+                }
+            }
+            offset += 8;
+        }
+    }
+
+    fn forward(&self, data: &mut [u8], base_offset: u64) {
+        Self::rewrite(data, base_offset, &self.addresses, &self.identifiers);
+    }
+
+    fn inverse(&self, data: &mut [u8], base_offset: u64) {
+        Self::rewrite(
+            data,
+            base_offset,
+            &self.inverse_addresses,
+            &self.inverse_identifiers,
+        );
+    }
+
+    fn program_identifier(
+        &self,
+        identifier: &md::ProgramIdentifier,
+    ) -> Result<D3D12_PROGRAM_IDENTIFIER, Error> {
+        let mut captured = Vec::with_capacity(32);
+        for word in identifier.opaque_data {
+            captured.extend_from_slice(&word.to_le_bytes());
+        }
+        let key: [u8; 32] = captured
+            .as_slice()
+            .try_into()
+            .expect("program identifier is thirty-two bytes");
+        let mapped = self.identifiers.get(&key).ok_or_else(|| {
+            Error::Windows(
+                "Direct3D 12 SetProgram used a program identifier that was not recorded by capture"
+                    .to_owned(),
+            )
+        })?;
+        let mut opaque_data = [0u64; 4];
+        for (index, word) in opaque_data.iter_mut().enumerate() {
+            *word = u64::from_le_bytes(
+                mapped[index * 8..(index + 1) * 8]
+                    .try_into()
+                    .expect("program identifier word"),
+            );
+        }
+        Ok(D3D12_PROGRAM_IDENTIFIER {
+            OpaqueData: opaque_data,
+        })
+    }
 }
 
 struct Event(HANDLE);
@@ -169,6 +306,11 @@ struct ReplayState {
     resources: BTreeMap<ObjectId, ReplayResource>,
     roots: BTreeMap<ObjectId, ID3D12RootSignature>,
     pipelines: BTreeMap<ObjectId, ID3D12PipelineState>,
+    state_objects: BTreeMap<ObjectId, ID3D12StateObject>,
+    state_object_types: BTreeMap<ObjectId, u32>,
+    bound_state_object: Option<ObjectId>,
+    bound_program: Option<u8>,
+    relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
     query_heaps: BTreeMap<ObjectId, ID3D12QueryHeap>,
@@ -321,6 +463,11 @@ impl ReplayState {
             resources: BTreeMap::new(),
             roots: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            state_objects: BTreeMap::new(),
+            state_object_types: BTreeMap::new(),
+            bound_state_object: None,
+            bound_program: None,
+            relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
             memory_heaps: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
@@ -400,6 +547,64 @@ impl ReplayState {
                     .map_err(windows_error("CreateRootSignature"))?;
             state.roots.insert(id, signature);
         }
+        for (&id, model) in &capture.state_objects {
+            let built = {
+                let mut resolve_root = |root: ObjectId| -> *mut c_void {
+                    state
+                        .roots
+                        .get(&root)
+                        .map_or(std::ptr::null_mut(), Interface::as_raw)
+                };
+                let mut resolve_collection = |collection: ObjectId| -> *mut c_void {
+                    state
+                        .state_objects
+                        .get(&collection)
+                        .map_or(std::ptr::null_mut(), Interface::as_raw)
+                };
+                state_object::BuiltStateObject::build(
+                    &model.desc,
+                    &mut resolve_root,
+                    &mut resolve_collection,
+                )
+                .map_err(Error::Windows)?
+            };
+            let raw_device = Interface::as_raw(&state.device);
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let result = if let Some(base) = model.base {
+                let base_raw = Interface::as_raw(state.state_object(base)?);
+                let vtable = unsafe { &**(raw_device as *const *const ID3D12Device7_Vtbl) };
+                unsafe {
+                    (vtable.AddToStateObject)(
+                        raw_device,
+                        built.desc(),
+                        base_raw,
+                        &ID3D12StateObject::IID,
+                        &mut raw,
+                    )
+                }
+            } else {
+                let vtable = unsafe { &**(raw_device as *const *const ID3D12Device5_Vtbl) };
+                unsafe {
+                    (vtable.CreateStateObject)(
+                        raw_device,
+                        built.desc(),
+                        &ID3D12StateObject::IID,
+                        &mut raw,
+                    )
+                }
+            };
+            if result.0 < 0 || raw.is_null() {
+                return Err(Error::Windows(format!(
+                    "CreateStateObject for state object {} failed: 0x{:08x}",
+                    id.raw(),
+                    result.0
+                )));
+            }
+            state.state_object_types.insert(id, model.desc.object_type);
+            state
+                .state_objects
+                .insert(id, unsafe { ID3D12StateObject::from_raw(raw) });
+        }
         for (&id, heap) in &capture.descriptor_heaps {
             let descriptor = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE(heap.heap_type as i32),
@@ -453,6 +658,34 @@ impl ReplayState {
                         .map_err(Error::Windows)?;
                     unsafe { state.device.CreateComputePipelineState(&built.desc) }
                         .map_err(windows_error("CreateComputePipelineState"))?
+                }
+                md::PipelineDesc::Stream(_) => {
+                    let mut resolve_root = |root: ObjectId| -> *mut c_void {
+                        state
+                            .roots
+                            .get(&root)
+                            .map_or(std::ptr::null_mut(), Interface::as_raw)
+                    };
+                    let built = pipeline::BuiltStreamPipeline::build(desc, &mut resolve_root)
+                        .map_err(Error::Windows)?;
+                    let raw_device = Interface::as_raw(&state.device);
+                    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device2_Vtbl) };
+                    let mut raw: *mut c_void = std::ptr::null_mut();
+                    let result = unsafe {
+                        (vtable.CreatePipelineState)(
+                            raw_device,
+                            &built.desc,
+                            &ID3D12PipelineState::IID,
+                            &mut raw,
+                        )
+                    };
+                    if result.0 < 0 || raw.is_null() {
+                        return Err(Error::Windows(format!(
+                            "CreatePipelineState failed: 0x{:08x}",
+                            result.0
+                        )));
+                    }
+                    unsafe { ID3D12PipelineState::from_raw(raw) }
                 }
             };
             state.pipelines.insert(id, pipeline);
@@ -512,6 +745,7 @@ impl ReplayState {
         for (reference, descriptor) in capture.descriptors_for_frame(frame) {
             create_descriptor(&state, reference, descriptor)?;
         }
+        state.relocation = build_relocation(capture, &state)?;
         Ok(state)
     }
 
@@ -520,6 +754,37 @@ impl ReplayState {
             .get(&id)
             .map(|entry| Interface::as_raw(&entry.resource))
             .ok_or(Error::MissingResource { resource: id.raw() })
+    }
+
+    fn buffer_address(&self, address: md::BufferAddress) -> Result<u64, Error> {
+        let entry = self
+            .resources
+            .get(&address.resource)
+            .ok_or(Error::MissingResource {
+                resource: address.resource.raw(),
+            })?;
+        let size = entry.desc.buffer_size().ok_or_else(|| {
+            Error::Windows(format!(
+                "Direct3D 12 replay address referenced non-buffer resource {}",
+                address.resource.raw()
+            ))
+        })?;
+        if (size == 0 && address.offset != 0) || (size != 0 && address.offset >= size) {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 replay address offset {} exceeds buffer {} size {size}",
+                address.offset,
+                address.resource.raw()
+            )));
+        }
+        Ok(entry.gpu_base + address.offset)
+    }
+
+    fn state_object(&self, id: ObjectId) -> Result<&ID3D12StateObject, Error> {
+        self.state_objects
+            .get(&id)
+            .ok_or(Error::MissingStateObject {
+                state_object: id.raw(),
+            })
     }
 
     fn memory_heap_raw(&self, id: ObjectId) -> Result<*mut c_void, Error> {
@@ -617,6 +882,71 @@ impl ReplayState {
         self.in_flight.clear();
         Ok(())
     }
+}
+
+fn replay_identifier(
+    state: &ReplayState,
+    state_object: ObjectId,
+    kind: md::IdentifierKind,
+    name: &str,
+) -> Result<Vec<u8>, Error> {
+    let object = state.state_object(state_object)?;
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    let name = windows::core::PCWSTR(wide.as_ptr());
+    match kind {
+        md::IdentifierKind::Shader => {
+            let properties: ID3D12StateObjectProperties = object.cast().map_err(|error| {
+                Error::Windows(format!(
+                    "replay state object {} has no shader properties: {error}",
+                    state_object.raw()
+                ))
+            })?;
+            let pointer = unsafe { properties.GetShaderIdentifier(name) };
+            if pointer.is_null() {
+                return Err(Error::Windows(format!(
+                    "replay state object {} has no shader identifier for export {name:?}",
+                    state_object.raw()
+                )));
+            }
+            Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 32) }.to_vec())
+        }
+        md::IdentifierKind::Program => {
+            let properties: ID3D12StateObjectProperties1 = object.cast().map_err(|error| {
+                Error::Windows(format!(
+                    "replay state object {} has no program properties: {error}",
+                    state_object.raw()
+                ))
+            })?;
+            let identifier = unsafe { properties.GetProgramIdentifier(name) };
+            let mut data = Vec::with_capacity(32);
+            for word in identifier.OpaqueData {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            Ok(data)
+        }
+    }
+}
+
+fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation, Error> {
+    let mut relocation = Relocation::default();
+    for (&resource, &captured_base) in &capture.buffer_addresses {
+        let Some(entry) = state.resources.get(&resource) else {
+            continue;
+        };
+        let Some(size) = entry.desc.buffer_size() else {
+            continue;
+        };
+        if captured_base == 0 || entry.gpu_base == 0 {
+            continue;
+        }
+        relocation.insert_address(captured_base, entry.gpu_base, size)?;
+    }
+    for ((state_object, kind, name), captured) in &capture.state_object_identifiers {
+        let replay = replay_identifier(state, *state_object, *kind, name)?;
+        relocation.insert_identifier(captured, &replay)?;
+    }
+    Ok(relocation)
 }
 
 fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<ReplayResource, Error> {
@@ -727,7 +1057,17 @@ fn create_descriptor(
                 Some(id) => state.resource_raw(*id)?,
                 None => std::ptr::null_mut(),
             };
-            let view_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = desc.map(view::srv_to_windows);
+            let acceleration_structure_location = match desc {
+                Some(desc) => match desc.dimension {
+                    md::SrvDimension::AccelerationStructure {
+                        location: Some(location),
+                    } => state.buffer_address(location)?,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            let view_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> =
+                desc.map(|desc| view::srv_to_windows(desc, acceleration_structure_location));
             let pointer = view_desc
                 .as_ref()
                 .map_or(std::ptr::null(), std::ptr::from_ref);
@@ -1377,6 +1717,8 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
             .get(&id)
             .ok_or(Error::MissingResource { resource: id.raw() })?;
         if entry.desc.is_buffer() {
+            let mut data = data.to_vec();
+            state.relocation.forward(&mut data, 0);
             let size = entry.desc.buffer_size().unwrap_or(0);
             if data.len() as u64 != size {
                 return Err(Error::Windows(format!(
@@ -1386,7 +1728,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                 )));
             }
             match entry.desc.heap {
-                md::HeapType::Upload | md::HeapType::Readback => map_write(&entry.resource, data)?,
+                md::HeapType::Upload | md::HeapType::Readback => map_write(&entry.resource, &data)?,
                 md::HeapType::Default => {
                     let staging = create_buffer(
                         &state.device,
@@ -1394,7 +1736,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                         size,
                         D3D12_RESOURCE_STATE_GENERIC_READ,
                     )?;
-                    map_write(&staging, data)?;
+                    map_write(&staging, &data)?;
                     jobs.push(Job::Buffer { id, staging, size });
                 }
             }
@@ -1918,26 +2260,34 @@ fn record_command(
             })?;
             unsafe { list.CopyResource(&destination.resource, &source.resource) };
         }
-        md::Command::SetPipelineState { pipeline } => match pipeline {
-            Some(id) => {
-                let pipeline = state
-                    .pipelines
-                    .get(id)
-                    .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
-                unsafe { list.SetPipelineState(pipeline) };
+        md::Command::SetPipelineState { pipeline } => {
+            state.bound_state_object = None;
+            state.bound_program = None;
+            match pipeline {
+                Some(id) => {
+                    let pipeline = state
+                        .pipelines
+                        .get(id)
+                        .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
+                    unsafe { list.SetPipelineState(pipeline) };
+                }
+                None => unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) },
             }
-            None => unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) },
-        },
-        md::Command::ClearState { pipeline } => match pipeline {
-            Some(id) => {
-                let pipeline = state
-                    .pipelines
-                    .get(id)
-                    .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
-                unsafe { list.ClearState(pipeline) };
+        }
+        md::Command::ClearState { pipeline } => {
+            state.bound_state_object = None;
+            state.bound_program = None;
+            match pipeline {
+                Some(id) => {
+                    let pipeline = state
+                        .pipelines
+                        .get(id)
+                        .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
+                    unsafe { list.ClearState(pipeline) };
+                }
+                None => unsafe { list.ClearState(None::<&ID3D12PipelineState>) },
             }
-            None => unsafe { list.ClearState(None::<&ID3D12PipelineState>) },
-        },
+        }
         md::Command::SetDescriptorHeaps { heaps } => {
             let mut values: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(heaps.len());
             for heap in heaps {
@@ -2644,8 +2994,416 @@ fn record_command(
                 ))
             };
         }
+        md::Command::SetStateObject { state_object } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            match state_object {
+                Some(id) => {
+                    let object = state.state_object(*id)?;
+                    unsafe { list4.SetPipelineState1(object) };
+                }
+                None => unsafe { list4.SetPipelineState1(None::<&ID3D12StateObject>) },
+            }
+            state.bound_state_object = *state_object;
+        }
+        md::Command::BuildRaytracingAccelerationStructure { build } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let destination = state.buffer_address(build.destination)?;
+            let source = match build.source {
+                Some(address) => state.buffer_address(address)?,
+                None => 0,
+            };
+            let scratch = match build.scratch {
+                Some(address) => state.buffer_address(address)?,
+                None => 0,
+            };
+            let postbuild = build
+                .postbuild
+                .iter()
+                .map(|info| {
+                    Ok(
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer: state.buffer_address(info.destination)?,
+                            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE(
+                                info.info_type as i32,
+                            ),
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let (inputs, _geometries) = match &build.inputs {
+                md::AccelerationStructureInputs::TopLevel {
+                    flags,
+                    descs_layout,
+                    num_descs,
+                    instance_descs,
+                } => {
+                    let instances = match instance_descs {
+                        Some(address) => state.buffer_address(*address)?,
+                        None => 0,
+                    };
+                    (
+                        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+                                *flags as i32,
+                            ),
+                            NumDescs: *num_descs,
+                            DescsLayout: D3D12_ELEMENTS_LAYOUT(*descs_layout as i32),
+                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                                InstanceDescs: instances,
+                            },
+                        },
+                        Vec::new(),
+                    )
+                }
+                md::AccelerationStructureInputs::BottomLevel {
+                    flags,
+                    geometries: source_geometries,
+                    ..
+                } => {
+                    let geometries = source_geometries
+                        .iter()
+                        .map(|geometry| replay_geometry(state, geometry))
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    let num_descs = geometries.len() as u32;
+                    let input = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(*flags as i32),
+                        NumDescs: num_descs,
+                        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                            pGeometryDescs: if geometries.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                geometries.as_ptr()
+                            },
+                        },
+                    };
+                    (input, geometries)
+                }
+            };
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: destination,
+                Inputs: inputs,
+                SourceAccelerationStructureData: source,
+                ScratchAccelerationStructureData: scratch,
+            };
+            unsafe {
+                list4.BuildRaytracingAccelerationStructure(
+                    &desc,
+                    if postbuild.is_empty() {
+                        None
+                    } else {
+                        Some(postbuild.as_slice())
+                    },
+                )
+            };
+        }
+        md::Command::EmitRaytracingPostbuildInfo { emit } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: state.buffer_address(emit.destination)?,
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE(
+                    emit.info_type as i32,
+                ),
+            };
+            let sources = emit
+                .sources
+                .iter()
+                .map(|source| state.buffer_address(*source))
+                .collect::<Result<Vec<_>, Error>>()?;
+            unsafe { list4.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &sources) };
+        }
+        md::Command::CopyRaytracingAccelerationStructure { copy } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let destination = state.buffer_address(copy.destination)?;
+            let source = state.buffer_address(copy.source)?;
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    destination,
+                    source,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE(copy.mode as i32),
+                )
+            };
+        }
+        md::Command::DispatchRays { desc } => {
+            let bound = state.bound_state_object.ok_or_else(|| {
+                Error::Windows(
+                    "Direct3D 12 DispatchRays requires a bound raytracing state object".to_owned(),
+                )
+            })?;
+            if state.state_object_types.get(&bound).copied() != Some(3) {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 DispatchRays requires a raytracing pipeline state object, got state object {}",
+                    bound.raw()
+                )));
+            }
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let ray_generation = replay_range(state, desc.ray_generation)?;
+            let miss = replay_range_stride(state, desc.miss)?;
+            let hit_group = replay_range_stride(state, desc.hit_group)?;
+            let callable = replay_range_stride(state, desc.callable)?;
+            let native = D3D12_DISPATCH_RAYS_DESC {
+                RayGenerationShaderRecord: ray_generation,
+                MissShaderTable: miss,
+                HitGroupTable: hit_group,
+                CallableShaderTable: callable,
+                Width: desc.width,
+                Height: desc.height,
+                Depth: desc.depth,
+            };
+            unsafe { list4.DispatchRays(&native) };
+        }
+        md::Command::SetProgram { program } => {
+            let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
+            })?;
+            let mut native = D3D12_SET_PROGRAM_DESC::default();
+            let program_kind = match program {
+                md::SetProgram::GenericPipeline { program_identifier } => {
+                    native.Type = D3D12_PROGRAM_TYPE_GENERIC_PIPELINE;
+                    native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
+                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                            ProgramIdentifier: state
+                                .relocation
+                                .program_identifier(program_identifier)?,
+                        },
+                    };
+                    0
+                }
+                md::SetProgram::RaytracingPipeline { program_identifier } => {
+                    native.Type = D3D12_PROGRAM_TYPE_RAYTRACING_PIPELINE;
+                    native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
+                        RaytracingPipeline: D3D12_SET_RAYTRACING_PIPELINE_DESC {
+                            ProgramIdentifier: state
+                                .relocation
+                                .program_identifier(program_identifier)?,
+                        },
+                    };
+                    1
+                }
+                md::SetProgram::WorkGraph {
+                    program_identifier,
+                    flags,
+                    backing_memory,
+                    node_local_root_arguments_table,
+                } => {
+                    let backing_memory = match backing_memory {
+                        Some(range) => D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+                            StartAddress: state.buffer_address(range.address)?,
+                            SizeInBytes: range.size,
+                        },
+                        None => D3D12_GPU_VIRTUAL_ADDRESS_RANGE::default(),
+                    };
+                    let node_table = match node_local_root_arguments_table {
+                        Some(range) => D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+                            StartAddress: state.buffer_address(range.address)?,
+                            SizeInBytes: range.size,
+                            StrideInBytes: range.stride,
+                        },
+                        None => D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+                    };
+                    native.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+                    native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
+                        WorkGraph: D3D12_SET_WORK_GRAPH_DESC {
+                            ProgramIdentifier: state
+                                .relocation
+                                .program_identifier(program_identifier)?,
+                            Flags: D3D12_SET_WORK_GRAPH_FLAGS(*flags as i32),
+                            BackingMemory: backing_memory,
+                            NodeLocalRootArgumentsTable: node_table,
+                        },
+                    };
+                    2
+                }
+            };
+            unsafe { list10.SetProgram(&native) };
+            state.bound_program = Some(program_kind);
+        }
+        md::Command::DispatchGraph { input } => {
+            if state.bound_program != Some(2) {
+                return Err(Error::Windows(
+                    "Direct3D 12 DispatchGraph requires SetProgram with a work graph program"
+                        .to_owned(),
+                ));
+            }
+            let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
+            })?;
+            let mut native = D3D12_DISPATCH_GRAPH_DESC::default();
+            let mut converted = Vec::new();
+            match input {
+                md::DispatchGraphInput::NodeCpu(node) => {
+                    validate_node_cpu(node)?;
+                    native.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                        NodeCPUInput: D3D12_NODE_CPU_INPUT {
+                            EntrypointIndex: node.entrypoint_index,
+                            NumRecords: node.num_records,
+                            pRecords: if node.records.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                node.records.as_ptr().cast()
+                            },
+                            RecordStrideInBytes: node.record_stride,
+                        },
+                    };
+                }
+                md::DispatchGraphInput::NodeGpu(address) => {
+                    native.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
+                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                        NodeGPUInput: state.buffer_address(*address)?,
+                    };
+                }
+                md::DispatchGraphInput::MultiNodeCpu(nodes) => {
+                    converted.reserve(nodes.len());
+                    for node in nodes {
+                        validate_node_cpu(node)?;
+                        converted.push(D3D12_NODE_CPU_INPUT {
+                            EntrypointIndex: node.entrypoint_index,
+                            NumRecords: node.num_records,
+                            pRecords: if node.records.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                node.records.as_ptr().cast()
+                            },
+                            RecordStrideInBytes: node.record_stride,
+                        });
+                    }
+                    native.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_CPU_INPUT;
+                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                        MultiNodeCPUInput: D3D12_MULTI_NODE_CPU_INPUT {
+                            NumNodeInputs: converted.len() as u32,
+                            pNodeInputs: if converted.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                converted.as_ptr()
+                            },
+                            NodeInputStrideInBytes: std::mem::size_of::<D3D12_NODE_CPU_INPUT>()
+                                as u64,
+                        },
+                    };
+                }
+                md::DispatchGraphInput::MultiNodeGpu(address) => {
+                    native.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                        MultiNodeGPUInput: state.buffer_address(*address)?,
+                    };
+                }
+            }
+            unsafe { list10.DispatchGraph(&native) };
+        }
     }
     Ok(())
+}
+
+fn validate_node_cpu(node: &md::NodeCpuInput) -> Result<(), Error> {
+    let needed = u64::from(node.num_records)
+        .checked_mul(node.record_stride)
+        .ok_or_else(|| Error::Windows("dispatch graph record byte count overflow".to_owned()))?;
+    if node.records.len() as u64 != needed {
+        return Err(Error::Windows(format!(
+            "dispatch graph CPU records have {} bytes, expected {needed}",
+            node.records.len()
+        )));
+    }
+    Ok(())
+}
+
+fn replay_range(
+    state: &ReplayState,
+    range: Option<md::BufferRange>,
+) -> Result<D3D12_GPU_VIRTUAL_ADDRESS_RANGE, Error> {
+    match range {
+        Some(range) => Ok(D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+            StartAddress: state.buffer_address(range.address)?,
+            SizeInBytes: range.size,
+        }),
+        None => Ok(D3D12_GPU_VIRTUAL_ADDRESS_RANGE::default()),
+    }
+}
+
+fn replay_range_stride(
+    state: &ReplayState,
+    range: Option<md::BufferRangeStride>,
+) -> Result<D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE, Error> {
+    match range {
+        Some(range) => Ok(D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+            StartAddress: state.buffer_address(range.address)?,
+            SizeInBytes: range.size,
+            StrideInBytes: range.stride,
+        }),
+        None => Ok(D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default()),
+    }
+}
+
+fn replay_geometry(
+    state: &ReplayState,
+    geometry: &md::AccelerationStructureGeometry,
+) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Error> {
+    match geometry {
+        md::AccelerationStructureGeometry::Triangles { flags, triangles } => {
+            let transform = match triangles.transform {
+                Some(address) => state.buffer_address(address)?,
+                None => 0,
+            };
+            let index_buffer = match triangles.index_buffer {
+                Some(address) => state.buffer_address(address)?,
+                None => 0,
+            };
+            let vertex_buffer = match triangles.vertex_buffer {
+                Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: state.buffer_address(buffer.address)?,
+                    StrideInBytes: buffer.stride,
+                },
+                None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
+            };
+            Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: transform,
+                        IndexFormat: DXGI_FORMAT(triangles.index_format as i32),
+                        VertexFormat: DXGI_FORMAT(triangles.vertex_format as i32),
+                        IndexCount: triangles.index_count,
+                        VertexCount: triangles.vertex_count,
+                        IndexBuffer: index_buffer,
+                        VertexBuffer: vertex_buffer,
+                    },
+                },
+            })
+        }
+        md::AccelerationStructureGeometry::Aabbs { flags, aabbs } => {
+            let buffer = match aabbs.aabbs {
+                Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: state.buffer_address(buffer.address)?,
+                    StrideInBytes: buffer.stride,
+                },
+                None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
+            };
+            Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                        AABBCount: aabbs.count,
+                        AABBs: buffer,
+                    },
+                },
+            })
+        }
+    }
 }
 
 fn run_commands(state: &mut ReplayState, frame: &Frame) -> Result<(), Error> {
@@ -2669,7 +3427,9 @@ fn run_commands(state: &mut ReplayState, frame: &Frame) -> Result<(), Error> {
                         resource.raw()
                     )));
                 }
-                map_write_range(&entry.resource, *offset, data)?;
+                let mut data = data.clone();
+                state.relocation.forward(&mut data, *offset);
+                map_write_range(&entry.resource, *offset, &data)?;
             }
             md::Submission::Execute { queue, commands } => {
                 if commands.is_empty() {
@@ -2787,7 +3547,9 @@ fn compare_end(
         if entry.desc.is_buffer() {
             let size = entry.desc.buffer_size().unwrap_or(0);
             if entry.desc.heap != md::HeapType::Default {
-                direct.insert(*id, map_read(&entry.resource, size)?);
+                let mut data = map_read(&entry.resource, size)?;
+                state.relocation.inverse(&mut data, 0);
+                direct.insert(*id, data);
                 continue;
             }
             if size == 0 {
@@ -3085,7 +3847,15 @@ fn compare_end(
     for item in pending {
         match item {
             Pending::Buffer { id, readback, size } => {
-                actual.insert(id, map_read(&readback, size)?);
+                let mut data = map_read(&readback, size)?;
+                if state
+                    .resources
+                    .get(&id)
+                    .is_some_and(|entry| entry.desc.is_buffer())
+                {
+                    state.relocation.inverse(&mut data, 0);
+                }
+                actual.insert(id, data);
             }
             Pending::Texture {
                 id,

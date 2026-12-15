@@ -1,6 +1,6 @@
 mod dxgi;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::ManuallyDrop;
@@ -25,7 +25,7 @@ use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
 };
 use crate::windows::texture::{pack_canonical, texture_layouts};
-use crate::windows::translate::{pipeline, resource, signature, view};
+use crate::windows::translate::{pipeline, raytracing, resource, signature, state_object, view};
 use crate::windows::write;
 
 const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
@@ -88,6 +88,8 @@ enum Kind {
     Heap,
     Factory,
     Swapchain,
+    StateObject,
+    StateObjectProperties,
 }
 
 impl Kind {
@@ -106,6 +108,8 @@ impl Kind {
             Self::Heap => "heap",
             Self::Factory => "dxgi factory",
             Self::Swapchain => "swap chain",
+            Self::StateObject => "state object",
+            Self::StateObjectProperties => "state object properties",
         }
     }
 }
@@ -228,6 +232,9 @@ struct State {
     mode: FrameMode,
     records: Vec<md::Record>,
     resources: BTreeMap<u32, LiveResource>,
+    root_signatures: BTreeMap<u32, usize>,
+    state_objects: BTreeMap<u32, usize>,
+    recorded_identifiers: BTreeSet<(u32, u8, String)>,
     descriptor_heaps: BTreeMap<u32, LiveDescriptorHeap>,
     heaps: BTreeMap<u32, LiveHeap>,
     queues: BTreeMap<u32, LiveQueue>,
@@ -381,6 +388,9 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         mode: FrameMode::Legacy,
         records: Vec::new(),
         resources: BTreeMap::new(),
+        root_signatures: BTreeMap::new(),
+        state_objects: BTreeMap::new(),
+        recorded_identifiers: BTreeSet::new(),
         descriptor_heaps: BTreeMap::new(),
         heaps: BTreeMap::new(),
         queues: BTreeMap::new(),
@@ -818,6 +828,12 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         device_create_placed_resource1 as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device9_Vtbl, CreateCommandQueue1) / 8] =
         device_create_command_queue1 as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device2_Vtbl, CreatePipelineState) / 8] =
+        device_create_pipeline_state as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device5_Vtbl, CreateStateObject) / 8] =
+        device_create_state_object as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device7_Vtbl, AddToStateObject) / 8] =
+        device_add_to_state_object as *const () as usize;
     table[Id::CreateCommandQueue.slot()] = device_create_command_queue as *const () as usize;
     table[Id::CreateGraphicsPipelineState.slot()] =
         device_create_graphics_pipeline_state as *const () as usize;
@@ -946,18 +962,26 @@ fn root_option_raw(option: &ManuallyDrop<Option<ID3D12RootSignature>>) -> *mut c
 }
 
 unsafe fn raw_query_interface(inner: *mut c_void, iid: &GUID) -> bool {
+    let output = unsafe { raw_query_interface_object(inner, iid) };
+    if let Some(output) = output {
+        unsafe { raw_release(output) };
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn raw_query_interface_object(inner: *mut c_void, iid: &GUID) -> Option<*mut c_void> {
     let original = unsafe { *(inner as *const *const usize) };
     let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
         unsafe { std::mem::transmute(*original) };
     let mut output: *mut c_void = std::ptr::null_mut();
     let result = unsafe { query(inner, iid, &mut output) };
-    if result.0 < 0 {
-        return false;
+    if result.0 < 0 || output.is_null() {
+        None
+    } else {
+        Some(output)
     }
-    if !output.is_null() {
-        unsafe { raw_release(output) };
-    }
-    true
 }
 
 fn interface_candidates(kind: Kind) -> Vec<GUID> {
@@ -1045,6 +1069,15 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::Swapchain => {
             candidates.truncate(1);
             candidates.extend(dxgi::swapchain_candidates());
+        }
+        Kind::StateObject => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12StateObject::IID);
+        }
+        Kind::StateObjectProperties => {
+            candidates.truncate(1);
+            candidates.push(ID3D12StateObjectProperties::IID);
+            candidates.push(ID3D12StateObjectProperties1::IID);
         }
     }
     candidates
@@ -1134,6 +1167,9 @@ unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
                 guard.resources.remove(resource);
             }
         }
+    } else if kind == Kind::StateObject {
+        let mut guard = state();
+        guard.state_objects.remove(&object_id);
     }
     wrapper_registry().remove(&(this as usize));
     let original = unsafe { *(inner as *const *const usize) };
@@ -1154,12 +1190,142 @@ unsafe extern "system" fn wrapper_query_interface(
     }
     let wrapper = unsafe { wrapper_from(this) };
     let iid = unsafe { &*riid };
+    if wrapper.kind == Kind::StateObject {
+        if *iid == ID3D12StateObjectProperties::IID || *iid == ID3D12StateObjectProperties1::IID {
+            let Some(raw) = (unsafe { raw_query_interface_object(wrapper.inner, iid) }) else {
+                return HRESULT(-2147467262);
+            };
+            let properties1 =
+                unsafe { raw_query_interface(wrapper.inner, &ID3D12StateObjectProperties1::IID) };
+            let table = state_object_properties_table(properties1);
+            let proxy =
+                unsafe { wrap_object(raw, Kind::StateObjectProperties, wrapper.object_id, table) };
+            unsafe { *output = proxy };
+            return HRESULT(0);
+        }
+        if *iid == ID3D12WorkGraphProperties::IID {
+            if let Some(raw) = unsafe { raw_query_interface_object(wrapper.inner, iid) } {
+                unsafe { *output = raw };
+                return HRESULT(0);
+            }
+            return HRESULT(-2147467262);
+        }
+    }
     if wrapper.interfaces.contains(iid) {
         wrapper.refs.fetch_add(1, Ordering::AcqRel);
         unsafe { *output = this };
         HRESULT(0)
     } else {
         HRESULT(-2147467262)
+    }
+}
+
+fn state_object_properties_table(properties1: bool) -> Vec<usize> {
+    let slots = if properties1 { 8 } else { 7 };
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[3] = property_get_shader_identifier as *const () as usize;
+    if properties1 {
+        table[7] = property_get_program_identifier as *const () as usize;
+    }
+    set_common(&mut table);
+    table
+}
+
+unsafe fn read_wide_name(pointer: windows::core::PCWSTR) -> String {
+    if pointer.0.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *pointer.0.add(length) != 0 {
+            length += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(pointer.0, length))
+    }
+}
+
+fn identifier_kind_code(kind: md::IdentifierKind) -> u8 {
+    match kind {
+        md::IdentifierKind::Shader => 0,
+        md::IdentifierKind::Program => 1,
+    }
+}
+
+unsafe fn record_state_identifier(
+    state_object: u32,
+    kind: md::IdentifierKind,
+    name: String,
+    data: Vec<u8>,
+) {
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    let key = (state_object, identifier_kind_code(kind), name.clone());
+    if guard.recorded_identifiers.insert(key) {
+        guard.records.push(md::Record::StateObjectIdentifier(
+            md::StateObjectIdentifier {
+                state_object: ObjectId::from_raw(state_object),
+                kind,
+                name,
+                data,
+            },
+        ));
+    }
+}
+
+unsafe extern "system" fn property_get_shader_identifier(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+) -> *mut c_void {
+    let wrapper = unsafe { wrapper_from(this) };
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(*mut c_void, windows::core::PCWSTR) -> *mut c_void =
+        unsafe { std::mem::transmute(*original.add(3)) };
+    let result = unsafe { function(wrapper.inner, name) };
+    if !result.is_null() && wrapper.object_id != 0 {
+        let identifier = raytracing::read_identifier_bytes(result);
+        let export = unsafe { read_wide_name(name) };
+        unsafe {
+            record_state_identifier(
+                wrapper.object_id,
+                md::IdentifierKind::Shader,
+                export,
+                identifier,
+            )
+        };
+    }
+    result
+}
+
+unsafe extern "system" fn property_get_program_identifier(
+    this: *mut c_void,
+    output: *mut D3D12_PROGRAM_IDENTIFIER,
+    name: windows::core::PCWSTR,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut D3D12_PROGRAM_IDENTIFIER,
+        windows::core::PCWSTR,
+    ) = unsafe { std::mem::transmute(*original.add(7)) };
+    unsafe { function(wrapper.inner, output, name) };
+    if !output.is_null() && wrapper.object_id != 0 {
+        let value = unsafe { *output };
+        let mut data = Vec::with_capacity(32);
+        for word in value.OpaqueData {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        let program = unsafe { read_wide_name(name) };
+        unsafe {
+            record_state_identifier(
+                wrapper.object_id,
+                md::IdentifierKind::Program,
+                program,
+                data,
+            )
+        };
     }
 }
 
@@ -1260,6 +1426,17 @@ unsafe fn resolve_command_signature(pointer: *mut c_void) -> (ObjectId, *mut c_v
         abort_capture("a Direct3D 12 command referenced an untracked command signature");
     }
     (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+}
+
+unsafe fn resolve_state_object(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
+    if pointer.is_null() {
+        return (None, std::ptr::null_mut());
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::StateObject {
+        abort_capture("Direct3D 12 referenced an untracked state object");
+    }
+    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
 }
 
 fn record_command(
@@ -1666,6 +1843,26 @@ fn command_list_table() -> Vec<usize> {
         ID3D12GraphicsCommandList9_Vtbl,
         IASetIndexBufferStripCutValue
     ) / 8] = command_list_ia_set_index_buffer_strip_cut_value as *const () as usize;
+    table[std::mem::offset_of!(
+        ID3D12GraphicsCommandList4_Vtbl,
+        BuildRaytracingAccelerationStructure
+    ) / 8] = command_list_build_raytracing_acceleration_structure as *const () as usize;
+    table[std::mem::offset_of!(
+        ID3D12GraphicsCommandList4_Vtbl,
+        EmitRaytracingAccelerationStructurePostbuildInfo
+    ) / 8] = command_list_emit_raytracing_postbuild_info as *const () as usize;
+    table[std::mem::offset_of!(
+        ID3D12GraphicsCommandList4_Vtbl,
+        CopyRaytracingAccelerationStructure
+    ) / 8] = command_list_copy_raytracing_acceleration_structure as *const () as usize;
+    table[std::mem::offset_of!(ID3D12GraphicsCommandList4_Vtbl, SetPipelineState1) / 8] =
+        command_list_set_pipeline_state1 as *const () as usize;
+    table[std::mem::offset_of!(ID3D12GraphicsCommandList4_Vtbl, DispatchRays) / 8] =
+        command_list_dispatch_rays as *const () as usize;
+    table[std::mem::offset_of!(ID3D12GraphicsCommandList10_Vtbl, SetProgram) / 8] =
+        command_list_set_program as *const () as usize;
+    table[std::mem::offset_of!(ID3D12GraphicsCommandList10_Vtbl, DispatchGraph) / 8] =
+        command_list_dispatch_graph as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -1766,14 +1963,14 @@ unsafe extern "system" fn device_create_root_signature(
     }
     let mut guard = state();
     if guard.finished {
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.root_signatures.insert(id, raw as usize);
+        let slots = std::mem::size_of::<ID3D12RootSignature_Vtbl>() / 8;
+        let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+        set_common(&mut table);
         drop(guard);
-        let wrapped = unsafe {
-            wrap_passthrough(
-                raw,
-                Kind::RootSignature,
-                std::mem::size_of::<ID3D12RootSignature_Vtbl>() / 8,
-            )
-        };
+        let wrapped = unsafe { wrap_object(raw, Kind::RootSignature, id, table) };
         unsafe { *output = wrapped };
         return result;
     }
@@ -1788,6 +1985,7 @@ unsafe extern "system" fn device_create_root_signature(
     };
     let id = guard.next_id;
     guard.next_id += 1;
+    guard.root_signatures.insert(id, raw as usize);
     guard.records.push(md::Record::RootSignature {
         id: ObjectId::from_raw(id),
         root_signature: md::RootSignature {
@@ -1937,6 +2135,213 @@ unsafe extern "system" fn device_create_compute_pipeline_state(
     result
 }
 
+unsafe extern "system" fn device_create_pipeline_state(
+    this: *mut c_void,
+    desc: *const windows::Win32::Graphics::Direct3D12::D3D12_PIPELINE_STATE_STREAM_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreatePipelineState received a null descriptor");
+    }
+    let parsed = {
+        let mut resolve_root = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+            let (id, _) = unsafe { resolve_root_signature(pointer) };
+            Ok(id)
+        };
+        match pipeline::stream_from_windows(unsafe { &*desc }, &mut resolve_root) {
+            Ok(pipeline) => pipeline,
+            Err(message) => abort_capture(&message),
+        }
+    };
+    let built = {
+        let guard = state();
+        let mut resolve_root = |id: ObjectId| -> *mut c_void {
+            guard
+                .root_signatures
+                .get(&id.raw())
+                .copied()
+                .unwrap_or_else(|| {
+                    abort_capture("Direct3D 12 pipeline referenced a missing root signature")
+                }) as *mut c_void
+        };
+        match pipeline::BuiltStreamPipeline::build(&parsed, &mut resolve_root) {
+            Ok(built) => built,
+            Err(message) => {
+                drop(guard);
+                abort_capture(&message)
+            }
+        }
+    };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device2_Vtbl) };
+    let result = unsafe { (vtable.CreatePipelineState)(wrapper.inner, &built.desc, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let wrapped = unsafe {
+            wrap_passthrough(
+                raw,
+                Kind::PipelineState,
+                std::mem::size_of::<ID3D12PipelineState_Vtbl>() / 8,
+            )
+        };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.records.push(md::Record::Pipeline {
+        id: ObjectId::from_raw(id),
+        pipeline: parsed,
+    });
+    drop(guard);
+    let wrapped = unsafe { wrap_pipeline_state(raw, id) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe fn state_object_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D12StateObject_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    table
+}
+
+unsafe fn create_state_object_common(
+    wrapper: &Wrapper,
+    desc: *const D3D12_STATE_OBJECT_DESC,
+    base: Option<(ObjectId, *mut c_void)>,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreateStateObject received a null descriptor");
+    }
+    let parsed = {
+        let mut resolve_root = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+            let (id, _) = unsafe { resolve_root_signature(pointer) };
+            Ok(id)
+        };
+        let mut resolve_collection = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+            let (id, _) = unsafe { resolve_state_object(pointer) };
+            Ok(id)
+        };
+        match state_object::from_windows(
+            unsafe { &*desc },
+            &mut resolve_root,
+            &mut resolve_collection,
+        ) {
+            Ok(parsed) => parsed,
+            Err(message) => abort_capture(&message),
+        }
+    };
+    let built = {
+        let guard = state();
+        let mut resolve_root = |id: ObjectId| -> *mut c_void {
+            guard
+                .root_signatures
+                .get(&id.raw())
+                .copied()
+                .unwrap_or_else(|| {
+                    abort_capture("Direct3D 12 state object referenced a missing root signature")
+                }) as *mut c_void
+        };
+        let mut resolve_collection = |id: ObjectId| -> *mut c_void {
+            guard
+                .state_objects
+                .get(&id.raw())
+                .copied()
+                .unwrap_or_else(|| {
+                    abort_capture("Direct3D 12 state object referenced a missing collection")
+                }) as *mut c_void
+        };
+        match state_object::BuiltStateObject::build(
+            &parsed,
+            &mut resolve_root,
+            &mut resolve_collection,
+        ) {
+            Ok(built) => built,
+            Err(message) => {
+                drop(guard);
+                abort_capture(&message)
+            }
+        }
+    };
+    let result = if let Some((_, base_inner)) = base {
+        let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device7_Vtbl) };
+        unsafe { (vtable.AddToStateObject)(wrapper.inner, built.desc(), base_inner, riid, output) }
+    } else {
+        let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device5_Vtbl) };
+        unsafe { (vtable.CreateStateObject)(wrapper.inner, built.desc(), riid, output) }
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.state_objects.insert(id, raw as usize);
+        let table = unsafe { state_object_table() };
+        drop(guard);
+        let wrapped = unsafe { wrap_object(raw, Kind::StateObject, id, table) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.state_objects.insert(id, raw as usize);
+    guard.records.push(md::Record::StateObject {
+        id: ObjectId::from_raw(id),
+        state_object: md::StateObject {
+            base: base.map(|(id, _)| id),
+            desc: parsed,
+        },
+    });
+    drop(guard);
+    let table = unsafe { state_object_table() };
+    let wrapped = unsafe { wrap_object(raw, Kind::StateObject, id, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_state_object(
+    this: *mut c_void,
+    desc: *const D3D12_STATE_OBJECT_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe { create_state_object_common(wrapper, desc, None, riid, output) }
+}
+
+unsafe extern "system" fn device_add_to_state_object(
+    this: *mut c_void,
+    desc: *const D3D12_STATE_OBJECT_DESC,
+    base: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (base_id, base_inner) = unsafe { resolve_state_object(base) };
+    let Some(base_id) = base_id else {
+        abort_capture("Direct3D 12 AddToStateObject received a null state object");
+    };
+    unsafe { create_state_object_common(wrapper, desc, Some((base_id, base_inner)), riid, output) }
+}
+
 unsafe extern "system" fn device_create_committed_resource(
     this: *mut c_void,
     heap_properties: *const D3D12_HEAP_PROPERTIES,
@@ -2026,6 +2431,12 @@ unsafe fn register_resource(
         resource: model_desc.clone(),
         created,
     });
+    if model_desc.is_buffer() {
+        guard.records.push(md::Record::BufferAddress {
+            resource: object,
+            address: gpu_base,
+        });
+    }
     guard.resources.insert(
         id,
         LiveResource {
@@ -3149,7 +3560,21 @@ unsafe extern "system" fn device_create_shader_resource_view(
         let view_desc = if desc.is_null() {
             None
         } else {
-            Some(view::srv_from_windows(unsafe { &*desc })?)
+            let desc_ref = unsafe { &*desc };
+            let acceleration_structure = if desc_ref.ViewDimension
+                == windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+            {
+                let location = unsafe { desc_ref.Anonymous.RaytracingAccelerationStructure.Location };
+                if location == 0 {
+                    None
+                } else {
+                    let (resource, offset) = guard.resolve_gpu_address(location)?;
+                    Some(lampas_model::direct3d::BufferAddress { resource, offset })
+                }
+            } else {
+                None
+            };
+            Some(view::srv_from_windows(desc_ref, acceleration_structure)?)
         };
         store_descriptor(
             &mut guard,
@@ -5381,6 +5806,170 @@ unsafe extern "system" fn command_list_ia_set_index_buffer_strip_cut_value(
     });
 }
 
+unsafe extern "system" fn command_list_build_raytracing_acceleration_structure(
+    this: *mut c_void,
+    desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    postbuild_count: u32,
+    postbuild: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture(
+            "Direct3D 12 BuildRaytracingAccelerationStructure received a null descriptor",
+        );
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList4_Vtbl) };
+    unsafe {
+        (vtable.BuildRaytracingAccelerationStructure)(
+            wrapper.inner,
+            desc,
+            postbuild_count,
+            postbuild,
+        )
+    };
+    record_command(wrapper, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let build = raytracing::build_from_windows(
+            unsafe { &*desc },
+            postbuild_count,
+            postbuild,
+            &mut resolve,
+        )?;
+        Ok(md::Command::BuildRaytracingAccelerationStructure { build })
+    });
+}
+
+unsafe extern "system" fn command_list_emit_raytracing_postbuild_info(
+    this: *mut c_void,
+    desc: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    source_count: u32,
+    sources: *const u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture(
+            "Direct3D 12 EmitRaytracingAccelerationStructurePostbuildInfo received a null descriptor",
+        );
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList4_Vtbl) };
+    unsafe {
+        (vtable.EmitRaytracingAccelerationStructurePostbuildInfo)(
+            wrapper.inner,
+            desc,
+            source_count,
+            sources,
+        )
+    };
+    record_command(wrapper, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let emit =
+            raytracing::emit_from_windows(unsafe { &*desc }, source_count, sources, &mut resolve)?;
+        Ok(md::Command::EmitRaytracingPostbuildInfo { emit })
+    });
+}
+
+unsafe extern "system" fn command_list_copy_raytracing_acceleration_structure(
+    this: *mut c_void,
+    destination: u64,
+    source: u64,
+    mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList4_Vtbl) };
+    unsafe {
+        (vtable.CopyRaytracingAccelerationStructure)(wrapper.inner, destination, source, mode)
+    };
+    record_command(wrapper, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let copy = raytracing::copy_from_windows(destination, source, mode, &mut resolve)?;
+        Ok(md::Command::CopyRaytracingAccelerationStructure { copy })
+    });
+}
+
+unsafe extern "system" fn command_list_set_pipeline_state1(
+    this: *mut c_void,
+    state_object: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (state_object_id, state_object_inner) = unsafe { resolve_state_object(state_object) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList4_Vtbl) };
+    unsafe { (vtable.SetPipelineState1)(wrapper.inner, state_object_inner) };
+    record_command(wrapper, |_| {
+        Ok(md::Command::SetStateObject {
+            state_object: state_object_id,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_dispatch_rays(
+    this: *mut c_void,
+    desc: *const D3D12_DISPATCH_RAYS_DESC,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 DispatchRays received a null descriptor");
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList4_Vtbl) };
+    unsafe { (vtable.DispatchRays)(wrapper.inner, desc) };
+    record_command(wrapper, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let desc = raytracing::dispatch_rays_from_windows(unsafe { &*desc }, &mut resolve)?;
+        Ok(md::Command::DispatchRays { desc })
+    });
+}
+
+unsafe extern "system" fn command_list_set_program(
+    this: *mut c_void,
+    desc: *const D3D12_SET_PROGRAM_DESC,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 SetProgram received a null descriptor");
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList10_Vtbl) };
+    unsafe { (vtable.SetProgram)(wrapper.inner, desc) };
+    record_command(wrapper, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let program = raytracing::set_program_from_windows(unsafe { &*desc }, &mut resolve)?;
+        Ok(md::Command::SetProgram { program })
+    });
+}
+
+unsafe extern "system" fn command_list_dispatch_graph(
+    this: *mut c_void,
+    desc: *const D3D12_DISPATCH_GRAPH_DESC,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 DispatchGraph received a null descriptor");
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList10_Vtbl) };
+    unsafe { (vtable.DispatchGraph)(wrapper.inner, desc) };
+    record_command(wrapper, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let input = raytracing::dispatch_graph_from_windows(unsafe { &*desc }, &mut resolve)?;
+        Ok(md::Command::DispatchGraph { input })
+    });
+}
+
 unsafe extern "system" fn queue_execute_command_lists(
     this: *mut c_void,
     count: u32,
@@ -6699,6 +7288,9 @@ fn read_live(
     let mut pending = Vec::new();
     let mut needs_list = false;
     for request in requests {
+        if request.desc.is_acceleration_structure_buffer() {
+            continue;
+        }
         if request.desc.is_buffer() {
             let size = request.desc.buffer_size().unwrap_or(0);
             if request.desc.heap != md::HeapType::Default {
@@ -6788,6 +7380,9 @@ fn read_live(
                 .map_err(|error| format!("Reset list failed: {error}"))?;
             let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
             for request in requests {
+                if request.desc.is_acceleration_structure_buffer() {
+                    continue;
+                }
                 if request.desc.is_buffer() {
                     if request.desc.heap != md::HeapType::Default
                         || request.desc.buffer_size().unwrap_or(0) == 0

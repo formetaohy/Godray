@@ -1,6 +1,7 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
+use super::address::{BufferAddress, get_optional_buffer_address, put_optional_buffer_address};
 use super::{get_f32x4, get_option_object, put_f32x4, put_option_object};
 use crate::error::{Error, Result};
 
@@ -106,7 +107,9 @@ pub enum SrvDimension {
         num_cubes: u32,
         resource_min_lod_clamp: f32,
     },
-    AccelerationStructure,
+    AccelerationStructure {
+        location: Option<BufferAddress>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -535,7 +538,10 @@ fn put_srv(writer: &mut Writer, desc: SrvDesc) {
             writer.u32(first_2d_array_face);
             writer.u32(num_cubes);
         }
-        SrvDimension::AccelerationStructure => writer.u8(10),
+        SrvDimension::AccelerationStructure { location } => {
+            writer.u8(10);
+            put_optional_buffer_address(writer, location);
+        }
     }
 }
 
@@ -633,7 +639,9 @@ fn get_srv(reader: &mut Reader<'_>) -> Result<SrvDesc> {
                 resource_min_lod_clamp,
             }
         }
-        10 => SrvDimension::AccelerationStructure,
+        10 => SrvDimension::AccelerationStructure {
+            location: get_optional_buffer_address(reader)?,
+        },
         value => {
             return Err(Error::UnknownTag {
                 kind: "direct3d srv dimension",

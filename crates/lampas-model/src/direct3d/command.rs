@@ -3,6 +3,11 @@ use lampas_core::binary::{Reader, Writer};
 
 use super::descriptor::DescriptorRef;
 use super::queue::Marker;
+use super::raytracing::{
+    AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,
+    DispatchRaysDesc,
+};
+use super::workgraph::{DispatchGraphInput, SetProgram};
 use super::{
     get_f32x4, get_option_object, get_u32_slice, put_f32x4, put_option_object, put_u32_slice,
 };
@@ -807,6 +812,27 @@ pub enum Command {
     IASetIndexBufferStripCutValue {
         value: u32,
     },
+    SetStateObject {
+        state_object: Option<ObjectId>,
+    },
+    BuildRaytracingAccelerationStructure {
+        build: AccelerationStructureBuild,
+    },
+    EmitRaytracingPostbuildInfo {
+        emit: AccelerationStructureEmit,
+    },
+    CopyRaytracingAccelerationStructure {
+        copy: AccelerationStructureCopy,
+    },
+    DispatchRays {
+        desc: DispatchRaysDesc,
+    },
+    SetProgram {
+        program: SetProgram,
+    },
+    DispatchGraph {
+        input: DispatchGraphInput,
+    },
 }
 
 impl Command {
@@ -1323,6 +1349,34 @@ impl Command {
                 writer.u8(52);
                 writer.u32(*value);
             }
+            Self::SetStateObject { state_object } => {
+                writer.u8(53);
+                put_option_object(writer, *state_object);
+            }
+            Self::BuildRaytracingAccelerationStructure { build } => {
+                writer.u8(54);
+                build.encode(writer)?;
+            }
+            Self::EmitRaytracingPostbuildInfo { emit } => {
+                writer.u8(55);
+                emit.encode(writer)?;
+            }
+            Self::CopyRaytracingAccelerationStructure { copy } => {
+                writer.u8(56);
+                copy.encode(writer);
+            }
+            Self::DispatchRays { desc } => {
+                writer.u8(57);
+                desc.encode(writer);
+            }
+            Self::SetProgram { program } => {
+                writer.u8(58);
+                program.encode(writer);
+            }
+            Self::DispatchGraph { input } => {
+                writer.u8(59);
+                input.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -1689,6 +1743,27 @@ impl Command {
             }),
             52 => Ok(Self::IASetIndexBufferStripCutValue {
                 value: reader.u32()?,
+            }),
+            53 => Ok(Self::SetStateObject {
+                state_object: get_option_object(reader)?,
+            }),
+            54 => Ok(Self::BuildRaytracingAccelerationStructure {
+                build: AccelerationStructureBuild::decode(reader)?,
+            }),
+            55 => Ok(Self::EmitRaytracingPostbuildInfo {
+                emit: AccelerationStructureEmit::decode(reader)?,
+            }),
+            56 => Ok(Self::CopyRaytracingAccelerationStructure {
+                copy: AccelerationStructureCopy::decode(reader)?,
+            }),
+            57 => Ok(Self::DispatchRays {
+                desc: DispatchRaysDesc::decode(reader)?,
+            }),
+            58 => Ok(Self::SetProgram {
+                program: SetProgram::decode(reader)?,
+            }),
+            59 => Ok(Self::DispatchGraph {
+                input: DispatchGraphInput::decode(reader)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",

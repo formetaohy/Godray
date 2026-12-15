@@ -1420,3 +1420,209 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
     assert!(planes.join("7-mip0-layer0-plane0-depth.raw").is_file());
     assert!(planes.join("7-mip0-layer0-plane1-stencil.raw").is_file());
 }
+
+#[test]
+fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_events() {
+    let dir = TempDir::new("raytracing-inspect");
+    let capture = dir.path().join("raytracing.lcap");
+    let resource = ObjectId::from_raw(1);
+    let root = ObjectId::from_raw(8);
+    let state_object = ObjectId::from_raw(9);
+    let pipeline = ObjectId::from_raw(10);
+    let queue = ObjectId::from_raw(20);
+    let address = md::BufferAddress {
+        resource,
+        offset: 0,
+    };
+    let records = vec![
+        md::Record::Resource {
+            id: resource,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "scene".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: md::RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+                initial_state: 0x400000,
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 4096 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::BufferAddress {
+            resource,
+            address: 0x1000_0000,
+        },
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::StateObject {
+            id: state_object,
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 3,
+                    roots: vec![0, 1],
+                    subobjects: vec![
+                        md::StateSubobject::GlobalRootSignature {
+                            root_signature: Some(root),
+                        },
+                        md::StateSubobject::HitGroup {
+                            export_name: "HitGroup".to_owned(),
+                            kind: 0,
+                            any_hit: None,
+                            closest_hit: Some("ClosestHit".to_owned()),
+                            intersection: None,
+                        },
+                    ],
+                },
+            },
+        },
+        md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+            state_object,
+            kind: md::IdentifierKind::Shader,
+            name: "RayGen".to_owned(),
+            data: vec![7; 32],
+        }),
+        md::Record::Pipeline {
+            id: pipeline,
+            pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+                subobjects: vec![
+                    md::PipelineSubobject::RootSignature {
+                        root_signature: Some(root),
+                    },
+                    md::PipelineSubobject::AmplificationShader(vec![1, 2]),
+                    md::PipelineSubobject::MeshShader(vec![3, 4, 5]),
+                    md::PipelineSubobject::PixelShader(vec![6]),
+                    md::PipelineSubobject::Flags(1),
+                    md::PipelineSubobject::NodeMask(2),
+                ],
+            })),
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: address,
+                            inputs: md::AccelerationStructureInputs::BottomLevel {
+                                flags: 4,
+                                descs_layout: 0,
+                                geometries: vec![md::AccelerationStructureGeometry::Triangles {
+                                    flags: 1,
+                                    triangles: md::TrianglesGeometry {
+                                        transform: None,
+                                        index_format: 57,
+                                        vertex_format: 6,
+                                        index_count: 3,
+                                        vertex_count: 3,
+                                        index_buffer: Some(address),
+                                        vertex_buffer: Some(md::BufferStride {
+                                            address,
+                                            stride: 12,
+                                        }),
+                                    },
+                                }],
+                            },
+                            source: None,
+                            scratch: Some(address),
+                            postbuild: vec![],
+                        },
+                    },
+                    md::Command::SetProgram {
+                        program: md::SetProgram::WorkGraph {
+                            program_identifier: md::ProgramIdentifier {
+                                opaque_data: [1; 4],
+                            },
+                            flags: 1,
+                            backing_memory: Some(md::BufferRange {
+                                address,
+                                size: 4096,
+                            }),
+                            node_local_root_arguments_table: None,
+                        },
+                    },
+                    md::Command::SetStateObject {
+                        state_object: Some(state_object),
+                    },
+                    md::Command::DispatchRays {
+                        desc: md::DispatchRaysDesc {
+                            ray_generation: Some(md::BufferRange { address, size: 32 }),
+                            miss: None,
+                            hit_group: None,
+                            callable: None,
+                            width: 2,
+                            height: 3,
+                            depth: 1,
+                        },
+                    },
+                    md::Command::DispatchGraph {
+                        input: md::DispatchGraphInput::NodeCpu(md::NodeCpuInput {
+                            entrypoint_index: 1,
+                            num_records: 2,
+                            record_stride: 8,
+                            records: vec![1; 16],
+                        }),
+                    },
+                    md::Command::DispatchMesh { x: 1, y: 1, z: 1 },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_success(
+        &events,
+        "event 1 build-as bottom geometries 1 flags 0x4 -> 1@0 postbuild 0",
+    );
+    assert_success(&events, "event 2 set-program work-graph flags 0x1");
+    assert_success(&events, "event 3 set-state-object 9");
+    assert_success(
+        &events,
+        "event 4 dispatch-rays 2x3x1 raygen true miss false hit-group false callable false",
+    );
+    assert_success(
+        &events,
+        "event 5 dispatch-graph node-cpu entrypoint 1 records 2",
+    );
+    let draws = run_command(format!("events {quoted_capture} --draws"));
+    assert_success(&draws, "event 4 dispatch-rays");
+    assert_success(&draws, "event 5 dispatch-graph");
+    assert_success(&draws, "event 6 dispatch-mesh 1 1 1");
+    assert_success(&draws, "events 3");
+    let used = run_command(format!("resources {quoted_capture} --used-by 1"));
+    assert_success(&used, "resource 1 kind buffer");
+    assert_success(&used, "resources 1");
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert_success(
+        &pipelines,
+        "10 stream as=2 ms=3 ps=1 root=8 flags=0x1 nodeMask=2",
+    );
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_success(&summary, "stateObjects 1");
+    assert_success(&summary, "stateObjectIdentifiers 1");
+    assert_success(&summary, "bufferAddresses 1");
+    let validated = run_command(format!("validate {quoted_capture}"));
+    assert_success(&validated, "stateObjects 1");
+    assert_success(&validated, "bufferAddresses 1");
+}

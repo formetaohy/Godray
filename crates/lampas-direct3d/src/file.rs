@@ -63,6 +63,14 @@ pub enum Error {
     DuplicateCommandSignature { signature: u32 },
     #[error("direct3d capture duplicates swapchain {swapchain}")]
     DuplicateSwapchain { swapchain: u32 },
+    #[error("direct3d capture duplicates state object {state_object}")]
+    DuplicateStateObject { state_object: u32 },
+    #[error("direct3d capture duplicates state object identifier {state_object} {name}")]
+    DuplicateStateObjectIdentifier { state_object: u32, name: String },
+    #[error("direct3d capture duplicates buffer address for resource {resource}")]
+    DuplicateBufferAddress { resource: u32 },
+    #[error("direct3d capture state object {state_object} is missing")]
+    MissingStateObject { state_object: u32 },
     #[error("direct3d capture frame {frame} duplicates its {part}")]
     DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
@@ -121,6 +129,9 @@ pub struct Capture {
     pub query_heaps: BTreeMap<ObjectId, md::QueryHeapDesc>,
     pub command_signatures: BTreeMap<ObjectId, md::CommandSignature>,
     pub swapchains: BTreeMap<ObjectId, md::SwapchainDesc>,
+    pub state_objects: BTreeMap<ObjectId, md::StateObject>,
+    pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
+    pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
     pub descriptors: BTreeMap<(u32, md::DescriptorRef), md::Descriptor>,
     pub frames: BTreeMap<u32, Frame>,
@@ -154,6 +165,9 @@ impl Capture {
             query_heaps: BTreeMap::new(),
             command_signatures: BTreeMap::new(),
             swapchains: BTreeMap::new(),
+            state_objects: BTreeMap::new(),
+            state_object_identifiers: BTreeMap::new(),
+            buffer_addresses: BTreeMap::new(),
             tile_mappings: Vec::new(),
             descriptors: BTreeMap::new(),
             frames: BTreeMap::new(),
@@ -260,6 +274,37 @@ impl Capture {
                     if capture.swapchains.insert(id, swapchain).is_some() {
                         return Err(Error::DuplicateSwapchain {
                             swapchain: id.raw(),
+                        });
+                    }
+                }
+                md::Record::StateObject { id, state_object } => {
+                    if capture.state_objects.insert(id, state_object).is_some() {
+                        return Err(Error::DuplicateStateObject {
+                            state_object: id.raw(),
+                        });
+                    }
+                }
+                md::Record::StateObjectIdentifier(identifier) => {
+                    let key = (
+                        identifier.state_object,
+                        identifier.kind,
+                        identifier.name.clone(),
+                    );
+                    if capture
+                        .state_object_identifiers
+                        .insert(key, identifier.data)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateStateObjectIdentifier {
+                            state_object: identifier.state_object.raw(),
+                            name: identifier.name,
+                        });
+                    }
+                }
+                md::Record::BufferAddress { resource, address } => {
+                    if capture.buffer_addresses.insert(resource, address).is_some() {
+                        return Err(Error::DuplicateBufferAddress {
+                            resource: resource.raw(),
                         });
                     }
                 }
@@ -415,6 +460,26 @@ impl Capture {
         }
         for (_, operation) in &capture.tile_mappings {
             capture.validate_tile_mapping(operation)?;
+        }
+        for &resource in capture.buffer_addresses.keys() {
+            capture.require_resource(resource)?;
+        }
+        for (&state_object, entry) in &capture.state_objects {
+            if let Some(base) = entry.base {
+                capture.require_state_object(base)?;
+            }
+            capture.validate_state_object_desc(state_object)?;
+            for subobject in &entry.desc.subobjects {
+                capture.validate_subobject(state_object, subobject)?;
+            }
+        }
+        for ((state_object, _, _), data) in &capture.state_object_identifiers {
+            capture.require_state_object(*state_object)?;
+            if data.is_empty() {
+                return Err(Error::Windows(format!(
+                    "direct3d state object {state_object} identifier is empty"
+                )));
+            }
         }
         let frames: Vec<u32> = capture.frames.keys().copied().collect();
         for frame in frames {
@@ -766,6 +831,193 @@ impl Capture {
                     self.require_resource(value.resource)?;
                 }
             }
+            md::Command::SetStateObject {
+                state_object: Some(state_object),
+            } => {
+                self.require_state_object(*state_object)?;
+            }
+            md::Command::SetStateObject { state_object: None } => {}
+            md::Command::BuildRaytracingAccelerationStructure { build } => {
+                self.require_buffer_address(build.destination)?;
+                if let Some(source) = build.source {
+                    self.require_buffer_address(source)?;
+                }
+                if let Some(scratch) = build.scratch {
+                    self.require_buffer_address(scratch)?;
+                }
+                for info in &build.postbuild {
+                    self.require_buffer_address(info.destination)?;
+                }
+                match &build.inputs {
+                    md::AccelerationStructureInputs::TopLevel { instance_descs, .. } => {
+                        if let Some(address) = instance_descs {
+                            self.require_buffer_address(*address)?;
+                        }
+                    }
+                    md::AccelerationStructureInputs::BottomLevel { geometries, .. } => {
+                        for geometry in geometries {
+                            match geometry {
+                                md::AccelerationStructureGeometry::Triangles {
+                                    triangles, ..
+                                } => {
+                                    for address in [triangles.transform, triangles.index_buffer]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        self.require_buffer_address(address)?;
+                                    }
+                                    if let Some(buffer) = triangles.vertex_buffer {
+                                        self.require_buffer_address(buffer.address)?;
+                                    }
+                                }
+                                md::AccelerationStructureGeometry::Aabbs { aabbs, .. } => {
+                                    if let Some(buffer) = aabbs.aabbs {
+                                        self.require_buffer_address(buffer.address)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            md::Command::EmitRaytracingPostbuildInfo { emit } => {
+                self.require_buffer_address(emit.destination)?;
+                for source in &emit.sources {
+                    self.require_buffer_address(*source)?;
+                }
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy } => {
+                self.require_buffer_address(copy.destination)?;
+                self.require_buffer_address(copy.source)?;
+            }
+            md::Command::DispatchRays { desc } => {
+                for address in [
+                    desc.ray_generation.map(|range| range.address),
+                    desc.miss.map(|range| range.address),
+                    desc.hit_group.map(|range| range.address),
+                    desc.callable.map(|range| range.address),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.require_buffer_address(address)?;
+                }
+            }
+            md::Command::SetProgram { program } => match program {
+                md::SetProgram::GenericPipeline { .. }
+                | md::SetProgram::RaytracingPipeline { .. } => {}
+                md::SetProgram::WorkGraph {
+                    backing_memory,
+                    node_local_root_arguments_table,
+                    ..
+                } => {
+                    if let Some(range) = backing_memory {
+                        self.require_buffer_address(range.address)?;
+                    }
+                    if let Some(range) = node_local_root_arguments_table {
+                        self.require_buffer_address(range.address)?;
+                    }
+                }
+            },
+            md::Command::DispatchGraph { input } => match input {
+                md::DispatchGraphInput::NodeGpu(address)
+                | md::DispatchGraphInput::MultiNodeGpu(address) => {
+                    self.require_buffer_address(*address)?;
+                }
+                md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn validate_subobject(
+        &self,
+        _state_object: ObjectId,
+        subobject: &md::StateSubobject,
+    ) -> Result<(), Error> {
+        match subobject {
+            md::StateSubobject::GlobalRootSignature {
+                root_signature: Some(root),
+            }
+            | md::StateSubobject::LocalRootSignature {
+                root_signature: Some(root),
+            } => {
+                if !self.root_signatures.contains_key(root) {
+                    return Err(Error::MissingRootSignature {
+                        root_signature: root.raw(),
+                    });
+                }
+            }
+            md::StateSubobject::ExistingCollection {
+                collection: Some(collection),
+            } => {
+                self.require_state_object(*collection)?;
+            }
+            md::StateSubobject::SubobjectToExportsAssociation { subobject, .. } => {
+                let object = self
+                    .state_objects
+                    .get(&_state_object)
+                    .expect("validated state object exists");
+                if *subobject as usize >= object.desc.subobjects.len() {
+                    return Err(Error::Windows(format!(
+                        "direct3d state object {} association references subobject {} of {}",
+                        _state_object.raw(),
+                        subobject,
+                        object.desc.subobjects.len()
+                    )));
+                }
+            }
+            md::StateSubobject::GenericProgram { subobjects, .. } => {
+                let object = self
+                    .state_objects
+                    .get(&_state_object)
+                    .expect("validated state object exists");
+                for subobject in subobjects {
+                    if *subobject as usize >= object.desc.subobjects.len() {
+                        return Err(Error::Windows(format!(
+                            "direct3d state object {} generic program references subobject {} of {}",
+                            _state_object.raw(),
+                            subobject,
+                            object.desc.subobjects.len()
+                        )));
+                    }
+                }
+            }
+            md::StateSubobject::StateObjectConfig { .. }
+            | md::StateSubobject::GlobalRootSignature {
+                root_signature: None,
+            }
+            | md::StateSubobject::LocalRootSignature {
+                root_signature: None,
+            }
+            | md::StateSubobject::DxilLibrary { .. }
+            | md::StateSubobject::ExistingCollection { collection: None }
+            | md::StateSubobject::DxilSubobjectToExportsAssociation { .. }
+            | md::StateSubobject::HitGroup { .. }
+            | md::StateSubobject::RaytracingShaderConfig { .. }
+            | md::StateSubobject::RaytracingPipelineConfig { .. }
+            | md::StateSubobject::RaytracingPipelineConfig1 { .. }
+            | md::StateSubobject::NodeMask { .. }
+            | md::StateSubobject::Flags { .. }
+            | md::StateSubobject::WorkGraph { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn validate_state_object_desc(&self, state_object: ObjectId) -> Result<(), Error> {
+        let entry = self
+            .state_objects
+            .get(&state_object)
+            .expect("validated state object exists");
+        for root in &entry.desc.roots {
+            if *root as usize >= entry.desc.subobjects.len() {
+                return Err(Error::Windows(format!(
+                    "direct3d state object {} root references subobject {} of {}",
+                    state_object.raw(),
+                    root,
+                    entry.desc.subobjects.len()
+                )));
+            }
         }
         Ok(())
     }
@@ -863,6 +1115,20 @@ impl Capture {
                 swapchain: swapchain.raw(),
             })
         }
+    }
+
+    fn require_state_object(&self, state_object: ObjectId) -> Result<(), Error> {
+        if self.state_objects.contains_key(&state_object) {
+            Ok(())
+        } else {
+            Err(Error::MissingStateObject {
+                state_object: state_object.raw(),
+            })
+        }
+    }
+
+    fn require_buffer_address(&self, address: md::BufferAddress) -> Result<(), Error> {
+        self.require_resource(address.resource)
     }
 
     pub fn frame_indices(&self) -> Vec<u32> {
@@ -1001,6 +1267,13 @@ pub fn summary(capture: &Capture) -> String {
         capture.command_signatures.len()
     );
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
+    let _ = writeln!(
+        out,
+        "stateObjectIdentifiers {}\n",
+        capture.state_object_identifiers.len()
+    );
+    let _ = writeln!(out, "bufferAddresses {}\n", capture.buffer_addresses.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     for (&frame, entry) in &capture.frames {
         let count = entry.commands().count();
@@ -1055,6 +1328,13 @@ pub fn validate_text(capture: &Capture) -> String {
         capture.command_signatures.len()
     );
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
+    let _ = writeln!(
+        out,
+        "stateObjectIdentifiers {}\n",
+        capture.state_object_identifiers.len()
+    );
+    let _ = writeln!(out, "bufferAddresses {}\n", capture.buffer_addresses.len());
     let query_results: usize = capture
         .frames
         .values()

@@ -339,6 +339,9 @@ fn is_draw(command: &md::Command) -> bool {
         md::Command::DrawInstanced { .. }
             | md::Command::DrawIndexedInstanced { .. }
             | md::Command::Dispatch { .. }
+            | md::Command::DispatchMesh { .. }
+            | md::Command::DispatchRays { .. }
+            | md::Command::DispatchGraph { .. }
     )
 }
 
@@ -517,6 +520,90 @@ fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -> Ve
         md::Command::WriteBufferImmediate { values, .. } => {
             out.extend(values.iter().map(|value| value.resource));
         }
+        md::Command::BuildRaytracingAccelerationStructure { build } => {
+            out.push(build.destination.resource);
+            if let Some(source) = build.source {
+                out.push(source.resource);
+            }
+            if let Some(scratch) = build.scratch {
+                out.push(scratch.resource);
+            }
+            for info in &build.postbuild {
+                out.push(info.destination.resource);
+            }
+            match &build.inputs {
+                md::AccelerationStructureInputs::TopLevel { instance_descs, .. } => {
+                    if let Some(address) = instance_descs {
+                        out.push(address.resource);
+                    }
+                }
+                md::AccelerationStructureInputs::BottomLevel { geometries, .. } => {
+                    for geometry in geometries {
+                        match geometry {
+                            md::AccelerationStructureGeometry::Triangles { triangles, .. } => {
+                                for address in [triangles.transform, triangles.index_buffer]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    out.push(address.resource);
+                                }
+                                if let Some(buffer) = triangles.vertex_buffer {
+                                    out.push(buffer.address.resource);
+                                }
+                            }
+                            md::AccelerationStructureGeometry::Aabbs { aabbs, .. } => {
+                                if let Some(buffer) = aabbs.aabbs {
+                                    out.push(buffer.address.resource);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        md::Command::EmitRaytracingPostbuildInfo { emit } => {
+            out.push(emit.destination.resource);
+            out.extend(emit.sources.iter().map(|source| source.resource));
+        }
+        md::Command::CopyRaytracingAccelerationStructure { copy } => {
+            out.push(copy.destination.resource);
+            out.push(copy.source.resource);
+        }
+        md::Command::DispatchRays { desc } => {
+            for address in [
+                desc.ray_generation.map(|range| range.address),
+                desc.miss.map(|range| range.address),
+                desc.hit_group.map(|range| range.address),
+                desc.callable.map(|range| range.address),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.push(address.resource);
+            }
+        }
+        md::Command::SetProgram {
+            program:
+                md::SetProgram::WorkGraph {
+                    backing_memory,
+                    node_local_root_arguments_table,
+                    ..
+                },
+        } => {
+            if let Some(range) = backing_memory {
+                out.push(range.address.resource);
+            }
+            if let Some(range) = node_local_root_arguments_table {
+                out.push(range.address.resource);
+            }
+        }
+        md::Command::DispatchGraph { input } => match input {
+            md::DispatchGraphInput::NodeGpu(address)
+            | md::DispatchGraphInput::MultiNodeGpu(address) => {
+                out.push(address.resource);
+            }
+            md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
+        },
         _ => {}
     }
     out
@@ -1033,6 +1120,94 @@ pub(crate) fn command_description(command: &md::Command) -> String {
         md::Command::IASetIndexBufferStripCutValue { value } => {
             format!("index-strip-cut {value}")
         }
+        md::Command::SetStateObject { state_object } => format!(
+            "set-state-object {}",
+            state_object.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+        ),
+        md::Command::BuildRaytracingAccelerationStructure { build } => match &build.inputs {
+            md::AccelerationStructureInputs::TopLevel {
+                num_descs,
+                instance_descs,
+                flags,
+                ..
+            } => format!(
+                "build-as top descs {num_descs} flags {flags:#x} instances {} -> {}@{} postbuild {}",
+                instance_descs.map_or_else(
+                    || "none".to_owned(),
+                    |address| format!("{}@{}", address.resource.raw(), address.offset)
+                ),
+                build.destination.resource.raw(),
+                build.destination.offset,
+                build.postbuild.len()
+            ),
+            md::AccelerationStructureInputs::BottomLevel {
+                geometries, flags, ..
+            } => format!(
+                "build-as bottom geometries {} flags {flags:#x} -> {}@{} postbuild {}",
+                geometries.len(),
+                build.destination.resource.raw(),
+                build.destination.offset,
+                build.postbuild.len()
+            ),
+        },
+        md::Command::EmitRaytracingPostbuildInfo { emit } => format!(
+            "emit-postbuild type {} -> {}@{} sources {}",
+            emit.info_type,
+            emit.destination.resource.raw(),
+            emit.destination.offset,
+            emit.sources.len()
+        ),
+        md::Command::CopyRaytracingAccelerationStructure { copy } => format!(
+            "copy-as {}@{} -> {}@{} mode {}",
+            copy.source.resource.raw(),
+            copy.source.offset,
+            copy.destination.resource.raw(),
+            copy.destination.offset,
+            copy.mode
+        ),
+        md::Command::DispatchRays { desc } => format!(
+            "dispatch-rays {}x{}x{} raygen {} miss {} hit-group {} callable {}",
+            desc.width,
+            desc.height,
+            desc.depth,
+            desc.ray_generation.is_some(),
+            desc.miss.is_some(),
+            desc.hit_group.is_some(),
+            desc.callable.is_some()
+        ),
+        md::Command::SetProgram { program } => match program {
+            md::SetProgram::GenericPipeline { .. } => "set-program generic".to_owned(),
+            md::SetProgram::RaytracingPipeline { .. } => "set-program raytracing".to_owned(),
+            md::SetProgram::WorkGraph {
+                flags,
+                backing_memory,
+                node_local_root_arguments_table,
+                ..
+            } => format!(
+                "set-program work-graph flags {flags:#x} backing {} node-table {}",
+                backing_memory.is_some(),
+                node_local_root_arguments_table.is_some()
+            ),
+        },
+        md::Command::DispatchGraph { input } => match input {
+            md::DispatchGraphInput::NodeCpu(node) => format!(
+                "dispatch-graph node-cpu entrypoint {} records {}",
+                node.entrypoint_index, node.num_records
+            ),
+            md::DispatchGraphInput::NodeGpu(address) => format!(
+                "dispatch-graph node-gpu {}@{}",
+                address.resource.raw(),
+                address.offset
+            ),
+            md::DispatchGraphInput::MultiNodeCpu(nodes) => {
+                format!("dispatch-graph multi-node-cpu nodes {}", nodes.len())
+            }
+            md::DispatchGraphInput::MultiNodeGpu(address) => format!(
+                "dispatch-graph multi-node-gpu {}@{}",
+                address.resource.raw(),
+                address.offset
+            ),
+        },
     }
 }
 
@@ -1329,6 +1504,53 @@ fn pipelines_text(capture: &Capture) -> String {
                     compute.cs.len(),
                     compute.flags,
                     compute.node_mask
+                );
+            }
+            md::PipelineDesc::Stream(stream) => {
+                let mut stages = Vec::new();
+                let mut root = "none".to_owned();
+                let mut flags = 0u32;
+                let mut node_mask = 0u32;
+                for subobject in &stream.subobjects {
+                    match subobject {
+                        md::PipelineSubobject::RootSignature { root_signature } => {
+                            root = root_signature
+                                .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
+                        }
+                        md::PipelineSubobject::VertexShader(bytes) => {
+                            stages.push(format!("vs={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::PixelShader(bytes) => {
+                            stages.push(format!("ps={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::DomainShader(bytes) => {
+                            stages.push(format!("ds={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::HullShader(bytes) => {
+                            stages.push(format!("hs={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::GeometryShader(bytes) => {
+                            stages.push(format!("gs={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::ComputeShader(bytes) => {
+                            stages.push(format!("cs={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::AmplificationShader(bytes) => {
+                            stages.push(format!("as={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::MeshShader(bytes) => {
+                            stages.push(format!("ms={}", bytes.len()));
+                        }
+                        md::PipelineSubobject::Flags(value) => flags = *value,
+                        md::PipelineSubobject::NodeMask(value) => node_mask = *value,
+                        _ => {}
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "{} stream {} root={root} flags={flags:#x} nodeMask={node_mask}",
+                    id.raw(),
+                    stages.join(" ")
                 );
             }
         }

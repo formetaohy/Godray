@@ -1007,3 +1007,245 @@ fn capture_records_blockers_and_reports_missing_selection() {
     assert!(capture.file_bytes > 0);
     assert!(capture.stored_bytes > 0);
 }
+
+#[test]
+fn capture_file_round_trips_state_objects_stream_pipelines_and_raytracing_commands() {
+    let scratch = Scratch::new("raytracing");
+    let resource = id(1);
+    let root = id(8);
+    let state_object = id(9);
+    let stream_pipeline = id(10);
+    let queue = id(20);
+    let subobject = md::StateObject {
+        base: None,
+        desc: md::StateObjectDesc {
+            object_type: 3,
+            roots: vec![0, 1],
+            subobjects: vec![
+                md::StateSubobject::GlobalRootSignature {
+                    root_signature: Some(root),
+                },
+                md::StateSubobject::DxilLibrary {
+                    library: vec![1, 2, 3],
+                    exports: vec![md::ShaderExport {
+                        name: "RayGen".to_owned(),
+                        rename: None,
+                        flags: 0,
+                    }],
+                },
+            ],
+        },
+    };
+    let address = md::BufferAddress {
+        resource,
+        offset: 0,
+    };
+    let records = vec![
+        md::Record::Resource {
+            id: resource,
+            created: 1,
+            resource: buffer_resource("scene", 4096, md::HeapType::Default),
+        },
+        md::Record::BufferAddress {
+            resource,
+            address: 0x1000_0000,
+        },
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::StateObject {
+            id: state_object,
+            state_object: subobject,
+        },
+        md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+            state_object,
+            kind: md::IdentifierKind::Shader,
+            name: "RayGen".to_owned(),
+            data: vec![0xab; 32],
+        }),
+        md::Record::Pipeline {
+            id: stream_pipeline,
+            pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+                subobjects: vec![
+                    md::PipelineSubobject::RootSignature {
+                        root_signature: Some(root),
+                    },
+                    md::PipelineSubobject::MeshShader(vec![4, 5]),
+                    md::PipelineSubobject::PixelShader(vec![6]),
+                ],
+            })),
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::SetStateObject {
+                        state_object: Some(state_object),
+                    },
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: address,
+                            inputs: md::AccelerationStructureInputs::TopLevel {
+                                flags: 0,
+                                descs_layout: 0,
+                                num_descs: 1,
+                                instance_descs: Some(address),
+                            },
+                            source: None,
+                            scratch: Some(address),
+                            postbuild: vec![md::PostbuildInfo {
+                                destination: address,
+                                info_type: 0,
+                            }],
+                        },
+                    },
+                    md::Command::EmitRaytracingPostbuildInfo {
+                        emit: md::AccelerationStructureEmit {
+                            destination: address,
+                            info_type: 0,
+                            sources: vec![address],
+                        },
+                    },
+                    md::Command::CopyRaytracingAccelerationStructure {
+                        copy: md::AccelerationStructureCopy {
+                            destination: address,
+                            source: address,
+                            mode: 0,
+                        },
+                    },
+                    md::Command::DispatchRays {
+                        desc: md::DispatchRaysDesc {
+                            ray_generation: Some(md::BufferRange { address, size: 32 }),
+                            miss: None,
+                            hit_group: None,
+                            callable: None,
+                            width: 1,
+                            height: 1,
+                            depth: 1,
+                        },
+                    },
+                    md::Command::SetProgram {
+                        program: md::SetProgram::WorkGraph {
+                            program_identifier: md::ProgramIdentifier {
+                                opaque_data: [1, 2, 3, 4],
+                            },
+                            flags: 0,
+                            backing_memory: Some(md::BufferRange { address, size: 64 }),
+                            node_local_root_arguments_table: None,
+                        },
+                    },
+                    md::Command::DispatchGraph {
+                        input: md::DispatchGraphInput::MultiNodeCpu(vec![md::NodeCpuInput {
+                            entrypoint_index: 0,
+                            num_records: 1,
+                            record_stride: 4,
+                            records: vec![1, 2, 3, 4],
+                        }]),
+                    },
+                    md::Command::DispatchMesh { x: 1, y: 2, z: 3 },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    let capture = load_records(&scratch.dir, "raytracing", &records).unwrap();
+    assert_eq!(capture.state_objects.len(), 1);
+    assert_eq!(capture.state_object_identifiers.len(), 1);
+    assert_eq!(capture.buffer_addresses.get(&resource), Some(&0x1000_0000));
+    assert_eq!(capture.pipelines.len(), 1);
+    let summary = summary(&capture);
+    for expected in [
+        "stateObjects 1",
+        "stateObjectIdentifiers 1",
+        "bufferAddresses 1",
+        "frame 1 commands 8",
+    ] {
+        assert!(summary.contains(expected), "{summary}");
+    }
+    let validated = validate_text(&capture);
+    assert!(validated.contains("stateObjects 1"), "{validated}");
+    assert!(validated.contains("bufferAddresses 1"), "{validated}");
+
+    let missing_state_object = vec![
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![md::Command::SetStateObject {
+                    state_object: Some(id(99)),
+                }],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-state-object", &missing_state_object),
+        Err(Error::MissingStateObject { state_object: 99 })
+    ));
+
+    let bad_association = vec![md::Record::StateObject {
+        id: state_object,
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 3,
+                roots: vec![0],
+                subobjects: vec![md::StateSubobject::SubobjectToExportsAssociation {
+                    subobject: 4,
+                    exports: vec!["RayGen".to_owned()],
+                }],
+            },
+        },
+    }];
+    assert!(matches!(
+        load_records(&scratch.dir, "bad-association", &bad_association),
+        Err(Error::Windows(message)) if message.contains("association")
+    ));
+
+    let duplicate_address = vec![
+        md::Record::Resource {
+            id: resource,
+            created: 1,
+            resource: buffer_resource("scene", 4096, md::HeapType::Default),
+        },
+        md::Record::BufferAddress {
+            resource,
+            address: 0x1000,
+        },
+        md::Record::BufferAddress {
+            resource,
+            address: 0x2000,
+        },
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "duplicate-address", &duplicate_address),
+        Err(Error::DuplicateBufferAddress { resource: 1 })
+    ));
+}

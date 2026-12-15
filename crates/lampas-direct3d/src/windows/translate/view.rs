@@ -1,6 +1,6 @@
 use lampas_model::direct3d::{
-    DsvDesc, DsvDimension, RtvDesc, RtvDimension, SamplerDesc, SrvDesc, SrvDimension, UavDesc,
-    UavDimension,
+    BufferAddress, DsvDesc, DsvDimension, RtvDesc, RtvDimension, SamplerDesc, SrvDesc,
+    SrvDimension, UavDesc, UavDimension,
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_RTV, D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAGS, D3D12_BUFFER_UAV,
@@ -34,7 +34,10 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-pub fn srv_from_windows(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Result<SrvDesc, String> {
+pub fn srv_from_windows(
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    acceleration_structure: Option<BufferAddress>,
+) -> Result<SrvDesc, String> {
     let dimension = if desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
         let value = unsafe { desc.Anonymous.Buffer };
         SrvDimension::Buffer {
@@ -109,7 +112,9 @@ pub fn srv_from_windows(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Result<SrvDes
             resource_min_lod_clamp: value.ResourceMinLODClamp,
         }
     } else if desc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
-        SrvDimension::AccelerationStructure
+        SrvDimension::AccelerationStructure {
+            location: acceleration_structure,
+        }
     } else {
         return Err(format!(
             "the captured program created a Direct3D 12 SRV with unsupported dimension {}",
@@ -123,7 +128,10 @@ pub fn srv_from_windows(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Result<SrvDes
     })
 }
 
-pub fn srv_to_windows(desc: SrvDesc) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub fn srv_to_windows(
+    desc: SrvDesc,
+    acceleration_structure_location: u64,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let (dimension, anonymous) = match desc.dimension {
         SrvDimension::Buffer {
             first_element,
@@ -275,12 +283,12 @@ pub fn srv_to_windows(desc: SrvDesc) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
                 },
             },
         ),
-        SrvDimension::AccelerationStructure => (
+        SrvDimension::AccelerationStructure { .. } => (
             D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 RaytracingAccelerationStructure:
                     windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
-                        Location: 0,
+                        Location: acceleration_structure_location,
                     },
             },
         ),

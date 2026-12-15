@@ -117,8 +117,11 @@ pub mod ids {
     pub const D3D_TILE_MAPPING: ChunkId = chunk_id(b"D3TM");
     pub const D3D_RESOURCE_STATE: ChunkId = chunk_id(b"D3ST");
     pub const D3D_RESOURCE_LAYOUT: ChunkId = chunk_id(b"D3LY");
+    pub const D3D_STATE_OBJECT: ChunkId = chunk_id(b"D3SO");
+    pub const D3D_STATE_IDENTIFIER: ChunkId = chunk_id(b"D3SI");
+    pub const D3D_BUFFER_ADDRESS: ChunkId = chunk_id(b"D3BA");
 
-    pub const KNOWN: [ChunkId; 76] = [
+    pub const KNOWN: [ChunkId; 79] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -195,5 +198,8 @@ pub mod ids {
         D3D_TILE_MAPPING,
         D3D_RESOURCE_STATE,
         D3D_RESOURCE_LAYOUT,
+        D3D_STATE_OBJECT,
+        D3D_STATE_IDENTIFIER,
+        D3D_BUFFER_ADDRESS,
     ];
 }

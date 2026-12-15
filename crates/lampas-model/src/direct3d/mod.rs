@@ -3,14 +3,19 @@ use lampas_core::binary::{Reader, Writer};
 use lampas_format::ChunkId;
 use lampas_format::ids;
 
+pub mod address;
 pub mod command;
 pub mod descriptor;
 pub mod pipeline;
 pub mod query;
 pub mod queue;
+pub mod raytracing;
 pub mod resource;
+pub mod state_object;
 pub mod swapchain;
+pub mod workgraph;
 
+pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
 pub use command::{
     BarrierSubresourceRange, Box3D, BufferImmediateWrite, Command, EnhancedBarrier,
     IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind, SamplePosition, StreamOutputTarget,
@@ -21,20 +26,33 @@ pub use descriptor::{
     SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
 pub use pipeline::{
-    BlendDesc, CachedPipeline, CommandSignature, ComputePipeline, DepthStencilDesc, DepthStencilOp,
-    GraphicsPipeline, IndirectArgument, InputElement, PipelineDesc, RasterizerDesc,
-    RenderTargetBlend, RootSignature, StreamOutput, StreamOutputEntry,
+    BlendDesc, CachedPipeline, CommandSignature, ComputePipeline, DepthStencilDesc,
+    DepthStencilDesc1, DepthStencilDesc2, DepthStencilOp, DepthStencilOp1, GraphicsPipeline,
+    IndirectArgument, InputElement, PipelineDesc, PipelineSubobject, RasterizerDesc,
+    RasterizerDesc1, RasterizerDesc2, RenderTargetBlend, RootSignature, StreamOutput,
+    StreamOutputEntry, StreamPipeline, ViewInstanceLocation,
 };
 pub use query::{QueryHeapDesc, QueryResult};
 pub use queue::{
     FenceDesc, Marker, MarkerKind, QueueDesc, Submission, TileCoordinate, TileMappingCopy,
     TileMappingOperation, TileMappingUpdate, TileRange, TileRegion, TileRegionSize,
 };
+pub use raytracing::{
+    AabbGeometry, AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,
+    AccelerationStructureGeometry, AccelerationStructureInputs, DispatchRaysDesc, PostbuildInfo,
+    TrianglesGeometry,
+};
 pub use resource::{
-    HeapDesc, HeapType, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ResourceClear, ResourceDesc,
-    ResourceKind, ResourcePlacement, TextureDesc, TextureDimension,
+    HeapDesc, HeapType, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, ResourceClear, ResourceDesc, ResourceKind,
+    ResourcePlacement, TextureDesc, TextureDimension,
+};
+pub use state_object::{
+    IdentifierKind, NodeId, NodeOutputOverride, NodeOverrides, ShaderExport, StateObject,
+    StateObjectDesc, StateObjectIdentifier, StateSubobject, WorkGraphNode,
 };
 pub use swapchain::{Present, SwapchainDesc};
+pub use workgraph::{DispatchGraphInput, NodeCpuInput, ProgramIdentifier, SetProgram};
 
 use crate::error::{Error, Result};
 use crate::stage::ContentStage;
@@ -226,6 +244,15 @@ pub enum Record {
         resource: ObjectId,
         layouts: Vec<Option<u32>>,
     },
+    StateObject {
+        id: ObjectId,
+        state_object: StateObject,
+    },
+    StateObjectIdentifier(StateObjectIdentifier),
+    BufferAddress {
+        resource: ObjectId,
+        address: u64,
+    },
     Blocker(String),
     Warning(String),
 }
@@ -256,6 +283,9 @@ impl Record {
             Self::TileMapping { .. } => ids::D3D_TILE_MAPPING,
             Self::ResourceState { .. } => ids::D3D_RESOURCE_STATE,
             Self::ResourceLayout { .. } => ids::D3D_RESOURCE_LAYOUT,
+            Self::StateObject { .. } => ids::D3D_STATE_OBJECT,
+            Self::StateObjectIdentifier(_) => ids::D3D_STATE_IDENTIFIER,
+            Self::BufferAddress { .. } => ids::D3D_BUFFER_ADDRESS,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -402,6 +432,15 @@ impl Record {
                     }
                 }
             }
+            Self::StateObject { id, state_object } => {
+                writer.u32(id.raw());
+                state_object.encode(&mut writer)?;
+            }
+            Self::StateObjectIdentifier(identifier) => identifier.encode(&mut writer)?,
+            Self::BufferAddress { resource, address } => {
+                writer.u32(resource.raw());
+                writer.u64(*address);
+            }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -540,6 +579,18 @@ impl Record {
                 frame,
                 resource,
                 layouts,
+            }
+        } else if id == ids::D3D_STATE_OBJECT {
+            Self::StateObject {
+                id: ObjectId::from_raw(reader.u32()?),
+                state_object: StateObject::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_STATE_IDENTIFIER {
+            Self::StateObjectIdentifier(StateObjectIdentifier::decode(&mut reader)?)
+        } else if id == ids::D3D_BUFFER_ADDRESS {
+            Self::BufferAddress {
+                resource: ObjectId::from_raw(reader.u32()?),
+                address: reader.u64()?,
             }
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)
