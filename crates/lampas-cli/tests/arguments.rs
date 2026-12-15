@@ -194,6 +194,7 @@ fn accepts_each_command_with_key_option_combinations() {
         &["lampas", "layer", "path"],
         &["lampas", "layer", "manifest", "--output", "layer_dir"],
         &["lampas", "session"],
+        &["lampas", "update"],
         &[
             "lampas",
             "capture",
@@ -253,6 +254,7 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
         &["lampas", "minimize", "capture.lcap"],
         &["lampas", "summary", "capture.lcap", "extra"],
         &["lampas", "validate", "capture.lcap", "extra"],
+        &["lampas", "update", "extra"],
     ];
     for case in rejected_plain {
         rejected(case);

@@ -25,35 +25,27 @@
 
 ### Windows
 
-```sh
-winget install Lampas.Lampas
-```
-
-Upgrade:
-
-```sh
-winget upgrade Lampas.Lampas
+```powershell
+irm https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/windows/install.ps1 | iex
 ```
 
 ### macOS
 
 ```sh
-brew install formetaohy/tap/lampas
-```
-
-Upgrade:
-
-```sh
-brew upgrade lampas
+curl -fsSL https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/macos/install.sh | sh
 ```
 
 ### Linux
 
 ```sh
-curl -fsSL https://github.com/formetaohy/Lampas/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/linux/install.sh | sh
 ```
 
-To upgrade, run the same command.
+Upgrade:
+
+```sh
+lampas update
+```
 
 Run `lampas help` to verify the installation.
 

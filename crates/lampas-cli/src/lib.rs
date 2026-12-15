@@ -18,6 +18,7 @@ pub mod format;
 pub mod report;
 pub mod session;
 pub mod shader;
+pub mod update;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -140,6 +141,8 @@ pub enum Error {
     CapturesDiffer,
     #[error("{0}")]
     Minimize(lampas_minimize::oracle::Error),
+    #[error("{0}")]
+    Update(#[from] update::Error),
 }
 
 impl Error {
@@ -626,6 +629,8 @@ enum Command {
         about = "Serve capture commands over stdin with a persistent cache; each line is one command whose output ends with an '@@lampas end <code>' sentinel"
     )]
     Session,
+    #[command(about = "Update lampas to the latest release")]
+    Update,
 }
 
 #[derive(Subcommand)]
@@ -1382,6 +1387,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             }
         },
         Command::Session => unreachable!("lampas session dispatches before execute"),
+        Command::Update => update::run()?,
     };
     Ok(output)
 }

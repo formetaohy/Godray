@@ -15,9 +15,13 @@ case "$(uname -m)" in
 esac
 
 release=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${repository}/releases/latest") || fail "cannot resolve latest release"
+case "$release" in
+  */tag/*) ;;
+  *) fail "cannot resolve latest release" ;;
+esac
 tag=${release##*/}
 version=${tag#v}
-[ "$tag" != "$release" ] && [ -n "$version" ] || fail "cannot resolve latest release"
+[ -n "$version" ] || fail "cannot resolve latest release"
 
 base="https://github.com/${repository}/releases/download/${tag}"
 archive="lampas-${version}-linux-x64.tar.gz"
@@ -41,11 +45,15 @@ update_dir="${install_dir}/.update.$$"
 mkdir -p "$update_dir"
 tar -xzf "${tmp}/${archive}" -C "$update_dir"
 for file in lampas liblampas_capture.so liblampas_direct3d.so; do
+  rm -f "${install_dir}/${file}.old"
   mv -f "${update_dir}/${file}" "${install_dir}/${file}"
 done
 rmdir "$update_dir"
 update_dir=""
-ln -sf "${install_dir}/lampas" "${bin_dir}/lampas"
+wrapper="${bin_dir}/lampas"
+rm -f "$wrapper"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "${install_dir}/lampas" > "$wrapper"
+chmod 755 "$wrapper"
 case ":${PATH}:" in
   *":${bin_dir}:"*) ;;
   *) printf 'Add %s to PATH\n' "$bin_dir" ;;

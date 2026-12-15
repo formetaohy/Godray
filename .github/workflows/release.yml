@@ -54,52 +54,19 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
-      - name: Stage binaries
+      - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force staging | Out-Null
+          New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
           Copy-Item target/release/lampas.exe, target/release/lampas_capture.dll, target/release/lampas_direct3d.dll staging
           & .\staging\lampas.exe layer path
-
-      - name: Build installer
-        shell: pwsh
-        run: |
-          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          if (-not $iscc) {
-            choco install innosetup --no-progress -y
-            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          }
-          if (-not $iscc) {
-            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          }
-          if (-not (Test-Path $iscc)) {
-            throw "ISCC.exe not found"
-          }
-          & $iscc "/DAppVersion=${{ needs.version.outputs.version }}" "/DStageDir=${{ github.workspace }}\staging" "/DRepoRoot=${{ github.workspace }}" "/O${{ github.workspace }}\dist" "packaging\windows\lampas.iss"
-
-      - name: Test installer
-        shell: pwsh
-        run: |
-          $install_dir = Join-Path $env:RUNNER_TEMP "lampas-install"
-          $installer = Get-ChildItem dist/Lampas-*-windows-x64-setup.exe | Select-Object -First 1
-          Start-Process -FilePath $installer.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=$install_dir" -Wait
-          & "$install_dir\lampas.exe" layer path
-          $user_path = [Environment]::GetEnvironmentVariable("Path", "User")
-          if (($user_path -split ";") -notcontains $install_dir) {
-            throw "installer did not add $install_dir to user PATH"
-          }
-          $uninstaller = Get-ChildItem "$install_dir\unins*.exe" | Select-Object -First 1
-          Start-Process -FilePath $uninstaller.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
-          $user_path = [Environment]::GetEnvironmentVariable("Path", "User")
-          if (($user_path -split ";") -contains $install_dir) {
-            throw "uninstaller did not remove $install_dir from user PATH"
-          }
+          tar -czf "dist/lampas-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging lampas.exe lampas_capture.dll lampas_direct3d.dll
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/Lampas-*-windows-x64-setup.exe
+          path: dist/lampas-*-windows-x64.tar.gz
           if-no-files-found: error
 
   macos:
@@ -164,15 +131,12 @@ jobs:
           cp target/release/lampas target/release/liblampas_capture.so target/release/liblampas_direct3d.so staging/
           staging/lampas layer path
           tar -czf "dist/lampas-${version}-linux-x64.tar.gz" -C staging lampas liblampas_capture.so liblampas_direct3d.so
-          cp packaging/linux/install.sh dist/install.sh
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: |
-            dist/lampas-*-linux-x64.tar.gz
-            dist/install.sh
+          path: dist/lampas-*-linux-x64.tar.gz
           if-no-files-found: error
 
   release:
@@ -199,49 +163,3 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
           fi
-
-  winget:
-    name: Publish WinGet
-    needs: [version, release]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Publish manifest
-        uses: vedantmgoyal2009/winget-releaser@v2
-        with:
-          identifier: Lampas.Lampas
-          installers-regex: 'Lampas-.*-windows-x64-setup\.exe$'
-          token: ${{ secrets.WINGET_TOKEN }}
-
-  homebrew:
-    name: Publish Homebrew
-    needs: [version, release]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Update tap
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          : "${TAP_TOKEN:?HOMEBREW_TAP_TOKEN secret is required}"
-          tag="v${VERSION}"
-          archive="lampas-${VERSION}-macos-arm64.tar.gz"
-          url="https://github.com/formetaohy/Lampas/releases/download/${tag}/${archive}"
-          sha256=$(curl -fsSL "$url" | sha256sum | awk '{print $1}')
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/formetaohy/homebrew-tap.git" tap
-          mkdir -p tap/Formula
-          sed -e "s/{{VERSION}}/${VERSION}/g" -e "s/{{SHA256}}/${sha256}/g" packaging/homebrew/lampas.rb > tap/Formula/lampas.rb
-          cd tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/lampas.rb
-          if git diff --cached --quiet; then
-            exit 0
-          fi
-          git commit -m "lampas ${VERSION}"
-          branch=$(git symbolic-ref --quiet --short HEAD || echo main)
-          git push origin "HEAD:${branch}"
