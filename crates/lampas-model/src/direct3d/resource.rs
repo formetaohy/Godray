@@ -1,4 +1,6 @@
+use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_image::PixelFormat;
 
 use super::get_f32x4;
 use crate::error::{Error, Result};
@@ -187,6 +189,80 @@ impl ResourceKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourcePlacement {
+    Committed,
+    Placed { heap: ObjectId, offset: u64 },
+    Reserved,
+}
+
+impl ResourcePlacement {
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Committed => writer.u8(0),
+            Self::Placed { heap, offset } => {
+                writer.u8(1);
+                writer.u32(heap.raw());
+                writer.u64(offset);
+            }
+            Self::Reserved => writer.u8(2),
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Committed),
+            1 => Ok(Self::Placed {
+                heap: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+            }),
+            2 => Ok(Self::Reserved),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d resource placement",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapDesc {
+    pub size: u64,
+    pub heap_type: u32,
+    pub cpu_page_property: u32,
+    pub memory_pool: u32,
+    pub creation_node_mask: u32,
+    pub visible_node_mask: u32,
+    pub alignment: u64,
+    pub flags: u32,
+}
+
+impl HeapDesc {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u64(self.size);
+        writer.u32(self.heap_type);
+        writer.u32(self.cpu_page_property);
+        writer.u32(self.memory_pool);
+        writer.u32(self.creation_node_mask);
+        writer.u32(self.visible_node_mask);
+        writer.u64(self.alignment);
+        writer.u32(self.flags);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            size: reader.u64()?,
+            heap_type: reader.u32()?,
+            cpu_page_property: reader.u32()?,
+            memory_pool: reader.u32()?,
+            creation_node_mask: reader.u32()?,
+            visible_node_mask: reader.u32()?,
+            alignment: reader.u64()?,
+            flags: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResourceDesc {
     pub name: String,
@@ -197,22 +273,33 @@ pub struct ResourceDesc {
     pub initial_state: u32,
     pub clear: Option<ResourceClear>,
     pub kind: ResourceKind,
+    pub placement: ResourcePlacement,
 }
 
 impl ResourceDesc {
+    pub fn plane_count(&self) -> u32 {
+        match &self.kind {
+            ResourceKind::Buffer { .. } => 1,
+            ResourceKind::Texture(texture) => PixelFormat::from_dxgi_code(texture.format)
+                .and_then(PixelFormat::plane_count)
+                .unwrap_or(1),
+        }
+    }
+
     pub fn subresource_count(&self) -> u32 {
         match &self.kind {
             ResourceKind::Buffer { .. } => 1,
             ResourceKind::Texture(texture) => {
                 let mips = u32::from(texture.mip_levels.max(1));
+                let planes = self.plane_count();
                 match texture.dimension {
                     TextureDimension::Texture3D => mips,
                     TextureDimension::Texture1D | TextureDimension::Texture2D => {
                         let layers = u32::from(texture.depth_or_array_size.max(1));
                         if texture.sample_count > 1 {
-                            layers
+                            layers.saturating_mul(planes)
                         } else {
-                            mips.saturating_mul(layers)
+                            mips.saturating_mul(layers).saturating_mul(planes)
                         }
                     }
                 }
@@ -259,6 +346,7 @@ impl ResourceDesc {
                 texture.encode(writer);
             }
         }
+        self.placement.encode(writer);
         Ok(())
     }
 
@@ -290,6 +378,7 @@ impl ResourceDesc {
                 });
             }
         };
+        let placement = ResourcePlacement::decode(reader)?;
         Ok(Self {
             name,
             heap,
@@ -299,6 +388,7 @@ impl ResourceDesc {
             initial_state,
             clear,
             kind,
+            placement,
         })
     }
 }

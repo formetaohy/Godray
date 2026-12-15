@@ -1,11 +1,13 @@
 use lampas_image::PixelFormat;
 use lampas_model::direct3d::{
-    HeapType, ResourceClear, ResourceDesc, ResourceKind, TextureDesc, TextureDimension,
+    HeapDesc, HeapType, ResourceClear, ResourceDesc, ResourceKind, ResourcePlacement, TextureDesc,
+    TextureDimension,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
+    D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0, D3D12_CPU_PAGE_PROPERTY,
+    D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_MEMORY_POOL, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
@@ -37,12 +39,51 @@ pub fn heap_to_windows(heap: HeapType) -> D3D12_HEAP_TYPE {
 }
 
 pub fn heap_properties(heap: HeapType) -> D3D12_HEAP_PROPERTIES {
+    heap_properties_from_desc(&HeapDesc {
+        size: 0,
+        heap_type: match heap {
+            HeapType::Default => D3D12_HEAP_TYPE_DEFAULT.0 as u32,
+            HeapType::Upload => D3D12_HEAP_TYPE_UPLOAD.0 as u32,
+            HeapType::Readback => D3D12_HEAP_TYPE_READBACK.0 as u32,
+        },
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
+        memory_pool: D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+        alignment: 0,
+        flags: 0,
+    })
+}
+
+pub fn heap_properties_from_desc(heap: &HeapDesc) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
-        Type: heap_to_windows(heap),
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
-        CreationNodeMask: 1,
-        VisibleNodeMask: 1,
+        Type: D3D12_HEAP_TYPE(heap.heap_type as i32),
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY(heap.cpu_page_property as i32),
+        MemoryPoolPreference: D3D12_MEMORY_POOL(heap.memory_pool as i32),
+        CreationNodeMask: heap.creation_node_mask,
+        VisibleNodeMask: heap.visible_node_mask,
+    }
+}
+
+pub fn heap_desc_from_windows(desc: &D3D12_HEAP_DESC) -> HeapDesc {
+    HeapDesc {
+        size: desc.SizeInBytes,
+        heap_type: desc.Properties.Type.0 as u32,
+        cpu_page_property: desc.Properties.CPUPageProperty.0 as u32,
+        memory_pool: desc.Properties.MemoryPoolPreference.0 as u32,
+        creation_node_mask: desc.Properties.CreationNodeMask,
+        visible_node_mask: desc.Properties.VisibleNodeMask,
+        alignment: desc.Alignment,
+        flags: desc.Flags.0 as u32,
+    }
+}
+
+pub fn heap_desc_to_windows(desc: &HeapDesc) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
+        SizeInBytes: desc.size,
+        Properties: heap_properties_from_desc(desc),
+        Alignment: desc.alignment,
+        Flags: D3D12_HEAP_FLAGS(desc.flags as i32),
     }
 }
 
@@ -52,6 +93,7 @@ pub fn resource_from_windows(
     heap_flags: D3D12_HEAP_FLAGS,
     initial_state: D3D12_RESOURCE_STATES,
     clear: Option<&D3D12_CLEAR_VALUE>,
+    placement: ResourcePlacement,
 ) -> Result<ResourceDesc, String> {
     let heap = heap_from_windows(properties.Type)?;
     let kind = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -90,16 +132,11 @@ pub fn resource_from_windows(
             ));
         }
         let format = desc.Format.0 as u32;
-        let pixel = PixelFormat::from_dxgi_code(format).ok_or_else(|| {
+        PixelFormat::from_dxgi_code(format).ok_or_else(|| {
             format!(
                 "the captured program created a Direct3D 12 texture with unknown DXGI format {format}"
             )
         })?;
-        if pixel.is_multiplanar() {
-            return Err(format!(
-                "the captured program created a planar Direct3D 12 texture with DXGI format {format}, whose planes this capture cannot record yet"
-            ));
-        }
         ResourceKind::Texture(TextureDesc {
             dimension,
             width: desc.Width,
@@ -122,7 +159,27 @@ pub fn resource_from_windows(
         initial_state: initial_state.0 as u32,
         clear,
         kind,
+        placement,
     })
+}
+
+pub fn resource_from_heap_placement(
+    desc: &D3D12_RESOURCE_DESC,
+    heap: &HeapDesc,
+    heap_flags: D3D12_HEAP_FLAGS,
+    initial_state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    placement: ResourcePlacement,
+) -> Result<ResourceDesc, String> {
+    let properties = heap_properties_from_desc(heap);
+    resource_from_windows(
+        desc,
+        &properties,
+        heap_flags,
+        initial_state,
+        clear,
+        placement,
+    )
 }
 
 pub fn resource_to_windows(desc: &ResourceDesc) -> D3D12_RESOURCE_DESC {

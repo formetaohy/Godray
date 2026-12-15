@@ -105,8 +105,19 @@ pub mod ids {
     pub const D3D_CONTENT: ChunkId = chunk_id(b"D3DC");
     pub const D3D_BLOCKER: ChunkId = chunk_id(b"D3DB");
     pub const D3D_WARNING: ChunkId = chunk_id(b"D3DW");
+    pub const D3D_QUEUE: ChunkId = chunk_id(b"D3Q ");
+    pub const D3D_FENCE: ChunkId = chunk_id(b"D3FN");
+    pub const D3D_HEAP: ChunkId = chunk_id(b"D3HP");
+    pub const D3D_QUERY_HEAP: ChunkId = chunk_id(b"D3QH");
+    pub const D3D_COMMAND_SIGNATURE: ChunkId = chunk_id(b"D3CS");
+    pub const D3D_SWAPCHAIN: ChunkId = chunk_id(b"D3SC");
+    pub const D3D_PRESENT: ChunkId = chunk_id(b"D3PR");
+    pub const D3D_QUERY_RESULT: ChunkId = chunk_id(b"D3QR");
+    pub const D3D_FENCE_VALUE: ChunkId = chunk_id(b"D3FV");
+    pub const D3D_TILE_MAPPING: ChunkId = chunk_id(b"D3TM");
+    pub const D3D_RESOURCE_STATE: ChunkId = chunk_id(b"D3ST");
 
-    pub const KNOWN: [ChunkId; 64] = [
+    pub const KNOWN: [ChunkId; 75] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -171,5 +182,16 @@ pub mod ids {
         D3D_CONTENT,
         D3D_BLOCKER,
         D3D_WARNING,
+        D3D_QUEUE,
+        D3D_FENCE,
+        D3D_HEAP,
+        D3D_QUERY_HEAP,
+        D3D_COMMAND_SIGNATURE,
+        D3D_SWAPCHAIN,
+        D3D_PRESENT,
+        D3D_QUERY_RESULT,
+        D3D_FENCE_VALUE,
+        D3D_TILE_MAPPING,
+        D3D_RESOURCE_STATE,
     ];
 }

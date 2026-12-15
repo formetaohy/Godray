@@ -105,6 +105,8 @@ pub enum Error {
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replay raised {count} Vulkan validation error(s)")]
     ReplayValidation { count: usize },
+    #[error("replay raised {count} Direct3D 12 validation error(s):\n{messages}")]
+    Direct3DValidation { count: usize, messages: String },
     #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
     #[error("replay could not read {bytes} byte(s), so equality is unproven")]

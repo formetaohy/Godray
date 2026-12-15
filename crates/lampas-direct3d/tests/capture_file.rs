@@ -48,6 +48,7 @@ fn buffer_resource(name: &str, size: u64, heap: md::HeapType) -> md::ResourceDes
         initial_state: 0,
         clear: None,
         kind: md::ResourceKind::Buffer { size },
+        placement: md::ResourcePlacement::Committed,
     }
 }
 
@@ -93,6 +94,7 @@ fn sample_records() -> Vec<md::Record> {
                     sample_quality: 0,
                     layout: 0,
                 }),
+                placement: md::ResourcePlacement::Committed,
             },
         },
         md::Record::RootSignature {
@@ -120,11 +122,21 @@ fn sample_records() -> Vec<md::Record> {
                 desc: None,
             },
         },
+        md::Record::Queue {
+            id: id(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 10_000_000,
+        },
         md::Record::FrameBegin(1),
         md::Record::Submission {
             frame: 1,
-            submission: md::Submission {
-                queue: 0,
+            submission: md::Submission::Execute {
+                queue: id(20),
                 commands: vec![
                     md::Command::Barrier(md::ResourceBarrier::Transition {
                         resource: id(2),
@@ -220,8 +232,9 @@ fn capture_file_round_trips_records_and_exposes_queries() {
     assert_eq!(frame_resources(&capture, 1), vec![id(2)]);
     assert!(frame_resources(&capture, 2).is_empty());
     let submission = capture.check_replayable(1).unwrap();
-    assert_eq!(submission.queue, 0);
-    assert_eq!(submission.commands.len(), 4);
+    assert_eq!(submission.submissions.len(), 1);
+    assert_eq!(submission.commands().count(), 4);
+    assert_eq!(submission.submissions[0].queue(), id(20));
     assert!(matches!(
         capture.check_replayable(9),
         Err(Error::MissingFrame { frame: 9 })
@@ -322,22 +335,46 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
     ));
     let submission = md::Record::Submission {
         frame: 1,
-        submission: md::Submission {
-            queue: 0,
+        submission: md::Submission::Execute {
+            queue: id(20),
             commands: Vec::new(),
         },
     };
-    let duplicate_submission = vec![
+    let missing_queue = vec![
         md::Record::FrameBegin(1),
-        submission.clone(),
         submission.clone(),
         md::Record::FrameEnd(1),
     ];
     assert!(matches!(
-        load_records(&scratch.dir, "duplicate-submission", &duplicate_submission),
-        Err(Error::DuplicateFrame { frame: 1 })
+        load_records(&scratch.dir, "missing-queue", &missing_queue),
+        Err(Error::MissingQueue { queue: 20 })
+    ));
+    let queue = md::Record::Queue {
+        id: id(20),
+        queue: md::QueueDesc {
+            queue_type: 0,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        timestamp_frequency: 1,
+    };
+    let duplicate_end = vec![
+        queue.clone(),
+        md::Record::FrameBegin(1),
+        submission.clone(),
+        md::Record::FrameEnd(1),
+        md::Record::FrameEnd(1),
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "duplicate-end", &duplicate_end),
+        Err(Error::DuplicateFramePart {
+            frame: 1,
+            part: "end marker"
+        })
     ));
     let duplicate_begin = vec![
+        queue.clone(),
         md::Record::FrameBegin(1),
         md::Record::FrameBegin(1),
         submission.clone(),
@@ -351,7 +388,7 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
         load_records(&scratch.dir, "frame-zero", &[md::Record::FrameBegin(0)]),
         Err(Error::DuplicateFrame { frame: 0 })
     ));
-    let missing_begin = vec![submission.clone(), md::Record::FrameEnd(1)];
+    let missing_begin = vec![queue.clone(), submission.clone(), md::Record::FrameEnd(1)];
     assert!(matches!(
         load_records(&scratch.dir, "missing-begin", &missing_begin),
         Err(Error::IncompleteFrame {
@@ -359,7 +396,7 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
             part: "begin marker"
         })
     ));
-    let missing_end = vec![md::Record::FrameBegin(1), submission];
+    let missing_end = vec![queue.clone(), md::Record::FrameBegin(1), submission];
     assert!(matches!(
         load_records(&scratch.dir, "missing-end", &missing_end),
         Err(Error::IncompleteFrame {
@@ -367,7 +404,11 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
             part: "end marker"
         })
     ));
-    let missing_submission = vec![md::Record::FrameBegin(1), md::Record::FrameEnd(1)];
+    let missing_submission = vec![
+        queue.clone(),
+        md::Record::FrameBegin(1),
+        md::Record::FrameEnd(1),
+    ];
     assert!(matches!(
         load_records(&scratch.dir, "missing-submission", &missing_submission),
         Err(Error::IncompleteFrame {
@@ -399,14 +440,389 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
 }
 
 #[test]
+fn capture_file_round_trips_extended_feature_records_and_rejects_missing_references() {
+    let scratch = Scratch::new("extended");
+    let queue = id(13);
+    let fence = id(12);
+    let query_heap = id(11);
+    let signature = id(10);
+    let memory_heap = id(7);
+    let swapchain = id(14);
+    let placed = id(4);
+    let reserved = id(5);
+    let mut placed_desc = buffer_resource("placed", 64, md::HeapType::Default);
+    placed_desc.placement = md::ResourcePlacement::Placed {
+        heap: memory_heap,
+        offset: 0,
+    };
+    let mut reserved_desc = buffer_resource("reserved", 64, md::HeapType::Default);
+    reserved_desc.placement = md::ResourcePlacement::Reserved;
+    let tile_update = md::TileMappingUpdate {
+        resource: placed,
+        regions: vec![md::TileRegion {
+            start: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            size: md::TileRegionSize {
+                num_tiles: 1,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+        }],
+        heap: Some(memory_heap),
+        ranges: vec![md::TileRange {
+            flags: 0,
+            heap_start_offset: 0,
+            tile_count: 1,
+        }],
+        flags: 0,
+    };
+    let records = vec![
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer_resource("upload", 64, md::HeapType::Upload),
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: buffer_resource("output", 64, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: placed,
+            resource: placed_desc,
+        },
+        md::Record::Resource {
+            id: reserved,
+            resource: reserved_desc,
+        },
+        md::Record::Heap {
+            id: memory_heap,
+            heap: md::HeapDesc {
+                size: 65536,
+                heap_type: 1,
+                cpu_page_property: 0,
+                memory_pool: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+                alignment: 65536,
+                flags: 0,
+            },
+        },
+        md::Record::RootSignature {
+            id: id(8),
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::CommandSignature {
+            id: signature,
+            signature: md::CommandSignature {
+                root_signature: Some(id(8)),
+                byte_stride: 12,
+                node_mask: 0,
+                arguments: vec![md::IndirectArgument::Dispatch],
+            },
+        },
+        md::Record::QueryHeap {
+            id: query_heap,
+            heap: md::QueryHeapDesc {
+                query_type: 1,
+                count: 2,
+                node_mask: 0,
+            },
+        },
+        md::Record::Fence {
+            id: fence,
+            fence: md::FenceDesc {
+                initial_value: 0,
+                flags: 0,
+            },
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 10_000_000,
+        },
+        md::Record::Swapchain {
+            id: swapchain,
+            swapchain: md::SwapchainDesc {
+                width: 64,
+                height: 64,
+                format: 28,
+                stereo: false,
+                sample_count: 1,
+                sample_quality: 0,
+                buffer_usage: 0,
+                buffer_count: 2,
+                scaling: 0,
+                swap_effect: 4,
+                alpha_mode: 0,
+                flags: 0,
+            },
+        },
+        md::Record::TileMapping {
+            frame: 0,
+            operation: md::TileMappingOperation::Update(tile_update.clone()),
+        },
+        md::Record::FrameBegin(1),
+        md::Record::FenceValue {
+            frame: 1,
+            fence,
+            value: 4,
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::ResolveSubresource {
+                        destination: id(2),
+                        destination_subresource: 0,
+                        source: placed,
+                        source_subresource: 0,
+                        format: 28,
+                    },
+                    md::Command::ExecuteIndirect {
+                        command_signature: signature,
+                        max_command_count: 1,
+                        argument_buffer: id(1),
+                        argument_buffer_offset: 0,
+                        count_buffer: Some(id(1)),
+                        count_buffer_offset: 16,
+                    },
+                    md::Command::SOSetTargets {
+                        start_slot: 0,
+                        targets: vec![md::StreamOutputTarget {
+                            buffer: id(1),
+                            offset: 0,
+                            size: 64,
+                            filled_size_buffer: id(1),
+                            filled_size_offset: 32,
+                        }],
+                    },
+                    md::Command::BeginQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                    md::Command::EndQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                    md::Command::ResolveQueryData {
+                        heap: query_heap,
+                        query_type: 2,
+                        start_index: 0,
+                        query_count: 1,
+                        destination: id(1),
+                        destination_offset: 0,
+                    },
+                    md::Command::SetPredication {
+                        buffer: Some(id(1)),
+                        offset: 0,
+                        operation: 0,
+                    },
+                    md::Command::Marker(md::Marker {
+                        kind: md::MarkerKind::Set,
+                        metadata: 1,
+                        data: vec![65],
+                    }),
+                    md::Command::CopyTiles {
+                        resource: reserved,
+                        start: md::TileCoordinate {
+                            x: 0,
+                            y: 0,
+                            z: 0,
+                            subresource: 0,
+                        },
+                        region_size: md::TileRegionSize {
+                            num_tiles: 1,
+                            use_box: false,
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                        },
+                        buffer: id(1),
+                        buffer_offset: 0,
+                        flags: 0,
+                    },
+                    md::Command::ClearState { pipeline: None },
+                ],
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Signal {
+                queue,
+                fence,
+                value: 5,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Wait {
+                queue,
+                fence,
+                value: 4,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Marker {
+                queue,
+                marker: md::Marker {
+                    kind: md::MarkerKind::Set,
+                    metadata: 1,
+                    data: vec![66],
+                },
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::UpdateTileMappings {
+                queue,
+                update: tile_update,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::CopyTileMappings {
+                queue,
+                copy: md::TileMappingCopy {
+                    destination: placed,
+                    destination_coordinate: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    source: reserved,
+                    source_coordinate: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    region_size: md::TileRegionSize {
+                        num_tiles: 1,
+                        use_box: false,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                    flags: 0,
+                },
+            },
+        },
+        md::Record::Present {
+            frame: 1,
+            present: md::Present {
+                swapchain,
+                image_index: 0,
+                image: id(2),
+                sync_interval: 1,
+                flags: 0,
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                heap: query_heap,
+                query_type: 2,
+                counters: 1,
+                values: vec![10, 20],
+            },
+        },
+    ];
+    let capture = load_records(&scratch.dir, "extended", &records).unwrap();
+    assert_eq!(capture.queues.len(), 1);
+    assert_eq!(capture.fences.len(), 1);
+    assert_eq!(capture.heaps.len(), 1);
+    assert_eq!(capture.query_heaps.len(), 1);
+    assert_eq!(capture.command_signatures.len(), 1);
+    assert_eq!(capture.swapchains.len(), 1);
+    assert_eq!(capture.tile_mappings.len(), 1);
+    assert_eq!(capture.presented_image(1), Some(id(2)));
+    let frame = capture.check_replayable(1).unwrap();
+    assert_eq!(frame.submissions.len(), 6);
+    assert_eq!(frame.commands().count(), 10);
+    assert_eq!(frame.fence_values.get(&fence), Some(&4));
+    assert_eq!(
+        frame.query_results.get(&query_heap).unwrap().values,
+        vec![10, 20]
+    );
+    let validated = validate_text(&capture);
+    for expected in [
+        "queues 1",
+        "fences 1",
+        "heaps 1",
+        "queryHeaps 1",
+        "commandSignatures 1",
+        "swapchains 1",
+        "queryResults 1",
+        "tileMappings 1",
+    ] {
+        assert!(validated.contains(expected), "{validated}");
+    }
+    let missing_fence = vec![
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Signal {
+                queue,
+                fence: id(99),
+                value: 1,
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-fence", &missing_fence),
+        Err(Error::MissingFence { fence: 99 })
+    ));
+}
+
+#[test]
 fn capture_records_blockers_and_reports_missing_selection() {
     let scratch = Scratch::new("blocker");
     let records = vec![
+        md::Record::Queue {
+            id: id(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
         md::Record::FrameBegin(2),
         md::Record::Submission {
             frame: 2,
-            submission: md::Submission {
-                queue: 0,
+            submission: md::Submission::Execute {
+                queue: id(20),
                 commands: Vec::new(),
             },
         },

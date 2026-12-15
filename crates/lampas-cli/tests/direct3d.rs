@@ -116,6 +116,7 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
                 initial_state: 0,
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 64 },
+                placement: md::ResourcePlacement::Committed,
             },
         },
         md::Record::Resource {
@@ -129,13 +130,24 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
                 initial_state: 0,
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 64 },
+                placement: md::ResourcePlacement::Committed,
             },
+        },
+        md::Record::Queue {
+            id: ObjectId::from_raw(10),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
         },
         md::Record::FrameBegin(1),
         md::Record::Submission {
             frame: 1,
-            submission: md::Submission {
-                queue: 0,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(10),
                 commands: vec![
                     md::Command::Barrier(md::ResourceBarrier::Transition {
                         resource: output,
@@ -397,7 +409,6 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
     let quoted_capture = quoted(&capture);
     let out = dir.path().join("replay.png");
     for option in [
-        "--validate".to_owned(),
         format!("--out {}", quoted(&out)),
         "--event 1".to_owned(),
         "--image 1".to_owned(),
@@ -405,7 +416,7 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
         let reply = run_command(format!("replay {quoted_capture} {option}"));
         assert_failure(
             &reply,
-            "Direct3D 12 replay supports only --frame and --skip-compare in this slice",
+            "Direct3D 12 replay supports only --frame, --skip-compare and --validate",
         );
     }
     let reply = run_command(format!("replay {quoted_capture} --frame 9 --skip-compare"));
@@ -493,6 +504,252 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
 }
 
 #[test]
+fn direct3d_capture_reports_extended_commands_and_queries() {
+    let dir = TempDir::new("extended");
+    let capture = dir.path().join("extended.lcap");
+    let upload = ObjectId::from_raw(1);
+    let output = ObjectId::from_raw(2);
+    let root = ObjectId::from_raw(8);
+    let signature = ObjectId::from_raw(9);
+    let query_heap = ObjectId::from_raw(10);
+    let fence = ObjectId::from_raw(11);
+    let queue = ObjectId::from_raw(12);
+    let swapchain = ObjectId::from_raw(13);
+    let records = vec![
+        md::Record::Resource {
+            id: upload,
+            resource: md::ResourceDesc {
+                name: "upload".to_owned(),
+                heap: md::HeapType::Upload,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 1024 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::Resource {
+            id: output,
+            resource: md::ResourceDesc {
+                name: "output".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 1024 },
+                placement: md::ResourcePlacement::Reserved,
+            },
+        },
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::CommandSignature {
+            id: signature,
+            signature: md::CommandSignature {
+                root_signature: Some(root),
+                byte_stride: 12,
+                node_mask: 0,
+                arguments: vec![md::IndirectArgument::Dispatch],
+            },
+        },
+        md::Record::QueryHeap {
+            id: query_heap,
+            heap: md::QueryHeapDesc {
+                query_type: 1,
+                count: 2,
+                node_mask: 0,
+            },
+        },
+        md::Record::Fence {
+            id: fence,
+            fence: md::FenceDesc {
+                initial_value: 0,
+                flags: 0,
+            },
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::Swapchain {
+            id: swapchain,
+            swapchain: md::SwapchainDesc {
+                width: 64,
+                height: 64,
+                format: 28,
+                stereo: false,
+                sample_count: 1,
+                sample_quality: 0,
+                buffer_usage: 0,
+                buffer_count: 2,
+                scaling: 0,
+                swap_effect: 4,
+                alpha_mode: 0,
+                flags: 0,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::FenceValue {
+            frame: 1,
+            fence,
+            value: 2,
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::ResolveSubresource {
+                        destination: output,
+                        destination_subresource: 0,
+                        source: upload,
+                        source_subresource: 0,
+                        format: 28,
+                    },
+                    md::Command::ExecuteIndirect {
+                        command_signature: signature,
+                        max_command_count: 2,
+                        argument_buffer: upload,
+                        argument_buffer_offset: 16,
+                        count_buffer: Some(upload),
+                        count_buffer_offset: 32,
+                    },
+                    md::Command::SOSetTargets {
+                        start_slot: 0,
+                        targets: vec![md::StreamOutputTarget {
+                            buffer: upload,
+                            offset: 0,
+                            size: 64,
+                            filled_size_buffer: upload,
+                            filled_size_offset: 64,
+                        }],
+                    },
+                    md::Command::BeginQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                    md::Command::EndQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                    md::Command::ResolveQueryData {
+                        heap: query_heap,
+                        query_type: 2,
+                        start_index: 0,
+                        query_count: 1,
+                        destination: upload,
+                        destination_offset: 0,
+                    },
+                    md::Command::SetPredication {
+                        buffer: Some(upload),
+                        offset: 0,
+                        operation: 0,
+                    },
+                    md::Command::Marker(md::Marker {
+                        kind: md::MarkerKind::Set,
+                        metadata: 1,
+                        data: vec![65],
+                    }),
+                    md::Command::CopyTiles {
+                        resource: output,
+                        start: md::TileCoordinate {
+                            x: 0,
+                            y: 0,
+                            z: 0,
+                            subresource: 0,
+                        },
+                        region_size: md::TileRegionSize {
+                            num_tiles: 1,
+                            use_box: false,
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                        },
+                        buffer: upload,
+                        buffer_offset: 0,
+                        flags: 0,
+                    },
+                    md::Command::ClearState { pipeline: None },
+                ],
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Signal {
+                queue,
+                fence,
+                value: 3,
+            },
+        },
+        md::Record::Present {
+            frame: 1,
+            present: md::Present {
+                swapchain,
+                image_index: 0,
+                image: output,
+                sync_interval: 1,
+                flags: 0,
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                heap: query_heap,
+                query_type: 2,
+                counters: 1,
+                values: vec![1, 2],
+            },
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("events {quoted_capture}"));
+    assert_success(&reply, "event 1 resolve-subresource 1:0 -> 2:0 format 0x1c");
+    assert_success(
+        &reply,
+        "event 2 execute-indirect signature 9 max 2 args 1@16 count 1@32",
+    );
+    assert_success(&reply, "event 3 so-targets slot 0 count 1");
+    assert_success(&reply, "event 4 begin-query heap 10 type 2 index 0");
+    assert_success(&reply, "event 5 end-query heap 10 type 2 index 0");
+    assert_success(
+        &reply,
+        "event 6 resolve-query heap 10 type 2 start 0 count 1 -> 1@0",
+    );
+    assert_success(&reply, "event 7 predication 1@0 op 0");
+    assert_success(&reply, "event 8 marker metadata 1 bytes 1");
+    assert_success(&reply, "event 9 copy-tiles 2 -> 1@0");
+    assert_success(&reply, "event 10 clear-state pipeline none");
+    assert_success(&reply, "events 10");
+    let reply = run_command(format!("validate {quoted_capture}"));
+    assert_success(&reply, "queues 1");
+    assert_success(&reply, "fences 1");
+    assert_success(&reply, "queryHeaps 1");
+    assert_success(&reply, "commandSignatures 1");
+    assert_success(&reply, "swapchains 1");
+    assert_success(&reply, "queryResults 1");
+    let reply = run_command(format!("summary {quoted_capture}"));
+    assert_success(&reply, "frame 1 present 13#0 image 2");
+}
+
+#[test]
 fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     let dir = TempDir::new("pipeline");
     let capture = dir.path().join("pipeline.lcap");
@@ -529,6 +786,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
                     sample_quality: 0,
                     layout: 0,
                 }),
+                placement: md::ResourcePlacement::Committed,
             },
         },
         md::Record::RootSignature {
@@ -566,11 +824,21 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
                 desc: None,
             },
         },
+        md::Record::Queue {
+            id: ObjectId::from_raw(40),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
         md::Record::FrameBegin(1),
         md::Record::Submission {
             frame: 1,
-            submission: md::Submission {
-                queue: 0,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(40),
                 commands: vec![
                     md::Command::SetDescriptorHeaps { heaps: vec![heap] },
                     md::Command::SetGraphicsRootSignature {

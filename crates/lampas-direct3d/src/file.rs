@@ -29,6 +29,18 @@ pub enum Error {
     MissingPipeline { pipeline: u32 },
     #[error("direct3d capture descriptor heap {heap} is missing")]
     MissingDescriptorHeap { heap: u32 },
+    #[error("direct3d capture queue {queue} is missing")]
+    MissingQueue { queue: u32 },
+    #[error("direct3d capture fence {fence} is missing")]
+    MissingFence { fence: u32 },
+    #[error("direct3d capture heap {heap} is missing")]
+    MissingHeap { heap: u32 },
+    #[error("direct3d capture query heap {heap} is missing")]
+    MissingQueryHeap { heap: u32 },
+    #[error("direct3d capture command signature {signature} is missing")]
+    MissingCommandSignature { signature: u32 },
+    #[error("direct3d capture swapchain {swapchain} is missing")]
+    MissingSwapchain { swapchain: u32 },
     #[error("direct3d capture duplicates frame {frame}")]
     DuplicateFrame { frame: u32 },
     #[error("direct3d capture duplicates resource {resource}")]
@@ -39,6 +51,20 @@ pub enum Error {
     DuplicatePipeline { pipeline: u32 },
     #[error("direct3d capture duplicates descriptor heap {heap}")]
     DuplicateDescriptorHeap { heap: u32 },
+    #[error("direct3d capture duplicates queue {queue}")]
+    DuplicateQueue { queue: u32 },
+    #[error("direct3d capture duplicates fence {fence}")]
+    DuplicateFence { fence: u32 },
+    #[error("direct3d capture duplicates heap {heap}")]
+    DuplicateHeap { heap: u32 },
+    #[error("direct3d capture duplicates query heap {heap}")]
+    DuplicateQueryHeap { heap: u32 },
+    #[error("direct3d capture duplicates command signature {signature}")]
+    DuplicateCommandSignature { signature: u32 },
+    #[error("direct3d capture duplicates swapchain {swapchain}")]
+    DuplicateSwapchain { swapchain: u32 },
+    #[error("direct3d capture frame {frame} duplicates its {part}")]
+    DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
     IncompleteFrame { frame: u32, part: &'static str },
     #[error("direct3d capture carries blocker: {0}")]
@@ -55,11 +81,29 @@ pub struct Resource {
     pub created: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Queue {
+    pub desc: md::QueueDesc,
+    pub timestamp_frequency: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
-    pub submission: Option<md::Submission>,
+    pub submissions: Vec<md::Submission>,
+    pub present: Option<md::Present>,
+    pub fence_values: BTreeMap<ObjectId, u64>,
+    pub resource_states: BTreeMap<ObjectId, Vec<u32>>,
+    pub query_results: BTreeMap<ObjectId, md::QueryResult>,
     pub begun: bool,
     pub ended: bool,
+}
+
+impl Frame {
+    pub fn commands(&self) -> impl Iterator<Item = &md::Command> {
+        self.submissions
+            .iter()
+            .flat_map(|submission| submission.commands().iter())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +114,13 @@ pub struct Capture {
     pub root_signatures: BTreeMap<ObjectId, md::RootSignature>,
     pub pipelines: BTreeMap<ObjectId, md::PipelineDesc>,
     pub descriptor_heaps: BTreeMap<ObjectId, md::DescriptorHeapDesc>,
+    pub queues: BTreeMap<ObjectId, Queue>,
+    pub fences: BTreeMap<ObjectId, md::FenceDesc>,
+    pub heaps: BTreeMap<ObjectId, md::HeapDesc>,
+    pub query_heaps: BTreeMap<ObjectId, md::QueryHeapDesc>,
+    pub command_signatures: BTreeMap<ObjectId, md::CommandSignature>,
+    pub swapchains: BTreeMap<ObjectId, md::SwapchainDesc>,
+    pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
     pub descriptors: BTreeMap<(u32, md::DescriptorRef), md::Descriptor>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
@@ -96,6 +147,13 @@ impl Capture {
             root_signatures: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             descriptor_heaps: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            heaps: BTreeMap::new(),
+            query_heaps: BTreeMap::new(),
+            command_signatures: BTreeMap::new(),
+            swapchains: BTreeMap::new(),
+            tile_mappings: Vec::new(),
             descriptors: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -152,6 +210,54 @@ impl Capture {
                         return Err(Error::DuplicateDescriptorHeap { heap: id.raw() });
                     }
                 }
+                md::Record::Queue {
+                    id,
+                    queue,
+                    timestamp_frequency,
+                } => {
+                    if capture
+                        .queues
+                        .insert(
+                            id,
+                            Queue {
+                                desc: queue,
+                                timestamp_frequency,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateQueue { queue: id.raw() });
+                    }
+                }
+                md::Record::Fence { id, fence } => {
+                    if capture.fences.insert(id, fence).is_some() {
+                        return Err(Error::DuplicateFence { fence: id.raw() });
+                    }
+                }
+                md::Record::Heap { id, heap } => {
+                    if capture.heaps.insert(id, heap).is_some() {
+                        return Err(Error::DuplicateHeap { heap: id.raw() });
+                    }
+                }
+                md::Record::QueryHeap { id, heap } => {
+                    if capture.query_heaps.insert(id, heap).is_some() {
+                        return Err(Error::DuplicateQueryHeap { heap: id.raw() });
+                    }
+                }
+                md::Record::CommandSignature { id, signature } => {
+                    if capture.command_signatures.insert(id, signature).is_some() {
+                        return Err(Error::DuplicateCommandSignature {
+                            signature: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Swapchain { id, swapchain } => {
+                    if capture.swapchains.insert(id, swapchain).is_some() {
+                        return Err(Error::DuplicateSwapchain {
+                            swapchain: id.raw(),
+                        });
+                    }
+                }
                 md::Record::Descriptor {
                     frame,
                     heap,
@@ -163,11 +269,12 @@ impl Capture {
                         .insert((frame, md::DescriptorRef { heap, index }), descriptor);
                 }
                 md::Record::Submission { frame, submission } => {
-                    let entry = capture.frames.entry(frame).or_default();
-                    if entry.submission.is_some() {
-                        return Err(Error::DuplicateFrame { frame });
-                    }
-                    entry.submission = Some(submission);
+                    capture
+                        .frames
+                        .entry(frame)
+                        .or_default()
+                        .submissions
+                        .push(submission);
                 }
                 md::Record::FrameBegin(frame) => {
                     if frame == 0 {
@@ -181,7 +288,63 @@ impl Capture {
                     current_frame = current_frame.max(frame);
                 }
                 md::Record::FrameEnd(frame) => {
-                    capture.frames.entry(frame).or_default().ended = true;
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.ended {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "end marker",
+                        });
+                    }
+                    entry.ended = true;
+                }
+                md::Record::Present { frame, present } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.present.is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "present",
+                        });
+                    }
+                    entry.present = Some(present);
+                }
+                md::Record::QueryResult { frame, result } => {
+                    let heap = result.heap;
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.query_results.insert(heap, result).is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "query result",
+                        });
+                    }
+                }
+                md::Record::FenceValue {
+                    frame,
+                    fence,
+                    value,
+                } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.fence_values.insert(fence, value).is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "fence value",
+                        });
+                    }
+                }
+                md::Record::TileMapping { frame, operation } => {
+                    capture.tile_mappings.push((frame, operation));
+                }
+                md::Record::ResourceState {
+                    frame,
+                    resource,
+                    states,
+                } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.resource_states.insert(resource, states).is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "resource state",
+                        });
+                    }
                 }
                 md::Record::Content {
                     frame,
@@ -213,7 +376,7 @@ impl Capture {
                     part: "end marker",
                 });
             }
-            if entry.submission.is_none() {
+            if entry.submissions.is_empty() && entry.present.is_none() {
                 return Err(Error::IncompleteFrame {
                     frame,
                     part: "submission",
@@ -227,146 +390,301 @@ impl Capture {
                 });
             }
         }
-        for (&frame, entry) in &capture.frames {
-            let submission = entry.submission.as_ref().expect("submission exists");
-            capture.validate_commands(frame, submission)?;
+        for resource in capture.resources.values() {
+            if let md::ResourcePlacement::Placed { heap, .. } = resource.resource.placement {
+                capture.require_memory_heap(heap)?;
+            }
+        }
+        for (_, operation) in &capture.tile_mappings {
+            capture.validate_tile_mapping(operation)?;
+        }
+        let frames: Vec<u32> = capture.frames.keys().copied().collect();
+        for frame in frames {
+            let entry = capture
+                .frames
+                .get(&frame)
+                .expect("enumerated frame exists")
+                .clone();
+            for submission in &entry.submissions {
+                capture.validate_submission(frame, submission)?;
+            }
+            if let Some(present) = entry.present {
+                capture.require_swapchain(present.swapchain)?;
+                capture.require_resource(present.image)?;
+            }
+            for fence in entry.fence_values.keys() {
+                capture.require_fence(*fence)?;
+            }
+            for (resource, states) in &entry.resource_states {
+                capture.require_resource(*resource)?;
+                let expected = capture
+                    .resources
+                    .get(resource)
+                    .map(|entry| entry.resource.subresource_count() as usize)
+                    .unwrap_or(0);
+                if states.len() != expected {
+                    return Err(Error::Windows(format!(
+                        "direct3d frame {frame} resource {} has {} captured states, expected {expected}",
+                        resource.raw(),
+                        states.len()
+                    )));
+                }
+            }
+            for heap in entry.query_results.keys() {
+                capture.require_query_heap(*heap)?;
+            }
         }
         Ok(capture)
     }
 
-    fn validate_commands(&self, frame: u32, submission: &md::Submission) -> Result<(), Error> {
-        for command in &submission.commands {
-            match command {
-                md::Command::Barrier(md::ResourceBarrier::Transition { resource, .. }) => {
+    fn validate_submission(&self, frame: u32, submission: &md::Submission) -> Result<(), Error> {
+        self.require_queue(submission.queue())?;
+        match submission {
+            md::Submission::Execute { commands, .. } => {
+                for command in commands {
+                    self.validate_command(frame, command)?;
+                }
+            }
+            md::Submission::Signal { fence, .. } | md::Submission::Wait { fence, .. } => {
+                self.require_fence(*fence)?;
+            }
+            md::Submission::Marker { .. } => {}
+            md::Submission::UpdateTileMappings { update, .. } => {
+                self.require_resource(update.resource)?;
+                if let Some(heap) = update.heap {
+                    self.require_memory_heap(heap)?;
+                }
+            }
+            md::Submission::CopyTileMappings { copy, .. } => {
+                self.require_resource(copy.destination)?;
+                self.require_resource(copy.source)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_tile_mapping(&self, operation: &md::TileMappingOperation) -> Result<(), Error> {
+        match operation {
+            md::TileMappingOperation::Update(update) => {
+                self.require_resource(update.resource)?;
+                if let Some(heap) = update.heap {
+                    self.require_memory_heap(heap)?;
+                }
+            }
+            md::TileMappingOperation::Copy(copy) => {
+                self.require_resource(copy.destination)?;
+                self.require_resource(copy.source)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_command(&self, frame: u32, command: &md::Command) -> Result<(), Error> {
+        match command {
+            md::Command::Barrier(md::ResourceBarrier::Transition { resource, .. }) => {
+                self.require_resource(*resource)?;
+            }
+            md::Command::Barrier(md::ResourceBarrier::Uav {
+                resource: Some(resource),
+            }) => {
+                self.require_resource(*resource)?;
+            }
+            md::Command::Barrier(md::ResourceBarrier::Aliasing { before, after }) => {
+                if let Some(resource) = before {
                     self.require_resource(*resource)?;
                 }
-                md::Command::Barrier(md::ResourceBarrier::Uav {
-                    resource: Some(resource),
-                }) => {
+                if let Some(resource) = after {
                     self.require_resource(*resource)?;
                 }
-                md::Command::Barrier(md::ResourceBarrier::Aliasing { before, after }) => {
-                    if let Some(resource) = before {
-                        self.require_resource(*resource)?;
-                    }
-                    if let Some(resource) = after {
-                        self.require_resource(*resource)?;
-                    }
+            }
+            md::Command::Barrier(md::ResourceBarrier::Uav { resource: None }) => {}
+            md::Command::CopyBufferRegion {
+                destination,
+                source,
+                ..
+            }
+            | md::Command::CopyResource {
+                destination,
+                source,
+            } => {
+                self.require_resource(*destination)?;
+                self.require_resource(*source)?;
+            }
+            md::Command::CopyTextureRegion {
+                destination,
+                source,
+                ..
+            } => {
+                self.require_copy_location(destination)?;
+                self.require_copy_location(source)?;
+            }
+            md::Command::SetPipelineState {
+                pipeline: Some(pipeline),
+            } => {
+                if !self.pipelines.contains_key(pipeline) {
+                    return Err(Error::MissingPipeline {
+                        pipeline: pipeline.raw(),
+                    });
                 }
-                md::Command::Barrier(md::ResourceBarrier::Uav { resource: None }) => {}
-                md::Command::CopyBufferRegion {
-                    destination,
-                    source,
-                    ..
+            }
+            md::Command::SetPipelineState { pipeline: None }
+            | md::Command::ClearState { pipeline: None }
+            | md::Command::Marker(_) => {}
+            md::Command::ClearState {
+                pipeline: Some(pipeline),
+            } => {
+                if !self.pipelines.contains_key(pipeline) {
+                    return Err(Error::MissingPipeline {
+                        pipeline: pipeline.raw(),
+                    });
                 }
-                | md::Command::CopyResource {
-                    destination,
-                    source,
-                } => {
-                    self.require_resource(*destination)?;
-                    self.require_resource(*source)?;
+            }
+            md::Command::SetDescriptorHeaps { heaps } => {
+                for heap in heaps {
+                    self.require_descriptor_heap(*heap)?;
                 }
-                md::Command::CopyTextureRegion {
-                    destination,
-                    source,
-                    ..
-                } => {
-                    self.require_copy_location(destination)?;
-                    self.require_copy_location(source)?;
+            }
+            md::Command::SetGraphicsRootSignature {
+                root_signature: Some(root),
+            }
+            | md::Command::SetComputeRootSignature {
+                root_signature: Some(root),
+            } => {
+                if !self.root_signatures.contains_key(root) {
+                    return Err(Error::MissingRootSignature {
+                        root_signature: root.raw(),
+                    });
                 }
-                md::Command::SetPipelineState {
-                    pipeline: Some(pipeline),
-                } => {
-                    if !self.pipelines.contains_key(pipeline) {
-                        return Err(Error::MissingPipeline {
-                            pipeline: pipeline.raw(),
-                        });
-                    }
-                }
-                md::Command::SetPipelineState { pipeline: None } => {}
-                md::Command::SetDescriptorHeaps { heaps } => {
-                    for heap in heaps {
-                        self.require_heap(*heap)?;
-                    }
-                }
-                md::Command::SetGraphicsRootSignature {
-                    root_signature: Some(root),
-                }
-                | md::Command::SetComputeRootSignature {
-                    root_signature: Some(root),
-                } => {
-                    if !self.root_signatures.contains_key(root) {
-                        return Err(Error::MissingRootSignature {
-                            root_signature: root.raw(),
-                        });
-                    }
-                }
-                md::Command::SetGraphicsRootSignature {
-                    root_signature: None,
-                }
-                | md::Command::SetComputeRootSignature {
-                    root_signature: None,
-                } => {}
-                md::Command::SetGraphicsRootDescriptorTable { base, .. }
-                | md::Command::SetComputeRootDescriptorTable { base, .. } => {
-                    self.require_descriptor(frame, *base)?;
-                }
-                md::Command::SetGraphicsRootBufferView { resource, .. }
-                | md::Command::SetComputeRootBufferView { resource, .. } => {
-                    self.require_resource(*resource)?;
-                }
-                md::Command::IASetVertexBuffers { views, .. } => {
-                    for view in views {
-                        self.require_resource(view.resource)?;
-                    }
-                }
-                md::Command::IASetIndexBuffer { view } => {
+            }
+            md::Command::SetGraphicsRootSignature {
+                root_signature: None,
+            }
+            | md::Command::SetComputeRootSignature {
+                root_signature: None,
+            } => {}
+            md::Command::SetGraphicsRootDescriptorTable { base, .. }
+            | md::Command::SetComputeRootDescriptorTable { base, .. } => {
+                self.require_descriptor_ref(frame, *base)?;
+            }
+            md::Command::SetGraphicsRootBufferView { resource, .. }
+            | md::Command::SetComputeRootBufferView { resource, .. } => {
+                self.require_resource(*resource)?;
+            }
+            md::Command::IASetVertexBuffers { views, .. } => {
+                for view in views {
                     self.require_resource(view.resource)?;
                 }
-                md::Command::OMSetRenderTargets {
-                    render_targets,
-                    depth_stencil,
-                } => {
-                    for target in render_targets {
-                        self.require_descriptor(frame, *target)?;
-                    }
-                    if let Some(target) = depth_stencil {
-                        self.require_descriptor(frame, *target)?;
-                    }
-                }
-                md::Command::ClearDepthStencilView { view, .. }
-                | md::Command::ClearRenderTargetView { view, .. } => {
-                    self.require_descriptor(frame, *view)?;
-                }
-                md::Command::ClearUnorderedAccessViewUint {
-                    gpu_view,
-                    cpu_view,
-                    resource,
-                    ..
-                }
-                | md::Command::ClearUnorderedAccessViewFloat {
-                    gpu_view,
-                    cpu_view,
-                    resource,
-                    ..
-                } => {
-                    self.require_descriptor(frame, *gpu_view)?;
-                    self.require_descriptor(frame, *cpu_view)?;
-                    self.require_resource(*resource)?;
-                }
-                md::Command::SetGraphicsRoot32BitConstant { .. }
-                | md::Command::SetComputeRoot32BitConstant { .. }
-                | md::Command::SetGraphicsRoot32BitConstants { .. }
-                | md::Command::SetComputeRoot32BitConstants { .. }
-                | md::Command::IASetPrimitiveTopology { .. }
-                | md::Command::RSSetViewports { .. }
-                | md::Command::RSSetScissorRects { .. }
-                | md::Command::OMSetBlendFactor { .. }
-                | md::Command::OMSetStencilRef { .. }
-                | md::Command::DrawInstanced { .. }
-                | md::Command::DrawIndexedInstanced { .. }
-                | md::Command::Dispatch { .. } => {}
             }
+            md::Command::IASetIndexBuffer { view } => {
+                self.require_resource(view.resource)?;
+            }
+            md::Command::SOSetTargets { targets, .. } => {
+                for target in targets {
+                    self.require_resource(target.buffer)?;
+                    self.require_resource(target.filled_size_buffer)?;
+                }
+            }
+            md::Command::OMSetRenderTargets {
+                render_targets,
+                depth_stencil,
+            } => {
+                for target in render_targets {
+                    self.require_descriptor_ref(frame, *target)?;
+                }
+                if let Some(target) = depth_stencil {
+                    self.require_descriptor_ref(frame, *target)?;
+                }
+            }
+            md::Command::ClearDepthStencilView { view, .. }
+            | md::Command::ClearRenderTargetView { view, .. } => {
+                self.require_descriptor_ref(frame, *view)?;
+            }
+            md::Command::ClearUnorderedAccessViewUint {
+                gpu_view,
+                cpu_view,
+                resource,
+                ..
+            }
+            | md::Command::ClearUnorderedAccessViewFloat {
+                gpu_view,
+                cpu_view,
+                resource,
+                ..
+            } => {
+                self.require_descriptor_ref(frame, *gpu_view)?;
+                self.require_descriptor_ref(frame, *cpu_view)?;
+                self.require_resource(*resource)?;
+            }
+            md::Command::ResolveSubresource {
+                destination,
+                source,
+                ..
+            } => {
+                self.require_resource(*destination)?;
+                self.require_resource(*source)?;
+            }
+            md::Command::ExecuteIndirect {
+                command_signature,
+                argument_buffer,
+                count_buffer,
+                ..
+            } => {
+                self.require_command_signature(*command_signature)?;
+                self.require_resource(*argument_buffer)?;
+                if let Some(buffer) = count_buffer {
+                    self.require_resource(*buffer)?;
+                }
+            }
+            md::Command::BeginQuery { heap, .. } | md::Command::EndQuery { heap, .. } => {
+                self.require_query_heap(*heap)?;
+            }
+            md::Command::ResolveQueryData {
+                heap, destination, ..
+            } => {
+                self.require_query_heap(*heap)?;
+                self.require_resource(*destination)?;
+            }
+            md::Command::SetPredication {
+                buffer: Some(buffer),
+                ..
+            } => {
+                self.require_resource(*buffer)?;
+            }
+            md::Command::SetPredication { buffer: None, .. } => {}
+            md::Command::CopyTiles {
+                resource, buffer, ..
+            } => {
+                self.require_resource(*resource)?;
+                self.require_resource(*buffer)?;
+            }
+            md::Command::SetGraphicsRoot32BitConstant { .. }
+            | md::Command::SetComputeRoot32BitConstant { .. }
+            | md::Command::SetGraphicsRoot32BitConstants { .. }
+            | md::Command::SetComputeRoot32BitConstants { .. }
+            | md::Command::IASetPrimitiveTopology { .. }
+            | md::Command::RSSetViewports { .. }
+            | md::Command::RSSetScissorRects { .. }
+            | md::Command::OMSetBlendFactor { .. }
+            | md::Command::OMSetStencilRef { .. }
+            | md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::Dispatch { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn require_descriptor_ref(
+        &self,
+        frame: u32,
+        reference: md::DescriptorRef,
+    ) -> Result<(), Error> {
+        self.require_descriptor_heap(reference.heap)?;
+        if !self.descriptors.contains_key(&(frame, reference)) {
+            return Err(Error::Windows(format!(
+                "direct3d frame {frame} command references unrecorded descriptor {}:{}",
+                reference.heap.raw(),
+                reference.index
+            )));
         }
         Ok(())
     }
@@ -390,7 +708,7 @@ impl Capture {
         }
     }
 
-    fn require_heap(&self, heap: ObjectId) -> Result<(), Error> {
+    fn require_descriptor_heap(&self, heap: ObjectId) -> Result<(), Error> {
         if self.descriptor_heaps.contains_key(&heap) {
             Ok(())
         } else {
@@ -398,16 +716,55 @@ impl Capture {
         }
     }
 
-    fn require_descriptor(&self, frame: u32, reference: md::DescriptorRef) -> Result<(), Error> {
-        self.require_heap(reference.heap)?;
-        if self.descriptors.contains_key(&(frame, reference)) {
+    fn require_memory_heap(&self, heap: ObjectId) -> Result<(), Error> {
+        if self.heaps.contains_key(&heap) {
             Ok(())
         } else {
-            Err(Error::Windows(format!(
-                "direct3d frame {frame} command references unrecorded descriptor {}:{}",
-                reference.heap.raw(),
-                reference.index
-            )))
+            Err(Error::MissingHeap { heap: heap.raw() })
+        }
+    }
+
+    fn require_queue(&self, queue: ObjectId) -> Result<(), Error> {
+        if self.queues.contains_key(&queue) {
+            Ok(())
+        } else {
+            Err(Error::MissingQueue { queue: queue.raw() })
+        }
+    }
+
+    fn require_fence(&self, fence: ObjectId) -> Result<(), Error> {
+        if self.fences.contains_key(&fence) {
+            Ok(())
+        } else {
+            Err(Error::MissingFence { fence: fence.raw() })
+        }
+    }
+
+    fn require_query_heap(&self, heap: ObjectId) -> Result<(), Error> {
+        if self.query_heaps.contains_key(&heap) {
+            Ok(())
+        } else {
+            Err(Error::MissingQueryHeap { heap: heap.raw() })
+        }
+    }
+
+    fn require_command_signature(&self, signature: ObjectId) -> Result<(), Error> {
+        if self.command_signatures.contains_key(&signature) {
+            Ok(())
+        } else {
+            Err(Error::MissingCommandSignature {
+                signature: signature.raw(),
+            })
+        }
+    }
+
+    fn require_swapchain(&self, swapchain: ObjectId) -> Result<(), Error> {
+        if self.swapchains.contains_key(&swapchain) {
+            Ok(())
+        } else {
+            Err(Error::MissingSwapchain {
+                swapchain: swapchain.raw(),
+            })
         }
     }
 
@@ -464,14 +821,18 @@ impl Capture {
             .collect()
     }
 
-    pub fn check_replayable(&self, frame: u32) -> Result<&md::Submission, Error> {
+    pub fn presented_image(&self, frame: u32) -> Option<ObjectId> {
+        self.frames
+            .get(&frame)
+            .and_then(|entry| entry.present)
+            .map(|present| present.image)
+    }
+
+    pub fn check_replayable(&self, frame: u32) -> Result<&Frame, Error> {
         if let Some(blocker) = self.blockers.first() {
             return Err(Error::Blocker(blocker.clone()));
         }
-        self.frames
-            .get(&frame)
-            .and_then(|entry| entry.submission.as_ref())
-            .ok_or(Error::MissingFrame { frame })
+        self.frames.get(&frame).ok_or(Error::MissingFrame { frame })
     }
 }
 
@@ -485,7 +846,7 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
         let payload = record.encode()?;
         let spool = match record {
             md::Record::Content { .. } => &mut contents,
-            md::Record::Submission { .. } => &mut recordings,
+            md::Record::Submission { .. } | md::Record::Present { .. } => &mut recordings,
             md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
             _ => &mut objects,
         };
@@ -533,13 +894,29 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
     let _ = writeln!(out, "pipelines {}\n", capture.pipelines.len());
     let _ = writeln!(out, "descriptorHeaps {}\n", capture.descriptor_heaps.len());
+    let _ = writeln!(out, "queues {}\n", capture.queues.len());
+    let _ = writeln!(out, "fences {}\n", capture.fences.len());
+    let _ = writeln!(out, "heaps {}\n", capture.heaps.len());
+    let _ = writeln!(out, "queryHeaps {}\n", capture.query_heaps.len());
+    let _ = writeln!(
+        out,
+        "commandSignatures {}\n",
+        capture.command_signatures.len()
+    );
+    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     for (&frame, entry) in &capture.frames {
-        let count = entry
-            .submission
-            .as_ref()
-            .map_or(0, |submission| submission.commands.len());
+        let count = entry.commands().count();
         let _ = writeln!(out, "frame {frame} commands {count}\n");
+        if let Some(present) = entry.present {
+            let _ = writeln!(
+                out,
+                "frame {frame} present {}#{} image {}\n",
+                present.swapchain.raw(),
+                present.image_index,
+                present.image.raw()
+            );
+        }
     }
     let content_bytes: u64 = capture
         .contents
@@ -571,6 +948,23 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
     let _ = writeln!(out, "pipelines {}\n", capture.pipelines.len());
     let _ = writeln!(out, "descriptorHeaps {}\n", capture.descriptor_heaps.len());
+    let _ = writeln!(out, "queues {}\n", capture.queues.len());
+    let _ = writeln!(out, "fences {}\n", capture.fences.len());
+    let _ = writeln!(out, "heaps {}\n", capture.heaps.len());
+    let _ = writeln!(out, "queryHeaps {}\n", capture.query_heaps.len());
+    let _ = writeln!(
+        out,
+        "commandSignatures {}\n",
+        capture.command_signatures.len()
+    );
+    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    let query_results: usize = capture
+        .frames
+        .values()
+        .map(|entry| entry.query_results.len())
+        .sum();
+    let _ = writeln!(out, "queryResults {}\n", query_results);
+    let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "descriptors {}\n", capture.descriptors.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     if !capture.blockers.is_empty() {

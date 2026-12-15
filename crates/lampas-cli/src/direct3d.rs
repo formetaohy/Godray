@@ -130,15 +130,16 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            if *validate || out.is_some() || event.is_some() || image.is_some() {
+            if out.is_some() || event.is_some() || image.is_some() {
                 return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 replay supports only --frame and --skip-compare in this slice"
+                    "Direct3D 12 replay supports only --frame, --skip-compare and --validate"
                         .to_owned(),
                 )));
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            let comparison = lampas_direct3d::windows::replay(&data, index, !*skip_compare)?;
+            let comparison =
+                lampas_direct3d::windows::replay(&data, index, !*skip_compare, *validate)?;
             if !*skip_compare && !comparison.identical {
                 return Err(Error::ReplayMismatch {
                     differing: comparison.differing,
@@ -162,6 +163,18 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     comparison.differing,
                     comparison.differing_resources.len()
                 ));
+            }
+            if let Some(validation) = &comparison.validation {
+                text.push_str(&format!("validation errors {}\n", validation.errors));
+                for message in &validation.messages {
+                    text.push_str(&format!("validation {message}\n"));
+                }
+                if validation.errors > 0 {
+                    return Err(Error::Direct3DValidation {
+                        count: validation.errors,
+                        messages: validation.messages.join("\n"),
+                    });
+                }
             }
             Ok(Some(text))
         }
@@ -320,6 +333,41 @@ fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -> Ve
             pushed_descriptor_resources(capture, frame, *cpu_view, &mut out);
             out.push(*resource);
         }
+        md::Command::ResolveSubresource {
+            destination,
+            source,
+            ..
+        } => {
+            out.push(*destination);
+            out.push(*source);
+        }
+        md::Command::ExecuteIndirect {
+            argument_buffer,
+            count_buffer,
+            ..
+        } => {
+            out.push(*argument_buffer);
+            if let Some(buffer) = count_buffer {
+                out.push(*buffer);
+            }
+        }
+        md::Command::SOSetTargets { targets, .. } => {
+            for target in targets {
+                out.push(target.buffer);
+                out.push(target.filled_size_buffer);
+            }
+        }
+        md::Command::ResolveQueryData { destination, .. } => out.push(*destination),
+        md::Command::SetPredication {
+            buffer: Some(buffer),
+            ..
+        } => out.push(*buffer),
+        md::Command::CopyTiles {
+            resource, buffer, ..
+        } => {
+            out.push(*resource);
+            out.push(*buffer);
+        }
         _ => {}
     }
     out
@@ -328,12 +376,11 @@ fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -> Ve
 fn events_text(capture: &Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let commands = capture
+    let commands: Vec<&md::Command> = capture
         .frames
         .get(&frame)
-        .and_then(|entry| entry.submission.as_ref())
-        .map(|submission| submission.commands.as_slice())
-        .unwrap_or(&[]);
+        .map(|entry| entry.commands().collect())
+        .unwrap_or_default();
     let mut written = 0usize;
     for (index, command) in commands.iter().enumerate() {
         if draws && !is_draw(command) {
@@ -683,6 +730,134 @@ fn events_text(capture: &Capture, frame: u32, draws: bool, limit: Option<usize>)
             md::Command::Dispatch { x, y, z } => {
                 let _ = writeln!(out, "event {event} dispatch {x} {y} {z}");
             }
+            md::Command::ResolveSubresource {
+                destination,
+                destination_subresource,
+                source,
+                source_subresource,
+                format,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "event {event} resolve-subresource {}:{} -> {}:{} format 0x{format:x}",
+                    source.raw(),
+                    source_subresource,
+                    destination.raw(),
+                    destination_subresource
+                );
+            }
+            md::Command::ExecuteIndirect {
+                command_signature,
+                max_command_count,
+                argument_buffer,
+                argument_buffer_offset,
+                count_buffer,
+                count_buffer_offset,
+            } => {
+                let count = count_buffer.map_or_else(
+                    || "cpu".to_owned(),
+                    |buffer| format!("{}@{}", buffer.raw(), count_buffer_offset),
+                );
+                let _ = writeln!(
+                    out,
+                    "event {event} execute-indirect signature {} max {max_command_count} args {}@{} count {count}",
+                    command_signature.raw(),
+                    argument_buffer.raw(),
+                    argument_buffer_offset
+                );
+            }
+            md::Command::SOSetTargets {
+                start_slot,
+                targets,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "event {event} so-targets slot {start_slot} count {}",
+                    targets.len()
+                );
+            }
+            md::Command::BeginQuery {
+                heap,
+                query_type,
+                index,
+            }
+            | md::Command::EndQuery {
+                heap,
+                query_type,
+                index,
+            } => {
+                let kind = if matches!(command, md::Command::BeginQuery { .. }) {
+                    "begin-query"
+                } else {
+                    "end-query"
+                };
+                let _ = writeln!(
+                    out,
+                    "event {event} {kind} heap {} type {query_type} index {index}",
+                    heap.raw()
+                );
+            }
+            md::Command::ResolveQueryData {
+                heap,
+                query_type,
+                start_index,
+                query_count,
+                destination,
+                destination_offset,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "event {event} resolve-query heap {} type {query_type} start {start_index} count {query_count} -> {}@{}",
+                    heap.raw(),
+                    destination.raw(),
+                    destination_offset
+                );
+            }
+            md::Command::SetPredication {
+                buffer,
+                offset,
+                operation,
+            } => {
+                let buffer = buffer.map_or_else(
+                    || "none".to_owned(),
+                    |buffer| format!("{}@{}", buffer.raw(), offset),
+                );
+                let _ = writeln!(out, "event {event} predication {buffer} op {operation}");
+            }
+            md::Command::Marker(marker) => {
+                let kind = match marker.kind {
+                    md::MarkerKind::Set => "marker",
+                    md::MarkerKind::Begin => "marker-begin",
+                    md::MarkerKind::End => "marker-end",
+                };
+                let _ = writeln!(
+                    out,
+                    "event {event} {kind} metadata {} bytes {}",
+                    marker.metadata,
+                    marker.data.len()
+                );
+            }
+            md::Command::CopyTiles {
+                resource,
+                buffer,
+                buffer_offset,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "event {event} copy-tiles {} -> {}@{}",
+                    resource.raw(),
+                    buffer.raw(),
+                    buffer_offset
+                );
+            }
+            md::Command::ClearState { pipeline } => {
+                let _ = writeln!(
+                    out,
+                    "event {event} clear-state pipeline {}",
+                    pipeline.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+                );
+            }
         }
     }
     if limit.is_none() || written < limit.unwrap_or(usize::MAX) {
@@ -709,15 +884,14 @@ fn resources_text(
     used_by: Option<u32>,
 ) -> String {
     use std::fmt::Write as _;
-    let commands = capture
+    let commands: Vec<&md::Command> = capture
         .frames
         .get(&frame)
-        .and_then(|entry| entry.submission.as_ref())
-        .map(|submission| submission.commands.as_slice())
-        .unwrap_or(&[]);
+        .map(|entry| entry.commands().collect())
+        .unwrap_or_default();
     let selected = used_by.and_then(|event| {
         (event as usize > 0)
-            .then(|| commands.get(event as usize - 1))
+            .then(|| commands.get(event as usize - 1).copied())
             .flatten()
     });
     let selected_resources: Vec<ObjectId> = selected

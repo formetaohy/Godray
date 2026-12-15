@@ -15,7 +15,7 @@ pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
-pub use replay::{Comparison, replay};
+pub use replay::{Comparison, ValidationReport, replay};
 
 #[cfg(not(windows))]
 pub fn spawn_captured(
@@ -27,12 +27,20 @@ pub fn spawn_captured(
 
 #[cfg(not(windows))]
 #[derive(Clone, Debug, Default)]
+pub struct ValidationReport {
+    pub messages: Vec<String>,
+    pub errors: usize,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
 pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
     pub differing_resources: Vec<u32>,
     pub identical: bool,
+    pub validation: Option<ValidationReport>,
 }
 
 #[cfg(not(windows))]
@@ -40,6 +48,7 @@ pub fn replay(
     _capture: &crate::file::Capture,
     _frame: u32,
     _compare: bool,
+    _validate: bool,
 ) -> Result<Comparison, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 12 replay is only available on Windows".to_owned(),

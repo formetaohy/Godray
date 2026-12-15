@@ -1,0 +1,633 @@
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+
+use lampas_core::ObjectId;
+use lampas_model::direct3d as md;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE, DXGI_FORMAT};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FULLSCREEN_DESC, IDXGIDeviceSubObject, IDXGIFactory,
+    IDXGIFactory_Vtbl, IDXGIFactory1, IDXGIFactory2, IDXGIFactory2_Vtbl, IDXGIFactory3,
+    IDXGIFactory4, IDXGIFactory4_Vtbl, IDXGIObject, IDXGISwapChain, IDXGISwapChain_Vtbl,
+    IDXGISwapChain1, IDXGISwapChain1_Vtbl, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain3_Vtbl,
+    IDXGISwapChain4, IDXGISwapChain4_Vtbl,
+};
+use windows::core::{GUID, HRESULT, Interface};
+
+use super::{
+    Kind, State, Wrapper, abort_capture, begin_frame, finish_frame, forwarder, publish_capture,
+    raw_release, register_resource, set_common, state, unwrap_object_pointer, wait_all_queues_idle,
+    wrap_object, wrap_resource_handle, wrapper_from,
+};
+use crate::windows::translate::resource;
+
+#[derive(Default)]
+pub(super) struct DxgiState {
+    pub(super) swapchains: BTreeMap<u32, LiveSwapchain>,
+}
+
+pub(super) struct LiveSwapchain {
+    pub(super) desc: md::SwapchainDesc,
+    pub(super) buffer_count: u32,
+    pub(super) next_index: u32,
+    pub(super) buffers: BTreeMap<u32, u32>,
+}
+
+pub(super) fn factory_supports(iid: &GUID) -> bool {
+    *iid == windows::core::IUnknown::IID
+        || *iid == IDXGIObject::IID
+        || *iid == IDXGIFactory::IID
+        || *iid == IDXGIFactory1::IID
+        || *iid == IDXGIFactory2::IID
+        || *iid == IDXGIFactory3::IID
+        || *iid == IDXGIFactory4::IID
+}
+
+pub(super) fn swapchain_supports(iid: &GUID) -> bool {
+    *iid == windows::core::IUnknown::IID
+        || *iid == IDXGIObject::IID
+        || *iid == IDXGIDeviceSubObject::IID
+        || *iid == IDXGISwapChain::IID
+        || *iid == IDXGISwapChain1::IID
+        || *iid == IDXGISwapChain2::IID
+        || *iid == IDXGISwapChain3::IID
+        || *iid == IDXGISwapChain4::IID
+}
+
+fn swapchain_table_length() -> usize {
+    std::mem::size_of::<IDXGISwapChain4_Vtbl>() / 8
+}
+
+fn factory_table_length() -> usize {
+    std::mem::size_of::<IDXGIFactory4_Vtbl>() / 8
+}
+
+unsafe fn original_factory_0() -> unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT
+{
+    let address = super::ORIGINAL_CREATE_FACTORY_0.load(Ordering::Acquire);
+    if address == 0 {
+        abort_capture("CreateDXGIFactory was called without a captured entry point");
+    }
+    unsafe { std::mem::transmute(address) }
+}
+
+unsafe fn original_factory_1() -> unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT
+{
+    let address = super::ORIGINAL_CREATE_FACTORY_1.load(Ordering::Acquire);
+    if address == 0 {
+        abort_capture("CreateDXGIFactory1 was called without a captured entry point");
+    }
+    unsafe { std::mem::transmute(address) }
+}
+
+unsafe fn original_factory_2()
+-> unsafe extern "system" fn(u32, *const GUID, *mut *mut c_void) -> HRESULT {
+    let address = super::ORIGINAL_CREATE_FACTORY_2.load(Ordering::Acquire);
+    if address == 0 {
+        abort_capture("CreateDXGIFactory2 was called without a captured entry point");
+    }
+    unsafe { std::mem::transmute(address) }
+}
+
+unsafe fn wrap_factory(raw: *mut c_void) -> *mut c_void {
+    let slots = factory_table_length();
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(IDXGIFactory_Vtbl, CreateSwapChain) / 8] =
+        factory_create_swap_chain as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory2_Vtbl, CreateSwapChainForHwnd) / 8] =
+        factory_create_swap_chain_for_hwnd as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory2_Vtbl, CreateSwapChainForComposition) / 8] =
+        factory_create_swap_chain_for_composition as *const () as usize;
+    set_common(&mut table);
+    unsafe { wrap_object(raw, Kind::Factory, 0, table) }
+}
+
+unsafe fn wrap_factory_output(result: HRESULT, output: *mut *mut c_void) -> HRESULT {
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = unsafe { wrap_factory(raw) };
+    unsafe { *output = wrapped };
+    result
+}
+
+pub(super) unsafe extern "system" fn create_factory_hook(
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let original = unsafe { original_factory_0() };
+    let result = unsafe { original(riid, output) };
+    unsafe { wrap_factory_output(result, output) }
+}
+
+pub(super) unsafe extern "system" fn create_factory1_hook(
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let original = unsafe { original_factory_1() };
+    let result = unsafe { original(riid, output) };
+    unsafe { wrap_factory_output(result, output) }
+}
+
+pub(super) unsafe extern "system" fn create_factory2_hook(
+    flags: u32,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let original = unsafe { original_factory_2() };
+    let result = unsafe { original(flags, riid, output) };
+    unsafe { wrap_factory_output(result, output) }
+}
+
+fn desc_from_swap_chain(desc: &DXGI_SWAP_CHAIN_DESC) -> md::SwapchainDesc {
+    md::SwapchainDesc {
+        width: desc.BufferDesc.Width,
+        height: desc.BufferDesc.Height,
+        format: desc.BufferDesc.Format.0 as u32,
+        stereo: false,
+        sample_count: desc.SampleDesc.Count,
+        sample_quality: desc.SampleDesc.Quality,
+        buffer_usage: desc.BufferUsage.0,
+        buffer_count: desc.BufferCount,
+        scaling: 0,
+        swap_effect: desc.SwapEffect.0 as u32,
+        alpha_mode: DXGI_ALPHA_MODE(0).0 as u32,
+        flags: desc.Flags,
+    }
+}
+
+fn desc_from_swap_chain1(desc: &DXGI_SWAP_CHAIN_DESC1) -> md::SwapchainDesc {
+    md::SwapchainDesc {
+        width: desc.Width,
+        height: desc.Height,
+        format: desc.Format.0 as u32,
+        stereo: desc.Stereo.as_bool(),
+        sample_count: desc.SampleDesc.Count,
+        sample_quality: desc.SampleDesc.Quality,
+        buffer_usage: desc.BufferUsage.0,
+        buffer_count: desc.BufferCount,
+        scaling: desc.Scaling.0 as u32,
+        swap_effect: desc.SwapEffect.0 as u32,
+        alpha_mode: desc.AlphaMode.0 as u32,
+        flags: desc.Flags,
+    }
+}
+
+unsafe fn wrap_swapchain_locked(
+    guard: &mut State,
+    raw: *mut c_void,
+    desc: md::SwapchainDesc,
+) -> *mut c_void {
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::Swapchain {
+        id: object,
+        swapchain: desc,
+    });
+    guard.dxgi.swapchains.insert(
+        id,
+        LiveSwapchain {
+            desc,
+            buffer_count: desc.buffer_count.max(1),
+            next_index: 0,
+            buffers: BTreeMap::new(),
+        },
+    );
+    guard.mode = super::FrameMode::Present;
+    guard.frames = 0;
+    let slots = swapchain_table_length();
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, Present) / 8] =
+        swapchain_present as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, GetBuffer) / 8] =
+        swapchain_get_buffer as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, ResizeBuffers) / 8] =
+        swapchain_resize_buffers as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain1_Vtbl, Present1) / 8] =
+        swapchain_present1 as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain3_Vtbl, ResizeBuffers1) / 8] =
+        swapchain_resize_buffers1 as *const () as usize;
+    set_common(&mut table);
+    unsafe { wrap_object(raw, Kind::Swapchain, id, table) }
+}
+
+unsafe fn finish_swapchain(
+    result: HRESULT,
+    output: *mut *mut c_void,
+    desc: md::SwapchainDesc,
+) -> HRESULT {
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = {
+        let mut guard = state();
+        if guard.finished {
+            None
+        } else {
+            Some(unsafe { wrap_swapchain_locked(&mut guard, raw, desc) })
+        }
+    };
+    if let Some(wrapped) = wrapped {
+        unsafe { *output = wrapped };
+    }
+    result
+}
+
+unsafe extern "system" fn factory_create_swap_chain(
+    this: *mut c_void,
+    device: *mut c_void,
+    desc: *const DXGI_SWAP_CHAIN_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let device = unwrap_object_pointer(device);
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory_Vtbl) };
+    let result = unsafe { (vtable.CreateSwapChain)(wrapper.inner, device, desc, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let model = desc_from_swap_chain(unsafe { &*desc });
+    unsafe { finish_swapchain(result, output, model) }
+}
+
+unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
+    this: *mut c_void,
+    device: *mut c_void,
+    hwnd: HWND,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    fullscreen: *const DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
+    restrict: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let device = unwrap_object_pointer(device);
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory2_Vtbl) };
+    let result = unsafe {
+        (vtable.CreateSwapChainForHwnd)(
+            wrapper.inner,
+            device,
+            hwnd,
+            desc,
+            fullscreen,
+            restrict,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let model = desc_from_swap_chain1(unsafe { &*desc });
+    unsafe { finish_swapchain(result, output, model) }
+}
+
+unsafe extern "system" fn factory_create_swap_chain_for_composition(
+    this: *mut c_void,
+    device: *mut c_void,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    restrict: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let device = unwrap_object_pointer(device);
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory2_Vtbl) };
+    let result = unsafe {
+        (vtable.CreateSwapChainForComposition)(wrapper.inner, device, desc, restrict, output)
+    };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let model = desc_from_swap_chain1(unsafe { &*desc });
+    unsafe { finish_swapchain(result, output, model) }
+}
+
+unsafe fn query_resource(raw: *mut c_void) -> Result<ID3D12Resource, String> {
+    let vtable = unsafe { *(raw as *const *const usize) };
+    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(*vtable) };
+    let mut resource = std::ptr::null_mut();
+    let result = unsafe { query(raw, &ID3D12Resource::IID, &mut resource) };
+    if result.0 < 0 || resource.is_null() {
+        return Err(format!(
+            "swap chain buffer did not expose ID3D12Resource: 0x{:08x}",
+            result.0
+        ));
+    }
+    Ok(unsafe { ID3D12Resource::from_raw(resource) })
+}
+
+unsafe fn swapchain_buffer_desc(raw: *mut c_void) -> Result<md::ResourceDesc, String> {
+    let resource = unsafe { query_resource(raw)? };
+    let desc = unsafe { resource.GetDesc() };
+    drop(resource);
+    let properties = resource::heap_properties(md::HeapType::Default);
+    resource::resource_from_windows(
+        &desc,
+        &properties,
+        windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_NONE,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(0),
+        None,
+        md::ResourcePlacement::Committed,
+    )
+}
+
+unsafe fn ensure_swapchain_buffer(
+    guard: &mut State,
+    wrapper: &Wrapper,
+    index: u32,
+) -> Result<u32, String> {
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+    let mut raw = std::ptr::null_mut();
+    let result =
+        unsafe { (vtable.GetBuffer)(wrapper.inner, index, &ID3D12Resource::IID, &mut raw) };
+    if result.0 < 0 || raw.is_null() {
+        return Err(format!(
+            "swap chain GetBuffer({index}) failed with 0x{:08x}",
+            result.0
+        ));
+    }
+    let desc = unsafe { swapchain_buffer_desc(raw) }?;
+    let (id, wrapped) = unsafe { register_resource(guard, raw, desc, true) };
+    unsafe { raw_release(wrapped) };
+    if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
+        swapchain.buffers.insert(index, id);
+    }
+    Ok(id)
+}
+
+unsafe extern "system" fn swapchain_get_buffer(
+    this: *mut c_void,
+    index: u32,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+    let result = unsafe { (vtable.GetBuffer)(wrapper.inner, index, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = {
+        let mut guard = state();
+        if guard.finished {
+            None
+        } else {
+            let existing = guard
+                .dxgi
+                .swapchains
+                .get(&wrapper.object_id)
+                .and_then(|swapchain| swapchain.buffers.get(&index).copied());
+            if let Some(id) = existing {
+                Some(unsafe { wrap_resource_handle(raw, id) })
+            } else {
+                let desc = match unsafe { swapchain_buffer_desc(raw) } {
+                    Ok(desc) => desc,
+                    Err(message) => {
+                        drop(guard);
+                        abort_capture(&message);
+                    }
+                };
+                let (id, wrapped) = unsafe { register_resource(&mut guard, raw, desc, true) };
+                if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
+                    swapchain.buffers.insert(index, id);
+                }
+                Some(wrapped)
+            }
+        }
+    };
+    if let Some(wrapped) = wrapped {
+        unsafe { *output = wrapped };
+    }
+    result
+}
+
+unsafe fn release_swapchain_buffers(wrapper: &Wrapper) {
+    let removed: Vec<u32> = {
+        let guard = state();
+        if guard.finished {
+            return;
+        }
+        guard
+            .dxgi
+            .swapchains
+            .get(&wrapper.object_id)
+            .map(|swapchain| swapchain.buffers.values().copied().collect())
+            .unwrap_or_default()
+    };
+    if removed.is_empty() {
+        return;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if let Err(message) = wait_all_queues_idle(&mut guard) {
+        drop(guard);
+        abort_capture(&message);
+    }
+    for id in removed {
+        guard.resources.remove(&id);
+    }
+    if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
+        swapchain.buffers.clear();
+    }
+}
+
+unsafe extern "system" fn swapchain_present(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe {
+        perform_present(wrapper, sync_interval, flags.0, || {
+            let vtable = &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl);
+            (vtable.Present)(wrapper.inner, sync_interval, flags)
+        })
+    }
+}
+
+unsafe extern "system" fn swapchain_present1(
+    this: *mut c_void,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+    parameters: *const DXGI_PRESENT_PARAMETERS,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe {
+        perform_present(wrapper, sync_interval, flags.0, || {
+            let vtable = &**(wrapper.inner as *const *const IDXGISwapChain1_Vtbl);
+            (vtable.Present1)(wrapper.inner, sync_interval, flags, parameters)
+        })
+    }
+}
+
+unsafe fn perform_present(
+    wrapper: &Wrapper,
+    sync_interval: u32,
+    flags: u32,
+    original: impl FnOnce() -> HRESULT,
+) -> HRESULT {
+    let mut pending = None;
+    {
+        let mut guard = state();
+        if guard.finished {
+            drop(guard);
+            return original();
+        }
+        let frame = guard.frames + 1;
+        if frame >= guard.settings.first && frame <= guard.settings.last {
+            if guard.active.is_none()
+                && let Err(message) = begin_frame(&mut guard, frame)
+            {
+                drop(guard);
+                abort_capture(&message);
+            }
+            let index = guard
+                .dxgi
+                .swapchains
+                .get(&wrapper.object_id)
+                .map_or(0, |swapchain| swapchain.next_index);
+            let existing = guard
+                .dxgi
+                .swapchains
+                .get(&wrapper.object_id)
+                .and_then(|swapchain| swapchain.buffers.get(&index).copied());
+            let image = match existing {
+                Some(id) => id,
+                None => match unsafe { ensure_swapchain_buffer(&mut guard, wrapper, index) } {
+                    Ok(id) => id,
+                    Err(message) => {
+                        drop(guard);
+                        abort_capture(&message);
+                    }
+                },
+            };
+            let present = md::Present {
+                swapchain: ObjectId::from_raw(wrapper.object_id),
+                image_index: index,
+                image: ObjectId::from_raw(image),
+                sync_interval,
+                flags,
+            };
+            pending = match finish_frame(&mut guard, Some(present)) {
+                Ok(pending) => pending,
+                Err(message) => {
+                    drop(guard);
+                    abort_capture(&message);
+                }
+            };
+            guard.frames = frame;
+        } else {
+            guard.frames = frame;
+        }
+    }
+    publish_capture(pending);
+    let result = original();
+    if result.0 >= 0 {
+        let mut guard = state();
+        if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
+            swapchain.next_index = (swapchain.next_index + 1) % swapchain.buffer_count.max(1);
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn swapchain_resize_buffers(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe { release_swapchain_buffers(wrapper) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
+    let result = unsafe {
+        (vtable.ResizeBuffers)(
+            wrapper.inner,
+            buffer_count,
+            width,
+            height,
+            format,
+            flags.0 as u32,
+        )
+    };
+    if result.0 >= 0 {
+        let mut guard = state();
+        if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
+            swapchain.buffer_count = buffer_count.max(1);
+            swapchain.next_index = 0;
+            swapchain.desc.width = width;
+            swapchain.desc.height = height;
+            swapchain.desc.format = format.0 as u32;
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn swapchain_resize_buffers1(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    creation_node_mask: *const u32,
+    present_queues: *const *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe { release_swapchain_buffers(wrapper) };
+    let mut unwrapped = Vec::new();
+    let unwrapped_pointer = if buffer_count != 0 && !present_queues.is_null() {
+        for index in 0..buffer_count as usize {
+            let pointer = unsafe { *present_queues.add(index) };
+            unwrapped.push(unwrap_object_pointer(pointer));
+        }
+        unwrapped.as_ptr()
+    } else {
+        present_queues
+    };
+    let vtable = unsafe {
+        &**(wrapper.inner as *const *const windows::Win32::Graphics::Dxgi::IDXGISwapChain3_Vtbl)
+    };
+    let result = unsafe {
+        (vtable.ResizeBuffers1)(
+            wrapper.inner,
+            buffer_count,
+            width,
+            height,
+            format,
+            flags.0 as u32,
+            creation_node_mask,
+            unwrapped_pointer,
+        )
+    };
+    if result.0 >= 0 {
+        let mut guard = state();
+        if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
+            swapchain.buffer_count = buffer_count.max(1);
+            swapchain.next_index = 0;
+            swapchain.desc.width = width;
+            swapchain.desc.height = height;
+            swapchain.desc.format = format.0 as u32;
+        }
+    }
+    result
+}

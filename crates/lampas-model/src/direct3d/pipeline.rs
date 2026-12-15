@@ -4,6 +4,163 @@ use lampas_core::binary::{Reader, Writer};
 use super::{get_option_object, get_u32_slice, put_option_object, put_u32_slice};
 use crate::error::{Error, Result};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndirectArgument {
+    Draw,
+    DrawIndexed,
+    Dispatch,
+    VertexBuffer {
+        slot: u32,
+    },
+    IndexBuffer,
+    Constant {
+        root_parameter: u32,
+        destination_offset: u32,
+        count: u32,
+    },
+    ConstantBufferView {
+        root_parameter: u32,
+    },
+    ShaderResourceView {
+        root_parameter: u32,
+    },
+    UnorderedAccessView {
+        root_parameter: u32,
+    },
+    DispatchRays,
+    DispatchMesh,
+    IncrementingConstant {
+        root_parameter: u32,
+        destination_offset: u32,
+    },
+}
+
+impl IndirectArgument {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Draw => 0,
+            Self::DrawIndexed => 1,
+            Self::Dispatch => 2,
+            Self::VertexBuffer { .. } => 3,
+            Self::IndexBuffer => 4,
+            Self::Constant { .. } => 5,
+            Self::ConstantBufferView { .. } => 6,
+            Self::ShaderResourceView { .. } => 7,
+            Self::UnorderedAccessView { .. } => 8,
+            Self::DispatchRays => 9,
+            Self::DispatchMesh => 10,
+            Self::IncrementingConstant { .. } => 11,
+        }
+    }
+
+    pub fn from_code(code: u8, reader: &mut Reader<'_>) -> Result<Self> {
+        match code {
+            0 => Ok(Self::Draw),
+            1 => Ok(Self::DrawIndexed),
+            2 => Ok(Self::Dispatch),
+            3 => Ok(Self::VertexBuffer {
+                slot: reader.u32()?,
+            }),
+            4 => Ok(Self::IndexBuffer),
+            5 => Ok(Self::Constant {
+                root_parameter: reader.u32()?,
+                destination_offset: reader.u32()?,
+                count: reader.u32()?,
+            }),
+            6 => Ok(Self::ConstantBufferView {
+                root_parameter: reader.u32()?,
+            }),
+            7 => Ok(Self::ShaderResourceView {
+                root_parameter: reader.u32()?,
+            }),
+            8 => Ok(Self::UnorderedAccessView {
+                root_parameter: reader.u32()?,
+            }),
+            9 => Ok(Self::DispatchRays),
+            10 => Ok(Self::DispatchMesh),
+            11 => Ok(Self::IncrementingConstant {
+                root_parameter: reader.u32()?,
+                destination_offset: reader.u32()?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d indirect argument",
+                value: u32::from(value),
+            }),
+        }
+    }
+
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u8(self.code());
+        match self {
+            Self::VertexBuffer { slot } => writer.u32(slot),
+            Self::Constant {
+                root_parameter,
+                destination_offset,
+                count,
+            } => {
+                writer.u32(root_parameter);
+                writer.u32(destination_offset);
+                writer.u32(count);
+            }
+            Self::ConstantBufferView { root_parameter }
+            | Self::ShaderResourceView { root_parameter }
+            | Self::UnorderedAccessView { root_parameter } => writer.u32(root_parameter),
+            Self::IncrementingConstant {
+                root_parameter,
+                destination_offset,
+            } => {
+                writer.u32(root_parameter);
+                writer.u32(destination_offset);
+            }
+            Self::Draw
+            | Self::DrawIndexed
+            | Self::Dispatch
+            | Self::IndexBuffer
+            | Self::DispatchRays
+            | Self::DispatchMesh => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSignature {
+    pub root_signature: Option<ObjectId>,
+    pub byte_stride: u32,
+    pub node_mask: u32,
+    pub arguments: Vec<IndirectArgument>,
+}
+
+impl CommandSignature {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_option_object(writer, self.root_signature);
+        writer.u32(self.byte_stride);
+        writer.u32(self.node_mask);
+        writer.count(self.arguments.len())?;
+        for argument in &self.arguments {
+            argument.encode(writer);
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let root_signature = get_option_object(reader)?;
+        let byte_stride = reader.u32()?;
+        let node_mask = reader.u32()?;
+        let count = reader.count()?;
+        let mut arguments = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let code = reader.u8()?;
+            arguments.push(IndirectArgument::from_code(code, reader)?);
+        }
+        Ok(Self {
+            root_signature,
+            byte_stride,
+            node_mask,
+            arguments,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootSignature {
     pub node_mask: u32,

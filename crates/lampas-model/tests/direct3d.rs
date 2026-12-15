@@ -29,6 +29,7 @@ fn buffer_resource(
         initial_state,
         clear: None,
         kind: md::ResourceKind::Buffer { size },
+        placement: md::ResourcePlacement::Committed,
     }
 }
 
@@ -55,6 +56,7 @@ fn texture_resource() -> md::ResourceDesc {
             sample_quality: 0,
             layout: 0,
         }),
+        placement: md::ResourcePlacement::Committed,
     }
 }
 
@@ -354,6 +356,81 @@ fn all_commands() -> Vec<md::Command> {
             start_instance_location: 0,
         },
         Command::Dispatch { x: 4, y: 2, z: 1 },
+        Command::ResolveSubresource {
+            destination: id(3),
+            destination_subresource: 0,
+            source: id(4),
+            source_subresource: 0,
+            format: 28,
+        },
+        Command::ExecuteIndirect {
+            command_signature: id(30),
+            max_command_count: 3,
+            argument_buffer: id(1),
+            argument_buffer_offset: 64,
+            count_buffer: Some(id(2)),
+            count_buffer_offset: 128,
+        },
+        Command::SOSetTargets {
+            start_slot: 0,
+            targets: vec![md::StreamOutputTarget {
+                buffer: id(1),
+                offset: 16,
+                size: 128,
+                filled_size_buffer: id(2),
+                filled_size_offset: 8,
+            }],
+        },
+        Command::BeginQuery {
+            heap: id(31),
+            query_type: 2,
+            index: 0,
+        },
+        Command::EndQuery {
+            heap: id(31),
+            query_type: 2,
+            index: 0,
+        },
+        Command::ResolveQueryData {
+            heap: id(31),
+            query_type: 2,
+            start_index: 0,
+            query_count: 1,
+            destination: id(1),
+            destination_offset: 256,
+        },
+        Command::SetPredication {
+            buffer: Some(id(1)),
+            offset: 32,
+            operation: 0,
+        },
+        Command::Marker(md::Marker {
+            kind: md::MarkerKind::Begin,
+            metadata: 1,
+            data: vec![65, 66, 67],
+        }),
+        Command::CopyTiles {
+            resource: id(3),
+            start: md::TileCoordinate {
+                x: 1,
+                y: 2,
+                z: 3,
+                subresource: 4,
+            },
+            region_size: md::TileRegionSize {
+                num_tiles: 6,
+                use_box: true,
+                width: 3,
+                height: 2,
+                depth: 1,
+            },
+            buffer: id(2),
+            buffer_offset: 512,
+            flags: 1,
+        },
+        Command::ClearState {
+            pipeline: Some(id(5)),
+        },
     ]
 }
 
@@ -490,10 +567,238 @@ fn direct3d_records_round_trip() {
     }
     round_trip(md::Record::Submission {
         frame: 1,
-        submission: md::Submission {
-            queue: 0,
+        submission: md::Submission::Execute {
+            queue: id(20),
             commands: all_commands(),
         },
+    });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Signal {
+            queue: id(20),
+            fence: id(21),
+            value: 7,
+        },
+    });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Wait {
+            queue: id(20),
+            fence: id(21),
+            value: 6,
+        },
+    });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Marker {
+            queue: id(20),
+            marker: md::Marker {
+                kind: md::MarkerKind::Set,
+                metadata: 2,
+                data: vec![1, 2],
+            },
+        },
+    });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::UpdateTileMappings {
+            queue: id(20),
+            update: md::TileMappingUpdate {
+                resource: id(3),
+                regions: vec![md::TileRegion {
+                    start: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    size: md::TileRegionSize {
+                        num_tiles: 4,
+                        use_box: false,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                }],
+                heap: Some(id(22)),
+                ranges: vec![md::TileRange {
+                    flags: 0,
+                    heap_start_offset: 0,
+                    tile_count: 4,
+                }],
+                flags: 0,
+            },
+        },
+    });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::CopyTileMappings {
+            queue: id(20),
+            copy: md::TileMappingCopy {
+                destination: id(3),
+                destination_coordinate: md::TileCoordinate {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    subresource: 0,
+                },
+                source: id(4),
+                source_coordinate: md::TileCoordinate {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    subresource: 0,
+                },
+                region_size: md::TileRegionSize {
+                    num_tiles: 4,
+                    use_box: false,
+                    width: 0,
+                    height: 0,
+                    depth: 0,
+                },
+                flags: 0,
+            },
+        },
+    });
+    round_trip(md::Record::Queue {
+        id: id(20),
+        queue: md::QueueDesc {
+            queue_type: 0,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        timestamp_frequency: 10_000_000,
+    });
+    round_trip(md::Record::Fence {
+        id: id(21),
+        fence: md::FenceDesc {
+            initial_value: 3,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::Heap {
+        id: id(22),
+        heap: md::HeapDesc {
+            size: 65536,
+            heap_type: 1,
+            cpu_page_property: 0,
+            memory_pool: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+            alignment: 65536,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::QueryHeap {
+        id: id(31),
+        heap: md::QueryHeapDesc {
+            query_type: 1,
+            count: 4,
+            node_mask: 0,
+        },
+    });
+    round_trip(md::Record::CommandSignature {
+        id: id(30),
+        signature: md::CommandSignature {
+            root_signature: Some(id(8)),
+            byte_stride: 32,
+            node_mask: 0,
+            arguments: vec![
+                md::IndirectArgument::DrawIndexed,
+                md::IndirectArgument::Constant {
+                    root_parameter: 1,
+                    destination_offset: 0,
+                    count: 4,
+                },
+                md::IndirectArgument::VertexBuffer { slot: 2 },
+                md::IndirectArgument::IndexBuffer,
+                md::IndirectArgument::ConstantBufferView { root_parameter: 3 },
+                md::IndirectArgument::ShaderResourceView { root_parameter: 4 },
+                md::IndirectArgument::UnorderedAccessView { root_parameter: 5 },
+                md::IndirectArgument::DispatchRays,
+                md::IndirectArgument::DispatchMesh,
+                md::IndirectArgument::IncrementingConstant {
+                    root_parameter: 6,
+                    destination_offset: 2,
+                },
+                md::IndirectArgument::Draw,
+                md::IndirectArgument::Dispatch,
+            ],
+        },
+    });
+    round_trip(md::Record::Swapchain {
+        id: id(32),
+        swapchain: md::SwapchainDesc {
+            width: 1280,
+            height: 720,
+            format: 28,
+            stereo: false,
+            sample_count: 1,
+            sample_quality: 0,
+            buffer_usage: 0,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 4,
+            alpha_mode: 0,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::Present {
+        frame: 1,
+        present: md::Present {
+            swapchain: id(32),
+            image_index: 0,
+            image: id(3),
+            sync_interval: 1,
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::QueryResult {
+        frame: 1,
+        result: md::QueryResult {
+            heap: id(31),
+            query_type: 2,
+            counters: 1,
+            values: vec![100, 200],
+        },
+    });
+    round_trip(md::Record::FenceValue {
+        frame: 1,
+        fence: id(21),
+        value: 5,
+    });
+    round_trip(md::Record::TileMapping {
+        frame: 0,
+        operation: md::TileMappingOperation::Copy(md::TileMappingCopy {
+            destination: id(3),
+            destination_coordinate: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            source: id(4),
+            source_coordinate: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            region_size: md::TileRegionSize {
+                num_tiles: 1,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+            flags: 0,
+        }),
+    });
+    round_trip(md::Record::ResourceState {
+        frame: 1,
+        resource: id(3),
+        states: vec![8, 8],
     });
     round_trip(md::Record::FrameBegin(1));
     round_trip(md::Record::FrameEnd(1));
@@ -505,6 +810,33 @@ fn direct3d_records_round_trip() {
     });
     round_trip(md::Record::Blocker("blocked".to_owned()));
     round_trip(md::Record::Warning("warning".to_owned()));
+}
+
+#[test]
+fn direct3d_planar_texture_subresource_count_includes_planes() {
+    let desc = md::ResourceDesc {
+        name: "nv12".to_owned(),
+        heap: md::HeapType::Default,
+        heap_flags: 0,
+        alignment: 0,
+        flags: 0,
+        initial_state: 0,
+        clear: None,
+        kind: md::ResourceKind::Texture(md::TextureDesc {
+            dimension: md::TextureDimension::Texture2D,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 103,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+        }),
+        placement: md::ResourcePlacement::Committed,
+    };
+    assert_eq!(desc.plane_count(), 2);
+    assert_eq!(desc.subresource_count(), 2);
 }
 
 #[test]
@@ -538,6 +870,7 @@ fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
 
     let mut writer = Writer::new();
     writer.u32(1);
+    writer.u8(0);
     writer.u32(0);
     writer.count(1).unwrap();
     writer.u8(200);
@@ -553,6 +886,17 @@ fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
         ),
         "unexpected submission decode: {decoded:?}"
     );
+    let mut writer = Writer::new();
+    writer.u32(1);
+    writer.u8(9);
+    let bytes = writer.finish();
+    assert!(matches!(
+        md::Record::decode(lampas_format::ids::D3D_SUBMISSION, &bytes),
+        Err(Error::UnknownTag {
+            kind: "direct3d submission",
+            value: 9
+        })
+    ));
     assert!(matches!(
         md::Record::decode(lampas_format::ids::D3D_WARNING, &[1, 0, 0]),
         Err(Error::Binary(_))

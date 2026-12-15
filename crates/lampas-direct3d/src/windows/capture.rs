@@ -1,3 +1,5 @@
+mod dxgi;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
 use std::fs;
@@ -12,26 +14,31 @@ use lampas_model::direct3d as md;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CLEAR_VALUE, D3D12_COMMAND_QUEUE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_FENCE_FLAG_NONE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_MEMORY_POOL_UNKNOWN, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12CommandQueue,
-    ID3D12CommandQueue_Vtbl, ID3D12DescriptorHeap, ID3D12DescriptorHeap_Vtbl, ID3D12Device,
+    D3D12_CLEAR_VALUE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_FENCE_FLAG_NONE, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_MEMORY_POOL_UNKNOWN, D3D12_PREDICATION_OP,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RANGE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, D3D12_STREAM_OUTPUT_BUFFER_VIEW,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TILE_COPY_FLAGS, D3D12_TILE_MAPPING_FLAGS,
+    D3D12_TILE_RANGE_FLAGS, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
+    ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12CommandQueue_Vtbl, ID3D12CommandSignature,
+    ID3D12CommandSignature_Vtbl, ID3D12DescriptorHeap, ID3D12DescriptorHeap_Vtbl, ID3D12Device,
     ID3D12Device_Vtbl, ID3D12Fence, ID3D12Fence_Vtbl, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList_Vtbl, ID3D12PipelineState, ID3D12PipelineState_Vtbl, ID3D12Resource,
+    ID3D12GraphicsCommandList_Vtbl, ID3D12Heap, ID3D12Heap_Vtbl, ID3D12PipelineState,
+    ID3D12PipelineState_Vtbl, ID3D12QueryHeap, ID3D12QueryHeap_Vtbl, ID3D12Resource,
     ID3D12Resource_Vtbl, ID3D12RootSignature, ID3D12RootSignature_Vtbl,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, Interface, w};
+use windows::core::{GUID, HRESULT, Interface};
 
 use crate::windows::texture::{pack_canonical, texture_layouts};
-use crate::windows::translate::{pipeline, resource, view};
+use crate::windows::translate::{pipeline, resource, signature, view};
 
 const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
 const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
@@ -40,7 +47,43 @@ const ALL_SUBRESOURCES: u32 = u32::MAX;
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FAILURE_PATH: OnceLock<PathBuf> = OnceLock::new();
+pub(super) static ORIGINAL_CREATE_FACTORY_0: AtomicUsize = AtomicUsize::new(0);
+pub(super) static ORIGINAL_CREATE_FACTORY_1: AtomicUsize = AtomicUsize::new(0);
+pub(super) static ORIGINAL_CREATE_FACTORY_2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
+static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, usize>>> = OnceLock::new();
+
+fn wrapper_registry() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    WRAPPERS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
+    if pointer.is_null() {
+        return pointer;
+    }
+    let registry = wrapper_registry();
+    registry
+        .get(&(pointer as usize))
+        .copied()
+        .map_or(pointer, |inner| inner as *mut c_void)
+}
+
+unsafe fn raw_add_ref(inner: *mut c_void) -> u32 {
+    let original = unsafe { *(inner as *const *const usize) };
+    let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*original.add(1)) };
+    unsafe { add_ref(inner) }
+}
+
+unsafe fn raw_release(inner: *mut c_void) -> u32 {
+    let original = unsafe { *(inner as *const *const usize) };
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*original.add(2)) };
+    unsafe { release(inner) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -51,6 +94,12 @@ enum Kind {
     DescriptorHeap,
     RootSignature,
     PipelineState,
+    Fence,
+    QueryHeap,
+    CommandSignature,
+    Heap,
+    Factory,
+    Swapchain,
 }
 
 impl Kind {
@@ -63,8 +112,20 @@ impl Kind {
             Self::DescriptorHeap => "descriptor heap",
             Self::RootSignature => "root signature",
             Self::PipelineState => "pipeline state",
+            Self::Fence => "fence",
+            Self::QueryHeap => "query heap",
+            Self::CommandSignature => "command signature",
+            Self::Heap => "heap",
+            Self::Factory => "dxgi factory",
+            Self::Swapchain => "swap chain",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FrameMode {
+    Legacy,
+    Present,
 }
 
 #[repr(C)]
@@ -84,9 +145,43 @@ struct LiveResource {
     inner: usize,
     gpu_base: u64,
     states: Vec<u32>,
+    resident: bool,
 }
 
 struct LiveHeap {
+    desc: md::HeapDesc,
+}
+
+struct LiveQueue {
+    queue: ID3D12CommandQueue,
+    wait_fence: ID3D12Fence,
+    wait_value: u64,
+}
+
+struct LiveFence {
+    id: ObjectId,
+    fence: ID3D12Fence,
+}
+
+struct LiveQueryHeap {
+    id: ObjectId,
+    desc: md::QueryHeapDesc,
+    heap: ID3D12QueryHeap,
+}
+
+struct ActiveFrame {
+    frame: u32,
+    live: Vec<LiveSnapshot>,
+    start: BTreeMap<u32, Vec<u8>>,
+    states: BTreeMap<u32, Vec<u32>>,
+}
+
+struct PendingWrite {
+    path: PathBuf,
+    records: Vec<md::Record>,
+}
+
+struct LiveDescriptorHeap {
     id: ObjectId,
     desc: md::DescriptorHeapDesc,
     cpu_start: usize,
@@ -97,6 +192,7 @@ struct LiveHeap {
 struct Internal {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
+    queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     event: Event,
     value: u64,
@@ -130,11 +226,19 @@ struct State {
     next_id: u32,
     frames: u32,
     finished: bool,
+    mode: FrameMode,
     records: Vec<md::Record>,
     resources: BTreeMap<u32, LiveResource>,
+    descriptor_heaps: BTreeMap<u32, LiveDescriptorHeap>,
     heaps: BTreeMap<u32, LiveHeap>,
+    queues: BTreeMap<u32, LiveQueue>,
+    fences: BTreeMap<u32, LiveFence>,
+    query_heaps: BTreeMap<u32, LiveQueryHeap>,
+    query_types: BTreeMap<u32, u32>,
     descriptors: BTreeMap<(u32, u32), md::Descriptor>,
     internal: Option<Internal>,
+    active: Option<ActiveFrame>,
+    dxgi: dxgi::DxgiState,
 }
 
 impl State {
@@ -142,7 +246,7 @@ impl State {
         &self,
         handle: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> Result<(u32, u32), String> {
-        for heap in self.heaps.values() {
+        for heap in self.descriptor_heaps.values() {
             if heap.increment == 0 || handle.ptr < heap.cpu_start {
                 continue;
             }
@@ -166,7 +270,7 @@ impl State {
         handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) -> Result<md::DescriptorRef, String> {
         let address = handle.ptr;
-        for heap in self.heaps.values() {
+        for heap in self.descriptor_heaps.values() {
             if heap.increment == 0 || address < heap.gpu_start {
                 continue;
             }
@@ -275,11 +379,19 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         next_id: 1,
         frames: 0,
         finished: false,
+        mode: FrameMode::Legacy,
         records: Vec::new(),
         resources: BTreeMap::new(),
+        descriptor_heaps: BTreeMap::new(),
         heaps: BTreeMap::new(),
+        queues: BTreeMap::new(),
+        fences: BTreeMap::new(),
+        query_heaps: BTreeMap::new(),
+        query_types: BTreeMap::new(),
         descriptors: BTreeMap::new(),
         internal: None,
+        active: None,
+        dxgi: dxgi::DxgiState::default(),
     };
     if STATE.set(Mutex::new(initial)).is_err() {
         return 0;
@@ -331,7 +443,7 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
             module_name.push(byte.to_ascii_lowercase());
             cursor = unsafe { cursor.add(1) };
         }
-        if module_name == b"d3d12.dll" {
+        if module_name == b"d3d12.dll" || module_name == b"dxgi.dll" {
             let thunk_table = if original_thunk != 0 {
                 original_thunk
             } else {
@@ -355,49 +467,37 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
                         name.push(byte);
                         pointer = unsafe { pointer.add(1) };
                     }
-                    if name == b"D3D12CreateDevice" {
+                    if let Some((candidate, original_slot)) =
+                        import_hook_target(&module_name, &name)
+                    {
                         let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut usize;
                         let current = unsafe { *entry };
                         let original = if current != 0 {
                             current
                         } else {
-                            let module =
-                                unsafe { LoadLibraryW(w!("d3d12.dll")) }.map_err(|error| {
-                                    format!("LoadLibraryW(d3d12.dll) failed: {error}")
-                                })?;
-                            let proc = unsafe {
-                                GetProcAddress(module, windows::core::s!("D3D12CreateDevice"))
-                            }
-                            .ok_or_else(|| "d3d12.dll exports no D3D12CreateDevice".to_owned())?;
-                            proc as usize
+                            unsafe { resolve_named_export(&module_name, &name)? }
                         };
-                        let _ = ORIGINAL_CREATE_DEVICE.compare_exchange(
-                            0,
+                        patch_import_entry(
+                            entry,
+                            candidate,
+                            original_slot,
                             original,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        let mut protection =
-                            windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
-                        let ok = unsafe {
-                            VirtualProtect(
-                                entry.cast(),
-                                std::mem::size_of::<usize>(),
-                                PAGE_READWRITE,
-                                &mut protection,
-                            )
-                        };
-                        ok.map_err(|error| format!("VirtualProtect failed: {error}"))?;
-                        unsafe { *entry = create_device_hook as *const () as usize };
-                        let _ = unsafe {
-                            VirtualProtect(
-                                entry.cast(),
-                                std::mem::size_of::<usize>(),
-                                protection,
-                                &mut protection,
-                            )
-                        };
-                        patched = true;
+                            &mut patched,
+                        )?;
+                    }
+                } else {
+                    let ordinal = (thunk & 0xffff) as u16;
+                    if let Some((candidate, original_slot, original)) =
+                        unsafe { ordinal_hook_target(&module_name, ordinal)? }
+                    {
+                        let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut usize;
+                        patch_import_entry(
+                            entry,
+                            candidate,
+                            original_slot,
+                            original,
+                            &mut patched,
+                        )?;
                     }
                 }
                 index += 1;
@@ -406,6 +506,134 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
         descriptor = unsafe { descriptor.add(20) };
     }
     Ok(patched)
+}
+
+unsafe fn load_import_module(
+    module_name: &[u8],
+) -> Result<windows::Win32::Foundation::HMODULE, String> {
+    let wide_module: Vec<u16> = module_name
+        .iter()
+        .map(|byte| u16::from(*byte))
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { LoadLibraryW(windows::core::PCWSTR(wide_module.as_ptr())) }
+        .map_err(|error| format!("LoadLibraryW failed: {error}"))
+}
+
+unsafe fn resolve_named_export(module_name: &[u8], name: &[u8]) -> Result<usize, String> {
+    let module = unsafe { load_import_module(module_name)? };
+    let mut terminated = name.to_vec();
+    terminated.push(0);
+    let proc = unsafe { GetProcAddress(module, windows::core::PCSTR(terminated.as_ptr())) }
+        .ok_or_else(|| "imported module exports no target".to_owned())?;
+    Ok(proc as usize)
+}
+
+unsafe fn resolve_ordinal_export(module_name: &[u8], ordinal: u16) -> Result<usize, String> {
+    let module = unsafe { load_import_module(module_name)? };
+    let proc =
+        unsafe { GetProcAddress(module, windows::core::PCSTR(ordinal as usize as *const u8)) }
+            .ok_or_else(|| format!("imported module has no ordinal {ordinal}"))?;
+    Ok(proc as usize)
+}
+
+fn patch_import_entry(
+    entry: *mut usize,
+    replacement: usize,
+    original_slot: &AtomicUsize,
+    original: usize,
+    patched: &mut bool,
+) -> Result<(), String> {
+    let _ = original_slot.compare_exchange(0, original, Ordering::AcqRel, Ordering::Acquire);
+    let mut protection = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
+    let ok = unsafe {
+        VirtualProtect(
+            entry.cast(),
+            std::mem::size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut protection,
+        )
+    };
+    ok.map_err(|error| format!("VirtualProtect failed: {error}"))?;
+    unsafe { *entry = replacement };
+    let _ = unsafe {
+        VirtualProtect(
+            entry.cast(),
+            std::mem::size_of::<usize>(),
+            protection,
+            &mut protection,
+        )
+    };
+    *patched = true;
+    Ok(())
+}
+
+unsafe fn ordinal_hook_target(
+    module_name: &[u8],
+    ordinal: u16,
+) -> Result<Option<(usize, &'static AtomicUsize, usize)>, String> {
+    if module_name != b"d3d12.dll" && module_name != b"dxgi.dll" {
+        return Ok(None);
+    }
+    let resolved = unsafe { resolve_ordinal_export(module_name, ordinal)? };
+    let candidates: &[(&[u8], usize, &'static AtomicUsize)] = if module_name == b"d3d12.dll" {
+        &[(
+            b"D3D12CreateDevice",
+            create_device_hook as *const () as usize,
+            &ORIGINAL_CREATE_DEVICE,
+        )]
+    } else {
+        &[
+            (
+                b"CreateDXGIFactory",
+                dxgi::create_factory_hook as *const () as usize,
+                &ORIGINAL_CREATE_FACTORY_0,
+            ),
+            (
+                b"CreateDXGIFactory1",
+                dxgi::create_factory1_hook as *const () as usize,
+                &ORIGINAL_CREATE_FACTORY_1,
+            ),
+            (
+                b"CreateDXGIFactory2",
+                dxgi::create_factory2_hook as *const () as usize,
+                &ORIGINAL_CREATE_FACTORY_2,
+            ),
+        ]
+    };
+    for (name, replacement, slot) in candidates {
+        let address = unsafe { resolve_named_export(module_name, name)? };
+        if address == resolved {
+            return Ok(Some((*replacement, *slot, resolved)));
+        }
+    }
+    Ok(None)
+}
+
+fn import_hook_target(module: &[u8], name: &[u8]) -> Option<(usize, &'static AtomicUsize)> {
+    if module == b"d3d12.dll" && name == b"D3D12CreateDevice" {
+        Some((
+            create_device_hook as *const () as usize,
+            &ORIGINAL_CREATE_DEVICE,
+        ))
+    } else if module == b"dxgi.dll" && name == b"CreateDXGIFactory" {
+        Some((
+            dxgi::create_factory_hook as *const () as usize,
+            &ORIGINAL_CREATE_FACTORY_0,
+        ))
+    } else if module == b"dxgi.dll" && name == b"CreateDXGIFactory1" {
+        Some((
+            dxgi::create_factory1_hook as *const () as usize,
+            &ORIGINAL_CREATE_FACTORY_1,
+        ))
+    } else if module == b"dxgi.dll" && name == b"CreateDXGIFactory2" {
+        Some((
+            dxgi::create_factory2_hook as *const () as usize,
+            &ORIGINAL_CREATE_FACTORY_2,
+        ))
+    } else {
+        None
+    }
 }
 
 unsafe fn read_u16(pointer: *const u8) -> u16 {
@@ -537,6 +765,16 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
     table[Id::CopyDescriptorsSimple.slot()] = device_copy_descriptors_simple as *const () as usize;
     table[Id::CreateCommittedResource.slot()] =
         device_create_committed_resource as *const () as usize;
+    table[Id::CreateHeap.slot()] = device_create_heap as *const () as usize;
+    table[Id::CreatePlacedResource.slot()] = device_create_placed_resource as *const () as usize;
+    table[Id::CreateReservedResource.slot()] =
+        device_create_reserved_resource as *const () as usize;
+    table[Id::CreateQueryHeap.slot()] = device_create_query_heap as *const () as usize;
+    table[Id::CreateCommandSignature.slot()] =
+        device_create_command_signature as *const () as usize;
+    table[Id::CreateFence.slot()] = device_create_fence as *const () as usize;
+    table[Id::MakeResident.slot()] = device_make_resident as *const () as usize;
+    table[Id::Evict.slot()] = device_evict as *const () as usize;
     set_common(&mut table);
     unsafe { wrap_object(inner, Kind::Device, 0, table) }
 }
@@ -582,6 +820,11 @@ device_slots!(
     GetDeviceRemovedReason,
     GetCopyableFootprints,
     GetAdapterLuid,
+    CreateHeap,
+    CreatePlacedResource,
+    CreateReservedResource,
+    CreateQueryHeap,
+    CreateCommandSignature,
 );
 
 unsafe fn device_vtable(inner: *mut c_void) -> &'static ID3D12Device_Vtbl {
@@ -643,7 +886,9 @@ unsafe fn wrap_object(
         commands: Mutex::new(Vec::new()),
         _storage: storage,
     });
-    Box::into_raw(wrapper).cast()
+    let pointer = Box::into_raw(wrapper).cast::<c_void>();
+    wrapper_registry().insert(pointer as usize, inner as usize);
+    pointer
 }
 
 fn set_common(table: &mut [usize]) {
@@ -681,16 +926,24 @@ unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
         if guard
             .resources
             .get(&object_id)
-            .is_some_and(|resource| resource.inner == inner as usize)
+            .is_some_and(|resource| resource.inner == inner as usize && !resource.resident)
         {
             guard.resources.remove(&object_id);
         }
     } else if kind == Kind::DescriptorHeap {
         let mut guard = state();
-        if guard.heaps.remove(&object_id).is_some() {
+        if guard.descriptor_heaps.remove(&object_id).is_some() {
             guard.descriptors.retain(|(heap, _), _| *heap != object_id);
         }
+    } else if kind == Kind::Swapchain {
+        let mut guard = state();
+        if let Some(swapchain) = guard.dxgi.swapchains.remove(&object_id) {
+            for resource in swapchain.buffers.values() {
+                guard.resources.remove(resource);
+            }
+        }
     }
+    wrapper_registry().remove(&(this as usize));
     let original = unsafe { *(inner as *const *const usize) };
     let release: unsafe extern "system" fn(*mut c_void) -> u32 =
         unsafe { std::mem::transmute(*original.add(2)) };
@@ -735,6 +988,24 @@ unsafe extern "system" fn wrapper_query_interface(
                 *iid == windows::Win32::Graphics::Direct3D12::ID3D12Pageable::IID
                     || *iid == ID3D12PipelineState::IID
             }
+            Kind::Fence => {
+                *iid == windows::Win32::Graphics::Direct3D12::ID3D12Pageable::IID
+                    || *iid == ID3D12Fence::IID
+            }
+            Kind::QueryHeap => {
+                *iid == windows::Win32::Graphics::Direct3D12::ID3D12Pageable::IID
+                    || *iid == ID3D12QueryHeap::IID
+            }
+            Kind::CommandSignature => {
+                *iid == windows::Win32::Graphics::Direct3D12::ID3D12Pageable::IID
+                    || *iid == ID3D12CommandSignature::IID
+            }
+            Kind::Heap => {
+                *iid == windows::Win32::Graphics::Direct3D12::ID3D12Pageable::IID
+                    || *iid == ID3D12Heap::IID
+            }
+            Kind::Factory => dxgi::factory_supports(iid),
+            Kind::Swapchain => dxgi::swapchain_supports(iid),
         };
     if supported {
         wrapper.refs.fetch_add(1, Ordering::AcqRel);
@@ -800,12 +1071,59 @@ unsafe fn resolve_heap(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
     (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
 }
 
-fn record_command(wrapper: &Wrapper, build: impl FnOnce(&State) -> Result<md::Command, String>) {
-    let guard = state();
+unsafe fn resolve_fence(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
+    if pointer.is_null() {
+        abort_capture("a Direct3D 12 call referenced a null fence");
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::Fence {
+        abort_capture("a Direct3D 12 call referenced an untracked fence");
+    }
+    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+}
+
+unsafe fn resolve_query_heap(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
+    if pointer.is_null() {
+        abort_capture("a Direct3D 12 command referenced a null query heap");
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::QueryHeap {
+        abort_capture("a Direct3D 12 command referenced an untracked query heap");
+    }
+    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+}
+
+unsafe fn resolve_memory_heap(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
+    if pointer.is_null() {
+        return (None, std::ptr::null_mut());
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::Heap {
+        abort_capture("a Direct3D 12 call referenced an untracked heap");
+    }
+    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+}
+
+unsafe fn resolve_command_signature(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
+    if pointer.is_null() {
+        abort_capture("a Direct3D 12 command referenced a null command signature");
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::CommandSignature {
+        abort_capture("a Direct3D 12 command referenced an untracked command signature");
+    }
+    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+}
+
+fn record_command(
+    wrapper: &Wrapper,
+    build: impl FnOnce(&mut State) -> Result<md::Command, String>,
+) {
+    let mut guard = state();
     if guard.finished {
         return;
     }
-    match build(&guard) {
+    match build(&mut guard) {
         Ok(command) => wrapper
             .commands
             .lock()
@@ -834,25 +1152,70 @@ unsafe extern "system" fn device_create_command_queue(
     if raw.is_null() {
         return result;
     }
-    let guard = state();
+    let mut guard = state();
     if guard.finished {
         return result;
     }
+    if desc.is_null() {
+        drop(guard);
+        abort_capture("Direct3D 12 CreateCommandQueue received a null descriptor");
+    }
+    let desc = unsafe { *desc };
+    let model_desc = md::QueueDesc {
+        queue_type: desc.Type.0 as u32,
+        priority: desc.Priority,
+        flags: desc.Flags.0 as u32,
+        node_mask: desc.NodeMask,
+    };
+    let queue_view = unsafe { ManuallyDrop::new(ID3D12CommandQueue::from_raw(raw)) };
+    let timestamp_frequency = unsafe { queue_view.GetTimestampFrequency() }.unwrap_or(0);
+    let wait_fence: ID3D12Fence = {
+        let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(wrapper.inner)) };
+        match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                drop(guard);
+                abort_capture(&format!("CreateFence for queue tracking failed: {error}"));
+            }
+        }
+    };
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::Queue {
+        id: object,
+        queue: model_desc,
+        timestamp_frequency,
+    });
+    unsafe { raw_add_ref(raw) };
+    let owned = unsafe { ID3D12CommandQueue::from_raw(raw) };
+    guard.queues.insert(
+        id,
+        LiveQueue {
+            queue: owned,
+            wait_fence,
+            wait_value: 0,
+        },
+    );
     let table_slots = std::mem::size_of::<ID3D12CommandQueue_Vtbl>() / 8;
     let mut table = (0..table_slots).map(blocker).collect::<Vec<_>>();
     forward_base(&mut table, 7);
+    table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, UpdateTileMappings) / 8] =
+        queue_update_tile_mappings as *const () as usize;
+    table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, CopyTileMappings) / 8] =
+        queue_copy_tile_mappings as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, ExecuteCommandLists) / 8] =
         queue_execute_command_lists as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, Signal) / 8] =
-        blocker(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, Signal) / 8);
+        queue_signal as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, Wait) / 8] =
-        blocker(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, Wait) / 8);
+        queue_wait as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, SetMarker) / 8] =
-        forwarder(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, SetMarker) / 8);
+        queue_set_marker as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, BeginEvent) / 8] =
-        forwarder(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, BeginEvent) / 8);
+        queue_begin_event as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, EndEvent) / 8] =
-        forwarder(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, EndEvent) / 8);
+        queue_end_event as *const () as usize;
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, GetTimestampFrequency) / 8] =
         forwarder(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, GetTimestampFrequency) / 8);
     table[std::mem::offset_of!(ID3D12CommandQueue_Vtbl, GetClockCalibration) / 8] =
@@ -861,7 +1224,7 @@ unsafe extern "system" fn device_create_command_queue(
         forwarder(std::mem::offset_of!(ID3D12CommandQueue_Vtbl, GetDesc) / 8);
     set_common(&mut table);
     drop(guard);
-    let wrapped = unsafe { wrap_object(raw, Kind::Queue, 0, table) };
+    let wrapped = unsafe { wrap_object(raw, Kind::Queue, id, table) };
     unsafe { *output = wrapped };
     result
 }
@@ -905,10 +1268,20 @@ unsafe extern "system" fn device_create_command_list(
     let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
     forward_base(&mut table, 8);
     table[ListId::Close.slot()] = forwarder(ListId::Close.slot());
-    table[ListId::SetMarker.slot()] = forwarder(ListId::SetMarker.slot());
-    table[ListId::BeginEvent.slot()] = forwarder(ListId::BeginEvent.slot());
-    table[ListId::EndEvent.slot()] = forwarder(ListId::EndEvent.slot());
+    table[ListId::SetMarker.slot()] = command_list_set_marker as *const () as usize;
+    table[ListId::BeginEvent.slot()] = command_list_begin_event as *const () as usize;
+    table[ListId::EndEvent.slot()] = command_list_end_event as *const () as usize;
     table[ListId::Reset.slot()] = command_list_reset as *const () as usize;
+    table[ListId::ClearState.slot()] = command_list_clear_state as *const () as usize;
+    table[ListId::CopyTiles.slot()] = command_list_copy_tiles as *const () as usize;
+    table[ListId::ResolveSubresource.slot()] =
+        command_list_resolve_subresource as *const () as usize;
+    table[ListId::SOSetTargets.slot()] = command_list_so_set_targets as *const () as usize;
+    table[ListId::BeginQuery.slot()] = command_list_begin_query as *const () as usize;
+    table[ListId::EndQuery.slot()] = command_list_end_query as *const () as usize;
+    table[ListId::ResolveQueryData.slot()] = command_list_resolve_query_data as *const () as usize;
+    table[ListId::SetPredication.slot()] = command_list_set_predication as *const () as usize;
+    table[ListId::ExecuteIndirect.slot()] = command_list_execute_indirect as *const () as usize;
     table[ListId::DrawInstanced.slot()] = command_list_draw_instanced as *const () as usize;
     table[ListId::DrawIndexedInstanced.slot()] =
         command_list_draw_indexed_instanced as *const () as usize;
@@ -1001,12 +1374,15 @@ macro_rules! list_slots {
 list_slots!(
     Close,
     Reset,
+    ClearState,
     DrawInstanced,
     DrawIndexedInstanced,
     Dispatch,
     CopyBufferRegion,
     CopyTextureRegion,
     CopyResource,
+    CopyTiles,
+    ResolveSubresource,
     IASetPrimitiveTopology,
     RSSetViewports,
     RSSetScissorRects,
@@ -1031,14 +1407,20 @@ list_slots!(
     SetGraphicsRootUnorderedAccessView,
     IASetIndexBuffer,
     IASetVertexBuffers,
+    SOSetTargets,
     OMSetRenderTargets,
     ClearDepthStencilView,
     ClearRenderTargetView,
     ClearUnorderedAccessViewUint,
     ClearUnorderedAccessViewFloat,
+    BeginQuery,
+    EndQuery,
+    ResolveQueryData,
+    SetPredication,
     SetMarker,
     BeginEvent,
     EndEvent,
+    ExecuteIndirect,
 );
 
 unsafe extern "system" fn device_create_descriptor_heap(
@@ -1064,7 +1446,14 @@ unsafe extern "system" fn device_create_descriptor_heap(
     }
     let heap = unsafe { ManuallyDrop::new(ID3D12DescriptorHeap::from_raw(raw)) };
     let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
-    let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+    let gpu_start = if desc
+        .Flags
+        .contains(windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+    {
+        unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr
+    } else {
+        0
+    };
     let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(wrapper.inner)) };
     let increment = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
     let id = guard.next_id;
@@ -1080,9 +1469,9 @@ unsafe extern "system" fn device_create_descriptor_heap(
         id: object,
         heap: model_desc,
     });
-    guard.heaps.insert(
+    guard.descriptor_heaps.insert(
         id,
-        LiveHeap {
+        LiveDescriptorHeap {
             id: object,
             desc: model_desc,
             cpu_start,
@@ -1310,6 +1699,7 @@ unsafe extern "system" fn device_create_committed_resource(
         } else {
             Some(unsafe { &*clear })
         },
+        md::ResourcePlacement::Committed,
     );
     let model_desc = match parsed {
         Ok(desc) => desc,
@@ -1318,6 +1708,18 @@ unsafe extern "system" fn device_create_committed_resource(
             abort_capture(&message);
         }
     };
+    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe fn register_resource(
+    guard: &mut State,
+    raw: *mut c_void,
+    model_desc: md::ResourceDesc,
+    resident: bool,
+) -> (u32, *mut c_void) {
     let id = guard.next_id;
     guard.next_id += 1;
     let object = ObjectId::from_raw(id);
@@ -1327,7 +1729,7 @@ unsafe extern "system" fn device_create_committed_resource(
     } else {
         0
     };
-    let states = vec![initial_state.0 as u32; model_desc.subresource_count() as usize];
+    let states = vec![model_desc.initial_state; model_desc.subresource_count() as usize];
     guard.records.push(md::Record::Resource {
         id: object,
         resource: model_desc.clone(),
@@ -1340,15 +1742,385 @@ unsafe extern "system" fn device_create_committed_resource(
             inner: raw as usize,
             gpu_base,
             states,
+            resident,
         },
     );
+    let wrapped = unsafe { wrap_resource_handle(raw, id) };
+    (id, wrapped)
+}
+
+unsafe fn wrap_resource_handle(raw: *mut c_void, id: u32) -> *mut c_void {
     let slots = std::mem::size_of::<ID3D12Resource_Vtbl>() / 8;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
+    unsafe { wrap_object(raw, Kind::Resource, id, table) }
+}
+
+unsafe extern "system" fn device_create_heap(
+    this: *mut c_void,
+    desc: *const D3D12_HEAP_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe { (vtable.CreateHeap)(wrapper.inner, desc, riid, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let model_desc = resource::heap_desc_from_windows(unsafe { &*desc });
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::Heap {
+        id: object,
+        heap: model_desc,
+    });
+    guard.heaps.insert(id, LiveHeap { desc: model_desc });
+    let slots = std::mem::size_of::<ID3D12Heap_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
     drop(guard);
-    let wrapped = unsafe { wrap_object(raw, Kind::Resource, id, table) };
+    let wrapped = unsafe { wrap_object(raw, Kind::Heap, id, table) };
     unsafe { *output = wrapped };
     result
+}
+
+unsafe extern "system" fn device_create_placed_resource(
+    this: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    initial_state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (heap_id, heap_inner) = unsafe { resolve_memory_heap(heap) };
+    let Some(heap_id) = heap_id else {
+        abort_capture("Direct3D 12 CreatePlacedResource received a null heap");
+    };
+    let heap_desc = {
+        let guard = state();
+        guard
+            .heaps
+            .get(&heap_id.raw())
+            .map(|entry| entry.desc)
+            .ok_or_else(|| "Direct3D 12 CreatePlacedResource referenced an unknown heap".to_owned())
+    };
+    let heap_desc = match heap_desc {
+        Ok(desc) => desc,
+        Err(message) => abort_capture(&message),
+    };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe {
+        (vtable.CreatePlacedResource)(
+            wrapper.inner,
+            heap_inner,
+            offset,
+            desc,
+            initial_state,
+            clear,
+            riid,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = resource::resource_from_heap_placement(
+        unsafe { &*desc },
+        &heap_desc,
+        D3D12_HEAP_FLAGS(0),
+        initial_state,
+        if clear.is_null() {
+            None
+        } else {
+            Some(unsafe { &*clear })
+        },
+        md::ResourcePlacement::Placed {
+            heap: heap_id,
+            offset,
+        },
+    );
+    let model_desc = match parsed {
+        Ok(desc) => desc,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
+    };
+    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_reserved_resource(
+    this: *mut c_void,
+    desc: *const D3D12_RESOURCE_DESC,
+    initial_state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe {
+        (vtable.CreateReservedResource)(wrapper.inner, desc, initial_state, clear, riid, output)
+    };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let heap = md::HeapDesc {
+        size: 0,
+        heap_type: 1,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
+        memory_pool: D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+        alignment: 0,
+        flags: 0,
+    };
+    let parsed = resource::resource_from_heap_placement(
+        unsafe { &*desc },
+        &heap,
+        D3D12_HEAP_FLAGS(0),
+        initial_state,
+        if clear.is_null() {
+            None
+        } else {
+            Some(unsafe { &*clear })
+        },
+        md::ResourcePlacement::Reserved,
+    );
+    let model_desc = match parsed {
+        Ok(desc) => desc,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
+    };
+    let (_, wrapped) = unsafe { register_resource(&mut guard, raw, model_desc, false) };
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_query_heap(
+    this: *mut c_void,
+    desc: *const D3D12_QUERY_HEAP_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe { (vtable.CreateQueryHeap)(wrapper.inner, desc, riid, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let source = unsafe { &*desc };
+    let model_desc = md::QueryHeapDesc {
+        query_type: source.Type.0 as u32,
+        count: source.Count,
+        node_mask: source.NodeMask,
+    };
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::QueryHeap {
+        id: object,
+        heap: model_desc,
+    });
+    unsafe { raw_add_ref(raw) };
+    let owned = unsafe { ID3D12QueryHeap::from_raw(raw) };
+    guard.query_heaps.insert(
+        id,
+        LiveQueryHeap {
+            id: object,
+            desc: model_desc,
+            heap: owned,
+        },
+    );
+    let slots = std::mem::size_of::<ID3D12QueryHeap_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    drop(guard);
+    let wrapped = unsafe { wrap_object(raw, Kind::QueryHeap, id, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_command_signature(
+    this: *mut c_void,
+    desc: *const D3D12_COMMAND_SIGNATURE_DESC,
+    root_signature: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (root_id, root_inner) = unsafe { resolve_root_signature(root_signature) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result =
+        unsafe { (vtable.CreateCommandSignature)(wrapper.inner, desc, root_inner, riid, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = signature::from_windows(
+        unsafe { &*desc },
+        &mut |pointer| {
+            let (id, _) = unsafe { resolve_root_signature(pointer) };
+            Ok(id)
+        },
+        root_signature,
+    );
+    let model = match parsed {
+        Ok(model) => model,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
+    };
+    let _ = root_id;
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.records.push(md::Record::CommandSignature {
+        id: ObjectId::from_raw(id),
+        signature: model,
+    });
+    let slots = std::mem::size_of::<ID3D12CommandSignature_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    drop(guard);
+    let wrapped = unsafe { wrap_object(raw, Kind::CommandSignature, id, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_fence(
+    this: *mut c_void,
+    initial_value: u64,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAGS,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe { (vtable.CreateFence)(wrapper.inner, initial_value, flags, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::Fence {
+        id: object,
+        fence: md::FenceDesc {
+            initial_value,
+            flags: flags.0 as u32,
+        },
+    });
+    unsafe { raw_add_ref(raw) };
+    let owned = unsafe { ID3D12Fence::from_raw(raw) };
+    guard.fences.insert(
+        id,
+        LiveFence {
+            id: object,
+            fence: owned,
+        },
+    );
+    let slots = std::mem::size_of::<ID3D12Fence_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    drop(guard);
+    let wrapped = unsafe { wrap_object(raw, Kind::Fence, id, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe fn unwrap_pageables(count: u32, objects: *const *mut c_void) -> Vec<*mut c_void> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if objects.is_null() {
+        abort_capture("Direct3D 12 residency call received a null object array");
+    }
+    let source = unsafe { std::slice::from_raw_parts(objects, count as usize) };
+    source
+        .iter()
+        .map(|pointer| unwrap_object_pointer(*pointer))
+        .collect()
+}
+
+unsafe extern "system" fn device_make_resident(
+    this: *mut c_void,
+    count: u32,
+    objects: *const *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let pointers = unsafe { unwrap_pageables(count, objects) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    unsafe { (vtable.MakeResident)(wrapper.inner, pointers.len() as u32, pointers.as_ptr()) }
+}
+
+unsafe extern "system" fn device_evict(
+    this: *mut c_void,
+    count: u32,
+    objects: *const *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let pointers = unsafe { unwrap_pageables(count, objects) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    unsafe { (vtable.Evict)(wrapper.inner, pointers.len() as u32, pointers.as_ptr()) }
 }
 
 fn store_descriptor(
@@ -1595,7 +2367,7 @@ fn copy_descriptor_range(
 ) -> Result<(), String> {
     let (heap, index) = state.resolve_cpu_handle(dest_start)?;
     let heap_info = state
-        .heaps
+        .descriptor_heaps
         .get(&heap)
         .ok_or_else(|| "Direct3D 12 descriptor target heap is missing".to_owned())?;
     if index.saturating_add(dest_count) > heap_info.desc.num_descriptors {
@@ -1655,7 +2427,7 @@ unsafe extern "system" fn device_copy_descriptors(
             let start = unsafe { *src_starts.add(range) };
             let (heap, index) = guard.resolve_cpu_handle(start)?;
             let heap_info = guard
-                .heaps
+                .descriptor_heaps
                 .get(&heap)
                 .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
             let size = if src_sizes.is_null() {
@@ -1719,7 +2491,7 @@ unsafe extern "system" fn device_copy_descriptors_simple(
     let result = (|| -> Result<(), String> {
         let (source_heap, source_index) = guard.resolve_cpu_handle(src_start)?;
         let source_info = guard
-            .heaps
+            .descriptor_heaps
             .get(&source_heap)
             .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
         if source_index.saturating_add(count) > source_info.desc.num_descriptors {
@@ -2886,6 +3658,353 @@ unsafe extern "system" fn command_list_clear_unordered_access_view_float(
     };
 }
 
+unsafe extern "system" fn command_list_set_marker(
+    this: *mut c_void,
+    metadata: u32,
+    data: *const c_void,
+    size: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.SetMarker)(wrapper.inner, metadata, data, size) };
+    let bytes = match marker_bytes(data, size) {
+        Ok(bytes) => bytes,
+        Err(message) => abort_capture(&message),
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::Marker(md::Marker {
+            kind: md::MarkerKind::Set,
+            metadata,
+            data: bytes,
+        }))
+    });
+}
+
+unsafe extern "system" fn command_list_begin_event(
+    this: *mut c_void,
+    metadata: u32,
+    data: *const c_void,
+    size: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.BeginEvent)(wrapper.inner, metadata, data, size) };
+    let bytes = match marker_bytes(data, size) {
+        Ok(bytes) => bytes,
+        Err(message) => abort_capture(&message),
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::Marker(md::Marker {
+            kind: md::MarkerKind::Begin,
+            metadata,
+            data: bytes,
+        }))
+    });
+}
+
+unsafe extern "system" fn command_list_end_event(this: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.EndEvent)(wrapper.inner) };
+    record_command(wrapper, |_| {
+        Ok(md::Command::Marker(md::Marker {
+            kind: md::MarkerKind::End,
+            metadata: 0,
+            data: Vec::new(),
+        }))
+    });
+}
+
+fn marker_bytes(data: *const c_void, size: u32) -> Result<Vec<u8>, String> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    if data.is_null() {
+        return Err("Direct3D 12 event marker has a null data pointer".to_owned());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec())
+}
+
+unsafe extern "system" fn command_list_clear_state(this: *mut c_void, pipeline: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (pipeline_id, pipeline_inner) = unsafe { resolve_pipeline(pipeline) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.ClearState)(wrapper.inner, pipeline_inner) };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ClearState {
+            pipeline: pipeline_id,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_resolve_subresource(
+    this: *mut c_void,
+    destination: *mut c_void,
+    destination_subresource: u32,
+    source: *mut c_void,
+    source_subresource: u32,
+    format: DXGI_FORMAT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (destination_id, destination_inner) = unsafe { resolve_resource(destination) };
+    let (source_id, source_inner) = unsafe { resolve_resource(source) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe {
+        (vtable.ResolveSubresource)(
+            wrapper.inner,
+            destination_inner,
+            destination_subresource,
+            source_inner,
+            source_subresource,
+            format,
+        )
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ResolveSubresource {
+            destination: destination_id,
+            destination_subresource,
+            source: source_id,
+            source_subresource,
+            format: format.0 as u32,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_so_set_targets(
+    this: *mut c_void,
+    start_slot: u32,
+    count: u32,
+    views: *const D3D12_STREAM_OUTPUT_BUFFER_VIEW,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.SOSetTargets)(wrapper.inner, start_slot, count, views) };
+    let source = if count == 0 {
+        &[][..]
+    } else {
+        if views.is_null() {
+            abort_capture("Direct3D 12 SOSetTargets received a null view array");
+        }
+        unsafe { std::slice::from_raw_parts(views, count as usize) }
+    };
+    record_command(wrapper, |guard| {
+        let mut targets = Vec::with_capacity(source.len());
+        for view in source {
+            let (buffer, offset) = guard.resolve_gpu_address(view.BufferLocation)?;
+            let (filled_size_buffer, filled_size_offset) =
+                guard.resolve_gpu_address(view.BufferFilledSizeLocation)?;
+            targets.push(md::StreamOutputTarget {
+                buffer,
+                offset,
+                size: view.SizeInBytes,
+                filled_size_buffer,
+                filled_size_offset,
+            });
+        }
+        Ok(md::Command::SOSetTargets {
+            start_slot,
+            targets,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_begin_query(
+    this: *mut c_void,
+    heap: *mut c_void,
+    query_type: D3D12_QUERY_TYPE,
+    index: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (heap_id, heap_inner) = unsafe { resolve_query_heap(heap) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.BeginQuery)(wrapper.inner, heap_inner, query_type, index) };
+    record_command(wrapper, |guard| {
+        guard.query_types.insert(heap_id.raw(), query_type.0 as u32);
+        Ok(md::Command::BeginQuery {
+            heap: heap_id,
+            query_type: query_type.0 as u32,
+            index,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_end_query(
+    this: *mut c_void,
+    heap: *mut c_void,
+    query_type: D3D12_QUERY_TYPE,
+    index: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (heap_id, heap_inner) = unsafe { resolve_query_heap(heap) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.EndQuery)(wrapper.inner, heap_inner, query_type, index) };
+    record_command(wrapper, |guard| {
+        guard.query_types.insert(heap_id.raw(), query_type.0 as u32);
+        Ok(md::Command::EndQuery {
+            heap: heap_id,
+            query_type: query_type.0 as u32,
+            index,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_resolve_query_data(
+    this: *mut c_void,
+    heap: *mut c_void,
+    query_type: D3D12_QUERY_TYPE,
+    start_index: u32,
+    query_count: u32,
+    destination: *mut c_void,
+    destination_offset: u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (heap_id, heap_inner) = unsafe { resolve_query_heap(heap) };
+    let (destination_id, destination_inner) = unsafe { resolve_resource(destination) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe {
+        (vtable.ResolveQueryData)(
+            wrapper.inner,
+            heap_inner,
+            query_type,
+            start_index,
+            query_count,
+            destination_inner,
+            destination_offset,
+        )
+    };
+    record_command(wrapper, |guard| {
+        guard.query_types.insert(heap_id.raw(), query_type.0 as u32);
+        Ok(md::Command::ResolveQueryData {
+            heap: heap_id,
+            query_type: query_type.0 as u32,
+            start_index,
+            query_count,
+            destination: destination_id,
+            destination_offset,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_set_predication(
+    this: *mut c_void,
+    buffer: *mut c_void,
+    offset: u64,
+    operation: D3D12_PREDICATION_OP,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (buffer_id, buffer_inner) = if buffer.is_null() {
+        (None, std::ptr::null_mut())
+    } else {
+        let (id, inner) = unsafe { resolve_resource(buffer) };
+        (Some(id), inner)
+    };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe { (vtable.SetPredication)(wrapper.inner, buffer_inner, offset, operation) };
+    record_command(wrapper, |_| {
+        Ok(md::Command::SetPredication {
+            buffer: buffer_id,
+            offset,
+            operation: operation.0 as u32,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_execute_indirect(
+    this: *mut c_void,
+    command_signature: *mut c_void,
+    max_command_count: u32,
+    argument_buffer: *mut c_void,
+    argument_buffer_offset: u64,
+    count_buffer: *mut c_void,
+    count_buffer_offset: u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (signature_id, signature_inner) = unsafe { resolve_command_signature(command_signature) };
+    let (argument_id, argument_inner) = unsafe { resolve_resource(argument_buffer) };
+    let (count_id, count_inner) = if count_buffer.is_null() {
+        (None, std::ptr::null_mut())
+    } else {
+        let (id, inner) = unsafe { resolve_resource(count_buffer) };
+        (Some(id), inner)
+    };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe {
+        (vtable.ExecuteIndirect)(
+            wrapper.inner,
+            signature_inner,
+            max_command_count,
+            argument_inner,
+            argument_buffer_offset,
+            count_inner,
+            count_buffer_offset,
+        )
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ExecuteIndirect {
+            command_signature: signature_id,
+            max_command_count,
+            argument_buffer: argument_id,
+            argument_buffer_offset,
+            count_buffer: count_id,
+            count_buffer_offset,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_copy_tiles(
+    this: *mut c_void,
+    resource: *mut c_void,
+    start: *const D3D12_TILED_RESOURCE_COORDINATE,
+    region_size: *const D3D12_TILE_REGION_SIZE,
+    buffer: *mut c_void,
+    buffer_offset: u64,
+    flags: D3D12_TILE_COPY_FLAGS,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (resource_id, resource_inner) = unsafe { resolve_resource(resource) };
+    let (buffer_id, buffer_inner) = unsafe { resolve_resource(buffer) };
+    let vtable = unsafe { list_vtable(wrapper.inner) };
+    unsafe {
+        (vtable.CopyTiles)(
+            wrapper.inner,
+            resource_inner,
+            start,
+            region_size,
+            buffer_inner,
+            buffer_offset,
+            flags,
+        )
+    };
+    if start.is_null() || region_size.is_null() {
+        abort_capture("Direct3D 12 CopyTiles received a null region");
+    }
+    let start = unsafe { &*start };
+    let region = unsafe { &*region_size };
+    let coordinate = md::TileCoordinate {
+        x: start.X,
+        y: start.Y,
+        z: start.Z,
+        subresource: start.Subresource,
+    };
+    let size = md::TileRegionSize {
+        num_tiles: region.NumTiles,
+        use_box: region.UseBox.as_bool(),
+        width: region.Width,
+        height: region.Height,
+        depth: region.Depth,
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::CopyTiles {
+            resource: resource_id,
+            start: coordinate,
+            region_size: size,
+            buffer: buffer_id,
+            buffer_offset,
+            flags: flags.0 as u32,
+        })
+    });
+}
+
 unsafe extern "system" fn queue_execute_command_lists(
     this: *mut c_void,
     count: u32,
@@ -2919,46 +4038,393 @@ unsafe extern "system" fn queue_execute_command_lists(
             .clone();
         commands.extend(recorded);
     }
+    let queue_id = ObjectId::from_raw(wrapper.object_id);
+    let submission = md::Submission::Execute {
+        queue: queue_id,
+        commands: commands.clone(),
+    };
     let mut guard = state();
     if guard.finished {
         drop(guard);
         unsafe { execute_queue(wrapper.inner, &real_lists) };
         return;
     }
-    guard.frames += 1;
-    let frame = guard.frames;
-    let first = guard.settings.first;
-    let last = guard.settings.last;
-    if frame < first {
-        apply_states(&mut guard, &commands);
+    if guard.mode == FrameMode::Legacy {
+        guard.frames += 1;
+        let frame = guard.frames;
+        if frame < guard.settings.first {
+            apply_states(&mut guard, &commands);
+            drop(guard);
+            unsafe { execute_queue(wrapper.inner, &real_lists) };
+            return;
+        }
+        if frame > guard.settings.last {
+            drop(guard);
+            unsafe { execute_queue(wrapper.inner, &real_lists) };
+            return;
+        }
+        if let Err(message) = begin_frame(&mut guard, frame) {
+            drop(guard);
+            abort_capture(&message);
+        }
+        if let Some(active) = guard.active.as_mut() {
+            apply_barrier_states(&mut active.states, &commands);
+        }
+        guard
+            .records
+            .push(md::Record::Submission { frame, submission });
         drop(guard);
         unsafe { execute_queue(wrapper.inner, &real_lists) };
-        return;
-    }
-    if frame > last {
+        let mut guard = state();
+        let pending = match finish_frame(&mut guard, None) {
+            Ok(pending) => pending,
+            Err(message) => {
+                drop(guard);
+                abort_capture(&message);
+            }
+        };
         drop(guard);
-        unsafe { execute_queue(wrapper.inner, &real_lists) };
+        publish_capture(pending);
         return;
     }
-    if let Err(message) = capture_frame(&mut guard, wrapper.inner, frame, &real_lists, &commands) {
+    if let Err(message) = prepare_queue_operation(&mut guard) {
         drop(guard);
         abort_capture(&message);
     }
-    if frame == last {
-        guard.finished = true;
-        let path = guard.settings.path.clone();
-        let records = std::mem::take(&mut guard.records);
-        guard.resources.clear();
-        guard.heaps.clear();
-        guard.descriptors.clear();
-        guard.internal = None;
-        drop(guard);
-        if let Err(error) = crate::file::write(&path, &records) {
-            failure_message(&format!(
-                "Direct3D 12 capture could not be written: {error}"
-            ));
+    record_present_submission(&mut guard, submission);
+    drop(guard);
+    unsafe { execute_queue(wrapper.inner, &real_lists) };
+}
+
+unsafe extern "system" fn queue_signal(
+    this: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
+    {
+        let mut guard = state();
+        if guard.finished {
+            drop(guard);
+            let vtable = unsafe { queue_vtable(wrapper.inner) };
+            return unsafe { (vtable.Signal)(wrapper.inner, fence_inner, value) };
+        }
+        if let Err(message) = prepare_queue_operation(&mut guard) {
+            drop(guard);
+            abort_capture(&message);
         }
     }
+    let vtable = unsafe { queue_vtable(wrapper.inner) };
+    let result = unsafe { (vtable.Signal)(wrapper.inner, fence_inner, value) };
+    if result.0 >= 0 {
+        let mut guard = state();
+        record_present_submission(
+            &mut guard,
+            md::Submission::Signal {
+                queue: ObjectId::from_raw(wrapper.object_id),
+                fence: fence_id,
+                value,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
+    {
+        let mut guard = state();
+        if guard.finished {
+            drop(guard);
+            let vtable = unsafe { queue_vtable(wrapper.inner) };
+            return unsafe { (vtable.Wait)(wrapper.inner, fence_inner, value) };
+        }
+        if let Err(message) = prepare_queue_operation(&mut guard) {
+            drop(guard);
+            abort_capture(&message);
+        }
+    }
+    let vtable = unsafe { queue_vtable(wrapper.inner) };
+    let result = unsafe { (vtable.Wait)(wrapper.inner, fence_inner, value) };
+    if result.0 >= 0 {
+        let mut guard = state();
+        record_present_submission(
+            &mut guard,
+            md::Submission::Wait {
+                queue: ObjectId::from_raw(wrapper.object_id),
+                fence: fence_id,
+                value,
+            },
+        );
+    }
+    result
+}
+
+unsafe fn queue_marker(
+    this: *mut c_void,
+    kind: md::MarkerKind,
+    metadata: u32,
+    data: *const c_void,
+    size: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { queue_vtable(wrapper.inner) };
+    match kind {
+        md::MarkerKind::Set => unsafe { (vtable.SetMarker)(wrapper.inner, metadata, data, size) },
+        md::MarkerKind::Begin => unsafe {
+            (vtable.BeginEvent)(wrapper.inner, metadata, data, size)
+        },
+        md::MarkerKind::End => unsafe { (vtable.EndEvent)(wrapper.inner) },
+    }
+    let bytes = match marker_bytes(data, size) {
+        Ok(bytes) => bytes,
+        Err(message) => abort_capture(&message),
+    };
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if let Err(message) = prepare_queue_operation(&mut guard) {
+        drop(guard);
+        abort_capture(&message);
+    }
+    record_present_submission(
+        &mut guard,
+        md::Submission::Marker {
+            queue: ObjectId::from_raw(wrapper.object_id),
+            marker: md::Marker {
+                kind,
+                metadata,
+                data: bytes,
+            },
+        },
+    );
+}
+
+unsafe extern "system" fn queue_set_marker(
+    this: *mut c_void,
+    metadata: u32,
+    data: *const c_void,
+    size: u32,
+) {
+    unsafe { queue_marker(this, md::MarkerKind::Set, metadata, data, size) };
+}
+
+unsafe extern "system" fn queue_begin_event(
+    this: *mut c_void,
+    metadata: u32,
+    data: *const c_void,
+    size: u32,
+) {
+    unsafe { queue_marker(this, md::MarkerKind::Begin, metadata, data, size) };
+}
+
+unsafe extern "system" fn queue_end_event(this: *mut c_void) {
+    unsafe { queue_marker(this, md::MarkerKind::End, 0, std::ptr::null(), 0) };
+}
+
+fn tile_region_from_windows(region: &D3D12_TILE_REGION_SIZE) -> md::TileRegionSize {
+    md::TileRegionSize {
+        num_tiles: region.NumTiles,
+        use_box: region.UseBox.as_bool(),
+        width: region.Width,
+        height: region.Height,
+        depth: region.Depth,
+    }
+}
+
+fn tile_coordinate_from_windows(
+    coordinate: &D3D12_TILED_RESOURCE_COORDINATE,
+) -> md::TileCoordinate {
+    md::TileCoordinate {
+        x: coordinate.X,
+        y: coordinate.Y,
+        z: coordinate.Z,
+        subresource: coordinate.Subresource,
+    }
+}
+
+fn record_queue_tile_operation(
+    guard: &mut State,
+    queue: ObjectId,
+    operation: md::TileMappingOperation,
+) {
+    if guard.finished {
+        return;
+    }
+    if guard.mode == FrameMode::Present {
+        let frame = guard.frames + 1;
+        if frame < guard.settings.first {
+            guard.records.push(md::Record::TileMapping {
+                frame: guard.frames,
+                operation,
+            });
+            return;
+        }
+        if frame > guard.settings.last {
+            return;
+        }
+        let submission = match operation {
+            md::TileMappingOperation::Update(update) => {
+                md::Submission::UpdateTileMappings { queue, update }
+            }
+            md::TileMappingOperation::Copy(copy) => {
+                md::Submission::CopyTileMappings { queue, copy }
+            }
+        };
+        guard
+            .records
+            .push(md::Record::Submission { frame, submission });
+    } else if guard.frames < guard.settings.last {
+        guard.records.push(md::Record::TileMapping {
+            frame: guard.frames,
+            operation,
+        });
+    }
+}
+
+unsafe extern "system" fn queue_update_tile_mappings(
+    this: *mut c_void,
+    resource: *mut c_void,
+    num_resource_regions: u32,
+    resource_region_starts: *const D3D12_TILED_RESOURCE_COORDINATE,
+    resource_region_sizes: *const D3D12_TILE_REGION_SIZE,
+    heap: *mut c_void,
+    num_ranges: u32,
+    range_flags: *const D3D12_TILE_RANGE_FLAGS,
+    heap_range_start_offsets: *const u32,
+    range_tile_counts: *const u32,
+    flags: D3D12_TILE_MAPPING_FLAGS,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (resource_id, resource_inner) = unsafe { resolve_resource(resource) };
+    let (heap_id, heap_inner) = unsafe { resolve_memory_heap(heap) };
+    {
+        let mut guard = state();
+        if !guard.finished
+            && let Err(message) = prepare_queue_operation(&mut guard)
+        {
+            drop(guard);
+            abort_capture(&message);
+        }
+    }
+    let vtable = unsafe { queue_vtable(wrapper.inner) };
+    unsafe {
+        (vtable.UpdateTileMappings)(
+            wrapper.inner,
+            resource_inner,
+            num_resource_regions,
+            resource_region_starts,
+            resource_region_sizes,
+            heap_inner,
+            num_ranges,
+            range_flags,
+            heap_range_start_offsets,
+            range_tile_counts,
+            flags,
+        )
+    };
+    let mut regions = Vec::new();
+    if num_resource_regions != 0 {
+        if resource_region_starts.is_null() || resource_region_sizes.is_null() {
+            abort_capture("Direct3D 12 UpdateTileMappings received null resource regions");
+        }
+        for index in 0..num_resource_regions as usize {
+            let start = unsafe { &*resource_region_starts.add(index) };
+            let size = unsafe { &*resource_region_sizes.add(index) };
+            regions.push(md::TileRegion {
+                start: tile_coordinate_from_windows(start),
+                size: tile_region_from_windows(size),
+            });
+        }
+    }
+    let mut ranges = Vec::new();
+    if num_ranges != 0 {
+        if heap_range_start_offsets.is_null() || range_tile_counts.is_null() {
+            abort_capture("Direct3D 12 UpdateTileMappings received null tile ranges");
+        }
+        for index in 0..num_ranges as usize {
+            let flags = if range_flags.is_null() {
+                0
+            } else {
+                unsafe { (*range_flags.add(index)).0 as u32 }
+            };
+            let heap_start_offset = unsafe { *heap_range_start_offsets.add(index) };
+            let tile_count = unsafe { *range_tile_counts.add(index) };
+            ranges.push(md::TileRange {
+                flags,
+                heap_start_offset,
+                tile_count,
+            });
+        }
+    }
+    let update = md::TileMappingUpdate {
+        resource: resource_id,
+        regions,
+        heap: heap_id,
+        ranges,
+        flags: flags.0 as u32,
+    };
+    let mut guard = state();
+    record_queue_tile_operation(
+        &mut guard,
+        ObjectId::from_raw(wrapper.object_id),
+        md::TileMappingOperation::Update(update),
+    );
+}
+
+unsafe extern "system" fn queue_copy_tile_mappings(
+    this: *mut c_void,
+    destination: *mut c_void,
+    destination_coordinate: *const D3D12_TILED_RESOURCE_COORDINATE,
+    source: *mut c_void,
+    source_coordinate: *const D3D12_TILED_RESOURCE_COORDINATE,
+    region_size: *const D3D12_TILE_REGION_SIZE,
+    flags: D3D12_TILE_MAPPING_FLAGS,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (destination_id, destination_inner) = unsafe { resolve_resource(destination) };
+    let (source_id, source_inner) = unsafe { resolve_resource(source) };
+    {
+        let mut guard = state();
+        if !guard.finished
+            && let Err(message) = prepare_queue_operation(&mut guard)
+        {
+            drop(guard);
+            abort_capture(&message);
+        }
+    }
+    let vtable = unsafe { queue_vtable(wrapper.inner) };
+    unsafe {
+        (vtable.CopyTileMappings)(
+            wrapper.inner,
+            destination_inner,
+            destination_coordinate,
+            source_inner,
+            source_coordinate,
+            region_size,
+            flags,
+        )
+    };
+    if destination_coordinate.is_null() || source_coordinate.is_null() || region_size.is_null() {
+        abort_capture("Direct3D 12 CopyTileMappings received a null region");
+    }
+    let copy = md::TileMappingCopy {
+        destination: destination_id,
+        destination_coordinate: tile_coordinate_from_windows(unsafe { &*destination_coordinate }),
+        source: source_id,
+        source_coordinate: tile_coordinate_from_windows(unsafe { &*source_coordinate }),
+        region_size: tile_region_from_windows(unsafe { &*region_size }),
+        flags: flags.0 as u32,
+    };
+    let mut guard = state();
+    record_queue_tile_operation(
+        &mut guard,
+        ObjectId::from_raw(wrapper.object_id),
+        md::TileMappingOperation::Copy(copy),
+    );
 }
 
 fn apply_barrier_states(states: &mut BTreeMap<u32, Vec<u32>>, commands: &[md::Command]) {
@@ -3004,7 +4470,7 @@ unsafe fn execute_queue(queue: *mut c_void, lists: &[*mut c_void]) {
     unsafe { (vtable.ExecuteCommandLists)(queue, lists.len() as u32, lists.as_ptr()) };
 }
 
-unsafe fn queue_signal(queue: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+unsafe fn queue_signal_raw(queue: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     let vtable = unsafe { queue_vtable(queue) };
     unsafe { (vtable.Signal)(queue, fence, value) }
 }
@@ -3017,14 +4483,14 @@ unsafe fn fence_wait_event(fence: *mut c_void, value: u64, event: HANDLE) -> HRE
 #[derive(Clone)]
 struct LiveSnapshot {
     id: u32,
-    inner: *mut c_void,
+    inner: usize,
     desc: md::ResourceDesc,
     states: Vec<u32>,
 }
 
 struct ReadRequest {
     id: u32,
-    inner: *mut c_void,
+    inner: usize,
     desc: md::ResourceDesc,
     states: Vec<u32>,
 }
@@ -3040,57 +4506,133 @@ impl ReadRequest {
     }
 }
 
-fn capture_frame(
-    guard: &mut State,
-    queue: *mut c_void,
-    frame: u32,
-    real_lists: &[*mut c_void],
-    commands: &[md::Command],
-) -> Result<(), String> {
+fn frame_is_active(guard: &State, frame: u32) -> bool {
+    frame >= guard.settings.first && frame <= guard.settings.last
+}
+
+fn prepare_queue_operation(guard: &mut State) -> Result<(), String> {
+    if guard.finished || guard.mode != FrameMode::Present {
+        return Ok(());
+    }
+    let frame = guard.frames + 1;
+    if frame_is_active(guard, frame) && guard.active.is_none() {
+        begin_frame(guard, frame)?;
+    }
+    Ok(())
+}
+
+fn record_present_submission(guard: &mut State, submission: md::Submission) {
+    if guard.finished || guard.mode != FrameMode::Present {
+        return;
+    }
+    let frame = guard.frames + 1;
+    if frame < guard.settings.first {
+        if let md::Submission::Execute { commands, .. } = &submission {
+            apply_states(guard, commands);
+        }
+        return;
+    }
+    if frame > guard.settings.last {
+        return;
+    }
+    if let md::Submission::Execute { commands, .. } = &submission
+        && let Some(active) = guard.active.as_mut()
+    {
+        apply_barrier_states(&mut active.states, commands);
+    }
+    guard
+        .records
+        .push(md::Record::Submission { frame, submission });
+}
+
+fn publish_capture(pending: Option<PendingWrite>) {
+    if let Some(pending) = pending
+        && let Err(error) = crate::file::write(&pending.path, &pending.records)
+    {
+        failure_message(&format!(
+            "Direct3D 12 capture could not be written: {error}"
+        ));
+    }
+}
+
+fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     ensure_internal(guard)?;
+    wait_all_queues_idle(guard)?;
     let device_raw = guard.device_inner as *mut c_void;
     let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
-    wait_idle(queue, guard)?;
     let live: Vec<LiveSnapshot> = guard
         .resources
         .values()
         .map(|resource| LiveSnapshot {
             id: resource.id.raw(),
-            inner: resource.inner as *mut c_void,
+            inner: resource.inner,
             desc: resource.desc.clone(),
             states: resource.states.clone(),
         })
         .collect();
     let start_requests: Vec<ReadRequest> = live.iter().map(ReadRequest::new).collect();
-    let start = read_live(&device, queue, guard, &start_requests)?;
-    let mut final_states: BTreeMap<u32, Vec<u32>> = live
+    let start = read_live(&device, guard, &start_requests)?;
+    let states: BTreeMap<u32, Vec<u32>> = live
         .iter()
         .map(|resource| (resource.id, resource.states.clone()))
         .collect();
-    apply_barrier_states(&mut final_states, commands);
+    guard.records.push(md::Record::FrameBegin(frame));
+    let fence_values: Vec<(ObjectId, u64)> = guard
+        .fences
+        .values()
+        .map(|fence| (fence.id, unsafe { fence.fence.GetCompletedValue() }))
+        .collect();
+    for (fence, value) in fence_values {
+        guard.records.push(md::Record::FenceValue {
+            frame,
+            fence,
+            value,
+        });
+    }
+    for resource in &live {
+        guard.records.push(md::Record::ResourceState {
+            frame,
+            resource: ObjectId::from_raw(resource.id),
+            states: resource.states.clone(),
+        });
+    }
+    guard.active = Some(ActiveFrame {
+        frame,
+        live,
+        start,
+        states,
+    });
+    Ok(())
+}
+
+fn finish_frame(
+    guard: &mut State,
+    present: Option<md::Present>,
+) -> Result<Option<PendingWrite>, String> {
+    let Some(active) = guard.active.take() else {
+        return Ok(None);
+    };
+    let ActiveFrame {
+        frame,
+        live,
+        mut start,
+        states,
+    } = active;
+    wait_all_queues_idle(guard)?;
+    let device_raw = guard.device_inner as *mut c_void;
+    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
     let mut end_live = live.clone();
     for resource in &mut end_live {
-        if let Some(states) = final_states.get(&resource.id) {
-            resource.states = states.clone();
+        if let Some(current) = states.get(&resource.id) {
+            resource.states = current.clone();
         }
     }
-    unsafe { execute_queue(queue, real_lists) };
-    wait_idle(queue, guard)?;
     let end_requests: Vec<ReadRequest> = end_live.iter().map(ReadRequest::new).collect();
-    let end = read_live(&device, queue, guard, &end_requests)?;
-    for (id, states) in &final_states {
-        if let Some(resource) = guard.resources.get_mut(id) {
-            resource.states = states.clone();
-        }
+    let mut end = read_live(&device, guard, &end_requests)?;
+    let query_results = capture_query_results(guard)?;
+    if let Some(present) = present {
+        guard.records.push(md::Record::Present { frame, present });
     }
-    guard.records.push(md::Record::FrameBegin(frame));
-    guard.records.push(md::Record::Submission {
-        frame,
-        submission: md::Submission {
-            queue: 0,
-            commands: commands.to_vec(),
-        },
-    });
     guard.records.push(md::Record::FrameEnd(frame));
     for ((heap, index), descriptor) in &guard.descriptors {
         guard.records.push(md::Record::Descriptor {
@@ -3100,8 +4642,6 @@ fn capture_frame(
             descriptor: descriptor.clone(),
         });
     }
-    let mut start = start;
-    let mut end = end;
     for resource in &live {
         let id = ObjectId::from_raw(resource.id);
         if let Some(data) = start.remove(&resource.id) {
@@ -3121,7 +4661,43 @@ fn capture_frame(
             });
         }
     }
-    Ok(())
+    for result in query_results {
+        guard
+            .records
+            .push(md::Record::QueryResult { frame, result });
+    }
+    for (id, current) in &states {
+        if let Some(resource) = guard.resources.get_mut(id) {
+            resource.states = current.clone();
+        }
+    }
+    if frame != guard.settings.last {
+        return Ok(None);
+    }
+    guard.finished = true;
+    let path = guard.settings.path.clone();
+    let records = std::mem::take(&mut guard.records);
+    guard.resources.clear();
+    guard.descriptor_heaps.clear();
+    guard.descriptors.clear();
+    guard.queues.clear();
+    guard.fences.clear();
+    guard.query_heaps.clear();
+    guard.query_types.clear();
+    guard.heaps.clear();
+    guard.dxgi.swapchains.clear();
+    guard.internal = None;
+    Ok(Some(PendingWrite { path, records }))
+}
+
+fn query_counters(query_type: u32) -> u32 {
+    match query_type {
+        3 => 11,
+        10 => 14,
+        4..=7 => 2,
+        8 => 4,
+        _ => 1,
+    }
 }
 
 fn ensure_internal(guard: &mut State) -> Result<(), String> {
@@ -3130,6 +4706,15 @@ fn ensure_internal(guard: &mut State) -> Result<(), String> {
     }
     let device_raw = guard.device_inner as *mut c_void;
     let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: 0,
+            Flags: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .map_err(|error| format!("CreateCommandQueue for capture failed: {error}"))?;
     let allocator: ID3D12CommandAllocator = unsafe {
         device.CreateCommandAllocator(
             windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -3152,6 +4737,7 @@ fn ensure_internal(guard: &mut State) -> Result<(), String> {
     guard.internal = Some(Internal {
         allocator,
         list,
+        queue,
         fence,
         event: Event::new()?,
         value: 0,
@@ -3159,24 +4745,17 @@ fn ensure_internal(guard: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-fn wait_idle(queue: *mut c_void, guard: &mut State) -> Result<(), String> {
-    let internal = guard
-        .internal
-        .as_mut()
-        .ok_or_else(|| "internal capture state is missing".to_owned())?;
+fn wait_internal_idle(internal: &mut Internal) -> Result<(), String> {
     internal.value += 1;
     let value = internal.value;
-    let signal = unsafe { queue_signal(queue, Interface::as_raw(&internal.fence), value) };
+    let queue_raw = Interface::as_raw(&internal.queue);
+    let fence_raw = Interface::as_raw(&internal.fence);
+    let signal = unsafe { queue_signal_raw(queue_raw, fence_raw, value) };
     if signal.0 < 0 {
         return Err(format!("internal queue Signal failed: 0x{:08x}", signal.0));
     }
-    let waiting = unsafe {
-        fence_wait_event(
-            Interface::as_raw(&internal.fence),
-            value,
-            HANDLE(internal.event.0 as *mut c_void),
-        )
-    };
+    let waiting =
+        unsafe { fence_wait_event(fence_raw, value, HANDLE(internal.event.0 as *mut c_void)) };
     if waiting.0 < 0 {
         return Err(format!(
             "internal fence wait setup failed: 0x{:08x}",
@@ -3189,6 +4768,124 @@ fn wait_idle(queue: *mut c_void, guard: &mut State) -> Result<(), String> {
         return Err("internal Direct3D 12 fence wait failed".to_owned());
     }
     Ok(())
+}
+
+fn wait_all_queues_idle(guard: &mut State) -> Result<(), String> {
+    if guard.internal.is_none() {
+        ensure_internal(guard)?;
+    }
+    let event = {
+        let internal = guard
+            .internal
+            .as_ref()
+            .ok_or_else(|| "internal capture state is missing".to_owned())?;
+        HANDLE(internal.event.0 as *mut c_void)
+    };
+    for queue in guard.queues.values_mut() {
+        queue.wait_value += 1;
+        let value = queue.wait_value;
+        unsafe { queue.queue.Signal(&queue.wait_fence, value) }
+            .map_err(|error| format!("queue tracking Signal failed: {error}"))?;
+        unsafe { queue.wait_fence.SetEventOnCompletion(value, event) }
+            .map_err(|error| format!("queue tracking fence wait setup failed: {error}"))?;
+        if unsafe { WaitForSingleObject(event, u32::MAX) } != WAIT_OBJECT_0 {
+            return Err("Direct3D 12 queue tracking fence wait failed".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn capture_query_results(guard: &mut State) -> Result<Vec<md::QueryResult>, String> {
+    let device_raw = guard.device_inner as *mut c_void;
+    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
+    struct Job {
+        heap_id: ObjectId,
+        query_type: u32,
+        counters: u32,
+        count: u32,
+        heap: ID3D12QueryHeap,
+        readback: ID3D12Resource,
+    }
+    let mut jobs = Vec::new();
+    for live in guard.query_heaps.values() {
+        let Some(&query_type) = guard.query_types.get(&live.id.raw()) else {
+            continue;
+        };
+        let counters = query_counters(query_type);
+        if live.desc.count == 0 || counters == 0 {
+            continue;
+        }
+        let total = u64::from(live.desc.count) * u64::from(counters) * 8;
+        let readback = create_buffer(
+            &device,
+            md::HeapType::Readback,
+            total,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        unsafe { raw_add_ref(Interface::as_raw(&live.heap)) };
+        let heap = unsafe { ID3D12QueryHeap::from_raw(Interface::as_raw(&live.heap)) };
+        jobs.push(Job {
+            heap_id: live.id,
+            query_type,
+            counters,
+            count: live.desc.count,
+            heap,
+            readback,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    {
+        let internal = guard
+            .internal
+            .as_mut()
+            .ok_or_else(|| "internal capture state is missing".to_owned())?;
+        unsafe { internal.allocator.Reset() }
+            .map_err(|error| format!("Reset allocator failed: {error}"))?;
+        unsafe {
+            internal
+                .list
+                .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
+        }
+        .map_err(|error| format!("Reset list failed: {error}"))?;
+        for job in &jobs {
+            unsafe {
+                internal.list.ResolveQueryData(
+                    &job.heap,
+                    D3D12_QUERY_TYPE(job.query_type as i32),
+                    0,
+                    job.count,
+                    &job.readback,
+                    0,
+                )
+            };
+        }
+        unsafe { internal.list.Close() }
+            .map_err(|error| format!("Close internal list failed: {error}"))?;
+        let list_raw = Interface::as_raw(&internal.list);
+        let queue_raw = Interface::as_raw(&internal.queue);
+        unsafe { execute_queue(queue_raw, &[list_raw]) };
+        wait_internal_idle(internal)?;
+    }
+    let mut results = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let size = u64::from(job.count) * u64::from(job.counters) * 8;
+        let bytes = unsafe { map_read(Interface::as_raw(&job.readback), size)? };
+        let values = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect();
+        results.push(md::QueryResult {
+            heap: job.heap_id,
+            query_type: job.query_type,
+            counters: job.counters,
+            values,
+        });
+    }
+    Ok(results)
 }
 
 fn transition_barrier(
@@ -3280,7 +4977,6 @@ fn subresource_location(resource: *mut c_void, subresource: u32) -> D3D12_TEXTUR
 
 fn read_live(
     device: &ID3D12Device,
-    queue: *mut c_void,
     guard: &mut State,
     requests: &[ReadRequest],
 ) -> Result<BTreeMap<u32, Vec<u8>>, String> {
@@ -3304,7 +5000,9 @@ fn read_live(
         if request.desc.is_buffer() {
             let size = request.desc.buffer_size().unwrap_or(0);
             if request.desc.heap != md::HeapType::Default {
-                results.insert(request.id, unsafe { map_read(request.inner, size)? });
+                results.insert(request.id, unsafe {
+                    map_read(request.inner as *mut c_void, size)?
+                });
                 continue;
             }
             if size == 0 {
@@ -3372,9 +5070,10 @@ fn read_live(
                     .first()
                     .copied()
                     .unwrap_or(request.desc.initial_state);
+                let request_raw = request.inner as *mut c_void;
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                     let barrier = transition_barrier(
-                        request.inner,
+                        request_raw,
                         0,
                         state,
                         D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
@@ -3382,11 +5081,11 @@ fn read_live(
                     unsafe { list_barrier(list_raw, &barrier) };
                 }
                 unsafe {
-                    list_copy_buffer(list_raw, readback_raw, 0, request.inner, 0, *size);
+                    list_copy_buffer(list_raw, readback_raw, 0, request_raw, 0, *size);
                 }
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                     let barrier = transition_barrier(
-                        request.inner,
+                        request_raw,
                         0,
                         D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
                         state,
@@ -3402,6 +5101,7 @@ fn read_live(
                 };
                 pending_cursor += 1;
                 let readback_raw = Interface::as_raw(readback);
+                let request_raw = request.inner as *mut c_void;
                 for (index, layout) in layouts.iter().enumerate() {
                     let state = request
                         .states
@@ -3410,7 +5110,7 @@ fn read_live(
                         .unwrap_or(request.desc.initial_state);
                     if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                         let barrier = transition_barrier(
-                            request.inner,
+                            request_raw,
                             index as u32,
                             state,
                             D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
@@ -3419,11 +5119,11 @@ fn read_live(
                     }
                     let destination =
                         placed_location(readback_raw, layout.offset, layout.footprint.Footprint);
-                    let source = subresource_location(request.inner, index as u32);
+                    let source = subresource_location(request_raw, index as u32);
                     unsafe { list_copy_texture(list_raw, &destination, &source) };
                     if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                         let barrier = transition_barrier(
-                            request.inner,
+                            request_raw,
                             index as u32,
                             D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
                             state,
@@ -3435,8 +5135,9 @@ fn read_live(
         }
         unsafe { internal.list.Close() }
             .map_err(|error| format!("Close internal list failed: {error}"))?;
-        unsafe { execute_queue(queue, &[list_raw]) };
-        wait_idle(queue, guard)?;
+        let queue_raw = Interface::as_raw(&internal.queue);
+        unsafe { execute_queue(queue_raw, &[list_raw]) };
+        wait_internal_idle(internal)?;
     }
     for item in pending {
         match item {

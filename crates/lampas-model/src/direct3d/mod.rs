@@ -6,10 +6,13 @@ use lampas_format::ids;
 pub mod command;
 pub mod descriptor;
 pub mod pipeline;
+pub mod query;
+pub mod queue;
 pub mod resource;
+pub mod swapchain;
 
 pub use command::{
-    Box3D, Command, IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind,
+    Box3D, Command, IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind, StreamOutputTarget,
     SubresourceFootprint, TextureCopyLocation, VertexBufferView, Viewport,
 };
 pub use descriptor::{
@@ -17,13 +20,20 @@ pub use descriptor::{
     SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
 pub use pipeline::{
-    BlendDesc, CachedPipeline, ComputePipeline, DepthStencilDesc, DepthStencilOp, GraphicsPipeline,
-    InputElement, PipelineDesc, RasterizerDesc, RenderTargetBlend, RootSignature, StreamOutput,
-    StreamOutputEntry,
+    BlendDesc, CachedPipeline, CommandSignature, ComputePipeline, DepthStencilDesc, DepthStencilOp,
+    GraphicsPipeline, IndirectArgument, InputElement, PipelineDesc, RasterizerDesc,
+    RenderTargetBlend, RootSignature, StreamOutput, StreamOutputEntry,
+};
+pub use query::{QueryHeapDesc, QueryResult};
+pub use queue::{
+    FenceDesc, Marker, MarkerKind, QueueDesc, Submission, TileCoordinate, TileMappingCopy,
+    TileMappingOperation, TileMappingUpdate, TileRange, TileRegion, TileRegionSize,
 };
 pub use resource::{
-    HeapType, ResourceClear, ResourceDesc, ResourceKind, TextureDesc, TextureDimension,
+    HeapDesc, HeapType, ResourceClear, ResourceDesc, ResourceKind, ResourcePlacement, TextureDesc,
+    TextureDimension,
 };
+pub use swapchain::{Present, SwapchainDesc};
 
 use crate::error::{Error, Result};
 use crate::stage::ContentStage;
@@ -124,33 +134,6 @@ impl DeviceInfo {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Submission {
-    pub queue: u32,
-    pub commands: Vec<Command>,
-}
-
-impl Submission {
-    fn encode(&self, writer: &mut Writer) -> Result<()> {
-        writer.u32(self.queue);
-        writer.count(self.commands.len())?;
-        for command in &self.commands {
-            command.encode(writer)?;
-        }
-        Ok(())
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let queue = reader.u32()?;
-        let count = reader.count()?;
-        let mut commands = Vec::with_capacity(count.min(1 << 16));
-        for _ in 0..count {
-            commands.push(Command::decode(reader)?);
-        }
-        Ok(Self { queue, commands })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -189,6 +172,53 @@ pub enum Record {
         resource: ObjectId,
         data: Vec<u8>,
     },
+    Queue {
+        id: ObjectId,
+        queue: QueueDesc,
+        timestamp_frequency: u64,
+    },
+    Fence {
+        id: ObjectId,
+        fence: FenceDesc,
+    },
+    Heap {
+        id: ObjectId,
+        heap: HeapDesc,
+    },
+    QueryHeap {
+        id: ObjectId,
+        heap: QueryHeapDesc,
+    },
+    CommandSignature {
+        id: ObjectId,
+        signature: CommandSignature,
+    },
+    Swapchain {
+        id: ObjectId,
+        swapchain: SwapchainDesc,
+    },
+    Present {
+        frame: u32,
+        present: Present,
+    },
+    QueryResult {
+        frame: u32,
+        result: QueryResult,
+    },
+    FenceValue {
+        frame: u32,
+        fence: ObjectId,
+        value: u64,
+    },
+    TileMapping {
+        frame: u32,
+        operation: TileMappingOperation,
+    },
+    ResourceState {
+        frame: u32,
+        resource: ObjectId,
+        states: Vec<u32>,
+    },
     Blocker(String),
     Warning(String),
 }
@@ -207,6 +237,17 @@ impl Record {
             Self::FrameBegin(_) => ids::D3D_FRAME_BEGIN,
             Self::FrameEnd(_) => ids::D3D_FRAME_END,
             Self::Content { .. } => ids::D3D_CONTENT,
+            Self::Queue { .. } => ids::D3D_QUEUE,
+            Self::Fence { .. } => ids::D3D_FENCE,
+            Self::Heap { .. } => ids::D3D_HEAP,
+            Self::QueryHeap { .. } => ids::D3D_QUERY_HEAP,
+            Self::CommandSignature { .. } => ids::D3D_COMMAND_SIGNATURE,
+            Self::Swapchain { .. } => ids::D3D_SWAPCHAIN,
+            Self::Present { .. } => ids::D3D_PRESENT,
+            Self::QueryResult { .. } => ids::D3D_QUERY_RESULT,
+            Self::FenceValue { .. } => ids::D3D_FENCE_VALUE,
+            Self::TileMapping { .. } => ids::D3D_TILE_MAPPING,
+            Self::ResourceState { .. } => ids::D3D_RESOURCE_STATE,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -271,6 +312,65 @@ impl Record {
                 writer.count(data.len())?;
                 writer.bytes(data);
             }
+            Self::Queue {
+                id,
+                queue,
+                timestamp_frequency,
+            } => {
+                writer.u32(id.raw());
+                queue.encode(&mut writer);
+                writer.u64(*timestamp_frequency);
+            }
+            Self::Fence { id, fence } => {
+                writer.u32(id.raw());
+                fence.encode(&mut writer);
+            }
+            Self::Heap { id, heap } => {
+                writer.u32(id.raw());
+                heap.encode(&mut writer);
+            }
+            Self::QueryHeap { id, heap } => {
+                writer.u32(id.raw());
+                heap.encode(&mut writer);
+            }
+            Self::CommandSignature { id, signature } => {
+                writer.u32(id.raw());
+                signature.encode(&mut writer)?;
+            }
+            Self::Swapchain { id, swapchain } => {
+                writer.u32(id.raw());
+                swapchain.encode(&mut writer);
+            }
+            Self::Present { frame, present } => {
+                writer.u32(*frame);
+                present.encode(&mut writer);
+            }
+            Self::QueryResult { frame, result } => {
+                writer.u32(*frame);
+                result.encode(&mut writer)?;
+            }
+            Self::FenceValue {
+                frame,
+                fence,
+                value,
+            } => {
+                writer.u32(*frame);
+                writer.u32(fence.raw());
+                writer.u64(*value);
+            }
+            Self::TileMapping { frame, operation } => {
+                writer.u32(*frame);
+                operation.encode(&mut writer)?;
+            }
+            Self::ResourceState {
+                frame,
+                resource,
+                states,
+            } => {
+                writer.u32(*frame);
+                writer.u32(resource.raw());
+                put_u32_slice(&mut writer, states)?;
+            }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -330,6 +430,64 @@ impl Record {
                 stage,
                 resource,
                 data: reader.bytes()?,
+            }
+        } else if id == ids::D3D_QUEUE {
+            Self::Queue {
+                id: ObjectId::from_raw(reader.u32()?),
+                queue: QueueDesc::decode(&mut reader)?,
+                timestamp_frequency: reader.u64()?,
+            }
+        } else if id == ids::D3D_FENCE {
+            Self::Fence {
+                id: ObjectId::from_raw(reader.u32()?),
+                fence: FenceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_HEAP {
+            Self::Heap {
+                id: ObjectId::from_raw(reader.u32()?),
+                heap: HeapDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_QUERY_HEAP {
+            Self::QueryHeap {
+                id: ObjectId::from_raw(reader.u32()?),
+                heap: QueryHeapDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_COMMAND_SIGNATURE {
+            Self::CommandSignature {
+                id: ObjectId::from_raw(reader.u32()?),
+                signature: CommandSignature::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_SWAPCHAIN {
+            Self::Swapchain {
+                id: ObjectId::from_raw(reader.u32()?),
+                swapchain: SwapchainDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_PRESENT {
+            Self::Present {
+                frame: reader.u32()?,
+                present: Present::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_QUERY_RESULT {
+            Self::QueryResult {
+                frame: reader.u32()?,
+                result: QueryResult::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_FENCE_VALUE {
+            Self::FenceValue {
+                frame: reader.u32()?,
+                fence: ObjectId::from_raw(reader.u32()?),
+                value: reader.u64()?,
+            }
+        } else if id == ids::D3D_TILE_MAPPING {
+            Self::TileMapping {
+                frame: reader.u32()?,
+                operation: TileMappingOperation::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_RESOURCE_STATE {
+            Self::ResourceState {
+                frame: reader.u32()?,
+                resource: ObjectId::from_raw(reader.u32()?),
+                states: get_u32_slice(&mut reader)?,
             }
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)

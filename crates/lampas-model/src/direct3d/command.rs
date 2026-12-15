@@ -2,6 +2,7 @@ use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::descriptor::DescriptorRef;
+use super::queue::Marker;
 use super::{
     get_f32x4, get_option_object, get_u32_slice, put_f32x4, put_option_object, put_u32_slice,
 };
@@ -273,6 +274,35 @@ impl IndexBufferView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamOutputTarget {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+    pub filled_size_buffer: ObjectId,
+    pub filled_size_offset: u64,
+}
+
+impl StreamOutputTarget {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.buffer.raw());
+        writer.u64(self.offset);
+        writer.u64(self.size);
+        writer.u32(self.filled_size_buffer.raw());
+        writer.u64(self.filled_size_offset);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            size: reader.u64()?,
+            filled_size_buffer: ObjectId::from_raw(reader.u32()?),
+            filled_size_offset: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub top_left_x: f32,
@@ -499,6 +529,60 @@ pub enum Command {
         x: u32,
         y: u32,
         z: u32,
+    },
+    ResolveSubresource {
+        destination: ObjectId,
+        destination_subresource: u32,
+        source: ObjectId,
+        source_subresource: u32,
+        format: u32,
+    },
+    ExecuteIndirect {
+        command_signature: ObjectId,
+        max_command_count: u32,
+        argument_buffer: ObjectId,
+        argument_buffer_offset: u64,
+        count_buffer: Option<ObjectId>,
+        count_buffer_offset: u64,
+    },
+    SOSetTargets {
+        start_slot: u32,
+        targets: Vec<StreamOutputTarget>,
+    },
+    BeginQuery {
+        heap: ObjectId,
+        query_type: u32,
+        index: u32,
+    },
+    EndQuery {
+        heap: ObjectId,
+        query_type: u32,
+        index: u32,
+    },
+    ResolveQueryData {
+        heap: ObjectId,
+        query_type: u32,
+        start_index: u32,
+        query_count: u32,
+        destination: ObjectId,
+        destination_offset: u64,
+    },
+    SetPredication {
+        buffer: Option<ObjectId>,
+        offset: u64,
+        operation: u32,
+    },
+    Marker(Marker),
+    CopyTiles {
+        resource: ObjectId,
+        start: super::queue::TileCoordinate,
+        region_size: super::queue::TileRegionSize,
+        buffer: ObjectId,
+        buffer_offset: u64,
+        flags: u32,
+    },
+    ClearState {
+        pipeline: Option<ObjectId>,
     },
 }
 
@@ -786,6 +870,124 @@ impl Command {
                 writer.u32(*y);
                 writer.u32(*z);
             }
+            Self::ResolveSubresource {
+                destination,
+                destination_subresource,
+                source,
+                source_subresource,
+                format,
+            } => {
+                writer.u8(31);
+                writer.u32(destination.raw());
+                writer.u32(*destination_subresource);
+                writer.u32(source.raw());
+                writer.u32(*source_subresource);
+                writer.u32(*format);
+            }
+            Self::ExecuteIndirect {
+                command_signature,
+                max_command_count,
+                argument_buffer,
+                argument_buffer_offset,
+                count_buffer,
+                count_buffer_offset,
+            } => {
+                writer.u8(32);
+                writer.u32(command_signature.raw());
+                writer.u32(*max_command_count);
+                writer.u32(argument_buffer.raw());
+                writer.u64(*argument_buffer_offset);
+                put_option_object(writer, *count_buffer);
+                writer.u64(*count_buffer_offset);
+            }
+            Self::SOSetTargets {
+                start_slot,
+                targets,
+            } => {
+                writer.u8(33);
+                writer.u32(*start_slot);
+                writer.count(targets.len())?;
+                for target in targets {
+                    target.encode(writer);
+                }
+            }
+            Self::BeginQuery {
+                heap,
+                query_type,
+                index,
+            } => {
+                writer.u8(34);
+                writer.u32(heap.raw());
+                writer.u32(*query_type);
+                writer.u32(*index);
+            }
+            Self::EndQuery {
+                heap,
+                query_type,
+                index,
+            } => {
+                writer.u8(35);
+                writer.u32(heap.raw());
+                writer.u32(*query_type);
+                writer.u32(*index);
+            }
+            Self::ResolveQueryData {
+                heap,
+                query_type,
+                start_index,
+                query_count,
+                destination,
+                destination_offset,
+            } => {
+                writer.u8(36);
+                writer.u32(heap.raw());
+                writer.u32(*query_type);
+                writer.u32(*start_index);
+                writer.u32(*query_count);
+                writer.u32(destination.raw());
+                writer.u64(*destination_offset);
+            }
+            Self::SetPredication {
+                buffer,
+                offset,
+                operation,
+            } => {
+                writer.u8(37);
+                put_option_object(writer, *buffer);
+                writer.u64(*offset);
+                writer.u32(*operation);
+            }
+            Self::Marker(marker) => {
+                writer.u8(38);
+                marker.encode(writer)?;
+            }
+            Self::CopyTiles {
+                resource,
+                start,
+                region_size,
+                buffer,
+                buffer_offset,
+                flags,
+            } => {
+                writer.u8(39);
+                writer.u32(resource.raw());
+                writer.u32(start.x);
+                writer.u32(start.y);
+                writer.u32(start.z);
+                writer.u32(start.subresource);
+                writer.u32(region_size.num_tiles);
+                writer.bool(region_size.use_box);
+                writer.u32(region_size.width);
+                writer.u16(region_size.height);
+                writer.u16(region_size.depth);
+                writer.u32(buffer.raw());
+                writer.u64(*buffer_offset);
+                writer.u32(*flags);
+            }
+            Self::ClearState { pipeline } => {
+                writer.u8(40);
+                put_option_object(writer, *pipeline);
+            }
         }
         Ok(())
     }
@@ -986,6 +1188,84 @@ impl Command {
                 resource: ObjectId::from_raw(reader.u32()?),
                 values: get_f32x4(reader)?,
                 rects: get_rects(reader)?,
+            }),
+            31 => Ok(Self::ResolveSubresource {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_subresource: reader.u32()?,
+                source: ObjectId::from_raw(reader.u32()?),
+                source_subresource: reader.u32()?,
+                format: reader.u32()?,
+            }),
+            32 => Ok(Self::ExecuteIndirect {
+                command_signature: ObjectId::from_raw(reader.u32()?),
+                max_command_count: reader.u32()?,
+                argument_buffer: ObjectId::from_raw(reader.u32()?),
+                argument_buffer_offset: reader.u64()?,
+                count_buffer: get_option_object(reader)?,
+                count_buffer_offset: reader.u64()?,
+            }),
+            33 => {
+                let start_slot = reader.u32()?;
+                let count = reader.count()?;
+                let mut targets = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    targets.push(StreamOutputTarget::decode(reader)?);
+                }
+                Ok(Self::SOSetTargets {
+                    start_slot,
+                    targets,
+                })
+            }
+            34 => Ok(Self::BeginQuery {
+                heap: ObjectId::from_raw(reader.u32()?),
+                query_type: reader.u32()?,
+                index: reader.u32()?,
+            }),
+            35 => Ok(Self::EndQuery {
+                heap: ObjectId::from_raw(reader.u32()?),
+                query_type: reader.u32()?,
+                index: reader.u32()?,
+            }),
+            36 => Ok(Self::ResolveQueryData {
+                heap: ObjectId::from_raw(reader.u32()?),
+                query_type: reader.u32()?,
+                start_index: reader.u32()?,
+                query_count: reader.u32()?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_offset: reader.u64()?,
+            }),
+            37 => Ok(Self::SetPredication {
+                buffer: get_option_object(reader)?,
+                offset: reader.u64()?,
+                operation: reader.u32()?,
+            }),
+            38 => Ok(Self::Marker(Marker::decode(reader)?)),
+            39 => {
+                let resource = ObjectId::from_raw(reader.u32()?);
+                let start = super::queue::TileCoordinate {
+                    x: reader.u32()?,
+                    y: reader.u32()?,
+                    z: reader.u32()?,
+                    subresource: reader.u32()?,
+                };
+                let region_size = super::queue::TileRegionSize {
+                    num_tiles: reader.u32()?,
+                    use_box: reader.bool()?,
+                    width: reader.u32()?,
+                    height: reader.u16()?,
+                    depth: reader.u16()?,
+                };
+                Ok(Self::CopyTiles {
+                    resource,
+                    start,
+                    region_size,
+                    buffer: ObjectId::from_raw(reader.u32()?),
+                    buffer_offset: reader.u64()?,
+                    flags: reader.u32()?,
+                })
+            }
+            40 => Ok(Self::ClearState {
+                pipeline: get_option_object(reader)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",
