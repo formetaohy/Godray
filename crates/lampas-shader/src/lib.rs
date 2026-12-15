@@ -5,6 +5,7 @@ pub mod interface;
 pub mod meshout;
 pub mod reflect;
 pub mod rewrite;
+pub mod trace;
 
 pub use bda::BdaUse;
 pub use binding::{ArrayShape, Binding, BindingKind, BufferSize};

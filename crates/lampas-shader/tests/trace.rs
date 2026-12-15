@@ -1,0 +1,425 @@
+use lampas_shader::Error;
+use lampas_shader::rewrite::load_module;
+use lampas_shader::trace::{
+    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_BYTES, ScalarKind, ScalarValue, TraceConfig,
+    TracePoint, decode_records, instrument,
+};
+use rspirv::dr::Operand;
+use rspirv::spirv::{AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, Op};
+
+const HEADER: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 100, 0];
+
+fn inst(op: Op, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | op as u32];
+    words.extend_from_slice(operands);
+    words
+}
+
+fn pack_name(name: &str) -> Vec<u32> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn compute_module(used_spec_id: Option<u32>) -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFunction, &[4, 2]));
+    words.extend(inst(Op::TypePointer, &[5, 7, 3]));
+    words.extend(inst(Op::Constant, &[3, 6, 7]));
+    if let Some(spec_id) = used_spec_id {
+        words.extend(inst(Op::TypeInt, &[8, 64, 0]));
+        words.extend(inst(Op::SpecConstant, &[8, 9, 0, 0]));
+        words.extend(inst(Op::Decorate, &[9, Decoration::SpecId as u32, spec_id]));
+        words.extend(inst(Op::Decorate, &[9, Decoration::SpecId as u32, spec_id]));
+    }
+    words.extend(inst(Op::Function, &[2, 1, 0, 4]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Variable, &[5, 21, 7]));
+    words.extend(inst(Op::IAdd, &[3, 22, 6, 6]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+fn fragment_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::Fragment as u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(10);
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::OriginUpperLeft as u32],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[10, Decoration::BuiltIn as u32, BuiltIn::FragCoord as u32],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFloat, &[3, 32]));
+    words.extend(inst(Op::TypeVector, &[4, 3, 4]));
+    words.extend(inst(Op::TypeFunction, &[5, 2]));
+    words.extend(inst(Op::TypePointer, &[6, 1, 4]));
+    words.extend(inst(Op::Variable, &[6, 10, 1]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 5]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Load, &[4, 21, 10]));
+    words.extend(inst(Op::CompositeExtract, &[3, 22, 21, 0]));
+    words.extend(inst(Op::FAdd, &[3, 23, 22, 22]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+#[test]
+fn instrument_guards_compute_entry_and_traces_scalar_results() {
+    let source = compute_module(Some(63));
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Compute { x: 1, y: 2, z: 3 },
+            capacity: 8,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(instrumented.spec_id, 64);
+    assert_eq!(instrumented.points.len(), 1);
+    let point = &instrumented.points[0];
+    assert_eq!(point.result_id, 22);
+    assert_eq!(point.kind, ScalarKind::Uint32);
+    assert_eq!(point.components, 1);
+    assert!(point.instruction.contains("OpIAdd"));
+
+    let module = load_module(&instrumented.spirv).unwrap();
+    let capabilities: Vec<Capability> = module
+        .capabilities
+        .iter()
+        .filter_map(|instruction| match instruction.operands.as_slice() {
+            [Operand::Capability(capability)] => Some(*capability),
+            _ => None,
+        })
+        .collect();
+    assert!(capabilities.contains(&Capability::PhysicalStorageBufferAddresses));
+    assert!(capabilities.contains(&Capability::Int64));
+    assert!(module.extensions.iter().any(|instruction| {
+        matches!(
+            instruction.operands.as_slice(),
+            [Operand::LiteralString(extension)] if extension == "SPV_KHR_physical_storage_buffer"
+        )
+    }));
+    let memory = module.memory_model.as_ref().unwrap();
+    assert!(matches!(
+        memory.operands.first(),
+        Some(Operand::AddressingModel(
+            AddressingModel::PhysicalStorageBuffer64
+        ))
+    ));
+    assert!(module.annotations.iter().any(|instruction| {
+        matches!(
+            instruction.operands.as_slice(),
+            [
+                Operand::IdRef(_),
+                Operand::Decoration(Decoration::SpecId),
+                Operand::LiteralBit32(64)
+            ]
+        )
+    }));
+    let entry_interface = module
+        .entry_points
+        .iter()
+        .find(|instruction| {
+            matches!(
+                instruction.operands.first(),
+                Some(Operand::ExecutionModel(ExecutionModel::GLCompute))
+            )
+        })
+        .unwrap();
+    let built_in_variable = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| instruction.result_id)
+        .find(|variable| {
+            module.annotations.iter().any(|annotation| {
+                matches!(
+                    annotation.operands.as_slice(),
+                    [
+                        Operand::IdRef(target),
+                        Operand::Decoration(Decoration::BuiltIn),
+                        Operand::BuiltIn(BuiltIn::GlobalInvocationId)
+                    ] if target == variable
+                )
+            })
+        })
+        .unwrap();
+    assert!(
+        entry_interface
+            .operands
+            .iter()
+            .any(|operand| { matches!(operand, Operand::IdRef(id) if *id == built_in_variable) })
+    );
+
+    let function = module
+        .functions
+        .iter()
+        .find(|function| function.def_id() == Some(1))
+        .unwrap();
+    assert_eq!(function.blocks.len(), 3);
+    let guard = &function.blocks[0];
+    assert!(
+        guard
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::Variable
+                && instruction.result_id == Some(21))
+    );
+    assert!(
+        guard
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::SelectionMerge)
+    );
+    assert!(
+        guard
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::BranchConditional)
+    );
+    let body = &function.blocks[1];
+    assert_eq!(
+        body.label.as_ref().and_then(|label| label.result_id),
+        Some(20)
+    );
+    assert!(
+        !body
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::Variable)
+    );
+    let stores = body
+        .instructions
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Store)
+        .count();
+    assert!(stores >= 3);
+}
+
+#[test]
+fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
+    let source = fragment_module();
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Fragment { x: 3, y: 4 },
+            capacity: 16,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        instrumented
+            .points
+            .iter()
+            .any(|point| point.result_id == 23)
+    );
+    let module = load_module(&instrumented.spirv).unwrap();
+    let fragment_blocks = module
+        .functions
+        .iter()
+        .find(|function| function.def_id() == Some(1))
+        .unwrap()
+        .blocks
+        .clone();
+    let guard = &fragment_blocks[0];
+    assert!(guard.instructions.iter().any(|instruction| {
+        matches!(
+            instruction.class.opcode,
+            Op::FOrdGreaterThanEqual | Op::FOrdLessThan | Op::LogicalAnd
+        )
+    }));
+    let frag_coord_variables = module
+        .annotations
+        .iter()
+        .filter(|instruction| {
+            matches!(
+                instruction.operands.as_slice(),
+                [
+                    Operand::IdRef(_),
+                    Operand::Decoration(Decoration::BuiltIn),
+                    Operand::BuiltIn(BuiltIn::FragCoord)
+                ]
+            )
+        })
+        .count();
+    assert_eq!(frag_coord_variables, 1);
+
+    let error = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Fragment { x: 0, y: 0 },
+            capacity: 0,
+            spec_id: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::TraceCapacity { capacity: 0, max } if max == MAX_CAPACITY
+    ));
+    let error = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Vertex {
+                vertex: 0,
+                instance: 0,
+            },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::NoStageEntry { stage: "vertex" }));
+    let error = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Fragment { x: 0, y: 0 },
+            capacity: 4,
+            spec_id: None,
+        },
+    );
+    assert!(error.is_ok());
+}
+
+fn write_record(bytes: &mut [u8], slot: u32, tag: u32, words: &[u32]) {
+    let base = slot as usize * RECORD_BYTES as usize;
+    bytes[base..base + 4].copy_from_slice(&tag.to_le_bytes());
+    for (index, word) in words.iter().enumerate() {
+        let offset = base + (PAYLOAD_WORD as usize + index) * 4;
+        bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+#[test]
+fn decode_records_reads_typed_values_and_detects_truncation() {
+    let points = vec![
+        TracePoint {
+            result_id: 1,
+            instruction: "%1 = OpConstant %uint 42".to_owned(),
+            kind: ScalarKind::Uint32,
+            components: 1,
+        },
+        TracePoint {
+            result_id: 2,
+            instruction: "%2 = OpCompositeConstruct %v3float".to_owned(),
+            kind: ScalarKind::Float32,
+            components: 3,
+        },
+        TracePoint {
+            result_id: 3,
+            instruction: "%3 = OpFOrdLessThan %bool".to_owned(),
+            kind: ScalarKind::Bool,
+            components: 1,
+        },
+        TracePoint {
+            result_id: 4,
+            instruction: "%4 = OpISub %int".to_owned(),
+            kind: ScalarKind::Int32,
+            components: 1,
+        },
+        TracePoint {
+            result_id: 5,
+            instruction: "%5 = OpConvertSToF %double".to_owned(),
+            kind: ScalarKind::Float64,
+            components: 1,
+        },
+        TracePoint {
+            result_id: 6,
+            instruction: "%6 = OpSNegate %long".to_owned(),
+            kind: ScalarKind::Int64,
+            components: 1,
+        },
+    ];
+    let capacity = 8u32;
+    let needed = (capacity as usize + 1) * RECORD_BYTES as usize;
+    let mut bytes = vec![0xFF; needed];
+    write_record(&mut bytes, 0, 0, &[42]);
+    write_record(
+        &mut bytes,
+        1,
+        1,
+        &[1.5_f32.to_bits(), (-2.25_f32).to_bits(), 0.0_f32.to_bits()],
+    );
+    write_record(&mut bytes, 2, 2, &[1]);
+    write_record(&mut bytes, 3, 3, &[(-7_i32) as u32]);
+    let double = (-3.5_f64).to_bits();
+    write_record(&mut bytes, 4, 4, &[double as u32, (double >> 32) as u32]);
+    let negative = (-9_i64) as u64;
+    write_record(
+        &mut bytes,
+        5,
+        5,
+        &[negative as u32, (negative >> 32) as u32],
+    );
+    let (records, truncated) = decode_records(&points, &bytes, capacity).unwrap();
+    assert!(!truncated);
+    assert_eq!(records.len(), 6);
+    assert_eq!(
+        records[0],
+        lampas_shader::trace::TraceRecord {
+            point: 0,
+            values: vec![ScalarValue::Uint32(42)],
+        }
+    );
+    assert_eq!(
+        records[1].values,
+        vec![
+            ScalarValue::Float32(1.5),
+            ScalarValue::Float32(-2.25),
+            ScalarValue::Float32(0.0),
+        ]
+    );
+    assert_eq!(records[2].values, vec![ScalarValue::Bool(true)]);
+    assert_eq!(records[3].values, vec![ScalarValue::Int32(-7)]);
+    assert_eq!(records[4].values, vec![ScalarValue::Float64(-3.5)]);
+    assert_eq!(records[5].values, vec![ScalarValue::Int64(-9)]);
+
+    let scratch = capacity as usize * RECORD_BYTES as usize;
+    bytes[scratch..scratch + 4].copy_from_slice(&7u32.to_le_bytes());
+    let (records, truncated) = decode_records(&points, &bytes, capacity).unwrap();
+    assert!(truncated);
+    assert_eq!(records.len(), 6);
+
+    let mut corrupt = bytes.clone();
+    write_record(&mut corrupt, 0, 99, &[0]);
+    let error = decode_records(&points, &corrupt, capacity).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::TraceRecord {
+            slot: 0,
+            tag: 99,
+            points: 6
+        }
+    ));
+
+    let error = decode_records(&points, &bytes, capacity + 1).unwrap_err();
+    assert!(matches!(error, Error::TraceBuffer { .. }));
+}

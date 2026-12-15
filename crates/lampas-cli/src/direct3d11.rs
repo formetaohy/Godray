@@ -282,6 +282,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         | Command::Minimize { capture, .. } => {
             unsupported_if_direct3d11(capture, command_name(command))
         }
+        Command::ShaderTrace { capture, .. } => unsupported_if_direct3d11(capture, "shader-trace"),
         Command::Diff { left, .. } => unsupported_if_direct3d11(left, "diff"),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
@@ -300,6 +301,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Submissions { .. } => "submissions",
         Command::Timing { .. } => "timing",
         Command::Minimize { .. } => "minimize",
+        Command::ShaderTrace { .. } => "shader-trace",
         _ => "command",
     }
 }

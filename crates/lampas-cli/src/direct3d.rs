@@ -369,6 +369,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             Ok(Some(text))
         }
         Command::Geometry { capture, .. } => unsupported_if_direct3d(capture, "geometry"),
+        Command::ShaderTrace { capture, .. } => unsupported_if_direct3d(capture, "shader-trace"),
         Command::History {
             capture,
             x,

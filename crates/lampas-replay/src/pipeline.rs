@@ -1056,6 +1056,18 @@ impl Scene {
         Ok(())
     }
 
+    pub fn create_compute_pipeline(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        pipeline: &lampas_model::vulkan::ComputePipeline,
+    ) -> Result<(), Error> {
+        let tables = self.tables_view();
+        let handle = compile_compute(&tables, &CompileTarget::of(context), pipeline)?;
+        self.compute_pipelines.insert(id, handle);
+        Ok(())
+    }
+
     pub fn create_graphics_pipeline_variant(
         &mut self,
         context: &Context,

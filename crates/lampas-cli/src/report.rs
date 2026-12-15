@@ -3663,6 +3663,48 @@ fn history_outcome(entry: &lampas_frame::history::Entry) -> &'static str {
     "sameValue"
 }
 
+pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
+    let mut out = format!(
+        "trace pipeline {} shader {} stage {} invocation {} records {} capacity {} truncated {}\n",
+        trace.pipeline,
+        trace.shader,
+        trace.stage.name(),
+        trace.invocation.describe(),
+        trace.records.len(),
+        trace.capacity,
+        flag(trace.truncated),
+    );
+    for (ordinal, record) in trace.records.iter().enumerate() {
+        let point = &trace.points[record.point as usize];
+        let values = record
+            .values
+            .iter()
+            .map(trace_value)
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "{} {} => {}\n",
+            ordinal + 1,
+            point.instruction,
+            values
+        ));
+    }
+    out
+}
+
+fn trace_value(value: &lampas_shader::trace::ScalarValue) -> String {
+    use lampas_shader::trace::ScalarValue;
+    match value {
+        ScalarValue::Bool(value) => value.to_string(),
+        ScalarValue::Int32(value) => value.to_string(),
+        ScalarValue::Uint32(value) => value.to_string(),
+        ScalarValue::Float32(value) => value.to_string(),
+        ScalarValue::Int64(value) => value.to_string(),
+        ScalarValue::Uint64(value) => value.to_string(),
+        ScalarValue::Float64(value) => value.to_string(),
+    }
+}
+
 pub fn history(history: &lampas_frame::history::History) -> String {
     let plan = &history.plan;
     let aspect = plan.aspect;

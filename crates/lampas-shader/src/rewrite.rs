@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rspirv::binary::{Assemble, Consumer, ParseAction};
 use rspirv::dr::{Instruction, Loader, Module, ModuleHeader, Operand};
-use rspirv::spirv::{Capability, Decoration, Op, StorageClass, Word};
+use rspirv::spirv::{AddressingModel, Capability, Decoration, Op, StorageClass, Word};
 
 use crate::error::{Error, Result};
 
@@ -1121,6 +1121,15 @@ impl EditModule {
         self.intern(Op::Constant, Some(uint), vec![Operand::LiteralBit32(value)])
     }
 
+    pub fn constant_f32(&mut self, value: f32) -> Word {
+        let float = self.type_float(32);
+        self.intern(
+            Op::Constant,
+            Some(float),
+            vec![Operand::LiteralBit32(value.to_bits())],
+        )
+    }
+
     pub fn constant_u64(&mut self, value: u64) -> Word {
         let ulong = self.type_int(64, false);
         self.intern(
@@ -1331,4 +1340,63 @@ pub fn inst(
     operands: Vec<Operand>,
 ) -> Instruction {
     Instruction::new(opcode, result_type, result_id, operands)
+}
+
+pub const DEFAULT_INSTRUMENT_SPEC_ID: u32 = 63;
+
+pub fn prepare_physical_module(edit: &mut EditModule) {
+    edit.add_capability(Capability::PhysicalStorageBufferAddresses);
+    edit.add_capability(Capability::Int64);
+    edit.add_extension("SPV_KHR_physical_storage_buffer");
+    edit.set_addressing_model(AddressingModel::PhysicalStorageBuffer64);
+}
+
+pub fn emit_address_spec_constant(edit: &mut EditModule, spec_id: u32) -> Word {
+    let ulong = edit.type_int(64, false);
+    let id = edit.fresh_id();
+    edit.module.types_global_values.push(inst(
+        Op::SpecConstant,
+        Some(ulong),
+        Some(id),
+        vec![Operand::LiteralBit64(0)],
+    ));
+    edit.add_decoration(id, Decoration::SpecId, vec![Operand::LiteralBit32(spec_id)]);
+    id
+}
+
+pub fn resolve_instrument_spec_id(edit: &EditModule, requested: Option<u32>) -> Result<u32> {
+    let used: std::collections::HashSet<u32> = edit
+        .module
+        .annotations
+        .iter()
+        .filter_map(|instruction| {
+            if instruction.class.opcode != Op::Decorate {
+                return None;
+            }
+            let [
+                _,
+                Operand::Decoration(Decoration::SpecId),
+                Operand::LiteralBit32(id),
+            ] = instruction.operands.as_slice()
+            else {
+                return None;
+            };
+            Some(*id)
+        })
+        .collect();
+    match requested {
+        Some(spec_id) => {
+            if used.contains(&spec_id) {
+                return Err(Error::SpecIdConflict { spec_id });
+            }
+            Ok(spec_id)
+        }
+        None => {
+            let mut candidate = DEFAULT_INSTRUMENT_SPEC_ID;
+            while used.contains(&candidate) {
+                candidate += 1;
+            }
+            Ok(candidate)
+        }
+    }
 }

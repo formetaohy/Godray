@@ -1,0 +1,934 @@
+use rspirv::binary::Disassemble;
+use rspirv::dr::{Block, Instruction, Operand};
+use rspirv::spirv::{
+    BuiltIn, Decoration, ExecutionModel, MemoryAccess, Op, SelectionControl, StorageClass, Word,
+};
+
+use crate::error::{Error, Result};
+use crate::rewrite::{
+    DecorationIndex, EditModule, Insertions, TypeIndex, TypeNode, apply_insertions,
+    emit_address_spec_constant, inst, prepare_physical_module, resolve_instrument_spec_id,
+};
+
+pub const RECORD_BYTES: u32 = 64;
+pub const RECORD_WORDS: u32 = RECORD_BYTES / 4;
+pub const PAYLOAD_WORD: u32 = 2;
+pub const MAX_PAYLOAD_WORDS: u32 = RECORD_WORDS - PAYLOAD_WORD;
+pub const MAX_CAPACITY: u32 = 1 << 20;
+const SENTINEL: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceStage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+impl TraceStage {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Vertex => "vertex",
+            Self::Fragment => "fragment",
+            Self::Compute => "compute",
+        }
+    }
+
+    const fn execution_model(self) -> ExecutionModel {
+        match self {
+            Self::Vertex => ExecutionModel::Vertex,
+            Self::Fragment => ExecutionModel::Fragment,
+            Self::Compute => ExecutionModel::GLCompute,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invocation {
+    Vertex { vertex: u32, instance: u32 },
+    Fragment { x: u32, y: u32 },
+    Compute { x: u32, y: u32, z: u32 },
+}
+
+impl Invocation {
+    pub const fn stage(self) -> TraceStage {
+        match self {
+            Self::Vertex { .. } => TraceStage::Vertex,
+            Self::Fragment { .. } => TraceStage::Fragment,
+            Self::Compute { .. } => TraceStage::Compute,
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Self::Vertex { vertex, instance } => {
+                format!("vertex {vertex} instance {instance}")
+            }
+            Self::Fragment { x, y } => format!("pixel {x},{y}"),
+            Self::Compute { x, y, z } => format!("global {x},{y},{z}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarKind {
+    Bool,
+    Int32,
+    Uint32,
+    Float32,
+    Int64,
+    Uint64,
+    Float64,
+}
+
+impl ScalarKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int32 => "int32",
+            Self::Uint32 => "uint32",
+            Self::Float32 => "float32",
+            Self::Int64 => "int64",
+            Self::Uint64 => "uint64",
+            Self::Float64 => "float64",
+        }
+    }
+
+    pub const fn words(self) -> u32 {
+        match self {
+            Self::Bool | Self::Int32 | Self::Uint32 | Self::Float32 => 1,
+            Self::Int64 | Self::Uint64 | Self::Float64 => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TracePoint {
+    pub result_id: u32,
+    pub instruction: String,
+    pub kind: ScalarKind,
+    pub components: u32,
+}
+
+impl TracePoint {
+    pub const fn words(&self) -> u32 {
+        self.kind.words() * self.components
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TraceConfig {
+    pub invocation: Invocation,
+    pub capacity: u32,
+    pub spec_id: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Instrumented {
+    pub spirv: Vec<u32>,
+    pub points: Vec<TracePoint>,
+    pub spec_id: u32,
+    pub capacity: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScalarValue {
+    Bool(bool),
+    Int32(i32),
+    Uint32(u32),
+    Float32(f32),
+    Int64(i64),
+    Uint64(u64),
+    Float64(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceRecord {
+    pub point: u32,
+    pub values: Vec<ScalarValue>,
+}
+
+#[derive(Clone, Copy)]
+struct ScalarInfo {
+    kind: ScalarKind,
+    components: u32,
+    component_type: Word,
+}
+
+impl ScalarInfo {
+    const fn words(self) -> u32 {
+        self.kind.words() * self.components
+    }
+}
+
+fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
+    let (kind, component_type) = match types.node(type_id)? {
+        TypeNode::Bool => (ScalarKind::Bool, type_id),
+        TypeNode::Int {
+            width: 32,
+            signed: true,
+        } => (ScalarKind::Int32, type_id),
+        TypeNode::Int {
+            width: 32,
+            signed: false,
+        } => (ScalarKind::Uint32, type_id),
+        TypeNode::Float { width: 32 } => (ScalarKind::Float32, type_id),
+        TypeNode::Int {
+            width: 64,
+            signed: true,
+        } => (ScalarKind::Int64, type_id),
+        TypeNode::Int {
+            width: 64,
+            signed: false,
+        } => (ScalarKind::Uint64, type_id),
+        TypeNode::Float { width: 64 } => (ScalarKind::Float64, type_id),
+        TypeNode::Vector { component, count } => {
+            let inner = scalar_info(types, *component)?;
+            if inner.components != 1 {
+                return None;
+            }
+            return Some(ScalarInfo {
+                kind: inner.kind,
+                components: *count,
+                component_type: *component,
+            });
+        }
+        _ => return None,
+    };
+    Some(ScalarInfo {
+        kind,
+        components: 1,
+        component_type,
+    })
+}
+
+pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
+    if config.capacity == 0 || config.capacity > MAX_CAPACITY {
+        return Err(Error::TraceCapacity {
+            capacity: config.capacity,
+            max: MAX_CAPACITY,
+        });
+    }
+    let mut edit = EditModule::parse(words)?;
+    let types = TypeIndex::collect(&edit.module);
+    let decorations = DecorationIndex::collect(&edit.module);
+    let entry = find_entry(&edit, config.invocation.stage())?;
+    let spec_id = resolve_instrument_spec_id(&edit, config.spec_id)?;
+    prepare_physical_module(&mut edit);
+    let base = emit_address_spec_constant(&mut edit, spec_id);
+
+    let mut points = Vec::new();
+    let mut pending = Vec::new();
+    for (function_index, function) in edit.module.functions.iter().enumerate() {
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            let last_phi = block
+                .instructions
+                .iter()
+                .rposition(|instruction| instruction.class.opcode == Op::Phi);
+            for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                let (Some(result_type), Some(result_id)) =
+                    (instruction.result_type, instruction.result_id)
+                else {
+                    continue;
+                };
+                let Some(info) = scalar_info(&types, result_type) else {
+                    continue;
+                };
+                if info.words() > MAX_PAYLOAD_WORDS {
+                    continue;
+                }
+                let point = points.len() as u32;
+                points.push(TracePoint {
+                    result_id,
+                    instruction: instruction.disassemble(),
+                    kind: info.kind,
+                    components: info.components,
+                });
+                let target = if instruction.class.opcode == Op::Phi {
+                    (
+                        function_index,
+                        block_index,
+                        last_phi.unwrap_or(instruction_index),
+                    )
+                } else {
+                    (function_index, block_index, instruction_index)
+                };
+                pending.push((target, info, result_id, point));
+            }
+        }
+    }
+
+    let mut emitter = TraceEmitter::new(&mut edit, base, config.capacity);
+    let mut insertions = Insertions::default();
+    for (target, info, result_id, point) in pending {
+        let mut instructions = Vec::new();
+        emitter.emit(&mut instructions, info, result_id, point)?;
+        insertions.after(target.0, target.1, target.2, instructions);
+    }
+    apply_insertions(&mut edit.module, insertions);
+
+    let original_label = entry_label(&edit, entry)?;
+    let mut guard = build_guard(
+        &mut edit,
+        &types,
+        &decorations,
+        entry,
+        original_label,
+        config.invocation,
+    )?;
+    install_guard(&mut edit, entry, &mut guard)?;
+
+    Ok(Instrumented {
+        spirv: edit.assemble(),
+        points,
+        spec_id,
+        capacity: config.capacity,
+    })
+}
+
+fn find_entry(edit: &EditModule, stage: TraceStage) -> Result<Word> {
+    let model = stage.execution_model();
+    edit.module
+        .entry_points
+        .iter()
+        .find_map(|instruction| match instruction.operands.as_slice() {
+            [
+                Operand::ExecutionModel(entry_model),
+                Operand::IdRef(function),
+                ..,
+            ] if *entry_model == model => Some(*function),
+            _ => None,
+        })
+        .ok_or(Error::NoStageEntry {
+            stage: stage.name(),
+        })
+}
+
+struct TraceEmitter<'a> {
+    edit: &'a mut EditModule,
+    base: Word,
+    counter: Word,
+    capacity: Word,
+    uint: Word,
+    ulong: Word,
+    boolean: Word,
+    one: Word,
+    zero: Word,
+    record_bytes: Word,
+    pointer: Word,
+}
+
+impl<'a> TraceEmitter<'a> {
+    fn new(edit: &'a mut EditModule, base: Word, capacity: u32) -> Self {
+        let uint = edit.type_int(32, false);
+        let ulong = edit.type_int(64, false);
+        let boolean = edit.type_bool();
+        let zero = edit.constant_u32(0);
+        let one = edit.constant_u32(1);
+        let capacity = edit.constant_u32(capacity);
+        let record_bytes = edit.constant_u32(RECORD_BYTES);
+        let private_pointer = edit.type_pointer(StorageClass::Private, uint);
+        let counter = edit.fresh_id();
+        edit.module.types_global_values.push(inst(
+            Op::Variable,
+            Some(private_pointer),
+            Some(counter),
+            vec![
+                Operand::StorageClass(StorageClass::Private),
+                Operand::IdRef(zero),
+            ],
+        ));
+        let pointer = edit.type_pointer(StorageClass::PhysicalStorageBuffer, uint);
+        Self {
+            edit,
+            base,
+            counter,
+            capacity,
+            uint,
+            ulong,
+            boolean,
+            one,
+            zero,
+            record_bytes,
+            pointer,
+        }
+    }
+
+    fn append(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        opcode: Op,
+        result_type: Word,
+        operands: Vec<Operand>,
+    ) -> Word {
+        let id = self.edit.fresh_id();
+        out.push(inst(opcode, Some(result_type), Some(id), operands));
+        id
+    }
+
+    fn emit(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        info: ScalarInfo,
+        result_id: Word,
+        tag: u32,
+    ) -> Result<()> {
+        let count = self.append(out, Op::Load, self.uint, vec![Operand::IdRef(self.counter)]);
+        let valid = self.append(
+            out,
+            Op::ULessThan,
+            self.boolean,
+            vec![Operand::IdRef(count), Operand::IdRef(self.capacity)],
+        );
+        let slot = self.append(
+            out,
+            Op::Select,
+            self.uint,
+            vec![
+                Operand::IdRef(valid),
+                Operand::IdRef(count),
+                Operand::IdRef(self.capacity),
+            ],
+        );
+        let offset = self.append(
+            out,
+            Op::IMul,
+            self.uint,
+            vec![Operand::IdRef(slot), Operand::IdRef(self.record_bytes)],
+        );
+        let offset = self.append(out, Op::UConvert, self.ulong, vec![Operand::IdRef(offset)]);
+        let address = self.append(
+            out,
+            Op::IAdd,
+            self.ulong,
+            vec![Operand::IdRef(self.base), Operand::IdRef(offset)],
+        );
+        let tag_id = self.edit.constant_u32(tag);
+        self.store_word(out, address, 0, tag_id);
+        let words = self.payload_words(out, info, result_id);
+        if words.len() as u32 > MAX_PAYLOAD_WORDS {
+            return Err(Error::LayoutOverflow);
+        }
+        for (index, word) in words.into_iter().enumerate() {
+            self.store_word(out, address, PAYLOAD_WORD + index as u32, word);
+        }
+        let next = self.append(
+            out,
+            Op::IAdd,
+            self.uint,
+            vec![Operand::IdRef(count), Operand::IdRef(self.one)],
+        );
+        out.push(inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(self.counter), Operand::IdRef(next)],
+        ));
+        Ok(())
+    }
+
+    fn payload_words(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        info: ScalarInfo,
+        result_id: Word,
+    ) -> Vec<Word> {
+        let mut words = Vec::new();
+        for component in 0..info.components {
+            let scalar = if info.components == 1 {
+                result_id
+            } else {
+                self.append(
+                    out,
+                    Op::CompositeExtract,
+                    info.component_type,
+                    vec![Operand::IdRef(result_id), Operand::LiteralBit32(component)],
+                )
+            };
+            match info.kind {
+                ScalarKind::Bool => words.push(self.append(
+                    out,
+                    Op::Select,
+                    self.uint,
+                    vec![
+                        Operand::IdRef(scalar),
+                        Operand::IdRef(self.one),
+                        Operand::IdRef(self.zero),
+                    ],
+                )),
+                ScalarKind::Uint32 => words.push(scalar),
+                ScalarKind::Int32 | ScalarKind::Float32 => {
+                    let word =
+                        self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(scalar)]);
+                    words.push(word);
+                }
+                ScalarKind::Uint64 => {
+                    words.extend(self.split_u64(out, scalar));
+                }
+                ScalarKind::Int64 | ScalarKind::Float64 => {
+                    let bits =
+                        self.append(out, Op::Bitcast, self.ulong, vec![Operand::IdRef(scalar)]);
+                    words.extend(self.split_u64(out, bits));
+                }
+            }
+        }
+        words
+    }
+
+    fn split_u64(&mut self, out: &mut Vec<Instruction>, value: Word) -> [Word; 2] {
+        let low = self.append(out, Op::UConvert, self.uint, vec![Operand::IdRef(value)]);
+        let shift = self.edit.constant_u64(32);
+        let high = self.append(
+            out,
+            Op::ShiftRightLogical,
+            self.ulong,
+            vec![Operand::IdRef(value), Operand::IdRef(shift)],
+        );
+        let high = self.append(out, Op::UConvert, self.uint, vec![Operand::IdRef(high)]);
+        [low, high]
+    }
+
+    fn store_word(&mut self, out: &mut Vec<Instruction>, address: Word, word: u32, value: Word) {
+        let address = if word == 0 {
+            address
+        } else {
+            let offset = self.edit.constant_u64(u64::from(word).saturating_mul(4));
+            self.append(
+                out,
+                Op::IAdd,
+                self.ulong,
+                vec![Operand::IdRef(address), Operand::IdRef(offset)],
+            )
+        };
+        let pointer = self.append(
+            out,
+            Op::ConvertUToPtr,
+            self.pointer,
+            vec![Operand::IdRef(address)],
+        );
+        out.push(inst(
+            Op::Store,
+            None,
+            None,
+            vec![
+                Operand::IdRef(pointer),
+                Operand::IdRef(value),
+                Operand::MemoryAccess(MemoryAccess::ALIGNED),
+                Operand::LiteralBit32(4),
+            ],
+        ));
+    }
+}
+
+struct Guard {
+    instructions: Vec<Instruction>,
+    merge_label: Word,
+}
+
+fn entry_label(edit: &EditModule, entry: Word) -> Result<Word> {
+    let function = edit
+        .module
+        .functions
+        .iter()
+        .find(|function| function.def_id() == Some(entry))
+        .ok_or(Error::TraceEntry { function: entry })?;
+    function
+        .blocks
+        .first()
+        .ok_or(Error::TraceEntry { function: entry })?
+        .label
+        .as_ref()
+        .and_then(|label| label.result_id)
+        .ok_or(Error::TraceEntry { function: entry })
+}
+
+fn build_guard(
+    edit: &mut EditModule,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    entry: Word,
+    original_label: Word,
+    invocation: Invocation,
+) -> Result<Guard> {
+    let mut out = Vec::new();
+    let boolean = edit.type_bool();
+    let condition = match invocation {
+        Invocation::Vertex { vertex, instance } => {
+            let (vertex_var, vertex_type) =
+                acquire_input(edit, types, decorations, entry, BuiltIn::VertexIndex)?;
+            let (instance_var, instance_type) =
+                acquire_input(edit, types, decorations, entry, BuiltIn::InstanceIndex)?;
+            let vertex_value = emit(
+                edit,
+                &mut out,
+                Op::Load,
+                Some(vertex_type),
+                vec![Operand::IdRef(vertex_var)],
+            );
+            let instance_value = emit(
+                edit,
+                &mut out,
+                Op::Load,
+                Some(instance_type),
+                vec![Operand::IdRef(instance_var)],
+            );
+            let vertex_constant = edit.constant_u32(vertex);
+            let instance_constant = edit.constant_u32(instance);
+            let vertex_match = emit(
+                edit,
+                &mut out,
+                Op::IEqual,
+                Some(boolean),
+                vec![
+                    Operand::IdRef(vertex_value),
+                    Operand::IdRef(vertex_constant),
+                ],
+            );
+            let instance_match = emit(
+                edit,
+                &mut out,
+                Op::IEqual,
+                Some(boolean),
+                vec![
+                    Operand::IdRef(instance_value),
+                    Operand::IdRef(instance_constant),
+                ],
+            );
+            emit(
+                edit,
+                &mut out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![Operand::IdRef(vertex_match), Operand::IdRef(instance_match)],
+            )
+        }
+        Invocation::Fragment { x, y } => {
+            let (coord_var, coord_type) =
+                acquire_input(edit, types, decorations, entry, BuiltIn::FragCoord)?;
+            let coord = emit(
+                edit,
+                &mut out,
+                Op::Load,
+                Some(coord_type),
+                vec![Operand::IdRef(coord_var)],
+            );
+            let component_type = edit.type_float(32);
+            let coord_x = emit(
+                edit,
+                &mut out,
+                Op::CompositeExtract,
+                Some(component_type),
+                vec![Operand::IdRef(coord), Operand::LiteralBit32(0)],
+            );
+            let coord_y = emit(
+                edit,
+                &mut out,
+                Op::CompositeExtract,
+                Some(component_type),
+                vec![Operand::IdRef(coord), Operand::LiteralBit32(1)],
+            );
+            let x0 = edit.constant_f32(x as f32);
+            let x1 = edit.constant_f32(x as f32 + 1.0);
+            let y0 = edit.constant_f32(y as f32);
+            let y1 = edit.constant_f32(y as f32 + 1.0);
+            let x_ge = emit(
+                edit,
+                &mut out,
+                Op::FOrdGreaterThanEqual,
+                Some(boolean),
+                vec![Operand::IdRef(coord_x), Operand::IdRef(x0)],
+            );
+            let x_lt = emit(
+                edit,
+                &mut out,
+                Op::FOrdLessThan,
+                Some(boolean),
+                vec![Operand::IdRef(coord_x), Operand::IdRef(x1)],
+            );
+            let y_ge = emit(
+                edit,
+                &mut out,
+                Op::FOrdGreaterThanEqual,
+                Some(boolean),
+                vec![Operand::IdRef(coord_y), Operand::IdRef(y0)],
+            );
+            let y_lt = emit(
+                edit,
+                &mut out,
+                Op::FOrdLessThan,
+                Some(boolean),
+                vec![Operand::IdRef(coord_y), Operand::IdRef(y1)],
+            );
+            let x_match = emit(
+                edit,
+                &mut out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![Operand::IdRef(x_ge), Operand::IdRef(x_lt)],
+            );
+            let y_match = emit(
+                edit,
+                &mut out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![Operand::IdRef(y_ge), Operand::IdRef(y_lt)],
+            );
+            emit(
+                edit,
+                &mut out,
+                Op::LogicalAnd,
+                Some(boolean),
+                vec![Operand::IdRef(x_match), Operand::IdRef(y_match)],
+            )
+        }
+        Invocation::Compute { x, y, z } => {
+            let (id_var, id_type) =
+                acquire_input(edit, types, decorations, entry, BuiltIn::GlobalInvocationId)?;
+            let value = emit(
+                edit,
+                &mut out,
+                Op::Load,
+                Some(id_type),
+                vec![Operand::IdRef(id_var)],
+            );
+            let uint = edit.type_int(32, false);
+            let mut combined: Option<Word> = None;
+            for (component, target) in [x, y, z].into_iter().enumerate() {
+                let component_value = emit(
+                    edit,
+                    &mut out,
+                    Op::CompositeExtract,
+                    Some(uint),
+                    vec![
+                        Operand::IdRef(value),
+                        Operand::LiteralBit32(component as u32),
+                    ],
+                );
+                let target_constant = edit.constant_u32(target);
+                let matches = emit(
+                    edit,
+                    &mut out,
+                    Op::IEqual,
+                    Some(boolean),
+                    vec![
+                        Operand::IdRef(component_value),
+                        Operand::IdRef(target_constant),
+                    ],
+                );
+                combined = Some(match combined {
+                    None => matches,
+                    Some(previous) => emit(
+                        edit,
+                        &mut out,
+                        Op::LogicalAnd,
+                        Some(boolean),
+                        vec![Operand::IdRef(previous), Operand::IdRef(matches)],
+                    ),
+                });
+            }
+            combined.expect("compute invocation compares three components")
+        }
+    };
+    let merge_label = edit.fresh_id();
+    out.push(inst(
+        Op::SelectionMerge,
+        None,
+        None,
+        vec![
+            Operand::IdRef(merge_label),
+            Operand::SelectionControl(SelectionControl::NONE),
+        ],
+    ));
+    out.push(inst(
+        Op::BranchConditional,
+        None,
+        None,
+        vec![
+            Operand::IdRef(condition),
+            Operand::IdRef(original_label),
+            Operand::IdRef(merge_label),
+        ],
+    ));
+    Ok(Guard {
+        instructions: out,
+        merge_label,
+    })
+}
+
+fn install_guard(edit: &mut EditModule, entry: Word, guard: &mut Guard) -> Result<()> {
+    let function_index = edit
+        .module
+        .functions
+        .iter()
+        .position(|function| function.def_id() == Some(entry))
+        .ok_or(Error::TraceEntry { function: entry })?;
+    let guard_label = edit.fresh_id();
+    let function = &mut edit.module.functions[function_index];
+    let first = function
+        .blocks
+        .first_mut()
+        .ok_or(Error::TraceEntry { function: entry })?;
+    let mut moved = Vec::new();
+    let mut instructions = Vec::with_capacity(first.instructions.len());
+    for instruction in first.instructions.drain(..) {
+        if instruction.class.opcode == Op::Variable {
+            moved.push(instruction);
+        } else {
+            instructions.push(instruction);
+        }
+    }
+    first.instructions = instructions;
+    let mut guard_instructions = moved;
+    guard_instructions.append(&mut guard.instructions);
+    let merge_label = guard.merge_label;
+    let function = &mut edit.module.functions[function_index];
+    function.blocks.insert(
+        0,
+        Block {
+            label: Some(inst(Op::Label, None, Some(guard_label), vec![])),
+            instructions: guard_instructions,
+        },
+    );
+    function.blocks.push(Block {
+        label: Some(inst(Op::Label, None, Some(merge_label), vec![])),
+        instructions: vec![inst(Op::Return, None, None, vec![])],
+    });
+    Ok(())
+}
+
+fn emit(
+    edit: &mut EditModule,
+    out: &mut Vec<Instruction>,
+    opcode: Op,
+    result_type: Option<Word>,
+    operands: Vec<Operand>,
+) -> Word {
+    let id = edit.fresh_id();
+    out.push(inst(opcode, result_type, Some(id), operands));
+    id
+}
+
+fn acquire_input(
+    edit: &mut EditModule,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    entry: Word,
+    built_in: BuiltIn,
+) -> Result<(Word, Word)> {
+    let existing = types.variables.keys().copied().find(|variable| {
+        decorations.built_in(*variable) == Some(built_in)
+            && types
+                .variables
+                .get(variable)
+                .is_some_and(|(_, storage)| *storage == StorageClass::Input)
+    });
+    if let Some(variable) = existing {
+        let (pointer_type, _) = types
+            .variables
+            .get(&variable)
+            .expect("located input variable");
+        let pointee = types
+            .pointee(*pointer_type)
+            .ok_or(Error::TraceInput { variable })?;
+        return Ok((variable, pointee));
+    }
+    let pointee = match built_in {
+        BuiltIn::FragCoord => {
+            let float = edit.type_float(32);
+            edit.type_vector(float, 4)
+        }
+        BuiltIn::GlobalInvocationId => {
+            let uint = edit.type_int(32, false);
+            edit.type_vector(uint, 3)
+        }
+        BuiltIn::VertexIndex | BuiltIn::InstanceIndex => edit.type_int(32, false),
+        _ => unreachable!("trace guard only requests fixed builtins"),
+    };
+    let pointer = edit.type_pointer(StorageClass::Input, pointee);
+    let variable = edit.add_global_variable(pointer, StorageClass::Input);
+    edit.add_decoration(
+        variable,
+        Decoration::BuiltIn,
+        vec![Operand::BuiltIn(built_in)],
+    );
+    if let Some(operands) = edit.entry_point_interface_mut(entry)
+        && !operands
+            .iter()
+            .any(|operand| matches!(operand, Operand::IdRef(id) if *id == variable))
+    {
+        operands.push(Operand::IdRef(variable));
+    }
+    Ok((variable, pointee))
+}
+
+pub fn decode_records(
+    points: &[TracePoint],
+    bytes: &[u8],
+    capacity: u32,
+) -> Result<(Vec<TraceRecord>, bool)> {
+    let needed = (capacity as usize + 1) * RECORD_BYTES as usize;
+    if bytes.len() < needed {
+        return Err(Error::TraceBuffer {
+            bytes: bytes.len(),
+            capacity,
+            needed,
+        });
+    }
+    let mut records = Vec::new();
+    for slot in 0..capacity {
+        let base = slot as usize * RECORD_BYTES as usize;
+        let tag = read_u32(bytes, base);
+        if tag == SENTINEL {
+            break;
+        }
+        let point = points.get(tag as usize).ok_or(Error::TraceRecord {
+            slot,
+            tag,
+            points: points.len() as u32,
+        })?;
+        let mut words = Vec::with_capacity(point.words() as usize);
+        for index in 0..point.words() {
+            let offset = base + (PAYLOAD_WORD + index) as usize * 4;
+            words.push(read_u32(bytes, offset));
+        }
+        records.push(TraceRecord {
+            point: tag,
+            values: decode_values(point, &words),
+        });
+    }
+    let scratch = capacity as usize * RECORD_BYTES as usize;
+    let truncated = read_u32(bytes, scratch) != SENTINEL;
+    Ok((records, truncated))
+}
+
+fn decode_values(point: &TracePoint, words: &[u32]) -> Vec<ScalarValue> {
+    let mut values = Vec::with_capacity(point.components as usize);
+    for component in 0..point.components as usize {
+        let value = match point.kind {
+            ScalarKind::Bool => ScalarValue::Bool(words[component] != 0),
+            ScalarKind::Int32 => ScalarValue::Int32(words[component] as i32),
+            ScalarKind::Uint32 => ScalarValue::Uint32(words[component]),
+            ScalarKind::Float32 => ScalarValue::Float32(f32::from_bits(words[component])),
+            ScalarKind::Int64 => {
+                let bits =
+                    u64::from(words[component * 2]) | (u64::from(words[component * 2 + 1]) << 32);
+                ScalarValue::Int64(bits as i64)
+            }
+            ScalarKind::Uint64 => ScalarValue::Uint64(
+                u64::from(words[component * 2]) | (u64::from(words[component * 2 + 1]) << 32),
+            ),
+            ScalarKind::Float64 => ScalarValue::Float64(f64::from_bits(
+                u64::from(words[component * 2]) | (u64::from(words[component * 2 + 1]) << 32),
+            )),
+        };
+        values.push(value);
+    }
+    values
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("trace buffer holds whole records"),
+    )
+}

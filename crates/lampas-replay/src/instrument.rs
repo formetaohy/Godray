@@ -1,0 +1,248 @@
+use ash::vk;
+use lampas_core::ObjectId;
+use lampas_model::vulkan::{
+    ComputePipeline, GraphicsPipeline, Object, PipelineStage, SpecializationConstant,
+};
+
+use crate::error::{Error, check};
+use crate::object::Scene;
+
+pub struct InstrumentedModule {
+    pub pipeline: ObjectId,
+    pub destination: ObjectId,
+    pub stage: u32,
+    pub module: ObjectId,
+    pub original: ObjectId,
+    pub spirv: Vec<u32>,
+    pub spec_id: u32,
+}
+
+pub struct Instrumentation {
+    pub modules: Vec<InstrumentedModule>,
+    pub size: u64,
+    pub mesh_output: Option<lampas_shader::meshout::MeshOutput>,
+    pub task_output: Option<lampas_shader::meshout::TaskOutput>,
+    pub slots: u64,
+    pub prefixes: Vec<u64>,
+    pub fill: Option<u8>,
+}
+
+pub(crate) struct Output {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub bytes: u64,
+}
+
+pub(crate) fn apply_instrumentation(
+    scene: &mut Scene,
+    context: &crate::context::Context,
+    capture: &lampas_frame::Capture,
+    instrumentation: &Instrumentation,
+) -> Result<Output, Error> {
+    let state = allocate_output(context, instrumentation.size)?;
+    if let Some(fill) = instrumentation.fill {
+        fill_output(context, &state, fill)?;
+    }
+    if !instrumentation.prefixes.is_empty()
+        && let Some(output) = &instrumentation.mesh_output
+    {
+        let stride = u64::from(output.meshlet_stride);
+        let mut bytes: Vec<u8> = Vec::new();
+        for prefix in &instrumentation.prefixes {
+            let offset = prefix
+                .checked_mul(stride)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    Error::UnsupportedCapture(format!(
+                        "meshlet prefix {prefix} at stride {stride} exceeds the offset range the extraction buffer can hold"
+                    ))
+                })?;
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        let length = bytes.len().min(state.bytes as usize) as u64;
+        if length > 0 {
+            let pointer = check("vkMapMemory", unsafe {
+                context
+                    .device
+                    .map_memory(state.memory, 0, length, vk::MemoryMapFlags::empty())
+            })?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    pointer.cast::<u8>(),
+                    length as usize,
+                );
+                context.device.unmap_memory(state.memory);
+            }
+        }
+    }
+    let info = vk::BufferDeviceAddressInfo::default().buffer(state.buffer);
+    let address = context.buffer_address(&info)?;
+    for module in &instrumentation.modules {
+        let create = vk::ShaderModuleCreateInfo::default().code(&module.spirv);
+        let handle = check("vkCreateShaderModule", unsafe {
+            context.device.create_shader_module(&create, None)
+        })?;
+        scene.shaders.insert(module.module, handle);
+        scene.register_owner(module.module, scene.owner(module.pipeline)?);
+    }
+    let mut groups: std::collections::BTreeMap<(ObjectId, ObjectId), Vec<&InstrumentedModule>> =
+        std::collections::BTreeMap::new();
+    for module in &instrumentation.modules {
+        groups
+            .entry((module.pipeline, module.destination))
+            .or_default()
+            .push(module);
+    }
+    for ((pipeline_id, destination), modules) in groups {
+        let Some(entry) = capture.objects.get(pipeline_id) else {
+            return Err(Error::MissingObject(pipeline_id.raw()));
+        };
+        match &entry.object {
+            Object::GraphicsPipeline(pipeline) => {
+                let mut patched: GraphicsPipeline = pipeline.as_ref().clone();
+                for module in &modules {
+                    for stage in patched.stages.iter_mut() {
+                        if stage.stage == module.stage && stage.module == module.original {
+                            stage.module = module.module;
+                            merge_spec_constant(stage, module.spec_id, address);
+                        }
+                    }
+                }
+                let previous = scene.graphics_pipelines.get(&destination).copied();
+                scene.create_graphics_pipeline(context, destination, &patched)?;
+                let handle = *scene
+                    .graphics_pipelines
+                    .get(&destination)
+                    .expect("instrumented graphics pipeline was created");
+                if let Some(previous) = previous
+                    && previous != handle
+                {
+                    unsafe { context.device.destroy_pipeline(previous, None) };
+                }
+            }
+            Object::ComputePipeline(pipeline) => {
+                let mut patched: ComputePipeline = pipeline.clone();
+                for module in &modules {
+                    if patched.stage.stage == module.stage
+                        && patched.stage.module == module.original
+                    {
+                        patched.stage.module = module.module;
+                        merge_spec_constant(&mut patched.stage, module.spec_id, address);
+                    }
+                }
+                let previous = scene.compute_pipelines.get(&destination).copied();
+                scene.create_compute_pipeline(context, destination, &patched)?;
+                let handle = *scene
+                    .compute_pipelines
+                    .get(&destination)
+                    .expect("instrumented compute pipeline was created");
+                if let Some(previous) = previous
+                    && previous != handle
+                {
+                    unsafe { context.device.destroy_pipeline(previous, None) };
+                }
+            }
+            _ => return Err(Error::MissingObject(pipeline_id.raw())),
+        }
+    }
+    Ok(state)
+}
+
+pub(crate) fn merge_spec_constant(stage: &mut PipelineStage, spec_id: u32, address: u64) {
+    let offset = stage.specialization.data.len() as u32;
+    stage
+        .specialization
+        .data
+        .extend_from_slice(&address.to_le_bytes());
+    stage
+        .specialization
+        .constants
+        .retain(|constant| constant.id != spec_id);
+    stage.specialization.constants.push(SpecializationConstant {
+        id: spec_id,
+        offset,
+        size: 8,
+    });
+}
+
+fn allocate_output(context: &crate::context::Context, size: u64) -> Result<Output, Error> {
+    let info = vk::BufferCreateInfo::default()
+        .size(size.max(1))
+        .usage(
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = check("vkCreateBuffer", unsafe {
+        context.device.create_buffer(&info, None)
+    })?;
+    let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+    let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let memory_type = context
+        .find_memory_type(
+            requirements.memory_type_bits,
+            visible,
+            vk::MemoryPropertyFlags::empty(),
+        )
+        .ok_or(Error::UnsupportedCapture(
+            "instrumentation found no host visible memory for its output buffer".to_owned(),
+        ))?;
+    let mut address_info =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size.max(1))
+        .memory_type_index(memory_type)
+        .push_next(&mut address_info);
+    let memory = check("vkAllocateMemory", unsafe {
+        context.device.allocate_memory(&allocate, None)
+    })?;
+    check("vkBindBufferMemory", unsafe {
+        context.device.bind_buffer_memory(buffer, memory, 0)
+    })?;
+    Ok(Output {
+        buffer,
+        memory,
+        bytes: requirements.size.max(1),
+    })
+}
+
+fn fill_output(context: &crate::context::Context, state: &Output, byte: u8) -> Result<(), Error> {
+    let size = state.bytes.max(1);
+    let pointer = check("vkMapMemory", unsafe {
+        context
+            .device
+            .map_memory(state.memory, 0, size, vk::MemoryMapFlags::empty())
+    })?;
+    unsafe {
+        std::ptr::write_bytes(pointer.cast::<u8>(), byte, size as usize);
+        context.device.unmap_memory(state.memory);
+    }
+    Ok(())
+}
+
+pub(crate) fn read_output(
+    context: &crate::context::Context,
+    state: &Output,
+    size: u64,
+) -> Result<Vec<u8>, Error> {
+    let size = size.min(state.bytes).max(1);
+    let pointer = check("vkMapMemory", unsafe {
+        context
+            .device
+            .map_memory(state.memory, 0, size, vk::MemoryMapFlags::empty())
+    })?;
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec();
+    unsafe {
+        context.device.unmap_memory(state.memory);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn destroy_output(context: &crate::context::Context, state: Output) {
+    unsafe {
+        context.device.destroy_buffer(state.buffer, None);
+        context.device.free_memory(state.memory, None);
+    }
+}

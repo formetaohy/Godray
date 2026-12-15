@@ -148,6 +148,10 @@ pub enum Error {
     CapturesDiffer,
     #[error("{0}")]
     Minimize(lampas_minimize::oracle::Error),
+    #[error("shader trace records must be between 1 and {max}")]
+    ShaderTraceRecords { max: u32 },
+    #[error("shader trace selection: {0}")]
+    ShaderTraceSelection(&'static str),
     #[error("{0}")]
     Update(#[from] update::Error),
 }
@@ -173,6 +177,13 @@ impl Error {
 enum ContentStageArg {
     Start,
     End,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ShaderTraceArg {
+    Vertex,
+    Fragment,
+    Compute,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -527,6 +538,45 @@ enum Command {
         )]
         events: usize,
         #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        validate: bool,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
+    #[command(about = "Trace the scalar values a shader invocation computes")]
+    ShaderTrace {
+        capture: PathBuf,
+        #[arg(help = "Event id of the draw or dispatch from the events listing")]
+        event: u32,
+        #[arg(long, value_enum, help = "Shader stage to trace")]
+        stage: ShaderTraceArg,
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["X", "Y"],
+            help = "Fragment invocation pixel coordinates"
+        )]
+        pixel: Option<Vec<u32>>,
+        #[arg(long, help = "Vertex invocation vertex index")]
+        vertex: Option<u32>,
+        #[arg(long, default_value_t = 0, help = "Vertex invocation instance index")]
+        instance: u32,
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["X", "Y", "Z"],
+            help = "Compute invocation global id"
+        )]
+        invocation: Option<Vec<u32>>,
+        #[arg(
+            long,
+            default_value_t = 4096,
+            help = "Maximum number of trace records to keep"
+        )]
+        records: u32,
+        #[arg(long, help = "Enable the Vulkan validation layer during tracing")]
         validate: bool,
         #[arg(
             long,
@@ -1238,6 +1288,40 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             )?;
             report::history(&history)
         }
+        Command::ShaderTrace {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            records,
+            validate,
+            frame,
+        } => {
+            let invocation = trace_invocation(
+                stage,
+                pixel.as_deref(),
+                vertex,
+                instance,
+                invocation.as_deref(),
+            )?;
+            if records == 0 || records > lampas_shader::trace::MAX_CAPACITY {
+                return Err(Error::ShaderTraceRecords {
+                    max: lampas_shader::trace::MAX_CAPACITY,
+                });
+            }
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let mut data = entry.borrow_mut();
+            data.attach_content(&capture, |frame_id, _, content_stage| {
+                frame_id == index && content_stage == ContentStage::Start
+            })?;
+            let trace =
+                lampas_replay::trace::trace(&data, index, event, invocation, validate, records)?;
+            report::shader_trace(&trace)
+        }
         Command::Shaders {
             capture,
             dump,
@@ -1400,6 +1484,64 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Update => update::run()?,
     };
     Ok(output)
+}
+
+fn trace_invocation(
+    stage: ShaderTraceArg,
+    pixel: Option<&[u32]>,
+    vertex: Option<u32>,
+    instance: u32,
+    invocation: Option<&[u32]>,
+) -> Result<lampas_shader::trace::Invocation, Error> {
+    match stage {
+        ShaderTraceArg::Vertex => {
+            if pixel.is_some() || invocation.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "vertex tracing selects its invocation with --vertex and --instance",
+                ));
+            }
+            let vertex = vertex.ok_or(Error::ShaderTraceSelection(
+                "vertex tracing requires --vertex",
+            ))?;
+            Ok(lampas_shader::trace::Invocation::Vertex { vertex, instance })
+        }
+        ShaderTraceArg::Fragment => {
+            if vertex.is_some() || invocation.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "fragment tracing selects its invocation with --pixel",
+                ));
+            }
+            let pixel = pixel.ok_or(Error::ShaderTraceSelection(
+                "fragment tracing requires --pixel X Y",
+            ))?;
+            let [x, y] = pixel else {
+                return Err(Error::ShaderTraceSelection(
+                    "fragment tracing requires two pixel coordinates",
+                ));
+            };
+            Ok(lampas_shader::trace::Invocation::Fragment { x: *x, y: *y })
+        }
+        ShaderTraceArg::Compute => {
+            if pixel.is_some() || vertex.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "compute tracing selects its invocation with --invocation X Y Z",
+                ));
+            }
+            let invocation = invocation.ok_or(Error::ShaderTraceSelection(
+                "compute tracing requires --invocation X Y Z",
+            ))?;
+            let [x, y, z] = invocation else {
+                return Err(Error::ShaderTraceSelection(
+                    "compute tracing requires three invocation coordinates",
+                ));
+            };
+            Ok(lampas_shader::trace::Invocation::Compute {
+                x: *x,
+                y: *y,
+                z: *z,
+            })
+        }
+    }
 }
 
 fn mesh_geometry_text(

@@ -354,3 +354,49 @@ fn multi_device_capture_attributes_resources_and_submissions() {
     assert!(text.contains("d0.q7"), "{text}");
     assert!(text.contains("d1.q9"), "{text}");
 }
+
+#[test]
+fn shader_trace_reports_typed_invocation_records() {
+    let trace = lampas_replay::trace::Trace {
+        pipeline: ObjectId::from_raw(16),
+        shader: ObjectId::from_raw(15),
+        stage: lampas_shader::trace::TraceStage::Fragment,
+        invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        points: vec![
+            lampas_shader::trace::TracePoint {
+                result_id: 7,
+                instruction: "%7 = OpFAdd %float %5 %5".to_owned(),
+                kind: lampas_shader::trace::ScalarKind::Float32,
+                components: 1,
+            },
+            lampas_shader::trace::TracePoint {
+                result_id: 8,
+                instruction: "%8 = OpCompositeConstruct %uint".to_owned(),
+                kind: lampas_shader::trace::ScalarKind::Uint32,
+                components: 2,
+            },
+        ],
+        records: vec![
+            lampas_shader::trace::TraceRecord {
+                point: 0,
+                values: vec![lampas_shader::trace::ScalarValue::Float32(1.5)],
+            },
+            lampas_shader::trace::TraceRecord {
+                point: 1,
+                values: vec![
+                    lampas_shader::trace::ScalarValue::Uint32(7),
+                    lampas_shader::trace::ScalarValue::Int32(-2),
+                ],
+            },
+        ],
+        capacity: 4096,
+        truncated: true,
+    };
+    let text = lampas_cli::report::shader_trace(&trace);
+    let expected = "\
+trace pipeline 16 shader 15 stage fragment invocation pixel 3,4 records 2 capacity 4096 truncated 1
+1 %7 = OpFAdd %float %5 %5 => 1.5
+2 %8 = OpCompositeConstruct %uint => 7,-2
+";
+    assert_eq!(text, expected);
+}

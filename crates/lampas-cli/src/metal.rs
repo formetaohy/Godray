@@ -473,7 +473,10 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         | Command::Submissions { capture, .. }
         | Command::Timing { capture, .. }
         | Command::Profile { capture, .. }
-        | Command::Minimize { capture, .. } => unsupported_if_metal(capture, command_name(command)),
+        | Command::Minimize { capture, .. }
+        | Command::ShaderTrace { capture, .. } => {
+            unsupported_if_metal(capture, command_name(command))
+        }
         Command::Diff { left, .. } => unsupported_if_metal(left, "diff"),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
@@ -552,6 +555,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Timing { .. } => "timing",
         Command::Profile { .. } => "profile",
         Command::Minimize { .. } => "minimize",
+        Command::ShaderTrace { .. } => "shader-trace",
         _ => "command",
     }
 }

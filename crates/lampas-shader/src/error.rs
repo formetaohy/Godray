@@ -48,6 +48,22 @@ pub enum Error {
     UnpreservedInstruction { opcode: u32 },
     #[error("spir-v module uses annotation {value} that lampas cannot interpret")]
     UnsupportedAnnotation { value: u32 },
+    #[error("trace capacity {capacity} is outside 1..={max}")]
+    TraceCapacity { capacity: u32, max: u32 },
+    #[error("trace output buffer holds {bytes} bytes, but capacity {capacity} needs {needed}")]
+    TraceBuffer {
+        bytes: usize,
+        capacity: u32,
+        needed: usize,
+    },
+    #[error(
+        "trace record slot {slot} carries point {tag}, but only {points} points were instrumented"
+    )]
+    TraceRecord { slot: u32, tag: u32, points: u32 },
+    #[error("shader entry point function %{function} has no entry block label")]
+    TraceEntry { function: u32 },
+    #[error("shader input variable %{variable} has no typed pointer pointee")]
+    TraceInput { variable: u32 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

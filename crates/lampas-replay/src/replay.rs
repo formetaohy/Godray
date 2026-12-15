@@ -415,10 +415,39 @@ pub fn execute_instrumented(
     instrumentation: &crate::mesh::MeshInstrumentation,
     patch: Option<&crate::mesh::MeshPatch>,
 ) -> Result<Vec<u8>, Error> {
-    let (_, _, bytes) = execute_core(capture, options, Some((instrumentation, patch)))?;
+    let (_, _, bytes) = execute_core(capture, options, Some(Probe::Mesh(instrumentation, patch)))?;
     bytes.ok_or(Error::UnsupportedCapture(
         "mesh extraction replay produced no output".to_owned(),
     ))
+}
+
+pub(crate) fn execute_traced(
+    capture: &Capture,
+    options: &Options,
+    instrumentation: &crate::trace::TraceInstrumentation,
+) -> Result<Vec<u8>, Error> {
+    let (_, _, bytes) = execute_core(capture, options, Some(Probe::Trace(instrumentation)))?;
+    bytes.ok_or(Error::UnsupportedCapture(
+        "shader trace replay produced no output".to_owned(),
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum Probe<'a> {
+    Mesh(
+        &'a crate::instrument::Instrumentation,
+        Option<&'a crate::mesh::MeshPatch>,
+    ),
+    Trace(&'a crate::trace::TraceInstrumentation),
+}
+
+impl<'a> Probe<'a> {
+    const fn instrumentation(self) -> &'a crate::instrument::Instrumentation {
+        match self {
+            Self::Mesh(instrumentation, _) => instrumentation,
+            Self::Trace(trace) => &trace.instrumentation,
+        }
+    }
 }
 
 fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_frame::Frame), Error> {
@@ -515,21 +544,15 @@ fn adopt_execution_graph_nodes(
 fn execute_core(
     capture: &Capture,
     options: &Options,
-    instrumentation: Option<(
-        &crate::mesh::MeshInstrumentation,
-        Option<&crate::mesh::MeshPatch>,
-    )>,
+    probe: Option<Probe>,
 ) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
-    execute_core_with(capture, options, instrumentation, None)
+    execute_core_with(capture, options, probe, None)
 }
 
 fn execute_core_with(
     capture: &Capture,
     options: &Options,
-    instrumentation: Option<(
-        &crate::mesh::MeshInstrumentation,
-        Option<&crate::mesh::MeshPatch>,
-    )>,
+    probe: Option<Probe>,
     provided_federation: Option<crate::federation::Federation>,
 ) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
     if !capture.blockers.is_empty() {
@@ -558,11 +581,9 @@ fn execute_core_with(
     trace("create federation");
     let federation = match provided_federation {
         Some(federation) => federation,
-        None => crate::federation::Federation::create_with(
-            capture,
-            options.validate,
-            instrumentation.is_some(),
-        )?,
+        None => {
+            crate::federation::Federation::create_with(capture, options.validate, probe.is_some())?
+        }
     };
     trace("plan custom border colors");
     crate::bordercolor::plan_private(&federation, capture);
@@ -610,7 +631,7 @@ fn execute_core_with(
             ));
         }
     }
-    let needs_early_compilation = instrumentation.is_some()
+    let needs_early_compilation = probe.is_some()
         || !compiling.is_empty()
             && (capture_has_ray_tracing(capture) || capture_has_execution_graph(capture));
     if needs_early_compilation {
@@ -644,7 +665,7 @@ fn execute_core_with(
         &mut warnings,
         &mut patcher,
     )?;
-    if let Some((_, Some(patch))) = instrumentation {
+    if let Some(Probe::Mesh(_, Some(patch))) = probe {
         write_mesh_patch(&mut scene, &federation, capture, frame, patch)?;
     }
     trace("apply custom border colors");
@@ -733,23 +754,38 @@ fn execute_core_with(
         host_joined: BTreeSet::new(),
         cross_joined: BTreeSet::new(),
         cross_signals: BTreeMap::new(),
+        trace_window: None,
     };
     replayer.mark_host_descriptor_spans(capture, frame);
-    let instrumentation_realm = match &instrumentation {
-        Some((instrumentation, _)) => match instrumentation.modules.first() {
+    let instrumentation_realm = match probe {
+        Some(probe) => match probe.instrumentation().modules.first() {
             Some(module) => replayer.federation.realm_of(capture, module.pipeline)?,
             None => 0,
         },
         None => 0,
     };
-    let extraction = match instrumentation {
-        Some((instrumentation, _)) => Some(crate::mesh::apply_instrumentation(
-            &mut replayer.scene,
-            replayer.federation.realm(instrumentation_realm),
-            capture,
-            instrumentation,
-        )?),
-        None => None,
+    let (instrumentation, extraction) = match probe {
+        Some(probe) => {
+            let instrumentation = probe.instrumentation();
+            let state = crate::instrument::apply_instrumentation(
+                &mut replayer.scene,
+                replayer.federation.realm(instrumentation_realm),
+                capture,
+                instrumentation,
+            )?;
+            if let Probe::Trace(trace) = probe {
+                replayer.trace_window = Some(TraceWindow {
+                    original: trace.pipeline,
+                    alternate: trace.alternate,
+                    bind_point: trace.bind_point,
+                    start: trace.start,
+                    end: trace.end,
+                    active: false,
+                });
+            }
+            (Some(instrumentation), Some(state))
+        }
+        None => (None, None),
     };
     trace("micromap prestate");
     replayer.execute_micromap_prestate(capture, frame)?;
@@ -762,7 +798,7 @@ fn execute_core_with(
     trace("execute");
     replayer.execute(capture, frame, &sparse_binds, &model, options.profile)?;
     let bytes = match (instrumentation, extraction) {
-        (Some((instrumentation, _)), Some(state)) => {
+        (Some(instrumentation), Some(state)) => {
             check("vkDeviceWaitIdle", unsafe {
                 replayer
                     .federation
@@ -772,8 +808,8 @@ fn execute_core_with(
             })?;
             let size = instrumentation.size;
             let realm = replayer.federation.realm(instrumentation_realm);
-            let bytes = crate::mesh::read_output(realm, &state, size)?;
-            crate::mesh::destroy_output(realm, state);
+            let bytes = crate::instrument::read_output(realm, &state, size)?;
+            crate::instrument::destroy_output(realm, state);
             Some(bytes)
         }
         _ => None,
@@ -977,6 +1013,16 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
 }
 
 #[derive(Clone, Copy, Debug)]
+struct TraceWindow {
+    original: ObjectId,
+    alternate: ObjectId,
+    bind_point: u32,
+    start: u32,
+    end: u32,
+    active: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct VariantWindow {
     kind: lampas_frame::history::VariantKind,
     start: u32,
@@ -1056,6 +1102,7 @@ struct Replayer {
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
     variant: Option<VariantWindow>,
+    trace_window: Option<TraceWindow>,
     truncated: bool,
     patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
@@ -1906,6 +1953,47 @@ impl Replayer {
         Ok(Some(handle))
     }
 
+    fn apply_trace_window(&mut self, buffer: vk::CommandBuffer, ordinal: u32) -> Result<(), Error> {
+        let Some(window) = self.trace_window else {
+            return Ok(());
+        };
+        if ordinal != window.start || window.active {
+            return Ok(());
+        }
+        if self
+            .bound_pipelines
+            .get(&(buffer, window.bind_point))
+            .copied()
+            != Some(window.original)
+        {
+            return Ok(());
+        }
+        let handle = match window.bind_point {
+            raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => *self
+                .scene
+                .graphics_pipelines
+                .get(&window.alternate)
+                .ok_or(Error::MissingObject(window.alternate.raw()))?,
+            raw if raw == vk::PipelineBindPoint::COMPUTE.as_raw() as u32 => *self
+                .scene
+                .compute_pipelines
+                .get(&window.alternate)
+                .ok_or(Error::MissingObject(window.alternate.raw()))?,
+            _ => return Err(Error::UnsupportedCommand("shader trace bind point")),
+        };
+        unsafe {
+            self.realm().device.cmd_bind_pipeline(
+                buffer,
+                vk::PipelineBindPoint::from_raw(window.bind_point as i32),
+                handle,
+            )
+        };
+        if let Some(window) = self.trace_window.as_mut() {
+            window.active = true;
+        }
+        Ok(())
+    }
+
     fn record_command(
         &mut self,
         capture: &Capture,
@@ -1918,6 +2006,7 @@ impl Replayer {
         ordinal: u32,
     ) -> Result<(), Error> {
         self.apply_variant(capture, buffer, ordinal)?;
+        self.apply_trace_window(buffer, ordinal)?;
         if self.suspended.is_some()
             && !matches!(
                 command,
@@ -2025,7 +2114,30 @@ impl Replayer {
                 bind_point,
                 pipeline,
             } => {
-                let handle = if *bind_point == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 {
+                let trace_handle = self
+                    .trace_window
+                    .filter(|window| {
+                        window.original == *pipeline
+                            && window.bind_point == *bind_point
+                            && ordinal >= window.start
+                            && ordinal < window.end
+                    })
+                    .map(|window| window.alternate);
+                let handle = if let Some(alternate) = trace_handle {
+                    match *bind_point {
+                        raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => *self
+                            .scene
+                            .graphics_pipelines
+                            .get(&alternate)
+                            .ok_or(Error::MissingObject(alternate.raw()))?,
+                        raw if raw == vk::PipelineBindPoint::COMPUTE.as_raw() as u32 => *self
+                            .scene
+                            .compute_pipelines
+                            .get(&alternate)
+                            .ok_or(Error::MissingObject(alternate.raw()))?,
+                        _ => return Err(Error::UnsupportedCommand("shader trace bind point")),
+                    }
+                } else if *bind_point == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 {
                     match self.variant_pipeline_in_window(capture, *pipeline, ordinal)? {
                         Some(handle) => handle,
                         None => *self

@@ -2,10 +2,7 @@ use std::collections::HashMap;
 
 use rspirv::dr::Instruction;
 use rspirv::dr::Operand;
-use rspirv::spirv::{
-    AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, MemoryAccess, Op,
-    StorageClass, Word,
-};
+use rspirv::spirv::{BuiltIn, Decoration, ExecutionModel, MemoryAccess, Op, StorageClass, Word};
 
 use crate::error::{Error, Result};
 use crate::interface::{
@@ -13,7 +10,7 @@ use crate::interface::{
 };
 use crate::rewrite::{
     ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, TypeNode, apply_insertions,
-    id_ref, inst,
+    emit_address_spec_constant, id_ref, inst, prepare_physical_module, resolve_instrument_spec_id,
 };
 
 pub const MESH_COUNTS_OFFSET: u32 = 0;
@@ -316,9 +313,9 @@ pub fn instrument(words: &[u32], config: &InstrumentConfig) -> Result<Instrument
             stage: "mesh or task",
         });
     }
-    prepare_module(&mut edit);
-    let spec_id = resolve_spec_id(config, &constants)?;
-    let base_addr = emit_spec_constant(&mut edit, spec_id);
+    prepare_physical_module(&mut edit);
+    let spec_id = resolve_instrument_spec_id(&edit, config.spec_id)?;
+    let base_addr = emit_address_spec_constant(&mut edit, spec_id);
     let task = interface.task;
     let relay_payload = match &config.relay {
         Some(task_words) if task => {
@@ -366,44 +363,6 @@ pub fn instrument(words: &[u32], config: &InstrumentConfig) -> Result<Instrument
         mesh_output,
         task_output,
     })
-}
-
-fn resolve_spec_id(config: &InstrumentConfig, constants: &ConstantIndex) -> Result<u32> {
-    match config.spec_id {
-        Some(spec_id) => {
-            if constants.spec_ids.contains_key(&spec_id) {
-                return Err(Error::SpecIdConflict { spec_id });
-            }
-            Ok(spec_id)
-        }
-        None => {
-            let mut candidate = DEFAULT_SPEC_ID;
-            while constants.spec_ids.contains_key(&candidate) {
-                candidate += 1;
-            }
-            Ok(candidate)
-        }
-    }
-}
-
-fn prepare_module(edit: &mut EditModule) {
-    edit.add_capability(Capability::PhysicalStorageBufferAddresses);
-    edit.add_capability(Capability::Int64);
-    edit.add_extension("SPV_KHR_physical_storage_buffer");
-    edit.set_addressing_model(AddressingModel::PhysicalStorageBuffer64);
-}
-
-fn emit_spec_constant(edit: &mut EditModule, spec_id: u32) -> Word {
-    let ulong = edit.type_int(64, false);
-    let id = edit.fresh_id();
-    edit.module.types_global_values.push(inst(
-        Op::SpecConstant,
-        Some(ulong),
-        Some(id),
-        vec![Operand::LiteralBit64(0)],
-    ));
-    edit.add_decoration(id, Decoration::SpecId, vec![Operand::LiteralBit32(spec_id)]);
-    id
 }
 
 fn entry_functions(edit: &EditModule, model: ExecutionModel) -> Vec<Word> {
