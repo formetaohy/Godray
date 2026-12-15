@@ -638,6 +638,14 @@ impl FrameOpIndexCache {
                     }
                 }
                 FrameOp::SparseBind(_) => sparse.push(position),
+                FrameOp::HostEvent(event)
+                    if matches!(
+                        &event.kind,
+                        lampas_model::vulkan::HostEventKind::OpticalFlowBind { .. }
+                    ) =>
+                {
+                    sparse.push(position);
+                }
                 FrameOp::Present(_)
                 | FrameOp::HostEvent(_)
                 | FrameOp::EventStates(_)

@@ -2773,6 +2773,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             stencil_usage: None,
             external_handle_types: 0,
             downsample_factors: None,
+            optical_flow_usage: None,
             initial_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),
         });
@@ -4584,6 +4585,184 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
         );
     }
     result
+}
+
+pub unsafe extern "system" fn create_optical_flow_session(
+    device: vk::Device,
+    create_info: *const vk::OpticalFlowSessionCreateInfoNV<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    session: *mut vk::OpticalFlowSessionNV,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_optical_flow_session,
+        "vkCreateOpticalFlowSessionNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, session) };
+    if result != vk::Result::SUCCESS || create_info.is_null() || session.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    if !info.p_next.is_null() {
+        state::blocker_now(
+            "vkCreateOpticalFlowSessionNV carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    let created = unsafe { *session };
+    let model = lampas_model::vulkan::OpticalFlowSession {
+        width: info.width,
+        height: info.height,
+        image_format: info.image_format.as_raw() as u32,
+        flow_vector_format: info.flow_vector_format.as_raw() as u32,
+        cost_format: info.cost_format.as_raw() as u32,
+        output_grid_size: info.output_grid_size.as_raw(),
+        hint_grid_size: info.hint_grid_size.as_raw(),
+        performance_level: info.performance_level.as_raw() as u32,
+        flags: info.flags.as_raw(),
+    };
+    let id = state::register_object_shared(
+        device,
+        ObjectKind::OpticalFlowSession,
+        handle_of(created),
+        Object::OpticalFlowSession(model),
+        ResourceEntry::Other,
+    );
+    state::tables()
+        .optical_flow_sessions
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, [None; 9]);
+    result
+}
+
+pub unsafe extern "system" fn destroy_optical_flow_session(
+    device: vk::Device,
+    session: vk::OpticalFlowSessionNV,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_optical_flow_session,
+        "vkDestroyOpticalFlowSessionNV",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device, session, allocator) };
+    state::destroy_object_shared(ObjectKind::OpticalFlowSession, handle_of(session));
+}
+
+pub unsafe extern "system" fn bind_optical_flow_session_image(
+    device: vk::Device,
+    session: vk::OpticalFlowSessionNV,
+    binding_point: vk::OpticalFlowSessionBindingPointNV,
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind) = state::next_function(
+        next.bind_optical_flow_session_image,
+        "vkBindOpticalFlowSessionImageNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { bind(device, session, binding_point, view, layout) };
+    if result != vk::Result::SUCCESS || !state::tables().capturing() {
+        return result;
+    }
+    let session_id = state::object_id_of(ObjectKind::OpticalFlowSession, handle_of(session));
+    let view_id = if view.is_null() {
+        ObjectId::NONE
+    } else {
+        state::object_id_of(ObjectKind::ImageView, handle_of(view))
+    };
+    if session_id.is_none() {
+        state::warning_now(
+            "vkBindOpticalFlowSessionImageNV bound a session whose creation the capture did not record"
+                .to_owned(),
+        );
+        return result;
+    }
+    let binding = binding_point.as_raw() as u32;
+    state::set_optical_flow_binding(session_id, binding, view_id, layout.as_raw() as u32);
+    if !view_id.is_none()
+        && let Some(image) = crate::emit::image_of_view_shared(view_id)
+    {
+        state::note_optical_flow_resource(image);
+    }
+    state::layer().record_host_wait(lampas_model::vulkan::HostEventKind::OpticalFlowBind {
+        session: session_id,
+        binding,
+        view: view_id,
+        layout: layout.as_raw() as u32,
+    });
+    result
+}
+
+pub unsafe extern "system" fn optical_flow_execute(
+    command_buffer: vk::CommandBuffer,
+    session: vk::OpticalFlowSessionNV,
+    execute_info: *const vk::OpticalFlowExecuteInfoNV<'_>,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(execute) =
+                state::next_function(next.cmd_optical_flow_execute, "vkCmdOpticalFlowExecuteNV")
+            else {
+                crate::coverage::abort_unresolved("vkCmdOpticalFlowExecuteNV");
+            };
+            unsafe { execute(command_buffer, session, execute_info) };
+            if !state::tables().capturing() || execute_info.is_null() {
+                return;
+            }
+            let info = unsafe { &*execute_info };
+            if !info.p_next.is_null() {
+                state::blocker_now(
+                    "vkCmdOpticalFlowExecuteNV carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            let session_id =
+                state::object_id_of(ObjectKind::OpticalFlowSession, handle_of(session));
+            if session_id.is_none() {
+                state::warning_now(
+                    "vkCmdOpticalFlowExecuteNV referenced a session whose creation the capture did not record"
+                        .to_owned(),
+                );
+            }
+            let regions = if info.region_count == 0 {
+                Vec::new()
+            } else if info.p_regions.is_null() {
+                state::blocker_now(
+                    "vkCmdOpticalFlowExecuteNV declared regions with a null region pointer"
+                        .to_owned(),
+                );
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(info.p_regions, info.region_count as usize) }
+                    .iter()
+                    .map(|region| lampas_model::vulkan::Rect {
+                        offset: [region.offset.x, region.offset.y],
+                        extent: [region.extent.width, region.extent.height],
+                    })
+                    .collect()
+            };
+            crate::emit::optical_flow::execute(entry, session_id, info.flags.as_raw(), regions);
+        },
+        || {},
+    );
 }
 
 #[cfg(test)]

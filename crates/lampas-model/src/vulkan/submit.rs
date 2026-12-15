@@ -502,13 +502,36 @@ impl Present {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEventKind {
-    Event { event: ObjectId, set: bool },
-    FenceWait { fences: Vec<ObjectId>, all: bool },
-    SemaphoreWait { semaphores: Vec<(ObjectId, u64)> },
-    QueueIdle { queue: u32 },
-    SemaphoreSignal { semaphore: ObjectId, value: u64 },
-    FenceReset { fences: Vec<ObjectId> },
-    EventWait { event: ObjectId },
+    Event {
+        event: ObjectId,
+        set: bool,
+    },
+    FenceWait {
+        fences: Vec<ObjectId>,
+        all: bool,
+    },
+    SemaphoreWait {
+        semaphores: Vec<(ObjectId, u64)>,
+    },
+    QueueIdle {
+        queue: u32,
+    },
+    SemaphoreSignal {
+        semaphore: ObjectId,
+        value: u64,
+    },
+    FenceReset {
+        fences: Vec<ObjectId>,
+    },
+    EventWait {
+        event: ObjectId,
+    },
+    OpticalFlowBind {
+        session: ObjectId,
+        binding: u32,
+        view: ObjectId,
+        layout: u32,
+    },
 }
 
 impl HostEventKind {
@@ -519,6 +542,7 @@ impl HostEventKind {
     const SEMAPHORE_SIGNAL: u8 = 4;
     const FENCE_RESET: u8 = 5;
     const EVENT_WAIT: u8 = 6;
+    const OPTICAL_FLOW_BIND: u8 = 7;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -563,6 +587,18 @@ impl HostEventKind {
                 writer.u8(Self::EVENT_WAIT);
                 writer.u32(event.raw());
             }
+            Self::OpticalFlowBind {
+                session,
+                binding,
+                view,
+                layout,
+            } => {
+                writer.u8(Self::OPTICAL_FLOW_BIND);
+                writer.u32(session.raw());
+                writer.u32(*binding);
+                writer.u32(view.raw());
+                writer.u32(*layout);
+            }
         }
         Ok(())
     }
@@ -594,6 +630,12 @@ impl HostEventKind {
             },
             Self::EVENT_WAIT => Self::EventWait {
                 event: ObjectId::from_raw(reader.u32()?),
+            },
+            Self::OPTICAL_FLOW_BIND => Self::OpticalFlowBind {
+                session: ObjectId::from_raw(reader.u32()?),
+                binding: reader.u32()?,
+                view: ObjectId::from_raw(reader.u32()?),
+                layout: reader.u32()?,
             },
             kind => {
                 return Err(crate::error::Error::UnknownTag {

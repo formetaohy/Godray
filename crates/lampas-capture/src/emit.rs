@@ -12,6 +12,7 @@ pub mod dynamic;
 pub mod indirect;
 pub mod marker;
 pub mod micromap;
+pub mod optical_flow;
 pub mod render;
 pub mod rt;
 pub mod sync;

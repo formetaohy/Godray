@@ -420,6 +420,7 @@ pub struct Scene {
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
     micromap_destroys: Vec<Option<vk::PFN_vkDestroyMicromapEXT>>,
+    optical_flow_session_destroys: Vec<Option<vk::PFN_vkDestroyOpticalFlowSessionNV>>,
     pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
     scratch: Vec<Option<ScratchBuffer>>,
     scratch_generation: u64,
@@ -432,6 +433,7 @@ pub struct Scene {
     pub buffer_addresses: HashMap<ObjectId, vk::DeviceAddress>,
     pub acceleration_structures: HashMap<ObjectId, AccelerationStructureResources>,
     pub micromaps: HashMap<ObjectId, MicromapResources>,
+    pub optical_flow_sessions: HashMap<ObjectId, vk::OpticalFlowSessionNV>,
     pub micromap_pnext:
         std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
@@ -557,6 +559,11 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_micromap)
                 .collect(),
+            optical_flow_session_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_optical_flow_session)
+                .collect(),
             descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
             scratch: (0..realm_count).map(|_| None).collect(),
             scratch_generation: 0,
@@ -574,6 +581,7 @@ impl Scene {
             buffer_addresses: HashMap::new(),
             acceleration_structures: HashMap::new(),
             micromaps: HashMap::new(),
+            optical_flow_sessions: HashMap::new(),
             micromap_pnext: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
@@ -752,6 +760,15 @@ impl Scene {
                     scene.create_shader(context, entry.id, shader)?;
                 }
                 _ => {}
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::OpticalFlowSession(session) = &entry.object {
+                scene.create_optical_flow_session(
+                    federation.object_realm(capture, entry.id)?,
+                    entry.id,
+                    session,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
@@ -2555,6 +2572,13 @@ impl Scene {
             raw.p_next = create.p_next;
             create.p_next = (raw as *const DownsampledPictureImageCreateInfoRaw).cast();
         }
+        let mut optical_flow = image.optical_flow_usage.map(|usage| {
+            vk::OpticalFlowImageFormatInfoNV::default()
+                .usage(vk::OpticalFlowUsageFlagsNV::from_raw(usage))
+        });
+        if let Some(info) = optical_flow.as_mut() {
+            create = create.push_next(info);
+        }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
         })?;
@@ -3435,6 +3459,58 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn optical_flow_session(&self, id: ObjectId) -> Result<vk::OpticalFlowSessionNV, Error> {
+        self.optical_flow_sessions
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    fn create_optical_flow_session(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        session: &lampas_model::vulkan::OpticalFlowSession,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_optical_flow_session
+            .ok_or(Error::MissingExtension("VK_NV_optical_flow"))?;
+        let info = vk::OpticalFlowSessionCreateInfoNV::default()
+            .width(session.width)
+            .height(session.height)
+            .image_format(vk::Format::from_raw(session.image_format as i32))
+            .flow_vector_format(vk::Format::from_raw(session.flow_vector_format as i32))
+            .cost_format(vk::Format::from_raw(session.cost_format as i32))
+            .output_grid_size(vk::OpticalFlowGridSizeFlagsNV::from_raw(
+                session.output_grid_size,
+            ))
+            .hint_grid_size(vk::OpticalFlowGridSizeFlagsNV::from_raw(
+                session.hint_grid_size,
+            ))
+            .performance_level(vk::OpticalFlowPerformanceLevelNV::from_raw(
+                session.performance_level as i32,
+            ))
+            .flags(vk::OpticalFlowSessionCreateFlagsNV::from_raw(session.flags));
+        let mut handle = vk::OpticalFlowSessionNV::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateOpticalFlowSessionNV",
+                source: result,
+            });
+        }
+        self.optical_flow_sessions.insert(id, handle);
+        Ok(())
+    }
+
     pub fn ensure_layout(
         &mut self,
         device: &ash::Device,
@@ -3725,7 +3801,7 @@ impl Scene {
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::GENERAL)
             .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(self.dummies[realm].image)
@@ -3865,6 +3941,12 @@ impl Scene {
             }
             for ((set, _, _, _), view) in std::mem::take(&mut self.descriptor_views) {
                 device_of(set).destroy_buffer_view(view, None);
+            }
+            for (id, session) in std::mem::take(&mut self.optical_flow_sessions) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.optical_flow_session_destroys[realm] {
+                    destroy(devices[realm].handle(), session, std::ptr::null());
+                }
             }
             for (id, view) in std::mem::take(&mut self.views) {
                 device_of(id).destroy_image_view(view, None);

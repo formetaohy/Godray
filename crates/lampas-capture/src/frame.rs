@@ -486,6 +486,11 @@ impl Layer {
                     targets.insert(id);
                 }
             }
+            for id in crate::state::optical_flow_resources() {
+                if self.frame.insert(id) {
+                    targets.insert(id);
+                }
+            }
             crate::state::acceleration_inputs(&mut targets);
             crate::state::micromap_inputs(&mut targets);
             targets
@@ -1899,6 +1904,12 @@ impl Layer {
         tables().recordings_write().clear();
         crate::state::clear_descriptor_resolve_cache();
         crate::state::clear_host_descriptor_resources();
+        crate::state::clear_optical_flow_resources();
+        tables()
+            .optical_flow_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.frame_recordings.clear();
         self.last_frame_recordings.clear();
         self.submitted_recordings.clear();

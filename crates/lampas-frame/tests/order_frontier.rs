@@ -92,6 +92,7 @@ fn base_capture() -> Capture {
             stencil_usage: None,
             external_handle_types: 0,
             downsample_factors: None,
+            optical_flow_usage: None,
             initial_layout: 0,
             memory: MemoryBinding::default(),
         }),

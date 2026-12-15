@@ -7,8 +7,9 @@ use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     AttachmentReference, Buffer, Command, DescriptorBinding, DescriptorBindingContent,
     DescriptorContent, DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetLayout,
-    Framebuffer, Image, ImageView, MemoryBinding, Object, QueueInfo, Recording, Rect, RenderPass,
-    RenderPassAttachment, RenderPassSubpass, SemaphoreSignal, Submission, SubmissionKind,
+    Framebuffer, HostEvent, HostEventKind, Image, ImageView, MemoryBinding, Object,
+    OpticalFlowSession, QueueInfo, Recording, Rect, RenderPass, RenderPassAttachment,
+    RenderPassSubpass, SemaphoreSignal, Submission, SubmissionKind,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -313,6 +314,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             stencil_usage: None,
             external_handle_types: 0,
             downsample_factors: None,
+            optical_flow_usage: None,
             initial_layout: 1,
             memory: MemoryBinding::default(),
         }),
@@ -449,4 +451,182 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             )
             && edge.detail.writes & lampas_frame::access::bits::COLOR_ATTACHMENT_WRITE != 0
     }));
+}
+
+#[test]
+fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture.queues.insert(
+        0,
+        QueueInfo {
+            id: 0,
+            device: 0,
+            family: 5,
+            index: 0,
+        },
+    );
+    let input_image = id(61);
+    let input_view = id(62);
+    let output_image = id(63);
+    let output_view = id(64);
+    let session = id(65);
+    for (image, view, format) in [
+        (input_image, input_view, 44),
+        (output_image, output_view, 1_000_464_000),
+    ] {
+        capture.objects.insert(
+            image,
+            Some(0),
+            "image".to_owned(),
+            Object::Image(Image {
+                extent: [64, 64, 1],
+                format,
+                external_format: None,
+                external_properties: None,
+                migration_format: None,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: 1,
+                usage: 0,
+                flags: 0,
+                tiling: 0,
+                image_type: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                view_formats: Vec::new(),
+                stencil_usage: None,
+                external_handle_types: 0,
+                downsample_factors: None,
+                optical_flow_usage: Some(1),
+                initial_layout: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        capture.objects.insert(
+            view,
+            Some(0),
+            "view".to_owned(),
+            Object::ImageView(ImageView {
+                image,
+                format,
+                view_type: 1,
+                aspects: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+                components: [0; 4],
+                flags: 0,
+                usage: None,
+                min_lod: None,
+                slice: None,
+                ycbcr_conversion: None,
+            }),
+        );
+    }
+    capture.objects.insert(
+        session,
+        Some(0),
+        "session".to_owned(),
+        Object::OpticalFlowSession(OpticalFlowSession {
+            width: 64,
+            height: 64,
+            image_format: 44,
+            flow_vector_format: 1_000_464_000,
+            cost_format: 0,
+            output_grid_size: 4,
+            hint_grid_size: 0,
+            performance_level: 1,
+            flags: 0,
+        }),
+    );
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 1,
+        frame_index: 0,
+        kind: HostEventKind::OpticalFlowBind {
+            session,
+            binding: 1,
+            view: input_view,
+            layout: 1,
+        },
+    }));
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 2,
+        frame_index: 0,
+        kind: HostEventKind::OpticalFlowBind {
+            session,
+            binding: 4,
+            view: output_view,
+            layout: 1,
+        },
+    }));
+    let region = Rect {
+        offset: [4, 8],
+        extent: [16, 16],
+    };
+    capture.seed_commands(
+        1,
+        id(101),
+        vec![Command::OpticalFlowExecute {
+            session,
+            flags: 0,
+            regions: vec![region],
+        }],
+    );
+    capture.frame_ops.push(FrameOp::Submit(Submission {
+        sequence: 3,
+        queue: 0,
+        frame_index: 1,
+        descriptor_sequence: 0,
+        kind: SubmissionKind::Submit,
+        command_buffers: vec![Recording {
+            buffer: id(101),
+            recording: 1,
+        }],
+        waits: Vec::<SemaphoreSignal>::new(),
+        signals: Vec::<SemaphoreSignal>::new(),
+        fence: ObjectId::NONE,
+    }));
+    let frame = Frame::build(&capture, 1).unwrap();
+    let event = frame
+        .events
+        .iter()
+        .find(|event| event.optical_flow_regions.is_some())
+        .expect("optical flow event");
+    assert_eq!(event.kind, EventKind::Dispatch);
+    assert_eq!(event.optical_flow_regions, Some(vec![region]));
+    let input = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == input_image)
+        .expect("input edge");
+    assert_eq!(input.access, ResourceAccess::Read);
+    assert_eq!(
+        input.detail.reads,
+        lampas_frame::access::bits::OPTICAL_FLOW_READ
+    );
+    assert_eq!(
+        input.detail.stage,
+        lampas_frame::access::stage::OPTICAL_FLOW
+    );
+    let output = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == output_image)
+        .expect("output edge");
+    assert_eq!(output.access, ResourceAccess::Write);
+    assert_eq!(
+        output.detail.writes,
+        lampas_frame::access::bits::OPTICAL_FLOW_WRITE
+    );
+    assert_eq!(
+        output.detail.stage,
+        lampas_frame::access::stage::OPTICAL_FLOW
+    );
+    assert!(
+        frame
+            .events
+            .iter()
+            .all(|event| !event.label.contains("binding point"))
+    );
 }

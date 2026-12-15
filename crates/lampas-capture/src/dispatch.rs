@@ -368,6 +368,15 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdCopyMemoryToAccelerationStructureKHR" => {
             entry(crate::command::copy_memory_to_acceleration_structure as *const ())
         }
+        b"vkCreateOpticalFlowSessionNV" => {
+            entry(crate::object::create_optical_flow_session as *const ())
+        }
+        b"vkDestroyOpticalFlowSessionNV" => {
+            entry(crate::object::destroy_optical_flow_session as *const ())
+        }
+        b"vkBindOpticalFlowSessionImageNV" => {
+            entry(crate::object::bind_optical_flow_session_image as *const ())
+        }
         b"vkCreateMicromapEXT" | b"vkCreateMicromapKHR" => {
             entry(crate::object::create_micromap as *const ())
         }
@@ -571,6 +580,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdCopyQueryPoolResultsToMemoryKHR" => {
             entry(crate::command::copy_query_pool_results_to_memory as *const ())
         }
+        b"vkCmdOpticalFlowExecuteNV" => entry(crate::object::optical_flow_execute as *const ()),
         b"vkCmdDispatchIndirect2KHR" => entry(crate::command::dispatch_indirect2 as *const ()),
         b"vkCmdDrawIndirect2KHR" => entry(crate::command::draw_indirect2 as *const ()),
         b"vkCmdDrawIndexedIndirect2KHR" => {

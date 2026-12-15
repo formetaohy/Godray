@@ -1393,6 +1393,8 @@ fn binary(semaphore: ObjectId) -> bool {
     )
 }
 
+pub type OpticalFlowBindings = [Option<(ObjectId, u32)>; 9];
+
 pub struct Tables {
     pub spool: SpoolTarget,
     pub request: Option<CaptureRequest>,
@@ -1436,6 +1438,7 @@ pub struct Tables {
     pub host_write_ranges: RwLock<HostWriteRanges>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub micromap_builds: RwLock<BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>,
+    pub optical_flow_sessions: RwLock<HashMap<ObjectId, OpticalFlowBindings>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
     pub blockers: Mutex<(HashSet<String>, Vec<String>)>,
@@ -1540,6 +1543,7 @@ impl Tables {
             host_write_ranges: RwLock::new(HostWriteRanges::default()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
             micromap_builds: RwLock::new(BTreeMap::new()),
+            optical_flow_sessions: RwLock::new(HashMap::new()),
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
             blockers: Mutex::new((HashSet::new(), Vec::new())),
@@ -2106,6 +2110,13 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
     }
     if kind == ObjectKind::Micromap {
         tables().micromap_builds_write().remove(&id);
+    }
+    if kind == ObjectKind::OpticalFlowSession {
+        tables()
+            .optical_flow_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
     }
     write_object_shared(id);
     tables().resources_write().remove(&id);
@@ -4300,6 +4311,52 @@ pub fn clear_host_descriptor_resources() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+}
+
+static OPTICAL_FLOW_RESOURCES: std::sync::Mutex<BTreeSet<ObjectId>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+pub fn note_optical_flow_resource(resource: ObjectId) {
+    OPTICAL_FLOW_RESOURCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(resource);
+}
+
+pub fn optical_flow_resources() -> BTreeSet<ObjectId> {
+    OPTICAL_FLOW_RESOURCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+pub fn clear_optical_flow_resources() {
+    OPTICAL_FLOW_RESOURCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+pub fn optical_flow_bindings(session: ObjectId) -> OpticalFlowBindings {
+    tables()
+        .optical_flow_sessions
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&session)
+        .copied()
+        .unwrap_or([None; 9])
+}
+
+pub fn set_optical_flow_binding(session: ObjectId, binding: u32, view: ObjectId, layout: u32) {
+    let mut table = tables()
+        .optical_flow_sessions
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slots: &mut OpticalFlowBindings = table.entry(session).or_insert([None; 9]);
+    if binding == 0 || binding >= 9 {
+        return;
+    }
+    slots[binding as usize] = (!view.is_none()).then_some((view, layout));
 }
 
 pub fn record_shader_group_handles_shared(

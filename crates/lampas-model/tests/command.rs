@@ -5,10 +5,10 @@ use lampas_model::Error;
 use lampas_model::vulkan::command::tag;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, BufferSlice, BuildGeometry, BuildRange, BuildRanges, Command,
-    ComputePipeline, ExtGeneratedCommandsInfo, GeneratedCommandsInfo, Indirect2Dispatch,
-    IndirectBuild, MicromapBuild, MicromapGeometry, MicromapUsageCount, Object, PipelineLayout,
-    PipelineStage, PushConstantRange, SbtRegion, Specialization, SubresourceLayers,
-    SubresourceRange,
+    ComputePipeline, ExtGeneratedCommandsInfo, GeneratedCommandsInfo, HostEvent, HostEventKind,
+    Indirect2Dispatch, IndirectBuild, MicromapBuild, MicromapGeometry, MicromapUsageCount, Object,
+    PipelineLayout, PipelineStage, PushConstantRange, Rect, SbtRegion, Specialization,
+    SubresourceLayers, SubresourceRange,
 };
 
 fn sample_range() -> SubresourceRange {
@@ -895,6 +895,66 @@ fn resolve_image_preserves_command_variant_and_mode() {
         }
     }
     reader.finish().unwrap();
+}
+
+#[test]
+fn optical_flow_execute_and_bind_events_round_trip_all_fields() {
+    let regions = vec![
+        Rect {
+            offset: [4, 8],
+            extent: [32, 16],
+        },
+        Rect {
+            offset: [64, 0],
+            extent: [8, 8],
+        },
+    ];
+    let mut writer = Writer::new();
+    writer.u8(tag::OPTICAL_FLOW_EXECUTE);
+    writer.u32(17);
+    writer.u32(2);
+    writer.count(regions.len()).unwrap();
+    for region in &regions {
+        lampas_model::vulkan::command::put_rect(&mut writer, region);
+    }
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::OpticalFlowExecute {
+        session,
+        flags,
+        regions: decoded,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*session, ObjectId::from_raw(17));
+    assert_eq!(*flags, 2);
+    assert_eq!(decoded, &regions);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "OpticalFlowExecute(#17, 2 regions, flags 0x2)"
+    );
+
+    let event = HostEvent {
+        sequence: 9,
+        frame_index: 3,
+        kind: HostEventKind::OpticalFlowBind {
+            session: ObjectId::from_raw(17),
+            binding: 4,
+            view: ObjectId::from_raw(9),
+            layout: 1,
+        },
+    };
+    let mut writer = Writer::new();
+    event.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let decoded = HostEvent::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded, event);
 }
 
 #[test]

@@ -1669,6 +1669,18 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 micromap.device_address
             )
         }
+        Object::OpticalFlowSession(session) => format!(
+            "size={}x{} imageFormat={} flowVectorFormat={} costFormat={} outputGrid={:#x} hintGrid={:#x} performance={} flags={:#x}",
+            session.width,
+            session.height,
+            names::format(session.image_format).unwrap_or("?"),
+            names::format(session.flow_vector_format).unwrap_or("?"),
+            names::format(session.cost_format).unwrap_or("?"),
+            session.output_grid_size,
+            session.hint_grid_size,
+            session.performance_level,
+            session.flags
+        ),
         Object::RenderPass(pass) => format!(
             "attachments={} subpasses={}",
             pass.attachments.len(),
@@ -2247,6 +2259,16 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                     lampas_model::vulkan::HostEventKind::EventWait { event: target } => {
                         format!("wait event {}", label(capture, *target))
                     }
+                    lampas_model::vulkan::HostEventKind::OpticalFlowBind {
+                        session,
+                        binding,
+                        view,
+                        layout,
+                    } => format!(
+                        "bind {} to {} point {binding} layout {layout}",
+                        label(capture, *view),
+                        label(capture, *session)
+                    ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;

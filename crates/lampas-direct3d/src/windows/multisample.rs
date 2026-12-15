@@ -120,6 +120,7 @@ fn kind_code(kind: NumericKind) -> u32 {
         NumericKind::Ufloat => KIND_UFLOAT,
         NumericKind::Uint => KIND_UINT,
         NumericKind::Sint => KIND_SINT,
+        NumericKind::Sfixed5 => KIND_FLOAT,
     }
 }
 

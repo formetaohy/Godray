@@ -386,6 +386,13 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         )
     }
     .map(|pointer| unsafe { (*pointer).downsample_factors });
+    let optical_flow_usage = unsafe {
+        crate::ffi::chain_find::<vk::OpticalFlowImageFormatInfoNV<'_>>(
+            info.p_next,
+            vk::StructureType::OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).usage.as_raw() });
     Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
@@ -409,6 +416,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         stencil_usage,
         external_handle_types,
         downsample_factors,
+        optical_flow_usage,
         initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
     }
@@ -2986,6 +2994,15 @@ mod tests {
         assert_eq!(super::image(&info).downsample_factors, Some(0x15));
         assert_eq!(
             super::image(&vk::ImageCreateInfo::default()).downsample_factors,
+            None
+        );
+
+        let mut optical_flow =
+            vk::OpticalFlowImageFormatInfoNV::default().usage(vk::OpticalFlowUsageFlagsNV::INPUT);
+        let info = vk::ImageCreateInfo::default().push_next(&mut optical_flow);
+        assert_eq!(super::image(&info).optical_flow_usage, Some(1));
+        assert_eq!(
+            super::image(&vk::ImageCreateInfo::default()).optical_flow_usage,
             None
         );
 

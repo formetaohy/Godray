@@ -53,6 +53,11 @@ fn pixel_format_vulkan_codes_round_trip_names_and_reject_unassigned() {
             "ASTC_4x4x4_UNORM_BLOCK_EXT",
         ),
         (
+            1000464000,
+            PixelFormat::R16G16Sfixed5Nv,
+            "R16G16_SFIXED5_NV",
+        ),
+        (
             1000470000,
             PixelFormat::A1B5G5R5UnormPack16Khr,
             "A1B5G5R5_UNORM_PACK16_KHR",
@@ -182,6 +187,15 @@ fn pixel_format_flags_and_block_codecs_classify_formats() {
             None,
             Some(NumericClass::Float),
         ),
+        (
+            PixelFormat::R16G16Sfixed5Nv,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(NumericClass::Float),
+        ),
     ];
     for (format, compressed, srgb, depth, combines, planes, class) in flags {
         assert_eq!(format.is_compressed(), compressed, "{format}");
@@ -262,6 +276,7 @@ fn pixel_format_flags_and_block_codecs_classify_formats() {
         (NumericKind::Sint, NumericClass::Sint),
         (NumericKind::Float, NumericClass::Float),
         (NumericKind::Ufloat, NumericClass::Float),
+        (NumericKind::Sfixed5, NumericClass::Float),
     ];
     for (kind, class) in kinds {
         assert_eq!(kind.class(), class);
@@ -427,6 +442,13 @@ fn channel_value_decodes_field_kinds_and_bit_offsets() {
     );
     let ufloat10 = channel(NumericKind::Ufloat, 10, 0);
     assert_eq!(ufloat10.value(&(15_u16 << 5).to_le_bytes()), 1.0);
+
+    let fixed = channel(NumericKind::Sfixed5, 16, 0);
+    assert_eq!(fixed.value(&0_u16.to_le_bytes()), 0.0);
+    assert_eq!(fixed.value(&0x0020_u16.to_le_bytes()), 1.0);
+    assert_eq!(fixed.value(&0xFFE0_u16.to_le_bytes()), -1.0);
+    assert_eq!(fixed.value(&(0x7FFF_u16).to_le_bytes()), 1023.96875);
+    assert_eq!(fixed.value(&0x8000_u16.to_le_bytes()), -1024.0);
 }
 
 #[test]

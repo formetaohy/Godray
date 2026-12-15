@@ -129,6 +129,10 @@ pub struct OptionalCommands {
     pub cmd_bind_pipeline_shader_group_nv: Option<vk::PFN_vkCmdBindPipelineShaderGroupNV>,
     pub build_micromaps: Option<vk::PFN_vkBuildMicromapsEXT>,
     pub get_micromap_build_sizes: Option<vk::PFN_vkGetMicromapBuildSizesEXT>,
+    pub create_optical_flow_session: Option<vk::PFN_vkCreateOpticalFlowSessionNV>,
+    pub destroy_optical_flow_session: Option<vk::PFN_vkDestroyOpticalFlowSessionNV>,
+    pub bind_optical_flow_session_image: Option<vk::PFN_vkBindOpticalFlowSessionImageNV>,
+    pub cmd_optical_flow_execute: Option<vk::PFN_vkCmdOpticalFlowExecuteNV>,
 }
 
 #[repr(C)]

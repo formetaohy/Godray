@@ -261,6 +261,7 @@ pub mod tag {
     pub const UPDATE_PIPELINE_INDIRECT_BUFFER: u8 = 88;
     pub const BIND_PIPELINE_SHADER_GROUP: u8 = 89;
     pub const CONVERT_COOPERATIVE_VECTOR_MATRIX: u8 = 90;
+    pub const OPTICAL_FLOW_EXECUTE: u8 = 91;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1012,6 +1013,11 @@ pub enum Command {
     },
     ConvertCooperativeVectorMatrix {
         conversions: Vec<CooperativeVectorConversion>,
+    },
+    OpticalFlowExecute {
+        session: ObjectId,
+        flags: u32,
+        regions: Vec<Rect>,
     },
 }
 
@@ -2197,6 +2203,7 @@ impl Command {
             Self::CopyMemoryImage { regions, .. } => heap_vec(regions),
             Self::UpdateMemory { data, .. } => heap_vec(data),
             Self::ConvertCooperativeVectorMatrix { conversions } => heap_vec(conversions),
+            Self::OpticalFlowExecute { regions, .. } => heap_vec(regions),
             Self::NextSubpass { .. }
             | Self::EndRenderPass
             | Self::EndRendering
@@ -2303,6 +2310,7 @@ impl Command {
                 | Self::ExecuteGeneratedCommands { .. }
                 | Self::ConvertCooperativeVectorMatrix { .. }
                 | Self::UpdatePipelineIndirectBuffer { .. }
+                | Self::OpticalFlowExecute { .. }
         )
     }
 
@@ -2866,6 +2874,11 @@ impl Command {
             },
             tag::CONVERT_COOPERATIVE_VECTOR_MATRIX => Self::ConvertCooperativeVectorMatrix {
                 conversions: get_vec(reader, get_cooperative_vector_conversion)?,
+            },
+            tag::OPTICAL_FLOW_EXECUTE => Self::OpticalFlowExecute {
+                session: get_object(reader)?,
+                flags: reader.u32()?,
+                regions: get_vec(reader, get_rect)?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -3628,6 +3641,15 @@ impl std::fmt::Display for Command {
                 formatter,
                 "ConvertCooperativeVectorMatrix({} conversions)",
                 conversions.len()
+            ),
+            Self::OpticalFlowExecute {
+                session,
+                flags,
+                regions,
+            } => write!(
+                formatter,
+                "OpticalFlowExecute(#{session}, {} regions, flags {flags:#x})",
+                regions.len()
             ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(

@@ -83,6 +83,7 @@ pub enum ObjectKind {
     IndirectCommandsLayoutExt,
     IndirectCommandsLayoutNv,
     IndirectExecutionSet,
+    OpticalFlowSession,
 }
 
 impl ObjectKind {
@@ -117,6 +118,7 @@ impl ObjectKind {
             Self::IndirectCommandsLayoutExt => "indirect commands layout",
             Self::IndirectCommandsLayoutNv => "NV indirect commands layout",
             Self::IndirectExecutionSet => "indirect execution set",
+            Self::OpticalFlowSession => "optical flow session",
         }
     }
 }

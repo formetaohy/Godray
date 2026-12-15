@@ -1024,6 +1024,7 @@ pub struct Event {
     pub pass: Option<(usize, u32)>,
     pub render_pass: Option<ObjectId>,
     pub device_event: Option<DeviceEvent>,
+    pub optical_flow_regions: Option<Vec<lampas_model::vulkan::Rect>>,
     pub command_end: u32,
     pub close_command_end: u32,
     pub in_secondary: bool,
@@ -1938,6 +1939,7 @@ struct Walker<'a> {
     warning_seen: std::collections::HashSet<String>,
     bda: crate::bda::BdaModel,
     heap: crate::heap::HeapModel,
+    optical_flow_bindings: BTreeMap<ObjectId, [Option<(ObjectId, u32)>; 9]>,
 }
 
 impl<'a> Walker<'a> {
@@ -1983,6 +1985,7 @@ impl<'a> Walker<'a> {
             warning_seen: std::collections::HashSet::new(),
             bda: crate::bda::BdaModel::build(capture),
             heap: crate::heap::HeapModel::new(capture),
+            optical_flow_bindings: BTreeMap::new(),
         }
     }
 
@@ -2055,6 +2058,25 @@ impl<'a> Walker<'a> {
                     self.push_leaf_with(EventKind::Present, label, edges);
                 }
                 FrameOp::HostEvent(event) => {
+                    if let lampas_model::vulkan::HostEventKind::OpticalFlowBind {
+                        session,
+                        binding,
+                        view,
+                        layout,
+                    } = &event.kind
+                    {
+                        let slots = self
+                            .optical_flow_bindings
+                            .entry(*session)
+                            .or_insert([None; 9]);
+                        if *binding >= 1 && *binding < 9 {
+                            slots[*binding as usize] =
+                                (!view.is_none()).then_some((*view, *layout));
+                        }
+                        if event.frame_index != frame {
+                            continue;
+                        }
+                    }
                     self.begin_command_buffer();
                     let (kind, label) = match &event.kind {
                         lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
@@ -2123,6 +2145,19 @@ impl<'a> Walker<'a> {
                             format!(
                                 "Wait for event {} on the host",
                                 capture.object_label(*target)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::OpticalFlowBind {
+                            session,
+                            binding,
+                            view,
+                            layout,
+                        } => (
+                            EventKind::Event,
+                            format!(
+                                "Bind {} to binding point {binding} of {} with layout {layout} on the host",
+                                capture.object_label(*view),
+                                capture.object_label(*session)
                             ),
                         ),
                     };
@@ -2324,6 +2359,7 @@ impl<'a> Walker<'a> {
             pass: self.pass_scope(),
             render_pass: None,
             device_event: None,
+            optical_flow_regions: None,
             command_end,
             close_command_end: command_end,
             in_secondary: self.secondary_depth > 0,
@@ -4932,6 +4968,45 @@ impl<'a> Walker<'a> {
                         .detailed(crate::access::TRANSFER_WRITE_DETAIL),
                     ],
                 );
+            }
+            Command::OpticalFlowExecute {
+                session,
+                flags,
+                regions,
+            } => {
+                let bindings = self
+                    .optical_flow_bindings
+                    .get(session)
+                    .copied()
+                    .unwrap_or([None; 9]);
+                let mut edges = Vec::new();
+                for (index, binding) in bindings.iter().enumerate() {
+                    let Some((view, _)) = binding else {
+                        continue;
+                    };
+                    let Some(image) = self.capture.image_of_view(*view) else {
+                        continue;
+                    };
+                    let span = view_span(self.capture, *view);
+                    if matches!(index, 4..=8) {
+                        edges.push(
+                            ResourceEdge::write_span(image, span)
+                                .detailed(crate::access::OPTICAL_FLOW_WRITE_DETAIL),
+                        );
+                    } else {
+                        edges.push(
+                            ResourceEdge::read_span(image, span)
+                                .detailed(crate::access::OPTICAL_FLOW_READ_DETAIL),
+                        );
+                    }
+                }
+                let label = format!(
+                    "OpticalFlowExecute({}, {} regions, flags {flags:#x})",
+                    self.capture.object_label(*session),
+                    regions.len()
+                );
+                let index = self.push_leaf_with(EventKind::Dispatch, label, edges);
+                self.events[index].optical_flow_regions = Some(regions.clone());
             }
             Command::ExecuteGeneratedCommands { info } => {
                 let layout_id = info.layout();

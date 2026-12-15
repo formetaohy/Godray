@@ -331,16 +331,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_optical_flow_execute_nv,
-    "vkCmdOpticalFlowExecuteNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        session: vk::OpticalFlowSessionNV,
-        p_execute_info: *const vk::OpticalFlowExecuteInfoNV<'static>
-    ]
-);
-forwarded_command!(
     cmd_refresh_objects_khr,
     "vkCmdRefreshObjectsKHR",
     (),
@@ -453,7 +443,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdInitializeGraphScratchMemoryAMDX" => {
             entry(cmd_initialize_graph_scratch_memory_amdx as *const ())
         }
-        "vkCmdOpticalFlowExecuteNV" => entry(cmd_optical_flow_execute_nv as *const ()),
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
         "vkCmdSetCheckpointNV" => entry(cmd_set_checkpoint_nv as *const ()),
         "vkCmdSetPerformanceMarkerINTEL" => entry(cmd_set_performance_marker_intel as *const ()),

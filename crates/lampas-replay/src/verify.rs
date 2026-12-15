@@ -324,6 +324,22 @@ pub fn write_coverage(
                         .cover_span(&edge.span);
                 }
             }
+            lampas_frame::EventKind::Dispatch
+                if event
+                    .optical_flow_regions
+                    .as_ref()
+                    .is_some_and(Vec::is_empty) =>
+            {
+                for edge in &event.edges {
+                    if !edge.access.writes() {
+                        continue;
+                    }
+                    coverage
+                        .entry(edge.resource)
+                        .or_default()
+                        .cover_span(&edge.span);
+                }
+            }
             lampas_frame::EventKind::Pass => {
                 for attachment in &event.attachments {
                     if attachment.image.is_none() {
@@ -2068,6 +2084,7 @@ mod tests {
                 stencil_usage: None,
                 external_handle_types: 0,
                 downsample_factors: None,
+                optical_flow_usage: None,
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
             }),

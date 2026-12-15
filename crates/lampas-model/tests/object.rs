@@ -1,10 +1,11 @@
 use lampas_core::ObjectId;
+use lampas_core::ObjectKind;
 use lampas_core::binary::{Reader, Writer};
 use lampas_model::Error;
 use lampas_model::vulkan::{
     DedicatedMemory, DescriptorBinding, DescriptorBufferLayout, DescriptorCounts,
     DescriptorSetLayout, ExternalFormatProperties, ExternalHandle, ExternalHandleKind,
-    ExternalMemory, Image, Memory, MemoryBinding, Object,
+    ExternalMemory, Image, Memory, MemoryBinding, Object, OpticalFlowSession,
 };
 
 fn round_trip_object(object: Object) -> Object {
@@ -48,6 +49,7 @@ fn sample_image() -> Image {
         stencil_usage: Some(8),
         external_handle_types: 4,
         downsample_factors: Some(0x15),
+        optical_flow_usage: Some(0x2),
         initial_layout: 5,
         memory: MemoryBinding {
             memory: Some(ObjectId::from_raw(9)),
@@ -86,6 +88,8 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     assert_eq!(decoded.queue_families, vec![2, 3]);
     assert_eq!(decoded.view_formats, vec![37, 44]);
     assert_eq!(decoded.stencil_usage, Some(8));
+    assert_eq!(decoded.downsample_factors, Some(0x15));
+    assert_eq!(decoded.optical_flow_usage, Some(0x2));
     assert_eq!(decoded.initial_layout, 5);
     assert_eq!(decoded.memory.memory, Some(ObjectId::from_raw(9)));
     assert_eq!(decoded.memory.offset, 128);
@@ -188,6 +192,31 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     assert_eq!(counts.get(3), Some(2));
     assert_eq!(counts.get(2), None);
     assert_eq!(counts.total(), 6);
+}
+
+#[test]
+fn optical_flow_session_object_round_trips() {
+    let session = OpticalFlowSession {
+        width: 1920,
+        height: 1080,
+        image_format: 44,
+        flow_vector_format: 1_000_464_000,
+        cost_format: 0,
+        output_grid_size: 4,
+        hint_grid_size: 0,
+        performance_level: 1,
+        flags: 0x2,
+    };
+    let Object::OpticalFlowSession(decoded) =
+        round_trip_object(Object::OpticalFlowSession(session))
+    else {
+        panic!("expected optical flow session object");
+    };
+    assert_eq!(decoded, session);
+    assert_eq!(
+        Object::OpticalFlowSession(decoded).kind(),
+        ObjectKind::OpticalFlowSession
+    );
 }
 
 #[test]

@@ -936,6 +936,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_pipeline_shader_group_nv: None,
         build_micromaps: None,
         get_micromap_build_sizes: None,
+        create_optical_flow_session: None,
+        destroy_optical_flow_session: None,
+        bind_optical_flow_session_image: None,
+        cmd_optical_flow_execute: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1193,5 +1197,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         command_pointer(instance, handle, c"vkGetMicromapBuildSizesEXT")
             .or_else(|| command_pointer(instance, handle, c"vkGetMicromapBuildSizesKHR"))
             .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    extended!(create_optical_flow_session, c"vkCreateOpticalFlowSessionNV");
+    extended!(
+        destroy_optical_flow_session,
+        c"vkDestroyOpticalFlowSessionNV"
+    );
+    extended!(
+        bind_optical_flow_session_image,
+        c"vkBindOpticalFlowSessionImageNV"
+    );
+    extended!(cmd_optical_flow_execute, c"vkCmdOpticalFlowExecuteNV");
     optional
 }

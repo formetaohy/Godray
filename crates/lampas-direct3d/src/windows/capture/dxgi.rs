@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FULLSCREEN_DESC, IDXGIDeviceSubObject, IDXGIFactory,
     IDXGIFactory_Vtbl, IDXGIFactory1, IDXGIFactory2, IDXGIFactory2_Vtbl, IDXGIFactory3,
-    IDXGIFactory4, IDXGIFactory4_Vtbl, IDXGIObject, IDXGISwapChain, IDXGISwapChain_Vtbl,
-    IDXGISwapChain1, IDXGISwapChain1_Vtbl, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain3_Vtbl,
-    IDXGISwapChain4, IDXGISwapChain4_Vtbl,
+    IDXGIFactory4, IDXGIFactory5, IDXGIFactory6, IDXGIFactory7, IDXGIFactory7_Vtbl, IDXGIObject,
+    IDXGISwapChain, IDXGISwapChain_Vtbl, IDXGISwapChain1, IDXGISwapChain1_Vtbl, IDXGISwapChain2,
+    IDXGISwapChain3, IDXGISwapChain3_Vtbl, IDXGISwapChain4, IDXGISwapChain4_Vtbl,
 };
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -44,6 +44,9 @@ pub(super) fn factory_candidates() -> Vec<GUID> {
         IDXGIFactory2::IID,
         IDXGIFactory3::IID,
         IDXGIFactory4::IID,
+        IDXGIFactory5::IID,
+        IDXGIFactory6::IID,
+        IDXGIFactory7::IID,
     ]
 }
 
@@ -64,7 +67,7 @@ fn swapchain_table_length() -> usize {
 }
 
 fn factory_table_length() -> usize {
-    std::mem::size_of::<IDXGIFactory4_Vtbl>() / 8
+    std::mem::size_of::<IDXGIFactory7_Vtbl>() / 8
 }
 
 unsafe fn original_factory_0() -> unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT

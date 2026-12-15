@@ -88,6 +88,7 @@ pub enum Object {
     IndirectCommandsLayoutExt(ExtIndirectCommandsLayout),
     IndirectCommandsLayoutNv(NvIndirectCommandsLayout),
     IndirectExecutionSet(IndirectExecutionSet),
+    OpticalFlowSession(OpticalFlowSession),
 }
 
 impl Object {
@@ -138,6 +139,7 @@ impl Object {
             Self::IndirectCommandsLayoutExt(_) => ObjectKind::IndirectCommandsLayoutExt,
             Self::IndirectCommandsLayoutNv(_) => ObjectKind::IndirectCommandsLayoutNv,
             Self::IndirectExecutionSet(_) => ObjectKind::IndirectExecutionSet,
+            Self::OpticalFlowSession(_) => ObjectKind::OpticalFlowSession,
         }
     }
 
@@ -264,6 +266,11 @@ impl Object {
                 writer.u8(27);
                 value.encode(writer)
             }
+            Self::OpticalFlowSession(value) => {
+                writer.u8(29);
+                value.encode(writer);
+                Ok(())
+            }
         }
     }
 
@@ -298,6 +305,7 @@ impl Object {
             26 => Self::IndirectCommandsLayoutExt(ExtIndirectCommandsLayout::decode(reader)?),
             27 => Self::IndirectExecutionSet(IndirectExecutionSet::decode(reader)?),
             28 => Self::IndirectCommandsLayoutNv(NvIndirectCommandsLayout::decode(reader)?),
+            29 => Self::OpticalFlowSession(OpticalFlowSession::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -382,6 +390,7 @@ pub struct Image {
     pub stencil_usage: Option<u32>,
     pub external_handle_types: u32,
     pub downsample_factors: Option<u32>,
+    pub optical_flow_usage: Option<u32>,
     pub initial_layout: u32,
     pub memory: MemoryBinding,
 }
@@ -442,6 +451,7 @@ impl Image {
         }
         writer.u32(self.external_handle_types);
         put_option_u32(writer, self.downsample_factors);
+        put_option_u32(writer, self.optical_flow_usage);
         writer.u32(self.initial_layout);
         self.memory.encode(writer);
         Ok(())
@@ -512,6 +522,7 @@ impl Image {
             },
             external_handle_types: reader.u32()?,
             downsample_factors: get_option_u32(reader)?,
+            optical_flow_usage: get_option_u32(reader)?,
             initial_layout: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
         })
@@ -3133,6 +3144,47 @@ impl SemaphoreExternal {
             imported: get_option_u32(reader)?.map(ObjectId::from_raw),
             handle_kind: reader.u8()?,
             handle: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpticalFlowSession {
+    pub width: u32,
+    pub height: u32,
+    pub image_format: u32,
+    pub flow_vector_format: u32,
+    pub cost_format: u32,
+    pub output_grid_size: u32,
+    pub hint_grid_size: u32,
+    pub performance_level: u32,
+    pub flags: u32,
+}
+
+impl OpticalFlowSession {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.width);
+        writer.u32(self.height);
+        writer.u32(self.image_format);
+        writer.u32(self.flow_vector_format);
+        writer.u32(self.cost_format);
+        writer.u32(self.output_grid_size);
+        writer.u32(self.hint_grid_size);
+        writer.u32(self.performance_level);
+        writer.u32(self.flags);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            width: reader.u32()?,
+            height: reader.u32()?,
+            image_format: reader.u32()?,
+            flow_vector_format: reader.u32()?,
+            cost_format: reader.u32()?,
+            output_grid_size: reader.u32()?,
+            hint_grid_size: reader.u32()?,
+            performance_level: reader.u32()?,
+            flags: reader.u32()?,
         })
     }
 }

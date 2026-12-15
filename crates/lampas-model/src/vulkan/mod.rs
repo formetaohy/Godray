@@ -57,7 +57,7 @@ pub use object::{
     DescriptorSetLayout, ExternalFormatProperties, ExternalHandle, ExternalHandleKind,
     ExternalMemory, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
     GraphicsShaderGroup, Image, ImageView, Memory, MemoryBinding, Micromap, Object,
-    PipelineCoarseSampleOrder, PipelineCoverage, PipelineCoverageToColor,
+    OpticalFlowSession, PipelineCoarseSampleOrder, PipelineCoverage, PipelineCoverageToColor,
     PipelineDepthClampControl, PipelineDiscardRectangles, PipelineFragmentShadingRateEnum,
     PipelineIndirectBuffer, PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage,
     PipelineStage, PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange,

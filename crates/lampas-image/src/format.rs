@@ -1,7 +1,7 @@
 use crate::block::{BlockCodec, GridCodec, SurfaceCodec, VolumeCodec};
 use crate::pixel::{BlockSize, ImageAspect, PlaneLayout};
 
-use NumericKind::{Float, Sint, Snorm, Sscaled, Ufloat, Uint, Unorm, Uscaled};
+use NumericKind::{Float, Sfixed5, Sint, Snorm, Sscaled, Ufloat, Uint, Unorm, Uscaled};
 use Role::{Alpha, Blue, Depth, Green, Red, Stencil, X};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +42,7 @@ pub enum NumericKind {
     Snorm,
     Uscaled,
     Sscaled,
+    Sfixed5,
     Uint,
     Sint,
     Float,
@@ -65,7 +66,8 @@ impl NumericKind {
             | Self::Uscaled
             | Self::Sscaled
             | Self::Float
-            | Self::Ufloat => NumericClass::Float,
+            | Self::Ufloat
+            | Self::Sfixed5 => NumericClass::Float,
         }
     }
 
@@ -75,6 +77,7 @@ impl NumericKind {
             Self::Snorm => (sign_extend(raw, bits) as f64 / signed_scale(bits)).clamp(-1.0, 1.0),
             Self::Uscaled | Self::Uint => raw as f64,
             Self::Sscaled | Self::Sint => sign_extend(raw, bits) as f64,
+            Self::Sfixed5 => sign_extend(raw, bits) as f64 / 32.0,
             Self::Float => float_value(raw, bits),
             Self::Ufloat => ufloat_value(raw, bits),
         }
@@ -339,6 +342,10 @@ const fn check_channels(channels: &[Channel], element_bytes: u32) {
         match channel.kind {
             NumericKind::Float => check_float(channel.bits),
             NumericKind::Ufloat => check_ufloat(channel.bits),
+            NumericKind::Sfixed5 if channel.bits != 16 => {
+                panic!("fixed point channels hold 16 bits");
+            }
+            NumericKind::Sfixed5 => {}
             _ => {}
         }
         index += 1;
@@ -763,6 +770,7 @@ formats! {
     G16B16R162Plane444Unorm = 1000330003, "G16_B16R16_2PLANE_444_UNORM", planar(2, 1, 1, 16, 0, 2);
     A4R4G4B4UnormPack16 = 1000340000, "A4R4G4B4_UNORM_PACK16", color(2, false, &[ch(Alpha, Unorm, 4, 12), ch(Red, Unorm, 4, 8), ch(Green, Unorm, 4, 4), ch(Blue, Unorm, 4, 0)]);
     A4B4G4R4UnormPack16 = 1000340001, "A4B4G4R4_UNORM_PACK16", color(2, false, &[ch(Alpha, Unorm, 4, 12), ch(Blue, Unorm, 4, 8), ch(Green, Unorm, 4, 4), ch(Red, Unorm, 4, 0)]);
+    R16G16Sfixed5Nv = 1000464000, "R16G16_SFIXED5_NV", color(4, false, &[ch(Red, Sfixed5, 16, 0), ch(Green, Sfixed5, 16, 16)]);
     A1B5G5R5UnormPack16Khr = 1000470000, "A1B5G5R5_UNORM_PACK16_KHR", color(2, false, &[ch(Alpha, Unorm, 1, 15), ch(Blue, Unorm, 5, 10), ch(Green, Unorm, 5, 5), ch(Red, Unorm, 5, 0)]);
     A8UnormKhr = 1000470001, "A8_UNORM_KHR", color(1, false, &[ch(Alpha, Unorm, 8, 0)]);
 }

@@ -2568,6 +2568,39 @@ impl Replayer {
                     )
                 };
             }
+            Command::OpticalFlowExecute {
+                session,
+                flags,
+                regions,
+            } => {
+                let call = self
+                    .realm()
+                    .optional
+                    .cmd_optical_flow_execute
+                    .ok_or(Error::MissingExtension("VK_NV_optical_flow"))?;
+                let session_handle = self.scene.optical_flow_session(*session)?;
+                let native_regions: Vec<vk::Rect2D> = regions
+                    .iter()
+                    .map(|region| vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: region.offset[0],
+                            y: region.offset[1],
+                        },
+                        extent: vk::Extent2D {
+                            width: region.extent[0],
+                            height: region.extent[1],
+                        },
+                    })
+                    .collect();
+                let mut info = vk::OpticalFlowExecuteInfoNV::default()
+                    .flags(vk::OpticalFlowExecuteFlagsNV::from_raw(*flags));
+                if native_regions.is_empty() {
+                    info.p_regions = std::ptr::null();
+                } else {
+                    info = info.regions(&native_regions);
+                }
+                unsafe { call(buffer, session_handle, &info) };
+            }
             Command::ConvertCooperativeVectorMatrix { conversions } => {
                 let Some(call) = self.realm().optional.cmd_convert_cooperative_vector_matrix else {
                     return Err(Error::MissingExtension(
@@ -6059,6 +6092,47 @@ impl Replayer {
                 Ok(())
             }
             lampas_model::vulkan::HostEventKind::FenceReset { .. } => Ok(()),
+            lampas_model::vulkan::HostEventKind::OpticalFlowBind {
+                session,
+                binding,
+                view,
+                layout,
+            } => {
+                let call = self
+                    .scene
+                    .owner(*session)
+                    .ok()
+                    .and_then(|owner| {
+                        self.federation
+                            .realm(owner)
+                            .optional
+                            .bind_optical_flow_session_image
+                    })
+                    .ok_or(Error::MissingExtension("VK_NV_optical_flow"))?;
+                let session_handle = self.scene.optical_flow_session(*session)?;
+                let view_handle = if view.is_none() {
+                    vk::ImageView::null()
+                } else {
+                    self.scene.view(*view)?
+                };
+                let realm = self.scene.owner(*session)?;
+                let result = unsafe {
+                    call(
+                        self.federation.realm(realm).device.handle(),
+                        session_handle,
+                        vk::OpticalFlowSessionBindingPointNV::from_raw(*binding as i32),
+                        view_handle,
+                        vk::ImageLayout::from_raw(*layout as i32),
+                    )
+                };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkBindOpticalFlowSessionImageNV",
+                        source: result,
+                    });
+                }
+                Ok(())
+            }
         }
     }
 
@@ -6406,12 +6480,34 @@ impl Replayer {
             }
             (0..operations.len()).collect()
         };
+        let mut recording_binds: Vec<&lampas_model::vulkan::HostEvent> = capture
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                lampas_frame::FrameOp::HostEvent(event)
+                    if matches!(
+                        event.kind,
+                        lampas_model::vulkan::HostEventKind::OpticalFlowBind { .. }
+                    ) =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        recording_binds.sort_by_key(|event| event.sequence);
+        let mut next_recording_bind = 0usize;
         let mut recorded: Vec<Option<Recorded<'_>>> = Vec::with_capacity(operations.len());
         for (operation_index, operation) in operations.iter().enumerate() {
             let crate::schedule::Operation::Submit(submission) = operation else {
                 recorded.push(None);
                 continue;
             };
+            while let Some(event) = recording_binds.get(next_recording_bind)
+                && event.sequence < submission.sequence
+            {
+                self.apply_host_event(capture, event)?;
+                next_recording_bind += 1;
+            }
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
             let submission_sequence = submission.sequence;
