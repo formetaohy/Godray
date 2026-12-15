@@ -7,6 +7,14 @@ pub enum Error {
     #[error("{0}")]
     GeometryQuery(#[from] lampas_query::geometry::Error),
     #[error("{0}")]
+    VulkanGeometry(#[from] lampas_frame::geometry::Error),
+    #[error("{0}")]
+    MeshGeometry(#[from] lampas_frame::meshgeom::Error),
+    #[error("{0}")]
+    Frame(#[from] lampas_frame::Error),
+    #[error("{0}")]
+    Replay(#[from] lampas_replay::Error),
+    #[error("{0}")]
     Direct3D(#[from] lampas_direct3d::file::Error),
     #[error("{0}")]
     Metal(#[from] lampas_metal::file::Error),

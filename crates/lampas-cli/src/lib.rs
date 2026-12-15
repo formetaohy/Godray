@@ -20,6 +20,7 @@ pub mod report;
 pub mod session;
 pub mod shader;
 pub mod update;
+mod vulkan;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -788,6 +789,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     if let Some(output) = metal::dispatch(&command)? {
         return Ok(output);
     }
+    if let Some(output) = vulkan::dispatch(&command, session)? {
+        return Ok(output);
+    }
     let output = match command {
         Command::Capture {
             out,
@@ -834,21 +838,6 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let index = select_frame(&data, &capture, frame)?;
             calls::text(&data, index)?
         }
-        Command::Draw {
-            capture,
-            event,
-            frame,
-        } => {
-            let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let frame = session.frame(&capture, index)?;
-            let data = entry.borrow();
-            report::issues(&frame);
-            report::event(&data, &frame, event).ok_or(Error::MissingEvent {
-                path: capture,
-                event,
-            })?
-        }
         Command::Resources {
             capture,
             kind,
@@ -882,25 +871,6 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             };
             let data = entry.borrow();
             report::resources(&data, index, kind.as_deref(), filter.as_ref())
-        }
-        Command::Usage {
-            capture,
-            resource,
-            frame,
-        } => {
-            let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let frame = session.frame(&capture, index)?;
-            let data = entry.borrow();
-            report::issues(&frame);
-            let target = lampas_core::ObjectId::from_raw(resource);
-            if data.objects.get(target).is_none() {
-                return Err(Error::MissingResource {
-                    path: capture,
-                    resource,
-                });
-            }
-            report::usage(&data, &frame, target)
         }
         Command::Content {
             capture,
@@ -1190,164 +1160,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             }
             out
         }
-        Command::Geometry {
-            capture,
-            event,
-            validate,
-            instance,
-            sub,
-            first,
-            count,
-            frame,
-        } => {
-            let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let model = session.frame(&capture, index)?;
-            let mut data = entry.borrow_mut();
-            let draw = model
-                .events
-                .iter()
-                .find(|candidate| candidate.id.raw() == event)
-                .ok_or_else(|| Error::MissingEvent {
-                    path: capture.clone(),
-                    event,
-                })?;
-            if let Some(text) =
-                mesh_geometry_text(&mut data, &capture, &model, event, index, validate, sub)?
-            {
-                text
-            } else {
-                let plan = lampas_frame::geometry::Plan::of(&data, &model, event)?;
-                data.attach_content(&capture, |frame, _, stage| {
-                    frame == index && stage == ContentStage::Start
-                })?;
-                let ranges: Vec<lampas_replay::BufferRange> = plan
-                    .ranges()
-                    .iter()
-                    .map(|range| lampas_replay::BufferRange {
-                        buffer: range.buffer,
-                        offset: range.offset,
-                        size: range.size,
-                    })
-                    .collect();
-                let reads = lampas_replay::read_buffers(
-                    &data,
-                    &lampas_replay::Options {
-                        compare: false,
-                        validate,
-                        profile: false,
-                        boundary: Some(lampas_replay::Boundary {
-                            event,
-                            depth: draw.depth,
-                            resource: None,
-                            probe: None,
-                        }),
-                        target: None,
-                        frame: Some(index),
-                        variant: None,
-                        overrides: Default::default(),
-                    },
-                    &ranges,
-                )?;
-                let contents = reads
-                    .into_iter()
-                    .map(|read| (read.buffer, read.data))
-                    .collect();
-                let list = plan.draws(&contents)?;
-                let mut text = String::new();
-                match sub {
-                    Some(sub) => {
-                        let geometry = plan.decode(
-                            &contents,
-                            lampas_frame::geometry::Selection {
-                                instance,
-                                sub,
-                                first,
-                                count,
-                            },
-                        )?;
-                        text.push_str(&report::geometry(&geometry));
-                    }
-                    None if list.draws.len() == 1 => {
-                        let geometry = plan.decode(
-                            &contents,
-                            lampas_frame::geometry::Selection {
-                                instance,
-                                sub: 0,
-                                first,
-                                count,
-                            },
-                        )?;
-                        text.push_str(&report::geometry(&geometry));
-                    }
-                    None => {
-                        text.push_str(&report::geometry_draws(&list));
-                        if let Some(count) = count {
-                            for sub in 0..list.draws.len() as u32 {
-                                let geometry = plan.decode(
-                                    &contents,
-                                    lampas_frame::geometry::Selection {
-                                        instance,
-                                        sub,
-                                        first,
-                                        count: Some(count),
-                                    },
-                                )?;
-                                text.push_str(&report::geometry(&geometry));
-                            }
-                        }
-                    }
-                }
-                text
-            }
-        }
-        Command::History {
-            capture,
-            x,
-            y,
-            id,
-            aspect,
-            mip,
-            layer,
-            events,
-            validate,
-            frame,
-        } => {
-            let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let mut data = entry.borrow_mut();
-            let image = match id {
-                Some(id) => lampas_core::ObjectId::from_raw(id),
-                None => data
-                    .presented_image(index)
-                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?,
-            };
-            if data.objects.get(image).is_none() {
-                return Err(Error::MissingResource {
-                    path: capture,
-                    resource: image.raw(),
-                });
-            }
-            data.attach_content(&capture, |candidate, _, stage| {
-                candidate == index && stage == ContentStage::Start
-            })?;
-            let history = lampas_replay::history::history(
-                &data,
-                lampas_replay::history::Args {
-                    request: lampas_frame::history::Request {
-                        image,
-                        x,
-                        y,
-                        mip_level: mip,
-                        array_layer: layer,
-                        aspect: aspect.into(),
-                    },
-                    frame: index,
-                    limit: events.max(1),
-                    validate,
-                },
-            )?;
-            report::history(&history)
+        Command::Draw { .. }
+        | Command::Usage { .. }
+        | Command::Geometry { .. }
+        | Command::History { .. }
+        | Command::Pipelines { .. }
+        | Command::Submissions { .. }
+        | Command::Timing { .. } => {
+            unreachable!("query commands dispatch through their API adapter")
         }
         Command::ShaderTrace {
             capture,
@@ -1406,17 +1226,6 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             }
             text
         }
-        Command::Pipelines { capture } => {
-            let entry = session.load(&capture)?;
-            let data = entry.borrow();
-            report::pipelines(&data)
-        }
-        Command::Submissions { capture, frame } => {
-            let entry = session.load(&capture)?;
-            let data = entry.borrow();
-            let index = select_frame(&data, &capture, frame)?;
-            report::submissions(&data, index)
-        }
         Command::Validate { capture } => {
             let data = Capture::load_verified(&capture)?;
             let index = data.frame_index().ok_or_else(|| Error::NoFrames {
@@ -1426,14 +1235,6 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             report::issues(&frame);
             let validation = report::Validation::of(&data, &frame);
             report::validate(&validation, &capture)
-        }
-        Command::Timing { capture, frame } => {
-            let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let frame = session.frame(&capture, index)?;
-            let data = entry.borrow();
-            report::issues(&frame);
-            report::timing(&data, &frame)
         }
         Command::Minimize {
             capture,
@@ -1817,175 +1618,6 @@ fn trace_invocation(
             Ok(Invocation::Ray { stage, x, y, z })
         }
     }
-}
-
-fn mesh_geometry_text(
-    data: &mut Capture,
-    capture: &std::path::Path,
-    model: &Frame,
-    event: u32,
-    index: u32,
-    validate: bool,
-    sub: Option<u32>,
-) -> Result<Option<String>, Error> {
-    let Ok(shape) = lampas_frame::meshgeom::MeshShape::of(data, model, event) else {
-        return Ok(None);
-    };
-    data.attach_content(capture, |frame_id, _, stage| {
-        frame_id == index && stage == ContentStage::Start
-    })?;
-    let contents = mesh_indirect_contents(data, index, event);
-    let draws = lampas_replay::mesh::mesh_draws(data, index, event, &contents)?;
-    let chosen = sub.unwrap_or(0);
-    if chosen as usize >= draws.len() {
-        return Err(lampas_frame::meshgeom::Error::SubDrawOutOfRange {
-            event,
-            count: draws.len() as u32,
-        }
-        .into());
-    }
-    let mesh_draw = &draws[chosen as usize];
-    let slots = mesh_draw.meshlets();
-    let patch = mesh_indirect_patch(data, index, event, chosen, shape)?;
-    let entry = model
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-        .ok_or_else(|| Error::MissingEvent {
-            path: capture.to_path_buf(),
-            event,
-        })?;
-    let extraction = lampas_replay::mesh::extract(
-        data,
-        event,
-        entry.depth,
-        index,
-        validate,
-        slots,
-        patch.as_ref(),
-    )?;
-    let mesh_output = extraction
-        .mesh_output
-        .as_ref()
-        .ok_or(lampas_frame::meshgeom::Error::NotMesh(event))?;
-    let mut geometry =
-        lampas_frame::meshgeom::decode_mesh(mesh_output, &extraction.bytes, extraction.meshlets)?;
-    geometry.event = event;
-    Ok(Some(report::mesh_geometry(&geometry)))
-}
-
-fn mesh_indirect_contents(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-) -> std::collections::BTreeMap<lampas_core::ObjectId, Vec<u8>> {
-    use lampas_frame::DrawCall;
-    let mut contents = std::collections::BTreeMap::new();
-    let Ok(model) = Frame::build(capture, frame) else {
-        return contents;
-    };
-    let Some(entry) = model
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-    else {
-        return contents;
-    };
-    let mut buffers = Vec::new();
-    match entry.draw.clone() {
-        Some(DrawCall::MeshTasksIndirect { buffer, .. }) => buffers.push(buffer),
-        Some(DrawCall::MeshTasksIndirectCount {
-            buffer,
-            count_buffer,
-            ..
-        }) => {
-            buffers.push(buffer);
-            buffers.push(count_buffer);
-        }
-        _ => {}
-    }
-    for buffer in buffers {
-        if let Some(content) = capture.resource_content(frame, buffer)
-            && let Some(snapshot) = content.start.as_ref()
-            && let lampas_model::vulkan::Content::Buffer { data, .. } = &snapshot.content
-        {
-            contents.insert(buffer, data.clone());
-        }
-    }
-    contents
-}
-
-fn mesh_indirect_patch(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-    sub: u32,
-    shape: lampas_frame::meshgeom::MeshShape,
-) -> Result<Option<lampas_replay::mesh::MeshPatch>, Error> {
-    use lampas_frame::DrawCall;
-    let _ = shape;
-    let model = Frame::build(capture, frame)?;
-    let Some(entry) = model
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-    else {
-        return Ok(None);
-    };
-    let Some(call) = entry.draw.clone() else {
-        return Ok(None);
-    };
-    let (buffer, offset, stride, count_target) = match call {
-        DrawCall::MeshTasksIndirect {
-            buffer,
-            offset,
-            stride,
-            ..
-        } => (buffer, offset, stride, None),
-        DrawCall::MeshTasksIndirectCount {
-            buffer,
-            offset,
-            stride,
-            count_buffer,
-            count_offset,
-            ..
-        } => (buffer, offset, stride, Some((count_buffer, count_offset))),
-        _ => return Ok(None),
-    };
-    let content = capture
-        .resource_content(frame, buffer)
-        .and_then(|content| content.start.as_ref())
-        .and_then(|snapshot| match &snapshot.content {
-            lampas_model::vulkan::Content::Buffer { data, .. } => Some(data.clone()),
-            _ => None,
-        });
-    let mut writes = Vec::new();
-    if let Some(data) = content
-        && let Some(base) = offset
-            .checked_add(u64::from(sub) * u64::from(stride.max(12)))
-            .and_then(|base| {
-                base.checked_add(12)
-                    .filter(|end| *end <= data.len() as u64)
-                    .map(|_| base)
-            })
-    {
-        writes.push(lampas_replay::mesh::MeshPatchWrite {
-            buffer,
-            offset,
-            bytes: data[base as usize..base as usize + 12].to_vec(),
-        });
-    }
-    if let Some((count_buffer, count_offset)) = count_target {
-        writes.push(lampas_replay::mesh::MeshPatchWrite {
-            buffer: count_buffer,
-            offset: count_offset,
-            bytes: 1u32.to_le_bytes().to_vec(),
-        });
-    }
-    if writes.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(lampas_replay::mesh::MeshPatch { writes }))
 }
 
 #[cfg(test)]

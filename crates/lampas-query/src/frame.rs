@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
-use lampas_image::{ImageAspect, PixelFormat};
-use thiserror::Error;
+use lampas_image::PixelFormat;
+
+use crate::history::QueryError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -277,140 +278,6 @@ pub fn usage(frame: &Frame, resource: ObjectId) -> Result<Usage, QueryError> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct HistoryRequest {
-    pub image: ObjectId,
-    pub x: u32,
-    pub y: u32,
-    pub mip_level: u32,
-    pub array_layer: u32,
-    pub aspect: ImageAspect,
-}
-
-#[derive(Clone, Debug)]
-pub struct HistoryWriter {
-    pub event: u32,
-    pub kind: &'static str,
-    pub command: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct History {
-    pub image: ObjectId,
-    pub format: String,
-    pub extent: [u32; 3],
-    pub x: u32,
-    pub y: u32,
-    pub mip_level: u32,
-    pub array_layer: u32,
-    pub aspect: ImageAspect,
-    pub samples: u32,
-    pub writers: Vec<HistoryWriter>,
-    pub initial: Option<[f32; 4]>,
-    pub end: Option<[f32; 4]>,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum QueryError {
-    #[error("resource {} is missing from the frame", .0.raw())]
-    MissingResource(ObjectId),
-    #[error("resource {} is a buffer and has no pixels", .0.raw())]
-    NotImage(ObjectId),
-    #[error(
-        "resource {image} uses format {format}, which pixel history cannot read",
-        image = .image.raw()
-    )]
-    UnreadableFormat { image: ObjectId, format: String },
-    #[error("resource {} has no mip {} layer {}", .image.raw(), .mip, .layer)]
-    MissingSubresource {
-        image: ObjectId,
-        mip: u32,
-        layer: u32,
-    },
-    #[error("resource {} carries no {} aspect", .image.raw(), .aspect)]
-    MissingAspect {
-        image: ObjectId,
-        aspect: &'static str,
-    },
-    #[error("pixel {},{} is outside {}x{} mip {}", .x, .y, .extent[0], .extent[1], .mip)]
-    PixelOutside {
-        image: ObjectId,
-        extent: [u32; 3],
-        mip: u32,
-        x: u32,
-        y: u32,
-    },
-}
-
-pub fn history(
-    frame: &Frame,
-    request: HistoryRequest,
-    initial: Option<[f32; 4]>,
-    end: Option<[f32; 4]>,
-) -> Result<History, QueryError> {
-    let info = frame
-        .resources
-        .get(&request.image)
-        .ok_or(QueryError::MissingResource(request.image))?;
-    let pixel = match &info.pixel {
-        Some(pixel) => pixel,
-        None => {
-            return Err(match &info.unreadable_format {
-                Some(format) => QueryError::UnreadableFormat {
-                    image: request.image,
-                    format: format.clone(),
-                },
-                None => QueryError::NotImage(request.image),
-            });
-        }
-    };
-    if request.mip_level >= pixel.mip_levels || request.array_layer >= pixel.layers {
-        return Err(QueryError::MissingSubresource {
-            image: request.image,
-            mip: request.mip_level,
-            layer: request.array_layer,
-        });
-    }
-    let extent = pixel.format.level_extent(pixel.extent, request.mip_level);
-    if request.x >= extent[0] || request.y >= extent[1] {
-        return Err(QueryError::PixelOutside {
-            image: request.image,
-            extent,
-            mip: request.mip_level,
-            x: request.x,
-            y: request.y,
-        });
-    }
-    let mut writers = Vec::new();
-    for event in &frame.events {
-        if event
-            .accesses
-            .iter()
-            .any(|access| access.resource == request.image && access.access.is_write())
-        {
-            writers.push(HistoryWriter {
-                event: event.id,
-                kind: event.kind.name(),
-                command: event.label.clone(),
-            });
-        }
-    }
-    Ok(History {
-        image: request.image,
-        format: pixel.format_name.clone(),
-        extent,
-        x: request.x,
-        y: request.y,
-        mip_level: request.mip_level,
-        array_layer: request.array_layer,
-        aspect: request.aspect,
-        samples: pixel.samples,
-        writers,
-        initial,
-        end,
-    })
-}
-
 #[derive(Clone, Debug)]
 pub struct PipelineInfo {
     pub id: ObjectId,
@@ -424,30 +291,6 @@ pub struct SubmissionInfo {
     pub kind: String,
     pub queue: String,
     pub detail: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct TimestampSample {
-    pub event: u32,
-    pub heap: ObjectId,
-    pub query: u32,
-    pub ticks: u64,
-    pub nanoseconds: f64,
-}
-
-#[derive(Clone, Debug)]
-pub struct QueryValues {
-    pub heap: ObjectId,
-    pub query_type: u32,
-    pub counters: u32,
-    pub values: Vec<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TimingInfo {
-    pub timestamp_frequency: u64,
-    pub samples: Vec<TimestampSample>,
-    pub queries: Vec<QueryValues>,
 }
 
 #[derive(Clone, Debug)]

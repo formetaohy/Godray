@@ -1115,6 +1115,7 @@ fn geometry_input(
                                 draw_sub,
                                 lampas_query::geometry::DrawState {
                                     indexed: false,
+                                    attributes: None,
                                     bindings: current_bindings.values().copied().collect(),
                                     index: None,
                                     restart: None,
@@ -1148,6 +1149,7 @@ fn geometry_input(
                                 draw_sub,
                                 lampas_query::geometry::DrawState {
                                     indexed: true,
+                                    attributes: None,
                                     bindings: current_bindings.values().copied().collect(),
                                     index,
                                     restart,
@@ -2032,6 +2034,7 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
         timestamp_frequency,
         samples,
         queries,
+        ..TimingInfo::default()
     })
 }
 

@@ -1,9 +1,18 @@
 pub mod frame;
 pub mod geometry;
+pub mod history;
+pub mod timing;
 
 pub use frame::{
-    Access, AttachmentReport, DrawParameters, DrawReport, Event, EventKind, Frame, History,
-    HistoryRequest, HistoryWriter, IndexStream, PipelineInfo, PixelInfo, QueryError, QueryValues,
-    ResourceAccess, ResourceInfo, SubmissionInfo, TimestampSample, TimingInfo, Usage, UsageRow,
-    VertexStream, history, usage,
+    Access, AttachmentReport, DrawParameters, DrawReport, Event, EventKind, Frame, IndexStream,
+    PipelineInfo, PixelInfo, ResourceAccess, ResourceInfo, SubmissionInfo, Usage, UsageRow,
+    VertexStream, usage,
+};
+pub use history::{
+    History, HistoryEntry, HistoryOutcome, HistoryReading, HistoryRequest, HistoryResolution,
+    HistorySampleChange, HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,
+    QueryError, history,
+};
+pub use timing::{
+    QueryValues, TimestampSample, TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan,
 };

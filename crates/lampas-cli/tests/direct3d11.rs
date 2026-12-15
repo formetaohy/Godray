@@ -1319,3 +1319,196 @@ fn direct3d11_diff_compares_captures_and_content() {
     ));
     assert_eq!(failing.code, 3, "{}", failing.text);
 }
+
+#[test]
+fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
+    let dir = TempDir::new("command-list-geometry");
+    let capture = dir.path().join("commands.lcap");
+    let mut first = Vec::new();
+    for vertex in [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]] {
+        for component in vertex {
+            first.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let mut second = Vec::new();
+    for vertex in [[7.0f32, 8.0], [9.0, 10.0]] {
+        for component in vertex {
+            second.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let records = vec![
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 24,
+                    usage: 0,
+                    bind_flags: 1,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 16,
+                    usage: 0,
+                    bind_flags: 1,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Shader {
+            id: id(7),
+            shader: md::Shader {
+                stage: md::ShaderStage::Vertex,
+                bytecode: vec![1, 2],
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::InputLayout {
+            id: id(8),
+            layout: md::InputLayout {
+                elements: vec![md::InputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    format: 6,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                }],
+                shader_bytecode: vec![1, 2],
+            },
+        },
+        md::Record::InputLayout {
+            id: id(9),
+            layout: md::InputLayout {
+                elements: vec![md::InputElement {
+                    semantic_name: "TEXCOORD".to_owned(),
+                    semantic_index: 0,
+                    format: 16,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                }],
+                shader_bytecode: vec![1, 2],
+            },
+        },
+        md::Record::CommandList {
+            id: id(20),
+            list: md::CommandList {
+                origin: 0,
+                restore_state: false,
+                commands: vec![
+                    md::Command::SetInputLayout(Some(id(8))),
+                    md::Command::SetVertexBuffers {
+                        start_slot: 0,
+                        slots: vec![Some(md::VertexBufferSlot {
+                            resource: id(1),
+                            offset: 0,
+                            stride: 12,
+                        })],
+                    },
+                    md::Command::SetPrimitiveTopology(4),
+                    md::Command::Draw {
+                        vertex_count: 2,
+                        start_vertex: 0,
+                    },
+                    md::Command::SetInputLayout(Some(id(9))),
+                    md::Command::SetVertexBuffers {
+                        start_slot: 0,
+                        slots: vec![Some(md::VertexBufferSlot {
+                            resource: id(2),
+                            offset: 0,
+                            stride: 8,
+                        })],
+                    },
+                    md::Command::Draw {
+                        vertex_count: 2,
+                        start_vertex: 0,
+                    },
+                ],
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![md::Command::ExecuteCommandList {
+                list: id(20),
+                restore_state: true,
+            }],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: first,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(2),
+            data: second,
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let listing = run_command(format!("geometry {quoted_capture} 1"));
+    assert_eq!(listing.code, 0, "{}", listing.text);
+    for expected in [
+        "event 1 draw \"execute-command-list 20 restore true\"",
+        "draws=2 indexed=false columns: sub vertexCount indexCount instanceCount firstVertex firstIndex vertexOffset firstInstance instances",
+        "0 2 0 1 0 0 0 0 0..1",
+        "1 2 0 1 0 0 0 0 0..1",
+    ] {
+        assert!(
+            listing.text.contains(expected),
+            "missing {expected:?} in {}",
+            listing.text
+        );
+    }
+    let first_draw = run_command(format!("geometry {quoted_capture} 1 --sub 0 --count 2"));
+    assert_eq!(first_draw.code, 0, "{}", first_draw.text);
+    for expected in [
+        "sub=0 of 2 vertices elements=2 instances=1 firstInstance=0 firstElement=0 vertexOffset=0 instance=0 shown=2 skipped=0",
+        "column location=0 binding=0 format=R32G32B32_SFLOAT components=3",
+        "- 0 1,2,3",
+        "- 1 4,5,6",
+    ] {
+        assert!(
+            first_draw.text.contains(expected),
+            "missing {expected:?} in {}",
+            first_draw.text
+        );
+    }
+    let second_draw = run_command(format!("geometry {quoted_capture} 1 --sub 1 --count 2"));
+    assert_eq!(second_draw.code, 0, "{}", second_draw.text);
+    for expected in [
+        "sub=1 of 2 vertices elements=2 instances=1 firstInstance=0 firstElement=0 vertexOffset=0 instance=0 shown=2 skipped=0",
+        "column location=0 binding=0 format=R32G32_SFLOAT components=2",
+        "- 0 7,8",
+        "- 1 9,10",
+    ] {
+        assert!(
+            second_draw.text.contains(expected),
+            "missing {expected:?} in {}",
+            second_draw.text
+        );
+    }
+}

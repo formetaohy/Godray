@@ -26,7 +26,7 @@ pub enum Error {
     UnsupportedVertexFormat { location: u32, format: &'static str },
     #[error("vertex attribute {location} refers to binding {binding}, which the draw never bound")]
     MissingVertexBinding { location: u32, binding: u32 },
-    #[error("the frame holds no content for buffer {}", buffer.raw())]
+    #[error("the capture holds no content for buffer {}", buffer.raw())]
     MissingBufferContent { buffer: ObjectId },
     #[error(
         "event {event} binds an index buffer but its {size} bytes cannot hold the drawn indices"
@@ -107,6 +107,7 @@ pub struct IndexBinding {
 #[derive(Clone, Debug)]
 pub struct DrawState {
     pub indexed: bool,
+    pub attributes: Option<Vec<Attribute>>,
     pub bindings: Vec<Binding>,
     pub index: Option<IndexBinding>,
     pub restart: Option<u32>,
@@ -165,6 +166,7 @@ pub struct Column {
     pub location: u32,
     pub binding: u32,
     pub format: &'static str,
+    pub format_name: &'static str,
     pub components: u8,
 }
 
@@ -250,6 +252,13 @@ impl Input {
             .map(attribute_plan)
             .collect::<Result<Vec<_>, Error>>()?;
         let draw_state = self.draw_states.get(&selection.sub);
+        let selected_attributes = match draw_state.and_then(|state| state.attributes.as_ref()) {
+            Some(attributes) => attributes
+                .iter()
+                .map(attribute_plan)
+                .collect::<Result<Vec<_>, Error>>()?,
+            None => attributes,
+        };
         let indexed = draw_state.map_or(self.indexed, |state| state.indexed);
         let bindings =
             draw_state.map_or(self.bindings.as_slice(), |state| state.bindings.as_slice());
@@ -300,12 +309,13 @@ impl Input {
         if indexed && indices.is_none() {
             return Err(Error::MissingIndexBuffer { event: self.event });
         }
-        let columns = attributes
+        let columns = selected_attributes
             .iter()
             .map(|attribute| Column {
                 location: attribute.location,
                 binding: attribute.binding,
                 format: attribute.format.bare_name(),
+                format_name: attribute.format.name(),
                 components: component_count(attribute.channels),
             })
             .collect();
@@ -350,8 +360,8 @@ impl Input {
                 position,
                 vertex,
             })?;
-            let mut values = Vec::with_capacity(attributes.len());
-            for attribute in &attributes {
+            let mut values = Vec::with_capacity(selected_attributes.len());
+            for attribute in &selected_attributes {
                 let binding = bindings
                     .iter()
                     .find(|binding| binding.binding == attribute.binding)

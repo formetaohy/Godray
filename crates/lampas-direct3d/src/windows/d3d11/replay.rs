@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_void};
 use std::mem::ManuallyDrop;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
@@ -3145,6 +3145,338 @@ impl Scene {
         }
         Some(report)
     }
+}
+
+#[derive(Clone, Default)]
+struct ProbeState {
+    gs: Option<ObjectId>,
+    so_slot0: Option<ObjectId>,
+    filled_vertices: BTreeMap<ObjectId, u64>,
+}
+
+#[derive(Default)]
+struct ProbeEffects {
+    stream_writes: Vec<(ObjectId, u32)>,
+    resets: Vec<ObjectId>,
+}
+
+fn is_draw_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::Draw { .. }
+            | md::Command::DrawIndexed { .. }
+            | md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DrawAuto
+            | md::Command::DrawInstancedIndirect { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
+    )
+}
+
+fn stream_output_vertices_per_primitive(
+    capture: &Capture,
+    gs: Option<ObjectId>,
+) -> Result<Option<u32>, Error> {
+    let Some(gs) = gs else {
+        return Ok(None);
+    };
+    let Some(shader) = capture.shaders.get(&gs) else {
+        return Ok(None);
+    };
+    if shader.stream_output.is_none() {
+        return Ok(None);
+    }
+    let vertices = crate::dxbc::geometry_output_vertices_per_primitive(&shader.bytecode)
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 geometry shader {} stream output topology cannot be decoded",
+                gs.raw()
+            ))
+        })?;
+    Ok(Some(vertices))
+}
+
+fn apply_probe_state(
+    state: &mut ProbeState,
+    effects: &mut ProbeEffects,
+    capture: &Capture,
+    command: &md::Command,
+    depth: u32,
+) -> Result<(), Error> {
+    match command {
+        md::Command::SetShader {
+            stage: md::ShaderStage::Geometry,
+            shader,
+            class_instances,
+        } => {
+            state.gs = if class_instances.is_empty() {
+                *shader
+            } else {
+                class_instances.iter().flatten().next().copied()
+            };
+        }
+        md::Command::SetShader { stage, .. } if *stage != md::ShaderStage::Geometry => {}
+        md::Command::SetStreamOutputTargets { targets } => {
+            match targets.first().and_then(|target| *target) {
+                Some(target) => {
+                    state.so_slot0 = Some(target.buffer);
+                    if target.offset != u32::MAX {
+                        state.filled_vertices.insert(target.buffer, 0);
+                        effects.resets.push(target.buffer);
+                    }
+                }
+                None => state.so_slot0 = None,
+            }
+        }
+        md::Command::ClearState => {
+            state.gs = None;
+            state.so_slot0 = None;
+        }
+        md::Command::ExecuteCommandList {
+            list,
+            restore_state,
+        } => {
+            if depth >= 8 {
+                return Err(windows_error(
+                    "Direct3D 11 command list nesting exceeds 8 levels",
+                ));
+            }
+            let definition = capture.command_lists.get(list).ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 command list {} is missing in capture",
+                    list.raw()
+                ))
+            })?;
+            let mut inner_state = state.clone();
+            let mut inner = ProbeEffects::default();
+            for inner_command in &definition.commands {
+                if is_draw_command(inner_command) {
+                    if let Some(vertices_per_primitive) =
+                        stream_output_vertices_per_primitive(capture, inner_state.gs)?
+                        && let Some(buffer) = inner_state.so_slot0
+                    {
+                        inner.stream_writes.push((buffer, vertices_per_primitive));
+                    }
+                } else {
+                    apply_probe_state(
+                        &mut inner_state,
+                        &mut inner,
+                        capture,
+                        inner_command,
+                        depth + 1,
+                    )?;
+                }
+            }
+            let reset_buffers = inner.resets.clone();
+            effects.stream_writes.extend(inner.stream_writes);
+            effects.resets.extend(inner.resets);
+            if *restore_state {
+                for buffer in reset_buffers {
+                    if let Some(value) = inner_state.filled_vertices.get(&buffer).copied() {
+                        state.filled_vertices.insert(buffer, value);
+                    }
+                }
+            } else {
+                *state = inner_state;
+            }
+        }
+        _ => {}
+    }
+    if is_draw_command(command)
+        && let Some(vertices_per_primitive) =
+            stream_output_vertices_per_primitive(capture, state.gs)?
+        && let Some(buffer) = state.so_slot0
+    {
+        effects.stream_writes.push((buffer, vertices_per_primitive));
+    }
+    Ok(())
+}
+
+fn wait_so_statistics(context: &ID3D11DeviceContext, query: &ID3D11Query) -> Result<u64, Error> {
+    let context_raw = Interface::as_raw(context);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    unsafe { (vtable.Flush)(context_raw) };
+    let mut statistics = D3D11_QUERY_DATA_SO_STATISTICS::default();
+    let size = u32::try_from(std::mem::size_of::<D3D11_QUERY_DATA_SO_STATISTICS>())
+        .expect("Direct3D 11 stream output statistics fit u32");
+    loop {
+        let result = unsafe {
+            (vtable.GetData)(
+                context_raw,
+                Interface::as_raw(query),
+                (&mut statistics as *mut D3D11_QUERY_DATA_SO_STATISTICS).cast::<c_void>(),
+                size,
+                0,
+            )
+        };
+        if result.0 == 0 {
+            return Ok(statistics.NumPrimitivesWritten);
+        }
+        if result.0 == 1 {
+            std::thread::sleep(Duration::from_micros(10));
+            continue;
+        }
+        return Err(windows_error(format!(
+            "Direct3D 11 stream output statistics query failed: 0x{:08x}",
+            result.0
+        )));
+    }
+}
+
+fn probe_stream_output_vertices(
+    scene: &mut Scene,
+    capture: &Capture,
+    context: &ID3D11DeviceContext,
+    query: &ID3D11Query,
+    commands: &[md::Command],
+) -> Result<BTreeMap<ObjectId, u64>, Error> {
+    let context_raw = Interface::as_raw(context);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    let mut state = ProbeState::default();
+    for command in commands {
+        match command {
+            md::Command::ExecuteCommandList { restore_state, .. } => {
+                let mut simulated = state.clone();
+                let mut effects = ProbeEffects::default();
+                apply_probe_state(&mut simulated, &mut effects, capture, command, 0)?;
+                let mut queried = false;
+                if !effects.stream_writes.is_empty() {
+                    if !effects.resets.is_empty() {
+                        return Err(windows_error(
+                            "Direct3D 11 command list resets stream output targets while writing stream output, so DrawAuto vertex count cannot be decoded",
+                        ));
+                    }
+                    let first = effects.stream_writes[0];
+                    if effects
+                        .stream_writes
+                        .iter()
+                        .any(|candidate| *candidate != first)
+                    {
+                        return Err(windows_error(
+                            "Direct3D 11 command list writes stream output through multiple targets or topologies, so DrawAuto vertex count cannot be decoded",
+                        ));
+                    }
+                    unsafe { (vtable.Begin)(context_raw, Interface::as_raw(query)) };
+                    scene.execute_commands(
+                        capture,
+                        context,
+                        std::slice::from_ref(command),
+                        None,
+                        None,
+                    )?;
+                    unsafe { (vtable.End)(context_raw, Interface::as_raw(query)) };
+                    let primitives = wait_so_statistics(context, query)?;
+                    let vertices = primitives.checked_mul(u64::from(first.1)).ok_or_else(|| {
+                        windows_error("Direct3D 11 DrawAuto vertex count overflow")
+                    })?;
+                    *simulated.filled_vertices.entry(first.0).or_insert(0) += vertices;
+                    queried = true;
+                }
+                if !queried {
+                    scene.execute_commands(
+                        capture,
+                        context,
+                        std::slice::from_ref(command),
+                        None,
+                        None,
+                    )?;
+                }
+                if *restore_state {
+                    state.filled_vertices = simulated.filled_vertices;
+                } else {
+                    state = simulated;
+                }
+            }
+            _ if is_draw_command(command) => {
+                if let Some(vertices_per_primitive) =
+                    stream_output_vertices_per_primitive(capture, state.gs)?
+                    && let Some(buffer) = state.so_slot0
+                {
+                    unsafe { (vtable.Begin)(context_raw, Interface::as_raw(query)) };
+                    scene.execute_commands(
+                        capture,
+                        context,
+                        std::slice::from_ref(command),
+                        None,
+                        None,
+                    )?;
+                    unsafe { (vtable.End)(context_raw, Interface::as_raw(query)) };
+                    let primitives = wait_so_statistics(context, query)?;
+                    let vertices = primitives
+                        .checked_mul(u64::from(vertices_per_primitive))
+                        .ok_or_else(|| {
+                            windows_error("Direct3D 11 DrawAuto vertex count overflow")
+                        })?;
+                    *state.filled_vertices.entry(buffer).or_insert(0) += vertices;
+                } else {
+                    scene.execute_commands(
+                        capture,
+                        context,
+                        std::slice::from_ref(command),
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            _ => {
+                let mut effects = ProbeEffects::default();
+                apply_probe_state(&mut state, &mut effects, capture, command, 0)?;
+                scene.execute_commands(
+                    capture,
+                    context,
+                    std::slice::from_ref(command),
+                    None,
+                    None,
+                )?;
+            }
+        }
+    }
+    Ok(state.filled_vertices)
+}
+
+pub fn read_stream_output_vertices(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+) -> Result<BTreeMap<ObjectId, u64>, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let mut scene = Scene::new(capture, validate)?;
+    scene.apply_initial_tile_mappings(capture, frame)?;
+    scene.upload_start(capture, frame)?;
+    let query_desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_SO_STATISTICS_STREAM0,
+        MiscFlags: 0,
+    };
+    let mut query: Option<ID3D11Query> = None;
+    unsafe {
+        scene
+            .device
+            .CreateQuery(&query_desc, Some(&mut query))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 stream output statistics query creation failed: {error}"
+                ))
+            })?;
+    }
+    let query = query.ok_or_else(|| {
+        windows_error("Direct3D 11 stream output statistics query creation returned no query")
+    })?;
+    let context = scene.context.clone();
+    let limit = usize::try_from(event.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(frame_entry.commands.len());
+    let vertices = probe_stream_output_vertices(
+        &mut scene,
+        capture,
+        &context,
+        &query,
+        &frame_entry.commands[..limit],
+    )?;
+    let context_raw = Interface::as_raw(&context);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    unsafe { (vtable.Flush)(context_raw) };
+    Ok(vertices)
 }
 
 pub fn read_buffers_at_event(

@@ -477,6 +477,7 @@ fn geometry_per_draw_states_override_bindings_and_indices() {
                 0,
                 DrawState {
                     indexed: false,
+                    attributes: None,
                     bindings: vec![Binding {
                         binding: 0,
                         buffer: id(2),
@@ -493,6 +494,7 @@ fn geometry_per_draw_states_override_bindings_and_indices() {
                 1,
                 DrawState {
                     indexed: true,
+                    attributes: None,
                     bindings: vec![Binding {
                         binding: 0,
                         buffer: id(4),

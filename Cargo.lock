@@ -752,10 +752,12 @@ version = "0.1.0"
 dependencies = [
  "lampas-core",
  "lampas-direct3d",
+ "lampas-frame",
  "lampas-image",
  "lampas-metal",
  "lampas-model",
  "lampas-query",
+ "lampas-replay",
  "thiserror",
 ]
 

@@ -434,7 +434,7 @@ pub struct ResolvedBinding {
 }
 
 impl DrawState {
-    pub(crate) fn dynamic_gated(
+    pub fn dynamic_gated(
         &self,
         pipeline: &lampas_model::vulkan::GraphicsPipeline,
         kind: DynamicKind,

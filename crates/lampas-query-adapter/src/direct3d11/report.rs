@@ -462,6 +462,7 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
     Ok(crate::query_report::usage_text(&usage))
 }
 
+#[derive(Clone, Default)]
 struct D3d11DrawState {
     input_layout: Option<ObjectId>,
     vertex_buffers: BTreeMap<u32, md::VertexBufferSlot>,
@@ -482,6 +483,99 @@ fn stage_index(stage: md::ShaderStage) -> usize {
     stage.code() as usize
 }
 
+fn apply_state_command(
+    capture: &Capture,
+    state: &mut D3d11DrawState,
+    command: &md::Command,
+    depth: u32,
+) {
+    match command {
+        md::Command::SetInputLayout(layout) => state.input_layout = *layout,
+        md::Command::SetVertexBuffers { start_slot, slots } => {
+            if slots.is_empty() {
+                state.vertex_buffers.retain(|slot, _| *slot < *start_slot);
+            } else {
+                for (offset, slot) in slots.iter().enumerate() {
+                    let index = *start_slot + offset as u32;
+                    match slot {
+                        Some(slot) => {
+                            state.vertex_buffers.insert(index, *slot);
+                        }
+                        None => {
+                            state.vertex_buffers.remove(&index);
+                        }
+                    }
+                }
+            }
+        }
+        md::Command::SetIndexBuffer {
+            resource,
+            format,
+            offset,
+        } => {
+            state.index_buffer = Some(*resource);
+            state.index_format = *format;
+            state.index_offset = *offset;
+        }
+        md::Command::SetPrimitiveTopology(topology) => state.topology = Some(*topology),
+        md::Command::SetShader {
+            stage,
+            shader,
+            class_instances,
+        } => {
+            let slot = &mut state.shaders[stage_index(*stage)];
+            *slot = if class_instances.is_empty() {
+                *shader
+            } else {
+                class_instances.iter().flatten().next().copied()
+            };
+        }
+        md::Command::SetRenderTargets {
+            render_targets,
+            depth_stencil,
+        } => {
+            state.render_targets = render_targets.clone();
+            state.depth_stencil = *depth_stencil;
+        }
+        md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            render_targets: Some(render_targets),
+            depth_stencil,
+            ..
+        } => {
+            state.render_targets = render_targets.clone();
+            state.depth_stencil = *depth_stencil;
+        }
+        md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            depth_stencil: Some(depth),
+            ..
+        } => {
+            state.depth_stencil = Some(*depth);
+        }
+        md::Command::SetBlendState { factor, .. } => state.blend_factor = Some(*factor),
+        md::Command::SetDepthStencilState { stencil_ref, .. } => state.stencil_ref = *stencil_ref,
+        md::Command::SetViewports(viewports) => state.viewport_count = viewports.len(),
+        md::Command::SetScissorRects(rects) => state.scissor_count = rects.len(),
+        md::Command::ClearState => *state = D3d11DrawState::default(),
+        md::Command::ExecuteCommandList {
+            list,
+            restore_state,
+        } => {
+            if depth < 8
+                && let Some(definition) = capture.command_lists.get(list)
+            {
+                let mut inner = state.clone();
+                for command in &definition.commands {
+                    apply_state_command(capture, &mut inner, command, depth + 1);
+                }
+                if !*restore_state {
+                    *state = inner;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn d3d11_state(
     capture: &Capture,
     frame: u32,
@@ -498,105 +592,9 @@ fn d3d11_state(
             event,
         });
     }
-    let mut state = D3d11DrawState {
-        input_layout: None,
-        vertex_buffers: BTreeMap::new(),
-        index_buffer: None,
-        index_format: 0,
-        index_offset: 0,
-        topology: None,
-        shaders: [None; 6],
-        render_targets: Vec::new(),
-        depth_stencil: None,
-        viewport_count: 0,
-        scissor_count: 0,
-        stencil_ref: 0,
-        blend_factor: None,
-    };
-    for command in commands.iter().take(event as usize) {
-        match command {
-            md::Command::SetInputLayout(layout) => state.input_layout = *layout,
-            md::Command::SetVertexBuffers { start_slot, slots } => {
-                if slots.is_empty() {
-                    state.vertex_buffers.retain(|slot, _| *slot < *start_slot);
-                } else {
-                    for (offset, slot) in slots.iter().enumerate() {
-                        let index = *start_slot + offset as u32;
-                        match slot {
-                            Some(slot) => {
-                                state.vertex_buffers.insert(index, *slot);
-                            }
-                            None => {
-                                state.vertex_buffers.remove(&index);
-                            }
-                        }
-                    }
-                }
-            }
-            md::Command::SetIndexBuffer {
-                resource,
-                format,
-                offset,
-            } => {
-                state.index_buffer = Some(*resource);
-                state.index_format = *format;
-                state.index_offset = *offset;
-            }
-            md::Command::SetPrimitiveTopology(topology) => state.topology = Some(*topology),
-            md::Command::SetShader {
-                stage,
-                shader,
-                class_instances,
-            } => {
-                let slot = &mut state.shaders[stage_index(*stage)];
-                *slot = if class_instances.is_empty() {
-                    *shader
-                } else {
-                    class_instances.iter().flatten().next().copied()
-                };
-            }
-            md::Command::SetRenderTargets {
-                render_targets,
-                depth_stencil,
-            } => {
-                state.render_targets = render_targets.clone();
-                state.depth_stencil = *depth_stencil;
-            }
-            md::Command::SetRenderTargetsAndUnorderedAccessViews {
-                render_targets: Some(render_targets),
-                depth_stencil,
-                ..
-            } => {
-                state.render_targets = render_targets.clone();
-                state.depth_stencil = *depth_stencil;
-            }
-            md::Command::SetRenderTargetsAndUnorderedAccessViews {
-                depth_stencil: Some(depth),
-                ..
-            } => {
-                state.depth_stencil = Some(*depth);
-            }
-            md::Command::SetBlendState { factor, .. } => state.blend_factor = Some(*factor),
-            md::Command::SetDepthStencilState { stencil_ref, .. } => {
-                state.stencil_ref = *stencil_ref
-            }
-            md::Command::SetViewports(viewports) => state.viewport_count = viewports.len(),
-            md::Command::SetScissorRects(rects) => state.scissor_count = rects.len(),
-            md::Command::ClearState => {
-                state.input_layout = None;
-                state.vertex_buffers.clear();
-                state.index_buffer = None;
-                state.topology = None;
-                state.shaders = [None; 6];
-                state.render_targets.clear();
-                state.depth_stencil = None;
-                state.viewport_count = 0;
-                state.scissor_count = 0;
-                state.stencil_ref = 0;
-                state.blend_factor = None;
-            }
-            _ => {}
-        }
+    let mut state = D3d11DrawState::default();
+    for command in commands.iter().take(event as usize - 1) {
+        apply_state_command(capture, &mut state, command, 0);
     }
     Ok((state, commands[event as usize - 1]))
 }
@@ -1133,13 +1131,17 @@ fn geometry_contents(
     Ok(contents)
 }
 
-fn geometry_input(
+fn draw_state_parts(
     capture: &Capture,
-    frame: u32,
+    state: &D3d11DrawState,
     event: u32,
-    buffers: &mut EventBuffers<'_>,
-) -> Result<lampas_query::geometry::Input, Error> {
-    let (state, command) = d3d11_state(capture, frame, event)?;
+) -> Result<
+    (
+        Vec<lampas_query::geometry::Attribute>,
+        Vec<lampas_query::geometry::Binding>,
+    ),
+    Error,
+> {
     let layout_id = state
         .input_layout
         .ok_or_else(|| d3d_error(format!("event {event} has no input layout")))?;
@@ -1196,7 +1198,75 @@ fn geometry_input(
             divisor,
         });
     }
-    let (indexed, indirect, draws) = match command {
+    Ok((attributes, bindings))
+}
+
+fn geometry_index(
+    state: &D3d11DrawState,
+    event: u32,
+    indexed: bool,
+) -> Result<Option<lampas_query::geometry::IndexBinding>, Error> {
+    if !indexed {
+        return Ok(None);
+    }
+    let resource = match state.index_buffer {
+        Some(Some(resource)) => resource,
+        _ => {
+            return Err(Error::GeometryQuery(
+                lampas_query::geometry::Error::MissingIndexBuffer { event },
+            ));
+        }
+    };
+    let format = match state.index_format {
+        57 => lampas_query::geometry::IndexFormat::U16,
+        42 => lampas_query::geometry::IndexFormat::U32,
+        62 => lampas_query::geometry::IndexFormat::U8,
+        code => {
+            return Err(Error::GeometryQuery(
+                lampas_query::geometry::Error::UnsupportedIndexType { event, bytes: code },
+            ));
+        }
+    };
+    Ok(Some(lampas_query::geometry::IndexBinding {
+        buffer: resource,
+        offset: u64::from(state.index_offset),
+        format,
+    }))
+}
+
+struct GeometryDraw {
+    parameters: DrawParameters,
+    attributes: Vec<lampas_query::geometry::Attribute>,
+    bindings: Vec<lampas_query::geometry::Binding>,
+    index: Option<lampas_query::geometry::IndexBinding>,
+    indexed: bool,
+    indirect: bool,
+}
+
+fn geometry_draw_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::Draw { .. }
+            | md::Command::DrawIndexed { .. }
+            | md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DrawInstancedIndirect { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
+            | md::Command::DrawAuto
+    )
+}
+
+fn command_draw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    command: &md::Command,
+    state: &D3d11DrawState,
+    buffers: &mut EventBuffers<'_>,
+    stream_vertices: &mut Option<BTreeMap<ObjectId, u64>>,
+    inside_list: bool,
+) -> Result<GeometryDraw, Error> {
+    let (indexed, indirect, parameters) = match command {
         md::Command::Draw { .. }
         | md::Command::DrawIndexed { .. }
         | md::Command::DrawInstanced { .. }
@@ -1206,7 +1276,7 @@ fn geometry_input(
                 md::Command::DrawIndexed { .. } | md::Command::DrawIndexedInstanced { .. }
             ),
             false,
-            vec![direct_draw_parameters(command).expect("draw parameters")],
+            direct_draw_parameters(command).expect("draw parameters"),
         ),
         md::Command::DrawInstancedIndirect { buffer, offset } => {
             buffers.ensure(&[*buffer])?;
@@ -1215,9 +1285,7 @@ fn geometry_input(
             (
                 false,
                 true,
-                vec![DrawParameters::direct(
-                    values[0], 0, values[1], values[2], 0, 0, values[3],
-                )],
+                DrawParameters::direct(values[0], 0, values[1], values[2], 0, 0, values[3]),
             )
         }
         md::Command::DrawIndexedInstancedIndirect { buffer, offset } => {
@@ -1227,7 +1295,7 @@ fn geometry_input(
             (
                 true,
                 true,
-                vec![DrawParameters::direct(
+                DrawParameters::direct(
                     0,
                     values[0],
                     values[1],
@@ -1235,56 +1303,210 @@ fn geometry_input(
                     values[2],
                     values[3] as i32,
                     values[4],
-                )],
+                ),
             )
         }
         md::Command::DrawAuto => {
-            return Err(d3d_error(
-                "geometry cannot decode Direct3D 11 draw-auto without stream output state",
-            ));
+            if inside_list {
+                return Err(d3d_error(format!(
+                    "Direct3D 11 geometry cannot decode draw-auto inside a command list at event {event}"
+                )));
+            }
+            if stream_vertices.is_none() {
+                let loaded = lampas_direct3d::windows::read_stream_output_vertices_d3d11(
+                    capture, frame, event, false,
+                )?;
+                *stream_vertices = Some(loaded);
+            }
+            let target = state
+                .vertex_buffers
+                .get(&0)
+                .map(|binding| binding.resource)
+                .ok_or_else(|| {
+                    d3d_error(format!(
+                        "Direct3D 11 event {event} draw-auto has no vertex buffer bound at slot 0"
+                    ))
+                })?;
+            let count = stream_vertices
+                .as_ref()
+                .and_then(|vertices| vertices.get(&target).copied())
+                .unwrap_or(0);
+            let count = u32::try_from(count)
+                .map_err(|_| d3d_error("Direct3D 11 draw-auto vertex count overflow"))?;
+            (
+                false,
+                false,
+                DrawParameters::direct(count, 0, 1, 0, 0, 0, 0),
+            )
         }
         _ => {
             return Err(d3d_error(format!("event {event} is not a draw")));
         }
     };
-    let index = if indexed {
-        let resource = match state.index_buffer {
-            Some(Some(resource)) => resource,
-            _ => {
-                return Err(Error::GeometryQuery(
-                    lampas_query::geometry::Error::MissingIndexBuffer { event },
-                ));
-            }
-        };
-        let format = match state.index_format {
-            57 => lampas_query::geometry::IndexFormat::U16,
-            42 => lampas_query::geometry::IndexFormat::U32,
-            62 => lampas_query::geometry::IndexFormat::U8,
-            code => {
-                return Err(Error::GeometryQuery(
-                    lampas_query::geometry::Error::UnsupportedIndexType { event, bytes: code },
-                ));
-            }
-        };
-        Some(lampas_query::geometry::IndexBinding {
-            buffer: resource,
-            offset: u64::from(state.index_offset),
-            format,
-        })
-    } else {
-        None
-    };
-    Ok(lampas_query::geometry::Input {
-        event,
-        label: crate::direct3d11::command_description(command),
-        indexed,
-        indirect,
-        draws,
+    let (attributes, bindings) = draw_state_parts(capture, state, event)?;
+    let index = geometry_index(state, event, indexed)?;
+    Ok(GeometryDraw {
+        parameters,
         attributes,
         bindings,
         index,
+        indexed,
+        indirect,
+    })
+}
+
+fn collect_command_list_draws(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    list_id: ObjectId,
+    state: &mut D3d11DrawState,
+    buffers: &mut EventBuffers<'_>,
+    stream_vertices: &mut Option<BTreeMap<ObjectId, u64>>,
+    depth: u32,
+    out: &mut Vec<GeometryDraw>,
+) -> Result<(), Error> {
+    if depth >= 8 {
+        return Err(d3d_error(
+            "Direct3D 11 command list nesting exceeds 8 levels",
+        ));
+    }
+    let definition = capture.command_lists.get(&list_id).ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 11 command list {} is missing in capture",
+            list_id.raw()
+        ))
+    })?;
+    for command in &definition.commands {
+        match command {
+            md::Command::ExecuteCommandList {
+                list,
+                restore_state,
+            } => {
+                let mut inner = state.clone();
+                collect_command_list_draws(
+                    capture,
+                    frame,
+                    event,
+                    *list,
+                    &mut inner,
+                    buffers,
+                    stream_vertices,
+                    depth + 1,
+                    out,
+                )?;
+                if !*restore_state {
+                    *state = inner;
+                }
+            }
+            _ if geometry_draw_command(command) => {
+                out.push(command_draw(
+                    capture,
+                    frame,
+                    event,
+                    command,
+                    state,
+                    buffers,
+                    stream_vertices,
+                    true,
+                )?);
+            }
+            _ => apply_state_command(capture, state, command, depth + 1),
+        }
+    }
+    Ok(())
+}
+
+fn geometry_input(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    buffers: &mut EventBuffers<'_>,
+) -> Result<lampas_query::geometry::Input, Error> {
+    let (state, command) = d3d11_state(capture, frame, event)?;
+    let mut stream_vertices = None;
+    let mut draws = Vec::new();
+    match command {
+        md::Command::ExecuteCommandList { list, .. } => {
+            let mut state = state.clone();
+            collect_command_list_draws(
+                capture,
+                frame,
+                event,
+                *list,
+                &mut state,
+                buffers,
+                &mut stream_vertices,
+                0,
+                &mut draws,
+            )?;
+            if draws.is_empty() {
+                return Err(d3d_error(format!("event {event} issues no draw")));
+            }
+        }
+        _ if geometry_draw_command(command) => {
+            draws.push(command_draw(
+                capture,
+                frame,
+                event,
+                command,
+                &state,
+                buffers,
+                &mut stream_vertices,
+                false,
+            )?);
+        }
+        _ => return Err(d3d_error(format!("event {event} is not a draw"))),
+    }
+    let label = crate::direct3d11::command_description(command);
+    if draws.len() == 1 {
+        let draw = draws.remove(0);
+        return Ok(lampas_query::geometry::Input {
+            event,
+            label,
+            indexed: draw.indexed,
+            indirect: draw.indirect,
+            draws: vec![draw.parameters],
+            attributes: draw.attributes,
+            bindings: draw.bindings,
+            index: draw.index,
+            restart: None,
+            draw_states: BTreeMap::new(),
+        });
+    }
+    let mut indexed = false;
+    let mut indirect = false;
+    let mut parameters = Vec::with_capacity(draws.len());
+    let mut draw_states = BTreeMap::new();
+    for (sub, draw) in draws.into_iter().enumerate() {
+        let sub = sub as u32;
+        indexed |= draw.indexed;
+        indirect |= draw.indirect;
+        let mut draw_parameters = draw.parameters;
+        draw_parameters.sub = sub;
+        parameters.push(draw_parameters);
+        draw_states.insert(
+            sub,
+            lampas_query::geometry::DrawState {
+                indexed: draw.indexed,
+                attributes: Some(draw.attributes),
+                bindings: draw.bindings,
+                index: draw.index,
+                restart: None,
+            },
+        );
+    }
+    Ok(lampas_query::geometry::Input {
+        event,
+        label,
+        indexed,
+        indirect,
+        draws: parameters,
+        attributes: Vec::new(),
+        bindings: Vec::new(),
+        index: None,
         restart: None,
-        draw_states: BTreeMap::new(),
+        draw_states,
     })
 }
 
