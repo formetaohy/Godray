@@ -12,9 +12,9 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
-use windows::core::{Interface, PCSTR};
+use windows::core::{BOOL, Interface, PCSTR};
 
-use super::{content, translate};
+use super::{content, msaa, translate};
 use crate::d3d11::Capture;
 use crate::file::Error;
 use crate::windows::{Comparison, Profile, ProfilePhase, ValidationReport};
@@ -25,20 +25,27 @@ fn windows_error(message: impl Into<String>) -> Error {
 
 enum ResourceHandle {
     Buffer(ID3D11Buffer),
+    Texture1D(ID3D11Texture1D),
     Texture2D(ID3D11Texture2D),
+    Texture3D(ID3D11Texture3D),
 }
 
 impl ResourceHandle {
     fn raw(&self) -> *mut std::ffi::c_void {
         match self {
             Self::Buffer(buffer) => Interface::as_raw(buffer),
+            Self::Texture1D(texture) => Interface::as_raw(texture),
             Self::Texture2D(texture) => Interface::as_raw(texture),
+            Self::Texture3D(texture) => Interface::as_raw(texture),
         }
     }
 }
 
 enum ShaderHandle {
     Vertex(ID3D11VertexShader),
+    Geometry(ID3D11GeometryShader),
+    Hull(ID3D11HullShader),
+    Domain(ID3D11DomainShader),
     Pixel(ID3D11PixelShader),
     Compute(ID3D11ComputeShader),
 }
@@ -47,8 +54,25 @@ impl ShaderHandle {
     fn raw(&self) -> *mut std::ffi::c_void {
         match self {
             Self::Vertex(shader) => Interface::as_raw(shader),
+            Self::Geometry(shader) => Interface::as_raw(shader),
+            Self::Hull(shader) => Interface::as_raw(shader),
+            Self::Domain(shader) => Interface::as_raw(shader),
             Self::Pixel(shader) => Interface::as_raw(shader),
             Self::Compute(shader) => Interface::as_raw(shader),
+        }
+    }
+}
+
+enum QueryHandle {
+    Query(ID3D11Query),
+    Predicate(ID3D11Predicate),
+}
+
+impl QueryHandle {
+    fn raw(&self) -> *mut std::ffi::c_void {
+        match self {
+            Self::Query(query) => Interface::as_raw(query),
+            Self::Predicate(predicate) => Interface::as_raw(predicate),
         }
     }
 }
@@ -75,6 +99,9 @@ struct Scene {
     input_layouts: BTreeMap<ObjectId, ID3D11InputLayout>,
     views: BTreeMap<ObjectId, ViewHandle>,
     states: BTreeMap<ObjectId, StateHandle>,
+    queries: BTreeMap<ObjectId, QueryHandle>,
+    command_lists: BTreeMap<ObjectId, ID3D11CommandList>,
+    deferred_contexts: BTreeMap<u32, ID3D11DeviceContext>,
     info_queue: Option<ID3D11InfoQueue>,
 }
 
@@ -129,6 +156,9 @@ impl Scene {
             input_layouts: BTreeMap::new(),
             views: BTreeMap::new(),
             states: BTreeMap::new(),
+            queries: BTreeMap::new(),
+            command_lists: BTreeMap::new(),
+            deferred_contexts: BTreeMap::new(),
             info_queue,
         };
         scene.create_resources(capture)?;
@@ -136,6 +166,7 @@ impl Scene {
         scene.create_input_layouts(capture)?;
         scene.create_states(capture)?;
         scene.create_views(capture)?;
+        scene.create_queries(capture)?;
         Ok(scene)
     }
 
@@ -176,22 +207,71 @@ impl Scene {
                         ))
                     })?)
                 }
-                md::ResourceKind::Texture2D(desc) => {
-                    let windows_desc = translate::texture_desc_to_windows(desc);
-                    let mut subresources = Vec::new();
-                    let initial = entry.resource.initial.as_ref();
-                    if let Some(data) = initial {
-                        let slices =
-                            crate::d3d11::texture_slices(desc, data).map_err(windows_error)?;
-                        subresources.reserve(slices.len());
-                        for (layout, bytes) in slices {
-                            subresources.push(D3D11_SUBRESOURCE_DATA {
-                                pSysMem: bytes.as_ptr().cast(),
-                                SysMemPitch: layout.row_bytes,
-                                SysMemSlicePitch: layout.len as u32,
-                            });
+                md::ResourceKind::Texture1D(desc) => {
+                    let windows_desc = translate::texture1d_desc_to_windows(desc);
+                    let subresources = match &entry.resource.initial {
+                        Some(data) => {
+                            let kind = md::ResourceKind::Texture1D(*desc);
+                            let slices = crate::d3d11::resource_slices(&kind, data)
+                                .map_err(windows_error)?;
+                            slices
+                                .into_iter()
+                                .map(|(layout, bytes)| D3D11_SUBRESOURCE_DATA {
+                                    pSysMem: bytes.as_ptr().cast(),
+                                    SysMemPitch: layout.row_bytes,
+                                    SysMemSlicePitch: layout.len as u32,
+                                })
+                                .collect::<Vec<_>>()
                         }
+                        None => Vec::new(),
+                    };
+                    let mut texture: Option<ID3D11Texture1D> = None;
+                    unsafe {
+                        self.device
+                            .CreateTexture1D(
+                                &windows_desc,
+                                if subresources.is_empty() {
+                                    None
+                                } else {
+                                    Some(subresources.as_ptr())
+                                },
+                                Some(&mut texture),
+                            )
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateTexture1D for resource {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
                     }
+                    ResourceHandle::Texture1D(texture.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateTexture1D returned no resource {}",
+                            id.raw()
+                        ))
+                    })?)
+                }
+                md::ResourceKind::Texture2D(desc) => {
+                    let mut windows_desc = translate::texture2d_desc_to_windows(desc);
+                    if desc.sample_count > 1 {
+                        msaa::adjust_creation_desc(&mut windows_desc);
+                    }
+                    let subresources = match &entry.resource.initial {
+                        Some(data) if desc.sample_count <= 1 => {
+                            let kind = md::ResourceKind::Texture2D(*desc);
+                            let slices = crate::d3d11::resource_slices(&kind, data)
+                                .map_err(windows_error)?;
+                            slices
+                                .into_iter()
+                                .map(|(layout, bytes)| D3D11_SUBRESOURCE_DATA {
+                                    pSysMem: bytes.as_ptr().cast(),
+                                    SysMemPitch: layout.row_bytes,
+                                    SysMemSlicePitch: layout.len as u32,
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                        _ => Vec::new(),
+                    };
                     let mut texture: Option<ID3D11Texture2D> = None;
                     unsafe {
                         self.device
@@ -214,6 +294,50 @@ impl Scene {
                     ResourceHandle::Texture2D(texture.ok_or_else(|| {
                         windows_error(format!(
                             "Direct3D 11 CreateTexture2D returned no resource {}",
+                            id.raw()
+                        ))
+                    })?)
+                }
+                md::ResourceKind::Texture3D(desc) => {
+                    let windows_desc = translate::texture3d_desc_to_windows(desc);
+                    let subresources = match &entry.resource.initial {
+                        Some(data) => {
+                            let kind = md::ResourceKind::Texture3D(*desc);
+                            let slices = crate::d3d11::resource_slices(&kind, data)
+                                .map_err(windows_error)?;
+                            slices
+                                .into_iter()
+                                .map(|(layout, bytes)| D3D11_SUBRESOURCE_DATA {
+                                    pSysMem: bytes.as_ptr().cast(),
+                                    SysMemPitch: layout.row_bytes,
+                                    SysMemSlicePitch: layout.row_bytes * layout.rows,
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                        None => Vec::new(),
+                    };
+                    let mut texture: Option<ID3D11Texture3D> = None;
+                    unsafe {
+                        self.device
+                            .CreateTexture3D(
+                                &windows_desc,
+                                if subresources.is_empty() {
+                                    None
+                                } else {
+                                    Some(subresources.as_ptr())
+                                },
+                                Some(&mut texture),
+                            )
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateTexture3D for resource {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
+                    }
+                    ResourceHandle::Texture3D(texture.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateTexture3D returned no resource {}",
                             id.raw()
                         ))
                     })?)
@@ -245,6 +369,122 @@ impl Scene {
                     }
                     ShaderHandle::Vertex(out.ok_or_else(|| {
                         windows_error(format!("Direct3D 11 created no vertex shader {}", id.raw()))
+                    })?)
+                }
+                md::ShaderStage::Geometry => {
+                    let mut out: Option<ID3D11GeometryShader> = None;
+                    if let Some(declaration) = &shader.stream_output {
+                        let names: Vec<CString> = declaration
+                            .elements
+                            .iter()
+                            .map(|element| {
+                                CString::new(element.semantic_name.as_str()).map_err(|_| {
+                                    windows_error(format!(
+                                        "Direct3D 11 geometry shader {} has an embedded NUL in a stream output semantic",
+                                        id.raw()
+                                    ))
+                                })
+                            })
+                            .collect::<Result<_, _>>()?;
+                        let elements: Vec<D3D11_SO_DECLARATION_ENTRY> = declaration
+                            .elements
+                            .iter()
+                            .zip(names.iter())
+                            .map(|(element, name)| D3D11_SO_DECLARATION_ENTRY {
+                                Stream: element.stream,
+                                SemanticName: PCSTR(name.as_ptr().cast()),
+                                SemanticIndex: element.semantic_index,
+                                StartComponent: element.start_component,
+                                ComponentCount: element.component_count,
+                                OutputSlot: element.output_slot,
+                            })
+                            .collect();
+                        unsafe {
+                            self.device
+                                .CreateGeometryShaderWithStreamOutput(
+                                    &shader.bytecode,
+                                    if elements.is_empty() {
+                                        None
+                                    } else {
+                                        Some(&elements)
+                                    },
+                                    if declaration.strides.is_empty() {
+                                        None
+                                    } else {
+                                        Some(&declaration.strides)
+                                    },
+                                    declaration.rasterized_stream,
+                                    None::<&ID3D11ClassLinkage>,
+                                    Some(&mut out),
+                                )
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateGeometryShaderWithStreamOutput for shader {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
+                    } else {
+                        unsafe {
+                            self.device
+                                .CreateGeometryShader(
+                                    &shader.bytecode,
+                                    None::<&ID3D11ClassLinkage>,
+                                    Some(&mut out),
+                                )
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateGeometryShader for shader {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
+                    }
+                    ShaderHandle::Geometry(out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no geometry shader {}",
+                            id.raw()
+                        ))
+                    })?)
+                }
+                md::ShaderStage::Hull => {
+                    let mut out: Option<ID3D11HullShader> = None;
+                    unsafe {
+                        self.device
+                            .CreateHullShader(
+                                &shader.bytecode,
+                                None::<&ID3D11ClassLinkage>,
+                                Some(&mut out),
+                            )
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateHullShader for shader {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
+                    }
+                    ShaderHandle::Hull(out.ok_or_else(|| {
+                        windows_error(format!("Direct3D 11 created no hull shader {}", id.raw()))
+                    })?)
+                }
+                md::ShaderStage::Domain => {
+                    let mut out: Option<ID3D11DomainShader> = None;
+                    unsafe {
+                        self.device
+                            .CreateDomainShader(
+                                &shader.bytecode,
+                                None::<&ID3D11ClassLinkage>,
+                                Some(&mut out),
+                            )
+                            .map_err(|error| {
+                                windows_error(format!(
+                                    "Direct3D 11 CreateDomainShader for shader {} failed: {error}",
+                                    id.raw()
+                                ))
+                            })?;
+                    }
+                    ShaderHandle::Domain(out.ok_or_else(|| {
+                        windows_error(format!("Direct3D 11 created no domain shader {}", id.raw()))
                     })?)
                 }
                 md::ShaderStage::Pixel => {
@@ -349,11 +589,78 @@ impl Scene {
         for (&id, state) in &capture.states {
             let handle = match state {
                 md::StateObject::Rasterizer(desc) => {
+                    if desc.conservative_raster != 0 {
+                        let device = self.device.cast::<ID3D11Device3>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 rasterizer state {} requires ID3D11Device3: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                        let windows_desc = translate::rasterizer2_to_windows(desc);
+                        let mut state: Option<ID3D11RasterizerState2> = None;
+                        unsafe {
+                            device
+                                .CreateRasterizerState2(&windows_desc, Some(&mut state))
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateRasterizerState2 for state {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
+                        let state = state.ok_or_else(|| {
+                            windows_error(format!(
+                                "Direct3D 11 created no rasterizer state {}",
+                                id.raw()
+                            ))
+                        })?;
+                        let base = state.cast::<ID3D11RasterizerState>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 rasterizer state {} cast failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                        self.states.insert(id, StateHandle::Rasterizer(base));
+                        continue;
+                    } else if desc.forced_sample_count != 0 {
+                        let device = self.device.cast::<ID3D11Device1>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 rasterizer state {} requires ID3D11Device1: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                        let windows_desc = translate::rasterizer1_to_windows(desc);
+                        let mut state: Option<ID3D11RasterizerState1> = None;
+                        unsafe {
+                            device
+                                .CreateRasterizerState1(&windows_desc, Some(&mut state))
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateRasterizerState1 for state {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
+                        let state = state.ok_or_else(|| {
+                            windows_error(format!(
+                                "Direct3D 11 created no rasterizer state {}",
+                                id.raw()
+                            ))
+                        })?;
+                        let base = state.cast::<ID3D11RasterizerState>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 rasterizer state {} cast failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                        self.states.insert(id, StateHandle::Rasterizer(base));
+                        continue;
+                    }
                     let windows_desc = translate::rasterizer_to_windows(desc);
-                    let mut out: Option<ID3D11RasterizerState> = None;
+                    let mut state: Option<ID3D11RasterizerState> = None;
                     unsafe {
                         self.device
-                            .CreateRasterizerState(&windows_desc, Some(&mut out))
+                            .CreateRasterizerState(&windows_desc, Some(&mut state))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateRasterizerState for state {} failed: {error}",
@@ -361,7 +668,7 @@ impl Scene {
                                 ))
                             })?;
                     }
-                    StateHandle::Rasterizer(out.ok_or_else(|| {
+                    StateHandle::Rasterizer(state.ok_or_else(|| {
                         windows_error(format!(
                             "Direct3D 11 created no rasterizer state {}",
                             id.raw()
@@ -389,6 +696,44 @@ impl Scene {
                     })?)
                 }
                 md::StateObject::Blend(desc) => {
+                    let logic_op = desc
+                        .render_targets
+                        .iter()
+                        .any(|target| target.logic_op_enable);
+                    if logic_op {
+                        let device = self.device.cast::<ID3D11Device1>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 blend state {} requires ID3D11Device1: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                        let windows_desc = translate::blend1_to_windows(desc);
+                        let mut out: Option<ID3D11BlendState1> = None;
+                        unsafe {
+                            device
+                                .CreateBlendState1(&windows_desc, Some(&mut out))
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateBlendState1 for state {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
+                        let state = out.ok_or_else(|| {
+                            windows_error(format!(
+                                "Direct3D 11 created no blend state {}",
+                                id.raw()
+                            ))
+                        })?;
+                        let base = state.cast::<ID3D11BlendState>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 blend state {} cast failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                        self.states.insert(id, StateHandle::Blend(base));
+                        continue;
+                    }
                     let windows_desc = translate::blend_to_windows(desc);
                     let mut out: Option<ID3D11BlendState> = None;
                     unsafe {
@@ -424,6 +769,80 @@ impl Scene {
                 }
             };
             self.states.insert(id, handle);
+        }
+        Ok(())
+    }
+
+    fn create_queries(&mut self, capture: &Capture) -> Result<(), Error> {
+        for (&id, (desc, predicate)) in &capture.queries {
+            let query_desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY(desc.query as i32),
+                MiscFlags: desc.misc_flags,
+            };
+            let handle = if *predicate {
+                let mut out: Option<ID3D11Predicate> = None;
+                unsafe {
+                    self.device
+                        .CreatePredicate(&query_desc, Some(&mut out))
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 CreatePredicate for predicate {} failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                }
+                QueryHandle::Predicate(out.ok_or_else(|| {
+                    windows_error(format!("Direct3D 11 created no predicate {}", id.raw()))
+                })?)
+            } else if desc.context_type != 0 {
+                let device = self.device.cast::<ID3D11Device3>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 query {} requires ID3D11Device3: {error}",
+                        id.raw()
+                    ))
+                })?;
+                let desc1 = D3D11_QUERY_DESC1 {
+                    Query: D3D11_QUERY(desc.query as i32),
+                    MiscFlags: desc.misc_flags,
+                    ContextType: D3D11_CONTEXT_TYPE(desc.context_type as i32),
+                };
+                let mut out: Option<ID3D11Query1> = None;
+                unsafe {
+                    device
+                        .CreateQuery1(&desc1, Some(&mut out))
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 CreateQuery1 for query {} failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                }
+                let query = out.ok_or_else(|| {
+                    windows_error(format!("Direct3D 11 created no query {}", id.raw()))
+                })?;
+                QueryHandle::Query(query.cast::<ID3D11Query>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 query {} cast failed: {error}",
+                        id.raw()
+                    ))
+                })?)
+            } else {
+                let mut out: Option<ID3D11Query> = None;
+                unsafe {
+                    self.device
+                        .CreateQuery(&query_desc, Some(&mut out))
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 CreateQuery for query {} failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                }
+                QueryHandle::Query(out.ok_or_else(|| {
+                    windows_error(format!("Direct3D 11 created no query {}", id.raw()))
+                })?)
+            };
+            self.queries.insert(id, handle);
         }
         Ok(())
     }
@@ -466,6 +885,9 @@ impl Scene {
         let matches = matches!(
             (shader, stage),
             (ShaderHandle::Vertex(_), md::ShaderStage::Vertex)
+                | (ShaderHandle::Geometry(_), md::ShaderStage::Geometry)
+                | (ShaderHandle::Hull(_), md::ShaderStage::Hull)
+                | (ShaderHandle::Domain(_), md::ShaderStage::Domain)
                 | (ShaderHandle::Pixel(_), md::ShaderStage::Pixel)
                 | (ShaderHandle::Compute(_), md::ShaderStage::Compute)
         );
@@ -517,6 +939,28 @@ impl Scene {
                 id.raw()
             ))),
         }
+    }
+
+    fn view_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        match self.views.get(&id) {
+            Some(ViewHandle::RenderTarget(view)) => Ok(Interface::as_raw(view)),
+            Some(ViewHandle::DepthStencil(view)) => Ok(Interface::as_raw(view)),
+            Some(ViewHandle::ShaderResource(view)) => Ok(Interface::as_raw(view)),
+            Some(ViewHandle::UnorderedAccess(view)) => Ok(Interface::as_raw(view)),
+            None => Err(windows_error(format!(
+                "Direct3D 11 view {} is missing in replay",
+                id.raw()
+            ))),
+        }
+    }
+
+    fn query_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        self.queries.get(&id).map(QueryHandle::raw).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 query {} is missing in replay",
+                id.raw()
+            ))
+        })
     }
 
     fn blend_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
@@ -666,15 +1110,95 @@ impl Scene {
             }
             let desc = self.descriptor(resource)?;
             let raw = self.resource_raw(resource)?;
-            unsafe { content::write_contents(&self.context, raw, desc, data) }.map_err(
-                |message| windows_error(format!("Direct3D 11 start content failed: {message}")),
-            )?;
+            unsafe { content::write_contents(&self.device, &self.context, raw, desc, data) }
+                .map_err(|message| {
+                    windows_error(format!("Direct3D 11 start content failed: {message}"))
+                })?;
         }
         Ok(())
     }
 
-    fn execute_commands(&self, commands: &[md::Command]) -> Result<(), Error> {
-        let context_raw = Interface::as_raw(&self.context);
+    fn deferred_context(&mut self, origin: u32) -> Result<ID3D11DeviceContext, Error> {
+        if let Some(context) = self.deferred_contexts.get(&origin) {
+            return Ok(context.clone());
+        }
+        let mut out: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            self.device
+                .CreateDeferredContext(0, Some(&mut out))
+                .map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 CreateDeferredContext for replay failed: {error}"
+                    ))
+                })?;
+        }
+        let context = out.ok_or_else(|| {
+            windows_error("Direct3D 11 CreateDeferredContext returned no context")
+        })?;
+        self.deferred_contexts.insert(origin, context.clone());
+        Ok(context)
+    }
+
+    fn materialize_command_list(
+        &mut self,
+        capture: &Capture,
+        target: ObjectId,
+    ) -> Result<ID3D11CommandList, Error> {
+        if let Some(list) = self.command_lists.get(&target) {
+            return Ok(list.clone());
+        }
+        let definition = capture.command_lists.get(&target).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 command list {} is missing in capture",
+                target.raw()
+            ))
+        })?;
+        let origin = definition.origin;
+        let mut pending: Vec<ObjectId> = capture
+            .command_lists
+            .iter()
+            .filter(|(id, list)| list.origin == origin && id.raw() <= target.raw())
+            .map(|(id, _)| *id)
+            .collect();
+        pending.sort_by_key(|id| id.raw());
+        for list_id in pending {
+            if self.command_lists.contains_key(&list_id) {
+                continue;
+            }
+            let definition = &capture.command_lists[&list_id];
+            let context = self.deferred_context(origin)?;
+            self.execute_commands(capture, &context, &definition.commands)?;
+            let raw = Interface::as_raw(&context);
+            let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext_Vtbl) };
+            let mut output = std::ptr::null_mut();
+            let result = unsafe {
+                (vtable.FinishCommandList)(raw, BOOL::from(definition.restore_state), &mut output)
+            };
+            if result.0 < 0 || output.is_null() {
+                return Err(windows_error(format!(
+                    "Direct3D 11 FinishCommandList for command list {} failed with 0x{:08x}",
+                    list_id.raw(),
+                    result.0
+                )));
+            }
+            let command_list = unsafe { ID3D11CommandList::from_raw(output) };
+            self.command_lists.insert(list_id, command_list);
+        }
+        self.command_lists.get(&target).cloned().ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 command list {} was not materialized",
+                target.raw()
+            ))
+        })
+    }
+
+    fn execute_commands(
+        &mut self,
+        capture: &Capture,
+        context: &ID3D11DeviceContext,
+        commands: &[md::Command],
+    ) -> Result<(), Error> {
+        let context_raw = Interface::as_raw(context);
         let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
         for command in commands {
             match command {
@@ -766,6 +1290,15 @@ impl Scene {
                             md::ShaderStage::Compute => {
                                 (vtable.CSSetShader)(context_raw, raw, std::ptr::null(), 0)
                             }
+                            md::ShaderStage::Geometry => {
+                                (vtable.GSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                            }
+                            md::ShaderStage::Hull => {
+                                (vtable.HSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                            }
+                            md::ShaderStage::Domain => {
+                                (vtable.DSSetShader)(context_raw, raw, std::ptr::null(), 0)
+                            }
                         }
                     }
                 }
@@ -796,6 +1329,24 @@ impl Scene {
                                 pointers.as_ptr(),
                             ),
                             md::ShaderStage::Compute => (vtable.CSSetConstantBuffers)(
+                                context_raw,
+                                *start_slot,
+                                buffers.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Geometry => (vtable.GSSetConstantBuffers)(
+                                context_raw,
+                                *start_slot,
+                                buffers.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Hull => (vtable.HSSetConstantBuffers)(
+                                context_raw,
+                                *start_slot,
+                                buffers.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Domain => (vtable.DSSetConstantBuffers)(
                                 context_raw,
                                 *start_slot,
                                 buffers.len() as u32,
@@ -836,6 +1387,24 @@ impl Scene {
                                 views.len() as u32,
                                 pointers.as_ptr(),
                             ),
+                            md::ShaderStage::Geometry => (vtable.GSSetShaderResources)(
+                                context_raw,
+                                *start_slot,
+                                views.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Hull => (vtable.HSSetShaderResources)(
+                                context_raw,
+                                *start_slot,
+                                views.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Domain => (vtable.DSSetShaderResources)(
+                                context_raw,
+                                *start_slot,
+                                views.len() as u32,
+                                pointers.as_ptr(),
+                            ),
                         }
                     }
                 }
@@ -866,6 +1435,24 @@ impl Scene {
                                 pointers.as_ptr(),
                             ),
                             md::ShaderStage::Compute => (vtable.CSSetSamplers)(
+                                context_raw,
+                                *start_slot,
+                                samplers.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Geometry => (vtable.GSSetSamplers)(
+                                context_raw,
+                                *start_slot,
+                                samplers.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Hull => (vtable.HSSetSamplers)(
+                                context_raw,
+                                *start_slot,
+                                samplers.len() as u32,
+                                pointers.as_ptr(),
+                            ),
+                            md::ShaderStage::Domain => (vtable.DSSetSamplers)(
                                 context_raw,
                                 *start_slot,
                                 samplers.len() as u32,
@@ -939,45 +1526,66 @@ impl Scene {
                     uavs,
                     initial_counts,
                 } => {
-                    let mut rtv_pointers = Vec::with_capacity(render_targets.len());
-                    for view in render_targets {
-                        rtv_pointers.push(match view {
-                            Some(id) => self.rtv_raw(*id)?,
-                            None => std::ptr::null_mut(),
-                        });
-                    }
-                    let depth = match depth_stencil {
-                        Some(id) => self.dsv_raw(*id)?,
-                        None => std::ptr::null_mut(),
+                    let (rtv_count, rtv_pointers, depth) = match render_targets {
+                        Some(render_targets) => {
+                            let mut pointers = Vec::with_capacity(render_targets.len());
+                            for view in render_targets {
+                                pointers.push(match view {
+                                    Some(id) => self.rtv_raw(*id)?,
+                                    None => std::ptr::null_mut(),
+                                });
+                            }
+                            let depth = match depth_stencil {
+                                Some(id) => self.dsv_raw(*id)?,
+                                None => std::ptr::null_mut(),
+                            };
+                            (render_targets.len() as u32, pointers, depth)
+                        }
+                        None => (
+                            D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                            Vec::new(),
+                            std::ptr::null_mut(),
+                        ),
                     };
-                    let mut uav_pointers = Vec::with_capacity(uavs.len());
-                    for view in uavs {
-                        uav_pointers.push(match view {
-                            Some(id) => self.uav_raw(*id)?,
-                            None => std::ptr::null_mut(),
-                        });
-                    }
+                    let (uav_count, uav_pointers, counts) = match uavs {
+                        Some(uavs) => {
+                            let mut pointers = Vec::with_capacity(uavs.len());
+                            for view in uavs {
+                                pointers.push(match view {
+                                    Some(id) => self.uav_raw(*id)?,
+                                    None => std::ptr::null_mut(),
+                                });
+                            }
+                            let counts = if initial_counts.is_empty() {
+                                Vec::new()
+                            } else {
+                                initial_counts.clone()
+                            };
+                            (uavs.len() as u32, pointers, counts)
+                        }
+                        None => (D3D11_KEEP_UNORDERED_ACCESS_VIEWS, Vec::new(), Vec::new()),
+                    };
                     unsafe {
                         (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
                             context_raw,
-                            render_targets.len() as u32,
-                            if render_targets.is_empty() {
-                                std::ptr::null()
-                            } else {
+                            rtv_count,
+                            if render_targets.is_some() && !rtv_pointers.is_empty() {
                                 rtv_pointers.as_ptr()
+                            } else {
+                                std::ptr::null()
                             },
                             depth,
                             *uav_start_slot,
-                            uavs.len() as u32,
-                            if uavs.is_empty() {
-                                std::ptr::null()
-                            } else {
+                            uav_count,
+                            if uavs.is_some() && !uav_pointers.is_empty() {
                                 uav_pointers.as_ptr()
+                            } else {
+                                std::ptr::null()
                             },
-                            if initial_counts.is_empty() {
+                            if counts.is_empty() {
                                 std::ptr::null()
                             } else {
-                                initial_counts.as_ptr()
+                                counts.as_ptr()
                             },
                         );
                     }
@@ -1179,7 +1787,7 @@ impl Scene {
                     let raw = self.resource_raw(*destination)?;
                     unsafe {
                         content::apply_update(
-                            &self.context,
+                            context,
                             raw,
                             desc,
                             *destination_subresource,
@@ -1198,14 +1806,7 @@ impl Scene {
                     let desc = self.descriptor(*resource)?;
                     let raw = self.resource_raw(*resource)?;
                     unsafe {
-                        content::apply_map_write(
-                            &self.context,
-                            raw,
-                            desc,
-                            *subresource,
-                            *map_type,
-                            data,
-                        )
+                        content::apply_map_write(context, raw, desc, *subresource, *map_type, data)
                     }
                     .map_err(windows_error)?;
                 }
@@ -1232,6 +1833,309 @@ impl Scene {
                 md::Command::GenerateMips(view) => {
                     let raw = self.srv_raw(*view)?;
                     unsafe { (vtable.GenerateMips)(context_raw, raw) };
+                }
+                md::Command::SetConstantBufferRanges {
+                    stage,
+                    start_slot,
+                    buffers,
+                    first_constants,
+                    num_constants,
+                } => {
+                    let mut pointers = Vec::with_capacity(buffers.len());
+                    for buffer in buffers {
+                        pointers.push(match buffer {
+                            Some(id) => self.resource_raw(*id)?,
+                            None => std::ptr::null_mut(),
+                        });
+                    }
+                    let context1 = context.cast::<ID3D11DeviceContext1>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 constant buffer ranges require ID3D11DeviceContext1: {error}"
+                        ))
+                    })?;
+                    let raw1 = Interface::as_raw(&context1);
+                    let vtable1 = unsafe { &**(raw1 as *const *const ID3D11DeviceContext1_Vtbl) };
+                    let count = buffers.len() as u32;
+                    let first = if first_constants.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        first_constants.as_ptr()
+                    };
+                    let num = if num_constants.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        num_constants.as_ptr()
+                    };
+                    unsafe {
+                        match stage {
+                            md::ShaderStage::Vertex => (vtable1.VSSetConstantBuffers1)(
+                                raw1,
+                                *start_slot,
+                                count,
+                                pointers.as_ptr(),
+                                first,
+                                num,
+                            ),
+                            md::ShaderStage::Pixel => (vtable1.PSSetConstantBuffers1)(
+                                raw1,
+                                *start_slot,
+                                count,
+                                pointers.as_ptr(),
+                                first,
+                                num,
+                            ),
+                            md::ShaderStage::Compute => (vtable1.CSSetConstantBuffers1)(
+                                raw1,
+                                *start_slot,
+                                count,
+                                pointers.as_ptr(),
+                                first,
+                                num,
+                            ),
+                            md::ShaderStage::Geometry => (vtable1.GSSetConstantBuffers1)(
+                                raw1,
+                                *start_slot,
+                                count,
+                                pointers.as_ptr(),
+                                first,
+                                num,
+                            ),
+                            md::ShaderStage::Hull => (vtable1.HSSetConstantBuffers1)(
+                                raw1,
+                                *start_slot,
+                                count,
+                                pointers.as_ptr(),
+                                first,
+                                num,
+                            ),
+                            md::ShaderStage::Domain => (vtable1.DSSetConstantBuffers1)(
+                                raw1,
+                                *start_slot,
+                                count,
+                                pointers.as_ptr(),
+                                first,
+                                num,
+                            ),
+                        }
+                    }
+                }
+                md::Command::SetStreamOutputTargets { targets } => {
+                    let mut pointers = Vec::with_capacity(targets.len());
+                    let mut offsets = Vec::with_capacity(targets.len());
+                    for target in targets {
+                        match target {
+                            Some(target) => {
+                                pointers.push(self.resource_raw(target.buffer)?);
+                                offsets.push(target.offset);
+                            }
+                            None => {
+                                pointers.push(std::ptr::null_mut());
+                                offsets.push(0);
+                            }
+                        }
+                    }
+                    unsafe {
+                        (vtable.SOSetTargets)(
+                            context_raw,
+                            targets.len() as u32,
+                            if pointers.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                pointers.as_ptr()
+                            },
+                            if offsets.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                offsets.as_ptr()
+                            },
+                        );
+                    }
+                }
+                md::Command::DrawAuto => unsafe { (vtable.DrawAuto)(context_raw) },
+                md::Command::DrawInstancedIndirect { buffer, offset } => {
+                    let buffer = self.resource_raw(*buffer)?;
+                    unsafe { (vtable.DrawInstancedIndirect)(context_raw, buffer, *offset) };
+                }
+                md::Command::DrawIndexedInstancedIndirect { buffer, offset } => {
+                    let buffer = self.resource_raw(*buffer)?;
+                    unsafe { (vtable.DrawIndexedInstancedIndirect)(context_raw, buffer, *offset) };
+                }
+                md::Command::DispatchIndirect { buffer, offset } => {
+                    let buffer = self.resource_raw(*buffer)?;
+                    unsafe { (vtable.DispatchIndirect)(context_raw, buffer, *offset) };
+                }
+                md::Command::BeginQuery(query) => {
+                    let query = self.query_raw(*query)?;
+                    unsafe { (vtable.Begin)(context_raw, query) };
+                }
+                md::Command::EndQuery(query) => {
+                    let query = self.query_raw(*query)?;
+                    unsafe { (vtable.End)(context_raw, query) };
+                }
+                md::Command::SetPredication { predicate, value } => {
+                    let raw = match predicate {
+                        Some(id) => self.query_raw(*id)?,
+                        None => std::ptr::null_mut(),
+                    };
+                    unsafe { (vtable.SetPredication)(context_raw, raw, BOOL::from(*value)) };
+                }
+                md::Command::CopyStructureCount {
+                    destination,
+                    destination_offset,
+                    source,
+                } => {
+                    let destination = self.resource_raw(*destination)?;
+                    let source = self.uav_raw(*source)?;
+                    unsafe {
+                        (vtable.CopyStructureCount)(
+                            context_raw,
+                            destination,
+                            *destination_offset,
+                            source,
+                        );
+                    }
+                }
+                md::Command::CopySubresourceRegion1 {
+                    destination,
+                    destination_subresource,
+                    destination_x,
+                    destination_y,
+                    destination_z,
+                    source,
+                    source_subresource,
+                    source_box,
+                    copy_flags: _,
+                } => {
+                    let destination_raw = self.resource_raw(*destination)?;
+                    let source_raw = self.resource_raw(*source)?;
+                    let box_value = source_box.as_ref().map(content::copy_box);
+                    unsafe {
+                        (vtable.CopySubresourceRegion)(
+                            context_raw,
+                            destination_raw,
+                            *destination_subresource,
+                            *destination_x,
+                            *destination_y,
+                            *destination_z,
+                            source_raw,
+                            *source_subresource,
+                            box_value
+                                .as_ref()
+                                .map_or(std::ptr::null(), |rect| rect as *const _),
+                        );
+                    }
+                }
+                md::Command::UpdateSubresource1 {
+                    destination,
+                    destination_subresource,
+                    destination_box,
+                    data,
+                    copy_flags: _,
+                } => {
+                    let desc = self.descriptor(*destination)?;
+                    let raw = self.resource_raw(*destination)?;
+                    unsafe {
+                        content::apply_update(
+                            context,
+                            raw,
+                            desc,
+                            *destination_subresource,
+                            destination_box.as_ref(),
+                            data,
+                        )
+                    }
+                    .map_err(windows_error)?;
+                }
+                md::Command::ClearView { view, color, rects } => {
+                    let raw_view = self.view_raw(*view)?;
+                    let context1 = context.cast::<ID3D11DeviceContext1>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 ClearView requires ID3D11DeviceContext1: {error}"
+                        ))
+                    })?;
+                    let raw1 = Interface::as_raw(&context1);
+                    let vtable1 = unsafe { &**(raw1 as *const *const ID3D11DeviceContext1_Vtbl) };
+                    let converted: Vec<RECT> = rects
+                        .iter()
+                        .map(|rect| RECT {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        })
+                        .collect();
+                    unsafe {
+                        (vtable1.ClearView)(
+                            raw1,
+                            raw_view,
+                            color.as_ptr(),
+                            if converted.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                converted.as_ptr()
+                            },
+                            converted.len() as u32,
+                        );
+                    }
+                }
+                md::Command::DiscardResource(resource) => {
+                    let raw = self.resource_raw(*resource)?;
+                    let context1 = context.cast::<ID3D11DeviceContext1>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 DiscardResource requires ID3D11DeviceContext1: {error}"
+                        ))
+                    })?;
+                    let raw1 = Interface::as_raw(&context1);
+                    let vtable1 = unsafe { &**(raw1 as *const *const ID3D11DeviceContext1_Vtbl) };
+                    unsafe { (vtable1.DiscardResource)(raw1, raw) };
+                }
+                md::Command::DiscardView { view, rects } => {
+                    let raw_view = self.view_raw(*view)?;
+                    let context1 = context.cast::<ID3D11DeviceContext1>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 DiscardView requires ID3D11DeviceContext1: {error}"
+                        ))
+                    })?;
+                    let raw1 = Interface::as_raw(&context1);
+                    let vtable1 = unsafe { &**(raw1 as *const *const ID3D11DeviceContext1_Vtbl) };
+                    if rects.is_empty() {
+                        unsafe { (vtable1.DiscardView)(raw1, raw_view) };
+                    } else {
+                        let converted: Vec<RECT> = rects
+                            .iter()
+                            .map(|rect| RECT {
+                                left: rect.left,
+                                top: rect.top,
+                                right: rect.right,
+                                bottom: rect.bottom,
+                            })
+                            .collect();
+                        unsafe {
+                            (vtable1.DiscardView1)(
+                                raw1,
+                                raw_view,
+                                converted.as_ptr(),
+                                converted.len() as u32,
+                            );
+                        }
+                    }
+                }
+                md::Command::SetResourceMinLOD { resource, min_lod } => {
+                    let raw = self.resource_raw(*resource)?;
+                    unsafe { (vtable.SetResourceMinLOD)(context_raw, raw, *min_lod) };
+                }
+                md::Command::ExecuteCommandList {
+                    list,
+                    restore_state,
+                } => {
+                    let command_list = self.materialize_command_list(capture, *list)?;
+                    unsafe {
+                        (vtable.ExecuteCommandList)(
+                            context_raw,
+                            Interface::as_raw(&command_list),
+                            BOOL::from(*restore_state),
+                        );
+                    }
                 }
                 md::Command::ClearState => unsafe { (vtable.ClearState)(context_raw) },
                 md::Command::Flush => unsafe { (vtable.Flush)(context_raw) },
@@ -1331,9 +2235,10 @@ pub fn replay(
 ) -> Result<Comparison, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     let started = Instant::now();
-    let scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new(capture, validate)?;
     scene.upload_start(capture, frame)?;
-    scene.execute_commands(&frame_entry.commands)?;
+    let context = scene.context.clone();
+    scene.execute_commands(capture, &context, &frame_entry.commands)?;
     let (resources, bytes, differing, differing_resources) = if compare {
         scene.compare(capture, frame)?
     } else {
@@ -1355,13 +2260,14 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let frame_entry = capture.check_replayable(frame)?;
     let started = Instant::now();
     let phase_started = Instant::now();
-    let scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new(capture, validate)?;
     let create_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();
     scene.upload_start(capture, frame)?;
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();
-    scene.execute_commands(&frame_entry.commands)?;
+    let context = scene.context.clone();
+    scene.execute_commands(capture, &context, &frame_entry.commands)?;
     let commands_nanos = phase_started.elapsed().as_nanos() as u64;
     let validation = scene.validation();
     Ok(Profile {

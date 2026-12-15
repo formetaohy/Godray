@@ -16,12 +16,12 @@ PSOut main(float4 position : SV_Position) {
     if (p_mode == 1u) {
         uint word = src.Load(byte_offset & ~3u);
         uint raw = (word >> ((byte_offset & 3u) * 8u)) & 0xFFFFu;
-        depth = float(raw) / 65535.0;
+        depth = unorm_to_float(raw, 16u);
+    } else if (p_mode == 0u) {
+        uint raw = src.Load(byte_offset) & 0xFFFFFFu;
+        depth = unorm_to_float(raw, 24u);
     } else {
-        uint raw = src.Load(byte_offset);
-        depth = (p_mode == 0u)
-            ? (float(raw & 0xFFFFFFu) / 16777215.0)
-            : asfloat(raw);
+        depth = asfloat(src.Load(byte_offset));
     }
     PSOut output;
     output.depth = depth;

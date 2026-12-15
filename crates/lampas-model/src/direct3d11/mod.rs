@@ -13,13 +13,64 @@ pub mod pipeline;
 pub mod resource;
 pub mod view;
 
-pub use command::{Command, VertexBufferSlot};
+pub use command::{Command, StreamOutputTarget, VertexBufferSlot};
 pub use pipeline::{
     BlendDesc, DepthStencilDesc, InputElement, InputLayout, RasterizerDesc, RenderTargetBlendDesc,
-    SamplerDesc, Shader, ShaderStage, StateObject, StencilOpDesc,
+    SamplerDesc, Shader, ShaderStage, StateObject, StencilOpDesc, StreamOutputDeclaration,
+    StreamOutputElement,
 };
-pub use resource::{BufferDesc, ResourceDesc, ResourceKind, Texture2DDesc};
+pub use resource::{
+    BufferDesc, ResourceDesc, ResourceKind, Texture1DDesc, Texture2DDesc, Texture3DDesc,
+};
 pub use view::{View, ViewDesc, ViewKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryDesc {
+    pub query: u32,
+    pub misc_flags: u32,
+    pub context_type: u32,
+}
+
+impl QueryDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.query);
+        writer.u32(self.misc_flags);
+        writer.u32(self.context_type);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            query: reader.u32()?,
+            misc_flags: reader.u32()?,
+            context_type: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandList {
+    pub origin: u32,
+    pub restore_state: bool,
+    pub commands: Vec<Command>,
+}
+
+impl CommandList {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.origin);
+        writer.bool(self.restore_state);
+        put_vec(writer, &self.commands, |writer, command| {
+            command.encode(writer)
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            origin: reader.u32()?,
+            restore_state: reader.bool()?,
+            commands: get_vec(reader, Command::decode)?,
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureInfo {
@@ -99,6 +150,15 @@ pub enum Record {
         id: ObjectId,
         state: StateObject,
     },
+    Query {
+        id: ObjectId,
+        desc: QueryDesc,
+        predicate: bool,
+    },
+    CommandList {
+        id: ObjectId,
+        list: CommandList,
+    },
     Swapchain {
         id: ObjectId,
         swapchain: SwapchainDesc,
@@ -133,6 +193,8 @@ impl Record {
             Self::InputLayout { .. } => ids::D3D11_INPUT_LAYOUT,
             Self::View { .. } => ids::D3D11_VIEW,
             Self::State { .. } => ids::D3D11_STATE,
+            Self::Query { .. } => ids::D3D11_QUERY,
+            Self::CommandList { .. } => ids::D3D11_COMMAND_LIST,
             Self::Swapchain { .. } => ids::D3D11_SWAPCHAIN,
             Self::FrameBegin(_) => ids::D3D11_FRAME_BEGIN,
             Self::FrameEnd(_) => ids::D3D11_FRAME_END,
@@ -182,6 +244,19 @@ impl Record {
             Self::State { id, state } => {
                 writer.u32(id.raw());
                 state.encode(&mut writer);
+            }
+            Self::Query {
+                id,
+                desc,
+                predicate,
+            } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+                writer.bool(*predicate);
+            }
+            Self::CommandList { id, list } => {
+                writer.u32(id.raw());
+                list.encode(&mut writer)?;
             }
             Self::Swapchain { id, swapchain } => {
                 writer.u32(id.raw());
@@ -245,6 +320,17 @@ impl Record {
             Self::State {
                 id: ObjectId::from_raw(reader.u32()?),
                 state: StateObject::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D11_QUERY {
+            Self::Query {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: QueryDesc::decode(&mut reader)?,
+                predicate: reader.bool()?,
+            }
+        } else if id == ids::D3D11_COMMAND_LIST {
+            Self::CommandList {
+                id: ObjectId::from_raw(reader.u32()?),
+                list: CommandList::decode(&mut reader)?,
             }
         } else if id == ids::D3D11_SWAPCHAIN {
             Self::Swapchain {

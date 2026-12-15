@@ -65,6 +65,18 @@ uint extract_bits(uint4 words, uint offset, uint bits) {
     return low & mask_bits(bits);
 }
 
+float unorm_to_float(uint raw, uint bits) {
+    uint mask = (1u << bits) - 1u;
+    if (raw == 0u) return 0.0;
+    if (raw >= mask) return 1.0;
+    uint k = firstbithigh(raw);
+    uint s0 = raw << (23u - k);
+    uint q = (2u * s0 + mask) / (2u * mask);
+    uint sig = s0 + q;
+    uint exponent = k + 127u - bits;
+    return asfloat((exponent << 23u) | (sig & 0x7FFFFFu));
+}
+
 float decode_ufloat(uint raw, uint bits) {
     uint mantissa_bits = bits - 5u;
     uint exponent = raw >> mantissa_bits;
@@ -103,42 +115,63 @@ uint encode_ufloat(float value, uint bits) {
     return (uint(target) << mantissa_bits) | mantissa;
 }
 
-uint encode_float_value(float value, uint kind, uint bits) {
-    if (kind == 1u) {
-        float scale = float(mask_bits(bits));
-        return uint(round(clamp(value, 0.0, 1.0) * scale));
+uint unorm_float_to_raw(float value, uint bits) {
+    value = clamp(value, 0.0, 1.0);
+    uint mask = mask_bits(bits);
+    if (value <= 0.0) return 0u;
+    if (value >= 1.0) return mask;
+    uint word = asuint(value) & 0x7FFFFFFFu;
+    uint exponent = (word >> 23u) & 0xFFu;
+    int k = int(exponent) - 127 + int(bits);
+    uint significand = (1u << 23u) | (word & 0x7FFFFFu);
+    uint shift = 23u - uint(k);
+    uint candidate = significand >> shift;
+    if (candidate <= mask && asuint(unorm_to_float(candidate, bits)) == word) {
+        return candidate;
     }
-    if (kind == 2u) {
+    if (candidate > 0u && candidate - 1u <= mask
+        && asuint(unorm_to_float(candidate - 1u, bits)) == word) {
+        return candidate - 1u;
+    }
+    return candidate & mask;
+}
+
+uint encode_float_value(float value, uint kind, uint bits) {
+    uint result = 0u;
+    if (kind == 1u) {
+        result = unorm_float_to_raw(value, bits);
+    } else if (kind == 2u) {
         float scale = float((1u << (bits - 1u)) - 1u);
         float clamped = clamp(value, -1.0, 1.0);
         int raw = round(clamped * scale);
-        return uint(raw) & mask_bits(bits);
+        result = uint(raw) & mask_bits(bits);
+    } else if (kind == 3u) {
+        result = (bits == 16u) ? (f32tof16(value) & 0xFFFFu) : asuint(value);
+    } else if (kind == 4u) {
+        result = encode_ufloat(value, bits);
     }
-    if (kind == 3u) {
-        if (bits == 16u) return f32tof16(value) & 0xFFFFu;
-        return asuint(value);
-    }
-    if (kind == 4u) return encode_ufloat(value, bits);
-    return 0u;
+    return result;
 }
 
 float decode_float_value(uint raw, uint kind, uint bits) {
+    float result = 0.0;
     if (kind == 1u) {
-        return float(raw & mask_bits(bits)) / float(mask_bits(bits));
-    }
-    if (kind == 2u) {
-        int signed_value = int(raw);
-        if (bits < 32u && (raw & (1u << (bits - 1u))) != 0u) {
-            signed_value -= int(1u << bits);
+        result = unorm_to_float(raw & mask_bits(bits), bits);
+    } else if (kind == 2u) {
+        uint masked = raw & mask_bits(bits);
+        uint sign = 1u << (bits - 1u);
+        uint magnitude = masked;
+        if ((magnitude & sign) != 0u) {
+            magnitude = ((~magnitude) + 1u) & mask_bits(bits);
         }
-        return clamp(float(signed_value) / float((1u << (bits - 1u)) - 1u), -1.0, 1.0);
+        float value = unorm_to_float(magnitude, bits - 1u);
+        result = (masked & sign) != 0u ? -value : value;
+    } else if (kind == 3u) {
+        result = (bits == 16u) ? f16tof32(raw & 0xFFFFu) : asfloat(raw);
+    } else if (kind == 4u) {
+        result = decode_ufloat(raw, bits);
     }
-    if (kind == 3u) {
-        if (bits == 16u) return f16tof32(raw & 0xFFFFu);
-        return asfloat(raw);
-    }
-    if (kind == 4u) return decode_ufloat(raw, bits);
-    return 0.0;
+    return result;
 }
 
 void pack_float_channel(inout uint4 words, uint desc, float value) {

@@ -317,7 +317,11 @@ fn is_draw(command: &md::Command) -> bool {
             | md::Command::DrawIndexed { .. }
             | md::Command::DrawInstanced { .. }
             | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DrawAuto
+            | md::Command::DrawInstancedIndirect { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
             | md::Command::Dispatch { .. }
+            | md::Command::DispatchIndirect { .. }
     )
 }
 
@@ -404,9 +408,9 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "render-targets-and-uavs {} depth {} uav-slot {uav_start_slot} uavs {}",
-            render_targets.len(),
+            render_targets.as_ref().map_or(0, Vec::len),
             depth_stencil.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
-            uavs.len()
+            uavs.as_ref().map_or(0, Vec::len)
         ),
         md::Command::SetBlendState {
             state,
@@ -555,6 +559,111 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             destination_subresource
         ),
         md::Command::GenerateMips(view) => format!("generate-mips {}", view.raw()),
+        md::Command::SetConstantBufferRanges {
+            stage,
+            start_slot,
+            buffers,
+            ..
+        } => format!(
+            "{}-constant-buffer-ranges slot {start_slot} count {}",
+            stage.name(),
+            buffers.len()
+        ),
+        md::Command::DrawAuto => "draw-auto".to_owned(),
+        md::Command::DrawInstancedIndirect { buffer, offset } => {
+            format!("draw-instanced-indirect {}@{offset}", buffer.raw())
+        }
+        md::Command::DrawIndexedInstancedIndirect { buffer, offset } => {
+            format!("draw-indexed-instanced-indirect {}@{offset}", buffer.raw())
+        }
+        md::Command::DispatchIndirect { buffer, offset } => {
+            format!("dispatch-indirect {}@{offset}", buffer.raw())
+        }
+        md::Command::SetStreamOutputTargets { targets } => format!(
+            "stream-output-targets {} count {}",
+            targets
+                .iter()
+                .filter_map(|target| target.map(|target| target.buffer.raw()))
+                .map(|raw| raw.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            targets.len()
+        ),
+        md::Command::BeginQuery(query) => format!("begin-query {}", query.raw()),
+        md::Command::EndQuery(query) => format!("end-query {}", query.raw()),
+        md::Command::SetPredication { predicate, value } => format!(
+            "predication {} value {value}",
+            predicate.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+        ),
+        md::Command::CopyStructureCount {
+            destination,
+            destination_offset,
+            source,
+        } => format!(
+            "copy-structure-count {}@{destination_offset} <- {}",
+            destination.raw(),
+            source.raw()
+        ),
+        md::Command::CopySubresourceRegion1 {
+            destination,
+            destination_subresource,
+            destination_x,
+            destination_y,
+            destination_z,
+            source,
+            source_subresource,
+            source_box,
+            copy_flags,
+        } => format!(
+            "copy-subresource1 {}#{}@{destination_x},{destination_y},{destination_z} -> {}#{} box {} flags {copy_flags:#x}",
+            source.raw(),
+            source_subresource,
+            destination.raw(),
+            destination_subresource,
+            source_box
+                .as_ref()
+                .map_or_else(|| "full".to_owned(), describe_box)
+        ),
+        md::Command::UpdateSubresource1 {
+            destination,
+            destination_subresource,
+            destination_box,
+            data,
+            copy_flags,
+        } => format!(
+            "update-subresource1 {}#{} bytes {} box {} flags {copy_flags:#x}",
+            destination.raw(),
+            destination_subresource,
+            data.len(),
+            destination_box
+                .as_ref()
+                .map_or_else(|| "full".to_owned(), describe_box)
+        ),
+        md::Command::ClearView { view, color, rects } => format!(
+            "clear-view {} color {} {} {} {} rects {}",
+            view.raw(),
+            format_f32(color[0]),
+            format_f32(color[1]),
+            format_f32(color[2]),
+            format_f32(color[3]),
+            rects.len()
+        ),
+        md::Command::DiscardResource(resource) => format!("discard-resource {}", resource.raw()),
+        md::Command::DiscardView { view, rects } => {
+            format!("discard-view {} rects {}", view.raw(), rects.len())
+        }
+        md::Command::SetResourceMinLOD { resource, min_lod } => format!(
+            "resource-min-lod {} {}",
+            resource.raw(),
+            format_f32(*min_lod)
+        ),
+        md::Command::ExecuteCommandList {
+            list,
+            restore_state,
+        } => format!(
+            "execute-command-list {} restore {restore_state}",
+            list.raw()
+        ),
         md::Command::ClearState => "clear-state".to_owned(),
         md::Command::Flush => "flush".to_owned(),
     }
@@ -607,7 +716,12 @@ pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
             uavs,
             ..
         } => {
-            out.extend(render_targets.iter().chain(uavs.iter()).flatten());
+            if let Some(render_targets) = render_targets {
+                out.extend(render_targets.iter().flatten());
+            }
+            if let Some(uavs) = uavs {
+                out.extend(uavs.iter().flatten());
+            }
             push_option(&mut out, *depth_stencil);
         }
         md::Command::SetBlendState { state, .. }
@@ -642,10 +756,47 @@ pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
             out.push(*source);
         }
         md::Command::UpdateSubresource { destination, .. }
+        | md::Command::UpdateSubresource1 { destination, .. }
         | md::Command::MapWrite {
             resource: destination,
             ..
+        }
+        | md::Command::DiscardResource(destination)
+        | md::Command::SetResourceMinLOD {
+            resource: destination,
+            ..
         } => out.push(*destination),
+        md::Command::CopySubresourceRegion1 {
+            destination,
+            source,
+            ..
+        } => {
+            out.push(*destination);
+            out.push(*source);
+        }
+        md::Command::SetConstantBufferRanges { buffers, .. } => {
+            out.extend(buffers.iter().flatten());
+        }
+        md::Command::SetStreamOutputTargets { targets } => {
+            out.extend(targets.iter().flatten().map(|target| target.buffer));
+        }
+        md::Command::DrawInstancedIndirect { buffer, .. }
+        | md::Command::DrawIndexedInstancedIndirect { buffer, .. }
+        | md::Command::DispatchIndirect { buffer, .. } => out.push(*buffer),
+        md::Command::BeginQuery(query) | md::Command::EndQuery(query) => out.push(*query),
+        md::Command::SetPredication { predicate, .. } => push_option(&mut out, *predicate),
+        md::Command::CopyStructureCount {
+            destination,
+            source,
+            ..
+        } => {
+            out.push(*destination);
+            out.push(*source);
+        }
+        md::Command::ClearView { view, .. } | md::Command::DiscardView { view, .. } => {
+            out.push(*view);
+        }
+        md::Command::ExecuteCommandList { list, .. } => out.push(*list),
         _ => {}
     }
     out
@@ -693,7 +844,9 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
         None => true,
         Some(kind) => match &resource.kind {
             md::ResourceKind::Buffer(_) => kind == "buffer",
+            md::ResourceKind::Texture1D(_) => kind == "texture" || kind == "texture1d",
             md::ResourceKind::Texture2D(_) => kind == "texture" || kind == "texture2d",
+            md::ResourceKind::Texture3D(_) => kind == "texture" || kind == "texture3d",
         },
     }
 }
@@ -736,6 +889,19 @@ fn resources_text(
                     buffer.bind_flags
                 );
             }
+            md::ResourceKind::Texture1D(texture) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind texture1d extent {} array {} mips {} format 0x{:x} usage {} bind {:#x}",
+                    resource.id.raw(),
+                    texture.width,
+                    texture.array_size,
+                    texture.mip_levels,
+                    texture.format,
+                    texture.usage,
+                    texture.bind_flags
+                );
+            }
             md::ResourceKind::Texture2D(texture) => {
                 let _ = writeln!(
                     out,
@@ -744,6 +910,20 @@ fn resources_text(
                     texture.width,
                     texture.height,
                     texture.array_size,
+                    texture.mip_levels,
+                    texture.format,
+                    texture.usage,
+                    texture.bind_flags
+                );
+            }
+            md::ResourceKind::Texture3D(texture) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind texture3d extent {}x{}x{} mips {} format 0x{:x} usage {} bind {:#x}",
+                    resource.id.raw(),
+                    texture.width,
+                    texture.height,
+                    texture.depth,
                     texture.mip_levels,
                     texture.format,
                     texture.usage,
@@ -794,15 +974,95 @@ fn default_aspect(format: PixelFormat) -> ImageAspect {
 
 type SelectedTexture<'a> = (&'a [u8], PixelFormat, ImageAspect, [u32; 3], u32);
 
+fn resource_format(kind: &md::ResourceKind) -> Result<PixelFormat, Error> {
+    let code = match kind {
+        md::ResourceKind::Buffer(_) => {
+            return Err(d3d_error("resource is a buffer and has no pixel format"));
+        }
+        md::ResourceKind::Texture1D(texture) => texture.format,
+        md::ResourceKind::Texture2D(texture) => texture.format,
+        md::ResourceKind::Texture3D(texture) => texture.format,
+    };
+    PixelFormat::from_dxgi_code(code).ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 11 texture format 0x{code:x} has no pixel decoder"
+        ))
+    })
+}
+
 fn texture_view<'a>(
     entry: &d3d11::Resource,
     data: &'a [u8],
     selection: Selection,
     resource: u32,
 ) -> Result<SelectedTexture<'a>, Error> {
-    let md::ResourceKind::Texture2D(texture) = &entry.resource.kind else {
-        return Err(d3d_error("resource is not a texture"));
-    };
+    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
+        return Err(d3d_error("resource is a buffer"));
+    }
+    if let md::ResourceKind::Texture2D(texture) = &entry.resource.kind
+        && texture.sample_count > 1
+    {
+        let layout = lampas_direct3d::layout::msaa_layout11(texture).map_err(d3d_error)?;
+        if data.len() as u64 != layout.total_bytes {
+            return Err(d3d_error(format!(
+                "Direct3D 11 multisampled texture content has {} bytes, expected {}",
+                data.len(),
+                layout.total_bytes
+            )));
+        }
+        if selection.mip_level != 0
+            || selection.array_layer >= layout.layers
+            || selection.sample >= layout.sample_count
+        {
+            return Err(Error::MissingSubresource {
+                id: resource,
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+            });
+        }
+        if selection.depth_slice.is_some() {
+            return Err(Error::NotVolumetric { depth: 1 });
+        }
+        let format = resource_format(&entry.resource.kind)?;
+        let aspect = match selection.aspect {
+            Some(AspectChoice::Aspect(aspect)) => aspect,
+            Some(AspectChoice::Recombined) => {
+                return Err(d3d_error(
+                    "Direct3D 11 recombined plane export is not supported yet",
+                ));
+            }
+            None => default_aspect(format),
+        };
+        let slice = layout
+            .slices
+            .iter()
+            .find(|slice| {
+                slice.aspect == aspect
+                    && slice.layer == selection.array_layer
+                    && slice.sample == selection.sample
+            })
+            .ok_or_else(|| {
+                d3d_error(format!(
+                    "Direct3D 11 multisampled texture has no {} plane for sample {}",
+                    aspect.name(),
+                    selection.sample
+                ))
+            })?;
+        let start = usize::try_from(slice.offset)
+            .map_err(|_| d3d_error("Direct3D 11 multisample slice offset overflow"))?;
+        let len = usize::try_from(slice.len)
+            .map_err(|_| d3d_error("Direct3D 11 multisample slice size overflow"))?;
+        let bytes = data
+            .get(start..start + len)
+            .ok_or_else(|| d3d_error("Direct3D 11 multisampled texture content is truncated"))?;
+        return Ok((
+            bytes,
+            format,
+            aspect,
+            [layout.width, layout.height, 1],
+            slice.row_bytes,
+        ));
+    }
     if selection.sample != 0 {
         return Err(Error::MissingSubresource {
             id: resource,
@@ -810,8 +1070,8 @@ fn texture_view<'a>(
             layer: selection.array_layer,
         });
     }
-    let slices = d3d11::texture_slices(texture, data).map_err(d3d_error)?;
-    let slice = slices
+    let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
+    let (slice, bytes) = slices
         .iter()
         .find(|(slice, _)| slice.mip == selection.mip_level && slice.layer == selection.array_layer)
         .ok_or(Error::MissingSubresource {
@@ -819,12 +1079,7 @@ fn texture_view<'a>(
             mip: selection.mip_level,
             layer: selection.array_layer,
         })?;
-    let format = PixelFormat::from_dxgi_code(texture.format).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 texture format 0x{:x} has no pixel decoder",
-            texture.format
-        ))
-    })?;
+    let format = resource_format(&entry.resource.kind)?;
     let aspect = match selection.aspect {
         Some(AspectChoice::Aspect(aspect)) => aspect,
         Some(AspectChoice::Recombined) => {
@@ -846,15 +1101,36 @@ fn texture_view<'a>(
             aspect.name()
         )));
     }
-    if selection.depth_slice.is_some() {
-        return Err(Error::NotVolumetric { depth: 1 });
+    if let Some(depth_slice) = selection.depth_slice {
+        if slice.depth <= 1 {
+            return Err(Error::NotVolumetric { depth: 1 });
+        }
+        if depth_slice >= slice.depth {
+            return Err(d3d_error(format!(
+                "Direct3D 11 depth slice {depth_slice} is outside 0..{}",
+                slice.depth
+            )));
+        }
+        let slice_len = slice.rows as usize * slice.row_bytes as usize;
+        let start = depth_slice as usize * slice_len;
+        let end = start + slice_len;
+        let sub = bytes.get(start..end).ok_or_else(|| {
+            d3d_error("Direct3D 11 texture content is truncated for the requested depth slice")
+        })?;
+        return Ok((
+            sub,
+            format,
+            aspect,
+            [slice.width, slice.height, 1],
+            slice.row_bytes,
+        ));
     }
     Ok((
-        slice.1,
+        bytes,
         format,
         aspect,
-        [slice.0.width, slice.0.height, 1],
-        slice.0.row_bytes,
+        [slice.width, slice.height, slice.depth],
+        slice.row_bytes,
     ))
 }
 
@@ -872,7 +1148,7 @@ fn write_view(
         .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
     match extension {
         Extension::Raw => {
-            let bytes = view.tight_bytes();
+            let bytes = view.data().to_vec();
             crate::content::write_file(out, &bytes, force)?;
             Ok(Exported {
                 bytes: bytes.len() as u64,
@@ -987,16 +1263,55 @@ fn export_all(
             bytes: data.len() as u64,
         });
     }
-    let md::ResourceKind::Texture2D(texture) = &entry.resource.kind else {
-        return Err(d3d_error("resource is not a texture"));
-    };
-    let slices = d3d11::texture_slices(texture, data).map_err(d3d_error)?;
-    let format = PixelFormat::from_dxgi_code(texture.format).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 texture format 0x{:x} has no pixel decoder",
-            texture.format
-        ))
-    })?;
+    if let md::ResourceKind::Texture2D(texture) = &entry.resource.kind
+        && texture.sample_count > 1
+    {
+        let layout = lampas_direct3d::layout::msaa_layout11(texture).map_err(d3d_error)?;
+        if data.len() as u64 != layout.total_bytes {
+            return Err(d3d_error(format!(
+                "Direct3D 11 multisampled texture content has {} bytes, expected {}",
+                data.len(),
+                layout.total_bytes
+            )));
+        }
+        let chosen_aspect = match aspect {
+            Some(AspectChoice::Recombined) => {
+                return Err(d3d_error(
+                    "Direct3D 11 recombined plane export is not supported yet",
+                ));
+            }
+            Some(AspectChoice::Aspect(value)) => Some(value),
+            None => None,
+        };
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for slice in &layout.slices {
+            if chosen_aspect.is_some_and(|value| value != slice.aspect) {
+                continue;
+            }
+            let start = usize::try_from(slice.offset)
+                .map_err(|_| d3d_error("Direct3D 11 multisample slice offset overflow"))?;
+            let len = usize::try_from(slice.len)
+                .map_err(|_| d3d_error("Direct3D 11 multisample slice size overflow"))?;
+            let slice_data = data.get(start..start + len).ok_or_else(|| {
+                d3d_error("Direct3D 11 multisampled texture content is truncated")
+            })?;
+            let path = directory.join(format!(
+                "{}-mip0-layer{}-sample{}-plane{}-{}.raw",
+                resource.raw(),
+                slice.layer,
+                slice.sample,
+                slice.plane,
+                slice.aspect.name()
+            ));
+            crate::content::write_file(&path, slice_data, force)?;
+            bytes += slice_data.len() as u64;
+            files.push(path);
+        }
+        return Ok(ExportedSet { files, bytes });
+    }
+    let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
+    let format = resource_format(&entry.resource.kind)?;
     let chosen_aspect = match aspect {
         Some(AspectChoice::Recombined) => {
             return Err(d3d_error(
@@ -1031,12 +1346,12 @@ fn export_all(
         let view = ImageView::new(
             format,
             aspect_value,
-            [slice.width, slice.height, 1],
+            [slice.width, slice.height, slice.depth],
             slice.row_bytes,
             data,
         )
         .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-        let tight = view.tight_bytes();
+        let tight = view.data().to_vec();
         crate::content::write_file(&path, &tight, force)?;
         bytes += tight.len() as u64;
         files.push(path);

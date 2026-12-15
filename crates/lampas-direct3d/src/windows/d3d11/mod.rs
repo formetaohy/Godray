@@ -1,5 +1,6 @@
 mod capture;
 mod content;
+mod msaa;
 mod replay;
 mod translate;
 

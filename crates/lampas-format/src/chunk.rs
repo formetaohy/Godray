@@ -136,8 +136,10 @@ pub mod ids {
     pub const D3D11_PRESENT: ChunkId = chunk_id(b"D1PR");
     pub const D3D11_BLOCKER: ChunkId = chunk_id(b"D1DB");
     pub const D3D11_WARNING: ChunkId = chunk_id(b"D1DW");
+    pub const D3D11_QUERY: ChunkId = chunk_id(b"D1QR");
+    pub const D3D11_COMMAND_LIST: ChunkId = chunk_id(b"D1CL");
 
-    pub const KNOWN: [ChunkId; 95] = [
+    pub const KNOWN: [ChunkId; 97] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -233,5 +235,7 @@ pub mod ids {
         D3D11_PRESENT,
         D3D11_BLOCKER,
         D3D11_WARNING,
+        D3D11_QUERY,
+        D3D11_COMMAND_LIST,
     ];
 }

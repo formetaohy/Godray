@@ -35,6 +35,44 @@ impl BufferDesc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture1DDesc {
+    pub width: u32,
+    pub mip_levels: u32,
+    pub array_size: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+}
+
+impl Texture1DDesc {
+    pub(crate) fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.width);
+        writer.u32(self.mip_levels);
+        writer.u32(self.array_size);
+        writer.u32(self.format);
+        writer.u32(self.usage);
+        writer.u32(self.bind_flags);
+        writer.u32(self.cpu_access_flags);
+        writer.u32(self.misc_flags);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            width: reader.u32()?,
+            mip_levels: reader.u32()?,
+            array_size: reader.u32()?,
+            format: reader.u32()?,
+            usage: reader.u32()?,
+            bind_flags: reader.u32()?,
+            cpu_access_flags: reader.u32()?,
+            misc_flags: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Texture2DDesc {
     pub width: u32,
     pub height: u32,
@@ -81,30 +119,81 @@ impl Texture2DDesc {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture3DDesc {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+}
+
+impl Texture3DDesc {
+    pub(crate) fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.width);
+        writer.u32(self.height);
+        writer.u32(self.depth);
+        writer.u32(self.mip_levels);
+        writer.u32(self.format);
+        writer.u32(self.usage);
+        writer.u32(self.bind_flags);
+        writer.u32(self.cpu_access_flags);
+        writer.u32(self.misc_flags);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            width: reader.u32()?,
+            height: reader.u32()?,
+            depth: reader.u32()?,
+            mip_levels: reader.u32()?,
+            format: reader.u32()?,
+            usage: reader.u32()?,
+            bind_flags: reader.u32()?,
+            cpu_access_flags: reader.u32()?,
+            misc_flags: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Buffer(BufferDesc),
+    Texture1D(Texture1DDesc),
     Texture2D(Texture2DDesc),
+    Texture3D(Texture3DDesc),
 }
 
 impl ResourceKind {
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::Buffer(_) => "buffer",
+            Self::Texture1D(_) => "texture1d",
             Self::Texture2D(_) => "texture2d",
+            Self::Texture3D(_) => "texture3d",
         }
     }
-}
 
-impl ResourceKind {
     fn encode(&self, writer: &mut Writer) {
         match self {
             Self::Buffer(desc) => {
                 writer.u8(0);
                 desc.encode(writer);
             }
-            Self::Texture2D(desc) => {
+            Self::Texture1D(desc) => {
                 writer.u8(1);
+                desc.encode(writer);
+            }
+            Self::Texture2D(desc) => {
+                writer.u8(2);
+                desc.encode(writer);
+            }
+            Self::Texture3D(desc) => {
+                writer.u8(3);
                 desc.encode(writer);
             }
         }
@@ -113,7 +202,9 @@ impl ResourceKind {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         match reader.u8()? {
             0 => Ok(Self::Buffer(BufferDesc::decode(reader)?)),
-            1 => Ok(Self::Texture2D(Texture2DDesc::decode(reader)?)),
+            1 => Ok(Self::Texture1D(Texture1DDesc::decode(reader)?)),
+            2 => Ok(Self::Texture2D(Texture2DDesc::decode(reader)?)),
+            3 => Ok(Self::Texture3D(Texture3DDesc::decode(reader)?)),
             value => Err(Error::UnknownTag {
                 kind: "direct3d11 resource kind",
                 value: u32::from(value),

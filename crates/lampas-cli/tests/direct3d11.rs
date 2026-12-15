@@ -1,0 +1,463 @@
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_cli::session::{END_SENTINEL, run_session};
+use lampas_core::ObjectId;
+use lampas_direct3d::d3d11;
+use lampas_direct3d::layout::msaa_layout11;
+use lampas_model::ContentStage;
+use lampas_model::direct3d11 as md;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-cli-direct3d11-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn quoted(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+struct Reply {
+    text: String,
+    code: i32,
+}
+
+fn run_lines(lines: &[String]) -> Vec<Reply> {
+    let mut input = lines.join("\n");
+    input.push('\n');
+    let mut output = Vec::new();
+    run_session(Cursor::new(input.into_bytes()), &mut output, false).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let prefix = format!("{END_SENTINEL} ");
+    let mut replies = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let code = rest.trim().parse().unwrap();
+            replies.push(Reply {
+                text: std::mem::take(&mut current),
+                code,
+            });
+        } else {
+            current.push_str(line);
+        }
+    }
+    replies
+}
+
+fn run_command(line: String) -> Reply {
+    let mut replies = run_lines(&[line]);
+    assert_eq!(replies.len(), 1);
+    replies.remove(0)
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn write_capture(path: &Path) -> Vec<u8> {
+    let msaa = md::Texture2DDesc {
+        width: 4,
+        height: 4,
+        mip_levels: 1,
+        array_size: 1,
+        format: 28,
+        sample_count: 4,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 32,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    };
+    let layout = msaa_layout11(&msaa).unwrap();
+    assert_eq!(layout.total_bytes, 256);
+    let mut msaa_data = Vec::with_capacity(256);
+    for sample in 0..4u8 {
+        for _ in 0..16 {
+            msaa_data.extend_from_slice(&[sample + 1, 0x10 * (sample + 1), 0x20, 0xff]);
+        }
+    }
+    let mut texture3d = Vec::with_capacity(32);
+    for value in 0..32u8 {
+        texture3d.push(value);
+    }
+    let texture1d = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xb000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture3D(md::Texture3DDesc {
+                    width: 2,
+                    height: 2,
+                    depth: 2,
+                    mip_levels: 1,
+                    format: 28,
+                    usage: 0,
+                    bind_flags: 8,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(msaa),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture1D(md::Texture1DDesc {
+                    width: 4,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    usage: 0,
+                    bind_flags: 8,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(4),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 16,
+                    usage: 0,
+                    bind_flags: 16,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::View {
+            id: id(5),
+            view: md::View {
+                resource: id(2),
+                kind: md::ViewKind::RenderTarget,
+                desc: md::ViewDesc {
+                    format: 28,
+                    dimension: 6,
+                    ..Default::default()
+                },
+            },
+        },
+        md::Record::Query {
+            id: id(10),
+            desc: md::QueryDesc {
+                query: 1,
+                misc_flags: 0,
+                context_type: 0,
+            },
+            predicate: false,
+        },
+        md::Record::CommandList {
+            id: id(11),
+            list: md::CommandList {
+                origin: 9,
+                restore_state: true,
+                commands: vec![md::Command::ClearState],
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetConstantBufferRanges {
+                    stage: md::ShaderStage::Geometry,
+                    start_slot: 0,
+                    buffers: vec![Some(id(4))],
+                    first_constants: vec![2],
+                    num_constants: vec![16],
+                },
+                md::Command::SetStreamOutputTargets {
+                    targets: vec![Some(md::StreamOutputTarget {
+                        buffer: id(4),
+                        offset: 4,
+                    })],
+                },
+                md::Command::BeginQuery(id(10)),
+                md::Command::DrawInstancedIndirect {
+                    buffer: id(4),
+                    offset: 0,
+                },
+                md::Command::EndQuery(id(10)),
+                md::Command::SetPredication {
+                    predicate: Some(id(10)),
+                    value: true,
+                },
+                md::Command::DrawIndexedInstancedIndirect {
+                    buffer: id(4),
+                    offset: 2,
+                },
+                md::Command::DispatchIndirect {
+                    buffer: id(4),
+                    offset: 4,
+                },
+                md::Command::DrawAuto,
+                md::Command::CopyStructureCount {
+                    destination: id(4),
+                    destination_offset: 8,
+                    source: id(5),
+                },
+                md::Command::CopySubresourceRegion1 {
+                    destination: id(1),
+                    destination_subresource: 0,
+                    destination_x: 1,
+                    destination_y: 0,
+                    destination_z: 0,
+                    source: id(1),
+                    source_subresource: 0,
+                    source_box: None,
+                    copy_flags: 1,
+                },
+                md::Command::UpdateSubresource1 {
+                    destination: id(1),
+                    destination_subresource: 0,
+                    destination_box: None,
+                    data: vec![1, 2, 3, 4],
+                    copy_flags: 2,
+                },
+                md::Command::ClearView {
+                    view: id(5),
+                    color: [0.5, 0.25, 0.125, 1.0],
+                    rects: vec![lampas_model::direct3d::Rect {
+                        left: 0,
+                        top: 0,
+                        right: 2,
+                        bottom: 2,
+                    }],
+                },
+                md::Command::DiscardResource(id(4)),
+                md::Command::DiscardView {
+                    view: id(5),
+                    rects: Vec::new(),
+                },
+                md::Command::SetResourceMinLOD {
+                    resource: id(3),
+                    min_lod: 1.0,
+                },
+                md::Command::ExecuteCommandList {
+                    list: id(11),
+                    restore_state: true,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: texture3d,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: msaa_data.clone(),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(3),
+            data: texture1d.clone(),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(4),
+            data: vec![7; 16],
+        },
+    ];
+    d3d11::write(path, &records).unwrap();
+    msaa_data
+}
+
+#[test]
+fn direct3d11_inspects_dimensions_queries_lists_and_extended_commands() {
+    let dir = TempDir::new("inspect");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(summary.text.contains("queries 1"), "{}", summary.text);
+    assert!(summary.text.contains("commandLists 1"), "{}", summary.text);
+    let resources = run_command(format!("resources {quoted_capture}"));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    assert!(
+        resources
+            .text
+            .contains("resource 1 kind texture3d extent 2x2x2"),
+        "{}",
+        resources.text
+    );
+    assert!(
+        resources
+            .text
+            .contains("resource 3 kind texture1d extent 4 array 1"),
+        "{}",
+        resources.text
+    );
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    for expected in [
+        "event 1 gs-constant-buffer-ranges slot 0 count 1",
+        "event 2 stream-output-targets 4 count 1",
+        "event 3 begin-query 10",
+        "event 4 draw-instanced-indirect 4@0",
+        "event 5 end-query 10",
+        "event 6 predication 10 value true",
+        "event 7 draw-indexed-instanced-indirect 4@2",
+        "event 8 dispatch-indirect 4@4",
+        "event 9 draw-auto",
+        "event 10 copy-structure-count 4@8 <- 5",
+        "event 11 copy-subresource1 1#0@1,0,0 -> 1#0 box full flags 0x1",
+        "event 12 update-subresource1 1#0 bytes 4 box full flags 0x2",
+        "event 13 clear-view 5 color 0.5 0.25 0.12 1 rects 1",
+        "event 14 discard-resource 4",
+        "event 15 discard-view 5 rects 0",
+        "event 16 resource-min-lod 3 1",
+        "event 17 execute-command-list 11 restore true",
+        "events 17",
+    ] {
+        assert!(
+            events.text.contains(expected),
+            "missing {expected:?} in {}",
+            events.text
+        );
+    }
+    let draws = run_command(format!("events {quoted_capture} --draws"));
+    assert_eq!(draws.code, 0, "{}", draws.text);
+    for expected in [
+        "draw-instanced-indirect",
+        "draw-indexed-instanced-indirect",
+        "dispatch-indirect",
+        "draw-auto",
+        "events 4",
+    ] {
+        assert!(
+            draws.text.contains(expected),
+            "missing {expected:?} in {}",
+            draws.text
+        );
+    }
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(validate.text.contains("queries 1"), "{}", validate.text);
+    assert!(
+        validate.text.contains("commandLists 1"),
+        "{}",
+        validate.text
+    );
+}
+
+#[test]
+fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
+    let dir = TempDir::new("content");
+    let capture = dir.path().join("capture.lcap");
+    let msaa_data = write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let texture1d = dir.path().join("texture1d.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --out {}",
+        quoted(&texture1d)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("16B texture1d"), "{}", reply.text);
+    assert_eq!(
+        std::fs::read(&texture1d).unwrap(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
+    let texture3d = dir.path().join("texture3d.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --out {}",
+        quoted(&texture3d)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("32B texture3d"), "{}", reply.text);
+    assert_eq!(std::fs::read(&texture3d).unwrap().len(), 32);
+    let slice = dir.path().join("texture3d-slice.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --slice 1 --out {}",
+        quoted(&slice)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(
+        std::fs::read(&slice).unwrap(),
+        (16u8..32).collect::<Vec<_>>()
+    );
+    let sample = dir.path().join("sample.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 2 --sample 1 --out {}",
+        quoted(&sample)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("64B texture2d"), "{}", reply.text);
+    assert_eq!(std::fs::read(&sample).unwrap(), msaa_data[64..128]);
+    let stencil = dir.path().join("sample-stencil.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 2 --sample 2 --aspect color --out {}",
+        quoted(&stencil)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(std::fs::read(&stencil).unwrap(), msaa_data[128..192]);
+    let missing = dir.path().join("missing.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 2 --sample 9 --out {}",
+        quoted(&missing)
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    let directory = dir.path().join("all");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 2 --dir {}",
+        quoted(&directory)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("files=4 size=256B"), "{}", reply.text);
+    assert!(
+        directory
+            .join("2-mip0-layer0-sample0-plane0-color.raw")
+            .is_file()
+    );
+}

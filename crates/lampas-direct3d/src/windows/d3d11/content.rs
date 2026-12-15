@@ -1,16 +1,33 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
+use lampas_image::PixelFormat;
 use lampas_model::direct3d::Box3D;
 use lampas_model::direct3d11 as md;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::core::Interface;
 
-use super::translate::{buffer_desc_to_windows, texture_desc_to_windows};
-use crate::d3d11::texture2d_layout;
+use super::translate::{
+    buffer_desc_to_windows, texture1d_desc_to_windows, texture2d_desc_to_windows,
+    texture3d_desc_to_windows,
+};
+use crate::d3d11::{resource_layout, resource_slices};
 
 unsafe fn resource_view(pointer: *mut c_void) -> ManuallyDrop<ID3D11Resource> {
     ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(pointer) })
+}
+
+fn concrete_format(format: u32, depth_stencil: bool) -> u32 {
+    if !PixelFormat::dxgi_code_is_typeless(format) {
+        return format;
+    }
+    match format {
+        39 if depth_stencil => 40,
+        53 if depth_stencil => 55,
+        other => PixelFormat::from_dxgi_code(other)
+            .and_then(PixelFormat::dxgi_code)
+            .unwrap_or(other),
+    }
 }
 
 pub(super) fn staging_desc(desc: &md::ResourceDesc) -> (&'static str, md::ResourceDesc) {
@@ -30,16 +47,47 @@ pub(super) fn staging_desc(desc: &md::ResourceDesc) -> (&'static str, md::Resour
                 },
             )
         }
+        md::ResourceKind::Texture1D(texture) => {
+            let mut staging = *texture;
+            staging.usage = D3D11_USAGE_STAGING.0 as u32;
+            staging.bind_flags = 0;
+            staging.cpu_access_flags = D3D11_CPU_ACCESS_READ.0 as u32;
+            staging.misc_flags = 0;
+            staging.format = concrete_format(texture.format, texture.bind_flags & 0x40 != 0);
+            (
+                "texture1d",
+                md::ResourceDesc {
+                    kind: md::ResourceKind::Texture1D(staging),
+                    initial: None,
+                },
+            )
+        }
         md::ResourceKind::Texture2D(texture) => {
             let mut staging = *texture;
             staging.usage = D3D11_USAGE_STAGING.0 as u32;
             staging.bind_flags = 0;
             staging.cpu_access_flags = D3D11_CPU_ACCESS_READ.0 as u32;
             staging.misc_flags = 0;
+            staging.format = concrete_format(texture.format, texture.bind_flags & 0x40 != 0);
             (
                 "texture2d",
                 md::ResourceDesc {
                     kind: md::ResourceKind::Texture2D(staging),
+                    initial: None,
+                },
+            )
+        }
+        md::ResourceKind::Texture3D(texture) => {
+            let mut staging = *texture;
+            staging.usage = D3D11_USAGE_STAGING.0 as u32;
+            staging.bind_flags = 0;
+            staging.cpu_access_flags = D3D11_CPU_ACCESS_READ.0 as u32;
+            staging.misc_flags = 0;
+            staging.format = concrete_format(texture.format, texture.bind_flags & 0x40 != 0);
+            (
+                "texture3d",
+                md::ResourceDesc {
+                    kind: md::ResourceKind::Texture3D(staging),
                     initial: None,
                 },
             )
@@ -64,8 +112,20 @@ unsafe fn create_staging(
             let resource = resource.ok_or_else(|| "CreateBuffer returned no buffer".to_owned())?;
             Ok(ID3D11Resource::from(resource))
         }
+        md::ResourceKind::Texture1D(texture) => {
+            let windows_desc = texture1d_desc_to_windows(texture);
+            let mut resource: Option<ID3D11Texture1D> = None;
+            unsafe {
+                device
+                    .CreateTexture1D(&windows_desc, None, Some(&mut resource))
+                    .map_err(|error| format!("CreateTexture1D {kind} staging failed: {error}"))?;
+            }
+            let resource =
+                resource.ok_or_else(|| "CreateTexture1D returned no texture".to_owned())?;
+            Ok(ID3D11Resource::from(resource))
+        }
         md::ResourceKind::Texture2D(texture) => {
-            let windows_desc = texture_desc_to_windows(texture);
+            let windows_desc = texture2d_desc_to_windows(texture);
             let mut resource: Option<ID3D11Texture2D> = None;
             unsafe {
                 device
@@ -74,6 +134,18 @@ unsafe fn create_staging(
             }
             let resource =
                 resource.ok_or_else(|| "CreateTexture2D returned no texture".to_owned())?;
+            Ok(ID3D11Resource::from(resource))
+        }
+        md::ResourceKind::Texture3D(texture) => {
+            let windows_desc = texture3d_desc_to_windows(texture);
+            let mut resource: Option<ID3D11Texture3D> = None;
+            unsafe {
+                device
+                    .CreateTexture3D(&windows_desc, None, Some(&mut resource))
+                    .map_err(|error| format!("CreateTexture3D {kind} staging failed: {error}"))?;
+            }
+            let resource =
+                resource.ok_or_else(|| "CreateTexture3D returned no texture".to_owned())?;
             Ok(ID3D11Resource::from(resource))
         }
     }
@@ -85,6 +157,11 @@ pub(super) unsafe fn read_contents(
     resource: *mut c_void,
     desc: &md::ResourceDesc,
 ) -> Result<Vec<u8>, String> {
+    if let md::ResourceKind::Texture2D(texture) = &desc.kind
+        && texture.sample_count > 1
+    {
+        return super::msaa::read_contents(device, context, resource, desc);
+    }
     let staging = unsafe { create_staging(device, desc)? };
     let source = unsafe { resource_view(resource) };
     match &desc.kind {
@@ -110,8 +187,8 @@ pub(super) unsafe fn read_contents(
             unsafe { context.Unmap(&staging, 0) };
             Ok(data)
         }
-        md::ResourceKind::Texture2D(texture) => {
-            let slices = texture2d_layout(texture)?;
+        kind => {
+            let slices = resource_layout(kind)?;
             let total = slices
                 .last()
                 .map_or(0, |slice| (slice.offset + slice.len) as usize);
@@ -147,20 +224,22 @@ pub(super) unsafe fn read_contents(
                         })?;
                 }
                 let start = slice.offset as usize;
-                for row in 0..slice.rows as usize {
-                    let destination = start + row * slice.row_bytes as usize;
-                    let source_row = unsafe {
-                        mapped
-                            .pData
-                            .cast::<u8>()
-                            .add(row * mapped.RowPitch as usize)
-                    };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            source_row,
-                            result.as_mut_ptr().add(destination),
-                            slice.row_bytes as usize,
-                        );
+                for layer in 0..slice.depth as usize {
+                    for row in 0..slice.rows as usize {
+                        let destination =
+                            start + (layer * slice.rows as usize + row) * slice.row_bytes as usize;
+                        let source_row = unsafe {
+                            mapped.pData.cast::<u8>().add(
+                                layer * mapped.DepthPitch as usize + row * mapped.RowPitch as usize,
+                            )
+                        };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                source_row,
+                                result.as_mut_ptr().add(destination),
+                                slice.row_bytes as usize,
+                            );
+                        }
                     }
                 }
                 unsafe { context.Unmap(&staging, slice.subresource) };
@@ -171,11 +250,17 @@ pub(super) unsafe fn read_contents(
 }
 
 pub(super) unsafe fn write_contents(
+    device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     resource: *mut c_void,
     desc: &md::ResourceDesc,
     data: &[u8],
 ) -> Result<(), String> {
+    if let md::ResourceKind::Texture2D(texture) = &desc.kind
+        && texture.sample_count > 1
+    {
+        return super::msaa::write_contents(device, context, resource, desc, data);
+    }
     let view = unsafe { resource_view(resource) };
     match &desc.kind {
         md::ResourceKind::Buffer(buffer) => {
@@ -237,19 +322,18 @@ pub(super) unsafe fn write_contents(
             }
             Ok(())
         }
-        md::ResourceKind::Texture2D(texture) => {
-            if texture.usage == D3D11_USAGE_IMMUTABLE.0 as u32 {
+        kind => {
+            let (usage, cpu_access_flags) = usage_of(kind);
+            if usage == D3D11_USAGE_IMMUTABLE.0 as u32 {
                 return Ok(());
             }
-            let slices = crate::d3d11::texture_slices(texture, data)?;
+            let slices = resource_slices(kind, data)?;
             for (slice, bytes) in slices {
-                if texture.usage == D3D11_USAGE_DYNAMIC.0 as u32
-                    || texture.usage == D3D11_USAGE_STAGING.0 as u32
-                {
-                    if texture.cpu_access_flags & D3D11_CPU_ACCESS_WRITE.0 as u32 == 0 {
+                if usage == D3D11_USAGE_DYNAMIC.0 as u32 || usage == D3D11_USAGE_STAGING.0 as u32 {
+                    if cpu_access_flags & D3D11_CPU_ACCESS_WRITE.0 as u32 == 0 {
                         continue;
                     }
-                    let map_type = if texture.usage == D3D11_USAGE_DYNAMIC.0 as u32 {
+                    let map_type = if usage == D3D11_USAGE_DYNAMIC.0 as u32 {
                         D3D11_MAP_WRITE_DISCARD
                     } else {
                         D3D11_MAP_WRITE
@@ -265,25 +349,33 @@ pub(super) unsafe fn write_contents(
                                 )
                             })?;
                     }
-                    for row in 0..slice.rows as usize {
-                        let destination = unsafe {
-                            mapped
-                                .pData
-                                .cast::<u8>()
-                                .add(row * mapped.RowPitch as usize)
-                        };
-                        let source = &bytes
-                            [row * slice.row_bytes as usize..(row + 1) * slice.row_bytes as usize];
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                source.as_ptr(),
-                                destination,
-                                slice.row_bytes as usize,
-                            );
+                    for layer in 0..slice.depth as usize {
+                        for row in 0..slice.rows as usize {
+                            let destination = unsafe {
+                                mapped.pData.cast::<u8>().add(
+                                    layer * mapped.DepthPitch as usize
+                                        + row * mapped.RowPitch as usize,
+                                )
+                            };
+                            let source = &bytes[(layer * slice.rows as usize + row)
+                                * slice.row_bytes as usize
+                                ..(layer * slice.rows as usize + row + 1)
+                                    * slice.row_bytes as usize];
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    source.as_ptr(),
+                                    destination,
+                                    slice.row_bytes as usize,
+                                );
+                            }
                         }
                     }
                     unsafe { context.Unmap(&*view, slice.subresource) };
                 } else {
+                    let depth_pitch = slice
+                        .row_bytes
+                        .checked_mul(slice.rows)
+                        .ok_or_else(|| "Direct3D 11 depth pitch overflow".to_owned())?;
                     unsafe {
                         context.UpdateSubresource(
                             &*view,
@@ -291,13 +383,31 @@ pub(super) unsafe fn write_contents(
                             None,
                             bytes.as_ptr().cast::<c_void>(),
                             slice.row_bytes,
-                            slice.len as u32,
+                            depth_pitch,
                         );
                     }
                 }
             }
             Ok(())
         }
+    }
+}
+
+fn usage_of(kind: &md::ResourceKind) -> (u32, u32) {
+    match kind {
+        md::ResourceKind::Buffer(buffer) => (buffer.usage, buffer.cpu_access_flags),
+        md::ResourceKind::Texture1D(texture) => (texture.usage, texture.cpu_access_flags),
+        md::ResourceKind::Texture2D(texture) => (texture.usage, texture.cpu_access_flags),
+        md::ResourceKind::Texture3D(texture) => (texture.usage, texture.cpu_access_flags),
+    }
+}
+
+pub(super) fn format_of(kind: &md::ResourceKind) -> Option<u32> {
+    match kind {
+        md::ResourceKind::Buffer(_) => None,
+        md::ResourceKind::Texture1D(texture) => Some(texture.format),
+        md::ResourceKind::Texture2D(texture) => Some(texture.format),
+        md::ResourceKind::Texture3D(texture) => Some(texture.format),
     }
 }
 
@@ -324,8 +434,8 @@ pub(super) fn box_for_subresource(
                 0,
             ))
         }
-        md::ResourceKind::Texture2D(texture) => {
-            let slices = texture2d_layout(texture)?;
+        kind => {
+            let slices = resource_layout(kind)?;
             let slice = slices
                 .iter()
                 .find(|slice| slice.subresource == subresource)
@@ -339,7 +449,7 @@ pub(super) fn box_for_subresource(
                     rect.bottom,
                     rect.back,
                 ),
-                None => (0, 0, 0, slice.width, slice.height, 1),
+                None => (0, 0, 0, slice.width, slice.height, slice.depth),
             };
             if right <= left || bottom <= top || back <= front {
                 return Err("Direct3D 11 subresource box is empty".to_owned());
@@ -361,7 +471,7 @@ pub(super) fn box_for_subresource(
 }
 
 pub(super) fn format_row_bytes(format: u32, width: u32) -> Result<u32, String> {
-    let pixel = lampas_image::PixelFormat::from_dxgi_code(format)
+    let pixel = PixelFormat::from_dxgi_code(format)
         .ok_or_else(|| format!("Direct3D 11 texture format 0x{format:x} has no pixel layout"))?;
     let block = pixel.block();
     width
@@ -371,7 +481,7 @@ pub(super) fn format_row_bytes(format: u32, width: u32) -> Result<u32, String> {
 }
 
 pub(super) fn format_rows(format: u32, height: u32) -> Result<u32, String> {
-    let pixel = lampas_image::PixelFormat::from_dxgi_code(format)
+    let pixel = PixelFormat::from_dxgi_code(format)
         .ok_or_else(|| format!("Direct3D 11 texture format 0x{format:x} has no pixel layout"))?;
     let block = pixel.block();
     Ok(height.div_ceil(block.height))
@@ -396,10 +506,11 @@ pub(super) unsafe fn apply_update(
             }
             Ok(())
         }
-        md::ResourceKind::Texture2D(texture) => {
+        kind => {
+            let format = format_of(kind).expect("texture kind");
             let (rect, extent, _) = box_for_subresource(desc, subresource, destination_box)?;
-            let row_bytes = format_row_bytes(texture.format, extent[0])?;
-            let rows = format_rows(texture.format, extent[1])?;
+            let row_bytes = format_row_bytes(format, extent[0])?;
+            let rows = format_rows(format, extent[1])?;
             let expected = row_bytes as usize * rows as usize * extent[2] as usize;
             if data.len() != expected {
                 return Err(format!(
@@ -465,36 +576,31 @@ pub(super) unsafe fn apply_map_write(
                 }
                 Ok(())
             }
-            md::ResourceKind::Texture2D(texture) => {
-                let slices = texture2d_layout(texture)?;
+            kind => {
+                let slices = resource_slices(kind, data)?;
                 let slice = slices
                     .iter()
+                    .map(|(layout, _)| layout)
                     .find(|slice| slice.subresource == subresource)
                     .ok_or_else(|| {
                         format!("Direct3D 11 subresource {subresource} is out of range")
                     })?;
-                if data.len() as u64 != slice.len {
-                    return Err(format!(
-                        "Direct3D 11 texture write has {} bytes, expected {}",
-                        data.len(),
-                        slice.len
-                    ));
-                }
-                for row in 0..slice.rows as usize {
-                    let source =
-                        &data[row * slice.row_bytes as usize..(row + 1) * slice.row_bytes as usize];
-                    let destination = unsafe {
-                        mapped
-                            .pData
-                            .cast::<u8>()
-                            .add(row * mapped.RowPitch as usize)
-                    };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            source.as_ptr(),
-                            destination,
-                            slice.row_bytes as usize,
-                        );
+                for layer in 0..slice.depth as usize {
+                    for row in 0..slice.rows as usize {
+                        let offset = (layer * slice.rows as usize + row) * slice.row_bytes as usize;
+                        let source = &data[offset..offset + slice.row_bytes as usize];
+                        let destination = unsafe {
+                            mapped.pData.cast::<u8>().add(
+                                layer * mapped.DepthPitch as usize + row * mapped.RowPitch as usize,
+                            )
+                        };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                source.as_ptr(),
+                                destination,
+                                slice.row_bytes as usize,
+                            );
+                        }
                     }
                 }
                 Ok(())

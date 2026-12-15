@@ -28,7 +28,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (t < texels) {
                 uint2 coord = uint2(t % p_width, t / p_width);
                 float depth = load_texel(coord).x;
-                uint raw = uint(round(clamp(depth, 0.0, 1.0) * 65535.0));
+                uint raw = unorm_float_to_raw(depth, 16u);
                 accumulated |= (raw & 0xFFFFu) << (k * 16u);
             }
         }
@@ -39,7 +39,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint2 coord = uint2(index % p_width, index / p_width);
         float depth = load_texel(coord).x;
         uint raw = (p_mode == 0u)
-            ? (uint(round(clamp(depth, 0.0, 1.0) * 16777215.0)) & 0xFFFFFFu)
+            ? (unorm_float_to_raw(depth, 24u) & 0xFFFFFFu)
             : asuint(depth);
         dst[(p_byte_base >> 2u) + index] = raw;
     }

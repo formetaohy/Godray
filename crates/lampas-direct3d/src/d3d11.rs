@@ -35,6 +35,8 @@ pub struct Capture {
     pub input_layouts: BTreeMap<ObjectId, md::InputLayout>,
     pub views: BTreeMap<ObjectId, md::View>,
     pub states: BTreeMap<ObjectId, md::StateObject>,
+    pub queries: BTreeMap<ObjectId, (md::QueryDesc, bool)>,
+    pub command_lists: BTreeMap<ObjectId, md::CommandList>,
     pub swapchains: BTreeMap<ObjectId, SwapchainDesc>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
@@ -65,6 +67,8 @@ impl Capture {
             input_layouts: BTreeMap::new(),
             views: BTreeMap::new(),
             states: BTreeMap::new(),
+            queries: BTreeMap::new(),
+            command_lists: BTreeMap::new(),
             swapchains: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -126,6 +130,26 @@ impl Capture {
                     if capture.states.insert(id, state).is_some() {
                         return Err(Error::DuplicateObject {
                             kind: "state",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Query {
+                    id,
+                    desc,
+                    predicate,
+                } => {
+                    if capture.queries.insert(id, (desc, predicate)).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "query",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::CommandList { id, list } => {
+                    if capture.command_lists.insert(id, list).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "command list",
                             id: id.raw(),
                         });
                     }
@@ -336,6 +360,8 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
     let _ = writeln!(out, "views {}\n", capture.views.len());
     let _ = writeln!(out, "states {}\n", capture.states.len());
+    let _ = writeln!(out, "queries {}\n", capture.queries.len());
+    let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     for (&frame, entry) in &capture.frames {
@@ -380,6 +406,8 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
     let _ = writeln!(out, "views {}\n", capture.views.len());
     let _ = writeln!(out, "states {}\n", capture.states.len());
+    let _ = writeln!(out, "queries {}\n", capture.queries.len());
+    let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     if !capture.blockers.is_empty() {
@@ -404,62 +432,144 @@ pub struct SubresourceLayout {
     pub layer: u32,
     pub width: u32,
     pub height: u32,
+    pub depth: u32,
+    pub samples: u32,
     pub row_bytes: u32,
     pub rows: u32,
     pub offset: u64,
     pub len: u64,
 }
 
-pub fn texture2d_layout(desc: &md::Texture2DDesc) -> Result<Vec<SubresourceLayout>, String> {
-    let format = PixelFormat::from_dxgi_code(desc.format).ok_or_else(|| {
-        format!(
-            "Direct3D 11 texture format 0x{:x} has no pixel layout",
-            desc.format
-        )
-    })?;
+fn mip_count(width: u32, height: u32, depth: u32) -> u32 {
+    let extent = width.max(height).max(depth).max(1);
+    u32::BITS - extent.leading_zeros()
+}
+
+fn pixel_format(format: u32) -> Result<PixelFormat, String> {
+    let format = PixelFormat::from_dxgi_code(format)
+        .ok_or_else(|| format!("Direct3D 11 texture format 0x{format:x} has no pixel layout"))?;
     if format.is_multiplanar() {
         return Err(format!(
             "Direct3D 11 multiplanar format {format} is not supported yet"
         ));
     }
-    if desc.sample_count > 1 {
-        return Err(format!(
-            "Direct3D 11 multisampled texture format {format} with {} samples is not supported yet",
-            desc.sample_count
-        ));
-    }
+    Ok(format)
+}
+
+fn push_slices(
+    slices: &mut Vec<SubresourceLayout>,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    layers: u32,
+    samples: u32,
+) -> Result<(), String> {
     let block = format.block();
-    let mips = desc.mip_levels.max(1);
-    let layers = desc.array_size.max(1);
-    let mut slices = Vec::with_capacity((mips * layers) as usize);
-    let mut offset = 0u64;
+    let mut offset = slices.last().map_or(0, |slice| slice.offset + slice.len);
     for layer in 0..layers {
         for mip in 0..mips {
-            let width = (desc.width >> mip).max(1);
-            let height = (desc.height >> mip).max(1);
+            let width = (width >> mip).max(1);
+            let height = (height >> mip).max(1);
+            let depth = (depth >> mip).max(1);
             let blocks_x = width.div_ceil(block.width);
             let blocks_y = height.div_ceil(block.height);
             let row_bytes = blocks_x
                 .checked_mul(block.bytes)
                 .ok_or_else(|| "Direct3D 11 texture row size overflow".to_owned())?;
+            let rows = blocks_y;
             let len = u64::from(row_bytes)
-                .checked_mul(u64::from(blocks_y))
+                .checked_mul(u64::from(rows))
+                .and_then(|value| value.checked_mul(u64::from(depth)))
+                .and_then(|value| value.checked_mul(u64::from(samples)))
                 .ok_or_else(|| "Direct3D 11 texture slice size overflow".to_owned())?;
             let end = offset
                 .checked_add(len)
                 .ok_or_else(|| "Direct3D 11 texture content size overflow".to_owned())?;
+            let subresource = if layers > 1 { mip + layer * mips } else { mip };
             slices.push(SubresourceLayout {
-                subresource: mip + layer * mips,
+                subresource,
                 mip,
                 layer,
                 width,
                 height,
+                depth,
+                samples,
                 row_bytes,
-                rows: blocks_y,
+                rows,
                 offset,
                 len,
             });
             offset = end;
+        }
+    }
+    Ok(())
+}
+
+pub fn resource_layout(kind: &md::ResourceKind) -> Result<Vec<SubresourceLayout>, String> {
+    let mut slices = Vec::new();
+    match kind {
+        md::ResourceKind::Buffer(_) => {}
+        md::ResourceKind::Texture1D(desc) => {
+            let format = pixel_format(desc.format)?;
+            let mips = if desc.mip_levels == 0 {
+                mip_count(desc.width, 1, 1)
+            } else {
+                desc.mip_levels
+            };
+            push_slices(
+                &mut slices,
+                format,
+                desc.width,
+                1,
+                1,
+                mips,
+                desc.array_size.max(1),
+                1,
+            )?;
+        }
+        md::ResourceKind::Texture2D(desc) => {
+            let format = pixel_format(desc.format)?;
+            if desc.sample_count > 1 {
+                return Err(format!(
+                    "Direct3D 11 multisampled texture format {format} with {} samples requires the multisample layout",
+                    desc.sample_count
+                ));
+            }
+            let mips = if desc.mip_levels == 0 {
+                mip_count(desc.width, desc.height, 1)
+            } else {
+                desc.mip_levels
+            };
+            push_slices(
+                &mut slices,
+                format,
+                desc.width,
+                desc.height,
+                1,
+                mips,
+                desc.array_size.max(1),
+                1,
+            )?;
+        }
+        md::ResourceKind::Texture3D(desc) => {
+            let format = pixel_format(desc.format)?;
+            let mips = if desc.mip_levels == 0 {
+                mip_count(desc.width, desc.height, desc.depth)
+            } else {
+                desc.mip_levels
+            };
+            push_slices(
+                &mut slices,
+                format,
+                desc.width,
+                desc.height,
+                desc.depth,
+                mips,
+                1,
+                1,
+            )?;
         }
     }
     Ok(slices)
@@ -468,18 +578,21 @@ pub fn texture2d_layout(desc: &md::Texture2DDesc) -> Result<Vec<SubresourceLayou
 pub fn canonical_size(resource: &md::ResourceDesc) -> Result<u64, String> {
     match &resource.kind {
         md::ResourceKind::Buffer(desc) => Ok(u64::from(desc.byte_width)),
-        md::ResourceKind::Texture2D(desc) => {
-            let slices = texture2d_layout(desc)?;
+        md::ResourceKind::Texture2D(desc) if desc.sample_count > 1 => {
+            Ok(crate::layout::msaa_layout11(desc)?.total_bytes)
+        }
+        kind => {
+            let slices = resource_layout(kind)?;
             Ok(slices.last().map_or(0, |slice| slice.offset + slice.len))
         }
     }
 }
 
-pub fn texture_slices<'a>(
-    desc: &md::Texture2DDesc,
+pub fn resource_slices<'a>(
+    kind: &md::ResourceKind,
     data: &'a [u8],
 ) -> Result<Vec<(SubresourceLayout, &'a [u8])>, String> {
-    let layouts = texture2d_layout(desc)?;
+    let layouts = resource_layout(kind)?;
     let mut slices = Vec::with_capacity(layouts.len());
     for layout in layouts {
         let start = usize::try_from(layout.offset)

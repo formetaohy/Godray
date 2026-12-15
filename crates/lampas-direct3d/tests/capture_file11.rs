@@ -100,6 +100,23 @@ fn records() -> Vec<md::Record> {
                 },
             },
         },
+        md::Record::Query {
+            id: id(30),
+            desc: md::QueryDesc {
+                query: 4,
+                misc_flags: 0,
+                context_type: 0,
+            },
+            predicate: false,
+        },
+        md::Record::CommandList {
+            id: id(31),
+            list: md::CommandList {
+                origin: 7,
+                restore_state: false,
+                commands: vec![md::Command::ClearState],
+            },
+        },
         md::Record::Swapchain {
             id: id(4),
             swapchain: md::SwapchainDesc {
@@ -167,6 +184,8 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
     assert_eq!(capture.device.as_ref().unwrap().adapter_luid, 3);
     assert_eq!(capture.resources.len(), 2);
     assert_eq!(capture.views.len(), 1);
+    assert_eq!(capture.queries.len(), 1);
+    assert_eq!(capture.command_lists.len(), 1);
     assert_eq!(capture.swapchains.len(), 1);
     assert_eq!(capture.frame_indices(), vec![2]);
     assert_eq!(capture.select_frame(None).unwrap(), 2);
@@ -185,11 +204,15 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
     );
     let summary = d3d11::summary(&capture);
     assert!(summary.contains("graphics Direct3D 11"));
+    assert!(summary.contains("queries 1"));
+    assert!(summary.contains("commandLists 1"));
     assert!(summary.contains("frame 2 commands 2"));
     assert!(summary.contains("present 4 image 2"));
     let valid = d3d11::validate_text(&capture);
     assert!(valid.contains("api Direct3D 11"));
     assert!(valid.contains("resources 2"));
+    assert!(valid.contains("queries 1"));
+    assert!(valid.contains("commandLists 1"));
 }
 
 #[test]
@@ -231,7 +254,8 @@ fn direct3d11_texture_layout_orders_layers_then_mips() {
         cpu_access_flags: 0,
         misc_flags: 0,
     };
-    let slices = d3d11::texture2d_layout(&desc).unwrap();
+    let kind = md::ResourceKind::Texture2D(desc);
+    let slices = d3d11::resource_layout(&kind).unwrap();
     assert_eq!(slices.len(), 4);
     assert_eq!(slices[0].subresource, 0);
     assert_eq!(slices[0].mip, 0);
@@ -247,10 +271,10 @@ fn direct3d11_texture_layout_orders_layers_then_mips() {
     assert_eq!(slices[3].offset + slices[3].len, 160);
     let mut data = vec![0u8; 160];
     data[5] = 7;
-    let content = d3d11::texture_slices(&desc, &data).unwrap();
+    let content = d3d11::resource_slices(&kind, &data).unwrap();
     assert_eq!(content.len(), 4);
     assert_eq!(content[0].1[5], 7);
-    assert!(d3d11::texture_slices(&desc, &data[..159]).is_err());
+    assert!(d3d11::resource_slices(&kind, &data[..159]).is_err());
     let multidimensional = md::ResourceDesc {
         kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
             mip_levels: 1,
@@ -262,7 +286,7 @@ fn direct3d11_texture_layout_orders_layers_then_mips() {
 }
 
 #[test]
-fn direct3d11_texture_layout_rejects_multisampling_and_typeless() {
+fn direct3d11_texture_layout_rejects_multisampling_and_unknown() {
     let msaa = md::Texture2DDesc {
         width: 4,
         height: 4,
@@ -276,11 +300,121 @@ fn direct3d11_texture_layout_rejects_multisampling_and_typeless() {
         cpu_access_flags: 0,
         misc_flags: 0,
     };
-    assert!(d3d11::texture2d_layout(&msaa).is_err());
+    assert!(d3d11::resource_layout(&md::ResourceKind::Texture2D(msaa)).is_err());
     let unknown = md::Texture2DDesc {
         format: 9999,
         sample_count: 1,
         ..msaa
     };
-    assert!(d3d11::texture2d_layout(&unknown).is_err());
+    assert!(d3d11::resource_layout(&md::ResourceKind::Texture2D(unknown)).is_err());
+    let typeless = md::Texture2DDesc {
+        format: 27,
+        ..unknown
+    };
+    assert!(d3d11::resource_layout(&md::ResourceKind::Texture2D(typeless)).is_ok());
+}
+
+#[test]
+fn direct3d11_one_and_three_dimensional_layouts_shrink_extents_and_mips() {
+    use lampas_direct3d::layout::msaa_layout11;
+    let texture1d = md::ResourceKind::Texture1D(md::Texture1DDesc {
+        width: 5,
+        mip_levels: 2,
+        array_size: 2,
+        format: 28,
+        usage: 0,
+        bind_flags: 8,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    });
+    let slices = d3d11::resource_layout(&texture1d).unwrap();
+    assert_eq!(slices.len(), 4);
+    assert_eq!(slices[0].subresource, 0);
+    assert_eq!(slices[0].width, 5);
+    assert_eq!(slices[0].height, 1);
+    assert_eq!(slices[0].depth, 1);
+    assert_eq!(slices[0].row_bytes, 20);
+    assert_eq!(slices[0].len, 20);
+    assert_eq!(slices[1].subresource, 1);
+    assert_eq!(slices[1].width, 2);
+    assert_eq!(slices[1].len, 8);
+    assert_eq!(slices[2].subresource, 2);
+    assert_eq!(slices[2].layer, 1);
+    assert_eq!(slices[2].offset, 28);
+    assert_eq!(slices[3].subresource, 3);
+    assert_eq!(slices[3].offset, 48);
+    assert_eq!(slices[3].offset + slices[3].len, 56);
+
+    let texture3d = md::ResourceKind::Texture3D(md::Texture3DDesc {
+        width: 4,
+        height: 4,
+        depth: 4,
+        mip_levels: 3,
+        format: 28,
+        usage: 0,
+        bind_flags: 8,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    });
+    let slices = d3d11::resource_layout(&texture3d).unwrap();
+    assert_eq!(slices.len(), 3);
+    assert_eq!(slices[0].subresource, 0);
+    assert_eq!(
+        (slices[0].width, slices[0].height, slices[0].depth),
+        (4, 4, 4)
+    );
+    assert_eq!(slices[0].row_bytes, 16);
+    assert_eq!(slices[0].rows, 4);
+    assert_eq!(slices[0].len, 256);
+    assert_eq!(
+        (slices[1].width, slices[1].height, slices[1].depth),
+        (2, 2, 2)
+    );
+    assert_eq!(slices[1].len, 32);
+    assert_eq!(slices[2].len, 4);
+    assert_eq!(slices[2].offset + slices[2].len, 292);
+    let mut data = vec![0u8; 292];
+    data[290] = 9;
+    let content = d3d11::resource_slices(&texture3d, &data).unwrap();
+    assert_eq!(content[2].1[2], 9);
+    assert!(d3d11::resource_slices(&texture3d, &data[..291]).is_err());
+
+    let color_msaa = md::Texture2DDesc {
+        width: 4,
+        height: 4,
+        mip_levels: 1,
+        array_size: 2,
+        format: 28,
+        sample_count: 2,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 32,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    };
+    let layout = msaa_layout11(&color_msaa).unwrap();
+    assert_eq!(layout.planes.len(), 1);
+    assert_eq!(layout.slices.len(), 4);
+    assert_eq!(layout.total_bytes, 256);
+    assert_eq!(layout.slices[0].row_bytes, 16);
+    assert_eq!(layout.slices[3].offset, 192);
+
+    let depth_msaa = md::Texture2DDesc {
+        format: 45,
+        sample_count: 4,
+        array_size: 1,
+        bind_flags: 64,
+        ..color_msaa
+    };
+    let layout = msaa_layout11(&depth_msaa).unwrap();
+    assert_eq!(layout.planes.len(), 2);
+    assert_eq!(layout.slices.len(), 8);
+    assert_eq!(layout.total_bytes, 320);
+    assert_eq!(layout.planes[0].element_bytes, 4);
+    assert_eq!(layout.planes[1].element_bytes, 1);
+    let resource = md::ResourceDesc {
+        kind: md::ResourceKind::Texture2D(depth_msaa),
+        initial: None,
+    };
+    assert_eq!(d3d11::canonical_size(&resource).unwrap(), 320);
 }

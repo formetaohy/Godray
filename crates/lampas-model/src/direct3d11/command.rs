@@ -58,6 +58,26 @@ impl VertexBufferSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamOutputTarget {
+    pub buffer: ObjectId,
+    pub offset: u32,
+}
+
+impl StreamOutputTarget {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.buffer.raw());
+        writer.u32(self.offset);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     SetInputLayout(Option<ObjectId>),
@@ -80,6 +100,13 @@ pub enum Command {
         start_slot: u32,
         buffers: Vec<Option<ObjectId>>,
     },
+    SetConstantBufferRanges {
+        stage: ShaderStage,
+        start_slot: u32,
+        buffers: Vec<Option<ObjectId>>,
+        first_constants: Vec<u32>,
+        num_constants: Vec<u32>,
+    },
     SetShaderResources {
         stage: ShaderStage,
         start_slot: u32,
@@ -100,10 +127,10 @@ pub enum Command {
         depth_stencil: Option<ObjectId>,
     },
     SetRenderTargetsAndUnorderedAccessViews {
-        render_targets: Vec<Option<ObjectId>>,
+        render_targets: Option<Vec<Option<ObjectId>>>,
         depth_stencil: Option<ObjectId>,
         uav_start_slot: u32,
-        uavs: Vec<Option<ObjectId>>,
+        uavs: Option<Vec<Option<ObjectId>>>,
         initial_counts: Vec<u32>,
     },
     SetBlendState {
@@ -158,10 +185,37 @@ pub enum Command {
         base_vertex: i32,
         start_instance: u32,
     },
+    DrawAuto,
+    DrawInstancedIndirect {
+        buffer: ObjectId,
+        offset: u32,
+    },
+    DrawIndexedInstancedIndirect {
+        buffer: ObjectId,
+        offset: u32,
+    },
     Dispatch {
         x: u32,
         y: u32,
         z: u32,
+    },
+    DispatchIndirect {
+        buffer: ObjectId,
+        offset: u32,
+    },
+    SetStreamOutputTargets {
+        targets: Vec<Option<StreamOutputTarget>>,
+    },
+    BeginQuery(ObjectId),
+    EndQuery(ObjectId),
+    SetPredication {
+        predicate: Option<ObjectId>,
+        value: bool,
+    },
+    CopyStructureCount {
+        destination: ObjectId,
+        destination_offset: u32,
+        source: ObjectId,
     },
     CopyResource {
         destination: ObjectId,
@@ -177,11 +231,29 @@ pub enum Command {
         source_subresource: u32,
         source_box: Option<Box3D>,
     },
+    CopySubresourceRegion1 {
+        destination: ObjectId,
+        destination_subresource: u32,
+        destination_x: u32,
+        destination_y: u32,
+        destination_z: u32,
+        source: ObjectId,
+        source_subresource: u32,
+        source_box: Option<Box3D>,
+        copy_flags: u32,
+    },
     UpdateSubresource {
         destination: ObjectId,
         destination_subresource: u32,
         destination_box: Option<Box3D>,
         data: Vec<u8>,
+    },
+    UpdateSubresource1 {
+        destination: ObjectId,
+        destination_subresource: u32,
+        destination_box: Option<Box3D>,
+        data: Vec<u8>,
+        copy_flags: u32,
     },
     MapWrite {
         resource: ObjectId,
@@ -197,6 +269,24 @@ pub enum Command {
         format: u32,
     },
     GenerateMips(ObjectId),
+    ClearView {
+        view: ObjectId,
+        color: [f32; 4],
+        rects: Vec<Rect>,
+    },
+    DiscardResource(ObjectId),
+    DiscardView {
+        view: ObjectId,
+        rects: Vec<Rect>,
+    },
+    SetResourceMinLOD {
+        resource: ObjectId,
+        min_lod: f32,
+    },
+    ExecuteCommandList {
+        list: ObjectId,
+        restore_state: bool,
+    },
     ClearState,
     Flush,
 }
@@ -258,6 +348,18 @@ fn get_u32_vec(reader: &mut Reader<'_>) -> Result<Vec<u32>> {
     crate::codec::get_vec(reader, |reader| Ok(reader.u32()?))
 }
 
+fn put_rects(writer: &mut Writer, rects: &[Rect]) -> Result<()> {
+    writer.count(rects.len())?;
+    for rect in rects {
+        rect.encode(writer);
+    }
+    Ok(())
+}
+
+fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
+    crate::codec::get_vec(reader, Rect::decode)
+}
+
 impl Command {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -308,12 +410,26 @@ impl Command {
                 writer.u32(*start_slot);
                 put_object_vec(writer, buffers);
             }
+            Self::SetConstantBufferRanges {
+                stage,
+                start_slot,
+                buffers,
+                first_constants,
+                num_constants,
+            } => {
+                writer.u8(6);
+                writer.u8(stage.code());
+                writer.u32(*start_slot);
+                put_object_vec(writer, buffers);
+                put_u32_vec(writer, first_constants);
+                put_u32_vec(writer, num_constants);
+            }
             Self::SetShaderResources {
                 stage,
                 start_slot,
                 views,
             } => {
-                writer.u8(6);
+                writer.u8(7);
                 writer.u8(stage.code());
                 writer.u32(*start_slot);
                 put_object_vec(writer, views);
@@ -323,7 +439,7 @@ impl Command {
                 start_slot,
                 samplers,
             } => {
-                writer.u8(7);
+                writer.u8(8);
                 writer.u8(stage.code());
                 writer.u32(*start_slot);
                 put_object_vec(writer, samplers);
@@ -333,7 +449,7 @@ impl Command {
                 views,
                 initial_counts,
             } => {
-                writer.u8(8);
+                writer.u8(9);
                 writer.u32(*start_slot);
                 put_object_vec(writer, views);
                 put_u32_vec(writer, initial_counts);
@@ -342,7 +458,7 @@ impl Command {
                 render_targets,
                 depth_stencil,
             } => {
-                writer.u8(9);
+                writer.u8(10);
                 put_object_vec(writer, render_targets);
                 put_option_object(writer, *depth_stencil);
             }
@@ -353,48 +469,63 @@ impl Command {
                 uavs,
                 initial_counts,
             } => {
-                writer.u8(10);
-                put_object_vec(writer, render_targets);
-                put_option_object(writer, *depth_stencil);
+                writer.u8(11);
+                match render_targets {
+                    Some(render_targets) => {
+                        writer.bool(true);
+                        put_object_vec(writer, render_targets);
+                        put_option_object(writer, *depth_stencil);
+                    }
+                    None => {
+                        writer.bool(false);
+                        put_option_object(writer, *depth_stencil);
+                    }
+                }
                 writer.u32(*uav_start_slot);
-                put_object_vec(writer, uavs);
-                put_u32_vec(writer, initial_counts);
+                match uavs {
+                    Some(uavs) => {
+                        writer.bool(true);
+                        put_object_vec(writer, uavs);
+                        put_u32_vec(writer, initial_counts);
+                    }
+                    None => {
+                        writer.bool(false);
+                        put_u32_vec(writer, initial_counts);
+                    }
+                }
             }
             Self::SetBlendState {
                 state,
                 factor,
                 sample_mask,
             } => {
-                writer.u8(11);
+                writer.u8(12);
                 put_option_object(writer, *state);
                 put_f32_array(writer, *factor);
                 writer.u32(*sample_mask);
             }
             Self::SetDepthStencilState { state, stencil_ref } => {
-                writer.u8(12);
+                writer.u8(13);
                 put_option_object(writer, *state);
                 writer.u32(*stencil_ref);
             }
             Self::SetRasterizerState(state) => {
-                writer.u8(13);
+                writer.u8(14);
                 put_option_object(writer, *state);
             }
             Self::SetViewports(viewports) => {
-                writer.u8(14);
+                writer.u8(15);
                 crate::codec::put_vec(writer, viewports, |writer, viewport| {
                     viewport.encode(writer);
                     Ok(())
                 })?;
             }
             Self::SetScissorRects(rects) => {
-                writer.u8(15);
-                crate::codec::put_vec(writer, rects, |writer, rect| {
-                    rect.encode(writer);
-                    Ok(())
-                })?;
+                writer.u8(16);
+                put_rects(writer, rects)?;
             }
             Self::ClearRenderTargetView { view, color } => {
-                writer.u8(16);
+                writer.u8(17);
                 writer.u32(view.raw());
                 put_f32_array(writer, *color);
             }
@@ -404,19 +535,19 @@ impl Command {
                 depth,
                 stencil,
             } => {
-                writer.u8(17);
+                writer.u8(18);
                 writer.u32(view.raw());
                 writer.u32(*flags);
                 writer.f32(*depth);
                 writer.u8(*stencil);
             }
             Self::ClearUnorderedAccessViewUint { view, values } => {
-                writer.u8(18);
+                writer.u8(19);
                 writer.u32(view.raw());
                 put_u32_array(writer, *values);
             }
             Self::ClearUnorderedAccessViewFloat { view, values } => {
-                writer.u8(19);
+                writer.u8(20);
                 writer.u32(view.raw());
                 put_f32_array(writer, *values);
             }
@@ -424,7 +555,7 @@ impl Command {
                 vertex_count,
                 start_vertex,
             } => {
-                writer.u8(20);
+                writer.u8(21);
                 writer.u32(*vertex_count);
                 writer.u32(*start_vertex);
             }
@@ -433,7 +564,7 @@ impl Command {
                 start_index,
                 base_vertex,
             } => {
-                writer.u8(21);
+                writer.u8(22);
                 writer.u32(*index_count);
                 writer.u32(*start_index);
                 writer.i32(*base_vertex);
@@ -444,7 +575,7 @@ impl Command {
                 start_vertex,
                 start_instance,
             } => {
-                writer.u8(22);
+                writer.u8(23);
                 writer.u32(*vertex_count_per_instance);
                 writer.u32(*instance_count);
                 writer.u32(*start_vertex);
@@ -457,24 +588,76 @@ impl Command {
                 base_vertex,
                 start_instance,
             } => {
-                writer.u8(23);
+                writer.u8(24);
                 writer.u32(*index_count_per_instance);
                 writer.u32(*instance_count);
                 writer.u32(*start_index);
                 writer.i32(*base_vertex);
                 writer.u32(*start_instance);
             }
+            Self::DrawAuto => writer.u8(25),
+            Self::DrawInstancedIndirect { buffer, offset } => {
+                writer.u8(26);
+                writer.u32(buffer.raw());
+                writer.u32(*offset);
+            }
+            Self::DrawIndexedInstancedIndirect { buffer, offset } => {
+                writer.u8(27);
+                writer.u32(buffer.raw());
+                writer.u32(*offset);
+            }
             Self::Dispatch { x, y, z } => {
-                writer.u8(24);
+                writer.u8(28);
                 writer.u32(*x);
                 writer.u32(*y);
                 writer.u32(*z);
+            }
+            Self::DispatchIndirect { buffer, offset } => {
+                writer.u8(29);
+                writer.u32(buffer.raw());
+                writer.u32(*offset);
+            }
+            Self::SetStreamOutputTargets { targets } => {
+                writer.u8(30);
+                crate::codec::put_vec(writer, targets, |writer, target| {
+                    match target {
+                        Some(target) => {
+                            writer.bool(true);
+                            target.encode(writer);
+                        }
+                        None => writer.bool(false),
+                    }
+                    Ok(())
+                })?;
+            }
+            Self::BeginQuery(query) => {
+                writer.u8(31);
+                writer.u32(query.raw());
+            }
+            Self::EndQuery(query) => {
+                writer.u8(32);
+                writer.u32(query.raw());
+            }
+            Self::SetPredication { predicate, value } => {
+                writer.u8(33);
+                put_option_object(writer, *predicate);
+                writer.bool(*value);
+            }
+            Self::CopyStructureCount {
+                destination,
+                destination_offset,
+                source,
+            } => {
+                writer.u8(34);
+                writer.u32(destination.raw());
+                writer.u32(*destination_offset);
+                writer.u32(source.raw());
             }
             Self::CopyResource {
                 destination,
                 source,
             } => {
-                writer.u8(25);
+                writer.u8(35);
                 writer.u32(destination.raw());
                 writer.u32(source.raw());
             }
@@ -488,7 +671,7 @@ impl Command {
                 source_subresource,
                 source_box,
             } => {
-                writer.u8(26);
+                writer.u8(36);
                 writer.u32(destination.raw());
                 writer.u32(*destination_subresource);
                 writer.u32(*destination_x);
@@ -498,16 +681,53 @@ impl Command {
                 writer.u32(*source_subresource);
                 put_box(writer, *source_box);
             }
+            Self::CopySubresourceRegion1 {
+                destination,
+                destination_subresource,
+                destination_x,
+                destination_y,
+                destination_z,
+                source,
+                source_subresource,
+                source_box,
+                copy_flags,
+            } => {
+                writer.u8(37);
+                writer.u32(destination.raw());
+                writer.u32(*destination_subresource);
+                writer.u32(*destination_x);
+                writer.u32(*destination_y);
+                writer.u32(*destination_z);
+                writer.u32(source.raw());
+                writer.u32(*source_subresource);
+                put_box(writer, *source_box);
+                writer.u32(*copy_flags);
+            }
             Self::UpdateSubresource {
                 destination,
                 destination_subresource,
                 destination_box,
                 data,
             } => {
-                writer.u8(27);
+                writer.u8(38);
                 writer.u32(destination.raw());
                 writer.u32(*destination_subresource);
                 put_box(writer, *destination_box);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::UpdateSubresource1 {
+                destination,
+                destination_subresource,
+                destination_box,
+                data,
+                copy_flags,
+            } => {
+                writer.u8(39);
+                writer.u32(destination.raw());
+                writer.u32(*destination_subresource);
+                put_box(writer, *destination_box);
+                writer.u32(*copy_flags);
                 writer.count(data.len())?;
                 writer.bytes(data);
             }
@@ -517,7 +737,7 @@ impl Command {
                 map_type,
                 data,
             } => {
-                writer.u8(28);
+                writer.u8(40);
                 writer.u32(resource.raw());
                 writer.u32(*subresource);
                 writer.u32(*map_type);
@@ -531,7 +751,7 @@ impl Command {
                 source_subresource,
                 format,
             } => {
-                writer.u8(29);
+                writer.u8(41);
                 writer.u32(destination.raw());
                 writer.u32(*destination_subresource);
                 writer.u32(source.raw());
@@ -539,11 +759,39 @@ impl Command {
                 writer.u32(*format);
             }
             Self::GenerateMips(view) => {
-                writer.u8(30);
+                writer.u8(42);
                 writer.u32(view.raw());
             }
-            Self::ClearState => writer.u8(31),
-            Self::Flush => writer.u8(32),
+            Self::ClearView { view, color, rects } => {
+                writer.u8(43);
+                writer.u32(view.raw());
+                put_f32_array(writer, *color);
+                put_rects(writer, rects)?;
+            }
+            Self::DiscardResource(resource) => {
+                writer.u8(44);
+                writer.u32(resource.raw());
+            }
+            Self::DiscardView { view, rects } => {
+                writer.u8(45);
+                writer.u32(view.raw());
+                put_rects(writer, rects)?;
+            }
+            Self::SetResourceMinLOD { resource, min_lod } => {
+                writer.u8(46);
+                writer.u32(resource.raw());
+                writer.f32(*min_lod);
+            }
+            Self::ExecuteCommandList {
+                list,
+                restore_state,
+            } => {
+                writer.u8(47);
+                writer.u32(list.raw());
+                writer.bool(*restore_state);
+            }
+            Self::ClearState => writer.u8(48),
+            Self::Flush => writer.u8(49),
         }
         Ok(())
     }
@@ -578,100 +826,152 @@ impl Command {
                 start_slot: reader.u32()?,
                 buffers: get_object_vec(reader)?,
             }),
-            6 => Ok(Self::SetShaderResources {
+            6 => Ok(Self::SetConstantBufferRanges {
+                stage: get_stage(reader)?,
+                start_slot: reader.u32()?,
+                buffers: get_object_vec(reader)?,
+                first_constants: get_u32_vec(reader)?,
+                num_constants: get_u32_vec(reader)?,
+            }),
+            7 => Ok(Self::SetShaderResources {
                 stage: get_stage(reader)?,
                 start_slot: reader.u32()?,
                 views: get_object_vec(reader)?,
             }),
-            7 => Ok(Self::SetSamplers {
+            8 => Ok(Self::SetSamplers {
                 stage: get_stage(reader)?,
                 start_slot: reader.u32()?,
                 samplers: get_object_vec(reader)?,
             }),
-            8 => Ok(Self::SetUnorderedAccessViews {
+            9 => Ok(Self::SetUnorderedAccessViews {
                 start_slot: reader.u32()?,
                 views: get_object_vec(reader)?,
                 initial_counts: get_u32_vec(reader)?,
             }),
-            9 => Ok(Self::SetRenderTargets {
+            10 => Ok(Self::SetRenderTargets {
                 render_targets: get_object_vec(reader)?,
                 depth_stencil: get_option_object(reader)?,
             }),
-            10 => Ok(Self::SetRenderTargetsAndUnorderedAccessViews {
-                render_targets: get_object_vec(reader)?,
-                depth_stencil: get_option_object(reader)?,
-                uav_start_slot: reader.u32()?,
-                uavs: get_object_vec(reader)?,
-                initial_counts: get_u32_vec(reader)?,
-            }),
-            11 => Ok(Self::SetBlendState {
+            11 => {
+                let render_targets = if reader.bool()? {
+                    Some(get_object_vec(reader)?)
+                } else {
+                    None
+                };
+                let depth_stencil = get_option_object(reader)?;
+                let uav_start_slot = reader.u32()?;
+                let uavs = if reader.bool()? {
+                    Some(get_object_vec(reader)?)
+                } else {
+                    None
+                };
+                let initial_counts = get_u32_vec(reader)?;
+                Ok(Self::SetRenderTargetsAndUnorderedAccessViews {
+                    render_targets,
+                    depth_stencil,
+                    uav_start_slot,
+                    uavs,
+                    initial_counts,
+                })
+            }
+            12 => Ok(Self::SetBlendState {
                 state: get_option_object(reader)?,
                 factor: get_f32_array(reader)?,
                 sample_mask: reader.u32()?,
             }),
-            12 => Ok(Self::SetDepthStencilState {
+            13 => Ok(Self::SetDepthStencilState {
                 state: get_option_object(reader)?,
                 stencil_ref: reader.u32()?,
             }),
-            13 => Ok(Self::SetRasterizerState(get_option_object(reader)?)),
-            14 => Ok(Self::SetViewports(crate::codec::get_vec(
+            14 => Ok(Self::SetRasterizerState(get_option_object(reader)?)),
+            15 => Ok(Self::SetViewports(crate::codec::get_vec(
                 reader,
                 Viewport::decode,
             )?)),
-            15 => Ok(Self::SetScissorRects(crate::codec::get_vec(
-                reader,
-                Rect::decode,
-            )?)),
-            16 => Ok(Self::ClearRenderTargetView {
+            16 => Ok(Self::SetScissorRects(get_rects(reader)?)),
+            17 => Ok(Self::ClearRenderTargetView {
                 view: ObjectId::from_raw(reader.u32()?),
                 color: get_f32_array(reader)?,
             }),
-            17 => Ok(Self::ClearDepthStencilView {
+            18 => Ok(Self::ClearDepthStencilView {
                 view: ObjectId::from_raw(reader.u32()?),
                 flags: reader.u32()?,
                 depth: reader.f32()?,
                 stencil: reader.u8()?,
             }),
-            18 => Ok(Self::ClearUnorderedAccessViewUint {
+            19 => Ok(Self::ClearUnorderedAccessViewUint {
                 view: ObjectId::from_raw(reader.u32()?),
                 values: get_u32_array(reader)?,
             }),
-            19 => Ok(Self::ClearUnorderedAccessViewFloat {
+            20 => Ok(Self::ClearUnorderedAccessViewFloat {
                 view: ObjectId::from_raw(reader.u32()?),
                 values: get_f32_array(reader)?,
             }),
-            20 => Ok(Self::Draw {
+            21 => Ok(Self::Draw {
                 vertex_count: reader.u32()?,
                 start_vertex: reader.u32()?,
             }),
-            21 => Ok(Self::DrawIndexed {
+            22 => Ok(Self::DrawIndexed {
                 index_count: reader.u32()?,
                 start_index: reader.u32()?,
                 base_vertex: reader.i32()?,
             }),
-            22 => Ok(Self::DrawInstanced {
+            23 => Ok(Self::DrawInstanced {
                 vertex_count_per_instance: reader.u32()?,
                 instance_count: reader.u32()?,
                 start_vertex: reader.u32()?,
                 start_instance: reader.u32()?,
             }),
-            23 => Ok(Self::DrawIndexedInstanced {
+            24 => Ok(Self::DrawIndexedInstanced {
                 index_count_per_instance: reader.u32()?,
                 instance_count: reader.u32()?,
                 start_index: reader.u32()?,
                 base_vertex: reader.i32()?,
                 start_instance: reader.u32()?,
             }),
-            24 => Ok(Self::Dispatch {
+            25 => Ok(Self::DrawAuto),
+            26 => Ok(Self::DrawInstancedIndirect {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u32()?,
+            }),
+            27 => Ok(Self::DrawIndexedInstancedIndirect {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u32()?,
+            }),
+            28 => Ok(Self::Dispatch {
                 x: reader.u32()?,
                 y: reader.u32()?,
                 z: reader.u32()?,
             }),
-            25 => Ok(Self::CopyResource {
+            29 => Ok(Self::DispatchIndirect {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u32()?,
+            }),
+            30 => Ok(Self::SetStreamOutputTargets {
+                targets: crate::codec::get_vec(reader, |reader| {
+                    Ok(if reader.bool()? {
+                        Some(StreamOutputTarget::decode(reader)?)
+                    } else {
+                        None
+                    })
+                })?,
+            }),
+            31 => Ok(Self::BeginQuery(ObjectId::from_raw(reader.u32()?))),
+            32 => Ok(Self::EndQuery(ObjectId::from_raw(reader.u32()?))),
+            33 => Ok(Self::SetPredication {
+                predicate: get_option_object(reader)?,
+                value: reader.bool()?,
+            }),
+            34 => Ok(Self::CopyStructureCount {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_offset: reader.u32()?,
+                source: ObjectId::from_raw(reader.u32()?),
+            }),
+            35 => Ok(Self::CopyResource {
                 destination: ObjectId::from_raw(reader.u32()?),
                 source: ObjectId::from_raw(reader.u32()?),
             }),
-            26 => Ok(Self::CopySubresourceRegion {
+            36 => Ok(Self::CopySubresourceRegion {
                 destination: ObjectId::from_raw(reader.u32()?),
                 destination_subresource: reader.u32()?,
                 destination_x: reader.u32()?,
@@ -681,28 +981,64 @@ impl Command {
                 source_subresource: reader.u32()?,
                 source_box: get_box(reader)?,
             }),
-            27 => Ok(Self::UpdateSubresource {
+            37 => Ok(Self::CopySubresourceRegion1 {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_subresource: reader.u32()?,
+                destination_x: reader.u32()?,
+                destination_y: reader.u32()?,
+                destination_z: reader.u32()?,
+                source: ObjectId::from_raw(reader.u32()?),
+                source_subresource: reader.u32()?,
+                source_box: get_box(reader)?,
+                copy_flags: reader.u32()?,
+            }),
+            38 => Ok(Self::UpdateSubresource {
                 destination: ObjectId::from_raw(reader.u32()?),
                 destination_subresource: reader.u32()?,
                 destination_box: get_box(reader)?,
                 data: reader.bytes()?,
             }),
-            28 => Ok(Self::MapWrite {
+            39 => Ok(Self::UpdateSubresource1 {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_subresource: reader.u32()?,
+                destination_box: get_box(reader)?,
+                copy_flags: reader.u32()?,
+                data: reader.bytes()?,
+            }),
+            40 => Ok(Self::MapWrite {
                 resource: ObjectId::from_raw(reader.u32()?),
                 subresource: reader.u32()?,
                 map_type: reader.u32()?,
                 data: reader.bytes()?,
             }),
-            29 => Ok(Self::ResolveSubresource {
+            41 => Ok(Self::ResolveSubresource {
                 destination: ObjectId::from_raw(reader.u32()?),
                 destination_subresource: reader.u32()?,
                 source: ObjectId::from_raw(reader.u32()?),
                 source_subresource: reader.u32()?,
                 format: reader.u32()?,
             }),
-            30 => Ok(Self::GenerateMips(ObjectId::from_raw(reader.u32()?))),
-            31 => Ok(Self::ClearState),
-            32 => Ok(Self::Flush),
+            42 => Ok(Self::GenerateMips(ObjectId::from_raw(reader.u32()?))),
+            43 => Ok(Self::ClearView {
+                view: ObjectId::from_raw(reader.u32()?),
+                color: get_f32_array(reader)?,
+                rects: get_rects(reader)?,
+            }),
+            44 => Ok(Self::DiscardResource(ObjectId::from_raw(reader.u32()?))),
+            45 => Ok(Self::DiscardView {
+                view: ObjectId::from_raw(reader.u32()?),
+                rects: get_rects(reader)?,
+            }),
+            46 => Ok(Self::SetResourceMinLOD {
+                resource: ObjectId::from_raw(reader.u32()?),
+                min_lod: reader.f32()?,
+            }),
+            47 => Ok(Self::ExecuteCommandList {
+                list: ObjectId::from_raw(reader.u32()?),
+                restore_state: reader.bool()?,
+            }),
+            48 => Ok(Self::ClearState),
+            49 => Ok(Self::Flush),
             value => Err(Error::UnknownTag {
                 kind: "direct3d11 command",
                 value: u32::from(value),

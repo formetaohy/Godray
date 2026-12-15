@@ -123,7 +123,7 @@ fn kind_code(kind: NumericKind) -> u32 {
     }
 }
 
-fn channel_descs(format: PixelFormat) -> Result<[u32; 4], String> {
+pub(crate) fn channel_descs(format: PixelFormat) -> Result<[u32; 4], String> {
     let channels = format.aspect_channels(ImageAspect::Color).ok_or_else(|| {
         format!("Direct3D 12 multisampled format {format} has no color channel layout")
     })?;

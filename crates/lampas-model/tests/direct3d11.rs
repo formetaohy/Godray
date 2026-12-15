@@ -63,10 +63,10 @@ fn sample_commands() -> Vec<md::Command> {
             depth_stencil: Some(id(11)),
         },
         md::Command::SetRenderTargetsAndUnorderedAccessViews {
-            render_targets: vec![Some(id(10))],
+            render_targets: Some(vec![Some(id(10))]),
             depth_stencil: None,
             uav_start_slot: 2,
-            uavs: vec![Some(id(9))],
+            uavs: Some(vec![Some(id(9))]),
             initial_counts: vec![5],
         },
         md::Command::SetBlendState {
@@ -174,6 +174,124 @@ fn sample_commands() -> Vec<md::Command> {
             source_subresource: 0,
             format: 28,
         },
+        md::Command::SetConstantBufferRanges {
+            stage: md::ShaderStage::Geometry,
+            start_slot: 1,
+            buffers: vec![Some(id(4))],
+            first_constants: vec![2],
+            num_constants: vec![4],
+        },
+        md::Command::DrawAuto,
+        md::Command::DrawInstancedIndirect {
+            buffer: id(2),
+            offset: 8,
+        },
+        md::Command::DrawIndexedInstancedIndirect {
+            buffer: id(2),
+            offset: 12,
+        },
+        md::Command::DispatchIndirect {
+            buffer: id(2),
+            offset: 16,
+        },
+        md::Command::SetStreamOutputTargets {
+            targets: vec![
+                Some(md::StreamOutputTarget {
+                    buffer: id(2),
+                    offset: 32,
+                }),
+                None,
+            ],
+        },
+        md::Command::BeginQuery(id(30)),
+        md::Command::EndQuery(id(30)),
+        md::Command::SetPredication {
+            predicate: Some(id(31)),
+            value: true,
+        },
+        md::Command::SetPredication {
+            predicate: None,
+            value: false,
+        },
+        md::Command::CopyStructureCount {
+            destination: id(2),
+            destination_offset: 4,
+            source: id(9),
+        },
+        md::Command::CopySubresourceRegion1 {
+            destination: id(2),
+            destination_subresource: 0,
+            destination_x: 1,
+            destination_y: 2,
+            destination_z: 3,
+            source: id(3),
+            source_subresource: 1,
+            source_box: Some(Box3D {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: 4,
+                bottom: 4,
+                back: 2,
+            }),
+            copy_flags: 1,
+        },
+        md::Command::UpdateSubresource1 {
+            destination: id(2),
+            destination_subresource: 0,
+            destination_box: Some(Box3D {
+                left: 0,
+                top: 0,
+                front: 1,
+                right: 2,
+                bottom: 2,
+                back: 2,
+            }),
+            data: vec![9, 8],
+            copy_flags: 2,
+        },
+        md::Command::ClearView {
+            view: id(10),
+            color: [0.5, 0.25, 0.125, 1.0],
+            rects: vec![Rect {
+                left: 1,
+                top: 2,
+                right: 3,
+                bottom: 4,
+            }],
+        },
+        md::Command::DiscardResource(id(2)),
+        md::Command::DiscardView {
+            view: id(10),
+            rects: vec![Rect {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 2,
+            }],
+        },
+        md::Command::SetResourceMinLOD {
+            resource: id(2),
+            min_lod: 1.5,
+        },
+        md::Command::ExecuteCommandList {
+            list: id(40),
+            restore_state: true,
+        },
+        md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            render_targets: None,
+            depth_stencil: None,
+            uav_start_slot: 1,
+            uavs: Some(vec![Some(id(9))]),
+            initial_counts: vec![u32::MAX],
+        },
+        md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            render_targets: Some(vec![Some(id(10))]),
+            depth_stencil: Some(id(11)),
+            uav_start_slot: 0,
+            uavs: None,
+            initial_counts: Vec::new(),
+        },
         md::Command::GenerateMips(id(7)),
         md::Command::ClearState,
         md::Command::Flush,
@@ -233,6 +351,8 @@ fn direct3d11_records_round_trip_every_variant() {
             scissor_enable: false,
             multisample_enable: false,
             antialiased_line_enable: false,
+            forced_sample_count: 4,
+            conservative_raster: 1,
         }),
         md::StateObject::DepthStencil(md::DepthStencilDesc {
             depth_enable: true,
@@ -254,7 +374,7 @@ fn direct3d11_records_round_trip_every_variant() {
                 stencil_func: 8,
             },
         }),
-        md::StateObject::Blend(md::BlendDesc {
+        md::StateObject::Blend(Box::new(md::BlendDesc {
             alpha_to_coverage_enable: false,
             independent_blend_enable: false,
             render_targets: [md::RenderTargetBlendDesc {
@@ -266,8 +386,10 @@ fn direct3d11_records_round_trip_every_variant() {
                 dest_blend_alpha: 1,
                 blend_op_alpha: 1,
                 render_target_write_mask: 15,
+                logic_op_enable: true,
+                logic_op: 3,
             }; 8],
-        }),
+        })),
         md::StateObject::Sampler(md::SamplerDesc {
             filter: 21,
             address_u: 1,
@@ -301,11 +423,125 @@ fn direct3d11_records_round_trip_every_variant() {
         id: id(2),
         resource: texture,
     });
+    round_trip(md::Record::Resource {
+        id: id(30),
+        resource: md::ResourceDesc {
+            kind: md::ResourceKind::Texture1D(md::Texture1DDesc {
+                width: 32,
+                mip_levels: 2,
+                array_size: 3,
+                format: 28,
+                usage: 0,
+                bind_flags: 8,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            }),
+            initial: Some(vec![7, 8]),
+        },
+    });
+    round_trip(md::Record::Resource {
+        id: id(31),
+        resource: md::ResourceDesc {
+            kind: md::ResourceKind::Texture3D(md::Texture3DDesc {
+                width: 4,
+                height: 4,
+                depth: 2,
+                mip_levels: 2,
+                format: 28,
+                usage: 0,
+                bind_flags: 8,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            }),
+            initial: None,
+        },
+    });
+    round_trip(md::Record::Resource {
+        id: id(32),
+        resource: md::ResourceDesc {
+            kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                width: 16,
+                height: 16,
+                mip_levels: 1,
+                array_size: 2,
+                format: 28,
+                sample_count: 4,
+                sample_quality: 0,
+                usage: 0,
+                bind_flags: 32,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            }),
+            initial: None,
+        },
+    });
     round_trip(md::Record::Shader {
         id: id(3),
         shader: md::Shader {
             stage: md::ShaderStage::Pixel,
             bytecode: vec![4, 5, 6],
+            stream_output: None,
+        },
+    });
+    round_trip(md::Record::Shader {
+        id: id(4),
+        shader: md::Shader {
+            stage: md::ShaderStage::Geometry,
+            bytecode: vec![7, 8, 9],
+            stream_output: Some(md::StreamOutputDeclaration {
+                elements: vec![md::StreamOutputElement {
+                    stream: 0,
+                    semantic_name: "COLOR".to_owned(),
+                    semantic_index: 0,
+                    start_component: 0,
+                    component_count: 4,
+                    output_slot: 0,
+                }],
+                strides: vec![16],
+                rasterized_stream: 0xffff_ffff,
+            }),
+        },
+    });
+    round_trip(md::Record::Shader {
+        id: id(5),
+        shader: md::Shader {
+            stage: md::ShaderStage::Hull,
+            bytecode: vec![1, 2],
+            stream_output: None,
+        },
+    });
+    round_trip(md::Record::Shader {
+        id: id(6),
+        shader: md::Shader {
+            stage: md::ShaderStage::Domain,
+            bytecode: vec![3, 4],
+            stream_output: None,
+        },
+    });
+    round_trip(md::Record::Query {
+        id: id(30),
+        desc: md::QueryDesc {
+            query: 4,
+            misc_flags: 1,
+            context_type: 2,
+        },
+        predicate: false,
+    });
+    round_trip(md::Record::Query {
+        id: id(31),
+        desc: md::QueryDesc {
+            query: 5,
+            misc_flags: 0,
+            context_type: 0,
+        },
+        predicate: true,
+    });
+    round_trip(md::Record::CommandList {
+        id: id(40),
+        list: md::CommandList {
+            origin: 9,
+            restore_state: true,
+            commands: vec![md::Command::ClearState, md::Command::Flush],
         },
     });
     round_trip(md::Record::InputLayout {

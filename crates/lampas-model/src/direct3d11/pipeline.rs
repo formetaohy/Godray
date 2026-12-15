@@ -7,6 +7,9 @@ pub enum ShaderStage {
     Vertex,
     Pixel,
     Compute,
+    Geometry,
+    Hull,
+    Domain,
 }
 
 impl ShaderStage {
@@ -15,6 +18,9 @@ impl ShaderStage {
             Self::Vertex => 0,
             Self::Pixel => 1,
             Self::Compute => 2,
+            Self::Geometry => 3,
+            Self::Hull => 4,
+            Self::Domain => 5,
         }
     }
 
@@ -23,6 +29,9 @@ impl ShaderStage {
             0 => Some(Self::Vertex),
             1 => Some(Self::Pixel),
             2 => Some(Self::Compute),
+            3 => Some(Self::Geometry),
+            4 => Some(Self::Hull),
+            5 => Some(Self::Domain),
             _ => None,
         }
     }
@@ -32,7 +41,75 @@ impl ShaderStage {
             Self::Vertex => "vs",
             Self::Pixel => "ps",
             Self::Compute => "cs",
+            Self::Geometry => "gs",
+            Self::Hull => "hs",
+            Self::Domain => "ds",
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutputElement {
+    pub stream: u32,
+    pub semantic_name: String,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+    pub output_slot: u8,
+}
+
+impl StreamOutputElement {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.stream);
+        writer.string(&self.semantic_name)?;
+        writer.u32(self.semantic_index);
+        writer.u8(self.start_component);
+        writer.u8(self.component_count);
+        writer.u8(self.output_slot);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            stream: reader.u32()?,
+            semantic_name: reader.string()?,
+            semantic_index: reader.u32()?,
+            start_component: reader.u8()?,
+            component_count: reader.u8()?,
+            output_slot: reader.u8()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutputDeclaration {
+    pub elements: Vec<StreamOutputElement>,
+    pub strides: Vec<u32>,
+    pub rasterized_stream: u32,
+}
+
+impl StreamOutputDeclaration {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        crate::codec::put_vec(writer, &self.elements, |writer, element| {
+            element.encode(writer)
+        })?;
+        writer.count(self.strides.len())?;
+        for stride in &self.strides {
+            writer.u32(*stride);
+        }
+        writer.u32(self.rasterized_stream);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let elements = crate::codec::get_vec(reader, StreamOutputElement::decode)?;
+        let strides = crate::codec::get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let rasterized_stream = reader.u32()?;
+        Ok(Self {
+            elements,
+            strides,
+            rasterized_stream,
+        })
     }
 }
 
@@ -40,6 +117,7 @@ impl ShaderStage {
 pub struct Shader {
     pub stage: ShaderStage,
     pub bytecode: Vec<u8>,
+    pub stream_output: Option<StreamOutputDeclaration>,
 }
 
 impl Shader {
@@ -47,6 +125,13 @@ impl Shader {
         writer.u8(self.stage.code());
         writer.count(self.bytecode.len())?;
         writer.bytes(&self.bytecode);
+        match &self.stream_output {
+            Some(declaration) => {
+                writer.bool(true);
+                declaration.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -56,9 +141,16 @@ impl Shader {
             kind: "direct3d11 shader stage",
             value: u32::from(code),
         })?;
+        let bytecode = reader.bytes()?;
+        let stream_output = if reader.bool()? {
+            Some(StreamOutputDeclaration::decode(reader)?)
+        } else {
+            None
+        };
         Ok(Self {
             stage,
-            bytecode: reader.bytes()?,
+            bytecode,
+            stream_output,
         })
     }
 }
@@ -137,6 +229,8 @@ pub struct RasterizerDesc {
     pub scissor_enable: bool,
     pub multisample_enable: bool,
     pub antialiased_line_enable: bool,
+    pub forced_sample_count: u32,
+    pub conservative_raster: u32,
 }
 
 impl RasterizerDesc {
@@ -151,6 +245,8 @@ impl RasterizerDesc {
         writer.bool(self.scissor_enable);
         writer.bool(self.multisample_enable);
         writer.bool(self.antialiased_line_enable);
+        writer.u32(self.forced_sample_count);
+        writer.u32(self.conservative_raster);
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -165,6 +261,8 @@ impl RasterizerDesc {
             scissor_enable: reader.bool()?,
             multisample_enable: reader.bool()?,
             antialiased_line_enable: reader.bool()?,
+            forced_sample_count: reader.u32()?,
+            conservative_raster: reader.u32()?,
         })
     }
 }
@@ -243,6 +341,8 @@ pub struct RenderTargetBlendDesc {
     pub dest_blend_alpha: u32,
     pub blend_op_alpha: u32,
     pub render_target_write_mask: u8,
+    pub logic_op_enable: bool,
+    pub logic_op: u32,
 }
 
 impl RenderTargetBlendDesc {
@@ -255,6 +355,8 @@ impl RenderTargetBlendDesc {
         writer.u32(self.dest_blend_alpha);
         writer.u32(self.blend_op_alpha);
         writer.u8(self.render_target_write_mask);
+        writer.bool(self.logic_op_enable);
+        writer.u32(self.logic_op);
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -267,6 +369,8 @@ impl RenderTargetBlendDesc {
             dest_blend_alpha: reader.u32()?,
             blend_op_alpha: reader.u32()?,
             render_target_write_mask: reader.u8()?,
+            logic_op_enable: reader.bool()?,
+            logic_op: reader.u32()?,
         })
     }
 }
@@ -299,6 +403,8 @@ impl BlendDesc {
             dest_blend_alpha: 0,
             blend_op_alpha: 0,
             render_target_write_mask: 0,
+            logic_op_enable: false,
+            logic_op: 0,
         }; 8];
         for target in &mut render_targets {
             *target = RenderTargetBlendDesc::decode(reader)?;
@@ -357,11 +463,11 @@ impl SamplerDesc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StateObject {
     Rasterizer(RasterizerDesc),
     DepthStencil(DepthStencilDesc),
-    Blend(BlendDesc),
+    Blend(Box<BlendDesc>),
     Sampler(SamplerDesc),
 }
 
@@ -400,7 +506,7 @@ impl StateObject {
         match reader.u8()? {
             0 => Ok(Self::Rasterizer(RasterizerDesc::decode(reader)?)),
             1 => Ok(Self::DepthStencil(DepthStencilDesc::decode(reader)?)),
-            2 => Ok(Self::Blend(BlendDesc::decode(reader)?)),
+            2 => Ok(Self::Blend(Box::new(BlendDesc::decode(reader)?))),
             3 => Ok(Self::Sampler(SamplerDesc::decode(reader)?)),
             value => Err(Error::UnknownTag {
                 kind: "direct3d11 state object",
