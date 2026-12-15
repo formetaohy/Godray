@@ -3,13 +3,15 @@ use std::mem::{align_of, size_of};
 
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BOX, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_SAMPLER_DESC2,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12Device14_Vtbl,
-    ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl, ID3D12RootSignature_Vtbl,
-    ID3D12ShaderCacheSession_Vtbl,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT, D3D12_BOX, D3D12_CLEAR_VALUE,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
+    D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    ID3D12Device14_Vtbl, ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl,
+    ID3D12Resource2_Vtbl, ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT};
 
 pub const IID_DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
@@ -28,6 +30,7 @@ pub const IID_GRAPHICS_COMMAND_LIST12: GUID =
 pub const IID_GRAPHICS_COMMAND_LIST13: GUID =
     GUID::from_u128(0x6d12206e_d404_44f7_9d86_5495f87c6f3f);
 pub const IID_SHADER_CACHE_SESSION1: GUID = GUID::from_u128(0x1c5789ff_9203_490f_b971_984acf1eb5fe);
+pub const IID_RESOURCE3: GUID = GUID::from_u128(0xb5e58a68_46f3_4ece_a278_2246c1eb4093);
 pub const IID_APPLICATION_IDENTITY: GUID = GUID::from_u128(0x82dc6c85_727b_4a8d_9169_db6ce3e975a0);
 pub const CLSID_APPLICATION_IDENTITY: GUID =
     GUID::from_u128(0x08d8e1e8_75a6_42a7_bf3a_d05fe529c47c);
@@ -55,6 +58,8 @@ pub const COMMAND_LIST13_BASE: usize = COMMAND_LIST12_BASE + 10;
 pub const COMMAND_LIST_SLOTS: usize = COMMAND_LIST13_BASE + 1;
 
 pub const SHADER_CACHE_SESSION1_SLOTS: usize = size_of::<ID3D12ShaderCacheSession_Vtbl>() / 8 + 4;
+pub const RESOURCE3_BASE: usize = size_of::<ID3D12Resource2_Vtbl>() / 8;
+pub const RESOURCE_SLOTS: usize = RESOURCE3_BASE + 3;
 pub const ROOT_SIGNATURE_SLOTS: usize = size_of::<ID3D12RootSignature_Vtbl>() / 8;
 pub const ROOT_SIGNATURE1_SLOTS: usize = ROOT_SIGNATURE_SLOTS + 2;
 pub const PIPELINE_STATE_SLOTS: usize = size_of::<ID3D12PipelineState_Vtbl>() / 8;
@@ -77,6 +82,8 @@ pub const DEVICE15_CREATE_QUERY_HEAP1: usize = 9;
 pub const DEVICE15_RESOLVE_QUERY_DATA: usize = 10;
 pub const DEVICE16_GET_TEXTURE_LAYOUT_COUNT: usize = 0;
 pub const DEVICE16_GET_TEXTURE_LAYOUTS: usize = 1;
+pub const DEVICE16_CREATE_COMMITTED_RESOURCE4: usize = 2;
+pub const DEVICE16_CREATE_PLACED_RESOURCE3: usize = 3;
 pub const DEVICE16_GET_RESOURCE_ALLOCATION_INFO4: usize = 4;
 pub const DEVICE16_GET_COPYABLE_FOOTPRINTS2: usize = 5;
 pub const DEVICE16_GET_ROW_MAJOR_TEXTURE_LAYOUT_INFO: usize = 6;
@@ -133,6 +140,76 @@ pub struct LinearAlgebraMatrixConversionInfo {
     pub dest_info: LinearAlgebraMatrixConversionDestInfo,
     pub src_info: LinearAlgebraMatrixConversionSrcInfo,
     pub data: LinearAlgebraMatrixConversionData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MipRegion {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDesc2 {
+    pub dimension: i32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: i32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: i32,
+    pub flags: i32,
+    pub sampler_feedback_mip_region: MipRegion,
+    pub layout_guid: GUID,
+}
+
+pub fn resource_desc2_from_windows(desc: &D3D12_RESOURCE_DESC) -> ResourceDesc2 {
+    ResourceDesc2 {
+        dimension: desc.Dimension.0,
+        alignment: desc.Alignment,
+        width: desc.Width,
+        height: desc.Height,
+        depth_or_array_size: desc.DepthOrArraySize,
+        mip_levels: desc.MipLevels,
+        format: desc.Format.0,
+        sample_count: desc.SampleDesc.Count,
+        sample_quality: desc.SampleDesc.Quality,
+        layout: desc.Layout.0,
+        flags: desc.Flags.0,
+        sampler_feedback_mip_region: MipRegion::default(),
+        layout_guid: GUID::default(),
+    }
+}
+
+pub fn resource_desc2_to_windows(desc: &ResourceDesc2) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION(desc.dimension),
+        Alignment: desc.alignment,
+        Width: desc.width,
+        Height: desc.height,
+        DepthOrArraySize: desc.depth_or_array_size,
+        MipLevels: desc.mip_levels,
+        Format: DXGI_FORMAT(desc.format),
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: desc.sample_count,
+            Quality: desc.sample_quality,
+        },
+        Layout: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT(desc.layout),
+        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(desc.flags),
+    }
+}
+
+pub fn guid_to_model(guid: GUID) -> [u8; 16] {
+    guid_bytes(guid)
+}
+
+pub fn guid_from_model(bytes: [u8; 16]) -> GUID {
+    guid_from_bytes(bytes)
 }
 
 #[repr(C)]
@@ -418,6 +495,141 @@ pub unsafe fn supports_interface(raw: *mut c_void, iid: &GUID) -> bool {
     };
     unsafe { release(object) };
     true
+}
+
+pub unsafe fn create_committed_resource4(
+    device: *mut c_void,
+    heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: *const ResourceDesc2,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    protected_session: *mut c_void,
+    castable_count: u32,
+    castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_FLAGS,
+        *const ResourceDesc2,
+        D3D12_BARRIER_LAYOUT,
+        *const D3D12_CLEAR_VALUE,
+        *mut c_void,
+        u32,
+        *const DXGI_FORMAT,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE16_BASE + DEVICE16_CREATE_COMMITTED_RESOURCE4,
+        ))
+    };
+    unsafe {
+        function(
+            device,
+            heap_properties,
+            heap_flags,
+            desc,
+            initial_layout,
+            clear,
+            protected_session,
+            castable_count,
+            castable_formats,
+            riid,
+            output,
+        )
+    }
+}
+
+pub unsafe fn create_placed_resource3(
+    device: *mut c_void,
+    heap: *mut c_void,
+    heap_offset: u64,
+    desc: *const ResourceDesc2,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    castable_count: u32,
+    castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const ResourceDesc2,
+        D3D12_BARRIER_LAYOUT,
+        *const D3D12_CLEAR_VALUE,
+        u32,
+        *const DXGI_FORMAT,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE16_BASE + DEVICE16_CREATE_PLACED_RESOURCE3,
+        ))
+    };
+    unsafe {
+        function(
+            device,
+            heap,
+            heap_offset,
+            desc,
+            initial_layout,
+            clear,
+            castable_count,
+            castable_formats,
+            riid,
+            output,
+        )
+    }
+}
+
+pub unsafe fn get_copyable_footprints2(
+    device: *mut c_void,
+    desc: *const ResourceDesc2,
+    first_subresource: u32,
+    num_subresources: u32,
+    base_offset: u64,
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    num_rows: *mut u32,
+    row_sizes: *mut u64,
+    total_bytes: *mut u64,
+) {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const ResourceDesc2,
+        u32,
+        u32,
+        u64,
+        *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    ) = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE16_BASE + DEVICE16_GET_COPYABLE_FOOTPRINTS2,
+        ))
+    };
+    unsafe {
+        function(
+            device,
+            desc,
+            first_subresource,
+            num_subresources,
+            base_offset,
+            layouts,
+            num_rows,
+            row_sizes,
+            total_bytes,
+        );
+    }
 }
 
 pub unsafe fn create_shader_cache_session1(

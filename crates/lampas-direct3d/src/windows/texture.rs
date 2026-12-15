@@ -1,7 +1,9 @@
 use lampas_model::direct3d::ResourceDesc;
 use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Device};
+use windows::core::Interface;
 
-use crate::windows::translate::resource::resource_to_windows;
+use crate::windows::agility;
+use crate::windows::translate::resource::{resource_to_windows, resource_to_windows2};
 
 #[derive(Clone, Debug)]
 pub struct TextureLayout {
@@ -46,22 +48,50 @@ pub fn texture_layouts(
     desc: &ResourceDesc,
 ) -> Result<(Vec<TextureLayout>, u64), String> {
     let count = desc.subresource_count();
-    let windows_desc = resource_to_windows(desc);
     let mut placed = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
     let mut row_sizes = vec![0u64; count as usize];
     let mut total = 0u64;
-    unsafe {
-        device.GetCopyableFootprints(
-            &windows_desc,
-            0,
-            count,
-            0,
-            Some(placed.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            Some(row_sizes.as_mut_ptr()),
-            Some(&mut total),
-        );
+    let guid_layout = match &desc.kind {
+        lampas_model::direct3d::ResourceKind::Texture(texture) => texture.guid_layout().is_some(),
+        lampas_model::direct3d::ResourceKind::Buffer { .. } => false,
+    };
+    if guid_layout {
+        let raw = Interface::as_raw(device);
+        if !unsafe { agility::supports_interface(raw, &agility::IID_DEVICE16) } {
+            return Err(
+                "device does not expose ID3D12Device16 for GUID texture layout footprints"
+                    .to_owned(),
+            );
+        }
+        let windows_desc = resource_to_windows2(desc);
+        unsafe {
+            agility::get_copyable_footprints2(
+                raw,
+                &windows_desc,
+                0,
+                count,
+                0,
+                placed.as_mut_ptr(),
+                rows.as_mut_ptr(),
+                row_sizes.as_mut_ptr(),
+                &mut total,
+            );
+        }
+    } else {
+        let windows_desc = resource_to_windows(desc);
+        unsafe {
+            device.GetCopyableFootprints(
+                &windows_desc,
+                0,
+                count,
+                0,
+                Some(placed.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                Some(row_sizes.as_mut_ptr()),
+                Some(&mut total),
+            );
+        }
     }
     if total == u64::MAX {
         return Err("GetCopyableFootprints rejected the captured texture description".to_owned());

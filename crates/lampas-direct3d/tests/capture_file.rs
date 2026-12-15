@@ -100,6 +100,7 @@ fn sample_records() -> Vec<md::Record> {
                     sample_count: 1,
                     sample_quality: 0,
                     layout: 0,
+                    layout_guid: None,
                 }),
                 placement: md::ResourcePlacement::Committed,
             },

@@ -273,6 +273,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     });
                 }
             }
+            for warning in &comparison.warnings {
+                text.push_str(&format!("warning {warning}\n"));
+            }
             Ok(Some(text))
         }
         Command::Validate { capture } => {
@@ -2024,6 +2027,23 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
     }
 }
 
+fn guid_text(bytes: [u8; 16]) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u16::from_le_bytes([bytes[4], bytes[5]]),
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
 fn resources_text(
     capture: &Capture,
     frame: u32,
@@ -2078,6 +2098,14 @@ fn resources_text(
                     resource.resource.heap.name(),
                     resource.resource.initial_state
                 );
+                if let Some(guid) = texture.guid_layout() {
+                    let _ = writeln!(
+                        out,
+                        "resource {} layout guid {}",
+                        resource.id.raw(),
+                        guid_text(guid)
+                    );
+                }
             }
         }
         count += 1;

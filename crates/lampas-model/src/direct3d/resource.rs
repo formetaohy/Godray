@@ -73,6 +73,8 @@ impl TextureDimension {
     }
 }
 
+pub const TEXTURE_LAYOUT_GUID: u32 = 4;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextureDesc {
     pub dimension: TextureDimension,
@@ -84,9 +86,16 @@ pub struct TextureDesc {
     pub sample_count: u32,
     pub sample_quality: u32,
     pub layout: u32,
+    pub layout_guid: Option<[u8; 16]>,
 }
 
 impl TextureDesc {
+    pub fn guid_layout(&self) -> Option<[u8; 16]> {
+        (self.layout == TEXTURE_LAYOUT_GUID)
+            .then_some(self.layout_guid)
+            .flatten()
+    }
+
     fn encode(&self, writer: &mut Writer) {
         writer.u8(self.dimension.code());
         writer.u64(self.width);
@@ -97,6 +106,15 @@ impl TextureDesc {
         writer.u32(self.sample_count);
         writer.u32(self.sample_quality);
         writer.u32(self.layout);
+        match self.layout_guid {
+            Some(guid) => {
+                writer.bool(true);
+                for byte in guid {
+                    writer.u8(byte);
+                }
+            }
+            None => writer.bool(false),
+        }
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -105,16 +123,34 @@ impl TextureDesc {
             kind: "direct3d texture dimension",
             value: u32::from(code),
         })?;
+        let width = reader.u64()?;
+        let height = reader.u32()?;
+        let depth_or_array_size = reader.u16()?;
+        let mip_levels = reader.u16()?;
+        let format = reader.u32()?;
+        let sample_count = reader.u32()?;
+        let sample_quality = reader.u32()?;
+        let layout = reader.u32()?;
+        let layout_guid = if reader.bool()? {
+            let mut guid = [0u8; 16];
+            for byte in &mut guid {
+                *byte = reader.u8()?;
+            }
+            Some(guid)
+        } else {
+            None
+        };
         Ok(Self {
             dimension,
-            width: reader.u64()?,
-            height: reader.u32()?,
-            depth_or_array_size: reader.u16()?,
-            mip_levels: reader.u16()?,
-            format: reader.u32()?,
-            sample_count: reader.u32()?,
-            sample_quality: reader.u32()?,
-            layout: reader.u32()?,
+            width,
+            height,
+            depth_or_array_size,
+            mip_levels,
+            format,
+            sample_count,
+            sample_quality,
+            layout,
+            layout_guid,
         })
     }
 }

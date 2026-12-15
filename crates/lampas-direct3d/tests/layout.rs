@@ -31,6 +31,7 @@ fn texture(
             sample_count,
             sample_quality: 0,
             layout: 0,
+            layout_guid: None,
         }),
         placement: md::ResourcePlacement::Committed,
     }

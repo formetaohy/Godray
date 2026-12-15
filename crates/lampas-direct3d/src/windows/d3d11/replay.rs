@@ -3090,6 +3090,7 @@ pub fn replay(
         differing_resources,
         identical: differing == 0,
         validation,
+        ..Default::default()
     })
 }
 

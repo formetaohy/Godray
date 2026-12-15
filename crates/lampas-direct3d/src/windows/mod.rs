@@ -59,6 +59,7 @@ pub struct Comparison {
     pub differing_resources: Vec<u32>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
+    pub warnings: Vec<String>,
 }
 
 #[cfg(not(windows))]

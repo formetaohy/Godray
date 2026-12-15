@@ -1027,6 +1027,10 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
     ] {
         forward_slot_number(slot);
     }
+    table[agility::DEVICE16_BASE + agility::DEVICE16_CREATE_COMMITTED_RESOURCE4] =
+        device_create_committed_resource4 as *const () as usize;
+    table[agility::DEVICE16_BASE + agility::DEVICE16_CREATE_PLACED_RESOURCE3] =
+        device_create_placed_resource3 as *const () as usize;
     table[agility::DEVICE16_BASE + agility::DEVICE16_CREATE_SHADER_CACHE_SESSION1] =
         device_create_shader_cache_session1 as *const () as usize;
     table
@@ -1320,6 +1324,9 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::Resource => {
             candidates.push(ID3D12Pageable::IID);
             candidates.push(ID3D12Resource::IID);
+            candidates.push(ID3D12Resource1::IID);
+            candidates.push(ID3D12Resource2::IID);
+            candidates.push(agility::IID_RESOURCE3);
         }
         Kind::DescriptorHeap => {
             candidates.push(ID3D12Pageable::IID);
@@ -3402,6 +3409,181 @@ unsafe extern "system" fn device_create_committed_resource3(
     result
 }
 
+unsafe extern "system" fn device_create_committed_resource4(
+    this: *mut c_void,
+    heap_properties: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: *const agility::ResourceDesc2,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    protected_session: *mut c_void,
+    castable_count: u32,
+    castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (protected_session_id, protected_session_inner) =
+        unsafe { resolve_protected_session(protected_session) };
+    let result = unsafe {
+        agility::create_committed_resource4(
+            wrapper.inner,
+            heap_properties,
+            heap_flags,
+            desc,
+            initial_layout,
+            clear,
+            protected_session_inner,
+            castable_count,
+            castable_formats,
+            riid,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || heap_properties.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let layout = initial_layout.0 as u32;
+    let castable_formats = match read_castable_formats(castable_count, castable_formats) {
+        Ok(formats) => formats,
+        Err(message) => abort_capture(&message),
+    };
+    let legacy_state = barrier_state::layout_to_legacy_state(layout)
+        .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+    let parsed = resource::resource_from_windows2(
+        unsafe { &*desc },
+        unsafe { &*heap_properties },
+        heap_flags,
+        D3D12_RESOURCE_STATES(legacy_state as i32),
+        if clear.is_null() {
+            None
+        } else {
+            Some(unsafe { &*clear })
+        },
+        md::ResourcePlacement::Committed,
+    );
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(message) => abort_capture(&message),
+    };
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let wrapped = unsafe { wrap_resource_handle(raw, 0) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let model_desc = extended_resource_desc(parsed, layout, castable_formats);
+    let (_, wrapped) = unsafe {
+        register_resource(
+            &mut guard,
+            raw,
+            model_desc,
+            false,
+            protected_session_id.is_some(),
+            protected_session_id,
+        )
+    };
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_create_placed_resource3(
+    this: *mut c_void,
+    heap: *mut c_void,
+    heap_offset: u64,
+    desc: *const agility::ResourceDesc2,
+    initial_layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    castable_count: u32,
+    castable_formats: *const DXGI_FORMAT,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (heap_id, heap_inner) = unsafe { resolve_memory_heap(heap) };
+    let Some(heap_id) = heap_id else {
+        abort_capture("Direct3D 12 CreatePlacedResource3 received a null heap");
+    };
+    let result = unsafe {
+        agility::create_placed_resource3(
+            wrapper.inner,
+            heap_inner,
+            heap_offset,
+            desc,
+            initial_layout,
+            clear,
+            castable_count,
+            castable_formats,
+            riid,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let wrapped = unsafe { wrap_resource_handle(raw, 0) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let Some(heap) = guard.heaps.get(&heap_id.raw()) else {
+        drop(guard);
+        abort_capture("Direct3D 12 CreatePlacedResource3 referenced an unknown heap");
+    };
+    let heap_desc = heap.desc;
+    let protected = heap.protected_session.is_some();
+    let layout = initial_layout.0 as u32;
+    let castable_formats = match read_castable_formats(castable_count, castable_formats) {
+        Ok(formats) => formats,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
+    };
+    let legacy_state = barrier_state::layout_to_legacy_state(layout)
+        .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+    let parsed = resource::resource_from_heap_placement2(
+        unsafe { &*desc },
+        &heap_desc,
+        D3D12_HEAP_FLAGS(0),
+        D3D12_RESOURCE_STATES(legacy_state as i32),
+        if clear.is_null() {
+            None
+        } else {
+            Some(unsafe { &*clear })
+        },
+        md::ResourcePlacement::Placed {
+            heap: heap_id,
+            offset: heap_offset,
+        },
+    );
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
+    };
+    let model_desc = extended_resource_desc(parsed, layout, castable_formats);
+    let (_, wrapped) =
+        unsafe { register_resource(&mut guard, raw, model_desc, false, protected, None) };
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
+}
+
 unsafe extern "system" fn device_create_placed_resource2(
     this: *mut c_void,
     heap: *mut c_void,
@@ -4806,7 +4988,7 @@ fn flush_mapped_buffers(state: &mut State) {
 }
 
 unsafe fn wrap_resource_handle(raw: *mut c_void, id: u32) -> *mut c_void {
-    let slots = std::mem::size_of::<ID3D12Resource_Vtbl>() / 8;
+    let slots = agility::RESOURCE_SLOTS;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     table[std::mem::offset_of!(ID3D12Resource_Vtbl, Map) / 8] = resource_map as *const () as usize;
     table[std::mem::offset_of!(ID3D12Resource_Vtbl, Unmap) / 8] =

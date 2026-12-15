@@ -830,6 +830,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
                     sample_count: 1,
                     sample_quality: 0,
                     layout: 0,
+                    layout_guid: None,
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -1011,6 +1012,72 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
 }
 
 #[test]
+fn direct3d_reports_guid_texture_layout_resources() {
+    let dir = TempDir::new("guid-layout");
+    let capture = dir.path().join("guid-layout.lcap");
+    let guid = [
+        0xc7, 0x3c, 0x1b, 0x45, 0xce, 0x91, 0xfa, 0x49, 0xba, 0x67, 0x0d, 0xca, 0x71, 0x9c, 0xcb,
+        0xb8,
+    ];
+    let records = vec![
+        md::Record::Resource {
+            id: ObjectId::from_raw(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "guid".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: Some(0),
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: md::TEXTURE_LAYOUT_GUID,
+                    layout_guid: Some(guid),
+                }),
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::Queue {
+            id: ObjectId::from_raw(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(20),
+                commands: Vec::new(),
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let reply = run_command(format!("resources {}", quoted(&capture)));
+    assert_success(&reply, "resource 3 kind texture2d extent 64x64x1 mips 1");
+    assert_success(
+        &reply,
+        "resource 3 layout guid 451b3cc7-91ce-49fa-ba67-0dca719ccbb8",
+    );
+}
+
+#[test]
 fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot() {
     let dir = TempDir::new("inspect-extended");
     let capture = dir.path().join("inspect.lcap");
@@ -1068,6 +1135,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
                     sample_count: 1,
                     sample_quality: 0,
                     layout: 0,
+                    layout_guid: None,
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -1384,6 +1452,7 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
                 sample_count,
                 sample_quality: 0,
                 layout: 0,
+                layout_guid: None,
             }),
             placement: md::ResourcePlacement::Committed,
         },

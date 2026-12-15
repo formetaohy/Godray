@@ -35,6 +35,7 @@ pub struct Comparison {
     pub differing_resources: Vec<u32>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -340,6 +341,7 @@ struct ReplayState {
     in_flight: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
+    warnings: Vec<String>,
 }
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
@@ -788,6 +790,7 @@ impl ReplayState {
             in_flight: Vec::new(),
             info_queue,
             multisampler: None,
+            warnings: Vec::new(),
         };
         let frame_ref = capture.frames.get(&frame);
         let sessions = create_shader_cache_sessions(&state.device, &capture.shader_cache_sessions)?;
@@ -909,6 +912,7 @@ impl ReplayState {
             let heap = unsafe { ID3D12Heap::from_raw(raw) };
             state.memory_heaps.insert(id, heap);
         }
+        let mut warnings = Vec::new();
         for (&id, resource) in &capture.resources {
             if resource.created > frame {
                 continue;
@@ -917,9 +921,10 @@ impl ReplayState {
                 .protected_objects
                 .get(&id)
                 .and_then(|session| state.protected_sessions.get(session));
-            let replay = create_resource(&state, &resource.resource, protected)?;
+            let replay = create_resource(&state, &resource.resource, protected, &mut warnings)?;
             state.resources.insert(id, replay);
         }
+        state.warnings = warnings;
         for (&id, root) in &capture.root_signatures {
             let signature = create_root_signature(&state.device, root)?;
             state.roots.insert(id, signature);
@@ -1406,21 +1411,46 @@ fn create_resource(
     state: &ReplayState,
     desc: &md::ResourceDesc,
     protected: Option<&ID3D12ProtectedResourceSession>,
+    warnings: &mut Vec<String>,
 ) -> Result<ReplayResource, Error> {
-    let windows_desc = resource::resource_to_windows(desc);
-    let windows_desc1 = resource::resource_to_windows1(desc);
-    let clear = desc.clear.map(resource::clear_to_windows);
-    let clear_pointer = clear.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    let mut effective = desc.clone();
+    let guid_layout = matches!(
+        &effective.kind,
+        md::ResourceKind::Texture(texture) if texture.guid_layout().is_some()
+    );
     let raw_device = Interface::as_raw(&state.device);
+    let use_guid_device =
+        guid_layout && unsafe { agility::supports_interface(raw_device, &agility::IID_DEVICE16) };
+    if guid_layout && !use_guid_device {
+        warnings.push(
+            "replay device does not expose ID3D12Device16, so GUID texture layout resources were recreated with layout UNKNOWN and their captured content".to_owned(),
+        );
+        if let md::ResourceKind::Texture(texture) = &mut effective.kind {
+            texture.layout = 0;
+            texture.layout_guid = None;
+        }
+        effective.flags &= !0x8;
+    }
+    let windows_desc = resource::resource_to_windows(&effective);
+    let windows_desc1 = resource::resource_to_windows1(&effective);
+    let clear = effective.clear.map(resource::clear_to_windows);
+    let clear_pointer = clear.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let vtable = device_vtable(&state.device);
     let session_pointer = protected.map_or(std::ptr::null_mut(), Interface::as_raw);
-    let initial_state = if desc.is_buffer() {
+    let initial_state = if effective.is_buffer() {
         D3D12_RESOURCE_STATE_COMMON
     } else {
-        D3D12_RESOURCE_STATES(desc.initial_state as i32)
+        D3D12_RESOURCE_STATES(effective.initial_state as i32)
     };
     let mut raw: *mut c_void = std::ptr::null_mut();
-    let result = if let Some(layout) = desc.initial_layout {
+    let result = if use_guid_device {
+        let layout = desc.initial_layout.ok_or_else(|| {
+            Error::Windows(
+                "Direct3D 12 GUID texture layout resource was captured without an initial barrier layout"
+                    .to_owned(),
+            )
+        })?;
+        let desc2 = resource::resource_to_windows2(desc);
         let castable: Vec<DXGI_FORMAT> = desc
             .castable_formats
             .iter()
@@ -1432,15 +1462,73 @@ fn create_resource(
         } else {
             castable.as_ptr()
         };
-        let vtable10 = unsafe { &**(raw_device as *const *const ID3D12Device10_Vtbl) };
         match desc.placement {
             md::ResourcePlacement::Committed => {
                 let properties = resource::heap_properties(desc.heap);
                 unsafe {
-                    (vtable10.CreateCommittedResource3)(
+                    agility::create_committed_resource4(
                         raw_device,
                         &properties,
                         D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                        &desc2,
+                        D3D12_BARRIER_LAYOUT(layout as i32),
+                        clear_pointer,
+                        session_pointer,
+                        castable_count,
+                        castable_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Placed { heap, offset } => {
+                let heap_ref = state
+                    .memory_heaps
+                    .get(&heap)
+                    .ok_or(Error::MissingHeap { heap: heap.raw() })?;
+                unsafe {
+                    agility::create_placed_resource3(
+                        raw_device,
+                        Interface::as_raw(heap_ref),
+                        offset,
+                        &desc2,
+                        D3D12_BARRIER_LAYOUT(layout as i32),
+                        clear_pointer,
+                        castable_count,
+                        castable_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Reserved => {
+                return Err(Error::Windows(
+                    "Direct3D 12 GUID texture layout cannot be recreated as a reserved resource"
+                        .to_owned(),
+                ));
+            }
+        }
+    } else if let Some(layout) = effective.initial_layout {
+        let castable: Vec<DXGI_FORMAT> = effective
+            .castable_formats
+            .iter()
+            .map(|format| DXGI_FORMAT(*format as i32))
+            .collect();
+        let castable_count = castable.len() as u32;
+        let castable_pointer = if castable.is_empty() {
+            std::ptr::null()
+        } else {
+            castable.as_ptr()
+        };
+        let vtable10 = unsafe { &**(raw_device as *const *const ID3D12Device10_Vtbl) };
+        match effective.placement {
+            md::ResourcePlacement::Committed => {
+                let properties = resource::heap_properties(effective.heap);
+                unsafe {
+                    (vtable10.CreateCommittedResource3)(
+                        raw_device,
+                        &properties,
+                        D3D12_HEAP_FLAGS(effective.heap_flags as i32),
                         &windows_desc1,
                         D3D12_BARRIER_LAYOUT(layout as i32),
                         clear_pointer,
@@ -1487,16 +1575,16 @@ fn create_resource(
             },
         }
     } else {
-        match desc.placement {
+        match effective.placement {
             md::ResourcePlacement::Committed => {
-                let properties = resource::heap_properties(desc.heap);
+                let properties = resource::heap_properties(effective.heap);
                 if protected.is_some() {
                     let vtable = unsafe { &**(raw_device as *const *const ID3D12Device4_Vtbl) };
                     unsafe {
                         (vtable.CreateCommittedResource1)(
                             raw_device,
                             &properties,
-                            D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                            D3D12_HEAP_FLAGS(effective.heap_flags as i32),
                             &windows_desc,
                             initial_state,
                             clear_pointer,
@@ -1510,7 +1598,7 @@ fn create_resource(
                         (vtable.CreateCommittedResource)(
                             raw_device,
                             &properties,
-                            D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                            D3D12_HEAP_FLAGS(effective.heap_flags as i32),
                             &windows_desc,
                             initial_state,
                             clear_pointer,
@@ -1574,18 +1662,18 @@ fn create_resource(
         )));
     }
     let resource = unsafe { ID3D12Resource::from_raw(raw) };
-    let gpu_base = if desc.is_buffer() {
+    let gpu_base = if effective.is_buffer() {
         unsafe { resource.GetGPUVirtualAddress() }
     } else {
         0
     };
-    let count = desc.subresource_count() as usize;
+    let count = effective.subresource_count() as usize;
     Ok(ReplayResource {
         resource,
-        desc: desc.clone(),
+        desc: effective.clone(),
         gpu_base,
         states: vec![initial_state.0 as u32; count],
-        layouts: vec![desc.initial_layout; count],
+        layouts: vec![effective.initial_layout; count],
     })
 }
 
@@ -5587,6 +5675,7 @@ fn compare_end(
     if !compare {
         comparison.identical = true;
     }
+    comparison.warnings = state.warnings.clone();
     Ok(comparison)
 }
 

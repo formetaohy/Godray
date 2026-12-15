@@ -59,6 +59,7 @@ fn texture_resource() -> md::ResourceDesc {
             sample_count: 1,
             sample_quality: 0,
             layout: 0,
+            layout_guid: None,
         }),
         placement: md::ResourcePlacement::Committed,
     }
@@ -944,6 +945,36 @@ fn direct3d_records_round_trip() {
 }
 
 #[test]
+fn direct3d_guid_texture_layout_round_trips_with_its_guid() {
+    let guid = [
+        0xc7, 0x3c, 0x1b, 0x45, 0xce, 0x91, 0xfa, 0x49, 0xba, 0x67, 0x0d, 0xca, 0x71, 0x9c, 0xcb,
+        0xb8,
+    ];
+    let mut desc = texture_resource();
+    let md::ResourceKind::Texture(texture) = &mut desc.kind else {
+        unreachable!();
+    };
+    texture.layout = md::TEXTURE_LAYOUT_GUID;
+    texture.layout_guid = Some(guid);
+    assert_eq!(texture.guid_layout(), Some(guid));
+    let record = md::Record::Resource {
+        id: id(4),
+        resource: desc,
+        created: 2,
+    };
+    let encoded = record.encode().unwrap();
+    let decoded = md::Record::decode(record.chunk_id(), &encoded).unwrap();
+    assert_eq!(decoded, record);
+    let md::Record::Resource { resource, .. } = decoded else {
+        unreachable!();
+    };
+    let md::ResourceKind::Texture(texture) = &resource.kind else {
+        unreachable!();
+    };
+    assert_eq!(texture.guid_layout(), Some(guid));
+}
+
+#[test]
 fn direct3d_planar_texture_subresource_count_includes_planes() {
     let desc = md::ResourceDesc {
         name: "nv12".to_owned(),
@@ -965,6 +996,7 @@ fn direct3d_planar_texture_subresource_count_includes_planes() {
             sample_count: 1,
             sample_quality: 0,
             layout: 0,
+            layout_guid: None,
         }),
         placement: md::ResourcePlacement::Committed,
     };
@@ -994,6 +1026,7 @@ fn direct3d_depth_stencil_and_multisample_subresource_counts_include_planes() {
             sample_count,
             sample_quality: 0,
             layout: 0,
+            layout_guid: None,
         }),
         placement: md::ResourcePlacement::Committed,
     };
