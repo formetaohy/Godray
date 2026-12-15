@@ -2,6 +2,17 @@ use ash::vk;
 
 pub use crate::realm::Realm as Context;
 
+pub const SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT: i32 = 1_000_135_011;
+pub const BORDER_COLOR_FLOAT_CUSTOM_EXT: u32 = 1_000_287_003;
+pub const BORDER_COLOR_INT_CUSTOM_EXT: u32 = 1_000_287_004;
+
+#[repr(C)]
+pub struct SamplerCustomBorderColorIndexCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub index: u32,
+}
+
 pub fn image_layout(raw: u32) -> vk::ImageLayout {
     match vk::ImageLayout::from_raw(raw as i32) {
         vk::ImageLayout::PRESENT_SRC_KHR | vk::ImageLayout::SHARED_PRESENT_KHR => {
@@ -91,6 +102,9 @@ pub struct OptionalCommands {
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
     pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
+    pub write_sampler_descriptors: Option<FnWriteSamplerDescriptors>,
+    pub register_custom_border_color: Option<FnRegisterCustomBorderColor>,
+    pub unregister_custom_border_color: Option<FnUnregisterCustomBorderColor>,
     pub bind_shading_rate_image: Option<FnCmdBindShadingRateImage>,
     pub set_viewport_shading_rate_palette: Option<FnCmdSetViewportShadingRatePalette>,
     pub set_shading_rate_image_enable: Option<FnCmdSetBool>,
@@ -193,6 +207,22 @@ pub type FnWriteResourceDescriptors = unsafe extern "system" fn(
     *const ResourceDescriptorInfo,
     *const HostAddressRangeMut,
 ) -> vk::Result;
+
+pub type FnWriteSamplerDescriptors = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::SamplerCreateInfo<'static>,
+    *const HostAddressRangeMut,
+) -> vk::Result;
+
+pub type FnRegisterCustomBorderColor = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::SamplerCustomBorderColorCreateInfoEXT<'static>,
+    vk::Bool32,
+    *mut u32,
+) -> vk::Result;
+
+pub type FnUnregisterCustomBorderColor = unsafe extern "system" fn(vk::Device, u32);
 
 pub type FnCmdBindShadingRateImage =
     unsafe extern "system" fn(vk::CommandBuffer, vk::ImageView, vk::ImageLayout);

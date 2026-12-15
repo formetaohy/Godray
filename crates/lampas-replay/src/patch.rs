@@ -208,6 +208,7 @@ impl Patcher {
         frame: u32,
         scene: &Scene,
         scan: &FrameScan,
+        model: &lampas_frame::Frame,
     ) -> Result<Self, Error> {
         let recordings = scan.recordings();
         let handle_tables = build_handle_tables(capture, &scene.ray_tracing_handles)?;
@@ -257,6 +258,18 @@ impl Patcher {
                 )?;
                 ordinal += 1;
             }
+        }
+        for patch in &model.address_patches {
+            if patch.buffer.is_none() {
+                continue;
+            }
+            positions
+                .entry(patch.buffer)
+                .or_default()
+                .push(PatchPosition {
+                    offset: patch.offset,
+                    kind: PatchKind::Address,
+                });
         }
         for chain in capture.acceleration_builds.values() {
             for build in chain {

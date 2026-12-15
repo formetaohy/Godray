@@ -441,6 +441,15 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
     }
 }
 
+const SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT: i32 = 1_000_135_011;
+
+#[repr(C)]
+struct SamplerCustomBorderColorIndexCreateInfo {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    index: u32,
+}
+
 pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
     let custom_border_color = unsafe {
         crate::ffi::chain_find::<vk::SamplerCustomBorderColorCreateInfoEXT<'_>>(
@@ -457,6 +466,13 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
             format: custom.format.as_raw() as u32,
         }
     });
+    let custom_border_color_index = unsafe {
+        crate::ffi::chain_find::<SamplerCustomBorderColorIndexCreateInfo>(
+            info.p_next,
+            SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).index });
     let reduction_mode = unsafe {
         crate::ffi::chain_find::<vk::SamplerReductionModeCreateInfo<'_>>(
             info.p_next,
@@ -481,6 +497,7 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         info.p_next,
         &[
             vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT.as_raw(),
+            SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
             vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO.as_raw(),
             vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
         ],
@@ -502,6 +519,7 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         border_color: info.border_color.as_raw() as u32,
         unnormalized: info.unnormalized_coordinates != 0,
         custom_border_color,
+        custom_border_color_index,
         reduction_mode,
         ycbcr_conversion,
     }
@@ -2900,6 +2918,33 @@ mod tests {
         let info = vk::SamplerYcbcrConversionCreateInfo::default();
         let conversion = sampler_ycbcr_conversion(&info);
         assert_eq!(conversion.external_format, None);
+    }
+
+    #[test]
+    fn sampler_records_custom_border_color_index() {
+        let mut index = SamplerCustomBorderColorIndexCreateInfo {
+            s_type: SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
+            p_next: std::ptr::null(),
+            index: 7,
+        };
+        let mut custom = vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue {
+                float32: [0.25, 0.5, 0.75, 1.0],
+            })
+            .format(vk::Format::R32G32B32A32_SFLOAT);
+        custom.p_next = (&mut index as *mut SamplerCustomBorderColorIndexCreateInfo).cast();
+        let mut info = vk::SamplerCreateInfo::default()
+            .border_color(vk::BorderColor::from_raw(1_000_287_003))
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER);
+        info.p_next = (&mut custom as *mut vk::SamplerCustomBorderColorCreateInfoEXT<'_>).cast();
+        let parsed = sampler(&info);
+        assert_eq!(parsed.custom_border_color_index, Some(7));
+        let color = parsed.custom_border_color.expect("custom border color");
+        assert_eq!(
+            color.format,
+            vk::Format::R32G32B32A32_SFLOAT.as_raw() as u32
+        );
+        assert_eq!(color.color, [0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits));
     }
 
     #[test]

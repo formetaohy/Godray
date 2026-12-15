@@ -1348,6 +1348,65 @@ unsafe fn capture_resource_descriptors(
         sequence: 0,
         frame_index: 0,
         resources: targets,
+        samplers: Vec::new(),
+        ranges,
+    });
+    true
+}
+
+unsafe fn capture_sampler_descriptors(
+    count: u32,
+    samplers: *const std::ffi::c_void,
+    descriptors: *const std::ffi::c_void,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if !tables().capturing() || samplers.is_null() || descriptors.is_null() {
+        return false;
+    }
+    let samplers = unsafe {
+        std::slice::from_raw_parts(
+            samplers as *const vk::SamplerCreateInfo<'static>,
+            count as usize,
+        )
+    };
+    let descriptors = unsafe {
+        std::slice::from_raw_parts(
+            descriptors as *const crate::command::HostAddressRange,
+            count as usize,
+        )
+    };
+    let mut models = Vec::with_capacity(count as usize);
+    let mut ranges = Vec::with_capacity(count as usize);
+    for (info, range) in samplers.iter().zip(descriptors.iter()) {
+        if range.address.is_null() || range.size == 0 {
+            return false;
+        }
+        let Some((memory, offset)) =
+            state::memory_at_pointer(range.address as usize, range.size as u64)
+        else {
+            return false;
+        };
+        let owners = state::memory_buffer_owners(memory);
+        if owners.is_empty() {
+            return false;
+        }
+        for owner in owners {
+            state::reference_resource(owner);
+        }
+        models.push(translate::sampler(info));
+        ranges.push(HostDescriptorRange {
+            memory,
+            offset,
+            size: range.size as u64,
+        });
+    }
+    state::record_host_descriptor(HostDescriptorWrite {
+        sequence: 0,
+        frame_index: 0,
+        resources: Vec::new(),
+        samplers: models,
         ranges,
     });
     true
@@ -1397,11 +1456,11 @@ pub unsafe extern "system" fn write_sampler_descriptors(
     };
     let result = unsafe { write(device, count, samplers, descriptors) };
     if result == vk::Result::SUCCESS
-        && !unsafe { crate::command::host_ranges_captured(count, descriptors) }
+        && !unsafe { capture_sampler_descriptors(count, samplers, descriptors) }
     {
-        state::blocker_now(
-            "vkWriteSamplerDescriptorsEXT writes sampler descriptors into host memory that does not belong to a captured buffer, so replay cannot reconstruct the sampler heap"
-                .to_owned(),
+        crate::capability::audit_descriptor_heap_command_detail(
+            "vkWriteSamplerDescriptorsEXT",
+            unsafe { crate::command::host_ranges_detail(count, descriptors) },
         );
     }
     result

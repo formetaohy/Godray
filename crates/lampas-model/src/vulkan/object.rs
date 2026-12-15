@@ -690,6 +690,7 @@ pub struct Sampler {
     pub border_color: u32,
     pub unnormalized: bool,
     pub custom_border_color: Option<SamplerCustomBorderColor>,
+    pub custom_border_color_index: Option<u32>,
     pub reduction_mode: Option<u32>,
     pub ycbcr_conversion: Option<ObjectId>,
 }
@@ -729,6 +730,7 @@ impl Sampler {
             }
             None => writer.bool(false),
         }
+        put_option_u32(writer, self.custom_border_color_index);
         put_option_u32(writer, self.reduction_mode);
         put_option_u32(writer, self.ycbcr_conversion.map(ObjectId::raw));
         Ok(())
@@ -775,6 +777,7 @@ impl Sampler {
             border_color,
             unnormalized,
             custom_border_color,
+            custom_border_color_index: get_option_u32(reader)?,
             reduction_mode: get_option_u32(reader)?,
             ycbcr_conversion: get_option_u32(reader)?.map(ObjectId::from_raw),
         })

@@ -6,7 +6,7 @@ use lampas_model::record::CommandRun;
 use lampas_model::vulkan::{
     CaptureInfo, ContentSamples, ContentStage, HostDescriptorRange, HostDescriptorWrite,
     InstanceInfo, PhysicalDeviceInfo, QueryPoolReset, QueueInfo, RecordingBegin,
-    ResourceDescriptor, SubresourceRange,
+    ResourceDescriptor, Sampler, SamplerCustomBorderColor, SubresourceRange,
 };
 use lampas_model::{Error, Record};
 
@@ -513,6 +513,7 @@ fn host_descriptor_write_round_trips() {
     let record = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 9,
         frame_index: 0,
+        samplers: Vec::new(),
         resources: vec![ResourceDescriptor::Buffer {
             buffer: ObjectId::from_raw(7),
             offset: 16,
@@ -560,6 +561,7 @@ fn host_descriptor_image_round_trips() {
     let record = Record::HostDescriptor(HostDescriptorWrite {
         sequence: 10,
         frame_index: 2,
+        samplers: Vec::new(),
         resources: vec![ResourceDescriptor::Image {
             image: ObjectId::from_raw(11),
             descriptor_type: 2,
@@ -626,6 +628,65 @@ fn host_descriptor_image_round_trips() {
             }
             resource => panic!("unexpected resource {resource:?}"),
         },
+        record => panic!("unexpected record {record:?}"),
+    }
+}
+
+#[test]
+fn host_descriptor_sampler_round_trips() {
+    let sampler = Sampler {
+        mag_filter: 0,
+        min_filter: 1,
+        mipmap_mode: 1,
+        address_u: 2,
+        address_v: 2,
+        address_w: 2,
+        anisotropy_enable: true,
+        anisotropy: 4.0,
+        compare_enable: false,
+        compare: 0,
+        mip_lod_bias: 0.0,
+        min_lod: 0.0,
+        max_lod: 64.0,
+        border_color: 1_000_287_003,
+        unnormalized: false,
+        custom_border_color: Some(SamplerCustomBorderColor {
+            color: [0x3fc00000, 0xc0100000, 0x40700000, 0x3f000000],
+            format: 109,
+        }),
+        custom_border_color_index: Some(5),
+        reduction_mode: Some(2),
+        ycbcr_conversion: None,
+    };
+    let record = Record::HostDescriptor(HostDescriptorWrite {
+        sequence: 11,
+        frame_index: 3,
+        resources: Vec::new(),
+        samplers: vec![sampler],
+        ranges: vec![HostDescriptorRange {
+            memory: ObjectId::from_raw(14),
+            offset: 256,
+            size: 32,
+        }],
+    });
+    match round_trip(&record) {
+        Record::HostDescriptor(write) => {
+            assert!(write.resources.is_empty());
+            assert_eq!(write.samplers.len(), 1);
+            let decoded = &write.samplers[0];
+            assert_eq!(decoded.border_color, 1_000_287_003);
+            assert_eq!(decoded.custom_border_color_index, Some(5));
+            assert_eq!(decoded.reduction_mode, Some(2));
+            let custom = decoded.custom_border_color.as_ref().expect("custom color");
+            assert_eq!(
+                custom.color,
+                [0x3fc00000, 0xc0100000, 0x40700000, 0x3f000000]
+            );
+            assert_eq!(custom.format, 109);
+            assert_eq!(write.ranges[0].memory, ObjectId::from_raw(14));
+            assert_eq!(write.ranges[0].offset, 256);
+            assert_eq!(write.ranges[0].size, 32);
+        }
         record => panic!("unexpected record {record:?}"),
     }
 }

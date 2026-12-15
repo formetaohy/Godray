@@ -3,6 +3,7 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_bytes, get_vec, put_bytes, put_vec};
 use crate::error::Result;
+use crate::vulkan::Sampler;
 use crate::vulkan::command::{SubresourceLayers, SubresourceRange};
 
 #[derive(Clone, Copy, Debug)]
@@ -522,6 +523,7 @@ pub struct HostDescriptorWrite {
     pub sequence: u64,
     pub frame_index: u32,
     pub resources: Vec<ResourceDescriptor>,
+    pub samplers: Vec<Sampler>,
     pub ranges: Vec<HostDescriptorRange>,
 }
 
@@ -532,6 +534,9 @@ impl HostDescriptorWrite {
         put_vec(writer, &self.resources, |writer, resource| {
             resource.encode(writer)
         })?;
+        put_vec(writer, &self.samplers, |writer, sampler| {
+            sampler.encode_embedded(writer)
+        })?;
         put_vec(writer, &self.ranges, |writer, range| range.encode(writer))?;
         Ok(())
     }
@@ -541,6 +546,7 @@ impl HostDescriptorWrite {
             sequence: reader.u64()?,
             frame_index: reader.u32()?,
             resources: get_vec(reader, ResourceDescriptor::decode)?,
+            samplers: get_vec(reader, Sampler::decode_embedded)?,
             ranges: get_vec(reader, HostDescriptorRange::decode)?,
         })
     }

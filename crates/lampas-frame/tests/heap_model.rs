@@ -72,6 +72,7 @@ fn descriptor_write(
     HostDescriptorWrite {
         sequence,
         frame_index: 0,
+        samplers: Vec::new(),
         resources: entries
             .iter()
             .map(|(_, size, target)| ResourceDescriptor::Buffer {
@@ -497,4 +498,148 @@ fn unsynchronized_transfer_write_conflicts_with_mapped_shader_read() {
     submit(&mut capture, 2, commands);
     let frame = Frame::build(&capture, 0).unwrap();
     assert!(frame.unordered.iter().any(|span| span.resource == id(21)));
+}
+
+fn indirect_address_mapping() -> ShaderMapping {
+    ShaderMapping {
+        descriptor_set: 0,
+        first_binding: 0,
+        binding_count: 1,
+        resource_mask: 0x7fff_ffff,
+        source: MappingSource::IndirectAddress {
+            push_offset: 0,
+            address_offset: 0,
+        },
+    }
+}
+
+#[test]
+fn device_copy_propagates_descriptor_ownership_to_the_heap() {
+    let (mut capture, mut commands) = bind_and_dispatch(constant_offset());
+    capture.objects.insert(
+        id(24),
+        Some(0),
+        "source".to_owned(),
+        buffer(
+            64,
+            MemoryBinding {
+                memory: Some(id(61)),
+                offset: 0,
+                size: 64,
+            },
+        ),
+    );
+    capture
+        .host_descriptor_writes
+        .push(descriptor_write(1, id(61), &[(0, 64, id(21))]));
+    commands.insert(
+        0,
+        Command::CopyBuffer {
+            source: id(24),
+            destination: id(20),
+            regions: vec![lampas_model::vulkan::BufferCopy {
+                source_offset: 0,
+                destination_offset: 32,
+                size: 64,
+            }],
+        },
+    );
+    submit(&mut capture, 2, commands);
+    let frame = Frame::build(&capture, 0).unwrap();
+    let event = dispatch_event(&frame);
+    let target = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == id(21))
+        .expect("device copied descriptor resource edge");
+    assert_eq!(target.span, ResourceSpan::bytes(0, 64));
+    let heap = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == id(20))
+        .expect("descriptor heap read edge");
+    assert_eq!(heap.span, ResourceSpan::bytes(32, 64));
+}
+
+#[test]
+fn device_write_clears_descriptor_ownership_in_the_heap() {
+    let (mut capture, mut commands) = bind_and_dispatch(constant_offset());
+    capture
+        .host_descriptor_writes
+        .push(descriptor_write(1, id(60), &[(32, 64, id(21))]));
+    commands.insert(
+        0,
+        Command::FillBuffer {
+            buffer: id(20),
+            offset: 32,
+            size: 64,
+            data: 0,
+        },
+    );
+    submit(&mut capture, 2, commands);
+    let frame = Frame::build(&capture, 0).unwrap();
+    let event = dispatch_event(&frame);
+    assert!(!event.edges.iter().any(|edge| edge.resource == id(21)));
+    let heap = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == id(20))
+        .expect("descriptor heap read edge");
+    assert_eq!(heap.span, ResourceSpan::bytes(0, 128));
+}
+
+#[test]
+fn indirect_address_mapping_records_the_address_field_for_replay() {
+    let (mut capture, mut commands) = bind_and_dispatch(indirect_address_mapping());
+    capture.objects.insert(
+        id(23),
+        Some(0),
+        "indirect".to_owned(),
+        buffer(16, MemoryBinding::default()),
+    );
+    capture.objects.insert(
+        id(25),
+        Some(0),
+        "target".to_owned(),
+        buffer(64, MemoryBinding::default()),
+    );
+    capture.buffer_addresses.insert(id(23), 0x5000);
+    capture.buffer_addresses.insert(id(25), 0x6000);
+    let mut content = ResourceContent::default();
+    content.insert(ContentSnapshot {
+        stage: ContentStage::Start,
+        layouts: Vec::new(),
+        content: Content::Buffer {
+            buffer: id(23),
+            data: 0x6000u64.to_le_bytes().to_vec(),
+        },
+        completeness: Completeness::complete(),
+    });
+    capture.contents.insert((0, id(23)), content);
+    commands.insert(
+        0,
+        Command::PushData {
+            offset: 0,
+            data: 0x5000u64.to_le_bytes().to_vec(),
+        },
+    );
+    submit(&mut capture, 2, commands);
+    let frame = Frame::build(&capture, 0).unwrap();
+    let event = dispatch_event(&frame);
+    assert!(event.edges.iter().any(|edge| edge.resource == id(25)));
+    assert_eq!(
+        frame.address_patches,
+        vec![lampas_frame::heap::AddressPatch {
+            buffer: id(23),
+            offset: 0,
+        }]
+    );
+}
+
+#[test]
+fn shader_read_sync_covers_descriptor_heap_reads() {
+    let expanded = access::expand_access_mask(access::bits::SHADER_READ);
+    assert_ne!(expanded & access::bits::RESOURCE_HEAP_READ, 0);
+    assert_ne!(expanded & access::bits::SAMPLER_HEAP_READ, 0);
+    assert_ne!(expanded & access::bits::SHADER_STORAGE_READ, 0);
 }

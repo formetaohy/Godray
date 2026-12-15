@@ -260,7 +260,7 @@ pub fn second_scope_stages(mask: u64) -> u64 {
 pub fn expand_access_mask(mask: u64) -> u64 {
     let mut expanded = mask;
     if mask & bits::SHADER_READ != 0 {
-        expanded |= bits::SHADER_READS;
+        expanded |= bits::SHADER_READS | bits::RESOURCE_HEAP_READ | bits::SAMPLER_HEAP_READ;
     }
     if mask & bits::SHADER_WRITE != 0 {
         expanded |= bits::SHADER_WRITES;

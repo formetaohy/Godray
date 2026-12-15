@@ -558,7 +558,7 @@ fn execute_core_with(
             Ok::<(), Error>(())
         })??;
     }
-    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, &scan)?;
+    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, &scan, &model)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &federation, capture)?;
     trace("upload contents");

@@ -82,6 +82,7 @@ fn embedded_sampler(source: &MappingSource) -> Option<&Sampler> {
 
 fn sampler_info(sampler: &Sampler) -> Result<vk::SamplerCreateInfo<'static>, Error> {
     if sampler.custom_border_color.is_some()
+        || sampler.custom_border_color_index.is_some()
         || sampler.reduction_mode.is_some()
         || sampler.ycbcr_conversion.is_some()
     {
@@ -300,6 +301,7 @@ mod tests {
             border_color: 0,
             unnormalized: false,
             custom_border_color: None,
+            custom_border_color_index: None,
             reduction_mode: None,
             ycbcr_conversion: None,
         }

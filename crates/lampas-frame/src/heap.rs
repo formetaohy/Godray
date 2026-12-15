@@ -135,10 +135,22 @@ impl HeapState {
 }
 
 #[derive(Clone)]
-struct DescriptorRecord {
-    sequence: u64,
+pub(crate) struct DescriptorRecord {
     range_size: u64,
     resource: ResourceDescriptor,
+}
+
+struct HostDescriptorRecord {
+    sequence: u64,
+    memory: ObjectId,
+    offset: u64,
+    record: DescriptorRecord,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AddressPatch {
+    pub buffer: ObjectId,
+    pub offset: u64,
 }
 
 struct SbtRecord {
@@ -159,34 +171,143 @@ struct Stage<'a> {
 type BufferContentCache = BTreeMap<(u32, u64, ObjectId), Option<Rc<Vec<u8>>>>;
 
 pub struct HeapModel {
-    descriptors: BTreeMap<(ObjectId, u64), Vec<DescriptorRecord>>,
+    host_records: Vec<HostDescriptorRecord>,
+    host_cursor: std::cell::Cell<usize>,
+    descriptors: RefCell<BTreeMap<(ObjectId, u64), DescriptorRecord>>,
+    relocations: RefCell<BTreeMap<ObjectId, BTreeSet<u64>>>,
     reflections: RefCell<BTreeMap<ObjectId, Option<Rc<Reflection>>>>,
     contents: RefCell<BufferContentCache>,
 }
 
 impl HeapModel {
     pub fn new(capture: &Capture) -> Self {
-        let mut descriptors: BTreeMap<(ObjectId, u64), Vec<DescriptorRecord>> = BTreeMap::new();
+        let mut host_records = Vec::new();
         for write in &capture.host_descriptor_writes {
             for (resource, range) in write.resources.iter().zip(&write.ranges) {
-                descriptors
-                    .entry((range.memory, range.offset))
-                    .or_default()
-                    .push(DescriptorRecord {
-                        sequence: write.sequence,
+                host_records.push(HostDescriptorRecord {
+                    sequence: write.sequence,
+                    memory: range.memory,
+                    offset: range.offset,
+                    record: DescriptorRecord {
                         range_size: range.size,
                         resource: resource.clone(),
-                    });
+                    },
+                });
             }
         }
-        for records in descriptors.values_mut() {
-            records.sort_by_key(|record| record.sequence);
-        }
+        host_records.sort_by_key(|record| record.sequence);
         Self {
-            descriptors,
+            host_records,
+            host_cursor: std::cell::Cell::new(0),
+            descriptors: RefCell::new(BTreeMap::new()),
+            relocations: RefCell::new(BTreeMap::new()),
             reflections: RefCell::new(BTreeMap::new()),
             contents: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn advance_to(&self, sequence: u64) {
+        let mut cursor = self.host_cursor.get();
+        let mut descriptors = self.descriptors.borrow_mut();
+        while let Some(record) = self.host_records.get(cursor) {
+            if record.sequence >= sequence {
+                break;
+            }
+            let end = record
+                .offset
+                .saturating_add(record.record.range_size.max(1));
+            invalidate_range(&mut descriptors, record.memory, record.offset, end);
+            descriptors.insert((record.memory, record.offset), record.record.clone());
+            cursor += 1;
+        }
+        self.host_cursor.set(cursor);
+    }
+
+    pub(crate) fn apply_event_writes(&self, capture: &Capture, edges: &[ResourceEdge]) {
+        let mut descriptors = self.descriptors.borrow_mut();
+        for edge in edges {
+            if !edge.access.writes() {
+                continue;
+            }
+            let Some((memory, bind, buffer_size)) = buffer_memory(capture, edge.resource) else {
+                continue;
+            };
+            let (offset, size) = match edge.span {
+                ResourceSpan::Whole => (0, buffer_size),
+                ResourceSpan::Bytes { offset, size } => (offset, size),
+                ResourceSpan::Subresource(_) => continue,
+            };
+            let start = bind.saturating_add(offset);
+            let end = start
+                .saturating_add(size)
+                .min(bind.saturating_add(buffer_size));
+            invalidate_range(&mut descriptors, memory, start, end);
+        }
+    }
+
+    pub(crate) fn copy_snapshot(
+        &self,
+        capture: &Capture,
+        regions: &[(ObjectId, u64, ObjectId, u64, u64)],
+    ) -> Vec<((ObjectId, u64), DescriptorRecord)> {
+        let descriptors = self.descriptors.borrow();
+        let mut copied = Vec::new();
+        for &(source, source_offset, destination, destination_offset, size) in regions {
+            let Some((source_memory, source_bind, _)) = buffer_memory(capture, source) else {
+                continue;
+            };
+            let Some((destination_memory, destination_bind, _)) =
+                buffer_memory(capture, destination)
+            else {
+                continue;
+            };
+            let start = source_bind.saturating_add(source_offset);
+            let end = start.saturating_add(size);
+            for (&(memory, offset), record) in
+                descriptors.range((source_memory, 0)..(source_memory, end))
+            {
+                if memory != source_memory || offset < start {
+                    continue;
+                }
+                let record_end = offset.saturating_add(record.range_size.max(1));
+                if record_end > end {
+                    continue;
+                }
+                let destination_offset = destination_bind
+                    .saturating_add(destination_offset)
+                    .saturating_add(offset - start);
+                copied.push(((destination_memory, destination_offset), record.clone()));
+            }
+        }
+        copied
+    }
+
+    pub(crate) fn apply_copied(&self, copied: Vec<((ObjectId, u64), DescriptorRecord)>) {
+        let mut descriptors = self.descriptors.borrow_mut();
+        for (key, record) in copied {
+            let end = key.1.saturating_add(record.range_size.max(1));
+            invalidate_range(&mut descriptors, key.0, key.1, end);
+            descriptors.insert(key, record);
+        }
+    }
+
+    pub(crate) fn address_patches(&self) -> Vec<AddressPatch> {
+        let relocations = self.relocations.borrow();
+        let mut patches = Vec::new();
+        for (&buffer, offsets) in relocations.iter() {
+            for &offset in offsets {
+                patches.push(AddressPatch { buffer, offset });
+            }
+        }
+        patches
+    }
+
+    fn record_address_patch(&self, buffer: ObjectId, offset: u64) {
+        self.relocations
+            .borrow_mut()
+            .entry(buffer)
+            .or_default()
+            .insert(offset);
     }
 
     pub fn add_edges(
@@ -206,14 +327,7 @@ impl HeapModel {
             }
             let stages_bits = access::shader_stage_bits(stage.stage_flags);
             let Some(reflection) = self.reflection(capture, stage.module, stage.object) else {
-                self.fallback_mappings(
-                    capture,
-                    state,
-                    stage.mappings,
-                    stages_bits,
-                    sequence,
-                    edges,
-                )?;
+                self.fallback_mappings(capture, state, stage.mappings, stages_bits, edges)?;
                 continue;
             };
             let bindings = entry_bindings(&reflection, stage.entry_point);
@@ -251,19 +365,12 @@ impl HeapModel {
                     ArrayShape::Fixed(_) | ArrayShape::Runtime => None,
                 };
                 let Some(indices) = indices else {
-                    self.fallback_binding(capture, state, &binding, stages_bits, sequence, edges)?;
+                    self.fallback_binding(capture, state, &binding, stages_bits, edges)?;
                     continue;
                 };
                 if uses_record && records.is_empty() {
                     if matches!(mapping.source, MappingSource::ShaderRecordIndex { .. }) {
-                        self.fallback_binding(
-                            capture,
-                            state,
-                            &binding,
-                            stages_bits,
-                            sequence,
-                            edges,
-                        )?;
+                        self.fallback_binding(capture, state, &binding, stages_bits, edges)?;
                     }
                     continue;
                 }
@@ -440,10 +547,8 @@ impl HeapModel {
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
-    fn latest(&self, memory: ObjectId, offset: u64, sequence: u64) -> Option<&DescriptorRecord> {
-        let records = self.descriptors.get(&(memory, offset))?;
-        let index = records.partition_point(|record| record.sequence < sequence);
-        records.get(index.checked_sub(1)?)
+    fn current(&self, memory: ObjectId, offset: u64) -> Option<DescriptorRecord> {
+        self.descriptors.borrow().get(&(memory, offset)).cloned()
     }
 
     fn resolve_binding(
@@ -485,15 +590,7 @@ impl HeapModel {
                 }
                 let offset = u64::from(*heap_offset)
                     .saturating_add(shader_index.saturating_mul(u64::from(*heap_array_stride)));
-                self.push_descriptor_at(
-                    capture,
-                    state,
-                    binding.kind,
-                    offset,
-                    stages,
-                    sequence,
-                    edges,
-                )
+                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
             }
             MappingSource::PushIndex {
                 heap_offset,
@@ -504,7 +601,7 @@ impl HeapModel {
                 ..
             } => {
                 let Some(raw) = state.heap.read_u32(*push_offset) else {
-                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                    return self.fallback_binding(capture, state, binding, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -513,15 +610,7 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(
-                    capture,
-                    state,
-                    binding.kind,
-                    offset,
-                    stages,
-                    sequence,
-                    edges,
-                )
+                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
             }
             MappingSource::IndirectIndex {
                 heap_offset,
@@ -556,7 +645,7 @@ impl HeapModel {
                 let Some(raw) =
                     self.read_buffer_u32(capture, frame, sequence, buffer, index_offset)
                 else {
-                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                    return self.fallback_binding(capture, state, binding, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -565,15 +654,7 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(
-                    capture,
-                    state,
-                    binding.kind,
-                    offset,
-                    stages,
-                    sequence,
-                    edges,
-                )
+                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
             }
             MappingSource::IndirectIndexArray {
                 heap_offset,
@@ -609,7 +690,7 @@ impl HeapModel {
                 let Some(raw) =
                     self.read_buffer_u32(capture, frame, sequence, buffer, index_offset)
                 else {
-                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                    return self.fallback_binding(capture, state, binding, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -617,15 +698,7 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(
-                    capture,
-                    state,
-                    binding.kind,
-                    offset,
-                    stages,
-                    sequence,
-                    edges,
-                )
+                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
             }
             MappingSource::ResourceHeapData {
                 heap_offset,
@@ -683,6 +756,9 @@ impl HeapModel {
                 else {
                     return Ok(());
                 };
+                if target != 0 {
+                    self.record_address_patch(buffer, target_offset);
+                }
                 push_resolved_address(capture, target, stage.device, binding.kind, stages, edges)
             }
             MappingSource::ShaderRecordIndex {
@@ -721,7 +797,7 @@ impl HeapModel {
                 let Some(raw) =
                     self.read_buffer_u32(capture, frame, sequence, record.buffer, field_offset)
                 else {
-                    return self.fallback_binding(capture, state, binding, stages, sequence, edges);
+                    return self.fallback_binding(capture, state, binding, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -730,15 +806,7 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(
-                    capture,
-                    state,
-                    binding.kind,
-                    offset,
-                    stages,
-                    sequence,
-                    edges,
-                )
+                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
             }
             MappingSource::ShaderRecordData { offset } => {
                 let Some(record) = record else {
@@ -809,7 +877,6 @@ impl HeapModel {
         kind: BindingKind,
         descriptor_offset: u64,
         stages: u64,
-        sequence: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let Some(heap) = state.heap.resource_heap else {
@@ -820,13 +887,13 @@ impl HeapModel {
         }
         let Some((memory, memory_offset)) = heap_memory_offset(capture, heap, descriptor_offset)
         else {
-            return self.fallback_kind(capture, state, kind, stages, sequence, edges);
+            return self.fallback_kind(capture, state, kind, stages, edges);
         };
-        let Some(record) = self.latest(memory, memory_offset, sequence) else {
-            return self.fallback_kind(capture, state, kind, stages, sequence, edges);
+        let Some(record) = self.current(memory, memory_offset) else {
+            return self.fallback_kind(capture, state, kind, stages, edges);
         };
         if !descriptor_matches(kind, &record.resource) {
-            return self.fallback_kind(capture, state, kind, stages, sequence, edges);
+            return self.fallback_kind(capture, state, kind, stages, edges);
         }
         push_heap_range(
             capture,
@@ -847,10 +914,9 @@ impl HeapModel {
         state: &DrawState,
         binding: &Binding,
         stages: u64,
-        sequence: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
-        self.fallback_kind(capture, state, binding.kind, stages, sequence, edges)
+        self.fallback_kind(capture, state, binding.kind, stages, edges)
     }
 
     fn fallback_kind(
@@ -859,7 +925,6 @@ impl HeapModel {
         state: &DrawState,
         kind: BindingKind,
         stages: u64,
-        sequence: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let Some(heap) = state.heap.resource_heap else {
@@ -873,17 +938,11 @@ impl HeapModel {
         };
         push_whole_heap_read(capture, heap, stages, edges, true)?;
         let (access, detail) = kind_detail(kind, stages);
-        for ((candidate, _), records) in self.descriptors.range((memory, start)..(memory, end)) {
-            if *candidate != memory {
+        let descriptors = self.descriptors.borrow();
+        for (&(candidate, _), record) in descriptors.range((memory, start)..(memory, end)) {
+            if candidate != memory {
                 continue;
             }
-            let Some(record) = records
-                .iter()
-                .rev()
-                .find(|record| record.sequence < sequence)
-            else {
-                continue;
-            };
             if !descriptor_matches(kind, &record.resource) {
                 continue;
             }
@@ -898,7 +957,6 @@ impl HeapModel {
         state: &DrawState,
         mappings: &[ShaderMapping],
         stages: u64,
-        sequence: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let heap_used = mappings.iter().any(|mapping| {
@@ -925,22 +983,48 @@ impl HeapModel {
         if let Some(sampler_heap) = state.heap.sampler_heap {
             push_whole_heap_read(capture, sampler_heap, stages, edges, false)?;
         }
-        for ((candidate, _), records) in self.descriptors.range((memory, start)..(memory, end)) {
-            if *candidate != memory {
+        let descriptors = self.descriptors.borrow();
+        for (&(candidate, _), record) in descriptors.range((memory, start)..(memory, end)) {
+            if candidate != memory {
                 continue;
             }
-            let Some(record) = records
-                .iter()
-                .rev()
-                .find(|record| record.sequence < sequence)
-            else {
-                continue;
-            };
             let (access, detail) = descriptor_detail(&record.resource, stages);
             push_resource_descriptor(capture, &record.resource, access, detail, edges)?;
         }
         Ok(())
     }
+}
+
+fn invalidate_range(
+    descriptors: &mut BTreeMap<(ObjectId, u64), DescriptorRecord>,
+    memory: ObjectId,
+    start: u64,
+    end: u64,
+) {
+    if end <= start {
+        return;
+    }
+    let stale: Vec<(ObjectId, u64)> = descriptors
+        .range((memory, 0)..(memory, end))
+        .filter(|((candidate, offset), record)| {
+            *candidate == memory
+                && *offset < end
+                && offset.saturating_add(record.range_size.max(1)) > start
+        })
+        .map(|(key, _)| *key)
+        .collect();
+    for key in stale {
+        descriptors.remove(&key);
+    }
+}
+
+fn buffer_memory(capture: &Capture, buffer: ObjectId) -> Option<(ObjectId, u64, u64)> {
+    let entry = capture.objects.get(buffer)?;
+    let Object::Buffer(record) = &entry.object else {
+        return None;
+    };
+    let memory = record.memory.memory?;
+    Some((memory, record.memory.offset, record.size))
 }
 
 fn active_stages<'a>(

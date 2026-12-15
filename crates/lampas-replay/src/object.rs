@@ -2680,6 +2680,30 @@ impl Scene {
                 })
                 .format(vk::Format::from_raw(custom.format as i32))
         });
+        let mut border_index = match (
+            sampler.custom_border_color_index,
+            sampler.custom_border_color.as_ref(),
+        ) {
+            (Some(index), Some(color)) => {
+                if matches!(
+                    sampler.border_color,
+                    crate::context::BORDER_COLOR_FLOAT_CUSTOM_EXT
+                        | crate::context::BORDER_COLOR_INT_CUSTOM_EXT
+                ) {
+                    context.ensure_custom_border_color(index, color)?;
+                }
+                Some(crate::context::SamplerCustomBorderColorIndexCreateInfo {
+                    s_type: crate::context::SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    index,
+                })
+            }
+            _ => None,
+        };
+        if let (Some(custom), Some(index)) = (custom_border.as_mut(), border_index.as_mut()) {
+            custom.p_next =
+                (index as *const crate::context::SamplerCustomBorderColorIndexCreateInfo).cast();
+        }
         let mut reduction = sampler.reduction_mode.map(|mode| {
             vk::SamplerReductionModeCreateInfo::default()
                 .reduction_mode(vk::SamplerReductionMode::from_raw(mode as i32))

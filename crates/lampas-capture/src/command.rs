@@ -546,37 +546,6 @@ pub(crate) unsafe fn host_ranges_detail(
     ))
 }
 
-pub(crate) unsafe fn host_ranges_captured(count: u32, ranges: *const std::ffi::c_void) -> bool {
-    if count == 0 {
-        return true;
-    }
-    if ranges.is_null() {
-        return false;
-    }
-    let ranges =
-        unsafe { std::slice::from_raw_parts(ranges as *const HostAddressRange, count as usize) };
-    ranges.iter().all(|range| {
-        if range.size == 0 {
-            return true;
-        }
-        if range.address.is_null() {
-            return false;
-        }
-        let Some((memory, _)) = state::memory_at_pointer(range.address as usize, range.size as u64)
-        else {
-            return false;
-        };
-        let owners = state::memory_buffer_owners(memory);
-        if owners.is_empty() {
-            return false;
-        }
-        for owner in owners {
-            state::reference_resource(owner);
-        }
-        true
-    })
-}
-
 unsafe fn record_bind_heap(
     entry: &crate::state::RecordingEntry,
     sampler: bool,
@@ -6308,11 +6277,5 @@ mod tests {
                 xxhash_rust::xxh3::xxh3_64(&second)
             ))
         );
-    }
-
-    #[test]
-    fn empty_host_ranges_are_captured_but_a_missing_list_is_not() {
-        assert!(unsafe { host_ranges_captured(0, std::ptr::null()) });
-        assert!(!unsafe { host_ranges_captured(1, std::ptr::null()) });
     }
 }

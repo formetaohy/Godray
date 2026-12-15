@@ -1676,6 +1676,7 @@ pub struct Frame {
     pub queues: Vec<QueueTree>,
     pub warnings: Vec<String>,
     pub unordered: Vec<UnorderedSpan>,
+    pub address_patches: Vec<crate::heap::AddressPatch>,
 }
 
 type DiscardedSubresource = (ObjectId, lampas_image::ImageAspect, u32, u32);
@@ -1799,6 +1800,7 @@ impl Frame {
         }
         let mut warnings = walker.warnings;
         let unordered = crate::order::analyze(capture, frame, &walker.events, &mut warnings)?;
+        let address_patches = walker.heap.address_patches();
         Ok(Self {
             frame,
             events: walker.events,
@@ -1807,6 +1809,7 @@ impl Frame {
             queues,
             warnings,
             unordered,
+            address_patches,
         })
     }
 
@@ -2009,6 +2012,7 @@ impl<'a> Walker<'a> {
             };
             self.command_ordinal = None;
             self.enter_queue(queue, submission);
+            self.heap.advance_to(submission);
             match operation {
                 FrameOp::Submit(submission) => {
                     for recording in &submission.command_buffers {
@@ -2371,6 +2375,7 @@ impl<'a> Walker<'a> {
         label: String,
         edges: Vec<ResourceEdge>,
     ) -> usize {
+        self.heap.apply_event_writes(self.capture, &edges);
         let index = self.push_leaf(kind, label);
         self.events[index].edges = edges;
         index
@@ -2383,6 +2388,7 @@ impl<'a> Walker<'a> {
         edges: Vec<ResourceEdge>,
         bind_point: u32,
     ) -> usize {
+        self.heap.apply_event_writes(self.capture, &edges);
         let index = self.push_leaf_at(kind, label, bind_point);
         self.events[index].edges = edges;
         index
@@ -2406,6 +2412,7 @@ impl<'a> Walker<'a> {
     }
 
     fn open_with(&mut self, kind: EventKind, label: String, edges: Vec<ResourceEdge>) -> usize {
+        self.heap.apply_event_writes(self.capture, &edges);
         let index = self.push_event(kind, label);
         self.events[index].edges = edges;
         self.stack.push((index, kind));
@@ -3923,6 +3930,21 @@ impl<'a> Walker<'a> {
                 regions,
             } => {
                 let label = format!("CopyBuffer({} regions)", regions.len());
+                let copied = self.heap.copy_snapshot(
+                    self.capture,
+                    &regions
+                        .iter()
+                        .map(|region| {
+                            (
+                                *source,
+                                region.source_offset,
+                                *destination,
+                                region.destination_offset,
+                                region.size,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
                 let mut edges = Vec::new();
                 let mut flows = Vec::new();
                 for region in regions {
@@ -3975,6 +3997,7 @@ impl<'a> Walker<'a> {
                 }
                 let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
                 self.events[index].flows = flows;
+                self.heap.apply_copied(copied);
             }
             Command::CopyBufferImage {
                 buffer,
@@ -4635,6 +4658,21 @@ impl<'a> Walker<'a> {
             }
             Command::CopyMemory { regions } => {
                 let label = format!("CopyMemory({} regions)", regions.len());
+                let copied = self.heap.copy_snapshot(
+                    self.capture,
+                    &regions
+                        .iter()
+                        .map(|region| {
+                            (
+                                region.source.buffer,
+                                region.source.offset,
+                                region.destination.buffer,
+                                region.destination.offset,
+                                region.source_size.min(region.destination_size),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
                 let mut edges = Vec::new();
                 let mut flows = Vec::new();
                 for region in regions {
@@ -4689,6 +4727,7 @@ impl<'a> Walker<'a> {
                 }
                 let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
                 self.events[index].flows = flows;
+                self.heap.apply_copied(copied);
             }
             Command::CopyMemoryImage {
                 image,

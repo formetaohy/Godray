@@ -27,6 +27,7 @@ fn sampler() -> Sampler {
         border_color: 1,
         unnormalized: false,
         custom_border_color: None,
+        custom_border_color_index: None,
         reduction_mode: None,
         ycbcr_conversion: Some(ObjectId::from_raw(9)),
     }

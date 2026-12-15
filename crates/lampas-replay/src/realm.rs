@@ -31,6 +31,7 @@ pub struct Realm {
     pub render_pass2: bool,
     pub device_index: usize,
     pub name: String,
+    pub registered_border_colors: std::sync::Mutex<BTreeMap<u32, ([u32; 4], u32)>>,
 }
 
 impl Realm {
@@ -323,7 +324,58 @@ impl Realm {
             render_pass2: profile.render_pass2(),
             device_index,
             name,
+            registered_border_colors: std::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn ensure_custom_border_color(
+        &self,
+        index: u32,
+        color: &lampas_model::vulkan::SamplerCustomBorderColor,
+    ) -> Result<(), Error> {
+        let mut registered = self
+            .registered_border_colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (color.color, color.format);
+        if registered.get(&index) == Some(&key) {
+            return Ok(());
+        }
+        if registered.remove(&index).is_some() {
+            let unregister = self
+                .optional
+                .unregister_custom_border_color
+                .ok_or(Error::MissingExtension(
+                    "vkUnregisterCustomBorderColorEXT, which replay needs to replace a registered custom border color",
+                ))?;
+            unsafe { unregister(self.device.handle(), index) };
+        }
+        let register = self
+            .optional
+            .register_custom_border_color
+            .ok_or(Error::MissingExtension(
+                "vkRegisterCustomBorderColorEXT, which replay needs for indexed custom border colors",
+            ))?;
+        let info = vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue {
+                uint32: color.color,
+            })
+            .format(vk::Format::from_raw(color.format as i32));
+        let mut requested = index;
+        let result = unsafe { register(self.device.handle(), &info, vk::TRUE, &mut requested) };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkRegisterCustomBorderColorEXT",
+                source: result,
+            });
+        }
+        if requested != index {
+            return Err(Error::UnsupportedCapture(format!(
+                "replay requested custom border color index {index}, but the device registered it at {requested} instead"
+            )));
+        }
+        registered.insert(index, key);
+        Ok(())
     }
 
     pub fn queue(&self, id: u32) -> Result<vk::Queue, Error> {
@@ -721,6 +773,9 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_sampler_heap: None,
         cmd_push_data: None,
         write_resource_descriptors: None,
+        write_sampler_descriptors: None,
+        register_custom_border_color: None,
+        unregister_custom_border_color: None,
         bind_shading_rate_image: None,
         set_viewport_shading_rate_palette: None,
         set_shading_rate_image_enable: None,
@@ -887,6 +942,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
     extended!(cmd_push_data, c"vkCmdPushDataEXT");
     extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");
+    extended!(write_sampler_descriptors, c"vkWriteSamplerDescriptorsEXT");
+    extended!(
+        register_custom_border_color,
+        c"vkRegisterCustomBorderColorEXT"
+    );
+    extended!(
+        unregister_custom_border_color,
+        c"vkUnregisterCustomBorderColorEXT"
+    );
     extended!(bind_shading_rate_image, c"vkCmdBindShadingRateImageNV");
     extended!(
         set_viewport_shading_rate_palette,
