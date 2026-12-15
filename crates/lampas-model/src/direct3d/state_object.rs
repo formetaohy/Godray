@@ -239,6 +239,10 @@ pub enum StateSubobject {
         entrypoints: Vec<NodeId>,
         nodes: Vec<WorkGraphNode>,
     },
+    Psdb {
+        session: Option<ObjectId>,
+        flags: u32,
+    },
 }
 
 impl StateSubobject {
@@ -259,6 +263,7 @@ impl StateSubobject {
             Self::Flags { .. } => 12,
             Self::GenericProgram { .. } => 13,
             Self::WorkGraph { .. } => 14,
+            Self::Psdb { .. } => 15,
         }
     }
 
@@ -350,6 +355,10 @@ impl StateSubobject {
                     node.encode(writer)?;
                 }
             }
+            Self::Psdb { session, flags } => {
+                put_option_object(writer, *session);
+                writer.u32(*flags);
+            }
         }
         Ok(())
     }
@@ -438,6 +447,10 @@ impl StateSubobject {
                     nodes,
                 })
             }
+            15 => Ok(Self::Psdb {
+                session: get_option_object(reader)?,
+                flags: reader.u32()?,
+            }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d state subobject",
                 value: u32::from(value),

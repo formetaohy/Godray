@@ -906,6 +906,373 @@ impl DiscardRegion {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferRegionCopy {
+    pub destination: ObjectId,
+    pub destination_offset: u64,
+    pub source: ObjectId,
+    pub source_offset: u64,
+    pub size: u64,
+}
+
+impl BufferRegionCopy {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.destination.raw());
+        writer.u64(self.destination_offset);
+        writer.u32(self.source.raw());
+        writer.u64(self.source_offset);
+        writer.u64(self.size);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            destination: ObjectId::from_raw(reader.u32()?),
+            destination_offset: reader.u64()?,
+            source: ObjectId::from_raw(reader.u32()?),
+            source_offset: reader.u64()?,
+            size: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceCopyPair {
+    pub destination: ObjectId,
+    pub source: ObjectId,
+}
+
+impl ResourceCopyPair {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.destination.raw());
+        writer.u32(self.source.raw());
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            destination: ObjectId::from_raw(reader.u32()?),
+            source: ObjectId::from_raw(reader.u32()?),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureCopyRegion {
+    pub destination_x: u32,
+    pub destination_y: u32,
+    pub destination_z: u32,
+    pub source_box: Option<Box3D>,
+}
+
+impl TextureCopyRegion {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.destination_x);
+        writer.u32(self.destination_y);
+        writer.u32(self.destination_z);
+        match self.source_box {
+            Some(source_box) => {
+                writer.bool(true);
+                source_box.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            destination_x: reader.u32()?,
+            destination_y: reader.u32()?,
+            destination_z: reader.u32()?,
+            source_box: if reader.bool()? {
+                Some(Box3D::decode(reader)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextureCopyDesc {
+    TextureToTexture {
+        destination: ObjectId,
+        destination_subresource: u32,
+        source: ObjectId,
+        source_subresource: u32,
+    },
+    BufferToTexture {
+        buffer: ObjectId,
+        texture: ObjectId,
+        subresource: u32,
+        offset: u64,
+        footprint: SubresourceFootprint,
+    },
+    TextureToBuffer {
+        buffer: ObjectId,
+        texture: ObjectId,
+        subresource: u32,
+        offset: u64,
+        footprint: SubresourceFootprint,
+    },
+}
+
+impl TextureCopyDesc {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::TextureToTexture {
+                destination,
+                destination_subresource,
+                source,
+                source_subresource,
+            } => {
+                writer.u8(0);
+                writer.u32(destination.raw());
+                writer.u32(*destination_subresource);
+                writer.u32(source.raw());
+                writer.u32(*source_subresource);
+            }
+            Self::BufferToTexture {
+                buffer,
+                texture,
+                subresource,
+                offset,
+                footprint,
+            } => {
+                writer.u8(1);
+                writer.u32(buffer.raw());
+                writer.u32(texture.raw());
+                writer.u32(*subresource);
+                writer.u64(*offset);
+                footprint.encode(writer);
+            }
+            Self::TextureToBuffer {
+                buffer,
+                texture,
+                subresource,
+                offset,
+                footprint,
+            } => {
+                writer.u8(2);
+                writer.u32(buffer.raw());
+                writer.u32(texture.raw());
+                writer.u32(*subresource);
+                writer.u64(*offset);
+                footprint.encode(writer);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let tag = reader.u8()?;
+        if tag == 0 {
+            return Ok(Self::TextureToTexture {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_subresource: reader.u32()?,
+                source: ObjectId::from_raw(reader.u32()?),
+                source_subresource: reader.u32()?,
+            });
+        }
+        if tag != 1 && tag != 2 {
+            return Err(Error::UnknownTag {
+                kind: "direct3d texture copy desc",
+                value: u32::from(tag),
+            });
+        }
+        let buffer = ObjectId::from_raw(reader.u32()?);
+        let texture = ObjectId::from_raw(reader.u32()?);
+        let subresource = reader.u32()?;
+        let offset = reader.u64()?;
+        let footprint = SubresourceFootprint::decode(reader)?;
+        if tag == 1 {
+            Ok(Self::BufferToTexture {
+                buffer,
+                texture,
+                subresource,
+                offset,
+                footprint,
+            })
+        } else {
+            Ok(Self::TextureToBuffer {
+                buffer,
+                texture,
+                subresource,
+                offset,
+                footprint,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureCopyBatch {
+    pub desc: TextureCopyDesc,
+    pub regions: Vec<TextureCopyRegion>,
+}
+
+impl TextureCopyBatch {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.desc.encode(writer);
+        writer.count(self.regions.len())?;
+        for region in &self.regions {
+            region.encode(writer);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let desc = TextureCopyDesc::decode(reader)?;
+        let count = reader.count()?;
+        let mut regions = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            regions.push(TextureCopyRegion::decode(reader)?);
+        }
+        Ok(Self { desc, regions })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FenceWait {
+    pub fence: ObjectId,
+    pub value: u64,
+}
+
+impl FenceWait {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.fence.raw());
+        writer.u64(self.value);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            fence: ObjectId::from_raw(reader.u32()?),
+            value: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundRenderTargetClear {
+    pub slot: u32,
+    pub clear_value: [u8; 16],
+    pub regions: Option<Vec<Box3D>>,
+}
+
+impl BoundRenderTargetClear {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.slot);
+        writer.bytes(&self.clear_value);
+        match &self.regions {
+            Some(regions) => {
+                writer.bool(true);
+                writer.count(regions.len())?;
+                for region in regions {
+                    region.encode(writer);
+                }
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let slot = reader.u32()?;
+        let clear_value = get_bytes16(reader)?;
+        let regions = if reader.bool()? {
+            let count = reader.count()?;
+            let mut regions = Vec::with_capacity(count.min(1 << 16));
+            for _ in 0..count {
+                regions.push(Box3D::decode(reader)?);
+            }
+            Some(regions)
+        } else {
+            None
+        };
+        Ok(Self {
+            slot,
+            clear_value,
+            regions,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearTextureDesc {
+    pub texture: ObjectId,
+    pub subresource_index: u32,
+    pub clear_value: [u8; 16],
+    pub format: u32,
+    pub region: Option<Box3D>,
+}
+
+impl ClearTextureDesc {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.texture.raw());
+        writer.u32(self.subresource_index);
+        writer.bytes(&self.clear_value);
+        writer.u32(self.format);
+        match self.region {
+            Some(region) => {
+                writer.bool(true);
+                region.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            texture: ObjectId::from_raw(reader.u32()?),
+            subresource_index: reader.u32()?,
+            clear_value: get_bytes16(reader)?,
+            format: reader.u32()?,
+            region: if reader.bool()? {
+                Some(Box3D::decode(reader)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferFillDesc {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub fill_value: [u8; 16],
+    pub format: u32,
+    pub raw_pattern_size_in_bytes: u32,
+    pub repeat_count: u32,
+}
+
+impl BufferFillDesc {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.buffer.raw());
+        writer.u64(self.offset);
+        writer.bytes(&self.fill_value);
+        writer.u32(self.format);
+        writer.u32(self.raw_pattern_size_in_bytes);
+        writer.u32(self.repeat_count);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            fill_value: get_bytes16(reader)?,
+            format: reader.u32()?,
+            raw_pattern_size_in_bytes: reader.u32()?,
+            repeat_count: reader.u32()?,
+        })
+    }
+}
+
+fn get_bytes16(reader: &mut Reader<'_>) -> Result<[u8; 16]> {
+    let mut bytes = [0u8; 16];
+    for byte in &mut bytes {
+        *byte = reader.u8()?;
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     CopyBufferRegion {
@@ -1204,6 +1571,66 @@ pub enum Command {
     ExecuteMetaCommand {
         meta_command: ObjectId,
         payload: MetaCommandPayload,
+    },
+    CopyBufferRegions {
+        regions: Vec<BufferRegionCopy>,
+    },
+    CopyTextureRegions {
+        copies: Vec<TextureCopyBatch>,
+    },
+    CopyResources {
+        pairs: Vec<ResourceCopyPair>,
+    },
+    CopyTilesAsync {
+        resource: ObjectId,
+        start: super::queue::TileCoordinate,
+        region_size: super::queue::TileRegionSize,
+        buffer: ObjectId,
+        buffer_offset: u64,
+        flags: u32,
+    },
+    ResolveSubresourceRegionAsync {
+        destination: ObjectId,
+        destination_subresource: u32,
+        destination_x: u32,
+        destination_y: u32,
+        source: ObjectId,
+        source_subresource: u32,
+        source_rect: Option<Rect>,
+        format: u32,
+        resolve_mode: u32,
+    },
+    ResolveQueryDataAsync {
+        heap: ObjectId,
+        query_type: u32,
+        start_index: u32,
+        query_count: u32,
+        destination: ObjectId,
+        destination_offset: u64,
+    },
+    ClearBoundDepthStencilView {
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        regions: Vec<Box3D>,
+    },
+    ClearBoundRenderTargetViews {
+        targets: Vec<BoundRenderTargetClear>,
+    },
+    ClearTextureSubresources {
+        clears: Vec<ClearTextureDesc>,
+    },
+    FillBuffers {
+        fills: Vec<BufferFillDesc>,
+    },
+    FenceWaitBarrier {
+        barriers: Vec<EnhancedBarrier>,
+        fences: Vec<FenceWait>,
+    },
+    FenceSignalBarrier {
+        barriers: Vec<EnhancedBarrier>,
+        fence: ObjectId,
+        value: u64,
     },
 }
 
@@ -1817,6 +2244,154 @@ impl Command {
                 writer.u32(meta_command.raw());
                 payload.encode(writer)?;
             }
+            Self::CopyBufferRegions { regions } => {
+                writer.u8(66);
+                writer.count(regions.len())?;
+                for region in regions {
+                    region.encode(writer);
+                }
+            }
+            Self::CopyTextureRegions { copies } => {
+                writer.u8(67);
+                writer.count(copies.len())?;
+                for copy in copies {
+                    copy.encode(writer)?;
+                }
+            }
+            Self::CopyResources { pairs } => {
+                writer.u8(68);
+                writer.count(pairs.len())?;
+                for pair in pairs {
+                    pair.encode(writer);
+                }
+            }
+            Self::CopyTilesAsync {
+                resource,
+                start,
+                region_size,
+                buffer,
+                buffer_offset,
+                flags,
+            } => {
+                writer.u8(69);
+                writer.u32(resource.raw());
+                writer.u32(start.x);
+                writer.u32(start.y);
+                writer.u32(start.z);
+                writer.u32(start.subresource);
+                writer.u32(region_size.num_tiles);
+                writer.bool(region_size.use_box);
+                writer.u32(region_size.width);
+                writer.u16(region_size.height);
+                writer.u16(region_size.depth);
+                writer.u32(buffer.raw());
+                writer.u64(*buffer_offset);
+                writer.u32(*flags);
+            }
+            Self::ResolveSubresourceRegionAsync {
+                destination,
+                destination_subresource,
+                destination_x,
+                destination_y,
+                source,
+                source_subresource,
+                source_rect,
+                format,
+                resolve_mode,
+            } => {
+                writer.u8(70);
+                writer.u32(destination.raw());
+                writer.u32(*destination_subresource);
+                writer.u32(*destination_x);
+                writer.u32(*destination_y);
+                writer.u32(source.raw());
+                writer.u32(*source_subresource);
+                match source_rect {
+                    Some(rect) => {
+                        writer.bool(true);
+                        rect.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
+                writer.u32(*format);
+                writer.u32(*resolve_mode);
+            }
+            Self::ResolveQueryDataAsync {
+                heap,
+                query_type,
+                start_index,
+                query_count,
+                destination,
+                destination_offset,
+            } => {
+                writer.u8(71);
+                writer.u32(heap.raw());
+                writer.u32(*query_type);
+                writer.u32(*start_index);
+                writer.u32(*query_count);
+                writer.u32(destination.raw());
+                writer.u64(*destination_offset);
+            }
+            Self::ClearBoundDepthStencilView {
+                flags,
+                depth,
+                stencil,
+                regions,
+            } => {
+                writer.u8(72);
+                writer.u32(*flags);
+                writer.f32(*depth);
+                writer.u8(*stencil);
+                writer.count(regions.len())?;
+                for region in regions {
+                    region.encode(writer);
+                }
+            }
+            Self::ClearBoundRenderTargetViews { targets } => {
+                writer.u8(73);
+                writer.count(targets.len())?;
+                for target in targets {
+                    target.encode(writer)?;
+                }
+            }
+            Self::ClearTextureSubresources { clears } => {
+                writer.u8(74);
+                writer.count(clears.len())?;
+                for clear in clears {
+                    clear.encode(writer);
+                }
+            }
+            Self::FillBuffers { fills } => {
+                writer.u8(75);
+                writer.count(fills.len())?;
+                for fill in fills {
+                    fill.encode(writer);
+                }
+            }
+            Self::FenceWaitBarrier { barriers, fences } => {
+                writer.u8(76);
+                writer.count(barriers.len())?;
+                for barrier in barriers {
+                    barrier.encode(writer);
+                }
+                writer.count(fences.len())?;
+                for fence in fences {
+                    fence.encode(writer);
+                }
+            }
+            Self::FenceSignalBarrier {
+                barriers,
+                fence,
+                value,
+            } => {
+                writer.u8(77);
+                writer.count(barriers.len())?;
+                for barrier in barriers {
+                    barrier.encode(writer);
+                }
+                writer.u32(fence.raw());
+                writer.u64(*value);
+            }
         }
         Ok(())
     }
@@ -2258,6 +2833,142 @@ impl Command {
                 meta_command: ObjectId::from_raw(reader.u32()?),
                 payload: MetaCommandPayload::decode(reader)?,
             }),
+            66 => {
+                let count = reader.count()?;
+                let mut regions = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    regions.push(BufferRegionCopy::decode(reader)?);
+                }
+                Ok(Self::CopyBufferRegions { regions })
+            }
+            67 => {
+                let count = reader.count()?;
+                let mut copies = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    copies.push(TextureCopyBatch::decode(reader)?);
+                }
+                Ok(Self::CopyTextureRegions { copies })
+            }
+            68 => {
+                let count = reader.count()?;
+                let mut pairs = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    pairs.push(ResourceCopyPair::decode(reader)?);
+                }
+                Ok(Self::CopyResources { pairs })
+            }
+            69 => {
+                let resource = ObjectId::from_raw(reader.u32()?);
+                let start = super::queue::TileCoordinate {
+                    x: reader.u32()?,
+                    y: reader.u32()?,
+                    z: reader.u32()?,
+                    subresource: reader.u32()?,
+                };
+                let region_size = super::queue::TileRegionSize {
+                    num_tiles: reader.u32()?,
+                    use_box: reader.bool()?,
+                    width: reader.u32()?,
+                    height: reader.u16()?,
+                    depth: reader.u16()?,
+                };
+                Ok(Self::CopyTilesAsync {
+                    resource,
+                    start,
+                    region_size,
+                    buffer: ObjectId::from_raw(reader.u32()?),
+                    buffer_offset: reader.u64()?,
+                    flags: reader.u32()?,
+                })
+            }
+            70 => Ok(Self::ResolveSubresourceRegionAsync {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_subresource: reader.u32()?,
+                destination_x: reader.u32()?,
+                destination_y: reader.u32()?,
+                source: ObjectId::from_raw(reader.u32()?),
+                source_subresource: reader.u32()?,
+                source_rect: if reader.bool()? {
+                    Some(Rect::decode(reader)?)
+                } else {
+                    None
+                },
+                format: reader.u32()?,
+                resolve_mode: reader.u32()?,
+            }),
+            71 => Ok(Self::ResolveQueryDataAsync {
+                heap: ObjectId::from_raw(reader.u32()?),
+                query_type: reader.u32()?,
+                start_index: reader.u32()?,
+                query_count: reader.u32()?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_offset: reader.u64()?,
+            }),
+            72 => {
+                let flags = reader.u32()?;
+                let depth = reader.f32()?;
+                let stencil = reader.u8()?;
+                let count = reader.count()?;
+                let mut regions = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    regions.push(Box3D::decode(reader)?);
+                }
+                Ok(Self::ClearBoundDepthStencilView {
+                    flags,
+                    depth,
+                    stencil,
+                    regions,
+                })
+            }
+            73 => {
+                let count = reader.count()?;
+                let mut targets = Vec::with_capacity(count.min(8));
+                for _ in 0..count {
+                    targets.push(BoundRenderTargetClear::decode(reader)?);
+                }
+                Ok(Self::ClearBoundRenderTargetViews { targets })
+            }
+            74 => {
+                let count = reader.count()?;
+                let mut clears = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    clears.push(ClearTextureDesc::decode(reader)?);
+                }
+                Ok(Self::ClearTextureSubresources { clears })
+            }
+            75 => {
+                let count = reader.count()?;
+                let mut fills = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    fills.push(BufferFillDesc::decode(reader)?);
+                }
+                Ok(Self::FillBuffers { fills })
+            }
+            76 => {
+                let barrier_count = reader.count()?;
+                let mut barriers = Vec::with_capacity(barrier_count.min(1 << 16));
+                for _ in 0..barrier_count {
+                    barriers.push(EnhancedBarrier::decode(reader)?);
+                }
+                let fence_count = reader.count()?;
+                let mut fences = Vec::with_capacity(fence_count.min(1 << 16));
+                for _ in 0..fence_count {
+                    fences.push(FenceWait::decode(reader)?);
+                }
+                Ok(Self::FenceWaitBarrier { barriers, fences })
+            }
+            77 => {
+                let barrier_count = reader.count()?;
+                let mut barriers = Vec::with_capacity(barrier_count.min(1 << 16));
+                for _ in 0..barrier_count {
+                    barriers.push(EnhancedBarrier::decode(reader)?);
+                }
+                Ok(Self::FenceSignalBarrier {
+                    barriers,
+                    fence: ObjectId::from_raw(reader.u32()?),
+                    value: reader.u64()?,
+                })
+            }
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",
                 value: u32::from(value),

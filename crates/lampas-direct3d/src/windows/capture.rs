@@ -20,6 +20,7 @@ use windows::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, HRESULT, Interface};
 
+use crate::windows::agility::{self, ClearData};
 use crate::windows::barrier as barrier_state;
 use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
@@ -39,6 +40,7 @@ pub(super) static ORIGINAL_CREATE_FACTORY_0: AtomicUsize = AtomicUsize::new(0);
 pub(super) static ORIGINAL_CREATE_FACTORY_1: AtomicUsize = AtomicUsize::new(0);
 pub(super) static ORIGINAL_CREATE_FACTORY_2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_GET_INTERFACE: AtomicUsize = AtomicUsize::new(0);
 type WrapperEntry = (usize, Kind, u32);
 static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
 
@@ -94,6 +96,8 @@ enum Kind {
     StateObjectProperties,
     MetaCommand,
     ProtectedSession,
+    ShaderCacheSession,
+    ApplicationIdentity,
 }
 
 impl Kind {
@@ -116,6 +120,8 @@ impl Kind {
             Self::StateObjectProperties => "state object properties",
             Self::MetaCommand => "meta command",
             Self::ProtectedSession => "protected resource session",
+            Self::ShaderCacheSession => "shader cache session",
+            Self::ApplicationIdentity => "application identity",
         }
     }
 }
@@ -262,6 +268,9 @@ struct State {
     query_types: BTreeMap<u32, u32>,
     descriptors: BTreeMap<(u32, u32), md::Descriptor>,
     meta_commands: BTreeMap<u32, LiveMetaCommand>,
+    shader_cache_sessions: BTreeMap<u32, usize>,
+    default_psdb: Option<md::PsdbBinding>,
+    psdb_default_used: bool,
     shared_handles: BTreeMap<usize, SharedHandleTarget>,
     shared_names: BTreeMap<Vec<u16>, SharedHandleTarget>,
     internal: Option<Internal>,
@@ -421,6 +430,9 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         query_types: BTreeMap::new(),
         descriptors: BTreeMap::new(),
         meta_commands: BTreeMap::new(),
+        shader_cache_sessions: BTreeMap::new(),
+        default_psdb: None,
+        psdb_default_used: false,
         shared_handles: BTreeMap::new(),
         shared_names: BTreeMap::new(),
         internal: None,
@@ -456,6 +468,12 @@ unsafe fn install_export_hooks() -> Result<(), String> {
             name: b"D3D12CreateDevice",
             replacement: create_device_hook as *const () as usize,
             original: &ORIGINAL_CREATE_DEVICE,
+        },
+        ExportHook {
+            library: "d3d12.dll",
+            name: b"D3D12GetInterface",
+            replacement: get_interface_hook as *const () as usize,
+            original: &ORIGINAL_GET_INTERFACE,
         },
         ExportHook {
             library: "d3d11.dll",
@@ -665,11 +683,18 @@ unsafe fn ordinal_hook_target(
     }
     let resolved = unsafe { resolve_ordinal_export(module_name, ordinal)? };
     let candidates: &[(&[u8], usize, &'static AtomicUsize)] = if module_name == b"d3d12.dll" {
-        &[(
-            b"D3D12CreateDevice",
-            create_device_hook as *const () as usize,
-            &ORIGINAL_CREATE_DEVICE,
-        )]
+        &[
+            (
+                b"D3D12CreateDevice",
+                create_device_hook as *const () as usize,
+                &ORIGINAL_CREATE_DEVICE,
+            ),
+            (
+                b"D3D12GetInterface",
+                get_interface_hook as *const () as usize,
+                &ORIGINAL_GET_INTERFACE,
+            ),
+        ]
     } else {
         &[
             (
@@ -703,6 +728,11 @@ fn import_hook_target(module: &[u8], name: &[u8]) -> Option<(usize, &'static Ato
         Some((
             create_device_hook as *const () as usize,
             &ORIGINAL_CREATE_DEVICE,
+        ))
+    } else if module == b"d3d12.dll" && name == b"D3D12GetInterface" {
+        Some((
+            get_interface_hook as *const () as usize,
+            &ORIGINAL_GET_INTERFACE,
         ))
     } else if module == b"d3d11.dll" && name == b"D3D11CreateDevice" {
         Some((
@@ -785,6 +815,76 @@ unsafe extern "system" fn create_device_hook(
     result
 }
 
+fn application_identity_table() -> Vec<usize> {
+    let mut table = (0..4).map(forwarder).collect::<Vec<_>>();
+    table[3] = application_identity_set as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn application_identity_set(
+    this: *mut c_void,
+    desc: *const agility::ApplicationDesc,
+    app_id: *const GUID,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() || app_id.is_null() {
+        abort_capture("Direct3D 12 SetApplicationIdentity received a null descriptor");
+    }
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const agility::ApplicationDesc,
+        *const GUID,
+    ) -> HRESULT = unsafe { std::mem::transmute(*original.add(3)) };
+    let result = unsafe { function(wrapper.inner, desc, app_id) };
+    if result.0 < 0 {
+        return result;
+    }
+    let parsed = match unsafe { agility::application_desc_from_windows(desc, app_id) } {
+        Ok(identity) => identity,
+        Err(message) => abort_capture(&message),
+    };
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    guard.records.push(md::Record::ApplicationIdentity(parsed));
+    result
+}
+
+unsafe extern "system" fn get_interface_hook(
+    clsid: *const GUID,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let original = ORIGINAL_GET_INTERFACE.load(Ordering::Acquire);
+    if original == 0 {
+        abort_capture("D3D12GetInterface was called without a captured entry point");
+    }
+    let original: unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(original) };
+    let result = unsafe { original(clsid, riid, output) };
+    if result.0 < 0 || clsid.is_null() || riid.is_null() || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let clsid_value = unsafe { *clsid };
+    let riid_value = unsafe { *riid };
+    if clsid_value != agility::CLSID_APPLICATION_IDENTITY
+        || riid_value != agility::IID_APPLICATION_IDENTITY
+    {
+        return result;
+    }
+    let table = application_identity_table();
+    let wrapped = unsafe { wrap_object(raw, Kind::ApplicationIdentity, 0, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
 unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_void {
     let mut guard = state();
     if guard.device_inner != 0 {
@@ -814,7 +914,7 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         adapter_luid,
     }));
     drop(guard);
-    let slots = std::mem::size_of::<ID3D12Device14_Vtbl>() / 8;
+    let slots = agility::DEVICE_SLOTS;
     let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
     forward_base(&mut table, 6);
     for method in [
@@ -855,9 +955,26 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         std::mem::offset_of!(ID3D12Device9_Vtbl, CreateShaderCacheSession) / 8,
         std::mem::offset_of!(ID3D12Device9_Vtbl, ShaderCacheControl) / 8,
         std::mem::offset_of!(ID3D12Device12_Vtbl, GetResourceAllocationInfo3) / 8,
+        agility::DEVICE15_BASE + agility::DEVICE15_REGISTER_TRIM_NOTIFICATION_CALLBACK,
+        agility::DEVICE15_BASE + agility::DEVICE15_UNREGISTER_TRIM_NOTIFICATION_CALLBACK,
+        agility::DEVICE15_BASE + agility::DEVICE15_RESOLVE_QUERY_DATA,
+        agility::DEVICE16_BASE + agility::DEVICE16_GET_TEXTURE_LAYOUT_COUNT,
+        agility::DEVICE16_BASE + agility::DEVICE16_GET_TEXTURE_LAYOUTS,
+        agility::DEVICE16_BASE + agility::DEVICE16_GET_RESOURCE_ALLOCATION_INFO4,
+        agility::DEVICE16_BASE + agility::DEVICE16_GET_COPYABLE_FOOTPRINTS2,
+        agility::DEVICE16_BASE + agility::DEVICE16_GET_ROW_MAJOR_TEXTURE_LAYOUT_INFO,
+        agility::DEVICE16_BASE + agility::DEVICE16_DELETE_SHADER_CACHE,
+        agility::DEVICE16_BASE + agility::DEVICE16_CHECK_FEATURE_SUPPORT1,
+        agility::DEVICE17_BASE
+            + agility::DEVICE17_GET_LINEAR_ALGEBRA_MATRIX_CONVERSION_DESTINATION_INFO,
     ] {
         forward_slot_number(slot);
     }
+    table[agility::DEVICE16_BASE + agility::DEVICE16_CREATE_SHADER_CACHE_SESSION1] =
+        device_create_shader_cache_session1 as *const () as usize;
+    table
+        [agility::DEVICE17_BASE + agility::DEVICE17_SET_DEFAULT_PRECOMPILED_SHADER_CACHE_SESSION] =
+        device_set_default_precompiled_shader_cache_session as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device1_Vtbl, SetEventOnMultipleFenceCompletion) / 8] =
         device_set_event_on_multiple_fence_completion as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device1_Vtbl, SetResidencyPriority) / 8] =
@@ -1096,6 +1213,9 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
                 ID3D12Device12::IID,
                 ID3D12Device13::IID,
                 ID3D12Device14::IID,
+                agility::IID_DEVICE15,
+                agility::IID_DEVICE16,
+                agility::IID_DEVICE17,
             ]);
         }
         Kind::CommandList => {
@@ -1112,6 +1232,8 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
                 ID3D12GraphicsCommandList8::IID,
                 ID3D12GraphicsCommandList9::IID,
                 ID3D12GraphicsCommandList10::IID,
+                agility::IID_GRAPHICS_COMMAND_LIST11,
+                agility::IID_GRAPHICS_COMMAND_LIST12,
             ]);
         }
         Kind::Queue => {
@@ -1174,6 +1296,16 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             candidates.push(ID3D12ProtectedSession::IID);
             candidates.push(ID3D12ProtectedResourceSession::IID);
             candidates.push(ID3D12ProtectedResourceSession1::IID);
+        }
+        Kind::ShaderCacheSession => {
+            candidates.push(ID3D12Object::IID);
+            candidates.push(ID3D12DeviceChild::IID);
+            candidates.push(ID3D12ShaderCacheSession::IID);
+            candidates.push(agility::IID_SHADER_CACHE_SESSION1);
+        }
+        Kind::ApplicationIdentity => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_APPLICATION_IDENTITY);
         }
     }
     candidates
@@ -1276,6 +1408,9 @@ unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
         } else if kind == Kind::MetaCommand {
             let mut guard = state();
             guard.meta_commands.remove(&object_id);
+        } else if kind == Kind::ShaderCacheSession {
+            let mut guard = state();
+            guard.shader_cache_sessions.remove(&object_id);
         }
     }
     wrapper_registry().remove(&(this as usize));
@@ -1555,6 +1690,29 @@ unsafe fn resolve_state_object(pointer: *mut c_void) -> (Option<ObjectId>, *mut 
         abort_capture("Direct3D 12 referenced an untracked state object");
     }
     (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+}
+
+unsafe fn resolve_shader_cache_session(
+    pointer: *mut c_void,
+) -> Result<(Option<ObjectId>, *mut c_void), String> {
+    if pointer.is_null() {
+        return Ok((None, std::ptr::null_mut()));
+    }
+    let entry = wrapper_registry().get(&(pointer as usize)).copied();
+    let Some((inner, kind, object_id)) = entry else {
+        return Err("Direct3D 12 referenced an untracked shader cache session".to_owned());
+    };
+    if kind != Kind::ShaderCacheSession {
+        return Err(
+            "Direct3D 12 referenced an object that is not a shader cache session".to_owned(),
+        );
+    }
+    Ok((Some(ObjectId::from_raw(object_id)), inner as *mut c_void))
+}
+
+fn capture_psdb_binding() -> (bool, Option<md::PsdbBinding>) {
+    let guard = state();
+    (guard.psdb_default_used, guard.default_psdb)
 }
 
 unsafe fn resolve_meta_command(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
@@ -2109,7 +2267,7 @@ list_slots!(
 );
 
 fn command_list_table() -> Vec<usize> {
-    let slots = std::mem::size_of::<ID3D12GraphicsCommandList10_Vtbl>() / 8;
+    let slots = agility::COMMAND_LIST_SLOTS;
     let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
     forward_base(&mut table, 8);
     table[ListId::Close.slot()] = forwarder(ListId::Close.slot());
@@ -2250,6 +2408,31 @@ fn command_list_table() -> Vec<usize> {
         command_list_set_program as *const () as usize;
     table[std::mem::offset_of!(ID3D12GraphicsCommandList10_Vtbl, DispatchGraph) / 8] =
         command_list_dispatch_graph as *const () as usize;
+    table[agility::COMMAND_LIST11_BASE + agility::COMMAND_LIST11_WAIT_BARRIER] =
+        command_list_wait_barrier as *const () as usize;
+    table[agility::COMMAND_LIST11_BASE + agility::COMMAND_LIST11_SIGNAL_BARRIER] =
+        command_list_signal_barrier as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_COPY_BUFFER_REGIONS] =
+        command_list_copy_buffer_regions as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_COPY_TEXTURE_REGIONS] =
+        command_list_copy_texture_regions as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_COPY_RESOURCES] =
+        command_list_copy_resources as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_COPY_TILES_ASYNC] =
+        command_list_copy_tiles_async as *const () as usize;
+    table
+        [agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_RESOLVE_SUBRESOURCE_REGION_ASYNC] =
+        command_list_resolve_subresource_region_async as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_RESOLVE_QUERY_DATA_ASYNC] =
+        command_list_resolve_query_data_async as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_CLEAR_BOUND_DEPTH_STENCIL_VIEW] =
+        command_list_clear_bound_depth_stencil_view as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_CLEAR_BOUND_RENDER_TARGET_VIEWS] =
+        command_list_clear_bound_render_target_views as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_CLEAR_TEXTURE_SUBRESOURCES] =
+        command_list_clear_texture_subresources as *const () as usize;
+    table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_FILL_BUFFERS] =
+        command_list_fill_buffers as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -3333,6 +3516,7 @@ unsafe extern "system" fn device_create_graphics_pipeline_state(
     }
     let original_root = root_option_raw(&unsafe { &*desc }.pRootSignature);
     let (_, root_inner) = unsafe { resolve_root_signature(original_root) };
+    let psdb = capture_psdb_binding();
     let mut patched = unsafe { std::ptr::read(desc) };
     patched.pRootSignature = unsafe { root_signature_option(root_inner) };
     let vtable = unsafe { device_vtable(wrapper.inner) };
@@ -3374,10 +3558,17 @@ unsafe extern "system" fn device_create_graphics_pipeline_state(
     };
     let id = guard.next_id;
     guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
     guard.records.push(md::Record::Pipeline {
-        id: ObjectId::from_raw(id),
+        id: object,
         pipeline,
     });
+    if psdb.0 {
+        guard.records.push(md::Record::PsdbBinding {
+            object,
+            binding: psdb.1,
+        });
+    }
     drop(guard);
     let wrapped = unsafe { wrap_pipeline_state(raw, id) };
     unsafe { *output = wrapped };
@@ -3396,6 +3587,7 @@ unsafe extern "system" fn device_create_compute_pipeline_state(
     }
     let original_root = root_option_raw(&unsafe { &*desc }.pRootSignature);
     let (_root_id, root_inner) = unsafe { resolve_root_signature(original_root) };
+    let psdb = capture_psdb_binding();
     let mut patched = unsafe { std::ptr::read(desc) };
     patched.pRootSignature = unsafe { root_signature_option(root_inner) };
     let vtable = unsafe { device_vtable(wrapper.inner) };
@@ -3437,10 +3629,17 @@ unsafe extern "system" fn device_create_compute_pipeline_state(
     };
     let id = guard.next_id;
     guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
     guard.records.push(md::Record::Pipeline {
-        id: ObjectId::from_raw(id),
+        id: object,
         pipeline,
     });
+    if psdb.0 {
+        guard.records.push(md::Record::PsdbBinding {
+            object,
+            binding: psdb.1,
+        });
+    }
     drop(guard);
     let wrapped = unsafe { wrap_pipeline_state(raw, id) };
     unsafe { *output = wrapped };
@@ -3462,11 +3661,19 @@ unsafe extern "system" fn device_create_pipeline_state(
             let (id, _) = unsafe { resolve_root_signature(pointer) };
             Ok(id)
         };
-        match pipeline::stream_from_windows(unsafe { &*desc }, &mut resolve_root) {
+        let mut resolve_session = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+            unsafe { resolve_shader_cache_session(pointer).map(|(id, _)| id) }
+        };
+        match pipeline::stream_from_windows(
+            unsafe { &*desc },
+            &mut resolve_root,
+            &mut resolve_session,
+        ) {
             Ok(pipeline) => pipeline,
             Err(message) => abort_capture(&message),
         }
     };
+    let psdb = capture_psdb_binding();
     let built = {
         let guard = state();
         let mut resolve_root = |id: ObjectId| -> *mut c_void {
@@ -3478,7 +3685,17 @@ unsafe extern "system" fn device_create_pipeline_state(
                     abort_capture("Direct3D 12 pipeline referenced a missing root signature")
                 }) as *mut c_void
         };
-        match pipeline::BuiltStreamPipeline::build(&parsed, &mut resolve_root) {
+        let mut resolve_session = |id: ObjectId| -> *mut c_void {
+            guard
+                .shader_cache_sessions
+                .get(&id.raw())
+                .copied()
+                .unwrap_or_else(|| {
+                    abort_capture("Direct3D 12 pipeline referenced a missing shader cache session")
+                }) as *mut c_void
+        };
+        match pipeline::BuiltStreamPipeline::build(&parsed, &mut resolve_root, &mut resolve_session)
+        {
             Ok(built) => built,
             Err(message) => {
                 drop(guard);
@@ -3510,10 +3727,17 @@ unsafe extern "system" fn device_create_pipeline_state(
     }
     let id = guard.next_id;
     guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
     guard.records.push(md::Record::Pipeline {
-        id: ObjectId::from_raw(id),
+        id: object,
         pipeline: parsed,
     });
+    if psdb.0 {
+        guard.records.push(md::Record::PsdbBinding {
+            object,
+            binding: psdb.1,
+        });
+    }
     drop(guard);
     let wrapped = unsafe { wrap_pipeline_state(raw, id) };
     unsafe { *output = wrapped };
@@ -3546,15 +3770,20 @@ unsafe fn create_state_object_common(
             let (id, _) = unsafe { resolve_state_object(pointer) };
             Ok(id)
         };
+        let mut resolve_session = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+            unsafe { resolve_shader_cache_session(pointer).map(|(id, _)| id) }
+        };
         match state_object::from_windows(
             unsafe { &*desc },
             &mut resolve_root,
             &mut resolve_collection,
+            &mut resolve_session,
         ) {
             Ok(parsed) => parsed,
             Err(message) => abort_capture(&message),
         }
     };
+    let psdb = capture_psdb_binding();
     let built = {
         let guard = state();
         let mut resolve_root = |id: ObjectId| -> *mut c_void {
@@ -3575,10 +3804,22 @@ unsafe fn create_state_object_common(
                     abort_capture("Direct3D 12 state object referenced a missing collection")
                 }) as *mut c_void
         };
+        let mut resolve_session = |id: ObjectId| -> *mut c_void {
+            guard
+                .shader_cache_sessions
+                .get(&id.raw())
+                .copied()
+                .unwrap_or_else(|| {
+                    abort_capture(
+                        "Direct3D 12 state object referenced a missing shader cache session",
+                    )
+                }) as *mut c_void
+        };
         match state_object::BuiltStateObject::build(
             &parsed,
             &mut resolve_root,
             &mut resolve_collection,
+            &mut resolve_session,
         ) {
             Ok(built) => built,
             Err(message) => {
@@ -3614,14 +3855,21 @@ unsafe fn create_state_object_common(
     }
     let id = guard.next_id;
     guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
     guard.state_objects.insert(id, raw as usize);
     guard.records.push(md::Record::StateObject {
-        id: ObjectId::from_raw(id),
+        id: object,
         state_object: md::StateObject {
             base: base.map(|(id, _)| id),
             desc: parsed,
         },
     });
+    if psdb.0 {
+        guard.records.push(md::Record::PsdbBinding {
+            object,
+            binding: psdb.1,
+        });
+    }
     drop(guard);
     let table = unsafe { state_object_table() };
     let wrapped = unsafe { wrap_object(raw, Kind::StateObject, id, table) };
@@ -4879,6 +5127,90 @@ unsafe extern "system" fn device_create_command_signature(
     drop(guard);
     let wrapped = unsafe { wrap_object(raw, Kind::CommandSignature, id, table) };
     unsafe { *output = wrapped };
+    result
+}
+
+fn shader_cache_session_table() -> Vec<usize> {
+    let slots = agility::SHADER_CACHE_SESSION1_SLOTS;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn device_create_shader_cache_session1(
+    this: *mut c_void,
+    desc: *const agility::ShaderCacheSessionDesc1,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreateShaderCacheSession1 received a null descriptor");
+    }
+    let result =
+        unsafe { agility::create_shader_cache_session1(wrapper.inner, desc, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let parsed = match unsafe { agility::session_desc_from_windows(desc) } {
+        Ok(desc) => desc,
+        Err(message) => abort_capture(&message),
+    };
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let table = shader_cache_session_table();
+        let wrapped = unsafe { wrap_object(raw, Kind::ShaderCacheSession, 0, table) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.shader_cache_sessions.insert(id, raw as usize);
+    guard.records.push(md::Record::ShaderCacheSession {
+        id: ObjectId::from_raw(id),
+        desc: parsed,
+    });
+    drop(guard);
+    let table = shader_cache_session_table();
+    let wrapped = unsafe { wrap_object(raw, Kind::ShaderCacheSession, id, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_set_default_precompiled_shader_cache_session(
+    this: *mut c_void,
+    session: *mut c_void,
+    flags: u32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (session_id, session_inner) = match unsafe { resolve_shader_cache_session(session) } {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe {
+        agility::set_default_precompiled_shader_cache_session(wrapper.inner, session_inner, flags)
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    match session_id {
+        Some(id) => {
+            guard.default_psdb = Some(md::PsdbBinding { session: id, flags });
+            guard.psdb_default_used = true;
+        }
+        None => {
+            guard.default_psdb = None;
+        }
+    }
     result
 }
 
@@ -7729,13 +8061,26 @@ unsafe extern "system" fn command_list_write_buffer_immediate(
     });
 }
 
-unsafe fn record_enhanced_barriers(
-    wrapper: &Wrapper,
+struct PreparedBarriers {
+    model: Vec<md::EnhancedBarrier>,
+    groups: Vec<D3D12_BARRIER_GROUP>,
+    _globals: Vec<D3D12_GLOBAL_BARRIER>,
+    _textures: Vec<D3D12_TEXTURE_BARRIER>,
+    _buffers: Vec<D3D12_BUFFER_BARRIER>,
+}
+
+unsafe fn prepare_enhanced_barriers(
     count: u32,
     groups: *const D3D12_BARRIER_GROUP,
-) {
+) -> PreparedBarriers {
     if count == 0 {
-        return;
+        return PreparedBarriers {
+            model: Vec::new(),
+            groups: Vec::new(),
+            _globals: Vec::new(),
+            _textures: Vec::new(),
+            _buffers: Vec::new(),
+        };
     }
     if groups.is_null() {
         abort_capture("Direct3D 12 Barrier received a null group array");
@@ -7864,24 +8209,43 @@ unsafe fn record_enhanced_barriers(
             },
         });
     }
+    PreparedBarriers {
+        model,
+        groups: patched_groups,
+        _globals: globals,
+        _textures: textures,
+        _buffers: buffers,
+    }
+}
+
+unsafe fn record_enhanced_barriers(
+    wrapper: &Wrapper,
+    count: u32,
+    groups: *const D3D12_BARRIER_GROUP,
+) {
+    if count == 0 {
+        return;
+    }
+    let prepared = unsafe { prepare_enhanced_barriers(count, groups) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList7_Vtbl) };
     unsafe {
         (vtable.Barrier)(
             wrapper.inner,
-            patched_groups.len() as u32,
-            patched_groups.as_ptr(),
+            prepared.groups.len() as u32,
+            prepared.groups.as_ptr(),
         )
     };
-    let guard = state();
-    if guard.finished {
-        return;
-    }
-    drop(guard);
-    let mut commands = wrapper
-        .commands
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    commands.push(md::Command::EnhancedBarriers { barriers: model });
+    let PreparedBarriers {
+        model,
+        groups,
+        _globals,
+        _textures,
+        _buffers,
+    } = prepared;
+    drop(groups);
+    record_command(wrapper, |_| {
+        Ok(md::Command::EnhancedBarriers { barriers: model })
+    });
 }
 
 unsafe extern "system" fn command_list_enhanced_barrier(
@@ -8156,6 +8520,683 @@ unsafe extern "system" fn command_list_dispatch_graph(
         let input = raytracing::dispatch_graph_from_windows(unsafe { &*desc }, &mut resolve)?;
         Ok(md::Command::DispatchGraph { input })
     });
+}
+
+fn box_from_windows(value: &D3D12_BOX) -> md::Box3D {
+    md::Box3D {
+        left: value.left,
+        top: value.top,
+        front: value.front,
+        right: value.right,
+        bottom: value.bottom,
+        back: value.back,
+    }
+}
+
+unsafe extern "system" fn command_list_wait_barrier(
+    this: *mut c_void,
+    num_barrier_groups: u32,
+    barrier_groups: *const D3D12_BARRIER_GROUP,
+    num_fences: u32,
+    fences: *const *mut c_void,
+    fence_values: *const u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let prepared = unsafe { prepare_enhanced_barriers(num_barrier_groups, barrier_groups) };
+    if num_fences != 0 && (fences.is_null() || fence_values.is_null()) {
+        abort_capture("Direct3D 12 WaitBarrier received a null fence array");
+    }
+    let mut model_fences = Vec::with_capacity(num_fences as usize);
+    let mut fence_inners = Vec::with_capacity(num_fences as usize);
+    for index in 0..num_fences as usize {
+        let (fence, inner) = unsafe { resolve_fence(*fences.add(index)) };
+        let value = unsafe { *fence_values.add(index) };
+        model_fences.push(md::FenceWait { fence, value });
+        fence_inners.push(inner);
+    }
+    let group_count = prepared.groups.len() as u32;
+    let groups_pointer = if prepared.groups.is_empty() {
+        std::ptr::null()
+    } else {
+        prepared.groups.as_ptr()
+    };
+    let fence_pointer = if fence_inners.is_empty() {
+        std::ptr::null()
+    } else {
+        fence_inners.as_ptr()
+    };
+    let values_pointer = if num_fences == 0 {
+        std::ptr::null()
+    } else {
+        fence_values
+    };
+    unsafe {
+        agility::wait_barrier(
+            wrapper.inner,
+            groups_pointer,
+            group_count,
+            fence_pointer,
+            num_fences,
+            values_pointer,
+        )
+    };
+    let PreparedBarriers {
+        model,
+        groups,
+        _globals,
+        _textures,
+        _buffers,
+    } = prepared;
+    drop(groups);
+    record_command(wrapper, |_| {
+        Ok(md::Command::FenceWaitBarrier {
+            barriers: model,
+            fences: model_fences,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_signal_barrier(
+    this: *mut c_void,
+    num_barrier_groups: u32,
+    barrier_groups: *const D3D12_BARRIER_GROUP,
+    fence: *mut c_void,
+    value: u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
+    let prepared = unsafe { prepare_enhanced_barriers(num_barrier_groups, barrier_groups) };
+    let group_count = prepared.groups.len() as u32;
+    let groups_pointer = if prepared.groups.is_empty() {
+        std::ptr::null()
+    } else {
+        prepared.groups.as_ptr()
+    };
+    unsafe {
+        agility::signal_barrier(
+            wrapper.inner,
+            groups_pointer,
+            group_count,
+            fence_inner,
+            value,
+        )
+    };
+    let PreparedBarriers {
+        model,
+        groups,
+        _globals,
+        _textures,
+        _buffers,
+    } = prepared;
+    drop(groups);
+    record_command(wrapper, |_| {
+        Ok(md::Command::FenceSignalBarrier {
+            barriers: model,
+            fence: fence_id,
+            value,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_copy_buffer_regions(
+    this: *mut c_void,
+    num_regions: u32,
+    destination_buffers: *const *mut c_void,
+    destination_offsets: *const u64,
+    source_buffers: *const *mut c_void,
+    source_offsets: *const u64,
+    sizes: *const u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if num_regions != 0
+        && (destination_buffers.is_null()
+            || destination_offsets.is_null()
+            || source_buffers.is_null()
+            || source_offsets.is_null()
+            || sizes.is_null())
+    {
+        abort_capture("Direct3D 12 CopyBufferRegions received a null region array");
+    }
+    let mut model_regions = Vec::with_capacity(num_regions as usize);
+    let mut destination_inners = Vec::with_capacity(num_regions as usize);
+    let mut source_inners = Vec::with_capacity(num_regions as usize);
+    for index in 0..num_regions as usize {
+        let (destination, destination_inner) =
+            unsafe { resolve_resource(*destination_buffers.add(index)) };
+        let (source, source_inner) = unsafe { resolve_resource(*source_buffers.add(index)) };
+        let destination_offset = unsafe { *destination_offsets.add(index) };
+        let source_offset = unsafe { *source_offsets.add(index) };
+        let size = unsafe { *sizes.add(index) };
+        model_regions.push(md::BufferRegionCopy {
+            destination,
+            destination_offset,
+            source,
+            source_offset,
+            size,
+        });
+        destination_inners.push(destination_inner);
+        source_inners.push(source_inner);
+    }
+    let destination_pointer = if destination_inners.is_empty() {
+        std::ptr::null()
+    } else {
+        destination_inners.as_ptr()
+    };
+    let source_pointer = if source_inners.is_empty() {
+        std::ptr::null()
+    } else {
+        source_inners.as_ptr()
+    };
+    unsafe {
+        agility::copy_buffer_regions(
+            wrapper.inner,
+            num_regions,
+            destination_pointer,
+            destination_offsets,
+            source_pointer,
+            source_offsets,
+            sizes,
+        )
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::CopyBufferRegions {
+            regions: model_regions,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_copy_texture_regions(
+    this: *mut c_void,
+    num_descs: u32,
+    copy_descs: *const agility::TextureCopyDesc,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if num_descs != 0 && copy_descs.is_null() {
+        abort_capture("Direct3D 12 CopyTextureRegions received a null descriptor array");
+    }
+    let source = if num_descs == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(copy_descs, num_descs as usize) }
+    };
+    let mut patched_descs = Vec::with_capacity(source.len());
+    let mut model_copies = Vec::with_capacity(source.len());
+    for desc in source {
+        let mut patched = *desc;
+        let model_desc = match desc.kind {
+            0 => {
+                let value = unsafe { desc.data.texture_to_texture };
+                let (destination, destination_inner) =
+                    unsafe { resolve_resource(value.destination) };
+                let (source, source_inner) = unsafe { resolve_resource(value.source) };
+                patched.data = agility::TextureCopyData {
+                    texture_to_texture: agility::TextureTextureCopyDesc {
+                        destination: destination_inner,
+                        destination_subresource: value.destination_subresource,
+                        source: source_inner,
+                        source_subresource: value.source_subresource,
+                    },
+                };
+                md::TextureCopyDesc::TextureToTexture {
+                    destination,
+                    destination_subresource: value.destination_subresource,
+                    source,
+                    source_subresource: value.source_subresource,
+                }
+            }
+            1 | 2 => {
+                let value = unsafe { desc.data.buffer_texture };
+                let (buffer, buffer_inner) = unsafe { resolve_resource(value.buffer) };
+                let (texture, texture_inner) = unsafe { resolve_resource(value.texture) };
+                patched.data = agility::TextureCopyData {
+                    buffer_texture: agility::BufferTextureCopyDesc {
+                        buffer: buffer_inner,
+                        texture: texture_inner,
+                        subresource: value.subresource,
+                        placed_footprint: value.placed_footprint,
+                    },
+                };
+                let footprint = md::SubresourceFootprint {
+                    format: value.placed_footprint.Footprint.Format.0 as u32,
+                    width: value.placed_footprint.Footprint.Width,
+                    height: value.placed_footprint.Footprint.Height,
+                    depth: value.placed_footprint.Footprint.Depth,
+                    row_pitch: value.placed_footprint.Footprint.RowPitch,
+                };
+                let offset = value.placed_footprint.Offset;
+                if desc.kind == 1 {
+                    md::TextureCopyDesc::BufferToTexture {
+                        buffer,
+                        texture,
+                        subresource: value.subresource,
+                        offset,
+                        footprint,
+                    }
+                } else {
+                    md::TextureCopyDesc::TextureToBuffer {
+                        buffer,
+                        texture,
+                        subresource: value.subresource,
+                        offset,
+                        footprint,
+                    }
+                }
+            }
+            value => abort_capture(&format!(
+                "Direct3D 12 CopyTextureRegions received unknown copy type {value}"
+            )),
+        };
+        let mut regions = Vec::new();
+        if desc.num_regions != 0 {
+            if desc.copy_regions.is_null() {
+                abort_capture("Direct3D 12 CopyTextureRegions received a null region array");
+            }
+            for region in
+                unsafe { std::slice::from_raw_parts(desc.copy_regions, desc.num_regions as usize) }
+            {
+                let source_box = if region.source_box.is_null() {
+                    None
+                } else {
+                    Some(box_from_windows(unsafe { &*region.source_box }))
+                };
+                regions.push(md::TextureCopyRegion {
+                    destination_x: region.destination_x,
+                    destination_y: region.destination_y,
+                    destination_z: region.destination_z,
+                    source_box,
+                });
+            }
+        }
+        patched_descs.push(patched);
+        model_copies.push(md::TextureCopyBatch {
+            desc: model_desc,
+            regions,
+        });
+    }
+    let pointer = if patched_descs.is_empty() {
+        std::ptr::null()
+    } else {
+        patched_descs.as_ptr()
+    };
+    unsafe { agility::copy_texture_regions(wrapper.inner, patched_descs.len() as u32, pointer) };
+    record_command(wrapper, |_| {
+        Ok(md::Command::CopyTextureRegions {
+            copies: model_copies,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_copy_resources(
+    this: *mut c_void,
+    num_pairs: u32,
+    destination_resources: *const *mut c_void,
+    source_resources: *const *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if num_pairs != 0 && (destination_resources.is_null() || source_resources.is_null()) {
+        abort_capture("Direct3D 12 CopyResources received a null resource array");
+    }
+    let mut pairs = Vec::with_capacity(num_pairs as usize);
+    let mut destination_inners = Vec::with_capacity(num_pairs as usize);
+    let mut source_inners = Vec::with_capacity(num_pairs as usize);
+    for index in 0..num_pairs as usize {
+        let (destination, destination_inner) =
+            unsafe { resolve_resource(*destination_resources.add(index)) };
+        let (source, source_inner) = unsafe { resolve_resource(*source_resources.add(index)) };
+        pairs.push(md::ResourceCopyPair {
+            destination,
+            source,
+        });
+        destination_inners.push(destination_inner);
+        source_inners.push(source_inner);
+    }
+    let destination_pointer = if destination_inners.is_empty() {
+        std::ptr::null()
+    } else {
+        destination_inners.as_ptr()
+    };
+    let source_pointer = if source_inners.is_empty() {
+        std::ptr::null()
+    } else {
+        source_inners.as_ptr()
+    };
+    unsafe {
+        agility::copy_resources(
+            wrapper.inner,
+            num_pairs,
+            destination_pointer,
+            source_pointer,
+        )
+    };
+    record_command(wrapper, |_| Ok(md::Command::CopyResources { pairs }));
+}
+
+unsafe extern "system" fn command_list_copy_tiles_async(
+    this: *mut c_void,
+    resource: *mut c_void,
+    start: *const D3D12_TILED_RESOURCE_COORDINATE,
+    region_size: *const D3D12_TILE_REGION_SIZE,
+    buffer: *mut c_void,
+    buffer_offset: u64,
+    flags: D3D12_TILE_COPY_FLAGS,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if start.is_null() || region_size.is_null() {
+        abort_capture("Direct3D 12 CopyTilesAsync received a null region");
+    }
+    let (resource_id, resource_inner) = unsafe { resolve_resource(resource) };
+    let (buffer_id, buffer_inner) = unsafe { resolve_resource(buffer) };
+    unsafe {
+        agility::copy_tiles_async(
+            wrapper.inner,
+            resource_inner,
+            start,
+            region_size,
+            buffer_inner,
+            buffer_offset,
+            flags.0,
+        )
+    };
+    let start = unsafe { *start };
+    let region = unsafe { *region_size };
+    record_command(wrapper, |_| {
+        Ok(md::Command::CopyTilesAsync {
+            resource: resource_id,
+            start: md::TileCoordinate {
+                x: start.X,
+                y: start.Y,
+                z: start.Z,
+                subresource: start.Subresource,
+            },
+            region_size: md::TileRegionSize {
+                num_tiles: region.NumTiles,
+                use_box: region.UseBox.as_bool(),
+                width: region.Width,
+                height: region.Height,
+                depth: region.Depth,
+            },
+            buffer: buffer_id,
+            buffer_offset,
+            flags: flags.0 as u32,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_resolve_subresource_region_async(
+    this: *mut c_void,
+    destination: *mut c_void,
+    destination_subresource: u32,
+    destination_x: u32,
+    destination_y: u32,
+    source: *mut c_void,
+    source_subresource: u32,
+    source_rect: *const windows::Win32::Foundation::RECT,
+    format: DXGI_FORMAT,
+    resolve_mode: D3D12_RESOLVE_MODE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (destination_id, destination_inner) = unsafe { resolve_resource(destination) };
+    let (source_id, source_inner) = unsafe { resolve_resource(source) };
+    unsafe {
+        agility::resolve_subresource_region_async(
+            wrapper.inner,
+            destination_inner,
+            destination_subresource,
+            destination_x,
+            destination_y,
+            source_inner,
+            source_subresource,
+            source_rect,
+            format.0,
+            resolve_mode.0,
+        )
+    };
+    let model_rect = if source_rect.is_null() {
+        None
+    } else {
+        let rect = unsafe { &*source_rect };
+        Some(md::Rect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ResolveSubresourceRegionAsync {
+            destination: destination_id,
+            destination_subresource,
+            destination_x,
+            destination_y,
+            source: source_id,
+            source_subresource,
+            source_rect: model_rect,
+            format: format.0 as u32,
+            resolve_mode: resolve_mode.0 as u32,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_resolve_query_data_async(
+    this: *mut c_void,
+    heap: *mut c_void,
+    query_type: D3D12_QUERY_TYPE,
+    start_index: u32,
+    query_count: u32,
+    destination: *mut c_void,
+    destination_offset: u64,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (heap_id, heap_inner) = unsafe { resolve_query_heap(heap) };
+    let (destination_id, destination_inner) = unsafe { resolve_resource(destination) };
+    unsafe {
+        agility::resolve_query_data_async(
+            wrapper.inner,
+            heap_inner,
+            query_type.0,
+            start_index,
+            query_count,
+            destination_inner,
+            destination_offset,
+        )
+    };
+    record_command(wrapper, |guard| {
+        guard.query_types.insert(heap_id.raw(), query_type.0 as u32);
+        Ok(md::Command::ResolveQueryDataAsync {
+            heap: heap_id,
+            query_type: query_type.0 as u32,
+            start_index,
+            query_count,
+            destination: destination_id,
+            destination_offset,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_clear_bound_depth_stencil_view(
+    this: *mut c_void,
+    flags: D3D12_CLEAR_FLAGS,
+    depth: f32,
+    stencil: u8,
+    num_regions: u32,
+    regions: *const D3D12_BOX,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if num_regions != 0 && regions.is_null() {
+        abort_capture("Direct3D 12 ClearBoundDepthStencilView received a null region array");
+    }
+    let model_regions = if num_regions == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(regions, num_regions as usize) }
+            .iter()
+            .map(box_from_windows)
+            .collect()
+    };
+    unsafe {
+        agility::clear_bound_depth_stencil_view(
+            wrapper.inner,
+            flags.0,
+            depth,
+            stencil,
+            regions,
+            num_regions,
+        )
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ClearBoundDepthStencilView {
+            flags: flags.0 as u32,
+            depth,
+            stencil,
+            regions: model_regions,
+        })
+    });
+}
+
+unsafe extern "system" fn command_list_clear_bound_render_target_views(
+    this: *mut c_void,
+    render_target_mask: u32,
+    clear_values: *const ClearData,
+    num_regions: *const u32,
+    regions: *const *const D3D12_BOX,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if render_target_mask & !0xff != 0 {
+        abort_capture("Direct3D 12 ClearBoundRenderTargetViews received an invalid mask");
+    }
+    if render_target_mask != 0 && clear_values.is_null() {
+        abort_capture("Direct3D 12 ClearBoundRenderTargetViews received null clear values");
+    }
+    if !num_regions.is_null() && regions.is_null() {
+        abort_capture("Direct3D 12 ClearBoundRenderTargetViews received null region pointers");
+    }
+    let mut targets = Vec::new();
+    for slot in 0..8u32 {
+        if render_target_mask & (1 << slot) == 0 {
+            continue;
+        }
+        let clear_value =
+            agility::clear_data_from_windows(unsafe { *clear_values.add(slot as usize) });
+        let model_regions = if num_regions.is_null() {
+            None
+        } else {
+            let count = unsafe { *num_regions.add(slot as usize) };
+            let pointer = unsafe { *regions.add(slot as usize) };
+            if pointer.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { std::slice::from_raw_parts(pointer, count as usize) }
+                        .iter()
+                        .map(box_from_windows)
+                        .collect(),
+                )
+            }
+        };
+        targets.push(md::BoundRenderTargetClear {
+            slot,
+            clear_value,
+            regions: model_regions,
+        });
+    }
+    unsafe {
+        agility::clear_bound_render_target_views(
+            wrapper.inner,
+            render_target_mask,
+            clear_values,
+            num_regions,
+            regions,
+        )
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ClearBoundRenderTargetViews { targets })
+    });
+}
+
+unsafe extern "system" fn command_list_clear_texture_subresources(
+    this: *mut c_void,
+    num_descs: u32,
+    clear_descs: *const agility::ClearTextureDesc,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if num_descs != 0 && clear_descs.is_null() {
+        abort_capture("Direct3D 12 ClearTextureSubresources received a null descriptor array");
+    }
+    let source = if num_descs == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(clear_descs, num_descs as usize) }
+    };
+    let mut patched_descs = Vec::with_capacity(source.len());
+    let mut clears = Vec::with_capacity(source.len());
+    for desc in source {
+        let (texture, inner) = unsafe { resolve_resource(desc.texture) };
+        let mut patched = *desc;
+        patched.texture = inner;
+        let region = if desc.region.is_null() {
+            None
+        } else {
+            Some(box_from_windows(unsafe { &*desc.region }))
+        };
+        patched_descs.push(patched);
+        clears.push(md::ClearTextureDesc {
+            texture,
+            subresource_index: desc.subresource_index,
+            clear_value: agility::clear_data_from_windows(desc.clear_value),
+            format: desc.format,
+            region,
+        });
+    }
+    let pointer = if patched_descs.is_empty() {
+        std::ptr::null()
+    } else {
+        patched_descs.as_ptr()
+    };
+    unsafe {
+        agility::clear_texture_subresources(wrapper.inner, patched_descs.len() as u32, pointer)
+    };
+    record_command(wrapper, |_| {
+        Ok(md::Command::ClearTextureSubresources { clears })
+    });
+}
+
+unsafe extern "system" fn command_list_fill_buffers(
+    this: *mut c_void,
+    num_descs: u32,
+    fill_descs: *const agility::FillBufferDesc,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if num_descs != 0 && fill_descs.is_null() {
+        abort_capture("Direct3D 12 FillBuffers received a null descriptor array");
+    }
+    let source = if num_descs == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(fill_descs, num_descs as usize) }
+    };
+    let mut patched_descs = Vec::with_capacity(source.len());
+    let mut fills = Vec::with_capacity(source.len());
+    for desc in source {
+        let (buffer, inner) = unsafe { resolve_resource(desc.buffer) };
+        let mut patched = *desc;
+        patched.buffer = inner;
+        patched_descs.push(patched);
+        fills.push(md::BufferFillDesc {
+            buffer,
+            offset: desc.offset,
+            fill_value: agility::clear_data_from_windows(desc.fill_value),
+            format: desc.format,
+            raw_pattern_size_in_bytes: desc.raw_pattern_size_in_bytes,
+            repeat_count: desc.repeat_count,
+        });
+    }
+    let pointer = if patched_descs.is_empty() {
+        std::ptr::null()
+    } else {
+        patched_descs.as_ptr()
+    };
+    unsafe { agility::fill_buffers(wrapper.inner, patched_descs.len() as u32, pointer) };
+    record_command(wrapper, |_| Ok(md::Command::FillBuffers { fills }));
 }
 
 unsafe extern "system" fn queue_execute_command_lists(
@@ -8619,7 +9660,9 @@ fn apply_command_barriers(
                     }
                 }
             }
-            md::Command::EnhancedBarriers { barriers } => {
+            md::Command::EnhancedBarriers { barriers }
+            | md::Command::FenceWaitBarrier { barriers, .. }
+            | md::Command::FenceSignalBarrier { barriers, .. } => {
                 for barrier in barriers {
                     if let md::EnhancedBarrier::Texture {
                         range,
@@ -8669,7 +9712,9 @@ fn apply_barrier_states(
                 );
                 layouts.insert(id, layout_current);
             }
-            md::Command::EnhancedBarriers { barriers } => {
+            md::Command::EnhancedBarriers { barriers }
+            | md::Command::FenceWaitBarrier { barriers, .. }
+            | md::Command::FenceSignalBarrier { barriers, .. } => {
                 for barrier in barriers {
                     if let md::EnhancedBarrier::Texture {
                         resource,
@@ -8728,7 +9773,9 @@ fn apply_states(guard: &mut State, commands: &[md::Command]) {
                     live.layouts = layouts;
                 }
             }
-            md::Command::EnhancedBarriers { barriers } => {
+            md::Command::EnhancedBarriers { barriers }
+            | md::Command::FenceWaitBarrier { barriers, .. }
+            | md::Command::FenceSignalBarrier { barriers, .. } => {
                 for barrier in barriers {
                     if let md::EnhancedBarrier::Texture {
                         resource,

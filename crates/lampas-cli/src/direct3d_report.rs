@@ -341,6 +341,81 @@ fn command_accesses(
                 }
             }
         }
+        md::Command::CopyBufferRegions { regions } => {
+            for region in regions {
+                out.push((region.source, Access::Read));
+                out.push((region.destination, Access::Write));
+            }
+        }
+        md::Command::CopyTextureRegions { copies } => {
+            for copy in copies {
+                match &copy.desc {
+                    md::TextureCopyDesc::TextureToTexture {
+                        destination,
+                        source,
+                        ..
+                    } => {
+                        out.push((*source, Access::Read));
+                        out.push((*destination, Access::Write));
+                    }
+                    md::TextureCopyDesc::BufferToTexture {
+                        buffer, texture, ..
+                    } => {
+                        out.push((*buffer, Access::Read));
+                        out.push((*texture, Access::Write));
+                    }
+                    md::TextureCopyDesc::TextureToBuffer {
+                        buffer, texture, ..
+                    } => {
+                        out.push((*texture, Access::Read));
+                        out.push((*buffer, Access::Write));
+                    }
+                }
+            }
+        }
+        md::Command::CopyResources { pairs } => {
+            for pair in pairs {
+                out.push((pair.source, Access::Read));
+                out.push((pair.destination, Access::Write));
+            }
+        }
+        md::Command::CopyTilesAsync {
+            resource, buffer, ..
+        } => {
+            out.push((*resource, Access::ReadWrite));
+            out.push((*buffer, Access::ReadWrite));
+        }
+        md::Command::ResolveSubresourceRegionAsync {
+            destination,
+            source,
+            ..
+        } => {
+            out.push((*source, Access::Read));
+            out.push((*destination, Access::Write));
+        }
+        md::Command::ResolveQueryDataAsync { destination, .. } => {
+            out.push((*destination, Access::Write));
+        }
+        md::Command::ClearTextureSubresources { clears } => {
+            out.extend(clears.iter().map(|clear| (clear.texture, Access::Write)));
+        }
+        md::Command::FillBuffers { fills } => {
+            out.extend(fills.iter().map(|fill| (fill.buffer, Access::Write)));
+        }
+        md::Command::FenceWaitBarrier { barriers, .. }
+        | md::Command::FenceSignalBarrier { barriers, .. } => {
+            for barrier in barriers {
+                match barrier {
+                    md::EnhancedBarrier::Texture { resource, .. }
+                    | md::EnhancedBarrier::Buffer { resource, .. } => {
+                        out.push((*resource, Access::State));
+                    }
+                    md::EnhancedBarrier::Global { .. } => {}
+                }
+            }
+        }
+        md::Command::ClearBoundDepthStencilView { .. }
+        | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
     }
     out
@@ -356,24 +431,36 @@ fn writer_kind(command: &md::Command) -> &'static str {
         md::Command::ClearDepthStencilView { .. }
         | md::Command::ClearRenderTargetView { .. }
         | md::Command::ClearUnorderedAccessViewUint { .. }
-        | md::Command::ClearUnorderedAccessViewFloat { .. } => "clear",
-        md::Command::CopyBufferRegion { .. } | md::Command::CopyResource { .. } => "copy",
-        md::Command::CopyTextureRegion { .. } => "copy-texture",
-        md::Command::CopyTiles { .. } => "copy-tiles",
+        | md::Command::ClearUnorderedAccessViewFloat { .. }
+        | md::Command::ClearBoundDepthStencilView { .. }
+        | md::Command::ClearBoundRenderTargetViews { .. }
+        | md::Command::ClearTextureSubresources { .. } => "clear",
+        md::Command::CopyBufferRegion { .. }
+        | md::Command::CopyResource { .. }
+        | md::Command::CopyBufferRegions { .. }
+        | md::Command::CopyResources { .. }
+        | md::Command::FillBuffers { .. } => "copy",
+        md::Command::CopyTextureRegion { .. } | md::Command::CopyTextureRegions { .. } => {
+            "copy-texture"
+        }
+        md::Command::CopyTiles { .. } | md::Command::CopyTilesAsync { .. } => "copy-tiles",
         md::Command::ResolveSubresource { .. } => "resolve",
-        md::Command::ResolveSubresourceRegion { .. } => "resolve-region",
-        md::Command::ResolveQueryData { .. } => "resolve-query",
+        md::Command::ResolveSubresourceRegion { .. }
+        | md::Command::ResolveSubresourceRegionAsync { .. } => "resolve-region",
+        md::Command::ResolveQueryData { .. } | md::Command::ResolveQueryDataAsync { .. } => {
+            "resolve-query"
+        }
         md::Command::WriteBufferImmediate { .. } => "write-immediate",
         md::Command::ExecuteIndirect { .. } => "execute-indirect",
         md::Command::SOSetTargets { .. } => "stream-output",
-        md::Command::BeginRenderPass { .. } => "render-pass",
-        md::Command::EndRenderPass => "render-pass",
+        md::Command::BeginRenderPass { .. } | md::Command::EndRenderPass => "render-pass",
         md::Command::AtomicCopyBuffer { .. } => "atomic-copy",
         md::Command::DiscardResource { .. } => "discard",
         md::Command::BuildRaytracingAccelerationStructure { .. } => "build-as",
         md::Command::EmitRaytracingPostbuildInfo { .. } => "emit-postbuild",
         md::Command::CopyRaytracingAccelerationStructure { .. } => "copy-as",
         md::Command::SetProgram { .. } | md::Command::SetStateObject { .. } => "state",
+        md::Command::FenceWaitBarrier { .. } | md::Command::FenceSignalBarrier { .. } => "barrier",
         _ => "event",
     }
 }

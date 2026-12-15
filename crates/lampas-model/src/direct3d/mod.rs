@@ -4,6 +4,7 @@ use lampas_format::ChunkId;
 use lampas_format::ids;
 
 pub mod address;
+pub mod agility;
 pub mod command;
 pub mod descriptor;
 pub mod meta_command;
@@ -17,12 +18,15 @@ pub mod swapchain;
 pub mod workgraph;
 
 pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
+pub use agility::{ApplicationIdentity, PsdbBinding, ShaderCacheFileDesc, ShaderCacheSessionDesc};
 pub use command::{
-    AtomicCopyDependency, BarrierSubresourceRange, Box3D, BufferImmediateWrite, Command,
-    DiscardRegion, EnhancedBarrier, IndexBufferView, Rect, RenderPassBeginningAccess,
+    AtomicCopyDependency, BarrierSubresourceRange, BoundRenderTargetClear, Box3D, BufferFillDesc,
+    BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, DiscardRegion,
+    EnhancedBarrier, FenceWait, IndexBufferView, Rect, RenderPassBeginningAccess,
     RenderPassDepthStencil, RenderPassEndingAccess, RenderPassRenderTarget, RenderPassResolve,
-    RenderPassResolveSubresource, ResourceBarrier, RootBufferViewKind, SamplePosition,
-    StreamOutputTarget, SubresourceFootprint, TextureCopyLocation, VertexBufferView, Viewport,
+    RenderPassResolveSubresource, ResourceBarrier, ResourceCopyPair, RootBufferViewKind,
+    SamplePosition, StreamOutputTarget, SubresourceFootprint, TextureCopyBatch, TextureCopyDesc,
+    TextureCopyLocation, TextureCopyRegion, VertexBufferView, Viewport,
 };
 pub use descriptor::{
     Descriptor, DescriptorHeapDesc, DescriptorRef, DsvDesc, DsvDimension, RtvDesc, RtvDimension,
@@ -271,6 +275,15 @@ pub enum Record {
         object: ObjectId,
         session: ObjectId,
     },
+    ShaderCacheSession {
+        id: ObjectId,
+        desc: ShaderCacheSessionDesc,
+    },
+    PsdbBinding {
+        object: ObjectId,
+        binding: Option<PsdbBinding>,
+    },
+    ApplicationIdentity(ApplicationIdentity),
     Blocker(String),
     Warning(String),
 }
@@ -307,6 +320,9 @@ impl Record {
             Self::MetaCommand { .. } => ids::D3D_META_COMMAND,
             Self::ProtectedSession { .. } => ids::D3D_PROTECTED_SESSION,
             Self::ProtectedObject { .. } => ids::D3D_PROTECTED_OBJECT,
+            Self::ShaderCacheSession { .. } => ids::D3D_SHADER_CACHE_SESSION,
+            Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
+            Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -483,6 +499,21 @@ impl Record {
                 writer.u32(object.raw());
                 writer.u32(session.raw());
             }
+            Self::ShaderCacheSession { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer)?;
+            }
+            Self::PsdbBinding { object, binding } => {
+                writer.u32(object.raw());
+                match binding {
+                    Some(binding) => {
+                        writer.bool(true);
+                        binding.encode(&mut writer);
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::ApplicationIdentity(identity) => identity.encode(&mut writer)?,
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -661,6 +692,21 @@ impl Record {
                 object: ObjectId::from_raw(reader.u32()?),
                 session: ObjectId::from_raw(reader.u32()?),
             }
+        } else if id == ids::D3D_SHADER_CACHE_SESSION {
+            Self::ShaderCacheSession {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: ShaderCacheSessionDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_PSDB_BINDING {
+            let object = ObjectId::from_raw(reader.u32()?);
+            let binding = if reader.bool()? {
+                Some(PsdbBinding::decode(&mut reader)?)
+            } else {
+                None
+            };
+            Self::PsdbBinding { object, binding }
+        } else if id == ids::D3D_APPLICATION_IDENTITY {
+            Self::ApplicationIdentity(ApplicationIdentity::decode(&mut reader)?)
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)
         } else if id == ids::D3D_WARNING {

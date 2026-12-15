@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_MEMORY_POOL, D3D12_MEMORY_POOL_UNKNOWN, D3D12_MIP_REGION, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS,
-    D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
@@ -144,13 +144,18 @@ pub fn resource_from_windows(
         })
     };
     let clear = clear.map(clear_from_windows);
+    let initial_state = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        D3D12_RESOURCE_STATE_COMMON.0 as u32
+    } else {
+        initial_state.0 as u32
+    };
     Ok(ResourceDesc {
         name: String::new(),
         heap,
         heap_flags: heap_flags.0 as u32,
         alignment: desc.Alignment,
         flags: desc.Flags.0 as u32,
-        initial_state: initial_state.0 as u32,
+        initial_state,
         initial_layout: None,
         castable_formats: Vec::new(),
         clear,

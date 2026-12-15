@@ -735,6 +735,74 @@ pub(crate) fn command_resources(
                 }
             }
         }
+        md::Command::CopyBufferRegions { regions } => {
+            for region in regions {
+                out.push(region.destination);
+                out.push(region.source);
+            }
+        }
+        md::Command::CopyTextureRegions { copies } => {
+            for copy in copies {
+                match &copy.desc {
+                    md::TextureCopyDesc::TextureToTexture {
+                        destination,
+                        source,
+                        ..
+                    } => {
+                        out.push(*destination);
+                        out.push(*source);
+                    }
+                    md::TextureCopyDesc::BufferToTexture {
+                        buffer, texture, ..
+                    }
+                    | md::TextureCopyDesc::TextureToBuffer {
+                        buffer, texture, ..
+                    } => {
+                        out.push(*buffer);
+                        out.push(*texture);
+                    }
+                }
+            }
+        }
+        md::Command::CopyResources { pairs } => {
+            for pair in pairs {
+                out.push(pair.destination);
+                out.push(pair.source);
+            }
+        }
+        md::Command::CopyTilesAsync {
+            resource, buffer, ..
+        } => {
+            out.push(*resource);
+            out.push(*buffer);
+        }
+        md::Command::ResolveSubresourceRegionAsync {
+            destination,
+            source,
+            ..
+        } => {
+            out.push(*destination);
+            out.push(*source);
+        }
+        md::Command::ResolveQueryDataAsync { destination, .. } => out.push(*destination),
+        md::Command::ClearTextureSubresources { clears } => {
+            out.extend(clears.iter().map(|clear| clear.texture));
+        }
+        md::Command::FillBuffers { fills } => {
+            out.extend(fills.iter().map(|fill| fill.buffer));
+        }
+        md::Command::FenceWaitBarrier { barriers, .. }
+        | md::Command::FenceSignalBarrier { barriers, .. } => {
+            for barrier in barriers {
+                match barrier {
+                    md::EnhancedBarrier::Texture { resource, .. }
+                    | md::EnhancedBarrier::Buffer { resource, .. } => out.push(*resource),
+                    md::EnhancedBarrier::Global { .. } => {}
+                }
+            }
+        }
+        md::Command::ClearBoundDepthStencilView { .. }
+        | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
     }
     out
@@ -1397,6 +1465,74 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             meta_command.raw(),
             payload.data.len(),
             payload.references.len()
+        ),
+        md::Command::CopyBufferRegions { regions } => {
+            format!("copy-buffer-regions count {}", regions.len())
+        }
+        md::Command::CopyTextureRegions { copies } => {
+            format!("copy-texture-regions count {}", copies.len())
+        }
+        md::Command::CopyResources { pairs } => format!("copy-resources count {}", pairs.len()),
+        md::Command::CopyTilesAsync {
+            resource, buffer, ..
+        } => format!("copy-tiles-async {} -> {}", resource.raw(), buffer.raw()),
+        md::Command::ResolveSubresourceRegionAsync {
+            destination,
+            destination_subresource,
+            source,
+            source_subresource,
+            format,
+            resolve_mode,
+            ..
+        } => format!(
+            "resolve-region-async {}:{} -> {}:{} format 0x{format:x} mode {resolve_mode}",
+            source.raw(),
+            source_subresource,
+            destination.raw(),
+            destination_subresource
+        ),
+        md::Command::ResolveQueryDataAsync {
+            heap,
+            query_type,
+            start_index,
+            query_count,
+            destination,
+            destination_offset,
+        } => format!(
+            "resolve-query-async heap {} type {query_type} start {start_index} count {query_count} -> {}@{}",
+            heap.raw(),
+            destination.raw(),
+            destination_offset
+        ),
+        md::Command::ClearBoundDepthStencilView {
+            flags,
+            depth,
+            stencil,
+            regions,
+        } => format!(
+            "clear-bound-depth-stencil flags {flags:#x} depth {depth} stencil {stencil} regions {}",
+            regions.len()
+        ),
+        md::Command::ClearBoundRenderTargetViews { targets } => {
+            format!("clear-bound-render-targets count {}", targets.len())
+        }
+        md::Command::ClearTextureSubresources { clears } => {
+            format!("clear-texture-subresources count {}", clears.len())
+        }
+        md::Command::FillBuffers { fills } => format!("fill-buffers count {}", fills.len()),
+        md::Command::FenceWaitBarrier { barriers, fences } => format!(
+            "fence-wait-barrier barriers {} fences {}",
+            barriers.len(),
+            fences.len()
+        ),
+        md::Command::FenceSignalBarrier {
+            barriers,
+            fence,
+            value,
+        } => format!(
+            "fence-signal-barrier barriers {} fence {} value {value}",
+            barriers.len(),
+            fence.raw()
         ),
     }
 }

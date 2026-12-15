@@ -123,6 +123,9 @@ pub mod ids {
     pub const D3D_META_COMMAND: ChunkId = chunk_id(b"D3MC");
     pub const D3D_PROTECTED_SESSION: ChunkId = chunk_id(b"D3PT");
     pub const D3D_PROTECTED_OBJECT: ChunkId = chunk_id(b"D3PO");
+    pub const D3D_SHADER_CACHE_SESSION: ChunkId = chunk_id(b"D3SS");
+    pub const D3D_PSDB_BINDING: ChunkId = chunk_id(b"D3PB");
+    pub const D3D_APPLICATION_IDENTITY: ChunkId = chunk_id(b"D3AI");
     pub const D3D11_CAPTURE_INFO: ChunkId = chunk_id(b"D1CI");
     pub const D3D11_DEVICE: ChunkId = chunk_id(b"D1DV");
     pub const D3D11_RESOURCE: ChunkId = chunk_id(b"D1DR");
@@ -148,7 +151,7 @@ pub mod ids {
     pub const D3D11_CLASS_INSTANCE: ChunkId = chunk_id(b"D1IN");
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
 
-    pub const KNOWN: [ChunkId; 106] = [
+    pub const KNOWN: [ChunkId; 109] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -231,6 +234,9 @@ pub mod ids {
         D3D_META_COMMAND,
         D3D_PROTECTED_SESSION,
         D3D_PROTECTED_OBJECT,
+        D3D_SHADER_CACHE_SESSION,
+        D3D_PSDB_BINDING,
+        D3D_APPLICATION_IDENTITY,
         D3D11_CAPTURE_INFO,
         D3D11_DEVICE,
         D3D11_RESOURCE,

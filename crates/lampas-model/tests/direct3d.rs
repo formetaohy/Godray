@@ -1788,3 +1788,258 @@ fn direct3d_remaining_interface_records_round_trip() {
         },
     });
 }
+
+#[test]
+fn direct3d_agility_records_and_commands_round_trip() {
+    round_trip(md::Record::ApplicationIdentity(md::ApplicationIdentity {
+        executable: "probe.exe".to_owned(),
+        name: "Probe".to_owned(),
+        version: 3,
+        engine: "Engine".to_owned(),
+        engine_version: 4,
+        app_id: [9; 16],
+    }));
+    round_trip(md::Record::ShaderCacheSession {
+        id: id(40),
+        desc: md::ShaderCacheSessionDesc::File {
+            files: vec![md::ShaderCacheFileDesc {
+                types: 3,
+                maximum_size_bytes: 1024,
+                path: "shaders.psdb".to_owned(),
+            }],
+            flags: 0x10,
+        },
+    });
+    round_trip(md::Record::ShaderCacheSession {
+        id: id(41),
+        desc: md::ShaderCacheSessionDesc::Disk {
+            identifier: [5; 16],
+            flags: 2,
+            directory: "cache".to_owned(),
+            maximum_in_memory_cache_size_bytes: 4,
+            maximum_in_memory_cache_entries: 8,
+            maximum_value_file_size_bytes: 16,
+            version: 7,
+        },
+    });
+    round_trip(md::Record::ShaderCacheSession {
+        id: id(42),
+        desc: md::ShaderCacheSessionDesc::Registered {
+            component_name: "dlc".to_owned(),
+            flags: 0,
+        },
+    });
+    round_trip(md::Record::ShaderCacheSession {
+        id: id(43),
+        desc: md::ShaderCacheSessionDesc::Memory {
+            identifier: [6; 16],
+            flags: 1,
+            maximum_in_memory_cache_size_bytes: 2,
+            maximum_in_memory_cache_entries: 3,
+            version: 8,
+        },
+    });
+    round_trip(md::Record::PsdbBinding {
+        object: id(7),
+        binding: Some(md::PsdbBinding {
+            session: id(40),
+            flags: 1,
+        }),
+    });
+    round_trip(md::Record::PsdbBinding {
+        object: id(8),
+        binding: None,
+    });
+    round_trip(md::Record::Pipeline {
+        id: id(9),
+        pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+            subobjects: vec![md::PipelineSubobject::Psdb {
+                session: Some(id(40)),
+                flags: 1,
+            }],
+        })),
+    });
+    round_trip(md::Record::StateObject {
+        id: id(10),
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 0,
+                roots: vec![0],
+                subobjects: vec![md::StateSubobject::Psdb {
+                    session: Some(id(40)),
+                    flags: 0,
+                }],
+            },
+        },
+    });
+    let box3d = md::Box3D {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: 4,
+        bottom: 4,
+        back: 1,
+    };
+    let footprint = md::SubresourceFootprint {
+        format: 28,
+        width: 8,
+        height: 8,
+        depth: 1,
+        row_pitch: 32,
+    };
+    let commands = vec![
+        md::Command::CopyBufferRegions {
+            regions: vec![md::BufferRegionCopy {
+                destination: id(2),
+                destination_offset: 8,
+                source: id(1),
+                source_offset: 16,
+                size: 32,
+            }],
+        },
+        md::Command::CopyTextureRegions {
+            copies: vec![
+                md::TextureCopyBatch {
+                    desc: md::TextureCopyDesc::BufferToTexture {
+                        buffer: id(1),
+                        texture: id(3),
+                        subresource: 0,
+                        offset: 64,
+                        footprint,
+                    },
+                    regions: vec![md::TextureCopyRegion {
+                        destination_x: 1,
+                        destination_y: 2,
+                        destination_z: 0,
+                        source_box: Some(box3d),
+                    }],
+                },
+                md::TextureCopyBatch {
+                    desc: md::TextureCopyDesc::TextureToTexture {
+                        destination: id(3),
+                        destination_subresource: 0,
+                        source: id(3),
+                        source_subresource: 0,
+                    },
+                    regions: Vec::new(),
+                },
+                md::TextureCopyBatch {
+                    desc: md::TextureCopyDesc::TextureToBuffer {
+                        buffer: id(2),
+                        texture: id(3),
+                        subresource: 0,
+                        offset: 0,
+                        footprint,
+                    },
+                    regions: Vec::new(),
+                },
+            ],
+        },
+        md::Command::CopyResources {
+            pairs: vec![md::ResourceCopyPair {
+                destination: id(2),
+                source: id(1),
+            }],
+        },
+        md::Command::CopyTilesAsync {
+            resource: id(3),
+            start: md::queue::TileCoordinate {
+                x: 1,
+                y: 2,
+                z: 3,
+                subresource: 4,
+            },
+            region_size: md::queue::TileRegionSize {
+                num_tiles: 5,
+                use_box: true,
+                width: 6,
+                height: 7,
+                depth: 8,
+            },
+            buffer: id(1),
+            buffer_offset: 9,
+            flags: 10,
+        },
+        md::Command::ResolveSubresourceRegionAsync {
+            destination: id(2),
+            destination_subresource: 0,
+            destination_x: 1,
+            destination_y: 2,
+            source: id(3),
+            source_subresource: 0,
+            source_rect: Some(md::Rect {
+                left: 0,
+                top: 1,
+                right: 2,
+                bottom: 3,
+            }),
+            format: 28,
+            resolve_mode: 2,
+        },
+        md::Command::ResolveQueryDataAsync {
+            heap: id(30),
+            query_type: 1,
+            start_index: 0,
+            query_count: 2,
+            destination: id(2),
+            destination_offset: 8,
+        },
+        md::Command::ClearBoundDepthStencilView {
+            flags: 3,
+            depth: 0.5,
+            stencil: 7,
+            regions: vec![box3d],
+        },
+        md::Command::ClearBoundRenderTargetViews {
+            targets: vec![md::BoundRenderTargetClear {
+                slot: 2,
+                clear_value: [3; 16],
+                regions: Some(vec![box3d]),
+            }],
+        },
+        md::Command::ClearTextureSubresources {
+            clears: vec![md::ClearTextureDesc {
+                texture: id(3),
+                subresource_index: 0,
+                clear_value: [4; 16],
+                format: 28,
+                region: Some(box3d),
+            }],
+        },
+        md::Command::FillBuffers {
+            fills: vec![md::BufferFillDesc {
+                buffer: id(2),
+                offset: 8,
+                fill_value: [5; 16],
+                format: 0,
+                raw_pattern_size_in_bytes: 4,
+                repeat_count: 3,
+            }],
+        },
+        md::Command::FenceWaitBarrier {
+            barriers: vec![md::EnhancedBarrier::Global {
+                sync_before: 1,
+                sync_after: 2,
+                access_before: 0,
+                access_after: 0,
+            }],
+            fences: vec![md::FenceWait {
+                fence: id(12),
+                value: 6,
+            }],
+        },
+        md::Command::FenceSignalBarrier {
+            barriers: Vec::new(),
+            fence: id(12),
+            value: 7,
+        },
+    ];
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Execute {
+            queue: id(20),
+            commands,
+        },
+    });
+}

@@ -88,6 +88,12 @@ pub enum Error {
     DuplicateProtectedSession { session: u32 },
     #[error("direct3d capture duplicates protected object binding for {object}")]
     DuplicateProtectedObject { object: u32 },
+    #[error("direct3d capture duplicates shader cache session {session}")]
+    DuplicateShaderCacheSession { session: u32 },
+    #[error("direct3d capture shader cache session {session} is missing")]
+    MissingShaderCacheSession { session: u32 },
+    #[error("direct3d capture duplicates PSDB binding for object {object}")]
+    DuplicatePsdbBinding { object: u32 },
     #[error("direct3d capture frame {frame} duplicates its {part}")]
     DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
@@ -136,6 +142,7 @@ impl Frame {
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
+    pub application_identity: Option<md::ApplicationIdentity>,
     pub resources: BTreeMap<ObjectId, Resource>,
     pub root_signatures: BTreeMap<ObjectId, md::RootSignature>,
     pub pipelines: BTreeMap<ObjectId, md::PipelineDesc>,
@@ -150,6 +157,8 @@ pub struct Capture {
     pub meta_commands: BTreeMap<ObjectId, md::MetaCommand>,
     pub protected_sessions: BTreeMap<ObjectId, md::ProtectedSessionDesc>,
     pub protected_objects: BTreeMap<ObjectId, ObjectId>,
+    pub shader_cache_sessions: BTreeMap<ObjectId, md::ShaderCacheSessionDesc>,
+    pub psdb_bindings: BTreeMap<ObjectId, Option<md::PsdbBinding>>,
     pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
@@ -175,6 +184,7 @@ impl Capture {
         let mut capture = Self {
             info: None,
             device: None,
+            application_identity: None,
             resources: BTreeMap::new(),
             root_signatures: BTreeMap::new(),
             pipelines: BTreeMap::new(),
@@ -189,6 +199,8 @@ impl Capture {
             meta_commands: BTreeMap::new(),
             protected_sessions: BTreeMap::new(),
             protected_objects: BTreeMap::new(),
+            shader_cache_sessions: BTreeMap::new(),
+            psdb_bindings: BTreeMap::new(),
             state_object_identifiers: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
             tile_mappings: Vec::new(),
@@ -213,6 +225,9 @@ impl Capture {
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
+                md::Record::ApplicationIdentity(identity) => {
+                    capture.application_identity = Some(identity);
+                }
                 md::Record::Resource {
                     id,
                     resource,
@@ -339,6 +354,18 @@ impl Capture {
                 md::Record::ProtectedObject { object, session } => {
                     if capture.protected_objects.insert(object, session).is_some() {
                         return Err(Error::DuplicateProtectedObject {
+                            object: object.raw(),
+                        });
+                    }
+                }
+                md::Record::ShaderCacheSession { id, desc } => {
+                    if capture.shader_cache_sessions.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateShaderCacheSession { session: id.raw() });
+                    }
+                }
+                md::Record::PsdbBinding { object, binding } => {
+                    if capture.psdb_bindings.insert(object, binding).is_some() {
+                        return Err(Error::DuplicatePsdbBinding {
                             object: object.raw(),
                         });
                     }
@@ -519,6 +546,33 @@ impl Capture {
             capture.validate_state_object_desc(state_object)?;
             for subobject in &entry.desc.subobjects {
                 capture.validate_subobject(state_object, subobject)?;
+            }
+        }
+        for (&pipeline, desc) in &capture.pipelines {
+            if let md::PipelineDesc::Stream(stream) = desc {
+                for subobject in &stream.subobjects {
+                    if let md::PipelineSubobject::Psdb {
+                        session: Some(session),
+                        ..
+                    } = subobject
+                    {
+                        capture.require_shader_cache_session(*session)?;
+                    }
+                }
+            }
+            let _ = pipeline;
+        }
+        for (&object, binding) in &capture.psdb_bindings {
+            if !capture.pipelines.contains_key(&object)
+                && !capture.state_objects.contains_key(&object)
+            {
+                return Err(Error::MissingObject {
+                    kind: "pipeline or state object",
+                    id: object.raw(),
+                });
+            }
+            if let Some(binding) = binding {
+                capture.require_shader_cache_session(binding.session)?;
             }
         }
         for ((state_object, _, _), data) in &capture.state_object_identifiers {
@@ -1023,6 +1077,101 @@ impl Capture {
                 self.require_meta_command(*meta_command)?;
                 self.validate_meta_payload(Some(frame), payload)?;
             }
+            md::Command::CopyBufferRegions { regions } => {
+                for region in regions {
+                    self.require_resource(region.destination)?;
+                    self.require_resource(region.source)?;
+                }
+            }
+            md::Command::CopyTextureRegions { copies } => {
+                for copy in copies {
+                    match &copy.desc {
+                        md::TextureCopyDesc::TextureToTexture {
+                            destination,
+                            source,
+                            ..
+                        } => {
+                            self.require_resource(*destination)?;
+                            self.require_resource(*source)?;
+                        }
+                        md::TextureCopyDesc::BufferToTexture {
+                            buffer, texture, ..
+                        }
+                        | md::TextureCopyDesc::TextureToBuffer {
+                            buffer, texture, ..
+                        } => {
+                            self.require_resource(*buffer)?;
+                            self.require_resource(*texture)?;
+                        }
+                    }
+                }
+            }
+            md::Command::CopyResources { pairs } => {
+                for pair in pairs {
+                    self.require_resource(pair.destination)?;
+                    self.require_resource(pair.source)?;
+                }
+            }
+            md::Command::CopyTilesAsync {
+                resource, buffer, ..
+            } => {
+                self.require_resource(*resource)?;
+                self.require_resource(*buffer)?;
+            }
+            md::Command::ResolveSubresourceRegionAsync {
+                destination,
+                source,
+                ..
+            } => {
+                self.require_resource(*destination)?;
+                self.require_resource(*source)?;
+            }
+            md::Command::ResolveQueryDataAsync {
+                heap, destination, ..
+            } => {
+                self.require_query_heap(*heap)?;
+                self.require_resource(*destination)?;
+            }
+            md::Command::ClearBoundDepthStencilView { .. }
+            | md::Command::ClearBoundRenderTargetViews { .. } => {}
+            md::Command::ClearTextureSubresources { clears } => {
+                for clear in clears {
+                    self.require_resource(clear.texture)?;
+                }
+            }
+            md::Command::FillBuffers { fills } => {
+                for fill in fills {
+                    self.require_resource(fill.buffer)?;
+                }
+            }
+            md::Command::FenceWaitBarrier { barriers, fences } => {
+                for barrier in barriers {
+                    match barrier {
+                        md::EnhancedBarrier::Global { .. } => {}
+                        md::EnhancedBarrier::Texture { resource, .. }
+                        | md::EnhancedBarrier::Buffer { resource, .. } => {
+                            self.require_resource(*resource)?;
+                        }
+                    }
+                }
+                for fence in fences {
+                    self.require_fence(fence.fence)?;
+                }
+            }
+            md::Command::FenceSignalBarrier {
+                barriers, fence, ..
+            } => {
+                for barrier in barriers {
+                    match barrier {
+                        md::EnhancedBarrier::Global { .. } => {}
+                        md::EnhancedBarrier::Texture { resource, .. }
+                        | md::EnhancedBarrier::Buffer { resource, .. } => {
+                            self.require_resource(*resource)?;
+                        }
+                    }
+                }
+                self.require_fence(*fence)?;
+            }
         }
         Ok(())
     }
@@ -1120,6 +1269,10 @@ impl Capture {
                     }
                 }
             }
+            md::StateSubobject::Psdb {
+                session: Some(session),
+                ..
+            } => self.require_shader_cache_session(*session)?,
             md::StateSubobject::StateObjectConfig { .. }
             | md::StateSubobject::GlobalRootSignature {
                 root_signature: None,
@@ -1136,9 +1289,20 @@ impl Capture {
             | md::StateSubobject::RaytracingPipelineConfig1 { .. }
             | md::StateSubobject::NodeMask { .. }
             | md::StateSubobject::Flags { .. }
-            | md::StateSubobject::WorkGraph { .. } => {}
+            | md::StateSubobject::WorkGraph { .. }
+            | md::StateSubobject::Psdb { session: None, .. } => {}
         }
         Ok(())
+    }
+
+    fn require_shader_cache_session(&self, session: ObjectId) -> Result<(), Error> {
+        if self.shader_cache_sessions.contains_key(&session) {
+            Ok(())
+        } else {
+            Err(Error::MissingShaderCacheSession {
+                session: session.raw(),
+            })
+        }
     }
 
     fn validate_state_object_desc(&self, state_object: ObjectId) -> Result<(), Error> {
@@ -1408,6 +1572,11 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
     let _ = writeln!(
         out,
+        "shaderCacheSessions {}\n",
+        capture.shader_cache_sessions.len()
+    );
+    let _ = writeln!(
+        out,
         "stateObjectIdentifiers {}\n",
         capture.state_object_identifiers.len()
     );
@@ -1468,6 +1637,11 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
     let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
+    let _ = writeln!(
+        out,
+        "shaderCacheSessions {}\n",
+        capture.shader_cache_sessions.len()
+    );
     let _ = writeln!(
         out,
         "stateObjectIdentifiers {}\n",

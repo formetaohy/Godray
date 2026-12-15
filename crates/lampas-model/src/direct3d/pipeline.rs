@@ -413,6 +413,10 @@ pub enum PipelineSubobject {
     DepthStencil2(DepthStencilDesc2),
     Rasterizer1(RasterizerDesc1),
     Rasterizer2(RasterizerDesc2),
+    Psdb {
+        session: Option<ObjectId>,
+        flags: u32,
+    },
 }
 
 impl PipelineSubobject {
@@ -446,6 +450,7 @@ impl PipelineSubobject {
             Self::Rasterizer2(_) => 26,
             Self::AmplificationShader(_) => 27,
             Self::MeshShader(_) => 28,
+            Self::Psdb { .. } => 29,
         }
     }
 }
@@ -591,6 +596,10 @@ impl PipelineSubobject {
                 writer.u32(rasterizer.line_rasterization_mode);
                 writer.u32(rasterizer.forced_sample_count);
                 writer.u32(rasterizer.conservative_raster);
+            }
+            Self::Psdb { session, flags } => {
+                put_option_object(writer, *session);
+                writer.u32(*flags);
             }
         }
         Ok(())
@@ -752,6 +761,10 @@ impl PipelineSubobject {
             })),
             27 => Ok(Self::AmplificationShader(reader.bytes()?)),
             28 => Ok(Self::MeshShader(reader.bytes()?)),
+            29 => Ok(Self::Psdb {
+                session: get_option_object(reader)?,
+                flags: reader.u32()?,
+            }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d pipeline subobject",
                 value: u32::from(value),

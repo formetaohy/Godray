@@ -2,6 +2,8 @@
 mod inject;
 
 #[cfg(windows)]
+mod agility;
+#[cfg(windows)]
 mod barrier;
 #[cfg(windows)]
 mod capture;

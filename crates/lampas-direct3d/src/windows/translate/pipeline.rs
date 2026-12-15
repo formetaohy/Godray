@@ -673,6 +673,10 @@ fn stream_subobject_layout(kind: i32) -> Result<(usize, usize), String> {
             std::mem::align_of::<D3D12_RASTERIZER_DESC2>(),
             std::mem::size_of::<D3D12_RASTERIZER_DESC2>(),
         ),
+        30 => (
+            std::mem::align_of::<crate::windows::agility::ShaderCacheSessionSubobjectDesc>(),
+            std::mem::size_of::<crate::windows::agility::ShaderCacheSessionSubobjectDesc>(),
+        ),
         value => {
             return Err(format!(
                 "Direct3D 12 pipeline stream subobject type {value} is not supported"
@@ -917,6 +921,7 @@ fn input_layout_from_windows(
 pub fn stream_from_windows(
     desc: &d3d12::D3D12_PIPELINE_STATE_STREAM_DESC,
     resolve_root: &mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
+    resolve_session: &mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
 ) -> Result<md::PipelineDesc, String> {
     use d3d12::*;
     if desc.SizeInBytes != 0 && desc.pPipelineStateSubobjectStream.is_null() {
@@ -1122,6 +1127,17 @@ pub fn stream_from_windows(
                     forced_sample_count: value.ForcedSampleCount,
                     conservative_raster: value.ConservativeRaster.0 as u32,
                 })
+            }
+            30 => {
+                let value = unsafe {
+                    std::ptr::read_unaligned(
+                        pointer.cast::<crate::windows::agility::ShaderCacheSessionSubobjectDesc>(),
+                    )
+                };
+                md::PipelineSubobject::Psdb {
+                    session: resolve_session(value.session)?,
+                    flags: value.flags,
+                }
             }
             value => {
                 return Err(format!(
@@ -1330,6 +1346,7 @@ impl BuiltStreamPipeline {
     pub fn build(
         desc: &md::PipelineDesc,
         resolve_root: &mut dyn FnMut(ObjectId) -> *mut c_void,
+        resolve_session: &mut dyn FnMut(ObjectId) -> *mut c_void,
     ) -> Result<Self, String> {
         use d3d12::*;
         let md::PipelineDesc::Stream(stream) = desc else {
@@ -1481,6 +1498,16 @@ impl BuiltStreamPipeline {
                 md::PipelineSubobject::Rasterizer2(rasterizer) => {
                     let value = rasterizer2_to_windows(rasterizer);
                     writer.push(28, value);
+                }
+                md::PipelineSubobject::Psdb { session, flags } => {
+                    let session = session.map_or(std::ptr::null_mut(), &mut *resolve_session);
+                    writer.push(
+                        30,
+                        crate::windows::agility::ShaderCacheSessionSubobjectDesc {
+                            session,
+                            flags: *flags,
+                        },
+                    );
                 }
             }
         }

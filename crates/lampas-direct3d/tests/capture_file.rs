@@ -1466,3 +1466,130 @@ fn capture_validates_render_pass_atomic_discard_and_meta_commands() {
             .contains("unrecorded descriptor")
     );
 }
+
+#[test]
+fn capture_file_validates_agility_records_and_commands() {
+    let scratch = Scratch::new("agility");
+    let mut records = sample_records();
+    let submission = md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Execute {
+            queue: id(20),
+            commands: vec![
+                md::Command::CopyBufferRegions {
+                    regions: vec![md::BufferRegionCopy {
+                        destination: id(2),
+                        destination_offset: 0,
+                        source: id(1),
+                        source_offset: 0,
+                        size: 32,
+                    }],
+                },
+                md::Command::CopyTextureRegions {
+                    copies: vec![md::TextureCopyBatch {
+                        desc: md::TextureCopyDesc::BufferToTexture {
+                            buffer: id(1),
+                            texture: id(3),
+                            subresource: 0,
+                            offset: 0,
+                            footprint: md::SubresourceFootprint {
+                                format: 28,
+                                width: 4,
+                                height: 4,
+                                depth: 1,
+                                row_pitch: 16,
+                            },
+                        },
+                        regions: Vec::new(),
+                    }],
+                },
+                md::Command::CopyResources {
+                    pairs: vec![md::ResourceCopyPair {
+                        destination: id(2),
+                        source: id(1),
+                    }],
+                },
+                md::Command::ClearTextureSubresources {
+                    clears: vec![md::ClearTextureDesc {
+                        texture: id(3),
+                        subresource_index: 0,
+                        clear_value: [1; 16],
+                        format: 28,
+                        region: None,
+                    }],
+                },
+                md::Command::FillBuffers {
+                    fills: vec![md::BufferFillDesc {
+                        buffer: id(2),
+                        offset: 0,
+                        fill_value: [2; 16],
+                        format: 0,
+                        raw_pattern_size_in_bytes: 4,
+                        repeat_count: 4,
+                    }],
+                },
+            ],
+        },
+    };
+    records.push(md::Record::ApplicationIdentity(md::ApplicationIdentity {
+        executable: "probe.exe".to_owned(),
+        name: "Probe".to_owned(),
+        version: 1,
+        engine: "Engine".to_owned(),
+        engine_version: 2,
+        app_id: [3; 16],
+    }));
+    records.push(md::Record::ShaderCacheSession {
+        id: id(40),
+        desc: md::ShaderCacheSessionDesc::File {
+            files: vec![md::ShaderCacheFileDesc {
+                types: 3,
+                maximum_size_bytes: 1024,
+                path: "probe.psdb".to_owned(),
+            }],
+            flags: 0,
+        },
+    });
+    records.push(md::Record::Pipeline {
+        id: id(7),
+        pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+            subobjects: vec![md::PipelineSubobject::Psdb {
+                session: Some(id(40)),
+                flags: 0,
+            }],
+        })),
+    });
+    records.push(md::Record::PsdbBinding {
+        object: id(7),
+        binding: Some(md::PsdbBinding {
+            session: id(40),
+            flags: 0,
+        }),
+    });
+    records.push(submission);
+    let capture = load_records(&scratch.dir, "valid", &records).unwrap();
+    assert_eq!(capture.application_identity.as_ref().unwrap().name, "Probe");
+    assert_eq!(capture.shader_cache_sessions.len(), 1);
+    assert_eq!(
+        capture.psdb_bindings.get(&id(7)),
+        Some(&Some(md::PsdbBinding {
+            session: id(40),
+            flags: 0,
+        }))
+    );
+    let mut missing = records.clone();
+    missing.retain(|record| !matches!(record, md::Record::ShaderCacheSession { .. }));
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-session", &missing),
+        Err(Error::MissingShaderCacheSession { session: 40 })
+    ));
+    let mut bad_binding = records.clone();
+    bad_binding.retain(|record| !matches!(record, md::Record::Pipeline { .. }));
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-psdb-object", &bad_binding),
+        Err(Error::MissingObject {
+            kind: "pipeline or state object",
+            id: 7
+        })
+    ));
+}

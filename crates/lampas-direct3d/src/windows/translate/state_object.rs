@@ -158,6 +158,7 @@ struct RawNode {
 struct ParseContext<'a> {
     resolve_root: &'a mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
     resolve_collection: &'a mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
+    resolve_session: &'a mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
     raw_nodes: Vec<RawNode>,
     parsed: Vec<Option<md::StateSubobject>>,
     index_by_pointer: BTreeMap<usize, u32>,
@@ -520,6 +521,18 @@ impl ParseContext<'_> {
                     subobjects,
                 }
             }
+            43 => {
+                if desc.is_null() {
+                    return Err("Direct3D 12 PSDB descriptor is null".to_owned());
+                }
+                let value = unsafe {
+                    &*desc.cast::<crate::windows::agility::ShaderCacheSessionSubobjectDesc>()
+                };
+                md::StateSubobject::Psdb {
+                    session: (self.resolve_session)(value.session)?,
+                    flags: value.flags,
+                }
+            }
             value => {
                 return Err(format!(
                     "Direct3D 12 state subobject type {value} is not supported"
@@ -535,6 +548,7 @@ pub fn from_windows(
     desc: &D3D12_STATE_OBJECT_DESC,
     resolve_root: &mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
     resolve_collection: &mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
+    resolve_session: &mut dyn FnMut(*mut c_void) -> Result<Option<ObjectId>, String>,
 ) -> Result<md::StateObjectDesc, String> {
     if desc.NumSubobjects != 0 && desc.pSubobjects.is_null() {
         return Err("Direct3D 12 state object subobject array is null".to_owned());
@@ -542,6 +556,7 @@ pub fn from_windows(
     let mut context = ParseContext {
         resolve_root,
         resolve_collection,
+        resolve_session,
         raw_nodes: Vec::new(),
         parsed: Vec::new(),
         index_by_pointer: BTreeMap::new(),
@@ -593,6 +608,7 @@ impl BuiltStateObject {
         model: &md::StateObjectDesc,
         resolve_root: &mut dyn FnMut(ObjectId) -> *mut c_void,
         resolve_collection: &mut dyn FnMut(ObjectId) -> *mut c_void,
+        resolve_session: &mut dyn FnMut(ObjectId) -> *mut c_void,
     ) -> Result<Self, String> {
         let mut arena: Vec<Box<dyn Any>> = Vec::new();
         let mut top: Vec<D3D12_STATE_SUBOBJECT> =
@@ -634,6 +650,7 @@ impl BuiltStateObject {
                 &mut arena,
                 resolve_root,
                 resolve_collection,
+                resolve_session,
             )?);
         }
         for (index, root) in model.roots.iter().enumerate() {
@@ -785,6 +802,7 @@ fn build_subobject(
     arena: &mut Vec<Box<dyn Any>>,
     resolve_root: &mut dyn FnMut(ObjectId) -> *mut c_void,
     resolve_collection: &mut dyn FnMut(ObjectId) -> *mut c_void,
+    resolve_session: &mut dyn FnMut(ObjectId) -> *mut c_void,
 ) -> Result<(D3D12_STATE_SUBOBJECT_TYPE, *const c_void), String> {
     let entry = match subobject {
         md::StateSubobject::StateObjectConfig { flags } => {
@@ -1204,6 +1222,17 @@ fn build_subobject(
                 D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
                 value.cast::<c_void>(),
             )
+        }
+        md::StateSubobject::Psdb { session, flags } => {
+            let session = session.map_or(std::ptr::null_mut(), &mut *resolve_session);
+            let value = alloc(
+                arena,
+                crate::windows::agility::ShaderCacheSessionSubobjectDesc {
+                    session,
+                    flags: *flags,
+                },
+            );
+            (D3D12_STATE_SUBOBJECT_TYPE(43), value.cast::<c_void>())
         }
     };
     Ok((entry.0, entry.1.cast_const()))
