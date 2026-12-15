@@ -21,6 +21,7 @@ pub struct Realm {
     pub upload_family: Option<u32>,
     pub optional: crate::context::OptionalCommands,
     pub pipeline_cache: vk::PipelineCache,
+    pub host_pointer_alignment: Option<u64>,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
     pub timestamp_period: f32,
@@ -134,6 +135,14 @@ impl Realm {
                 })
                 .collect();
         let enabled_extensions = profile.extensions(&available)?;
+        let host_pointer_alignment = if enabled_extensions
+            .iter()
+            .any(|name| name == "VK_EXT_external_memory_host")
+        {
+            Some(query_host_pointer_alignment(entry, instance, physical)?)
+        } else {
+            None
+        };
         let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
             .iter()
             .map(|name| crate::context::c_string(name))
@@ -175,6 +184,7 @@ impl Realm {
             &families,
             upload_family,
             name,
+            host_pointer_alignment,
         ) {
             Ok(realm) => Ok(realm),
             Err(error) => Err(error),
@@ -193,6 +203,7 @@ impl Realm {
         families: &BTreeMap<u32, u32>,
         upload_family: Option<u32>,
         name: String,
+        host_pointer_alignment: Option<u64>,
     ) -> Result<Self, Error> {
         let cleanup = |device: &ash::Device| unsafe {
             device.destroy_device(None);
@@ -302,6 +313,7 @@ impl Realm {
             upload_family,
             optional,
             pipeline_cache,
+            host_pointer_alignment,
             memory_properties,
             buffer_image_granularity,
             timestamp_period,
@@ -493,6 +505,7 @@ impl Realm {
         let mut export = vk::ExportMemoryAllocateInfo::default();
         let mut import_win32 = vk::ImportMemoryWin32HandleInfoKHR::default();
         let mut import_fd = vk::ImportMemoryFdInfoKHR::default();
+        let mut import_host = vk::ImportMemoryHostPointerInfoEXT::default();
         let mut chain: *const std::ffi::c_void = std::ptr::null();
         match external {
             Some(crate::external::Allocation::Export { handle_types }) => {
@@ -520,7 +533,23 @@ impl Realm {
                     import_fd.p_next = chain;
                     chain = (&import_fd as *const vk::ImportMemoryFdInfoKHR<'_>).cast();
                 }
+                lampas_model::vulkan::ExternalHandleKind::HostPointer => {
+                    return Err(Error::UnsupportedCapture(
+                        "a host pointer memory can only be imported through its host allocation"
+                            .to_owned(),
+                    ));
+                }
             },
+            Some(crate::external::Allocation::Host {
+                handle_type,
+                pointer,
+            }) => {
+                import_host = import_host
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::from_raw(handle_type))
+                    .host_pointer(pointer as *mut std::ffi::c_void);
+                import_host.p_next = chain;
+                chain = (&import_host as *const vk::ImportMemoryHostPointerInfoEXT<'_>).cast();
+            }
             None => {}
         }
         if let Some(dedicated) = dedicated.as_mut() {
@@ -567,6 +596,30 @@ fn command_pointer(
     name: &std::ffi::CStr,
 ) -> vk::PFN_vkVoidFunction {
     unsafe { instance.get_device_proc_addr(device, name.as_ptr()) }
+}
+
+fn query_host_pointer_alignment(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<u64, Error> {
+    let pointer = unsafe {
+        entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceProperties2".as_ptr())
+    }
+    .or_else(|| unsafe {
+        entry.get_instance_proc_addr(
+            instance.handle(),
+            c"vkGetPhysicalDeviceProperties2KHR".as_ptr(),
+        )
+    })
+    .ok_or(Error::MissingExtension(
+        "VK_KHR_get_physical_device_properties2, which replay needs to query the captured VK_EXT_external_memory_host pointer alignment",
+    ))?;
+    let query: vk::PFN_vkGetPhysicalDeviceProperties2 = unsafe { std::mem::transmute(pointer) };
+    let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+    unsafe { query(physical, &mut properties) };
+    Ok(host.min_imported_host_pointer_alignment.max(1))
 }
 
 fn version_text(version: u32) -> String {

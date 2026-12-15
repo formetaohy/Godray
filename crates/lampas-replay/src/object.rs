@@ -44,15 +44,19 @@ pub fn preserved_store(op: u32) -> u32 {
 pub struct ExternalPlan {
     pub required: BTreeSet<ObjectId>,
     pub anchors: BTreeMap<(u8, u64), ObjectId>,
+    pub host_imports: BTreeMap<(u8, u64), u64>,
 }
 
 pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
     let mut exporters: BTreeMap<(u8, u64), ObjectId> = BTreeMap::new();
     let mut members: BTreeMap<(u8, u64), BTreeSet<ObjectId>> = BTreeMap::new();
+    let mut sizes: BTreeMap<ObjectId, u64> = BTreeMap::new();
+    let mut host_keys: BTreeSet<(u8, u64)> = BTreeSet::new();
     for entry in capture.objects.iter() {
         let Object::Memory(memory) = &entry.object else {
             continue;
         };
+        sizes.insert(entry.id, memory.allocation_size);
         let Some(external) = &memory.external else {
             continue;
         };
@@ -62,10 +66,11 @@ pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
             members.entry(key).or_default().insert(entry.id);
         }
         if let Some(import) = external.import {
-            members
-                .entry((import.kind.code(), import.value))
-                .or_default()
-                .insert(entry.id);
+            let key = (import.kind.code(), import.value);
+            if import.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer {
+                host_keys.insert(key);
+            }
+            members.entry(key).or_default().insert(entry.id);
         }
     }
     let mut plan = ExternalPlan::default();
@@ -77,6 +82,19 @@ pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
             .get(&key)
             .copied()
             .or_else(|| group.first().copied());
+        if host_keys.contains(&key) {
+            if let Some(anchor) = anchor {
+                plan.anchors.insert(key, anchor);
+                let size = group
+                    .iter()
+                    .filter_map(|id| sizes.get(id).copied())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                plan.host_imports.insert(key, size);
+            }
+            continue;
+        }
         if let Some(anchor) = anchor {
             plan.required.insert(anchor);
             plan.anchors.insert(key, anchor);
@@ -206,6 +224,7 @@ struct CapturedMemory {
     handle: vk::DeviceMemory,
     size: u64,
     memory_type: u32,
+    external_handle_types: u32,
 }
 
 struct ResourceRequirement {
@@ -244,6 +263,35 @@ fn buffer_requirements(context: &Context, handle: vk::Buffer) -> (vk::MemoryRequ
         requirements.memory_requirements,
         dedicated.requires_dedicated_allocation == vk::TRUE,
     )
+}
+
+fn host_pointer_size(size: u64, alignment: u64) -> Result<u64, Error> {
+    let alignment = alignment.max(1);
+    size.max(1)
+        .checked_next_multiple_of(alignment)
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "host pointer import size {size} plus alignment {alignment} overflows"
+            ))
+        })
+}
+
+fn host_pointer_lcm(left: u64, right: u64) -> Result<u64, Error> {
+    let mut a = left.max(1);
+    let mut b = right.max(1);
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    left.max(1)
+        .checked_div(a)
+        .and_then(|value| value.checked_mul(right.max(1)))
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "host pointer alignments {left} and {right} have no common multiple on this host"
+            ))
+        })
 }
 
 fn image_requirements(context: &Context, handle: vk::Image) -> (vk::MemoryRequirements, bool) {
@@ -354,6 +402,8 @@ pub struct Scene {
     indirect_devices: Vec<crate::indirect::Device>,
     external_apis: Vec<crate::external::Api>,
     exported_memory: BTreeMap<(u8, u64), (ObjectId, crate::external::OwnedHandle)>,
+    host_imports: BTreeMap<(u8, u64), crate::external::HostAllocation>,
+    host_pointer_alignment: u64,
     external_plan: ExternalPlan,
     external_fallback_warned: bool,
     external_reconstructed_warned: bool,
@@ -438,6 +488,12 @@ impl Scene {
     ) -> Result<Self, Error> {
         let realm_count = federation.realms.len();
         let external_plan = plan_external_memory(capture);
+        let mut host_pointer_alignment = 1u64;
+        for realm in &federation.realms {
+            if let Some(alignment) = realm.host_pointer_alignment {
+                host_pointer_alignment = host_pointer_lcm(host_pointer_alignment, alignment)?;
+            }
+        }
         let capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>> = capture
             .devices
             .iter()
@@ -475,6 +531,8 @@ impl Scene {
                 .map(|realm| crate::external::Api::load(federation.instance(), &realm.device))
                 .collect(),
             exported_memory: BTreeMap::new(),
+            host_imports: BTreeMap::new(),
+            host_pointer_alignment,
             external_plan,
             external_fallback_warned: false,
             external_reconstructed_warned: false,
@@ -1961,12 +2019,18 @@ impl Scene {
         let external = memory.external.as_ref();
         let export_handle = external.and_then(|external| external.export);
         let import_handle = external.and_then(|external| external.import);
+        let host_pointer = import_handle
+            .filter(|handle| handle.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer);
+        let host_key = host_pointer.map(|handle| (handle.kind.code(), handle.value));
+        let host_shared = host_key.filter(|key| self.external_plan.host_imports.contains_key(key));
         let key = export_handle
             .map(|handle| (handle.kind.code(), handle.value))
             .or_else(|| import_handle.map(|handle| (handle.kind.code(), handle.value)));
         let anchor = key.and_then(|key| self.external_plan.anchors.get(&key).copied());
-        let export_required = anchor == Some(id);
-        let allocation = if export_required {
+        let export_required = anchor == Some(id) && host_shared.is_none();
+        let allocation = if host_shared.is_some() {
+            None
+        } else if export_required {
             let (handle_type, declared) = match (export_handle, import_handle) {
                 (Some(export), _) => (
                     export.handle_type,
@@ -1990,36 +2054,40 @@ impl Scene {
                 handle_types: handle_type,
             })
         } else if let Some(import) = import_handle {
-            let found = key.and_then(|key| self.exported_memory.get(&key));
-            match found {
-                Some((source, replay)) => {
-                    if external
-                        .and_then(|external| external.origin)
-                        .is_some_and(|origin| origin != *source)
-                    {
-                        return Err(Error::UnsupportedCapture(format!(
-                            "memory #{id} external handle lineage disagrees with the memory replay exported it from"
-                        )));
+            if import.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer {
+                None
+            } else {
+                let found = key.and_then(|key| self.exported_memory.get(&key));
+                match found {
+                    Some((source, replay)) => {
+                        if external
+                            .and_then(|external| external.origin)
+                            .is_some_and(|origin| origin != *source)
+                        {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "memory #{id} external handle lineage disagrees with the memory replay exported it from"
+                            )));
+                        }
+                        Some(crate::external::Allocation::Import {
+                            kind: import.kind,
+                            handle_type: import.handle_type,
+                            handle: replay.raw(),
+                        })
                     }
-                    Some(crate::external::Allocation::Import {
-                        kind: import.kind,
-                        handle_type: import.handle_type,
-                        handle: replay.raw(),
-                    })
-                }
-                None => {
-                    if external.and_then(|external| external.origin).is_some() {
-                        return Err(Error::UnsupportedCapture(format!(
-                            "memory #{id} names a captured exporter for its external handle, but replay has not recreated it"
-                        )));
+                    None => {
+                        if external.and_then(|external| external.origin).is_some() {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "memory #{id} names a captured exporter for its external handle, but replay has not recreated it"
+                            )));
+                        }
+                        if !self.external_fallback_warned {
+                            self.external_fallback_warned = true;
+                            warnings.push(format!(
+                                "memory #{id} was imported from an external handle the capture does not own; replay reconstructed its captured content in internal memory, so external-side writes during the frame cannot be reproduced"
+                            ));
+                        }
+                        None
                     }
-                    if !self.external_fallback_warned {
-                        self.external_fallback_warned = true;
-                        warnings.push(format!(
-                            "memory #{id} was imported from an external handle the capture does not own; replay reconstructed its captured content in internal memory, so external-side writes during the frame cannot be reproduced"
-                        ));
-                    }
-                    None
                 }
             }
         } else {
@@ -2033,6 +2101,52 @@ impl Scene {
         };
         let (mut size, memory_type) =
             self.memory_allocation(context, id, memory, allocation.is_some(), warnings)?;
+        let allocation = if let Some(key) = host_shared {
+            let handle_type = host_pointer
+                .expect("host shared key implies host pointer")
+                .handle_type;
+            let alignment = context.host_pointer_alignment.ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "memory #{id} imports a host pointer, but replay device {} did not enable VK_EXT_external_memory_host",
+                    context.device_index
+                ))
+            })?;
+            size = host_pointer_size(size, alignment)?;
+            let pointer = if let Some(existing) = self.host_imports.get(&key) {
+                if size > existing.size() as u64 {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "memory #{id} needs {size} bytes, but the shared host pointer {key:?} was recreated with only {} bytes",
+                        existing.size()
+                    )));
+                }
+                existing.pointer() as usize
+            } else {
+                let planned = self
+                    .external_plan
+                    .host_imports
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(size);
+                let capacity = host_pointer_size(planned.max(size), self.host_pointer_alignment)?;
+                let buffer =
+                    crate::external::HostAllocation::new(capacity, self.host_pointer_alignment)?;
+                let pointer = buffer.pointer() as usize;
+                self.host_imports.insert(key, buffer);
+                pointer
+            };
+            Some(crate::external::Allocation::Host {
+                handle_type,
+                pointer,
+            })
+        } else {
+            allocation
+        };
+        let external_handle_types = match allocation.as_ref() {
+            Some(crate::external::Allocation::Export { handle_types }) => *handle_types,
+            Some(crate::external::Allocation::Import { handle_type, .. }) => *handle_type,
+            Some(crate::external::Allocation::Host { handle_type, .. }) => *handle_type,
+            None => 0,
+        };
         if matches!(allocation, Some(crate::external::Allocation::Import { .. })) {
             let source = anchor.ok_or_else(|| {
                 Error::UnsupportedCapture(format!(
@@ -2109,6 +2223,7 @@ impl Scene {
                 handle,
                 size,
                 memory_type,
+                external_handle_types,
             },
         );
         if let Some(dedicated) = memory.dedicated {
@@ -3456,6 +3571,13 @@ impl Scene {
         self.memories
             .get(&id)
             .map(|memory| memory.size)
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn memory_external_handle_types(&self, id: ObjectId) -> Result<u32, Error> {
+        self.memories
+            .get(&id)
+            .map(|memory| memory.external_handle_types)
             .ok_or(Error::MissingObject(id.raw()))
     }
 

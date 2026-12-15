@@ -2915,6 +2915,7 @@ impl DedicatedMemory {
 pub enum ExternalHandleKind {
     Win32,
     Fd,
+    HostPointer,
 }
 
 impl ExternalHandleKind {
@@ -2922,6 +2923,7 @@ impl ExternalHandleKind {
         match self {
             Self::Win32 => 0,
             Self::Fd => 1,
+            Self::HostPointer => 2,
         }
     }
 
@@ -2929,6 +2931,7 @@ impl ExternalHandleKind {
         match code {
             0 => Some(Self::Win32),
             1 => Some(Self::Fd),
+            2 => Some(Self::HostPointer),
             _ => None,
         }
     }
@@ -3299,16 +3302,16 @@ mod tests {
             external: Some(ExternalMemory {
                 export_handle_types: 0x1,
                 import: Some(ExternalHandle {
-                    kind: ExternalHandleKind::Win32,
-                    handle_type: 0x2,
-                    value: 0x1234,
+                    kind: ExternalHandleKind::HostPointer,
+                    handle_type: 0x40,
+                    value: 0x7ff0_0000_1000,
                 }),
                 export: Some(ExternalHandle {
                     kind: ExternalHandleKind::Fd,
                     handle_type: 0x4,
                     value: 7,
                 }),
-                origin: Some(ObjectId::from_raw(8)),
+                origin: None,
             }),
         };
         let mut writer = Writer::new();
@@ -3320,9 +3323,9 @@ mod tests {
         assert_eq!(
             external.import,
             Some(ExternalHandle {
-                kind: ExternalHandleKind::Win32,
-                handle_type: 0x2,
-                value: 0x1234,
+                kind: ExternalHandleKind::HostPointer,
+                handle_type: 0x40,
+                value: 0x7ff0_0000_1000,
             })
         );
         assert_eq!(
@@ -3333,7 +3336,7 @@ mod tests {
                 value: 7,
             })
         );
-        assert_eq!(external.origin, Some(ObjectId::from_raw(8)));
+        assert_eq!(external.origin, None);
         assert_eq!(decoded.allocation_size, 4096);
         assert_eq!(decoded.memory_type_index, 3);
     }

@@ -529,6 +529,7 @@ unsafe fn submit_impl(
         let mut layer = state::layer();
         layer.record_submit(&mut plan, captures, fence_id);
     }
+    crate::hostpointer::note_fence_queue(fence_id, queue.as_raw() as usize);
     let _ = submit_count;
     result
 }

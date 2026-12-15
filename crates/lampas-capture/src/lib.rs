@@ -25,6 +25,7 @@ pub mod frame;
 mod gate;
 pub mod host;
 mod hostimage;
+mod hostpointer;
 mod hostwrite;
 mod indirect;
 mod instance;

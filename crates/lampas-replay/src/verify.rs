@@ -508,6 +508,7 @@ enum CopyKind {
         handle: vk::DeviceMemory,
         allocation: u64,
         offset: u64,
+        external_handle_types: u32,
     },
     Image {
         image: vk::Image,
@@ -580,6 +581,7 @@ enum PieceSource {
         handle: vk::DeviceMemory,
         allocation: u64,
         offset: u64,
+        external_handle_types: u32,
     },
 }
 
@@ -660,12 +662,14 @@ impl<'s, 'a> Planner<'s, 'a> {
             false => {
                 let handle = self.scene.memory(id)?;
                 let allocation = self.scene.memory_size(id)?;
+                let external_handle_types = self.scene.memory_external_handle_types(id)?;
                 Some((
                     CopyKind::Memory {
                         memory: id,
                         handle,
                         allocation,
                         offset,
+                        external_handle_types,
                     },
                     size,
                 ))
@@ -861,6 +865,7 @@ fn record_piece(
             handle,
             allocation,
             offset,
+            external_handle_types,
         } => {
             let (alias, pad) = crate::content::bind_alias(
                 device,
@@ -870,6 +875,7 @@ fn record_piece(
                 piece.size,
                 *allocation,
                 vk::BufferUsageFlags::TRANSFER_SRC,
+                *external_handle_types,
             )?;
             lease.defer(Garbage::Buffer(alias));
             let region = vk::BufferCopy::default()
@@ -1314,11 +1320,13 @@ fn execute_readbacks(
                         handle,
                         allocation,
                         offset,
+                        external_handle_types,
                     } => PieceSource::Memory {
                         memory: *memory,
                         handle: *handle,
                         allocation: *allocation,
                         offset: offset + consumed,
+                        external_handle_types: *external_handle_types,
                     },
                     CopyKind::Image { .. } | CopyKind::Extraction { .. } => {
                         return Err(Error::UnsupportedCommand(

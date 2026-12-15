@@ -605,6 +605,7 @@ fn record_chunk(
             } => {
                 let handle = scene.memory(*memory)?;
                 let allocation = scene.memory_size(*memory)?;
+                let external_handle_types = scene.memory_external_handle_types(*memory)?;
                 let (alias, pad) = bind_alias(
                     device,
                     *memory,
@@ -613,6 +614,7 @@ fn record_chunk(
                     *size,
                     allocation,
                     vk::BufferUsageFlags::TRANSFER_DST,
+                    external_handle_types,
                 )?;
                 lease.defer(crate::transfer::Garbage::Buffer(alias));
                 let region = vk::BufferCopy::default()
@@ -691,14 +693,21 @@ pub(crate) fn bind_alias(
     size: u64,
     allocation: u64,
     usage: vk::BufferUsageFlags,
+    external_handle_types: u32,
 ) -> Result<(vk::Buffer, u64), Error> {
     let mut pad = 0u64;
     for _ in 0..4 {
         let extent = size + pad;
-        let info = vk::BufferCreateInfo::default()
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(
+            vk::ExternalMemoryHandleTypeFlags::from_raw(external_handle_types),
+        );
+        let mut info = vk::BufferCreateInfo::default()
             .size(extent.max(1))
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if external_handle_types != 0 {
+            info = info.push_next(&mut external);
+        }
         let buffer = check("vkCreateBuffer", unsafe {
             device.create_buffer(&info, None)
         })?;

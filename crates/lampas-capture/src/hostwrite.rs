@@ -193,7 +193,8 @@ impl Layer {
 
     pub fn scan_watches(&mut self) {
         let generation = crate::writerproof::generation();
-        let sweep = crate::watch::scan();
+        let mut sweep = crate::watch::scan();
+        sweep.merge(crate::hostpointer::scan());
         self.commit_sweep_at(sweep, generation);
     }
 

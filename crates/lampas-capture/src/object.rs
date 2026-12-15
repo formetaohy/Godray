@@ -2791,6 +2791,10 @@ pub unsafe extern "system" fn allocate_memory(
         }
     };
     let external_present = external.is_some();
+    let host_pointer_import = external
+        .as_ref()
+        .and_then(|external| external.import)
+        .filter(|handle| handle.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer);
     let created = unsafe { *memory };
     let object = Object::Memory(Memory {
         allocation_size: info.allocation_size,
@@ -2819,8 +2823,19 @@ pub unsafe extern "system" fn allocate_memory(
                 memory_type_index: info.memory_type_index,
             },
         );
-    if external_present {
+    if external_present && host_pointer_import.is_none() {
         crate::writerproof::poison(id);
+    }
+    if let Some(handle) = host_pointer_import {
+        let pointer = usize::try_from(handle.value).unwrap_or(0);
+        if pointer != 0 && info.allocation_size != 0 {
+            state::record_host_pointer_mapping(created, pointer, info.allocation_size);
+            crate::hostpointer::register(id, pointer, info.allocation_size);
+        } else {
+            state::warning_now(format!(
+                "imported host pointer memory #{id} carries no readable host range, so its host writes are untracked"
+            ));
+        }
     }
     if let Some(external) = state::object_clone_of(id)
         .and_then(|object| match object {
@@ -2928,11 +2943,27 @@ fn external_memory_info(
         });
         return Ok(Some(external));
     }
-    for (structure, name) in [
-        (
+    if let Some(pointer) = unsafe {
+        crate::ffi::chain_find::<vk::ImportMemoryHostPointerInfoEXT<'_>>(
+            p_next,
             vk::StructureType::IMPORT_MEMORY_HOST_POINTER_INFO_EXT.as_raw(),
-            "VkImportMemoryHostPointerInfoEXT",
-        ),
+        )
+    } {
+        let info = unsafe { &*pointer };
+        if info.p_host_pointer.is_null() {
+            return Err(
+                "an imported external memory named a null host pointer, so its content cannot be captured"
+                    .to_owned(),
+            );
+        }
+        external.import = Some(lampas_model::vulkan::ExternalHandle {
+            kind: lampas_model::vulkan::ExternalHandleKind::HostPointer,
+            handle_type: info.handle_type.as_raw(),
+            value: info.p_host_pointer as usize as u64,
+        });
+        return Ok(Some(external));
+    }
+    for (structure, name) in [
         (
             vk::StructureType::IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID.as_raw(),
             "VkImportAndroidHardwareBufferInfoANDROID",
@@ -3067,11 +3098,13 @@ pub unsafe extern "system" fn free_memory(
         return;
     };
     state::settle_memory(handle_of(memory));
-    let sweep = if let Some(id) = state::tables()
+    let memory_id = state::tables()
         .handles()
-        .id(ObjectKind::Memory, handle_of(memory))
-    {
-        crate::hostwrite::finish_memory(id)
+        .id(ObjectKind::Memory, handle_of(memory));
+    let sweep = if let Some(id) = memory_id {
+        let sweep = crate::hostwrite::finish_memory(id);
+        crate::hostpointer::unregister(id);
+        sweep
     } else {
         crate::watch::Sweep::empty()
     };
@@ -4511,6 +4544,28 @@ mod tests {
         let error =
             external_memory_info((&host as *const vk::ImportMemoryHostPointerInfoEXT).cast())
                 .unwrap_err();
-        assert!(error.contains("VkImportMemoryHostPointerInfoEXT"));
+        assert!(error.contains("null host pointer"));
+        assert!(external_memory_info(std::ptr::null()).unwrap().is_none());
+    }
+
+    #[test]
+    fn external_memory_host_pointer_import_is_recorded() {
+        let mut host = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        host.p_host_pointer = 0x1234_0000usize as *mut std::ffi::c_void;
+        let external =
+            external_memory_info((&host as *const vk::ImportMemoryHostPointerInfoEXT).cast())
+                .unwrap()
+                .expect("external memory");
+        let import = external.import.expect("host pointer import");
+        assert_eq!(
+            import.kind,
+            lampas_model::vulkan::ExternalHandleKind::HostPointer
+        );
+        assert_eq!(
+            import.handle_type,
+            vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT.as_raw()
+        );
+        assert_eq!(import.value, 0x1234_0000);
     }
 }

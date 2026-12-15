@@ -145,6 +145,7 @@ pub fn note_write_on(queue: Option<usize>, memory: ObjectId, start: u64, end: u6
         journal.generation = journal.generation.wrapping_add(1);
         journal.entry(memory).writes.insert(queue, start, end);
     }
+    crate::hostpointer::note_device_write(queue, memory, start, end);
     crate::watch::seed_write_ranges_locked(memory, start, end);
 }
 

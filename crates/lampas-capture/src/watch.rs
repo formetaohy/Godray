@@ -438,6 +438,18 @@ impl Sweep {
             uncovered: Vec::new(),
         }
     }
+
+    pub fn from_writes(writes: Vec<(ObjectId, u64, Vec<u8>)>) -> Self {
+        Self {
+            writes,
+            uncovered: Vec::new(),
+        }
+    }
+
+    pub fn merge(&mut self, mut other: Self) {
+        self.writes.append(&mut other.writes);
+        self.uncovered.append(&mut other.uncovered);
+    }
 }
 
 pub(crate) fn seed_pages_locked(memory: ObjectId, start: u64, end: u64) {

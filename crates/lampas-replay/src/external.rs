@@ -115,6 +115,56 @@ pub fn export(
             }
             Ok(OwnedHandle::Fd(value))
         }
+        ExternalHandleKind::HostPointer => Err(Error::UnsupportedCapture(format!(
+            "memory {memory:?} names a host pointer import, which has no exported handle to recreate"
+        ))),
+    }
+}
+
+#[derive(Debug)]
+pub struct HostAllocation {
+    storage: Box<[u8]>,
+    offset: usize,
+    size: usize,
+}
+
+impl HostAllocation {
+    pub fn new(size: u64, alignment: u64) -> Result<Self, Error> {
+        let alignment = usize::try_from(alignment.max(1)).map_err(|_| {
+            Error::UnsupportedCapture(format!(
+                "host pointer alignment {alignment} does not fit this host"
+            ))
+        })?;
+        let size = usize::try_from(size.max(1)).map_err(|_| {
+            Error::UnsupportedCapture(format!(
+                "host pointer import size {size} does not fit this host"
+            ))
+        })?;
+        let total = size.checked_add(alignment - 1).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "host pointer import size {size} plus alignment {alignment} overflows this host"
+            ))
+        })?;
+        let storage = vec![0u8; total].into_boxed_slice();
+        let base = storage.as_ptr() as usize;
+        let aligned = base.checked_next_multiple_of(alignment).ok_or_else(|| {
+            Error::UnsupportedCapture(
+                "host pointer alignment overflows the host address space".to_owned(),
+            )
+        })?;
+        Ok(Self {
+            offset: aligned - base,
+            storage,
+            size,
+        })
+    }
+
+    pub fn pointer(&self) -> *mut u8 {
+        self.storage.as_ptr().wrapping_add(self.offset) as *mut u8
+    }
+
+    pub const fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -127,6 +177,10 @@ pub enum Allocation {
         kind: ExternalHandleKind,
         handle_type: u32,
         handle: u64,
+    },
+    Host {
+        handle_type: u32,
+        pointer: usize,
     },
 }
 

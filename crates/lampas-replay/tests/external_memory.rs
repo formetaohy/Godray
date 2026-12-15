@@ -120,3 +120,55 @@ fn ordinary_memory_never_needs_an_export() {
     insert(&mut capture, 1, memory(None));
     assert!(plan_external_memory(&capture).required.is_empty());
 }
+
+#[test]
+fn host_pointer_imports_share_one_replay_allocation_without_export() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    for raw in [4, 5] {
+        let mut allocation = memory(Some(ExternalMemory {
+            export_handle_types: 0,
+            import: Some(ExternalHandle {
+                kind: ExternalHandleKind::HostPointer,
+                handle_type: 0x80,
+                value: 0xfeed_0000,
+            }),
+            export: None,
+            origin: None,
+        }));
+        allocation.allocation_size = if raw == 4 { 16 } else { 64 };
+        insert(&mut capture, raw, allocation);
+    }
+    let plan = plan_external_memory(&capture);
+    assert!(plan.required.is_empty());
+    assert_eq!(
+        plan.anchors[&(ExternalHandleKind::HostPointer.code(), 0xfeed_0000)],
+        ObjectId::from_raw(4)
+    );
+    assert_eq!(
+        plan.host_imports[&(ExternalHandleKind::HostPointer.code(), 0xfeed_0000)],
+        64
+    );
+}
+
+#[test]
+fn a_single_host_pointer_import_uses_internal_memory() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    insert(
+        &mut capture,
+        1,
+        memory(Some(ExternalMemory {
+            export_handle_types: 0,
+            import: Some(ExternalHandle {
+                kind: ExternalHandleKind::HostPointer,
+                handle_type: 0x80,
+                value: 0xfeed_0000,
+            }),
+            export: None,
+            origin: None,
+        })),
+    );
+    let plan = plan_external_memory(&capture);
+    assert!(plan.required.is_empty());
+    assert!(plan.anchors.is_empty());
+    assert!(plan.host_imports.is_empty());
+}

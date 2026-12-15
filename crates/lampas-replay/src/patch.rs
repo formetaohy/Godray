@@ -141,13 +141,18 @@ impl AddressSpace {
 }
 
 pub struct Patcher {
-    tokens: BTreeMap<Vec<u8>, Vec<u8>>,
-    handle_size: usize,
+    handle_tables: BTreeMap<usize, HandleTable>,
     positions: BTreeMap<ObjectId, Vec<PatchPosition>>,
     references: BTreeMap<u64, u64>,
     addresses: AddressSpace,
     spans: BTreeMap<ObjectId, Vec<Span>>,
     bindings: BTreeMap<ObjectId, (ObjectId, u64)>,
+}
+
+#[derive(Debug)]
+struct HandleTable {
+    handle_size: usize,
+    tokens: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 #[derive(Clone, Copy)]
@@ -169,13 +174,14 @@ impl Translated {
 fn buffer_memory_spans(
     positions: &BTreeMap<ObjectId, Vec<PatchPosition>>,
     bindings: &BTreeMap<ObjectId, (ObjectId, u64)>,
-    handle_size: usize,
+    handle_sizes: &BTreeMap<ObjectId, usize>,
 ) -> BTreeMap<ObjectId, Vec<Span>> {
     let mut spans: BTreeMap<ObjectId, Vec<Span>> = BTreeMap::new();
     for (buffer, entries) in positions {
         let Some((memory, base)) = bindings.get(buffer).copied() else {
             continue;
         };
+        let handle_size = handle_sizes.get(buffer).copied().unwrap_or(0);
         for position in entries {
             let width = position.width(handle_size);
             if width == 0 {
@@ -201,35 +207,7 @@ impl Patcher {
         scene: &Scene,
         recordings: &BTreeSet<u32>,
     ) -> Result<Self, Error> {
-        let mut tokens: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut handle_size = 0usize;
-        for table in scene.ray_tracing_handles.values() {
-            if table.handle_size == 0 {
-                continue;
-            }
-            if handle_size != 0 && handle_size != table.handle_size {
-                return Err(Error::UnsupportedCapture(format!(
-                    "ray tracing pipelines report shader group handles of {handle_size} and {} bytes, which replay cannot rewrite with one table",
-                    table.handle_size
-                )));
-            }
-            handle_size = table.handle_size;
-            for (shot, replay) in table
-                .captured
-                .chunks_exact(table.handle_size)
-                .zip(table.replay.chunks_exact(table.handle_size))
-            {
-                if let Some(existing) = tokens.get(shot)
-                    && existing.as_slice() != replay
-                {
-                    return Err(Error::UnsupportedCapture(
-                        "two ray tracing shader groups captured identical handle bytes but map to different replay handles, so replay cannot rewrite shader binding tables without risking silent corruption"
-                            .to_owned(),
-                    ));
-                }
-                tokens.insert(shot.to_vec(), replay.to_vec());
-            }
-        }
+        let handle_tables = build_handle_tables(capture, &scene.ray_tracing_handles)?;
         let mut references = BTreeMap::new();
         for (id, structure) in &scene.acceleration_structures {
             let Some(Object::AccelerationStructure(captured)) =
@@ -281,9 +259,21 @@ impl Patcher {
             }
         }
         propagate_copies(capture, recordings, &mut positions)?;
-        verify_contents(capture, frame, &positions, handle_size)?;
+        let handle_sizes: BTreeMap<ObjectId, usize> = positions
+            .keys()
+            .map(|buffer| {
+                let size = addresses
+                    .device_of(*buffer)
+                    .and_then(|device| handle_tables.get(&device))
+                    .map(|table| table.handle_size)
+                    .unwrap_or(0);
+                (*buffer, size)
+            })
+            .collect();
+        verify_contents(capture, frame, &positions, &handle_sizes)?;
         let mut spans: BTreeMap<ObjectId, Vec<Span>> = BTreeMap::new();
         for (buffer, entries) in &positions {
+            let handle_size = handle_sizes.get(buffer).copied().unwrap_or(0);
             if handle_size == 0
                 && entries
                     .iter()
@@ -302,15 +292,14 @@ impl Patcher {
             widths.dedup();
             spans.insert(*buffer, widths);
         }
-        for (memory, widths) in buffer_memory_spans(&positions, &bindings, handle_size) {
+        for (memory, widths) in buffer_memory_spans(&positions, &bindings, &handle_sizes) {
             let combined = spans.entry(memory).or_default();
             combined.extend(widths);
             combined.sort_unstable_by_key(|span| span.offset);
             combined.dedup();
         }
         Ok(Self {
-            tokens,
-            handle_size,
+            handle_tables,
             positions,
             references,
             addresses,
@@ -323,15 +312,30 @@ impl Patcher {
         self.positions.contains_key(&buffer)
     }
 
+    fn handle_size_for(&self, buffer: ObjectId) -> usize {
+        self.addresses
+            .device_of(buffer)
+            .and_then(|device| self.handle_tables.get(&device))
+            .map(|table| table.handle_size)
+            .unwrap_or(0)
+    }
+
     pub fn patch(&mut self, buffer: ObjectId, base: u64, data: &mut [u8]) -> Result<(), Error> {
         let Some(entries) = self.positions.get(&buffer) else {
             return Ok(());
         };
+        let table = self
+            .addresses
+            .device_of(buffer)
+            .and_then(|device| self.handle_tables.get(&device));
+        let handle_size = table.map(|table| table.handle_size).unwrap_or(0);
+        let empty = BTreeMap::new();
+        let tokens = table.map_or(&empty, |table| &table.tokens);
         for position in entries {
             apply(
                 *position,
-                self.handle_size,
-                &self.tokens,
+                handle_size,
+                tokens,
                 &self.references,
                 &self.addresses,
                 base,
@@ -406,7 +410,7 @@ impl Patcher {
         };
         let mut patches: Vec<(ObjectId, Translated, u64)> = Vec::new();
         for (buffer, position) in &translated {
-            let width = position.width(self.handle_size);
+            let width = position.width(self.handle_size_for(*buffer));
             if width == 0 {
                 continue;
             }
@@ -424,15 +428,7 @@ impl Patcher {
             patches.push((*buffer, *position, width));
         }
         for (buffer, position, width) in patches {
-            self.patch_memory_position(
-                &mut segments,
-                buffer,
-                position,
-                width,
-                &self.tokens,
-                &self.references,
-                &self.addresses,
-            )?;
+            self.patch_memory_position(&mut segments, buffer, position, width)?;
         }
         Ok(Some(segments))
     }
@@ -443,9 +439,6 @@ impl Patcher {
         buffer: ObjectId,
         position: Translated,
         width: u64,
-        tokens: &BTreeMap<Vec<u8>, Vec<u8>>,
-        references: &BTreeMap<u64, u64>,
-        addresses: &AddressSpace,
     ) -> Result<(), Error> {
         let mut original: Vec<u8> = Vec::with_capacity(width as usize);
         for index in 0..width {
@@ -462,24 +455,37 @@ impl Patcher {
             original.push(byte);
         }
         let replacement: Option<Vec<u8>> = match position.kind {
-            PatchKind::Handle => match tokens.get(original.as_slice()) {
-                Some(replacement) => Some(replacement.clone()),
-                None if original.iter().all(|byte| *byte == 0) => None,
-                None => {
+            PatchKind::Handle => {
+                let table = self
+                    .addresses
+                    .device_of(buffer)
+                    .and_then(|device| self.handle_tables.get(&device));
+                let Some(table) = table else {
                     return Err(Error::UnsupportedCapture(format!(
-                        "buffer #{} holds shader group handle bytes at memory offset {} that no captured ray tracing pipeline recorded, so replay cannot substitute its own handle without corruption",
+                        "buffer #{} holds shader group handle bytes at memory offset {} on a device with no captured ray tracing pipeline handles, so replay cannot substitute its own handle without corruption",
                         buffer.raw(),
                         position.offset
                     )));
+                };
+                match table.tokens.get(original.as_slice()) {
+                    Some(replacement) => Some(replacement.clone()),
+                    None if original.iter().all(|byte| *byte == 0) => None,
+                    None => {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "buffer #{} holds shader group handle bytes at memory offset {} that no captured ray tracing pipeline recorded, so replay cannot substitute its own handle without corruption",
+                            buffer.raw(),
+                            position.offset
+                        )));
+                    }
                 }
-            },
+            }
             PatchKind::Reference => {
                 let reference =
                     u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
-                match references.get(&reference) {
+                match self.references.get(&reference) {
                     Some(replacement) => Some(replacement.to_le_bytes().to_vec()),
                     None if reference == 0
-                        || references.values().any(|value| *value == reference) =>
+                        || self.references.values().any(|value| *value == reference) =>
                     {
                         None
                     }
@@ -497,18 +503,19 @@ impl Patcher {
                     u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
                 match captured {
                     0 => None,
-                    _ => match addresses
+                    _ => match self
+                        .addresses
                         .device_of(buffer)
-                        .and_then(|device| addresses.locate(captured, device))
+                        .and_then(|device| self.addresses.locate(captured, device))
                     {
                         Some((target, offset)) => Some(
-                            addresses
+                            self.addresses
                                 .replay_address(target)?
                                 .saturating_add(offset)
                                 .to_le_bytes()
                                 .to_vec(),
                         ),
-                        None if addresses.is_replay_address(captured) => None,
+                        None if self.addresses.is_replay_address(captured) => None,
                         None => {
                             return Err(Error::UnsupportedCapture(format!(
                                 "buffer #{} holds a device address {captured:#x} at memory offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
@@ -564,6 +571,48 @@ impl Patcher {
     pub fn relocated(&self) -> &BTreeMap<ObjectId, Vec<Span>> {
         &self.spans
     }
+}
+
+fn build_handle_tables(
+    capture: &Capture,
+    tables: &std::collections::HashMap<ObjectId, crate::object::RayTracingHandles>,
+) -> Result<BTreeMap<usize, HandleTable>, Error> {
+    let mut handle_tables: BTreeMap<usize, HandleTable> = BTreeMap::new();
+    for (id, table) in tables {
+        if table.handle_size == 0 {
+            continue;
+        }
+        let device = capture
+            .objects
+            .get(*id)
+            .and_then(|entry| entry.device)
+            .unwrap_or(0) as usize;
+        let entry = handle_tables.entry(device).or_insert_with(|| HandleTable {
+            handle_size: table.handle_size,
+            tokens: BTreeMap::new(),
+        });
+        if entry.handle_size != table.handle_size {
+            return Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipelines on vk device 0x{device:x} report shader group handles of {} and {} bytes, which replay cannot rewrite for that device",
+                entry.handle_size, table.handle_size
+            )));
+        }
+        for (shot, replay) in table
+            .captured
+            .chunks_exact(table.handle_size)
+            .zip(table.replay.chunks_exact(table.handle_size))
+        {
+            if let Some(existing) = entry.tokens.get(shot)
+                && existing.as_slice() != replay
+            {
+                return Err(Error::UnsupportedCapture(format!(
+                    "two ray tracing shader groups on vk device 0x{device:x} captured identical handle bytes but map to different replay handles, so replay cannot rewrite shader binding tables without risking silent corruption"
+                )));
+            }
+            entry.tokens.insert(shot.to_vec(), replay.to_vec());
+        }
+    }
+    Ok(handle_tables)
 }
 
 struct VirtualMemory<'a> {
@@ -1382,9 +1431,10 @@ fn verify_contents(
     capture: &Capture,
     frame: u32,
     positions: &BTreeMap<ObjectId, Vec<PatchPosition>>,
-    handle_size: usize,
+    handle_sizes: &BTreeMap<ObjectId, usize>,
 ) -> Result<(), Error> {
     for buffer in positions.keys() {
+        let handle_size = handle_sizes.get(buffer).copied().unwrap_or(0);
         let snapshot = capture
             .resource_content(frame, *buffer)
             .and_then(|content| content.start.as_ref());
@@ -1592,7 +1642,8 @@ mod tests {
             }],
         )]);
         let bindings = BTreeMap::from([(buffer(), (memory, 0x100))]);
-        let spans = buffer_memory_spans(&positions, &bindings, 8);
+        let spans =
+            buffer_memory_spans(&positions, &bindings, &BTreeMap::from([(buffer(), 8usize)]));
         assert_eq!(
             spans.get(&memory),
             Some(&vec![Span {
@@ -1949,7 +2000,10 @@ mod tests {
 mod ray_indirect_tests {
     use super::*;
     use lampas_core::GraphicsApi;
-    use lampas_model::vulkan::{Buffer, BufferSlice, Indirect2Dispatch, MemoryBinding};
+    use lampas_model::vulkan::{
+        AccelerationStructure, Buffer, BufferSlice, Indirect2Dispatch, MemoryBinding,
+    };
+    use std::collections::HashMap;
 
     fn capture_with_layout(layout: Option<(u32, u32, Indirect2Dispatch)>) -> Capture {
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
@@ -2119,5 +2173,141 @@ mod ray_indirect_tests {
         data.extend_from_slice(&0u64.to_le_bytes());
         let result = serialized_positions(&data, 0, ACCELERATION_STRUCTURE_BOTTOM_LEVEL);
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+    }
+
+    fn handles(
+        captured: &[u8],
+        replay: &[u8],
+        handle_size: usize,
+    ) -> crate::object::RayTracingHandles {
+        crate::object::RayTracingHandles {
+            captured: captured.to_vec(),
+            replay: replay.to_vec(),
+            handle_size,
+        }
+    }
+
+    fn capture_with_devices(entries: &[(ObjectId, u32)]) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        for (id, device) in entries {
+            capture.objects.insert(
+                *id,
+                Some(*device),
+                String::new(),
+                Object::AccelerationStructure(AccelerationStructure::default()),
+            );
+        }
+        capture
+    }
+
+    #[test]
+    fn identical_captured_handles_on_different_devices_get_separate_tables() {
+        let first = ObjectId::from_raw(1);
+        let second = ObjectId::from_raw(2);
+        let capture = capture_with_devices(&[(first, 0), (second, 1)]);
+        let tables = HashMap::from([
+            (first, handles(&[1, 2, 3, 4], &[9, 9, 9, 9], 4)),
+            (second, handles(&[1, 2, 3, 4], &[8, 8, 8, 8], 4)),
+        ]);
+        let built = build_handle_tables(&capture, &tables).unwrap();
+        assert_eq!(built[&0].tokens[&vec![1, 2, 3, 4]], vec![9, 9, 9, 9]);
+        assert_eq!(built[&1].tokens[&vec![1, 2, 3, 4]], vec![8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn conflicting_captured_handles_on_one_device_are_rejected() {
+        let first = ObjectId::from_raw(1);
+        let second = ObjectId::from_raw(2);
+        let capture = capture_with_devices(&[(first, 0), (second, 0)]);
+        let tables = HashMap::from([
+            (first, handles(&[1, 2], &[9, 9], 2)),
+            (second, handles(&[1, 2], &[8, 8], 2)),
+        ]);
+        let error = build_handle_tables(&capture, &tables).unwrap_err();
+        assert!(
+            matches!(error, Error::UnsupportedCapture(message) if message.contains("identical handle bytes"))
+        );
+    }
+
+    #[test]
+    fn different_handle_sizes_across_devices_are_accepted() {
+        let first = ObjectId::from_raw(1);
+        let second = ObjectId::from_raw(2);
+        let capture = capture_with_devices(&[(first, 0), (second, 1)]);
+        let tables = HashMap::from([
+            (first, handles(&[1, 2, 3, 4], &[5, 6, 7, 8], 4)),
+            (second, handles(&[1, 2], &[3, 4], 2)),
+        ]);
+        let built = build_handle_tables(&capture, &tables).unwrap();
+        assert_eq!(built[&0].handle_size, 4);
+        assert_eq!(built[&1].handle_size, 2);
+    }
+
+    #[test]
+    fn different_handle_sizes_on_one_device_are_rejected() {
+        let first = ObjectId::from_raw(1);
+        let second = ObjectId::from_raw(2);
+        let capture = capture_with_devices(&[(first, 0), (second, 0)]);
+        let tables = HashMap::from([
+            (first, handles(&[1, 2, 3, 4], &[5, 6, 7, 8], 4)),
+            (second, handles(&[1, 2], &[3, 4], 2)),
+        ]);
+        let error = build_handle_tables(&capture, &tables).unwrap_err();
+        assert!(
+            matches!(error, Error::UnsupportedCapture(message) if message.contains("shader group handles"))
+        );
+    }
+
+    #[test]
+    fn patch_selects_the_handle_table_of_the_buffer_device() {
+        let buffer_a = ObjectId::from_raw(10);
+        let buffer_b = ObjectId::from_raw(11);
+        let mut addresses = AddressSpace::default();
+        addresses.devices.insert(buffer_a, 0);
+        addresses.devices.insert(buffer_b, 1);
+        let mut patcher = Patcher {
+            handle_tables: BTreeMap::from([
+                (
+                    0,
+                    HandleTable {
+                        handle_size: 4,
+                        tokens: BTreeMap::from([(vec![1, 2, 3, 4], vec![9, 9, 9, 9])]),
+                    },
+                ),
+                (
+                    1,
+                    HandleTable {
+                        handle_size: 4,
+                        tokens: BTreeMap::from([(vec![1, 2, 3, 4], vec![8, 8, 8, 8])]),
+                    },
+                ),
+            ]),
+            positions: BTreeMap::from([
+                (
+                    buffer_a,
+                    vec![PatchPosition {
+                        offset: 0,
+                        kind: PatchKind::Handle,
+                    }],
+                ),
+                (
+                    buffer_b,
+                    vec![PatchPosition {
+                        offset: 0,
+                        kind: PatchKind::Handle,
+                    }],
+                ),
+            ]),
+            references: BTreeMap::new(),
+            addresses,
+            spans: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+        };
+        let mut data_a = vec![1u8, 2, 3, 4];
+        let mut data_b = vec![1u8, 2, 3, 4];
+        patcher.patch(buffer_a, 0, &mut data_a).unwrap();
+        patcher.patch(buffer_b, 0, &mut data_b).unwrap();
+        assert_eq!(data_a, vec![9, 9, 9, 9]);
+        assert_eq!(data_b, vec![8, 8, 8, 8]);
     }
 }

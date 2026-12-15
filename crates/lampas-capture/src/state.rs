@@ -2781,6 +2781,13 @@ pub fn record_memory_map(
     if pointer.is_null() {
         return pointer;
     }
+    let imported_host = tables()
+        .handles()
+        .id(ObjectKind::Memory, memory.as_raw() as usize)
+        .is_some_and(crate::hostpointer::contains);
+    if imported_host {
+        return pointer;
+    }
     let clamped = allocation_size(vk::DeviceMemory::from_raw(memory.as_raw()))
         .map(|total| size.min(total.saturating_sub(offset)))
         .unwrap_or(size);
@@ -2840,7 +2847,36 @@ fn forget_memory_map_in(table: &mut MemoryMapTable, key: usize) {
 }
 
 pub fn forget_memory_map_locked(table: &mut MemoryMapTable, memory: vk::DeviceMemory) {
+    let imported_host = tables()
+        .handles()
+        .id(ObjectKind::Memory, memory.as_raw() as usize)
+        .is_some_and(crate::hostpointer::contains);
+    if imported_host {
+        return;
+    }
     forget_memory_map_in(table, memory.as_raw() as usize);
+}
+
+pub fn record_host_pointer_mapping(memory: vk::DeviceMemory, pointer: usize, size: u64) {
+    if pointer == 0 || memory.as_raw() == 0 {
+        return;
+    }
+    let mut table = tables().memory_maps_write();
+    let key = memory.as_raw() as usize;
+    if table.memory_maps.contains_key(&key) {
+        return;
+    }
+    table.memory_maps.insert(
+        key,
+        crate::memory::Mapping {
+            memory,
+            offset: 0,
+            size,
+            pointer,
+            real: pointer,
+        },
+    );
+    table.mapping_starts.insert(pointer, key);
 }
 
 pub fn update_template_of(template: usize) -> Option<UpdateTemplateData> {

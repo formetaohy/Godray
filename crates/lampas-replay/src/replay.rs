@@ -1050,6 +1050,7 @@ fn record_host_write_copies(
         }
         let handle = scene.memory(memory)?;
         let allocation = scene.memory_size(memory)?;
+        let external_handle_types = scene.memory_external_handle_types(memory)?;
         let (alias, pad) = crate::content::bind_alias(
             device,
             memory,
@@ -1058,6 +1059,7 @@ fn record_host_write_copies(
             cover_end - cover_start,
             allocation,
             vk::BufferUsageFlags::TRANSFER_DST,
+            external_handle_types,
         )?;
         aliases.push((realm, alias));
         let base = cover_start - pad;

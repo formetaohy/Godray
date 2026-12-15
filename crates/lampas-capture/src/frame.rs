@@ -1931,6 +1931,7 @@ impl Layer {
         *tables().memory_maps_write() = crate::state::MemoryMapTable::default();
         self.indirect2_declared.clear();
         self.indirect_blocked.clear();
+        crate::hostpointer::clear();
         crate::state::reset_external_semaphores();
         crate::state::reset_external_memory_handles();
     }

@@ -73,6 +73,7 @@ pub unsafe extern "system" fn queue_wait_idle(deviceless: vk::Queue) -> vk::Resu
     state::layer().record_host_wait(HostEventKind::QueueIdle {
         queue: data.info.id,
     });
+    crate::hostpointer::clear_queue_pending(deviceless.as_raw() as usize);
     result
 }
 
@@ -106,6 +107,7 @@ pub unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result
     for queue in queues {
         layer.record_host_wait(HostEventKind::QueueIdle { queue });
     }
+    crate::hostpointer::clear_pending();
     result
 }
 
@@ -143,7 +145,11 @@ pub unsafe extern "system" fn wait_for_fences(
         return result;
     }
     let _order = crate::order::submission_order();
-    state::layer().record_host_wait(HostEventKind::FenceWait { fences: ids, all });
+    state::layer().record_host_wait(HostEventKind::FenceWait {
+        fences: ids.clone(),
+        all,
+    });
+    crate::hostpointer::complete_fences(&ids);
     result
 }
 
@@ -231,6 +237,9 @@ pub unsafe extern "system" fn get_fence_status(device: vk::Device, fence: vk::Fe
     }
     let _order = crate::order::submission_order();
     state::layer().scan_watches();
+    if let Some(id) = fence_id(fence) {
+        crate::hostpointer::complete_fence(id);
+    }
     result
 }
 
@@ -309,5 +318,6 @@ pub unsafe extern "system" fn wait_semaphores(
     }
     let _order = crate::order::submission_order();
     state::layer().record_host_wait(HostEventKind::SemaphoreWait { semaphores: pairs });
+    crate::hostpointer::clear_pending();
     result
 }

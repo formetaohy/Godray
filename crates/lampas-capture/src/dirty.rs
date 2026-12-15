@@ -835,11 +835,30 @@ impl<'a> MemoryWriteSink<'a> {
         if end <= start || memory.is_none() {
             return;
         }
-        if let Some(tracker) = self.tracker.as_deref_mut() {
-            tracker.note(memory, start, end);
-        }
-        if self.journal {
-            crate::writerproof::note_write_on(self.queue, memory, start, end);
+        let mut targets = Vec::with_capacity(1 + 2);
+        targets.push((memory, u64::MAX));
+        targets.extend(crate::hostpointer::aliases(memory));
+        for (target, limit) in targets {
+            let last = end.min(limit);
+            if last <= start {
+                continue;
+            }
+            if let Some(tracker) = self.tracker.as_deref_mut() {
+                tracker.note(target, start, last);
+                if target != memory {
+                    let owners = crate::state::tables()
+                        .memory_owners_read()
+                        .get(&target)
+                        .cloned()
+                        .unwrap_or_default();
+                    for owner in owners {
+                        tracker.note(owner.resource, 0, u64::MAX);
+                    }
+                }
+            }
+            if self.journal {
+                crate::writerproof::note_write_on(self.queue, target, start, last);
+            }
         }
     }
 }
