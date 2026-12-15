@@ -116,8 +116,9 @@ pub mod ids {
     pub const D3D_FENCE_VALUE: ChunkId = chunk_id(b"D3FV");
     pub const D3D_TILE_MAPPING: ChunkId = chunk_id(b"D3TM");
     pub const D3D_RESOURCE_STATE: ChunkId = chunk_id(b"D3ST");
+    pub const D3D_RESOURCE_LAYOUT: ChunkId = chunk_id(b"D3LY");
 
-    pub const KNOWN: [ChunkId; 75] = [
+    pub const KNOWN: [ChunkId; 76] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -193,5 +194,6 @@ pub mod ids {
         D3D_FENCE_VALUE,
         D3D_TILE_MAPPING,
         D3D_RESOURCE_STATE,
+        D3D_RESOURCE_LAYOUT,
     ];
 }

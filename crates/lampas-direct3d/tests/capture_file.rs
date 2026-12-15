@@ -67,14 +67,17 @@ fn sample_records() -> Vec<md::Record> {
         }),
         md::Record::Resource {
             id: id(1),
+            created: 1,
             resource: buffer_resource("upload", 64, md::HeapType::Upload),
         },
         md::Record::Resource {
             id: id(2),
+            created: 1,
             resource: buffer_resource("output", 64, md::HeapType::Default),
         },
         md::Record::Resource {
             id: id(3),
+            created: 1,
             resource: md::ResourceDesc {
                 name: "color".to_owned(),
                 heap: md::HeapType::Default,
@@ -296,10 +299,12 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
     let duplicate_resource = vec![
         md::Record::Resource {
             id: id(1),
+            created: 1,
             resource: buffer_resource("first", 64, md::HeapType::Default),
         },
         md::Record::Resource {
             id: id(1),
+            created: 1,
             resource: buffer_resource("second", 64, md::HeapType::Upload),
         },
     ];
@@ -485,18 +490,22 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
     let records = vec![
         md::Record::Resource {
             id: id(1),
+            created: 1,
             resource: buffer_resource("upload", 64, md::HeapType::Upload),
         },
         md::Record::Resource {
             id: id(2),
+            created: 1,
             resource: buffer_resource("output", 64, md::HeapType::Default),
         },
         md::Record::Resource {
             id: placed,
+            created: 1,
             resource: placed_desc,
         },
         md::Record::Resource {
             id: reserved,
+            created: 1,
             resource: reserved_desc,
         },
         md::Record::Heap {
@@ -801,6 +810,160 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
     assert!(matches!(
         load_records(&scratch.dir, "missing-fence", &missing_fence),
         Err(Error::MissingFence { fence: 99 })
+    ));
+}
+
+#[test]
+fn direct3d_host_writes_enhanced_barriers_and_created_frames_round_trip() {
+    let scratch = Scratch::new("writes");
+    let queue = id(20);
+    let resource = id(1);
+    let records = vec![
+        md::Record::Resource {
+            id: resource,
+            resource: buffer_resource("upload", 64, md::HeapType::Upload),
+            created: 1,
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::HostWrite {
+                resource,
+                offset: 8,
+                data: vec![1, 2, 3, 4],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::FrameBegin(2),
+        md::Record::Submission {
+            frame: 2,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![md::Command::EnhancedBarriers {
+                    barriers: vec![md::EnhancedBarrier::Buffer {
+                        resource,
+                        offset: 0,
+                        size: u64::MAX,
+                        sync_before: 1,
+                        sync_after: 512,
+                        access_before: 0,
+                        access_after: 2048,
+                    }],
+                }],
+            },
+        },
+        md::Record::FrameEnd(2),
+    ];
+    let capture = load_records(&scratch.dir, "writes", &records).unwrap();
+    assert_eq!(capture.resource(resource).unwrap().created, 1);
+    assert_eq!(capture.frames[&1].submissions.len(), 1);
+    assert_eq!(capture.frames[&2].commands().count(), 1);
+    let created_capture = load_records(
+        &scratch.dir,
+        "created",
+        &[
+            md::Record::Resource {
+                id: id(5),
+                resource: buffer_resource("late", 64, md::HeapType::Default),
+                created: 2,
+            },
+            records[1].clone(),
+            md::Record::FrameBegin(2),
+            md::Record::Submission {
+                frame: 2,
+                submission: md::Submission::Execute {
+                    queue,
+                    commands: Vec::new(),
+                },
+            },
+            md::Record::FrameEnd(2),
+        ],
+    )
+    .unwrap();
+    assert_eq!(created_capture.resource(id(5)).unwrap().created, 2);
+
+    let bad_write = vec![
+        records[0].clone(),
+        records[1].clone(),
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::HostWrite {
+                resource,
+                offset: 60,
+                data: vec![1, 2, 3, 4, 5],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "bad-write", &bad_write),
+        Err(Error::Windows(message)) if message.contains("host write")
+    ));
+    let missing_resource = vec![
+        records[1].clone(),
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![md::Command::EnhancedBarriers {
+                    barriers: vec![md::EnhancedBarrier::Global {
+                        sync_before: 1,
+                        sync_after: 1,
+                        access_before: 0,
+                        access_after: 0,
+                    }],
+                }],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    assert!(load_records(&scratch.dir, "missing", &missing_resource).is_ok());
+    let missing_texture = vec![
+        records[1].clone(),
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![md::Command::EnhancedBarriers {
+                    barriers: vec![md::EnhancedBarrier::Texture {
+                        resource: id(99),
+                        range: md::BarrierSubresourceRange {
+                            index_or_first_mip: u32::MAX,
+                            num_mip_levels: 0,
+                            first_array_slice: 0,
+                            num_array_slices: 0,
+                            first_plane: 0,
+                            num_planes: 0,
+                        },
+                        sync_before: 1,
+                        sync_after: 1,
+                        access_before: 0,
+                        access_after: 0,
+                        layout_before: 0,
+                        layout_after: 2,
+                        flags: 0,
+                    }],
+                }],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-texture", &missing_texture),
+        Err(Error::MissingResource { resource: 99 })
     ));
 }
 

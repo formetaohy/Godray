@@ -431,6 +431,95 @@ fn all_commands() -> Vec<md::Command> {
         Command::ClearState {
             pipeline: Some(id(5)),
         },
+        Command::EnhancedBarriers {
+            barriers: vec![
+                md::EnhancedBarrier::Global {
+                    sync_before: 1,
+                    sync_after: 2,
+                    access_before: 0,
+                    access_after: 1024,
+                },
+                md::EnhancedBarrier::Texture {
+                    resource: id(3),
+                    range: md::BarrierSubresourceRange {
+                        index_or_first_mip: 0,
+                        num_mip_levels: 1,
+                        first_array_slice: 0,
+                        num_array_slices: 1,
+                        first_plane: 0,
+                        num_planes: 1,
+                    },
+                    sync_before: 2,
+                    sync_after: 4,
+                    access_before: 8,
+                    access_after: 64,
+                    layout_before: 2,
+                    layout_after: 6,
+                    flags: 0,
+                },
+                md::EnhancedBarrier::Buffer {
+                    resource: id(1),
+                    offset: 0,
+                    size: 64,
+                    sync_before: 4,
+                    sync_after: 8,
+                    access_before: 16,
+                    access_after: 2048,
+                },
+            ],
+        },
+        Command::OMSetDepthBounds {
+            min_depth: 0.25,
+            max_depth: 0.75,
+        },
+        Command::SetSamplePositions {
+            samples_per_pixel: 4,
+            pixels: 2,
+            positions: vec![
+                md::SamplePosition { x: -2, y: -2 },
+                md::SamplePosition { x: 2, y: 2 },
+            ],
+        },
+        Command::ResolveSubresourceRegion {
+            destination: id(3),
+            destination_subresource: 1,
+            destination_x: 2,
+            destination_y: 3,
+            source: id(1),
+            source_subresource: 0,
+            source_rect: Some(md::Rect {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            }),
+            format: 28,
+            resolve_mode: 1,
+        },
+        Command::SetViewInstanceMask { mask: 0xff },
+        Command::RSSetShadingRate {
+            base: 2,
+            combiners: Some([1, 2]),
+        },
+        Command::RSSetShadingRateImage {
+            resource: Some(id(3)),
+        },
+        Command::DispatchMesh { x: 2, y: 3, z: 4 },
+        Command::WriteBufferImmediate {
+            values: vec![md::BufferImmediateWrite {
+                resource: id(1),
+                offset: 8,
+                value: 0x1234,
+            }],
+            modes: vec![1],
+        },
+        Command::OMSetFrontAndBackStencilRef { front: 1, back: 2 },
+        Command::RSSetDepthBias {
+            depth_bias: 1.0,
+            depth_bias_clamp: 2.0,
+            slope_scaled_depth_bias: 3.0,
+        },
+        Command::IASetIndexBufferStripCutValue { value: 1 },
     ]
 }
 
@@ -455,11 +544,13 @@ fn direct3d_records_round_trip() {
         round_trip(md::Record::Resource {
             id: id(3),
             resource: buffer_resource("buffer", 4096, heap, 0),
+            created: 1,
         });
     }
     round_trip(md::Record::Resource {
         id: id(4),
         resource: texture_resource(),
+        created: 2,
     });
     round_trip(md::Record::RootSignature {
         id: id(8),
@@ -660,6 +751,14 @@ fn direct3d_records_round_trip() {
             },
         },
     });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::HostWrite {
+            resource: id(3),
+            offset: 8,
+            data: vec![1, 2, 3],
+        },
+    });
     round_trip(md::Record::Queue {
         id: id(20),
         queue: md::QueueDesc {
@@ -800,6 +899,11 @@ fn direct3d_records_round_trip() {
         resource: id(3),
         states: vec![8, 8],
     });
+    round_trip(md::Record::ResourceLayout {
+        frame: 1,
+        resource: id(3),
+        layouts: vec![Some(2), None],
+    });
     round_trip(md::Record::FrameBegin(1));
     round_trip(md::Record::FrameEnd(1));
     round_trip(md::Record::Content {
@@ -857,6 +961,7 @@ fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
     let resource = md::Record::Resource {
         id: id(1),
         resource: buffer_resource("", 16, md::HeapType::Upload, 0),
+        created: 1,
     };
     let mut encoded = resource.encode().unwrap();
     encoded[8] = 9;

@@ -359,6 +359,11 @@ pub enum Submission {
         queue: ObjectId,
         copy: TileMappingCopy,
     },
+    HostWrite {
+        resource: ObjectId,
+        offset: u64,
+        data: Vec<u8>,
+    },
 }
 
 impl Submission {
@@ -370,6 +375,7 @@ impl Submission {
             | Self::Marker { queue, .. }
             | Self::UpdateTileMappings { queue, .. }
             | Self::CopyTileMappings { queue, .. } => *queue,
+            Self::HostWrite { .. } => ObjectId::NONE,
         }
     }
 
@@ -425,6 +431,17 @@ impl Submission {
                 writer.u32(queue.raw());
                 copy.encode(writer);
             }
+            Self::HostWrite {
+                resource,
+                offset,
+                data,
+            } => {
+                writer.u8(6);
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
         }
         Ok(())
     }
@@ -465,6 +482,12 @@ impl Submission {
             Ok(Self::CopyTileMappings {
                 queue: ObjectId::from_raw(reader.u32()?),
                 copy: TileMappingCopy::decode(reader)?,
+            })
+        } else if tag == 6 {
+            Ok(Self::HostWrite {
+                resource: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                data: reader.bytes()?,
             })
         } else {
             Err(Error::UnknownTag {

@@ -36,25 +36,27 @@ pub(super) struct LiveSwapchain {
     pub(super) buffers: BTreeMap<u32, u32>,
 }
 
-pub(super) fn factory_supports(iid: &GUID) -> bool {
-    *iid == windows::core::IUnknown::IID
-        || *iid == IDXGIObject::IID
-        || *iid == IDXGIFactory::IID
-        || *iid == IDXGIFactory1::IID
-        || *iid == IDXGIFactory2::IID
-        || *iid == IDXGIFactory3::IID
-        || *iid == IDXGIFactory4::IID
+pub(super) fn factory_candidates() -> Vec<GUID> {
+    vec![
+        IDXGIObject::IID,
+        IDXGIFactory::IID,
+        IDXGIFactory1::IID,
+        IDXGIFactory2::IID,
+        IDXGIFactory3::IID,
+        IDXGIFactory4::IID,
+    ]
 }
 
-pub(super) fn swapchain_supports(iid: &GUID) -> bool {
-    *iid == windows::core::IUnknown::IID
-        || *iid == IDXGIObject::IID
-        || *iid == IDXGIDeviceSubObject::IID
-        || *iid == IDXGISwapChain::IID
-        || *iid == IDXGISwapChain1::IID
-        || *iid == IDXGISwapChain2::IID
-        || *iid == IDXGISwapChain3::IID
-        || *iid == IDXGISwapChain4::IID
+pub(super) fn swapchain_candidates() -> Vec<GUID> {
+    vec![
+        IDXGIObject::IID,
+        IDXGIDeviceSubObject::IID,
+        IDXGISwapChain::IID,
+        IDXGISwapChain1::IID,
+        IDXGISwapChain2::IID,
+        IDXGISwapChain3::IID,
+        IDXGISwapChain4::IID,
+    ]
 }
 
 fn swapchain_table_length() -> usize {
@@ -180,6 +182,23 @@ fn desc_from_swap_chain1(desc: &DXGI_SWAP_CHAIN_DESC1) -> md::SwapchainDesc {
     }
 }
 
+fn swapchain_table() -> Vec<usize> {
+    let slots = swapchain_table_length();
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, Present) / 8] =
+        swapchain_present as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, GetBuffer) / 8] =
+        swapchain_get_buffer as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, ResizeBuffers) / 8] =
+        swapchain_resize_buffers as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain1_Vtbl, Present1) / 8] =
+        swapchain_present1 as *const () as usize;
+    table[std::mem::offset_of!(IDXGISwapChain3_Vtbl, ResizeBuffers1) / 8] =
+        swapchain_resize_buffers1 as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
 unsafe fn wrap_swapchain_locked(
     guard: &mut State,
     raw: *mut c_void,
@@ -203,19 +222,7 @@ unsafe fn wrap_swapchain_locked(
     );
     guard.mode = super::FrameMode::Present;
     guard.frames = 0;
-    let slots = swapchain_table_length();
-    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
-    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, Present) / 8] =
-        swapchain_present as *const () as usize;
-    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, GetBuffer) / 8] =
-        swapchain_get_buffer as *const () as usize;
-    table[std::mem::offset_of!(IDXGISwapChain_Vtbl, ResizeBuffers) / 8] =
-        swapchain_resize_buffers as *const () as usize;
-    table[std::mem::offset_of!(IDXGISwapChain1_Vtbl, Present1) / 8] =
-        swapchain_present1 as *const () as usize;
-    table[std::mem::offset_of!(IDXGISwapChain3_Vtbl, ResizeBuffers1) / 8] =
-        swapchain_resize_buffers1 as *const () as usize;
-    set_common(&mut table);
+    let table = swapchain_table();
     unsafe { wrap_object(raw, Kind::Swapchain, id, table) }
 }
 
@@ -234,7 +241,7 @@ unsafe fn finish_swapchain(
     let wrapped = {
         let mut guard = state();
         if guard.finished {
-            None
+            Some(unsafe { wrap_object(raw, Kind::Swapchain, 0, swapchain_table()) })
         } else {
             Some(unsafe { wrap_swapchain_locked(&mut guard, raw, desc) })
         }
@@ -385,7 +392,7 @@ unsafe extern "system" fn swapchain_get_buffer(
     let wrapped = {
         let mut guard = state();
         if guard.finished {
-            None
+            Some(unsafe { wrap_resource_handle(raw, 0) })
         } else {
             let existing = guard
                 .dxgi

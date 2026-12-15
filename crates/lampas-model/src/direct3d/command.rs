@@ -197,6 +197,175 @@ impl ResourceBarrier {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarrierSubresourceRange {
+    pub index_or_first_mip: u32,
+    pub num_mip_levels: u32,
+    pub first_array_slice: u32,
+    pub num_array_slices: u32,
+    pub first_plane: u32,
+    pub num_planes: u32,
+}
+
+impl BarrierSubresourceRange {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.index_or_first_mip);
+        writer.u32(self.num_mip_levels);
+        writer.u32(self.first_array_slice);
+        writer.u32(self.num_array_slices);
+        writer.u32(self.first_plane);
+        writer.u32(self.num_planes);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            index_or_first_mip: reader.u32()?,
+            num_mip_levels: reader.u32()?,
+            first_array_slice: reader.u32()?,
+            num_array_slices: reader.u32()?,
+            first_plane: reader.u32()?,
+            num_planes: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnhancedBarrier {
+    Global {
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    },
+    Texture {
+        resource: ObjectId,
+        range: BarrierSubresourceRange,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+        layout_before: u32,
+        layout_after: u32,
+        flags: u32,
+    },
+    Buffer {
+        resource: ObjectId,
+        offset: u64,
+        size: u64,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    },
+}
+
+impl EnhancedBarrier {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Global {
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            } => {
+                writer.u8(0);
+                writer.u32(*sync_before);
+                writer.u32(*sync_after);
+                writer.u32(*access_before);
+                writer.u32(*access_after);
+            }
+            Self::Texture {
+                resource,
+                range,
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+                layout_before,
+                layout_after,
+                flags,
+            } => {
+                writer.u8(1);
+                writer.u32(resource.raw());
+                range.encode(writer);
+                writer.u32(*sync_before);
+                writer.u32(*sync_after);
+                writer.u32(*access_before);
+                writer.u32(*access_after);
+                writer.u32(*layout_before);
+                writer.u32(*layout_after);
+                writer.u32(*flags);
+            }
+            Self::Buffer {
+                resource,
+                offset,
+                size,
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            } => {
+                writer.u8(2);
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+                writer.u64(*size);
+                writer.u32(*sync_before);
+                writer.u32(*sync_after);
+                writer.u32(*access_before);
+                writer.u32(*access_after);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Global {
+                sync_before: reader.u32()?,
+                sync_after: reader.u32()?,
+                access_before: reader.u32()?,
+                access_after: reader.u32()?,
+            }),
+            1 => Ok(Self::Texture {
+                resource: ObjectId::from_raw(reader.u32()?),
+                range: BarrierSubresourceRange::decode(reader)?,
+                sync_before: reader.u32()?,
+                sync_after: reader.u32()?,
+                access_before: reader.u32()?,
+                access_after: reader.u32()?,
+                layout_before: reader.u32()?,
+                layout_after: reader.u32()?,
+                flags: reader.u32()?,
+            }),
+            2 => Ok(Self::Buffer {
+                resource: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                size: reader.u64()?,
+                sync_before: reader.u32()?,
+                sync_after: reader.u32()?,
+                access_before: reader.u32()?,
+                access_after: reader.u32()?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d enhanced barrier",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplePosition {
+    pub x: i8,
+    pub y: i8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferImmediateWrite {
+    pub resource: ObjectId,
+    pub offset: u64,
+    pub value: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootBufferViewKind {
     ConstantBuffer,
     ShaderResource,
@@ -583,6 +752,60 @@ pub enum Command {
     },
     ClearState {
         pipeline: Option<ObjectId>,
+    },
+    EnhancedBarriers {
+        barriers: Vec<EnhancedBarrier>,
+    },
+    OMSetDepthBounds {
+        min_depth: f32,
+        max_depth: f32,
+    },
+    SetSamplePositions {
+        samples_per_pixel: u32,
+        pixels: u32,
+        positions: Vec<SamplePosition>,
+    },
+    ResolveSubresourceRegion {
+        destination: ObjectId,
+        destination_subresource: u32,
+        destination_x: u32,
+        destination_y: u32,
+        source: ObjectId,
+        source_subresource: u32,
+        source_rect: Option<Rect>,
+        format: u32,
+        resolve_mode: u32,
+    },
+    SetViewInstanceMask {
+        mask: u32,
+    },
+    RSSetShadingRate {
+        base: u32,
+        combiners: Option<[u32; 2]>,
+    },
+    RSSetShadingRateImage {
+        resource: Option<ObjectId>,
+    },
+    DispatchMesh {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    WriteBufferImmediate {
+        values: Vec<BufferImmediateWrite>,
+        modes: Vec<u32>,
+    },
+    OMSetFrontAndBackStencilRef {
+        front: u32,
+        back: u32,
+    },
+    RSSetDepthBias {
+        depth_bias: f32,
+        depth_bias_clamp: f32,
+        slope_scaled_depth_bias: f32,
+    },
+    IASetIndexBufferStripCutValue {
+        value: u32,
     },
 }
 
@@ -988,6 +1211,118 @@ impl Command {
                 writer.u8(40);
                 put_option_object(writer, *pipeline);
             }
+            Self::EnhancedBarriers { barriers } => {
+                writer.u8(41);
+                writer.count(barriers.len())?;
+                for barrier in barriers {
+                    barrier.encode(writer);
+                }
+            }
+            Self::OMSetDepthBounds {
+                min_depth,
+                max_depth,
+            } => {
+                writer.u8(42);
+                writer.f32(*min_depth);
+                writer.f32(*max_depth);
+            }
+            Self::SetSamplePositions {
+                samples_per_pixel,
+                pixels,
+                positions,
+            } => {
+                writer.u8(43);
+                writer.u32(*samples_per_pixel);
+                writer.u32(*pixels);
+                writer.count(positions.len())?;
+                for position in positions {
+                    writer.u8(position.x as u8);
+                    writer.u8(position.y as u8);
+                }
+            }
+            Self::ResolveSubresourceRegion {
+                destination,
+                destination_subresource,
+                destination_x,
+                destination_y,
+                source,
+                source_subresource,
+                source_rect,
+                format,
+                resolve_mode,
+            } => {
+                writer.u8(44);
+                writer.u32(destination.raw());
+                writer.u32(*destination_subresource);
+                writer.u32(*destination_x);
+                writer.u32(*destination_y);
+                writer.u32(source.raw());
+                writer.u32(*source_subresource);
+                match source_rect {
+                    Some(rect) => {
+                        writer.bool(true);
+                        rect.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
+                writer.u32(*format);
+                writer.u32(*resolve_mode);
+            }
+            Self::SetViewInstanceMask { mask } => {
+                writer.u8(45);
+                writer.u32(*mask);
+            }
+            Self::RSSetShadingRate { base, combiners } => {
+                writer.u8(46);
+                writer.u32(*base);
+                match combiners {
+                    Some(values) => {
+                        writer.bool(true);
+                        writer.u32(values[0]);
+                        writer.u32(values[1]);
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::RSSetShadingRateImage { resource } => {
+                writer.u8(47);
+                put_option_object(writer, *resource);
+            }
+            Self::DispatchMesh { x, y, z } => {
+                writer.u8(48);
+                writer.u32(*x);
+                writer.u32(*y);
+                writer.u32(*z);
+            }
+            Self::WriteBufferImmediate { values, modes } => {
+                writer.u8(49);
+                writer.count(values.len())?;
+                for value in values {
+                    writer.u32(value.resource.raw());
+                    writer.u64(value.offset);
+                    writer.u32(value.value);
+                }
+                put_u32_slice(writer, modes)?;
+            }
+            Self::OMSetFrontAndBackStencilRef { front, back } => {
+                writer.u8(50);
+                writer.u32(*front);
+                writer.u32(*back);
+            }
+            Self::RSSetDepthBias {
+                depth_bias,
+                depth_bias_clamp,
+                slope_scaled_depth_bias,
+            } => {
+                writer.u8(51);
+                writer.f32(*depth_bias);
+                writer.f32(*depth_bias_clamp);
+                writer.f32(*slope_scaled_depth_bias);
+            }
+            Self::IASetIndexBufferStripCutValue { value } => {
+                writer.u8(52);
+                writer.u32(*value);
+            }
         }
         Ok(())
     }
@@ -1266,6 +1601,94 @@ impl Command {
             }
             40 => Ok(Self::ClearState {
                 pipeline: get_option_object(reader)?,
+            }),
+            41 => {
+                let count = reader.count()?;
+                let mut barriers = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    barriers.push(EnhancedBarrier::decode(reader)?);
+                }
+                Ok(Self::EnhancedBarriers { barriers })
+            }
+            42 => Ok(Self::OMSetDepthBounds {
+                min_depth: reader.f32()?,
+                max_depth: reader.f32()?,
+            }),
+            43 => {
+                let samples_per_pixel = reader.u32()?;
+                let pixels = reader.u32()?;
+                let count = reader.count()?;
+                let mut positions = Vec::with_capacity(count.min(1 << 20));
+                for _ in 0..count {
+                    positions.push(SamplePosition {
+                        x: reader.u8()? as i8,
+                        y: reader.u8()? as i8,
+                    });
+                }
+                Ok(Self::SetSamplePositions {
+                    samples_per_pixel,
+                    pixels,
+                    positions,
+                })
+            }
+            44 => Ok(Self::ResolveSubresourceRegion {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_subresource: reader.u32()?,
+                destination_x: reader.u32()?,
+                destination_y: reader.u32()?,
+                source: ObjectId::from_raw(reader.u32()?),
+                source_subresource: reader.u32()?,
+                source_rect: if reader.bool()? {
+                    Some(Rect::decode(reader)?)
+                } else {
+                    None
+                },
+                format: reader.u32()?,
+                resolve_mode: reader.u32()?,
+            }),
+            45 => Ok(Self::SetViewInstanceMask {
+                mask: reader.u32()?,
+            }),
+            46 => Ok(Self::RSSetShadingRate {
+                base: reader.u32()?,
+                combiners: if reader.bool()? {
+                    Some([reader.u32()?, reader.u32()?])
+                } else {
+                    None
+                },
+            }),
+            47 => Ok(Self::RSSetShadingRateImage {
+                resource: get_option_object(reader)?,
+            }),
+            48 => Ok(Self::DispatchMesh {
+                x: reader.u32()?,
+                y: reader.u32()?,
+                z: reader.u32()?,
+            }),
+            49 => {
+                let count = reader.count()?;
+                let mut values = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    values.push(BufferImmediateWrite {
+                        resource: ObjectId::from_raw(reader.u32()?),
+                        offset: reader.u64()?,
+                        value: reader.u32()?,
+                    });
+                }
+                let modes = get_u32_slice(reader)?;
+                Ok(Self::WriteBufferImmediate { values, modes })
+            }
+            50 => Ok(Self::OMSetFrontAndBackStencilRef {
+                front: reader.u32()?,
+                back: reader.u32()?,
+            }),
+            51 => Ok(Self::RSSetDepthBias {
+                depth_bias: reader.f32()?,
+                depth_bias_clamp: reader.f32()?,
+                slope_scaled_depth_bias: reader.f32()?,
+            }),
+            52 => Ok(Self::IASetIndexBufferStripCutValue {
+                value: reader.u32()?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",

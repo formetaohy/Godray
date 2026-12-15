@@ -93,6 +93,7 @@ pub struct Frame {
     pub present: Option<md::Present>,
     pub fence_values: BTreeMap<ObjectId, u64>,
     pub resource_states: BTreeMap<ObjectId, Vec<u32>>,
+    pub resource_layouts: BTreeMap<ObjectId, Vec<Option<u32>>>,
     pub query_results: BTreeMap<ObjectId, md::QueryResult>,
     pub begun: bool,
     pub ended: bool,
@@ -175,7 +176,11 @@ impl Capture {
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
-                md::Record::Resource { id, resource } => {
+                md::Record::Resource {
+                    id,
+                    resource,
+                    created,
+                } => {
                     let name = resource.name.clone();
                     if capture
                         .resources
@@ -185,7 +190,7 @@ impl Capture {
                                 id,
                                 name,
                                 resource,
-                                created: current_frame.max(1),
+                                created,
                             },
                         )
                         .is_some()
@@ -346,6 +351,19 @@ impl Capture {
                         });
                     }
                 }
+                md::Record::ResourceLayout {
+                    frame,
+                    resource,
+                    layouts,
+                } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.resource_layouts.insert(resource, layouts).is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "resource layout",
+                        });
+                    }
+                }
                 md::Record::Content {
                     frame,
                     stage,
@@ -411,6 +429,11 @@ impl Capture {
             if let Some(present) = entry.present {
                 capture.require_swapchain(present.swapchain)?;
                 capture.require_resource(present.image)?;
+                if capture.resource(present.image)?.created > frame {
+                    return Err(Error::MissingResource {
+                        resource: present.image.raw(),
+                    });
+                }
             }
             for fence in entry.fence_values.keys() {
                 capture.require_fence(*fence)?;
@@ -430,6 +453,21 @@ impl Capture {
                     )));
                 }
             }
+            for (resource, layouts) in &entry.resource_layouts {
+                capture.require_resource(*resource)?;
+                let expected = capture
+                    .resources
+                    .get(resource)
+                    .map(|entry| entry.resource.subresource_count() as usize)
+                    .unwrap_or(0);
+                if layouts.len() != expected {
+                    return Err(Error::Windows(format!(
+                        "direct3d frame {frame} resource {} has {} captured layouts, expected {expected}",
+                        resource.raw(),
+                        layouts.len()
+                    )));
+                }
+            }
             for heap in entry.query_results.keys() {
                 capture.require_query_heap(*heap)?;
             }
@@ -438,6 +476,27 @@ impl Capture {
     }
 
     fn validate_submission(&self, frame: u32, submission: &md::Submission) -> Result<(), Error> {
+        if let md::Submission::HostWrite {
+            resource,
+            offset,
+            data,
+        } = submission
+        {
+            let entry = self.resource(*resource)?;
+            if entry.created > frame {
+                return Err(Error::MissingResource {
+                    resource: resource.raw(),
+                });
+            }
+            let size = entry.resource.buffer_size().unwrap_or(0);
+            if offset.saturating_add(data.len() as u64) > size {
+                return Err(Error::Windows(format!(
+                    "direct3d frame {frame} host write to resource {} exceeds its {size}-byte buffer",
+                    resource.raw()
+                )));
+            }
+            return Ok(());
+        }
         self.require_queue(submission.queue())?;
         match submission {
             md::Submission::Execute { commands, .. } => {
@@ -445,6 +504,7 @@ impl Capture {
                     self.validate_command(frame, command)?;
                 }
             }
+            md::Submission::HostWrite { .. } => {}
             md::Submission::Signal { fence, .. } | md::Submission::Wait { fence, .. } => {
                 self.require_fence(*fence)?;
             }
@@ -666,9 +726,46 @@ impl Capture {
             | md::Command::RSSetScissorRects { .. }
             | md::Command::OMSetBlendFactor { .. }
             | md::Command::OMSetStencilRef { .. }
+            | md::Command::OMSetDepthBounds { .. }
+            | md::Command::OMSetFrontAndBackStencilRef { .. }
+            | md::Command::SetSamplePositions { .. }
+            | md::Command::SetViewInstanceMask { .. }
+            | md::Command::RSSetShadingRate { .. }
+            | md::Command::RSSetDepthBias { .. }
+            | md::Command::IASetIndexBufferStripCutValue { .. }
             | md::Command::DrawInstanced { .. }
             | md::Command::DrawIndexedInstanced { .. }
-            | md::Command::Dispatch { .. } => {}
+            | md::Command::Dispatch { .. }
+            | md::Command::DispatchMesh { .. } => {}
+            md::Command::EnhancedBarriers { barriers } => {
+                for barrier in barriers {
+                    match barrier {
+                        md::EnhancedBarrier::Global { .. } => {}
+                        md::EnhancedBarrier::Texture { resource, .. }
+                        | md::EnhancedBarrier::Buffer { resource, .. } => {
+                            self.require_resource(*resource)?;
+                        }
+                    }
+                }
+            }
+            md::Command::ResolveSubresourceRegion {
+                destination,
+                source,
+                ..
+            } => {
+                self.require_resource(*destination)?;
+                self.require_resource(*source)?;
+            }
+            md::Command::RSSetShadingRateImage { resource } => {
+                if let Some(resource) = resource {
+                    self.require_resource(*resource)?;
+                }
+            }
+            md::Command::WriteBufferImmediate { values, .. } => {
+                for value in values {
+                    self.require_resource(value.resource)?;
+                }
+            }
         }
         Ok(())
     }

@@ -107,6 +107,7 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
         }),
         md::Record::Resource {
             id: upload,
+            created: 1,
             resource: md::ResourceDesc {
                 name: "upload".to_owned(),
                 heap: md::HeapType::Upload,
@@ -121,6 +122,7 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
         },
         md::Record::Resource {
             id: output,
+            created: 1,
             resource: md::ResourceDesc {
                 name: "output".to_owned(),
                 heap: md::HeapType::Default,
@@ -387,10 +389,7 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
     ];
     for line in rejections {
         let reply = run_command(line);
-        assert_failure(
-            &reply,
-            "Direct3D 12 captures only hold whole resource contents",
-        );
+        assert_failure(&reply, "is a buffer and has no subresources");
     }
     let reply = run_command(format!(
         "content {quoted_capture} --id 1 --frame 9 --out {}",
@@ -452,16 +451,12 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     let quoted_capture = quoted(&capture);
     let out = dir.path().join("out.bin");
     let lines = [
-        ("calls", format!("calls {quoted_capture}")),
         ("draw", format!("draw {quoted_capture} 1")),
         ("usage", format!("usage {quoted_capture} 1")),
         ("profile", format!("profile {quoted_capture}")),
         ("geometry", format!("geometry {quoted_capture} 1")),
         ("history", format!("history {quoted_capture}")),
         ("shaders", format!("shaders {quoted_capture}")),
-        ("pipelines", format!("pipelines {quoted_capture}")),
-        ("submissions", format!("submissions {quoted_capture}")),
-        ("timing", format!("timing {quoted_capture}")),
         (
             "minimize",
             format!(
@@ -478,6 +473,19 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
             &format!("Direct3D 12 captures do not support {command} yet"),
         );
     }
+    let calls = run_command(format!("calls {quoted_capture}"));
+    assert_success(&calls, "seq queue depth call");
+    assert_success(&calls, "1 q10 0 barrier 2 0x0 -> 0x8");
+    assert_success(&calls, "1 q10 0 copy 1@0 -> 2@0 bytes 64");
+    assert_success(
+        &run_command(format!("submissions {quoted_capture}")),
+        "1 execute 10 commands 2",
+    );
+    assert_success(&run_command(format!("timing {quoted_capture}")), "timing 0");
+    assert_success(
+        &run_command(format!("pipelines {quoted_capture}")),
+        "pipelines 0",
+    );
     let reply = run_command(format!(
         "screenshot {quoted_capture} --out {}",
         quoted(&out)
@@ -518,6 +526,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     let records = vec![
         md::Record::Resource {
             id: upload,
+            created: 1,
             resource: md::ResourceDesc {
                 name: "upload".to_owned(),
                 heap: md::HeapType::Upload,
@@ -532,6 +541,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
         },
         md::Record::Resource {
             id: output,
+            created: 1,
             resource: md::ResourceDesc {
                 name: "output".to_owned(),
                 heap: md::HeapType::Default,
@@ -747,6 +757,14 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     assert_success(&reply, "queryResults 1");
     let reply = run_command(format!("summary {quoted_capture}"));
     assert_success(&reply, "frame 1 present 13#0 image 2");
+    let reply = run_command(format!("timing {quoted_capture}"));
+    assert_success(&reply, "timestamp-frequency 1");
+    assert_success(&reply, "timestamps 2");
+    assert_success(&reply, "queries 1");
+    assert_success(&reply, "query 10 type 2 counters 1 values 1,2");
+    let reply = run_command(format!("events {quoted_capture}"));
+    assert_success(&reply, "event 1 resolve-subresource 1:0 -> 2:0 format 0x1c");
+    assert_success(&reply, "event 8 marker metadata 1 bytes 1");
 }
 
 #[test]
@@ -767,6 +785,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
         }),
         md::Record::Resource {
             id: texture,
+            created: 1,
             resource: md::ResourceDesc {
                 name: "target".to_owned(),
                 heap: md::HeapType::Default,
@@ -908,4 +927,360 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     ));
     assert_success(&reply, "16B texture2d");
     assert_eq!(std::fs::read(&out).unwrap(), vec![1; 16]);
+    let png = dir.path().join("texture.png");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --stage end --out {}",
+        quoted(&png)
+    ));
+    assert_success(&reply, "png");
+    let png_bytes = std::fs::read(&png).unwrap();
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --stage end --aspect depth --out {}",
+        quoted(&dir.path().join("bad.png"))
+    ));
+    assert_failure(&reply, "has no depth aspect");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --stage end --mip 1 --out {}",
+        quoted(&dir.path().join("bad.raw"))
+    ));
+    assert_failure(&reply, "has no mip 1 layer 0");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --stage end --sample 1 --out {}",
+        quoted(&dir.path().join("bad.raw"))
+    ));
+    assert_failure(&reply, "has no captured sample 1");
+    let exported = dir.path().join("texture-dir");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --stage end --dir {}",
+        quoted(&exported)
+    ));
+    assert_success(&reply, "files=1 size=16B");
+    assert!(exported.join("3-mip0-layer0-plane0-color.raw").is_file());
+}
+
+#[test]
+fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot() {
+    let dir = TempDir::new("inspect-extended");
+    let capture = dir.path().join("inspect.lcap");
+    let upload = ObjectId::from_raw(1);
+    let texture = ObjectId::from_raw(3);
+    let root = ObjectId::from_raw(8);
+    let query_heap = ObjectId::from_raw(10);
+    let fence = ObjectId::from_raw(11);
+    let queue = ObjectId::from_raw(12);
+    let swapchain = ObjectId::from_raw(13);
+    let pipeline = ObjectId::from_raw(20);
+    let pixel = vec![10u8, 20, 30, 255];
+    let mut image = Vec::new();
+    for _ in 0..4 {
+        image.extend_from_slice(&pixel);
+    }
+    let records = vec![
+        md::Record::Resource {
+            id: upload,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "upload".to_owned(),
+                heap: md::HeapType::Upload,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 64 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::Resource {
+            id: texture,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "target".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 1,
+                initial_state: 4,
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                }),
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::Pipeline {
+            id: pipeline,
+            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                root_signature: Some(root),
+                cs: vec![9, 8, 7],
+                node_mask: 0,
+                cached_pso: vec![],
+                flags: 0,
+            })),
+        },
+        md::Record::QueryHeap {
+            id: query_heap,
+            heap: md::QueryHeapDesc {
+                query_type: 1,
+                count: 1,
+                node_mask: 0,
+            },
+        },
+        md::Record::Fence {
+            id: fence,
+            fence: md::FenceDesc {
+                initial_value: 0,
+                flags: 0,
+            },
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 10_000_000,
+        },
+        md::Record::Swapchain {
+            id: swapchain,
+            swapchain: md::SwapchainDesc {
+                width: 2,
+                height: 2,
+                format: 28,
+                stereo: false,
+                sample_count: 1,
+                sample_quality: 0,
+                buffer_usage: 0,
+                buffer_count: 2,
+                scaling: 0,
+                swap_effect: 4,
+                alpha_mode: 0,
+                flags: 0,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::EnhancedBarriers {
+                        barriers: vec![
+                            md::EnhancedBarrier::Global {
+                                sync_before: 1,
+                                sync_after: 1,
+                                access_before: 0,
+                                access_after: 0,
+                            },
+                            md::EnhancedBarrier::Buffer {
+                                resource: upload,
+                                offset: 0,
+                                size: u64::MAX,
+                                sync_before: 1,
+                                sync_after: 512,
+                                access_before: 0,
+                                access_after: 2048,
+                            },
+                            md::EnhancedBarrier::Texture {
+                                resource: texture,
+                                range: md::BarrierSubresourceRange {
+                                    index_or_first_mip: u32::MAX,
+                                    num_mip_levels: 0,
+                                    first_array_slice: 0,
+                                    num_array_slices: 0,
+                                    first_plane: 0,
+                                    num_planes: 0,
+                                },
+                                sync_before: 1,
+                                sync_after: 64,
+                                access_before: 0,
+                                access_after: 8,
+                                layout_before: 0,
+                                layout_after: 2,
+                                flags: 0,
+                            },
+                        ],
+                    },
+                    md::Command::OMSetDepthBounds {
+                        min_depth: 0.25,
+                        max_depth: 0.75,
+                    },
+                    md::Command::SetSamplePositions {
+                        samples_per_pixel: 4,
+                        pixels: 1,
+                        positions: vec![md::SamplePosition { x: -2, y: -2 }],
+                    },
+                    md::Command::ResolveSubresourceRegion {
+                        destination: texture,
+                        destination_subresource: 0,
+                        destination_x: 0,
+                        destination_y: 0,
+                        source: upload,
+                        source_subresource: 0,
+                        source_rect: None,
+                        format: 28,
+                        resolve_mode: 1,
+                    },
+                    md::Command::SetViewInstanceMask { mask: 0xff },
+                    md::Command::RSSetShadingRate {
+                        base: 2,
+                        combiners: Some([1, 2]),
+                    },
+                    md::Command::RSSetShadingRateImage {
+                        resource: Some(texture),
+                    },
+                    md::Command::DispatchMesh { x: 2, y: 3, z: 4 },
+                    md::Command::WriteBufferImmediate {
+                        values: vec![md::BufferImmediateWrite {
+                            resource: upload,
+                            offset: 0,
+                            value: 7,
+                        }],
+                        modes: vec![1],
+                    },
+                    md::Command::OMSetFrontAndBackStencilRef { front: 1, back: 2 },
+                    md::Command::RSSetDepthBias {
+                        depth_bias: 1.0,
+                        depth_bias_clamp: 2.0,
+                        slope_scaled_depth_bias: 3.0,
+                    },
+                    md::Command::IASetIndexBufferStripCutValue { value: 1 },
+                    md::Command::EndQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                ],
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::HostWrite {
+                resource: upload,
+                offset: 0,
+                data: vec![9, 9, 9, 9],
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Signal {
+                queue,
+                fence,
+                value: 3,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Wait {
+                queue,
+                fence,
+                value: 2,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Marker {
+                queue,
+                marker: md::Marker {
+                    kind: md::MarkerKind::Begin,
+                    metadata: 5,
+                    data: vec![65],
+                },
+            },
+        },
+        md::Record::Present {
+            frame: 1,
+            present: md::Present {
+                swapchain,
+                image_index: 0,
+                image: texture,
+                sync_interval: 1,
+                flags: 0,
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                heap: query_heap,
+                query_type: 2,
+                counters: 1,
+                values: vec![1_000_000],
+            },
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: texture,
+            data: image.clone(),
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_success(&events, "event 1 barriers 3 global sync");
+    assert_success(&events, "event 4 resolve-region 1:0@0,0 -> 3:0");
+    assert_success(&events, "event 8 dispatch-mesh 2 3 4");
+    assert_success(
+        &events,
+        "event 9 write-buffer-immediate count 1 modes 1 values 1@0=0x7",
+    );
+    let calls = run_command(format!("calls {quoted_capture}"));
+    assert_success(&calls, "seq queue depth call");
+    assert_success(&calls, "1 q12 0 barriers 3");
+    assert_success(&calls, "1 q12 0 dispatch-mesh 2 3 4");
+    assert_success(&calls, "2 host 0 host-write 1@0 bytes 4");
+    assert_success(&calls, "3 q12 0 signal fence 11 value 3");
+    assert_success(&calls, "4 q12 0 wait fence 11 value 2");
+    assert_success(&calls, "5 q12 0 marker-begin metadata 5 bytes 1");
+    let submissions = run_command(format!("submissions {quoted_capture}"));
+    assert_success(&submissions, "1 execute 12 commands 13");
+    assert_success(&submissions, "2 host-write host 1@0 bytes 4");
+    assert_success(
+        &submissions,
+        "6 present - swapchain 13 image 3 image-index 0",
+    );
+    let timing = run_command(format!("timing {quoted_capture}"));
+    assert_success(&timing, "timestamp-frequency 10000000");
+    assert_success(&timing, "13 10 0 1000000 100000");
+    assert_success(&timing, "timestamps 1");
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert_success(&pipelines, "id kind stages detail");
+    assert_success(&pipelines, "20 compute cs=3 root=8 flags=0x0 nodeMask=0");
+    let png = dir.path().join("shot.png");
+    let reply = run_command(format!(
+        "screenshot {quoted_capture} --out {}",
+        quoted(&png)
+    ));
+    assert_success(&reply, "png");
+    assert!(
+        std::fs::read(&png)
+            .unwrap()
+            .starts_with(&[0x89, b'P', b'N', b'G'])
+    );
+    let raw = dir.path().join("shot.raw");
+    let reply = run_command(format!(
+        "screenshot {quoted_capture} --out {}",
+        quoted(&raw)
+    ));
+    assert_success(&reply, "16B");
+    assert_eq!(std::fs::read(&raw).unwrap(), image);
 }

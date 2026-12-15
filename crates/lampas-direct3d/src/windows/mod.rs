@@ -2,13 +2,19 @@
 mod inject;
 
 #[cfg(windows)]
+mod barrier;
+#[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod export;
 #[cfg(windows)]
 mod replay;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod translate;
+#[cfg(windows)]
+mod write;
 
 #[cfg(windows)]
 pub use capture::lampas_direct3d_attach;

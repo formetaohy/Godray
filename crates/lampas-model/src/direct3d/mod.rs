@@ -12,7 +12,8 @@ pub mod resource;
 pub mod swapchain;
 
 pub use command::{
-    Box3D, Command, IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind, StreamOutputTarget,
+    BarrierSubresourceRange, Box3D, BufferImmediateWrite, Command, EnhancedBarrier,
+    IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind, SamplePosition, StreamOutputTarget,
     SubresourceFootprint, TextureCopyLocation, VertexBufferView, Viewport,
 };
 pub use descriptor::{
@@ -141,6 +142,7 @@ pub enum Record {
     Resource {
         id: ObjectId,
         resource: ResourceDesc,
+        created: u32,
     },
     RootSignature {
         id: ObjectId,
@@ -219,6 +221,11 @@ pub enum Record {
         resource: ObjectId,
         states: Vec<u32>,
     },
+    ResourceLayout {
+        frame: u32,
+        resource: ObjectId,
+        layouts: Vec<Option<u32>>,
+    },
     Blocker(String),
     Warning(String),
 }
@@ -248,6 +255,7 @@ impl Record {
             Self::FenceValue { .. } => ids::D3D_FENCE_VALUE,
             Self::TileMapping { .. } => ids::D3D_TILE_MAPPING,
             Self::ResourceState { .. } => ids::D3D_RESOURCE_STATE,
+            Self::ResourceLayout { .. } => ids::D3D_RESOURCE_LAYOUT,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -266,9 +274,14 @@ impl Record {
         match self {
             Self::CaptureInfo(info) => info.encode(&mut writer)?,
             Self::Device(info) => info.encode(&mut writer)?,
-            Self::Resource { id, resource } => {
+            Self::Resource {
+                id,
+                resource,
+                created,
+            } => {
                 writer.u32(id.raw());
                 resource.encode(&mut writer)?;
+                writer.u32(*created);
             }
             Self::RootSignature { id, root_signature } => {
                 writer.u32(id.raw());
@@ -371,6 +384,24 @@ impl Record {
                 writer.u32(resource.raw());
                 put_u32_slice(&mut writer, states)?;
             }
+            Self::ResourceLayout {
+                frame,
+                resource,
+                layouts,
+            } => {
+                writer.u32(*frame);
+                writer.u32(resource.raw());
+                writer.count(layouts.len())?;
+                for layout in layouts {
+                    match layout {
+                        Some(layout) => {
+                            writer.bool(true);
+                            writer.u32(*layout);
+                        }
+                        None => writer.bool(false),
+                    }
+                }
+            }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -383,9 +414,13 @@ impl Record {
         } else if id == ids::D3D_DEVICE {
             Self::Device(DeviceInfo::decode(&mut reader)?)
         } else if id == ids::D3D_RESOURCE {
+            let id = ObjectId::from_raw(reader.u32()?);
+            let resource = ResourceDesc::decode(&mut reader)?;
+            let created = reader.u32()?;
             Self::Resource {
-                id: ObjectId::from_raw(reader.u32()?),
-                resource: ResourceDesc::decode(&mut reader)?,
+                id,
+                resource,
+                created,
             }
         } else if id == ids::D3D_ROOT_SIGNATURE {
             let id = ObjectId::from_raw(reader.u32()?);
@@ -488,6 +523,23 @@ impl Record {
                 frame: reader.u32()?,
                 resource: ObjectId::from_raw(reader.u32()?),
                 states: get_u32_slice(&mut reader)?,
+            }
+        } else if id == ids::D3D_RESOURCE_LAYOUT {
+            let frame = reader.u32()?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let count = reader.count()?;
+            let mut layouts = Vec::with_capacity(count.min(1 << 20));
+            for _ in 0..count {
+                layouts.push(if reader.bool()? {
+                    Some(reader.u32()?)
+                } else {
+                    None
+                });
+            }
+            Self::ResourceLayout {
+                frame,
+                resource,
+                layouts,
             }
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)
