@@ -63,10 +63,110 @@ impl ColorAttachmentDesc {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexAttributeDesc {
+    pub format: u32,
+    pub offset: u64,
+    pub buffer_index: u32,
+}
+
+impl VertexAttributeDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.format);
+        writer.u64(self.offset);
+        writer.u32(self.buffer_index);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            format: reader.u32()?,
+            offset: reader.u64()?,
+            buffer_index: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexBufferLayoutDesc {
+    pub stride: u64,
+    pub step_function: u32,
+    pub step_rate: u64,
+}
+
+impl VertexBufferLayoutDesc {
+    pub const DEFAULT: Self = Self {
+        stride: 0,
+        step_function: 1,
+        step_rate: 1,
+    };
+
+    fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.stride);
+        writer.u32(self.step_function);
+        writer.u64(self.step_rate);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            stride: reader.u64()?,
+            step_function: reader.u32()?,
+            step_rate: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexDescriptorDesc {
+    pub attributes: Vec<Option<VertexAttributeDesc>>,
+    pub layouts: Vec<VertexBufferLayoutDesc>,
+}
+
+impl VertexDescriptorDesc {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.count(self.attributes.len())?;
+        for attribute in &self.attributes {
+            match attribute {
+                Some(attribute) => {
+                    writer.bool(true);
+                    attribute.encode(writer);
+                }
+                None => writer.bool(false),
+            }
+        }
+        writer.count(self.layouts.len())?;
+        for layout in &self.layouts {
+            layout.encode(writer);
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let attribute_count = reader.count()?;
+        let mut attributes = Vec::with_capacity(attribute_count.min(64));
+        for _ in 0..attribute_count {
+            attributes.push(if reader.bool()? {
+                Some(VertexAttributeDesc::decode(reader)?)
+            } else {
+                None
+            });
+        }
+        let layout_count = reader.count()?;
+        let mut layouts = Vec::with_capacity(layout_count.min(64));
+        for _ in 0..layout_count {
+            layouts.push(VertexBufferLayoutDesc::decode(reader)?);
+        }
+        Ok(Self {
+            attributes,
+            layouts,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderPipelineDesc {
     pub vertex_function: ObjectId,
     pub fragment_function: Option<ObjectId>,
+    pub vertex_descriptor: Option<VertexDescriptorDesc>,
     pub color_attachments: Vec<Option<ColorAttachmentDesc>>,
     pub depth_attachment_format: Option<u32>,
     pub stencil_attachment_format: Option<u32>,
@@ -80,6 +180,13 @@ impl RenderPipelineDesc {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.vertex_function.raw());
         put_option_object(writer, self.fragment_function);
+        match &self.vertex_descriptor {
+            Some(descriptor) => {
+                writer.bool(true);
+                descriptor.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
         writer.count(self.color_attachments.len())?;
         for attachment in &self.color_attachments {
             match attachment {
@@ -102,6 +209,11 @@ impl RenderPipelineDesc {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let vertex_function = ObjectId::from_raw(reader.u32()?);
         let fragment_function = get_option_object(reader)?;
+        let vertex_descriptor = if reader.bool()? {
+            Some(VertexDescriptorDesc::decode(reader)?)
+        } else {
+            None
+        };
         let count = reader.count()?;
         let mut color_attachments = Vec::with_capacity(count.min(1 << 10));
         for _ in 0..count {
@@ -114,6 +226,7 @@ impl RenderPipelineDesc {
         Ok(Self {
             vertex_function,
             fragment_function,
+            vertex_descriptor,
             color_attachments,
             depth_attachment_format: get_option_u32(reader)?,
             stencil_attachment_format: get_option_u32(reader)?,

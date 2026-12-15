@@ -300,6 +300,24 @@ pub enum Command {
         length: u64,
         value: u8,
     },
+    DrawPrimitivesIndirect {
+        primitive_type: u32,
+        indirect_buffer: ObjectId,
+        indirect_buffer_offset: u64,
+    },
+    DrawIndexedPrimitivesIndirect {
+        primitive_type: u32,
+        index_type: u32,
+        index_buffer: Option<ObjectId>,
+        index_buffer_offset: u64,
+        indirect_buffer: ObjectId,
+        indirect_buffer_offset: u64,
+    },
+    DispatchThreadgroupsIndirect {
+        indirect_buffer: ObjectId,
+        indirect_buffer_offset: u64,
+        threads_per_threadgroup: [u32; 3],
+    },
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -500,6 +518,44 @@ impl Command {
                 writer.u64(*length);
                 writer.u8(*value);
             }
+            Self::DrawPrimitivesIndirect {
+                primitive_type,
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                writer.u8(31);
+                writer.u32(*primitive_type);
+                writer.u32(indirect_buffer.raw());
+                writer.u64(*indirect_buffer_offset);
+            }
+            Self::DrawIndexedPrimitivesIndirect {
+                primitive_type,
+                index_type,
+                index_buffer,
+                index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                writer.u8(32);
+                writer.u32(*primitive_type);
+                writer.u32(*index_type);
+                encode_option_object(writer, *index_buffer);
+                writer.u64(*index_buffer_offset);
+                writer.u32(indirect_buffer.raw());
+                writer.u64(*indirect_buffer_offset);
+            }
+            Self::DispatchThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                threads_per_threadgroup,
+            } => {
+                writer.u8(33);
+                writer.u32(indirect_buffer.raw());
+                writer.u64(*indirect_buffer_offset);
+                for value in threads_per_threadgroup {
+                    writer.u32(*value);
+                }
+            }
         }
         Ok(())
     }
@@ -608,6 +664,24 @@ impl Command {
                 location: reader.u64()?,
                 length: reader.u64()?,
                 value: reader.u8()?,
+            },
+            31 => Self::DrawPrimitivesIndirect {
+                primitive_type: reader.u32()?,
+                indirect_buffer: ObjectId::from_raw(reader.u32()?),
+                indirect_buffer_offset: reader.u64()?,
+            },
+            32 => Self::DrawIndexedPrimitivesIndirect {
+                primitive_type: reader.u32()?,
+                index_type: reader.u32()?,
+                index_buffer: decode_option_object(reader)?,
+                index_buffer_offset: reader.u64()?,
+                indirect_buffer: ObjectId::from_raw(reader.u32()?),
+                indirect_buffer_offset: reader.u64()?,
+            },
+            33 => Self::DispatchThreadgroupsIndirect {
+                indirect_buffer: ObjectId::from_raw(reader.u32()?),
+                indirect_buffer_offset: reader.u64()?,
+                threads_per_threadgroup: [reader.u32()?, reader.u32()?, reader.u32()?],
             },
             value => return Err(unknown_tag("metal command", value)),
         };

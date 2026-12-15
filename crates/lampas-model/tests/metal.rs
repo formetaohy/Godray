@@ -154,17 +154,35 @@ fn sample_command(index: usize) -> md::Command {
             destination_offset: 8,
             size: 16,
         },
-        _ => md::Command::FillBuffer {
+        30 => md::Command::FillBuffer {
             buffer: id(31),
             location: 2,
             length: 6,
             value: 0xab,
         },
+        31 => md::Command::DrawPrimitivesIndirect {
+            primitive_type: 3,
+            indirect_buffer: id(30),
+            indirect_buffer_offset: 16,
+        },
+        32 => md::Command::DrawIndexedPrimitivesIndirect {
+            primitive_type: 3,
+            index_type: 1,
+            index_buffer: Some(id(30)),
+            index_buffer_offset: 8,
+            indirect_buffer: id(31),
+            indirect_buffer_offset: 24,
+        },
+        _ => md::Command::DispatchThreadgroupsIndirect {
+            indirect_buffer: id(32),
+            indirect_buffer_offset: 32,
+            threads_per_threadgroup: [8, 4, 2],
+        },
     }
 }
 
 fn records() -> Vec<md::Record> {
-    let commands = (0..31).map(sample_command).collect();
+    let commands = (0..34).map(sample_command).collect();
     vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -225,6 +243,33 @@ fn records() -> Vec<md::Record> {
             pipeline: md::RenderPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
+                vertex_descriptor: Some(md::VertexDescriptorDesc {
+                    attributes: vec![
+                        Some(md::VertexAttributeDesc {
+                            format: 31,
+                            offset: 0,
+                            buffer_index: 0,
+                        }),
+                        None,
+                        Some(md::VertexAttributeDesc {
+                            format: 29,
+                            offset: 16,
+                            buffer_index: 1,
+                        }),
+                    ],
+                    layouts: vec![
+                        md::VertexBufferLayoutDesc {
+                            stride: 32,
+                            step_function: 1,
+                            step_rate: 1,
+                        },
+                        md::VertexBufferLayoutDesc {
+                            stride: 16,
+                            step_function: 2,
+                            step_rate: 2,
+                        },
+                    ],
+                }),
                 color_attachments: vec![
                     Some(md::ColorAttachmentDesc {
                         pixel_format: 80,
@@ -331,7 +376,22 @@ fn metal_chunk_ids_are_registered() {
 
 #[test]
 fn metal_record_rejects_unknown_tags() {
-    let payload = vec![31];
+    let payload = vec![34];
     let error = md::Command::decode(&mut lampas_core::binary::Reader::new(&payload)).unwrap_err();
     assert!(matches!(error, lampas_model::Error::UnknownTag { .. }));
+}
+
+#[test]
+fn metal_vertex_descriptor_tolerates_sparse_attributes() {
+    let descriptor = md::VertexDescriptorDesc {
+        attributes: vec![None, None],
+        layouts: vec![md::VertexBufferLayoutDesc::DEFAULT],
+    };
+    let mut writer = lampas_core::binary::Writer::new();
+    descriptor.encode(&mut writer).unwrap();
+    let payload = writer.finish();
+    let mut reader = lampas_core::binary::Reader::new(&payload);
+    let decoded = md::VertexDescriptorDesc::decode(&mut reader).unwrap();
+    assert_eq!(decoded, descriptor);
+    reader.finish().unwrap();
 }

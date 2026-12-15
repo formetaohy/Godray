@@ -2,12 +2,12 @@ use lampas_core::ObjectId;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSBundle, NSString, NSURL};
 use objc2_metal::{
     MTLBuffer, MTLDepthStencilDescriptor, MTLDevice, MTLRenderPassColorAttachmentDescriptor,
     MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
     MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineDescriptor, MTLResource,
-    MTLSamplerDescriptor, MTLStencilDescriptor, MTLTexture,
+    MTLSamplerDescriptor, MTLStencilDescriptor, MTLTexture, MTLVertexDescriptor,
 };
 
 use super::state::{Capturer, ObjectKind, RetainedObject};
@@ -257,6 +257,78 @@ pub fn function_id(capturer: &Capturer, pointer: *mut AnyObject) -> Option<Objec
     capturer.lookup(pointer as usize, ObjectKind::Function)
 }
 
+pub fn default_library_data(bundle: Option<*mut AnyObject>) -> Result<Vec<u8>, String> {
+    let name = NSString::from_str("default");
+    let extension = NSString::from_str("metallib");
+    let url = match bundle {
+        Some(pointer) => {
+            let bundle = unsafe { &*(pointer as *const NSBundle) };
+            bundle.URLForResource_withExtension(Some(&name), Some(&extension))
+        }
+        None => {
+            let main = NSBundle::mainBundle();
+            main.URLForResource_withExtension(Some(&name), Some(&extension))
+                .or_else(|| {
+                    let executable = std::env::current_exe().ok()?;
+                    let directory = executable.parent()?;
+                    let path = directory.join("default.metallib");
+                    let text = NSString::from_str(path.to_str()?);
+                    Some(NSURL::fileURLWithPath(&text))
+                })
+        }
+    };
+    let url = url.ok_or_else(|| {
+        "Metal default library file default.metallib is not present in the bundle".to_owned()
+    })?;
+    let path = url
+        .path()
+        .ok_or_else(|| "Metal default library URL has no file path".to_owned())?;
+    let text = path.to_string();
+    std::fs::read(&text)
+        .map_err(|error| format!("Metal default library {text} could not be read: {error}"))
+}
+
+const VERTEX_ATTRIBUTE_LIMIT: usize = 31;
+const VERTEX_LAYOUT_LIMIT: usize = 31;
+
+fn vertex_descriptor_desc(descriptor: &MTLVertexDescriptor) -> md::VertexDescriptorDesc {
+    let attributes = descriptor.attributes();
+    let mut encoded_attributes = Vec::with_capacity(VERTEX_ATTRIBUTE_LIMIT);
+    for index in 0..VERTEX_ATTRIBUTE_LIMIT {
+        let attribute = unsafe { attributes.objectAtIndexedSubscript(index) };
+        let format = attribute.format().0 as u32;
+        if format == 0 {
+            encoded_attributes.push(None);
+            continue;
+        }
+        encoded_attributes.push(Some(md::VertexAttributeDesc {
+            format,
+            offset: attribute.offset() as u64,
+            buffer_index: attribute.bufferIndex() as u32,
+        }));
+    }
+    while matches!(encoded_attributes.last(), Some(None)) {
+        encoded_attributes.pop();
+    }
+    let layouts = descriptor.layouts();
+    let mut encoded_layouts = Vec::with_capacity(VERTEX_LAYOUT_LIMIT);
+    for index in 0..VERTEX_LAYOUT_LIMIT {
+        let layout = unsafe { layouts.objectAtIndexedSubscript(index) };
+        encoded_layouts.push(md::VertexBufferLayoutDesc {
+            stride: layout.stride() as u64,
+            step_function: layout.stepFunction().0 as u32,
+            step_rate: layout.stepRate() as u64,
+        });
+    }
+    while encoded_layouts.last() == Some(&md::VertexBufferLayoutDesc::DEFAULT) {
+        encoded_layouts.pop();
+    }
+    md::VertexDescriptorDesc {
+        attributes: encoded_attributes,
+        layouts: encoded_layouts,
+    }
+}
+
 fn stencil_desc(descriptor: &MTLStencilDescriptor) -> md::StencilDesc {
     md::StencilDesc {
         stencil_compare_function: descriptor.stencilCompareFunction().0 as u32,
@@ -307,12 +379,9 @@ pub fn render_pipeline_desc(
     pointer: *mut AnyObject,
 ) -> Result<md::RenderPipelineDesc, String> {
     let descriptor = unsafe { render_pipeline_descriptor(pointer) };
-    if descriptor.vertexDescriptor().is_some() {
-        return Err(
-            "render pipeline with a vertex descriptor is not captured by the Metal backend yet"
-                .to_owned(),
-        );
-    }
+    let vertex_descriptor = descriptor
+        .vertexDescriptor()
+        .map(|descriptor| vertex_descriptor_desc(&descriptor));
     let vertex = descriptor
         .vertexFunction()
         .ok_or_else(|| "render pipeline has no vertex function".to_owned())?;
@@ -354,6 +423,7 @@ pub fn render_pipeline_desc(
     Ok(md::RenderPipelineDesc {
         vertex_function,
         fragment_function,
+        vertex_descriptor,
         color_attachments,
         depth_attachment_format: (depth_pixel_format != 0).then_some(depth_pixel_format),
         stencil_attachment_format: (stencil_pixel_format != 0).then_some(stencil_pixel_format),

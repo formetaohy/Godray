@@ -139,6 +139,7 @@ fn write_capture(path: &Path) {
             pipeline: md::RenderPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
+                vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
                     blending_enabled: false,
@@ -196,6 +197,11 @@ fn write_capture(path: &Path) {
                     instance_count: 1,
                     base_instance: 0,
                 }),
+                md::Command::DrawPrimitivesIndirect {
+                    primitive_type: 3,
+                    indirect_buffer: id(1),
+                    indirect_buffer_offset: 0,
+                },
                 md::Command::EndEncoding,
             ],
         },
@@ -232,7 +238,7 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
     assert!(summary.text.contains("graphics Metal"));
     assert!(summary.text.contains("device Apple GPU"));
     assert!(summary.text.contains("resources 2"));
-    assert!(summary.text.contains("frame 1 commands 5"));
+    assert!(summary.text.contains("frame 1 commands 6"));
     assert!(summary.text.contains("frame 1 present image 2"));
 
     let resources = run_command(format!("resources {quoted_capture}"));
@@ -255,16 +261,36 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
     assert!(events.text.contains("event 1 begin-render-pass colors 1"));
     assert!(events.text.contains("event 2 render-pipeline 5"));
     assert!(events.text.contains("event 4 draw primitives 3"));
-    assert!(events.text.contains("events 5"));
+    assert!(
+        events
+            .text
+            .contains("event 5 draw primitives-indirect 3 indirect 1@0")
+    );
+    assert!(events.text.contains("events 6"));
 
     let draws = run_command(format!("events {quoted_capture} --draws"));
     assert!(draws.text.contains("event 4 draw primitives 3"));
+    assert!(draws.text.contains("event 5 draw primitives-indirect 3"));
     assert!(!draws.text.contains("event 1"));
 
     let calls = run_command(format!("calls {quoted_capture}"));
     assert_eq!(calls.code, 0, "{}", calls.text);
     assert!(calls.text.contains("seq queue depth call"));
     assert!(calls.text.contains("4 q0 0 draw primitives 3"));
+    assert!(
+        calls
+            .text
+            .contains("5 q0 0 draw primitives-indirect 3 indirect 1@0")
+    );
+
+    let indirect_resources = run_command(format!("resources {quoted_capture} --used-by 5"));
+    assert_eq!(indirect_resources.code, 0, "{}", indirect_resources.text);
+    assert!(indirect_resources.text.contains("resource 1 kind buffer"));
+    assert!(
+        !indirect_resources
+            .text
+            .contains("resource 2 kind texture2d")
+    );
 
     let validate = run_command(format!("validate {quoted_capture}"));
     assert_eq!(validate.code, 0, "{}", validate.text);

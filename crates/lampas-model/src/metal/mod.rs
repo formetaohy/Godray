@@ -16,7 +16,7 @@ pub use command::{
 };
 pub use pipeline::{
     ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, RenderPipelineDesc, SamplerDesc,
-    StencilDesc,
+    StencilDesc, VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc,
 };
 pub use resource::{BufferDesc, Function, Library, ResourceDesc, ResourceKind, TextureDesc};
 

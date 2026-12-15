@@ -20,7 +20,9 @@ use objc2_metal::{
     MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
     MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor,
     MTLStencilOperation, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLTriangleFillMode, MTLViewport, MTLWinding,
+    MTLTextureUsage, MTLTriangleFillMode, MTLVertexAttributeDescriptor,
+    MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
+    MTLViewport, MTLWinding,
 };
 
 use crate::file;
@@ -60,6 +62,43 @@ fn configure_stencil(stencil: &MTLStencilDescriptor, desc: &md::StencilDesc) {
     ));
     stencil.setReadMask(desc.read_mask);
     stencil.setWriteMask(desc.write_mask);
+}
+
+fn build_vertex_descriptor(
+    desc: &md::VertexDescriptorDesc,
+) -> Result<Retained<MTLVertexDescriptor>, file::Error> {
+    if desc.attributes.len() > 31 || desc.layouts.len() > 31 {
+        return Err(metal(
+            "Metal replay render pipeline vertex descriptor exceeds 31 entries",
+        ));
+    }
+    let descriptor = MTLVertexDescriptor::vertexDescriptor();
+    let layouts = descriptor.layouts();
+    for (index, layout) in desc.layouts.iter().enumerate() {
+        let entry = MTLVertexBufferLayoutDescriptor::new();
+        unsafe {
+            entry.setStride(layout.stride as usize);
+            entry.setStepRate(layout.step_rate as usize);
+        }
+        entry.setStepFunction(MTLVertexStepFunction(layout.step_function as usize));
+        unsafe {
+            layouts.setObject_atIndexedSubscript(Some(&entry), index);
+        }
+    }
+    let attributes = descriptor.attributes();
+    for (index, attribute) in desc.attributes.iter().enumerate() {
+        let Some(attribute) = attribute else {
+            continue;
+        };
+        let entry = MTLVertexAttributeDescriptor::new();
+        entry.setFormat(MTLVertexFormat(attribute.format as usize));
+        unsafe {
+            entry.setOffset(attribute.offset as usize);
+            entry.setBufferIndex(attribute.buffer_index as usize);
+            attributes.setObject_atIndexedSubscript(Some(&entry), index);
+        }
+    }
+    Ok(descriptor)
 }
 
 fn read_buffer_content(
@@ -130,6 +169,11 @@ fn read_texture_content(
         .blitCommandEncoder()
         .ok_or_else(|| "Metal could not create a texture readback blit encoder".to_owned())?;
     for (slice, &(offset, padded_row, bytes_per_image)) in slices.iter().zip(offsets.iter()) {
+        let image_stride = if slice.slices > 1 {
+            bytes_per_image as usize
+        } else {
+            0
+        };
         unsafe {
             encoder
                 .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -145,7 +189,7 @@ fn read_texture_content(
                     &staging,
                     offset as usize,
                     padded_row as usize,
-                    bytes_per_image as usize,
+                    image_stride,
                 );
         }
     }
@@ -340,6 +384,10 @@ impl Replay {
                     ))
                 })?;
                 descriptor.setFragmentFunction(Some(fragment));
+            }
+            if let Some(vertex_descriptor) = &pipeline.vertex_descriptor {
+                let vertex_descriptor = build_vertex_descriptor(vertex_descriptor)?;
+                descriptor.setVertexDescriptor(Some(&vertex_descriptor));
             }
             let attachments = descriptor.colorAttachments();
             for (index, attachment) in pipeline.color_attachments.iter().enumerate() {
@@ -581,13 +629,14 @@ impl Replay {
                             }
                         }
                         let staging = self.shared_buffer(&padded)?;
+                        let image_stride = if slice.slices > 1 { bytes_per_image } else { 0 };
                         unsafe {
                             encoder
                                 .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                                     &staging,
                                     0,
                                     padded_row,
-                                    bytes_per_image,
+                                    image_stride,
                                     MTLSize {
                                         width: slice.width as usize,
                                         height: slice.height as usize,
@@ -945,6 +994,51 @@ impl Replay {
                     }
                 }
                 (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::DrawPrimitivesIndirect {
+                        primitive_type,
+                        indirect_buffer,
+                        indirect_buffer_offset,
+                    },
+                ) => {
+                    let buffer = self.buffer(*indirect_buffer)?;
+                    unsafe {
+                        encoder.drawPrimitives_indirectBuffer_indirectBufferOffset(
+                            MTLPrimitiveType(*primitive_type as usize),
+                            buffer,
+                            *indirect_buffer_offset as usize,
+                        );
+                    }
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::DrawIndexedPrimitivesIndirect {
+                        primitive_type,
+                        index_type,
+                        index_buffer,
+                        index_buffer_offset,
+                        indirect_buffer,
+                        indirect_buffer_offset,
+                    },
+                ) => {
+                    let index_buffer = index_buffer.ok_or_else(|| {
+                        metal("Metal replay saw an indirect indexed draw without an index buffer")
+                    })?;
+                    let index_buffer = self.buffer(index_buffer)?;
+                    let indirect_buffer = self.buffer(*indirect_buffer)?;
+                    unsafe {
+                        encoder
+                            .drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                                MTLPrimitiveType(*primitive_type as usize),
+                                MTLIndexType(*index_type as usize),
+                                index_buffer,
+                                *index_buffer_offset as usize,
+                                indirect_buffer,
+                                *indirect_buffer_offset as usize,
+                            );
+                    }
+                }
+                (
                     ReplayEncoder::Compute(encoder),
                     md::Command::SetComputePipelineState(Some(id)),
                 ) => {
@@ -1041,6 +1135,27 @@ impl Replay {
                             depth: threads_per_threadgroup[2] as usize,
                         },
                     );
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::DispatchThreadgroupsIndirect {
+                        indirect_buffer,
+                        indirect_buffer_offset,
+                        threads_per_threadgroup,
+                    },
+                ) => {
+                    let buffer = self.buffer(*indirect_buffer)?;
+                    unsafe {
+                        encoder.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                            buffer,
+                            *indirect_buffer_offset as usize,
+                            MTLSize {
+                                width: threads_per_threadgroup[0] as usize,
+                                height: threads_per_threadgroup[1] as usize,
+                                depth: threads_per_threadgroup[2] as usize,
+                            },
+                        );
+                    }
                 }
                 (
                     ReplayEncoder::Blit(encoder),

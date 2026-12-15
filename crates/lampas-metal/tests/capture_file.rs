@@ -109,6 +109,33 @@ fn records() -> Vec<md::Record> {
             pipeline: md::RenderPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
+                vertex_descriptor: Some(md::VertexDescriptorDesc {
+                    attributes: vec![
+                        Some(md::VertexAttributeDesc {
+                            format: 30,
+                            offset: 0,
+                            buffer_index: 0,
+                        }),
+                        None,
+                        Some(md::VertexAttributeDesc {
+                            format: 29,
+                            offset: 12,
+                            buffer_index: 1,
+                        }),
+                    ],
+                    layouts: vec![
+                        md::VertexBufferLayoutDesc {
+                            stride: 24,
+                            step_function: 1,
+                            step_rate: 1,
+                        },
+                        md::VertexBufferLayoutDesc {
+                            stride: 8,
+                            step_function: 2,
+                            step_rate: 1,
+                        },
+                    ],
+                }),
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
                     blending_enabled: false,
@@ -194,6 +221,11 @@ fn records() -> Vec<md::Record> {
                     instance_count: 1,
                     base_instance: 0,
                 }),
+                md::Command::DrawPrimitivesIndirect {
+                    primitive_type: 3,
+                    indirect_buffer: id(1),
+                    indirect_buffer_offset: 0,
+                },
                 md::Command::EndEncoding,
             ],
         },
@@ -240,7 +272,7 @@ fn metal_capture_file_round_trips_and_validates() {
         capture.content(1, id(1), ContentStage::End).unwrap(),
         &[1u8; 8]
     );
-    assert_eq!(capture.frames[&1].commands.len(), 6);
+    assert_eq!(capture.frames[&1].commands.len(), 7);
     let summary = file::summary(&capture);
     assert!(summary.contains("graphics Metal"));
     assert!(summary.contains("resources 2"));
@@ -271,6 +303,43 @@ fn metal_capture_layout_reports_subresources() {
         layout::pixel_format_name(texture_desc().pixel_format),
         "R8G8B8A8_UNORM"
     );
+}
+
+#[test]
+fn metal_capture_layout_covers_compressed_block_formats() {
+    let cases = [
+        (130, "BC1_RGBA_UNORM_BLOCK", 4, 4, 8),
+        (150, "BC6H_SFLOAT_BLOCK", 4, 4, 16),
+        (153, "BC7_SRGB_BLOCK", 4, 4, 16),
+        (170, "EAC_R11_UNORM_BLOCK", 4, 4, 8),
+        (176, "EAC_R11G11_SNORM_BLOCK", 4, 4, 16),
+        (180, "ETC2_R8G8B8_UNORM_BLOCK", 4, 4, 8),
+        (183, "ETC2_R8G8B8A1_SRGB_BLOCK", 4, 4, 8),
+        (186, "ASTC_4x4_SRGB_BLOCK", 4, 4, 16),
+        (212, "ASTC_8x8_UNORM_BLOCK", 8, 8, 16),
+        (222, "ASTC_4x4_SFLOAT_BLOCK", 4, 4, 16),
+        (236, "ASTC_12x12_SFLOAT_BLOCK", 12, 12, 16),
+    ];
+    for (code, name, block_width, block_height, block_bytes) in cases {
+        assert_eq!(layout::pixel_format_name(code), name);
+        let desc = md::TextureDesc {
+            texture_type: layout::TEXTURE_TYPE_2D,
+            pixel_format: code,
+            width: block_width + 1,
+            height: block_height,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            usage: 5,
+            options: 0,
+        };
+        let slices = layout::texture_layout(&desc).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].row_bytes, block_bytes * 2);
+        assert_eq!(slices[0].rows, 1);
+        assert_eq!(slices[0].len, u64::from(block_bytes) * 2);
+    }
 }
 
 #[test]

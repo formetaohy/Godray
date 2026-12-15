@@ -395,6 +395,18 @@ fn install_render_encoder(encoder: *mut AnyObject) {
     );
     let _ = install(
         encoder,
+        "drawPrimitives:indirectBuffer:indirectBufferOffset:",
+        sel!(drawPrimitives:indirectBuffer:indirectBufferOffset:),
+        replacement_draw_indirect as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+        sel!(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:),
+        replacement_draw_indexed_indirect as *const () as usize,
+    );
+    let _ = install(
+        encoder,
         "endEncoding",
         sel!(endEncoding),
         replacement_end_encoding as *const () as usize,
@@ -443,6 +455,12 @@ fn install_compute_encoder(encoder: *mut AnyObject) {
         "dispatchThreads:threadsPerThreadgroup:",
         sel!(dispatchThreads:threadsPerThreadgroup:),
         replacement_dispatch_threads as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+        sel!(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:),
+        replacement_dispatch_threadgroups_indirect as *const () as usize,
     );
     let _ = install(
         encoder,
@@ -571,6 +589,26 @@ fn collect_resource_ids(command: &md::Command, out: &mut BTreeSet<lampas_core::O
         }
         md::Command::FillBuffer { buffer, .. } => {
             out.insert(*buffer);
+        }
+        md::Command::DrawPrimitivesIndirect {
+            indirect_buffer, ..
+        } => {
+            out.insert(*indirect_buffer);
+        }
+        md::Command::DrawIndexedPrimitivesIndirect {
+            index_buffer,
+            indirect_buffer,
+            ..
+        } => {
+            if let Some(buffer) = index_buffer {
+                out.insert(*buffer);
+            }
+            out.insert(*indirect_buffer);
+        }
+        md::Command::DispatchThreadgroupsIndirect {
+            indirect_buffer, ..
+        } => {
+            out.insert(*indirect_buffer);
         }
         _ => {}
     }
@@ -807,9 +845,13 @@ unsafe extern "C-unwind" fn replacement_new_default_library(
     );
     let result = unsafe { call(this, sel) };
     if !result.is_null() {
-        state::observe(|capturer| {
-            capturer.note_blocker("Metal default library is not captured by the Metal backend yet");
+        state::observe(|capturer| match metadata::default_library_data(None) {
+            Ok(data) => {
+                metadata::register_library(capturer, result, false, data);
+            }
+            Err(message) => capturer.note_blocker(message),
         });
+        install_library(result);
     }
     result
 }
@@ -832,9 +874,15 @@ unsafe extern "C-unwind" fn replacement_new_default_library_bundle(
     );
     let result = unsafe { call(this, sel, bundle, error) };
     if !result.is_null() {
-        state::observe(|capturer| {
-            capturer.note_blocker("Metal default library is not captured by the Metal backend yet");
-        });
+        state::observe(
+            |capturer| match metadata::default_library_data(Some(bundle)) {
+                Ok(data) => {
+                    metadata::register_library(capturer, result, false, data);
+                }
+                Err(message) => capturer.note_blocker(message),
+            },
+        );
+        install_library(result);
     }
     result
 }
@@ -1213,9 +1261,11 @@ struct CommitPlan {
     queue: usize,
     device: usize,
     commands: Vec<md::Command>,
-    present_texture: lampas_core::ObjectId,
-    resources: Vec<(lampas_core::ObjectId, md::ResourceKind, usize)>,
+    present_texture: Option<lampas_core::ObjectId>,
+    new_resources: Vec<(lampas_core::ObjectId, md::ResourceKind, usize)>,
 }
+
+type CapturedResource = (lampas_core::ObjectId, md::ResourceKind, usize);
 
 unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
     let mut plan: Option<CommitPlan> = None;
@@ -1223,26 +1273,37 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         let Some(pending) = capturer.pending.get(&(this as usize)).cloned() else {
             return;
         };
-        let Some(present) = pending.present_texture else {
+        if pending.commands.is_empty() && pending.present_texture.is_none() {
             return;
-        };
+        }
         let frame = capturer.frames_presented.saturating_add(1);
-        capturer.frames_presented = frame;
         if frame < capturer.first_frame || frame > capturer.last_frame {
+            if pending.present_texture.is_some() {
+                capturer.frames_presented = frame;
+            }
             return;
         }
         let mut ids = BTreeSet::new();
         for command in &pending.commands {
             collect_resource_ids(command, &mut ids);
         }
-        ids.insert(present);
-        let mut resources = Vec::new();
+        if let Some(present) = pending.present_texture {
+            ids.insert(present);
+        }
+        let mut new_resources = Vec::new();
         for id in ids {
-            if let (Some(kind), Some(pointer)) = (
-                capturer.resource_kinds.get(&id),
-                capturer.resource_ptrs.get(&id),
-            ) {
-                resources.push((id, *kind, *pointer));
+            let (Some(kind), Some(pointer)) = (
+                capturer.resource_kinds.get(&id).cloned(),
+                capturer.resource_ptrs.get(&id).copied(),
+            ) else {
+                continue;
+            };
+            let already = capturer
+                .frame_capture
+                .as_ref()
+                .is_some_and(|active| active.resource_ids.contains(&id));
+            if !already {
+                new_resources.push((id, kind, pointer));
             }
         }
         plan = Some(CommitPlan {
@@ -1250,19 +1311,21 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             queue: pending.queue,
             device: capturer.device_ptr,
             commands: pending.commands,
-            present_texture: present,
-            resources,
+            present_texture: pending.present_texture,
+            new_resources,
         });
     });
     let mut start_snapshot: Option<snapshot::Snapshot> = None;
     let mut start_failed = false;
-    if let Some(plan_ref) = plan.as_ref() {
+    if let Some(plan_ref) = plan.as_ref()
+        && !plan_ref.new_resources.is_empty()
+    {
         match snapshot::snapshot(
             plan_ref.device as *mut AnyObject,
             plan_ref.queue as *mut AnyObject,
-            &plan_ref.resources,
+            &plan_ref.new_resources,
         ) {
-            Ok(snap) => start_snapshot = Some(snap),
+            Ok(snapshot) => start_snapshot = Some(snapshot),
             Err(message) => {
                 state::fail_all(&format!("Metal capture start snapshot failed: {message}"));
                 start_failed = true;
@@ -1289,33 +1352,84 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                 capturer.note_blocker(format!("Metal captured command buffer failed: {detail}"));
             });
         }
-        match snapshot::snapshot(
-            plan_ref.device as *mut AnyObject,
-            plan_ref.queue as *mut AnyObject,
-            &plan_ref.resources,
-        ) {
-            Ok(end_snapshot) => {
-                let start_snapshot = start_snapshot.take();
-                state::observe(|capturer| {
-                    let frame = plan_ref.frame;
-                    for blocker in start_snapshot
-                        .iter()
-                        .flat_map(|snapshot| snapshot.blockers.iter())
-                        .chain(end_snapshot.blockers.iter())
-                    {
-                        capturer.note_blocker(blocker.clone());
-                    }
-                    capturer.record(md::Record::FrameBegin(frame));
-                    capturer.record(md::Record::Commands {
-                        frame,
-                        commands: plan_ref.commands.clone(),
-                    });
-                    capturer.record(md::Record::Present {
-                        frame,
-                        texture: plan_ref.present_texture,
-                    });
-                    if let Some(snapshot) = &start_snapshot {
-                        for (resource, data) in &snapshot.contents {
+        let snapshot = start_snapshot.take();
+        let commands = plan_ref.commands.clone();
+        let new_resources = plan_ref.new_resources.clone();
+        let present_texture = plan_ref.present_texture;
+        let frame = plan_ref.frame;
+        state::observe(|capturer| {
+            let (blockers, contents) = match snapshot {
+                Some(snapshot) => (snapshot.blockers, snapshot.contents),
+                None => (Vec::new(), BTreeMap::new()),
+            };
+            for blocker in blockers {
+                capturer.note_blocker(blocker);
+            }
+            let existing_frame = capturer.frame_capture.as_ref().map(|active| active.frame);
+            if let Some(existing_frame) = existing_frame
+                && existing_frame != frame
+            {
+                capturer.fail(format!(
+                    "Metal capture mixed command buffers of frame {existing_frame} into frame {frame}"
+                ));
+                return;
+            }
+            let active = capturer
+                .frame_capture
+                .get_or_insert_with(|| state::FrameCapture {
+                    frame,
+                    ..state::FrameCapture::default()
+                });
+            active.commands.extend(commands);
+            active.start_contents.extend(contents);
+            for entry in new_resources {
+                active.resource_ids.insert(entry.0);
+                active.resources.push(entry);
+            }
+            if present_texture.is_some() {
+                active.present_texture = present_texture;
+            }
+        });
+        if plan_ref.present_texture.is_some() {
+            let mut finish: Option<(u32, usize, Vec<CapturedResource>)> = None;
+            state::observe(|capturer| {
+                if let Some(active) = capturer.frame_capture.as_ref() {
+                    finish = Some((active.frame, capturer.device_ptr, active.resources.clone()));
+                }
+            });
+            let Some((_, device, resources)) = finish else {
+                state::fail_all("Metal capture lost the active frame before taking its snapshot");
+                return;
+            };
+            match snapshot::snapshot(
+                device as *mut AnyObject,
+                plan_ref.queue as *mut AnyObject,
+                &resources,
+            ) {
+                Ok(end_snapshot) => {
+                    state::observe(|capturer| {
+                        for blocker in &end_snapshot.blockers {
+                            capturer.note_blocker(blocker.clone());
+                        }
+                        let Some(active) = capturer.frame_capture.take() else {
+                            capturer.fail("Metal capture lost the active frame while emitting it");
+                            return;
+                        };
+                        let frame = active.frame;
+                        let Some(present) = active.present_texture else {
+                            capturer.fail("Metal capture frame has no presented texture");
+                            return;
+                        };
+                        capturer.record(md::Record::FrameBegin(frame));
+                        capturer.record(md::Record::Commands {
+                            frame,
+                            commands: active.commands,
+                        });
+                        capturer.record(md::Record::Present {
+                            frame,
+                            texture: present,
+                        });
+                        for (resource, data) in &active.start_contents {
                             if !data.is_empty() {
                                 capturer.record(md::Record::Content {
                                     frame,
@@ -1325,26 +1439,26 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                                 });
                             }
                         }
-                    }
-                    for (resource, data) in &end_snapshot.contents {
-                        if !data.is_empty() {
-                            capturer.record(md::Record::Content {
-                                frame,
-                                stage: ContentStage::End,
-                                resource: *resource,
-                                data: data.clone(),
-                            });
+                        for (resource, data) in &end_snapshot.contents {
+                            if !data.is_empty() {
+                                capturer.record(md::Record::Content {
+                                    frame,
+                                    stage: ContentStage::End,
+                                    resource: *resource,
+                                    data: data.clone(),
+                                });
+                            }
                         }
-                    }
-                    capturer.record(md::Record::FrameEnd(frame));
-                    if frame == capturer.last_frame {
-                        let _ = capturer.flush();
-                    }
-                    capturer.pending.remove(&(this as usize));
-                });
-            }
-            Err(message) => {
-                state::fail_all(&format!("Metal capture end snapshot failed: {message}"));
+                        capturer.record(md::Record::FrameEnd(frame));
+                        capturer.frames_presented = frame;
+                        if frame == capturer.last_frame {
+                            let _ = capturer.flush();
+                        }
+                    });
+                }
+                Err(message) => {
+                    state::fail_all(&format!("Metal capture end snapshot failed: {message}"));
+                }
             }
         }
     }
@@ -2068,6 +2182,109 @@ unsafe extern "C-unwind" fn replacement_draw_indexed_full(
     });
 }
 
+unsafe extern "C-unwind" fn replacement_draw_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    indirect_buffer: *mut AnyObject,
+    indirect_buffer_offset: usize,
+) {
+    let call = original!(
+        "drawPrimitives:indirectBuffer:indirectBufferOffset:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, *mut AnyObject, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            indirect_buffer,
+            indirect_buffer_offset,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(
+            capturer,
+            indirect_buffer,
+            ObjectKind::Buffer,
+            "indirect buffer",
+        );
+        if let Some(indirect_buffer) = buffer {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::DrawPrimitivesIndirect {
+                    primitive_type: primitive_type as u32,
+                    indirect_buffer,
+                    indirect_buffer_offset: indirect_buffer_offset as u64,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_indexed_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_type: usize,
+    index_buffer: *mut AnyObject,
+    index_buffer_offset: usize,
+    indirect_buffer: *mut AnyObject,
+    indirect_buffer_offset: usize,
+) {
+    let call = original!(
+        "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            *mut AnyObject,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            indirect_buffer,
+            indirect_buffer_offset,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let index = resource_option(capturer, index_buffer, ObjectKind::Buffer, "index buffer");
+        let buffer = resource_option(
+            capturer,
+            indirect_buffer,
+            ObjectKind::Buffer,
+            "indirect buffer",
+        );
+        if let Some(indirect_buffer) = buffer {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::DrawIndexedPrimitivesIndirect {
+                    primitive_type: primitive_type as u32,
+                    index_type: index_type as u32,
+                    index_buffer: index,
+                    index_buffer_offset: index_buffer_offset as u64,
+                    indirect_buffer,
+                    indirect_buffer_offset: indirect_buffer_offset as u64,
+                },
+            );
+        }
+    });
+}
+
 unsafe extern "C-unwind" fn replacement_dispatch_threadgroups(
     this: *mut AnyObject,
     sel: Sel,
@@ -2139,6 +2356,50 @@ unsafe extern "C-unwind" fn replacement_dispatch_threads(
                 ],
             },
         );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_dispatch_threadgroups_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    indirect_buffer: *mut AnyObject,
+    indirect_buffer_offset: usize,
+    threads: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, indirect_buffer, indirect_buffer_offset, threads) };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(
+            capturer,
+            indirect_buffer,
+            ObjectKind::Buffer,
+            "indirect buffer",
+        );
+        if let Some(indirect_buffer) = buffer {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::DispatchThreadgroupsIndirect {
+                    indirect_buffer,
+                    indirect_buffer_offset: indirect_buffer_offset as u64,
+                    threads_per_threadgroup: [
+                        threads.width as u32,
+                        threads.height as u32,
+                        threads.depth as u32,
+                    ],
+                },
+            );
+        }
     });
 }
 

@@ -44,6 +44,16 @@ pub struct Pending {
     pub present_texture: Option<ObjectId>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FrameCapture {
+    pub frame: u32,
+    pub commands: Vec<md::Command>,
+    pub present_texture: Option<ObjectId>,
+    pub resources: Vec<(ObjectId, md::ResourceKind, usize)>,
+    pub resource_ids: BTreeSet<ObjectId>,
+    pub start_contents: BTreeMap<ObjectId, Vec<u8>>,
+}
+
 pub struct Capturer {
     pub path: PathBuf,
     pub first_frame: u32,
@@ -55,6 +65,7 @@ pub struct Capturer {
     pub resource_ptrs: BTreeMap<ObjectId, usize>,
     pub resource_kinds: BTreeMap<ObjectId, md::ResourceKind>,
     pub pending: BTreeMap<usize, Pending>,
+    pub frame_capture: Option<FrameCapture>,
     pub encoder_owner: BTreeMap<usize, usize>,
     pub frames_presented: u32,
     pub device_ptr: usize,
@@ -131,6 +142,7 @@ impl Capturer {
             resource_ptrs: BTreeMap::new(),
             resource_kinds: BTreeMap::new(),
             pending: BTreeMap::new(),
+            frame_capture: None,
             encoder_owner: BTreeMap::new(),
             frames_presented: 0,
             device_ptr: 0,

@@ -569,7 +569,10 @@ fn is_draw(command: &md::Command) -> bool {
         command,
         md::Command::DrawPrimitives(_)
             | md::Command::DrawIndexedPrimitives(_)
+            | md::Command::DrawPrimitivesIndirect { .. }
+            | md::Command::DrawIndexedPrimitivesIndirect { .. }
             | md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreadgroupsIndirect { .. }
             | md::Command::DispatchThreads { .. }
     )
 }
@@ -726,6 +729,37 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             "fill-buffer {}@{location} size {length} value {value}",
             buffer.raw()
         ),
+        md::Command::DrawPrimitivesIndirect {
+            primitive_type,
+            indirect_buffer,
+            indirect_buffer_offset,
+        } => format!(
+            "draw primitives-indirect {primitive_type} indirect {}@{indirect_buffer_offset}",
+            indirect_buffer.raw()
+        ),
+        md::Command::DrawIndexedPrimitivesIndirect {
+            primitive_type,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            indirect_buffer,
+            indirect_buffer_offset,
+        } => format!(
+            "draw-indexed primitives-indirect {primitive_type} type {index_type} buffer {}@{index_buffer_offset} indirect {}@{indirect_buffer_offset}",
+            option_id(*index_buffer),
+            indirect_buffer.raw()
+        ),
+        md::Command::DispatchThreadgroupsIndirect {
+            indirect_buffer,
+            indirect_buffer_offset,
+            threads_per_threadgroup,
+        } => format!(
+            "dispatch-threadgroups-indirect {}@{indirect_buffer_offset} threadgroup {}x{}x{}",
+            indirect_buffer.raw(),
+            threads_per_threadgroup[0],
+            threads_per_threadgroup[1],
+            threads_per_threadgroup[2]
+        ),
     }
 }
 
@@ -762,6 +796,20 @@ pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
         | md::Command::SetComputeSampler { sampler, .. } => push_option(&mut out, *sampler),
         md::Command::SetDepthStencilState(state) => push_option(&mut out, *state),
         md::Command::DrawIndexedPrimitives(draw) => push_option(&mut out, draw.index_buffer),
+        md::Command::DrawPrimitivesIndirect {
+            indirect_buffer, ..
+        } => out.push(*indirect_buffer),
+        md::Command::DrawIndexedPrimitivesIndirect {
+            index_buffer,
+            indirect_buffer,
+            ..
+        } => {
+            push_option(&mut out, *index_buffer);
+            out.push(*indirect_buffer);
+        }
+        md::Command::DispatchThreadgroupsIndirect {
+            indirect_buffer, ..
+        } => out.push(*indirect_buffer),
         md::Command::CopyBufferToBuffer {
             source,
             destination,

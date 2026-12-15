@@ -222,6 +222,11 @@ pub fn snapshot(
             Task::Texture(task) => {
                 let texture = unsafe { metadata::texture(task.pointer as *mut AnyObject) };
                 for slice in &task.slices {
+                    let image_stride = if slice.slices > 1 {
+                        slice.bytes_per_image as usize
+                    } else {
+                        0
+                    };
                     unsafe {
                         encoder
                             .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -237,7 +242,7 @@ pub fn snapshot(
                                 &staging,
                                 slice.staging_offset as usize,
                                 slice.padded_row as usize,
-                                slice.bytes_per_image as usize,
+                                image_stride,
                             );
                     }
                 }

@@ -266,6 +266,27 @@ impl Capture {
             if let Some(fragment) = pipeline.fragment_function {
                 self.require_function(fragment, "fragment function")?;
             }
+            if let Some(descriptor) = &pipeline.vertex_descriptor {
+                if descriptor.attributes.len() > 31 || descriptor.layouts.len() > 31 {
+                    return Err(Error::Metal(
+                        "metal render pipeline vertex descriptor exceeds 31 entries".to_owned(),
+                    ));
+                }
+                for attribute in descriptor.attributes.iter().flatten() {
+                    if attribute.format == 0 || attribute.buffer_index >= 31 {
+                        return Err(Error::Metal(
+                            "metal render pipeline vertex attribute is out of range".to_owned(),
+                        ));
+                    }
+                }
+                for layout in &descriptor.layouts {
+                    if layout.step_function > 4 {
+                        return Err(Error::Metal(
+                            "metal render pipeline vertex step function is out of range".to_owned(),
+                        ));
+                    }
+                }
+            }
         }
         for pipeline in self.compute_pipelines.values() {
             self.require_function(pipeline.function, "compute function")?;
@@ -468,6 +489,56 @@ impl Capture {
                 if location.saturating_add(*length) > buffer_length {
                     return Err(Error::Metal(format!(
                         "metal frame {frame} buffer fill exceeds {buffer_length} bytes"
+                    )));
+                }
+            }
+            md::Command::DrawPrimitivesIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                ..
+            } => {
+                let length = self.buffer_length(*indirect_buffer)?;
+                if *indirect_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} indirect draw reads buffer {} at offset {indirect_buffer_offset} beyond its {length}-byte length",
+                        indirect_buffer.raw()
+                    )));
+                }
+            }
+            md::Command::DrawIndexedPrimitivesIndirect {
+                index_buffer,
+                index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset,
+                ..
+            } => {
+                if let Some(buffer) = index_buffer {
+                    let length = self.buffer_length(*buffer)?;
+                    if *index_buffer_offset > length {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} indirect indexed draw reads buffer {} at offset {index_buffer_offset} beyond its {length}-byte length",
+                            buffer.raw()
+                        )));
+                    }
+                }
+                let length = self.buffer_length(*indirect_buffer)?;
+                if *indirect_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} indirect indexed draw reads buffer {} at offset {indirect_buffer_offset} beyond its {length}-byte length",
+                        indirect_buffer.raw()
+                    )));
+                }
+            }
+            md::Command::DispatchThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                ..
+            } => {
+                let length = self.buffer_length(*indirect_buffer)?;
+                if *indirect_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} indirect dispatch reads buffer {} at offset {indirect_buffer_offset} beyond its {length}-byte length",
+                        indirect_buffer.raw()
                     )));
                 }
             }
