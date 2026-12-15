@@ -148,6 +148,52 @@ struct Wrapper {
     object_id: u32,
     interfaces: Vec<GUID>,
     commands: Mutex<Vec<md::Command>>,
+    self_pointer: AtomicUsize,
+    proxies: Mutex<Vec<usize>>,
+    _storage: Box<[usize]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProxyKind {
+    DeviceRaytracing2,
+    CommandListRaytracing2,
+    CommandListGpuCopyDescriptors,
+}
+
+impl ProxyKind {
+    const fn iid(self) -> GUID {
+        match self {
+            Self::DeviceRaytracing2 => agility::IID_DEVICE_RAYTRACING2,
+            Self::CommandListRaytracing2 => agility::IID_COMMAND_LIST_RAYTRACING2,
+            Self::CommandListGpuCopyDescriptors => agility::IID_COMMAND_LIST_GPU_COPY_DESCRIPTORS,
+        }
+    }
+
+    fn table(self) -> Vec<usize> {
+        let method = match self {
+            Self::DeviceRaytracing2 => proxy_device_raytracing2_prebuild_info as *const () as usize,
+            Self::CommandListRaytracing2 => {
+                proxy_command_list_raytracing2_execute as *const () as usize
+            }
+            Self::CommandListGpuCopyDescriptors => {
+                proxy_command_list_gpu_copy_descriptors_copy as *const () as usize
+            }
+        };
+        vec![
+            proxy_query_interface as *const () as usize,
+            proxy_add_ref as *const () as usize,
+            proxy_release as *const () as usize,
+            method,
+        ]
+    }
+}
+
+#[repr(C)]
+struct InterfaceProxy {
+    vtable: *const usize,
+    owner: *mut Wrapper,
+    native: *mut c_void,
+    kind: ProxyKind,
     _storage: Box<[usize]>,
 }
 
@@ -1430,9 +1476,16 @@ unsafe fn wrap_object(
         object_id,
         interfaces,
         commands: Mutex::new(Vec::new()),
+        self_pointer: AtomicUsize::new(0),
+        proxies: Mutex::new(Vec::new()),
         _storage: storage,
     });
     let pointer = Box::into_raw(wrapper).cast::<c_void>();
+    unsafe {
+        (*pointer.cast::<Wrapper>())
+            .self_pointer
+            .store(pointer as usize, Ordering::Release)
+    };
     wrapper_registry().insert(pointer as usize, (inner as usize, kind, object_id));
     pointer
 }
@@ -1470,14 +1523,28 @@ unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
     if previous > 1 {
         return previous - 1;
     }
+    unsafe { finalize_wrapper(this as *mut Wrapper) }
+}
+
+unsafe fn finalize_wrapper(wrapper_ptr: *mut Wrapper) -> u32 {
+    let wrapper = unsafe { &*wrapper_ptr };
     let kind = wrapper.kind;
     let inner = wrapper.inner;
     let object_id = wrapper.object_id;
-    let still_shared = object_id != 0 && {
-        let registry = wrapper_registry();
-        registry
-            .iter()
-            .any(|(pointer, entry)| *pointer != this as usize && entry.2 == object_id)
+    let self_pointer = wrapper.self_pointer.load(Ordering::Acquire);
+    let proxy_pointers = std::mem::take(
+        &mut *wrapper
+            .proxies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    let still_shared = {
+        let mut registry = wrapper_registry();
+        registry.remove(&self_pointer);
+        for pointer in &proxy_pointers {
+            registry.remove(pointer);
+        }
+        object_id != 0 && registry.values().any(|entry| entry.2 == object_id)
     };
     if !still_shared {
         if kind == Kind::Resource {
@@ -1512,13 +1579,175 @@ unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
             guard.shader_cache_sessions.remove(&object_id);
         }
     }
-    wrapper_registry().remove(&(this as usize));
+    for pointer in proxy_pointers {
+        let proxy = unsafe { Box::from_raw(pointer as *mut InterfaceProxy) };
+        unsafe { raw_release(proxy.native) };
+    }
     let original = unsafe { *(inner as *const *const usize) };
     let release: unsafe extern "system" fn(*mut c_void) -> u32 =
         unsafe { std::mem::transmute(*original.add(2)) };
     let remaining = unsafe { release(inner) };
-    drop(unsafe { Box::from_raw(this as *mut Wrapper) });
+    drop(unsafe { Box::from_raw(wrapper_ptr) });
     remaining
+}
+
+unsafe fn ensure_proxy(wrapper: &'static Wrapper, kind: ProxyKind) -> Option<*mut c_void> {
+    let mut proxies = wrapper
+        .proxies
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for &pointer in proxies.iter() {
+        let proxy = unsafe { &*(pointer as *const InterfaceProxy) };
+        if proxy.kind == kind {
+            return Some(pointer as *mut c_void);
+        }
+    }
+    let native = unsafe { raw_query_interface_object(wrapper.inner, &kind.iid()) }?;
+    let storage = kind.table().into_boxed_slice();
+    let proxy = Box::new(InterfaceProxy {
+        vtable: storage.as_ptr(),
+        owner: std::ptr::from_ref(wrapper).cast_mut(),
+        native,
+        kind,
+        _storage: storage,
+    });
+    let pointer = Box::into_raw(proxy).cast::<c_void>();
+    wrapper_registry().insert(
+        pointer as usize,
+        (wrapper.inner as usize, wrapper.kind, wrapper.object_id),
+    );
+    proxies.push(pointer as usize);
+    Some(pointer)
+}
+
+unsafe fn proxy_from(this: *mut c_void) -> &'static InterfaceProxy {
+    unsafe { &*(this as *const InterfaceProxy) }
+}
+
+unsafe extern "system" fn proxy_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let proxy = unsafe { proxy_from(this) };
+    let owner = unsafe { &*proxy.owner };
+    let owner_pointer = owner.self_pointer.load(Ordering::Acquire) as *mut c_void;
+    unsafe { wrapper_query_interface(owner_pointer, riid, output) }
+}
+
+unsafe extern "system" fn proxy_add_ref(this: *mut c_void) -> u32 {
+    let proxy = unsafe { proxy_from(this) };
+    let owner = unsafe { &*proxy.owner };
+    owner.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "system" fn proxy_release(this: *mut c_void) -> u32 {
+    let proxy = unsafe { proxy_from(this) };
+    let owner = proxy.owner;
+    let previous = unsafe { (*owner).refs.fetch_sub(1, Ordering::AcqRel) };
+    if previous > 1 {
+        return previous - 1;
+    }
+    unsafe { finalize_wrapper(owner) }
+}
+
+unsafe extern "system" fn proxy_device_raytracing2_prebuild_info(
+    this: *mut c_void,
+    desc: *const c_void,
+    info: *mut c_void,
+) {
+    let proxy = unsafe { proxy_from(this) };
+    unsafe {
+        agility::rtas_operation_prebuild_info(
+            proxy.native,
+            desc.cast::<agility::RtAsOperationInputs>(),
+            info.cast::<agility::RtAsOperationPrebuildInfo>(),
+        )
+    };
+}
+
+unsafe extern "system" fn proxy_command_list_raytracing2_execute(
+    this: *mut c_void,
+    count: u32,
+    descs: *const c_void,
+    flags: u32,
+) {
+    let proxy = unsafe { proxy_from(this) };
+    let owner = unsafe { &*proxy.owner };
+    unsafe {
+        agility::execute_indirect_rtas_operations(
+            proxy.native,
+            count,
+            descs.cast::<agility::RtAsOperationDesc>(),
+            flags,
+        )
+    };
+    record_command(owner, |guard| {
+        let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
+            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            Ok(md::BufferAddress { resource, offset })
+        };
+        let operations = raytracing::rtas_operations_from_windows(
+            descs.cast::<agility::RtAsOperationDesc>(),
+            count,
+            &mut resolve,
+        )?;
+        Ok(md::Command::ExecuteIndirectRtasOperations { operations, flags })
+    });
+}
+
+unsafe extern "system" fn proxy_command_list_gpu_copy_descriptors_copy(
+    this: *mut c_void,
+    count: u32,
+    ranges: *const c_void,
+    heap_type: i32,
+) {
+    let proxy = unsafe { proxy_from(this) };
+    let owner = unsafe { &*proxy.owner };
+    unsafe {
+        agility::command_list_copy_descriptors(
+            proxy.native,
+            count,
+            ranges.cast::<agility::CopyDescriptorsRange>(),
+            heap_type,
+        )
+    };
+    record_command(owner, |guard| {
+        let source = if count == 0 {
+            &[][..]
+        } else {
+            if ranges.is_null() {
+                return Err(
+                    "Direct3D 12 GPU timeline CopyDescriptors received a null range array"
+                        .to_owned(),
+                );
+            }
+            unsafe {
+                std::slice::from_raw_parts(
+                    ranges.cast::<agility::CopyDescriptorsRange>(),
+                    count as usize,
+                )
+            }
+        };
+        let mut model = Vec::with_capacity(source.len());
+        for range in source {
+            let destination = guard.resolve_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: range.dest_range_start,
+            })?;
+            let source_reference = guard.resolve_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: range.src_range_start,
+            })?;
+            model.push(md::CopyDescriptorsRange {
+                num_descriptors: range.num_descriptors,
+                destination,
+                source: source_reference,
+            });
+        }
+        Ok(md::Command::CopyDescriptors {
+            heap_type: heap_type as u32,
+            ranges: model,
+        })
+    });
 }
 
 unsafe extern "system" fn wrapper_query_interface(
@@ -1577,6 +1806,31 @@ unsafe extern "system" fn wrapper_query_interface(
         if *iid == ID3D12WorkGraphProperties::IID {
             if let Some(raw) = unsafe { raw_query_interface_object(wrapper.inner, iid) } {
                 unsafe { *output = raw };
+                return HRESULT(0);
+            }
+            return HRESULT(-2147467262);
+        }
+    }
+    if wrapper.kind == Kind::Device && *iid == agility::IID_DEVICE_RAYTRACING2 {
+        if let Some(proxy) = unsafe { ensure_proxy(wrapper, ProxyKind::DeviceRaytracing2) } {
+            wrapper.refs.fetch_add(1, Ordering::AcqRel);
+            unsafe { *output = proxy };
+            return HRESULT(0);
+        }
+        return HRESULT(-2147467262);
+    }
+    if wrapper.kind == Kind::CommandList {
+        let proxy_kind = if *iid == agility::IID_COMMAND_LIST_RAYTRACING2 {
+            Some(ProxyKind::CommandListRaytracing2)
+        } else if *iid == agility::IID_COMMAND_LIST_GPU_COPY_DESCRIPTORS {
+            Some(ProxyKind::CommandListGpuCopyDescriptors)
+        } else {
+            None
+        };
+        if let Some(proxy_kind) = proxy_kind {
+            if let Some(proxy) = unsafe { ensure_proxy(wrapper, proxy_kind) } {
+                wrapper.refs.fetch_add(1, Ordering::AcqRel);
+                unsafe { *output = proxy };
                 return HRESULT(0);
             }
             return HRESULT(-2147467262);
@@ -6592,6 +6846,41 @@ unsafe extern "system" fn device_copy_descriptors_simple(
     }
 }
 
+fn apply_descriptor_copies(
+    descriptors: &mut BTreeMap<(u32, u32), md::Descriptor>,
+    commands: &[md::Command],
+) {
+    for command in commands {
+        let md::Command::CopyDescriptors { ranges, .. } = command else {
+            continue;
+        };
+        for range in ranges {
+            let mut values = Vec::with_capacity(range.num_descriptors as usize);
+            for offset in 0..range.num_descriptors {
+                values.push(
+                    descriptors
+                        .get(&(range.source.heap.raw(), range.source.index + offset))
+                        .cloned(),
+                );
+            }
+            for (offset, value) in values.into_iter().enumerate() {
+                let key = (
+                    range.destination.heap.raw(),
+                    range.destination.index + offset as u32,
+                );
+                match value {
+                    Some(value) => {
+                        descriptors.insert(key, value);
+                    }
+                    None => {
+                        descriptors.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn command_list_reset(
     this: *mut c_void,
     allocator: *mut c_void,
@@ -8942,10 +9231,11 @@ unsafe extern "system" fn command_list_write_buffer_immediate(
 
 struct PreparedBarriers {
     model: Vec<md::EnhancedBarrier>,
-    groups: Vec<D3D12_BARRIER_GROUP>,
+    groups: Vec<agility::BarrierGroup>,
     _globals: Vec<D3D12_GLOBAL_BARRIER>,
     _textures: Vec<D3D12_TEXTURE_BARRIER>,
     _buffers: Vec<D3D12_BUFFER_BARRIER>,
+    _descriptor_heaps: Vec<agility::DescriptorHeapBarrier>,
 }
 
 unsafe fn prepare_enhanced_barriers(
@@ -8959,6 +9249,7 @@ unsafe fn prepare_enhanced_barriers(
             _globals: Vec::new(),
             _textures: Vec::new(),
             _buffers: Vec::new(),
+            _descriptor_heaps: Vec::new(),
         };
     }
     if groups.is_null() {
@@ -8968,6 +9259,7 @@ unsafe fn prepare_enhanced_barriers(
     let mut globals = Vec::new();
     let mut textures = Vec::new();
     let mut buffers = Vec::new();
+    let mut descriptor_heaps = Vec::new();
     let mut model = Vec::new();
     for group in source {
         match group.Type {
@@ -9055,6 +9347,43 @@ unsafe fn prepare_enhanced_barriers(
                     buffers.push(patched);
                 }
             }
+            D3D12_BARRIER_TYPE(3) => {
+                let raw_group = unsafe {
+                    std::ptr::read_unaligned(
+                        std::ptr::from_ref(group).cast::<agility::BarrierGroup>(),
+                    )
+                };
+                let entries = if group.NumBarriers == 0 {
+                    &[][..]
+                } else {
+                    let pointer = raw_group.barriers.cast::<agility::DescriptorHeapBarrier>();
+                    if pointer.is_null() {
+                        abort_capture("Direct3D 12 descriptor heap barrier group has a null array");
+                    }
+                    unsafe { std::slice::from_raw_parts(pointer, group.NumBarriers as usize) }
+                };
+                let guard = state();
+                for barrier in entries {
+                    let descriptor = match guard.resolve_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: barrier.base_descriptor.ptr,
+                    }) {
+                        Ok(value) => value,
+                        Err(message) => {
+                            drop(guard);
+                            abort_capture(&message);
+                        }
+                    };
+                    descriptor_heaps.push(*barrier);
+                    model.push(md::EnhancedBarrier::DescriptorHeap {
+                        descriptor,
+                        num_descriptors: barrier.num_descriptors,
+                        sync_before: barrier.sync_before as u32,
+                        sync_after: barrier.sync_after as u32,
+                        access_before: barrier.access_before as u32,
+                        access_after: barrier.access_after as u32,
+                    });
+                }
+            }
             _ => {
                 abort_capture("Direct3D 12 Barrier received an unknown group type");
             }
@@ -9062,30 +9391,31 @@ unsafe fn prepare_enhanced_barriers(
     }
     let mut patched_groups = Vec::new();
     if !globals.is_empty() {
-        patched_groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pGlobalBarriers: globals.as_ptr(),
-            },
+        patched_groups.push(agility::BarrierGroup {
+            kind: 0,
+            num_barriers: globals.len() as u32,
+            barriers: globals.as_ptr().cast(),
         });
     }
     if !textures.is_empty() {
-        patched_groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pTextureBarriers: textures.as_ptr(),
-            },
+        patched_groups.push(agility::BarrierGroup {
+            kind: 1,
+            num_barriers: textures.len() as u32,
+            barriers: textures.as_ptr().cast(),
         });
     }
     if !buffers.is_empty() {
-        patched_groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: buffers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pBufferBarriers: buffers.as_ptr(),
-            },
+        patched_groups.push(agility::BarrierGroup {
+            kind: 2,
+            num_barriers: buffers.len() as u32,
+            barriers: buffers.as_ptr().cast(),
+        });
+    }
+    if !descriptor_heaps.is_empty() {
+        patched_groups.push(agility::BarrierGroup {
+            kind: 3,
+            num_barriers: descriptor_heaps.len() as u32,
+            barriers: descriptor_heaps.as_ptr().cast(),
         });
     }
     PreparedBarriers {
@@ -9094,6 +9424,7 @@ unsafe fn prepare_enhanced_barriers(
         _globals: globals,
         _textures: textures,
         _buffers: buffers,
+        _descriptor_heaps: descriptor_heaps,
     }
 }
 
@@ -9111,7 +9442,7 @@ unsafe fn record_enhanced_barriers(
         (vtable.Barrier)(
             wrapper.inner,
             prepared.groups.len() as u32,
-            prepared.groups.as_ptr(),
+            prepared.groups.as_ptr().cast(),
         )
     };
     let PreparedBarriers {
@@ -9120,6 +9451,7 @@ unsafe fn record_enhanced_barriers(
         _globals,
         _textures,
         _buffers,
+        _descriptor_heaps,
     } = prepared;
     drop(groups);
     record_command(wrapper, |_| {
@@ -9392,11 +9724,19 @@ unsafe extern "system" fn command_list_dispatch_graph(
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12GraphicsCommandList10_Vtbl) };
     unsafe { (vtable.DispatchGraph)(wrapper.inner, desc) };
     record_command(wrapper, |guard| {
+        let state_ref: &State = guard;
         let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
-            let (resource, offset) = guard.resolve_gpu_address(address)?;
+            let (resource, offset) = state_ref.resolve_gpu_address(address)?;
             Ok(md::BufferAddress { resource, offset })
         };
-        let input = raytracing::dispatch_graph_from_windows(unsafe { &*desc }, &mut resolve)?;
+        let mut resolve_descriptor = |pointer: u64| -> Result<md::DescriptorRef, String> {
+            state_ref.resolve_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pointer })
+        };
+        let input = raytracing::dispatch_graph_from_windows(
+            unsafe { &*desc },
+            &mut resolve,
+            &mut resolve_descriptor,
+        )?;
         Ok(md::Command::DispatchGraph { input })
     });
 }
@@ -9465,6 +9805,7 @@ unsafe extern "system" fn command_list_wait_barrier(
         _globals,
         _textures,
         _buffers,
+        _descriptor_heaps,
     } = prepared;
     drop(groups);
     record_command(wrapper, |_| {
@@ -9506,6 +9847,7 @@ unsafe extern "system" fn command_list_signal_barrier(
         _globals,
         _textures,
         _buffers,
+        _descriptor_heaps,
     } = prepared;
     drop(groups);
     record_command(wrapper, |_| {
@@ -10167,6 +10509,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         unsafe { execute_queue(wrapper.inner, &real_lists) };
         return;
     }
+    apply_descriptor_copies(&mut guard.descriptors, &commands);
     flush_mapped_buffers(&mut guard);
     if guard.mode == FrameMode::Legacy {
         guard.frames += 1;

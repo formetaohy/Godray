@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+﻿use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lampas_core::ObjectId;
@@ -198,7 +198,8 @@ fn command_accesses(
                     | md::EnhancedBarrier::Buffer { resource, .. } => {
                         out.push((*resource, Access::State));
                     }
-                    md::EnhancedBarrier::Global { .. } => {}
+                    md::EnhancedBarrier::Global { .. }
+                    | md::EnhancedBarrier::DescriptorHeap { .. } => {}
                 }
             }
         }
@@ -295,6 +296,25 @@ fn command_accesses(
                 out.push((address.resource, Access::Read));
             }
             md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
+            md::DispatchGraphInput::MlirProgram(bindings) => {
+                for binding in bindings {
+                    match &binding.value {
+                        md::MlirProgramBindingValue::GpuVirtualAddress(range) => {
+                            out.push((range.address.resource, Access::ReadWrite));
+                        }
+                        md::MlirProgramBindingValue::GpuDescriptor(reference) => {
+                            descriptor_resource_access(
+                                capture,
+                                frame,
+                                *reference,
+                                Access::ReadWrite,
+                                &mut out,
+                            );
+                        }
+                        md::MlirProgramBindingValue::Cpu(_) => {}
+                    }
+                }
+            }
         },
         md::Command::BeginRenderPass {
             render_targets,
@@ -410,7 +430,8 @@ fn command_accesses(
                     | md::EnhancedBarrier::Buffer { resource, .. } => {
                         out.push((*resource, Access::State));
                     }
-                    md::EnhancedBarrier::Global { .. } => {}
+                    md::EnhancedBarrier::Global { .. }
+                    | md::EnhancedBarrier::DescriptorHeap { .. } => {}
                 }
             }
         }
@@ -418,6 +439,19 @@ fn command_accesses(
             for conversion in conversions {
                 out.push((conversion.source.resource, Access::Read));
                 out.push((conversion.destination.resource, Access::Write));
+            }
+        }
+        md::Command::CopyDescriptors { .. } => {}
+        md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
+            for operation in operations {
+                for (address, access) in operation.addresses() {
+                    let access = match access {
+                        md::RtAsAccess::Read => Access::Read,
+                        md::RtAsAccess::Write => Access::Write,
+                        md::RtAsAccess::ReadWrite => Access::ReadWrite,
+                    };
+                    out.push((address.resource, access));
+                }
             }
         }
         md::Command::ClearBoundDepthStencilView { .. }
@@ -468,6 +502,8 @@ fn writer_kind(command: &md::Command) -> &'static str {
         md::Command::SetProgram { .. } | md::Command::SetStateObject { .. } => "state",
         md::Command::FenceWaitBarrier { .. } | md::Command::FenceSignalBarrier { .. } => "barrier",
         md::Command::LinearAlgebraMatrixConversion { .. } => "convert",
+        md::Command::CopyDescriptors { .. } => "copy-descriptors",
+        md::Command::ExecuteIndirectRtasOperations { .. } => "rtas",
         _ => "event",
     }
 }

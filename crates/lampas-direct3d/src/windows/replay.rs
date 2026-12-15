@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -2747,10 +2748,11 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
 }
 
 struct ReplayBarrierGroups {
-    groups: Vec<D3D12_BARRIER_GROUP>,
+    groups: Vec<agility::BarrierGroup>,
     _globals: Vec<D3D12_GLOBAL_BARRIER>,
     _textures: Vec<D3D12_TEXTURE_BARRIER>,
     _buffers: Vec<D3D12_BUFFER_BARRIER>,
+    _descriptor_heaps: Vec<agility::DescriptorHeapBarrier>,
 }
 
 fn build_barrier_groups(
@@ -2760,6 +2762,7 @@ fn build_barrier_groups(
     let mut globals = Vec::new();
     let mut textures = Vec::new();
     let mut buffers = Vec::new();
+    let mut descriptor_heaps = Vec::new();
     for barrier in barriers {
         match barrier {
             md::EnhancedBarrier::Global {
@@ -2826,34 +2829,53 @@ fn build_barrier_groups(
                     Size: *size,
                 });
             }
+            md::EnhancedBarrier::DescriptorHeap {
+                descriptor,
+                num_descriptors,
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            } => {
+                let handle = state.gpu_handle(*descriptor)?;
+                descriptor_heaps.push(agility::DescriptorHeapBarrier {
+                    sync_before: *sync_before as i32,
+                    sync_after: *sync_after as i32,
+                    access_before: *access_before as i32,
+                    access_after: *access_after as i32,
+                    base_descriptor: agility::GpuDescriptorHandle { ptr: handle.ptr },
+                    num_descriptors: *num_descriptors,
+                });
+            }
         }
     }
     let mut groups = Vec::new();
     if !globals.is_empty() {
-        groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pGlobalBarriers: globals.as_ptr(),
-            },
+        groups.push(agility::BarrierGroup {
+            kind: 0,
+            num_barriers: globals.len() as u32,
+            barriers: globals.as_ptr().cast(),
         });
     }
     if !textures.is_empty() {
-        groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pTextureBarriers: textures.as_ptr(),
-            },
+        groups.push(agility::BarrierGroup {
+            kind: 1,
+            num_barriers: textures.len() as u32,
+            barriers: textures.as_ptr().cast(),
         });
     }
     if !buffers.is_empty() {
-        groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: buffers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pBufferBarriers: buffers.as_ptr(),
-            },
+        groups.push(agility::BarrierGroup {
+            kind: 2,
+            num_barriers: buffers.len() as u32,
+            barriers: buffers.as_ptr().cast(),
+        });
+    }
+    if !descriptor_heaps.is_empty() {
+        groups.push(agility::BarrierGroup {
+            kind: 3,
+            num_barriers: descriptor_heaps.len() as u32,
+            barriers: descriptor_heaps.as_ptr().cast(),
         });
     }
     Ok(ReplayBarrierGroups {
@@ -2861,6 +2883,7 @@ fn build_barrier_groups(
         _globals: globals,
         _textures: textures,
         _buffers: buffers,
+        _descriptor_heaps: descriptor_heaps,
     })
 }
 
@@ -2905,7 +2928,13 @@ fn apply_enhanced_barriers(
             "replay device does not expose ID3D12GraphicsCommandList7 for enhanced barriers: {error}"
         ))
     })?;
-    unsafe { list7.Barrier(&prepared.groups) };
+    unsafe {
+        agility::barrier(
+            Interface::as_raw(&list7),
+            prepared.groups.as_ptr(),
+            prepared.groups.len() as u32,
+        )
+    };
     drop(prepared);
     record_barrier_states(state, barriers)
 }
@@ -4249,12 +4278,40 @@ fn record_command(
                     };
                     2
                 }
+                md::SetProgram::MlirProgram {
+                    program_identifier,
+                    flags,
+                } => {
+                    let native = agility::SetProgramDesc {
+                        kind: 6,
+                        data: agility::SetProgramDescData {
+                            mlir_program: agility::SetMlirProgramDesc {
+                                program_identifier: state
+                                    .relocation
+                                    .program_identifier(program_identifier)?,
+                                flags: *flags as i32,
+                            },
+                        },
+                    };
+                    unsafe { agility::set_program_raw(Interface::as_raw(&list10), &native) };
+                    3
+                }
             };
-            unsafe { list10.SetProgram(&native) };
+            if !matches!(program, md::SetProgram::MlirProgram { .. }) {
+                unsafe { list10.SetProgram(&native) };
+            }
             state.bound_program = Some(program_kind);
         }
         md::Command::DispatchGraph { input } => {
-            if state.bound_program != Some(2) {
+            let is_mlir = matches!(input, md::DispatchGraphInput::MlirProgram(_));
+            if is_mlir {
+                if state.bound_program != Some(3) {
+                    return Err(Error::Windows(
+                        "Direct3D 12 DispatchGraph with an MLIR program requires SetProgram with an MLIR program"
+                            .to_owned(),
+                    ));
+                }
+            } else if state.bound_program != Some(2) {
                 return Err(Error::Windows(
                     "Direct3D 12 DispatchGraph requires SetProgram with a work graph program"
                         .to_owned(),
@@ -4263,68 +4320,187 @@ fn record_command(
             let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
             })?;
-            let mut native = D3D12_DISPATCH_GRAPH_DESC::default();
-            let mut converted = Vec::new();
-            match input {
-                md::DispatchGraphInput::NodeCpu(node) => {
-                    validate_node_cpu(node)?;
-                    native.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
-                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
-                        NodeCPUInput: D3D12_NODE_CPU_INPUT {
-                            EntrypointIndex: node.entrypoint_index,
-                            NumRecords: node.num_records,
-                            pRecords: if node.records.is_empty() {
-                                std::ptr::null()
-                            } else {
-                                node.records.as_ptr().cast()
+            if let md::DispatchGraphInput::MlirProgram(bindings) = input {
+                let mut converted = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    let (kind, data) = match &binding.value {
+                        md::MlirProgramBindingValue::GpuVirtualAddress(range) => (
+                            0,
+                            agility::MlirProgramBindingData {
+                                gpu_virtual_address_binding: D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+                                    StartAddress: state.buffer_address(range.address)?,
+                                    SizeInBytes: range.size,
+                                },
                             },
-                            RecordStrideInBytes: node.record_stride,
-                        },
-                    };
-                }
-                md::DispatchGraphInput::NodeGpu(address) => {
-                    native.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
-                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
-                        NodeGPUInput: state.buffer_address(*address)?,
-                    };
-                }
-                md::DispatchGraphInput::MultiNodeCpu(nodes) => {
-                    converted.reserve(nodes.len());
-                    for node in nodes {
-                        validate_node_cpu(node)?;
-                        converted.push(D3D12_NODE_CPU_INPUT {
-                            EntrypointIndex: node.entrypoint_index,
-                            NumRecords: node.num_records,
-                            pRecords: if node.records.is_empty() {
-                                std::ptr::null()
-                            } else {
-                                node.records.as_ptr().cast()
+                        ),
+                        md::MlirProgramBindingValue::GpuDescriptor(reference) => {
+                            let handle = state.gpu_handle(*reference)?;
+                            (
+                                1,
+                                agility::MlirProgramBindingData {
+                                    gpu_descriptor_binding: agility::GpuDescriptorHandle {
+                                        ptr: handle.ptr,
+                                    },
+                                },
+                            )
+                        }
+                        md::MlirProgramBindingValue::Cpu(data) => (
+                            2,
+                            agility::MlirProgramBindingData {
+                                cpu_binding: agility::MlirProgramCpuBinding {
+                                    data: if data.is_empty() {
+                                        std::ptr::null()
+                                    } else {
+                                        data.as_ptr().cast()
+                                    },
+                                    data_size_in_bytes: data.len() as u64,
+                                },
                             },
-                            RecordStrideInBytes: node.record_stride,
-                        });
-                    }
-                    native.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_CPU_INPUT;
-                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
-                        MultiNodeCPUInput: D3D12_MULTI_NODE_CPU_INPUT {
-                            NumNodeInputs: converted.len() as u32,
-                            pNodeInputs: if converted.is_empty() {
+                        ),
+                    };
+                    converted.push(agility::MlirProgramBinding {
+                        bind_point_index: binding.bind_point_index,
+                        flags: binding.flags as i32,
+                        kind,
+                        data,
+                    });
+                }
+                let native = agility::DispatchGraphDesc {
+                    mode: 4,
+                    data: agility::DispatchGraphDescData {
+                        mlir_program_bindings: agility::MlirProgramBindings {
+                            num_bindings: converted.len() as u32,
+                            bindings: if converted.is_empty() {
                                 std::ptr::null()
                             } else {
                                 converted.as_ptr()
                             },
-                            NodeInputStrideInBytes: std::mem::size_of::<D3D12_NODE_CPU_INPUT>()
-                                as u64,
                         },
-                    };
+                    },
+                };
+                unsafe { agility::dispatch_graph_raw(Interface::as_raw(&list10), &native) };
+            } else {
+                let mut native = D3D12_DISPATCH_GRAPH_DESC::default();
+                let mut converted = Vec::new();
+                match input {
+                    md::DispatchGraphInput::NodeCpu(node) => {
+                        validate_node_cpu(node)?;
+                        native.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+                        native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                            NodeCPUInput: D3D12_NODE_CPU_INPUT {
+                                EntrypointIndex: node.entrypoint_index,
+                                NumRecords: node.num_records,
+                                pRecords: if node.records.is_empty() {
+                                    std::ptr::null()
+                                } else {
+                                    node.records.as_ptr().cast()
+                                },
+                                RecordStrideInBytes: node.record_stride,
+                            },
+                        };
+                    }
+                    md::DispatchGraphInput::NodeGpu(address) => {
+                        native.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
+                        native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                            NodeGPUInput: state.buffer_address(*address)?,
+                        };
+                    }
+                    md::DispatchGraphInput::MultiNodeCpu(nodes) => {
+                        converted.reserve(nodes.len());
+                        for node in nodes {
+                            validate_node_cpu(node)?;
+                            converted.push(D3D12_NODE_CPU_INPUT {
+                                EntrypointIndex: node.entrypoint_index,
+                                NumRecords: node.num_records,
+                                pRecords: if node.records.is_empty() {
+                                    std::ptr::null()
+                                } else {
+                                    node.records.as_ptr().cast()
+                                },
+                                RecordStrideInBytes: node.record_stride,
+                            });
+                        }
+                        native.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_CPU_INPUT;
+                        native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                            MultiNodeCPUInput: D3D12_MULTI_NODE_CPU_INPUT {
+                                NumNodeInputs: converted.len() as u32,
+                                pNodeInputs: if converted.is_empty() {
+                                    std::ptr::null()
+                                } else {
+                                    converted.as_ptr()
+                                },
+                                NodeInputStrideInBytes: std::mem::size_of::<D3D12_NODE_CPU_INPUT>()
+                                    as u64,
+                            },
+                        };
+                    }
+                    md::DispatchGraphInput::MultiNodeGpu(address) => {
+                        native.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+                        native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
+                            MultiNodeGPUInput: state.buffer_address(*address)?,
+                        };
+                    }
+                    md::DispatchGraphInput::MlirProgram(_) => unreachable!("MLIR handled above"),
                 }
-                md::DispatchGraphInput::MultiNodeGpu(address) => {
-                    native.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
-                    native.Anonymous = D3D12_DISPATCH_GRAPH_DESC_0 {
-                        MultiNodeGPUInput: state.buffer_address(*address)?,
-                    };
-                }
+                unsafe { list10.DispatchGraph(&native) };
             }
-            unsafe { list10.DispatchGraph(&native) };
+        }
+        md::Command::CopyDescriptors { heap_type, ranges } => {
+            let list_raw = Interface::as_raw(list);
+            let Some(native) = (unsafe {
+                agility::query_interface(list_raw, &agility::IID_COMMAND_LIST_GPU_COPY_DESCRIPTORS)
+            }) else {
+                return Err(Error::Windows(
+                    "replay device does not expose ID3D12CommandListGpuCopyDescriptors for GPU timeline CopyDescriptors"
+                        .to_owned(),
+                ));
+            };
+            let mut converted = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                converted.push(agility::CopyDescriptorsRange {
+                    num_descriptors: range.num_descriptors,
+                    dest_range_start: state.gpu_handle(range.destination)?.ptr,
+                    src_range_start: state.gpu_handle(range.source)?.ptr,
+                });
+            }
+            unsafe {
+                agility::command_list_copy_descriptors(
+                    native,
+                    converted.len() as u32,
+                    if converted.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        converted.as_ptr()
+                    },
+                    *heap_type as i32,
+                );
+                agility::release(native);
+            }
+        }
+        md::Command::ExecuteIndirectRtasOperations { operations, flags } => {
+            let list_raw = Interface::as_raw(list);
+            let Some(native) = (unsafe {
+                agility::query_interface(list_raw, &agility::IID_COMMAND_LIST_RAYTRACING2)
+            }) else {
+                return Err(Error::Windows(
+                    "replay device does not expose ID3D12CommandListRaytracing2 for ExecuteIndirectRTASOperations"
+                        .to_owned(),
+                ));
+            };
+            let converted = replay_rtas_operations(state, operations)?;
+            unsafe {
+                agility::execute_indirect_rtas_operations(
+                    native,
+                    converted.descriptions.len() as u32,
+                    if converted.descriptions.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        converted.descriptions.as_ptr()
+                    },
+                    *flags,
+                );
+                agility::release(native);
+            }
         }
         md::Command::BeginRenderPass {
             render_targets,
@@ -5116,6 +5292,259 @@ fn replay_range_stride(
         }),
         None => Ok(D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default()),
     }
+}
+
+fn alloc_boxed<T: 'static>(storage: &mut Vec<Box<dyn Any>>, value: T) -> *const T {
+    let boxed = Box::new(value);
+    let pointer = std::ptr::from_ref(boxed.as_ref());
+    storage.push(boxed);
+    pointer
+}
+
+fn raw_cluster_limits(limits: &md::RtAsClusterLimits) -> agility::RtAsClusterLimits {
+    agility::RtAsClusterLimits {
+        max_arg_count: limits.max_arg_count,
+        max_geometry_index_value: limits.max_geometry_index_value,
+        max_unique_geometry_index_and_flags_count_per_cluster: limits
+            .max_unique_geometry_index_and_flags_count_per_cluster,
+        max_triangle_count_per_cluster: limits.max_triangle_count_per_cluster,
+        max_unique_vertex_index_count_per_cluster: limits.max_unique_vertex_index_count_per_cluster,
+        max_total_triangle_count: limits.max_total_triangle_count,
+        max_sum_of_unique_vertex_index_counts: limits.max_sum_of_unique_vertex_index_counts,
+        max_opacity_micromap_indices_per_cluster: limits.max_opacity_micromap_indices_per_cluster,
+    }
+}
+
+struct ReplayRtAsOperations {
+    descriptions: Vec<agility::RtAsOperationDesc>,
+    _storage: Vec<Box<dyn Any>>,
+}
+
+fn replay_rtas_operations(
+    state: &ReplayState,
+    operations: &[md::RtAsOperationDesc],
+) -> Result<ReplayRtAsOperations, Error> {
+    let mut storage: Vec<Box<dyn Any>> = Vec::new();
+    let mut converted = Vec::with_capacity(operations.len());
+    let optional_address = |address: Option<md::BufferAddress>| -> Result<u64, Error> {
+        match address {
+            Some(address) => state.buffer_address(address),
+            None => Ok(0),
+        }
+    };
+    let optional_stride =
+        |value: Option<md::BufferStride>| -> Result<agility::GpuVirtualAddressAndStride, Error> {
+            match value {
+                Some(value) => Ok(agility::GpuVirtualAddressAndStride {
+                    start_address: state.buffer_address(value.address)?,
+                    stride_in_bytes: value.stride,
+                }),
+                None => Ok(agility::GpuVirtualAddressAndStride::default()),
+            }
+        };
+    for operation in operations {
+        let inputs = match &operation.inputs {
+            md::RtAsOperationInputs::MoveClusterObjects {
+                flags,
+                max_arg_count,
+                mode,
+                move_type,
+                max_bytes_moved,
+            } => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsClusterMovesDesc {
+                        flags: *flags as i32,
+                        max_arg_count: *max_arg_count,
+                        mode: *mode as i32,
+                        move_type: *move_type as i32,
+                        max_bytes_moved: *max_bytes_moved,
+                    },
+                );
+                agility::RtAsOperationInputs {
+                    kind: 0,
+                    data: agility::RtAsOperationInputsData {
+                        cluster_moves_desc: pointer,
+                    },
+                }
+            }
+            md::RtAsOperationInputs::BuildBlasFromClas {
+                flags,
+                max_arg_count,
+                mode,
+                max_total_clas_count,
+                max_clas_count_per_arg,
+            } => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsClasInputsDesc {
+                        flags: *flags as i32,
+                        max_arg_count: *max_arg_count,
+                        mode: *mode as i32,
+                        max_total_clas_count: *max_total_clas_count,
+                        max_clas_count_per_arg: *max_clas_count_per_arg,
+                    },
+                );
+                agility::RtAsOperationInputs {
+                    kind: 1,
+                    data: agility::RtAsOperationInputsData { clas_desc: pointer },
+                }
+            }
+            md::RtAsOperationInputs::BuildClasFromTriangles {
+                cluster_limits,
+                flags,
+                mode,
+                vertex_format,
+                index_format,
+                geometry_index_and_flags_index_format,
+                opacity_micromap_index_format,
+                position_parameter,
+            } => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsClusterTrianglesInputsDesc {
+                        cluster_limits: raw_cluster_limits(cluster_limits),
+                        flags: *flags as i32,
+                        mode: *mode as i32,
+                        vertex_format: *vertex_format as i32,
+                        index_format: *index_format as i32,
+                        geometry_index_and_flags_index_format:
+                            *geometry_index_and_flags_index_format as i32,
+                        opacity_micromap_index_format: *opacity_micromap_index_format as i32,
+                        position_parameter: *position_parameter,
+                    },
+                );
+                agility::RtAsOperationInputs {
+                    kind: 2,
+                    data: agility::RtAsOperationInputsData {
+                        cluster_triangles_desc: pointer,
+                    },
+                }
+            }
+            md::RtAsOperationInputs::BuildClusterTemplatesFromTriangles {
+                cluster_limits,
+                flags,
+                mode,
+                vertex_hint_format,
+                vertex_instantiation_format,
+                index_format,
+                geometry_index_and_flags_index_format,
+                opacity_micromap_index_format,
+            } => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsClusterTemplateTrianglesInputsDesc {
+                        cluster_limits: raw_cluster_limits(cluster_limits),
+                        flags: *flags as i32,
+                        mode: *mode as i32,
+                        vertex_hint_format: *vertex_hint_format as i32,
+                        vertex_instantiation_format: *vertex_instantiation_format as i32,
+                        index_format: *index_format as i32,
+                        geometry_index_and_flags_index_format:
+                            *geometry_index_and_flags_index_format as i32,
+                        opacity_micromap_index_format: *opacity_micromap_index_format as i32,
+                    },
+                );
+                agility::RtAsOperationInputs {
+                    kind: 3,
+                    data: agility::RtAsOperationInputsData {
+                        cluster_template_triangles_desc: pointer,
+                    },
+                }
+            }
+            md::RtAsOperationInputs::InstantiateClusterTemplates {
+                cluster_limits,
+                flags,
+                mode,
+                vertex_source_format,
+            } => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsInstantiateClusterTemplateInputsDesc {
+                        cluster_limits: raw_cluster_limits(cluster_limits),
+                        flags: *flags as i32,
+                        mode: *mode as i32,
+                        vertex_source_format: *vertex_source_format as i32,
+                    },
+                );
+                agility::RtAsOperationInputs {
+                    kind: 4,
+                    data: agility::RtAsOperationInputsData {
+                        instantiate_cluster_template_desc: pointer,
+                    },
+                }
+            }
+            md::RtAsOperationInputs::PartitionedTlas {
+                flags,
+                instance_count,
+                max_instance_per_partition_count,
+                partition_count,
+                max_instance_in_global_partition_count,
+            } => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsPartitionedTlasInputsDesc {
+                        flags: *flags as i32,
+                        instance_count: *instance_count,
+                        max_instance_per_partition_count: *max_instance_per_partition_count,
+                        partition_count: *partition_count,
+                        max_instance_in_global_partition_count:
+                            *max_instance_in_global_partition_count,
+                    },
+                );
+                agility::RtAsOperationInputs {
+                    kind: 8,
+                    data: agility::RtAsOperationInputsData {
+                        partitioned_tlas_inputs_desc: pointer,
+                    },
+                }
+            }
+        };
+        let data = match &operation.data {
+            md::RtAsOperationData::Batched(data) => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsBatchedOperationData {
+                        address_resolution_flags: data.address_resolution_flags as i32,
+                        batch_result_data: optional_address(data.batch_result_data)?,
+                        batch_scratch_data: optional_address(data.batch_scratch_data)?,
+                        result_address_array: optional_stride(data.result_address_array)?,
+                        result_size_array: optional_stride(data.result_size_array)?,
+                        indirect_argument_array: optional_stride(data.indirect_argument_array)?,
+                        indirect_argument_array_size: optional_address(
+                            data.indirect_argument_array_size,
+                        )?,
+                        tools_info: optional_address(data.tools_info)?,
+                    },
+                );
+                agility::RtAsOperationDataUnion {
+                    batched_operation_data: pointer,
+                }
+            }
+            md::RtAsOperationData::PartitionedTlas(data) => {
+                let pointer = alloc_boxed(
+                    &mut storage,
+                    agility::RtAsPartitionedTlasOperationData {
+                        source_acceleration_structure_data: optional_address(data.source)?,
+                        dest_acceleration_structure_data: optional_address(data.destination)?,
+                        scratch_acceleration_structure_data: optional_address(data.scratch)?,
+                        indirect_partitioned_tlas_op_count: optional_address(
+                            data.indirect_operation_count,
+                        )?,
+                        indirect_partitioned_tlas_ops: optional_address(data.indirect_operations)?,
+                    },
+                );
+                agility::RtAsOperationDataUnion {
+                    partitioned_tlas_operation_data: pointer,
+                }
+            }
+        };
+        converted.push(agility::RtAsOperationDesc { inputs, data });
+    }
+    Ok(ReplayRtAsOperations {
+        descriptions: converted,
+        _storage: storage,
+    })
 }
 
 fn replay_geometry(

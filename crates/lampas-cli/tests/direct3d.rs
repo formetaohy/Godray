@@ -1769,3 +1769,180 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
     assert_success(&validated, "stateObjects 1");
     assert_success(&validated, "bufferAddresses 1");
 }
+
+#[test]
+fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas() {
+    let dir = TempDir::new("preview-commands");
+    let capture = dir.path().join("preview.lcap");
+    let address = md::BufferAddress {
+        resource: ObjectId::from_raw(1),
+        offset: 16,
+    };
+    let limits = md::RtAsClusterLimits {
+        max_arg_count: 1,
+        max_geometry_index_value: 1,
+        max_unique_geometry_index_and_flags_count_per_cluster: 1,
+        max_triangle_count_per_cluster: 256,
+        max_unique_vertex_index_count_per_cluster: 256,
+        max_total_triangle_count: 256,
+        max_sum_of_unique_vertex_index_counts: 256,
+        max_opacity_micromap_indices_per_cluster: 0,
+    };
+    let records = vec![
+        md::Record::Resource {
+            id: ObjectId::from_raw(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "indirect".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 256 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::DescriptorHeap {
+            id: ObjectId::from_raw(9),
+            heap: md::DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 8,
+                flags: 1,
+                node_mask: 0,
+            },
+        },
+        md::Record::Descriptor {
+            frame: 1,
+            heap: ObjectId::from_raw(9),
+            index: 0,
+            descriptor: md::Descriptor::ShaderResourceView {
+                resource: Some(ObjectId::from_raw(1)),
+                desc: None,
+            },
+        },
+        md::Record::Queue {
+            id: ObjectId::from_raw(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(20),
+                commands: vec![
+                    md::Command::SetProgram {
+                        program: md::SetProgram::MlirProgram {
+                            program_identifier: md::ProgramIdentifier {
+                                opaque_data: [0; 4],
+                            },
+                            flags: 0,
+                        },
+                    },
+                    md::Command::DispatchGraph {
+                        input: md::DispatchGraphInput::MlirProgram(vec![
+                            md::MlirProgramBinding {
+                                bind_point_index: 0,
+                                flags: 0,
+                                value: md::MlirProgramBindingValue::GpuVirtualAddress(
+                                    md::BufferRange { address, size: 64 },
+                                ),
+                            },
+                            md::MlirProgramBinding {
+                                bind_point_index: 1,
+                                flags: 0,
+                                value: md::MlirProgramBindingValue::GpuDescriptor(
+                                    md::DescriptorRef {
+                                        heap: ObjectId::from_raw(9),
+                                        index: 0,
+                                    },
+                                ),
+                            },
+                        ]),
+                    },
+                    md::Command::CopyDescriptors {
+                        heap_type: 0,
+                        ranges: vec![md::CopyDescriptorsRange {
+                            num_descriptors: 2,
+                            destination: md::DescriptorRef {
+                                heap: ObjectId::from_raw(9),
+                                index: 2,
+                            },
+                            source: md::DescriptorRef {
+                                heap: ObjectId::from_raw(9),
+                                index: 0,
+                            },
+                        }],
+                    },
+                    md::Command::EnhancedBarriers {
+                        barriers: vec![md::EnhancedBarrier::DescriptorHeap {
+                            descriptor: md::DescriptorRef {
+                                heap: ObjectId::from_raw(9),
+                                index: 0,
+                            },
+                            num_descriptors: 4,
+                            sync_before: 0x4,
+                            sync_after: 0x8,
+                            access_before: 0x10,
+                            access_after: 0x80,
+                        }],
+                    },
+                    md::Command::ExecuteIndirectRtasOperations {
+                        flags: 0,
+                        operations: vec![md::RtAsOperationDesc {
+                            inputs: md::RtAsOperationInputs::BuildClasFromTriangles {
+                                cluster_limits: limits,
+                                flags: 0x404,
+                                mode: 1,
+                                vertex_format: 14,
+                                index_format: 2,
+                                geometry_index_and_flags_index_format: 2,
+                                opacity_micromap_index_format: 2,
+                                position_parameter: 8,
+                            },
+                            data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                                address_resolution_flags: 0,
+                                batch_result_data: Some(address),
+                                batch_scratch_data: None,
+                                result_address_array: None,
+                                result_size_array: None,
+                                indirect_argument_array: None,
+                                indirect_argument_array_size: None,
+                                tools_info: None,
+                            }),
+                        }],
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_success(&events, "event 1 set-program mlir flags 0x0");
+    assert_success(&events, "event 2 dispatch-graph mlir bindings 2");
+    assert_success(
+        &events,
+        "event 3 copy-descriptors type 0 ranges 1 descriptors 2",
+    );
+    assert_success(&events, "event 4 barriers 1 descriptor-heap 9:0 count 4");
+    assert_success(
+        &events,
+        "event 5 execute-indirect-rtas count 1 flags 0x0 first 0x2",
+    );
+    let usage = run_command(format!("usage {quoted_capture} 1"));
+    assert_success(&usage, "dispatch-graph mlir bindings 2");
+    assert_success(&usage, "execute-indirect-rtas count 1");
+    let validated = run_command(format!("validate {quoted_capture}"));
+    assert_success(&validated, "valid");
+}

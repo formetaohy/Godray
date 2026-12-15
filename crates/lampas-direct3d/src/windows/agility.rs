@@ -3,13 +3,13 @@ use std::mem::{align_of, size_of};
 
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT, D3D12_BOX, D3D12_CLEAR_VALUE,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
-    D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    ID3D12Device14_Vtbl, ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl,
-    ID3D12Resource2_Vtbl, ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
+    D3D12_BARRIER_LAYOUT, D3D12_BOX, D3D12_CLEAR_VALUE, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12Device14_Vtbl,
+    ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl, ID3D12Resource2_Vtbl,
+    ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT};
@@ -668,7 +668,7 @@ pub unsafe fn set_default_precompiled_shader_cache_session(
 
 pub unsafe fn wait_barrier(
     list: *mut c_void,
-    groups: *const D3D12_BARRIER_GROUP,
+    groups: *const BarrierGroup,
     group_count: u32,
     fences: *const *mut c_void,
     fence_count: u32,
@@ -677,7 +677,7 @@ pub unsafe fn wait_barrier(
     let function: unsafe extern "system" fn(
         *mut c_void,
         u32,
-        *const D3D12_BARRIER_GROUP,
+        *const BarrierGroup,
         u32,
         *const *mut c_void,
         *const u64,
@@ -692,7 +692,7 @@ pub unsafe fn wait_barrier(
 
 pub unsafe fn signal_barrier(
     list: *mut c_void,
-    groups: *const D3D12_BARRIER_GROUP,
+    groups: *const BarrierGroup,
     group_count: u32,
     fence: *mut c_void,
     value: u64,
@@ -700,7 +700,7 @@ pub unsafe fn signal_barrier(
     let function: unsafe extern "system" fn(
         *mut c_void,
         u32,
-        *const D3D12_BARRIER_GROUP,
+        *const BarrierGroup,
         *mut c_void,
         u64,
     ) = unsafe {
@@ -710,6 +710,16 @@ pub unsafe fn signal_barrier(
         ))
     };
     unsafe { function(list, group_count, groups, fence, value) };
+}
+
+pub unsafe fn barrier(list: *mut c_void, groups: *const BarrierGroup, group_count: u32) {
+    const SLOT: usize = std::mem::offset_of!(
+        windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7_Vtbl,
+        Barrier
+    ) / 8;
+    let function: unsafe extern "system" fn(*mut c_void, u32, *const BarrierGroup) =
+        unsafe { std::mem::transmute(slot_function(list, SLOT)) };
+    unsafe { function(list, group_count, groups) };
 }
 
 pub unsafe fn copy_buffer_regions(
@@ -1492,3 +1502,419 @@ pub fn clear_data_from_model(value: [u8; 16]) -> ClearData {
 pub fn clear_data_from_windows(value: ClearData) -> [u8; 16] {
     unsafe { read_clear_data(value) }
 }
+
+pub const IID_DEVICE_RAYTRACING2: GUID = GUID::from_u128(0x26f298b3_2e8b_4326_888d_6e06ec5c1982);
+pub const IID_COMMAND_LIST_RAYTRACING2: GUID =
+    GUID::from_u128(0x7a2f39e7_4db3_4488_b04f_0fb3117a0062);
+pub const IID_COMMAND_LIST_GPU_COPY_DESCRIPTORS: GUID =
+    GUID::from_u128(0xfee4d6cf_3f7f_4090_8a71_abd58236df08);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtAsOperationPrebuildInfo {
+    pub result_data_max_size_in_bytes: u64,
+    pub scratch_data_size_in_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtAsClusterLimits {
+    pub max_arg_count: u32,
+    pub max_geometry_index_value: u32,
+    pub max_unique_geometry_index_and_flags_count_per_cluster: u32,
+    pub max_triangle_count_per_cluster: u32,
+    pub max_unique_vertex_index_count_per_cluster: u32,
+    pub max_total_triangle_count: u32,
+    pub max_sum_of_unique_vertex_index_counts: u32,
+    pub max_opacity_micromap_indices_per_cluster: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsClusterTrianglesInputsDesc {
+    pub cluster_limits: RtAsClusterLimits,
+    pub flags: i32,
+    pub mode: i32,
+    pub vertex_format: i32,
+    pub index_format: i32,
+    pub geometry_index_and_flags_index_format: i32,
+    pub opacity_micromap_index_format: i32,
+    pub position_parameter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsClusterTemplateTrianglesInputsDesc {
+    pub cluster_limits: RtAsClusterLimits,
+    pub flags: i32,
+    pub mode: i32,
+    pub vertex_hint_format: i32,
+    pub vertex_instantiation_format: i32,
+    pub index_format: i32,
+    pub geometry_index_and_flags_index_format: i32,
+    pub opacity_micromap_index_format: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsInstantiateClusterTemplateInputsDesc {
+    pub cluster_limits: RtAsClusterLimits,
+    pub flags: i32,
+    pub mode: i32,
+    pub vertex_source_format: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsClasInputsDesc {
+    pub flags: i32,
+    pub max_arg_count: u32,
+    pub mode: i32,
+    pub max_total_clas_count: u32,
+    pub max_clas_count_per_arg: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsClusterMovesDesc {
+    pub flags: i32,
+    pub max_arg_count: u32,
+    pub mode: i32,
+    pub move_type: i32,
+    pub max_bytes_moved: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsPartitionedTlasInputsDesc {
+    pub flags: i32,
+    pub instance_count: u32,
+    pub max_instance_per_partition_count: u32,
+    pub partition_count: u32,
+    pub max_instance_in_global_partition_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuVirtualAddressAndStride {
+    pub start_address: u64,
+    pub stride_in_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsBatchedOperationData {
+    pub address_resolution_flags: i32,
+    pub batch_result_data: u64,
+    pub batch_scratch_data: u64,
+    pub result_address_array: GpuVirtualAddressAndStride,
+    pub result_size_array: GpuVirtualAddressAndStride,
+    pub indirect_argument_array: GpuVirtualAddressAndStride,
+    pub indirect_argument_array_size: u64,
+    pub tools_info: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtAsPartitionedTlasOperationData {
+    pub source_acceleration_structure_data: u64,
+    pub dest_acceleration_structure_data: u64,
+    pub scratch_acceleration_structure_data: u64,
+    pub indirect_partitioned_tlas_op_count: u64,
+    pub indirect_partitioned_tlas_ops: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union RtAsOperationInputsData {
+    pub clas_desc: *const RtAsClasInputsDesc,
+    pub cluster_triangles_desc: *const RtAsClusterTrianglesInputsDesc,
+    pub cluster_template_triangles_desc: *const RtAsClusterTemplateTrianglesInputsDesc,
+    pub instantiate_cluster_template_desc: *const RtAsInstantiateClusterTemplateInputsDesc,
+    pub cluster_moves_desc: *const RtAsClusterMovesDesc,
+    pub partitioned_tlas_inputs_desc: *const RtAsPartitionedTlasInputsDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RtAsOperationInputs {
+    pub kind: i32,
+    pub data: RtAsOperationInputsData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union RtAsOperationDataUnion {
+    pub batched_operation_data: *const RtAsBatchedOperationData,
+    pub partitioned_tlas_operation_data: *const RtAsPartitionedTlasOperationData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RtAsOperationDesc {
+    pub inputs: RtAsOperationInputs,
+    pub data: RtAsOperationDataUnion,
+}
+
+pub unsafe fn rtas_operation_prebuild_info(
+    native: *mut c_void,
+    desc: *const RtAsOperationInputs,
+    info: *mut RtAsOperationPrebuildInfo,
+) {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const RtAsOperationInputs,
+        *mut RtAsOperationPrebuildInfo,
+    ) = unsafe { std::mem::transmute(slot_function(native, 3)) };
+    unsafe { function(native, desc, info) };
+}
+
+pub unsafe fn execute_indirect_rtas_operations(
+    native: *mut c_void,
+    count: u32,
+    descs: *const RtAsOperationDesc,
+    flags: u32,
+) {
+    let function: unsafe extern "system" fn(*mut c_void, u32, *const RtAsOperationDesc, u32) =
+        unsafe { std::mem::transmute(slot_function(native, 3)) };
+    unsafe { function(native, count, descs, flags) };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyDescriptorsRange {
+    pub num_descriptors: u32,
+    pub dest_range_start: u64,
+    pub src_range_start: u64,
+}
+
+pub unsafe fn command_list_copy_descriptors(
+    native: *mut c_void,
+    count: u32,
+    ranges: *const CopyDescriptorsRange,
+    heap_type: i32,
+) {
+    let function: unsafe extern "system" fn(*mut c_void, u32, *const CopyDescriptorsRange, i32) =
+        unsafe { std::mem::transmute(slot_function(native, 3)) };
+    unsafe { function(native, count, ranges, heap_type) };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuDescriptorHandle {
+    pub ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DescriptorHeapBarrier {
+    pub sync_before: i32,
+    pub sync_after: i32,
+    pub access_before: i32,
+    pub access_after: i32,
+    pub base_descriptor: GpuDescriptorHandle,
+    pub num_descriptors: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BarrierGroup {
+    pub kind: i32,
+    pub num_barriers: u32,
+    pub barriers: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SerializedRootSignature {
+    pub blob: *const c_void,
+    pub size_in_bytes: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PartialGraphicsProgramDesc {
+    pub program_name: *const u16,
+    pub num_exports: u32,
+    pub exports: *const *const u16,
+    pub num_subobjects: u32,
+    pub subobjects: *const *const c_void,
+    pub program_type: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OutputLinkageElementDesc {
+    pub semantic_name: *const u8,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OutputLinkageSignatureDesc {
+    pub elements: *const OutputLinkageElementDesc,
+    pub num_elements: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PrerasterizationShadersPartialProgramFieldsDesc {
+    pub exclude_ps: i32,
+    pub late_link_input_layout_subobject: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PixelShaderPartialProgramFieldsDesc {
+    pub line_rasterization_mode: i32,
+    pub forced_sample_count: u32,
+    pub alpha_to_coverage_enable: i32,
+    pub dual_source_blend_enable: i32,
+    pub late_link_rasterizer_subobject: i32,
+    pub late_link_blend_subobject: i32,
+    pub late_link_sample_mask_subobject: i32,
+    pub late_link_sample_desc_subobject: i32,
+    pub late_link_depth_stencil_format_subobject: i32,
+    pub late_link_render_target_format_subobject: i32,
+    pub late_link_depth_stencil_subobject: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MlirProgramDesc {
+    pub program_name: *const u16,
+    pub bytecode: *const c_void,
+    pub bytecode_size_in_bytes: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MlirProgramCpuBinding {
+    pub data: *const c_void,
+    pub data_size_in_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union MlirProgramBindingData {
+    pub gpu_virtual_address_binding:
+        windows::Win32::Graphics::Direct3D12::D3D12_GPU_VIRTUAL_ADDRESS_RANGE,
+    pub gpu_descriptor_binding: GpuDescriptorHandle,
+    pub cpu_binding: MlirProgramCpuBinding,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MlirProgramBinding {
+    pub bind_point_index: u32,
+    pub flags: i32,
+    pub kind: i32,
+    pub data: MlirProgramBindingData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MlirProgramBindings {
+    pub num_bindings: u32,
+    pub bindings: *const MlirProgramBinding,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SetMlirProgramDesc {
+    pub program_identifier: windows::Win32::Graphics::Direct3D12::D3D12_PROGRAM_IDENTIFIER,
+    pub flags: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union SetProgramDescData {
+    pub generic_pipeline: windows::Win32::Graphics::Direct3D12::D3D12_SET_GENERIC_PIPELINE_DESC,
+    pub raytracing_pipeline:
+        windows::Win32::Graphics::Direct3D12::D3D12_SET_RAYTRACING_PIPELINE_DESC,
+    pub work_graph: windows::Win32::Graphics::Direct3D12::D3D12_SET_WORK_GRAPH_DESC,
+    pub mlir_program: SetMlirProgramDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SetProgramDesc {
+    pub kind: i32,
+    pub data: SetProgramDescData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union DispatchGraphDescData {
+    pub node_cpu_input: windows::Win32::Graphics::Direct3D12::D3D12_NODE_CPU_INPUT,
+    pub node_gpu_input: u64,
+    pub multi_node_cpu_input: windows::Win32::Graphics::Direct3D12::D3D12_MULTI_NODE_CPU_INPUT,
+    pub multi_node_gpu_input: u64,
+    pub mlir_program_bindings: MlirProgramBindings,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DispatchGraphDesc {
+    pub mode: i32,
+    pub data: DispatchGraphDescData,
+}
+
+pub unsafe fn set_program_raw(list: *mut c_void, desc: *const SetProgramDesc) {
+    const SLOT: usize = std::mem::offset_of!(
+        windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList10_Vtbl,
+        SetProgram
+    ) / 8;
+    let function: unsafe extern "system" fn(*mut c_void, *const SetProgramDesc) =
+        unsafe { std::mem::transmute(slot_function(list, SLOT)) };
+    unsafe { function(list, desc) };
+}
+
+pub unsafe fn dispatch_graph_raw(list: *mut c_void, desc: *const DispatchGraphDesc) {
+    const SLOT: usize = std::mem::offset_of!(
+        windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList10_Vtbl,
+        DispatchGraph
+    ) / 8;
+    let function: unsafe extern "system" fn(*mut c_void, *const DispatchGraphDesc) =
+        unsafe { std::mem::transmute(slot_function(list, SLOT)) };
+    unsafe { function(list, desc) };
+}
+
+const _: () = {
+    assert!(size_of::<RtAsOperationPrebuildInfo>() == 16);
+    assert!(size_of::<RtAsClusterLimits>() == 32);
+    assert!(size_of::<RtAsClusterTrianglesInputsDesc>() == 60);
+    assert!(size_of::<RtAsClusterTemplateTrianglesInputsDesc>() == 60);
+    assert!(size_of::<RtAsInstantiateClusterTemplateInputsDesc>() == 44);
+    assert!(size_of::<RtAsClasInputsDesc>() == 20);
+    assert!(size_of::<RtAsClusterMovesDesc>() == 24);
+    assert!(size_of::<RtAsPartitionedTlasInputsDesc>() == 20);
+    assert!(size_of::<RtAsBatchedOperationData>() == 88);
+    assert!(size_of::<RtAsPartitionedTlasOperationData>() == 40);
+    assert!(size_of::<RtAsOperationInputs>() == 16);
+    assert!(size_of::<RtAsOperationDesc>() == 24);
+    assert!(size_of::<CopyDescriptorsRange>() == 24);
+    assert!(size_of::<DescriptorHeapBarrier>() == 32);
+    assert!(size_of::<BarrierGroup>() == 16);
+    assert!(size_of::<PartialGraphicsProgramDesc>() == 48);
+    assert!(size_of::<OutputLinkageElementDesc>() == 16);
+    assert!(size_of::<OutputLinkageSignatureDesc>() == 16);
+    assert!(size_of::<PrerasterizationShadersPartialProgramFieldsDesc>() == 8);
+    assert!(size_of::<PixelShaderPartialProgramFieldsDesc>() == 44);
+    assert!(size_of::<MlirProgramDesc>() == 24);
+    assert!(size_of::<MlirProgramBinding>() == 32);
+    assert!(size_of::<MlirProgramBindings>() == 16);
+    assert!(size_of::<SetMlirProgramDesc>() == 40);
+    assert!(size_of::<SetProgramDesc>() == 88);
+    assert!(size_of::<DispatchGraphDesc>() == 32);
+    assert!(
+        size_of::<SetProgramDesc>()
+            == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_SET_PROGRAM_DESC>()
+    );
+    assert!(
+        size_of::<DispatchGraphDesc>()
+            == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DISPATCH_GRAPH_DESC>()
+    );
+};

@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+﻿use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::BufferAddress;
@@ -7,7 +7,7 @@ use super::meta_command::MetaCommandPayload;
 use super::queue::Marker;
 use super::raytracing::{
     AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,
-    DispatchRaysDesc,
+    DispatchRaysDesc, RtAsOperationDesc,
 };
 use super::resource::ResourceClear;
 use super::workgraph::{DispatchGraphInput, SetProgram};
@@ -236,6 +236,29 @@ impl BarrierSubresourceRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyDescriptorsRange {
+    pub num_descriptors: u32,
+    pub destination: DescriptorRef,
+    pub source: DescriptorRef,
+}
+
+impl CopyDescriptorsRange {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.num_descriptors);
+        put_descriptor_ref(writer, self.destination);
+        put_descriptor_ref(writer, self.source);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            num_descriptors: reader.u32()?,
+            destination: get_descriptor_ref(reader)?,
+            source: get_descriptor_ref(reader)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnhancedBarrier {
     Global {
@@ -259,6 +282,14 @@ pub enum EnhancedBarrier {
         resource: ObjectId,
         offset: u64,
         size: u64,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    },
+    DescriptorHeap {
+        descriptor: DescriptorRef,
+        num_descriptors: u32,
         sync_before: u32,
         sync_after: u32,
         access_before: u32,
@@ -321,6 +352,22 @@ impl EnhancedBarrier {
                 writer.u32(*access_before);
                 writer.u32(*access_after);
             }
+            Self::DescriptorHeap {
+                descriptor,
+                num_descriptors,
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            } => {
+                writer.u8(3);
+                put_descriptor_ref(writer, *descriptor);
+                writer.u32(*num_descriptors);
+                writer.u32(*sync_before);
+                writer.u32(*sync_after);
+                writer.u32(*access_before);
+                writer.u32(*access_after);
+            }
         }
     }
 
@@ -347,6 +394,14 @@ impl EnhancedBarrier {
                 resource: ObjectId::from_raw(reader.u32()?),
                 offset: reader.u64()?,
                 size: reader.u64()?,
+                sync_before: reader.u32()?,
+                sync_after: reader.u32()?,
+                access_before: reader.u32()?,
+                access_after: reader.u32()?,
+            }),
+            3 => Ok(Self::DescriptorHeap {
+                descriptor: get_descriptor_ref(reader)?,
+                num_descriptors: reader.u32()?,
                 sync_before: reader.u32()?,
                 sync_after: reader.u32()?,
                 access_before: reader.u32()?,
@@ -1686,6 +1741,14 @@ pub enum Command {
     LinearAlgebraMatrixConversion {
         conversions: Vec<LinearAlgebraMatrixConversion>,
     },
+    CopyDescriptors {
+        heap_type: u32,
+        ranges: Vec<CopyDescriptorsRange>,
+    },
+    ExecuteIndirectRtasOperations {
+        operations: Vec<RtAsOperationDesc>,
+        flags: u32,
+    },
 }
 
 impl Command {
@@ -2453,6 +2516,22 @@ impl Command {
                     conversion.encode(writer);
                 }
             }
+            Self::CopyDescriptors { heap_type, ranges } => {
+                writer.u8(79);
+                writer.u32(*heap_type);
+                writer.count(ranges.len())?;
+                for range in ranges {
+                    range.encode(writer);
+                }
+            }
+            Self::ExecuteIndirectRtasOperations { operations, flags } => {
+                writer.u8(80);
+                writer.count(operations.len())?;
+                for operation in operations {
+                    operation.encode(writer)?;
+                }
+                writer.u32(*flags);
+            }
         }
         Ok(())
     }
@@ -3037,6 +3116,26 @@ impl Command {
                     conversions.push(LinearAlgebraMatrixConversion::decode(reader)?);
                 }
                 Ok(Self::LinearAlgebraMatrixConversion { conversions })
+            }
+            79 => {
+                let heap_type = reader.u32()?;
+                let count = reader.count()?;
+                let mut ranges = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    ranges.push(CopyDescriptorsRange::decode(reader)?);
+                }
+                Ok(Self::CopyDescriptors { heap_type, ranges })
+            }
+            80 => {
+                let count = reader.count()?;
+                let mut operations = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    operations.push(RtAsOperationDesc::decode(reader)?);
+                }
+                Ok(Self::ExecuteIndirectRtasOperations {
+                    operations,
+                    flags: reader.u32()?,
+                })
             }
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",

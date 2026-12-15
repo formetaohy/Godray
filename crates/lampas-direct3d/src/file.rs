@@ -923,6 +923,13 @@ impl Capture {
                         | md::EnhancedBarrier::Buffer { resource, .. } => {
                             self.require_resource(*resource)?;
                         }
+                        md::EnhancedBarrier::DescriptorHeap {
+                            descriptor,
+                            num_descriptors,
+                            ..
+                        } => {
+                            self.require_descriptor_bounds(*descriptor, *num_descriptors)?;
+                        }
                     }
                 }
             }
@@ -1018,7 +1025,8 @@ impl Capture {
             }
             md::Command::SetProgram { program } => match program {
                 md::SetProgram::GenericPipeline { .. }
-                | md::SetProgram::RaytracingPipeline { .. } => {}
+                | md::SetProgram::RaytracingPipeline { .. }
+                | md::SetProgram::MlirProgram { .. } => {}
                 md::SetProgram::WorkGraph {
                     backing_memory,
                     node_local_root_arguments_table,
@@ -1038,6 +1046,19 @@ impl Capture {
                     self.require_buffer_address(*address)?;
                 }
                 md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
+                md::DispatchGraphInput::MlirProgram(bindings) => {
+                    for binding in bindings {
+                        match &binding.value {
+                            md::MlirProgramBindingValue::GpuVirtualAddress(range) => {
+                                self.require_buffer_address(range.address)?;
+                            }
+                            md::MlirProgramBindingValue::GpuDescriptor(reference) => {
+                                self.require_descriptor_bounds(*reference, 1)?;
+                            }
+                            md::MlirProgramBindingValue::Cpu(_) => {}
+                        }
+                    }
+                }
             },
             md::Command::BeginRenderPass {
                 render_targets,
@@ -1163,6 +1184,13 @@ impl Capture {
                         | md::EnhancedBarrier::Buffer { resource, .. } => {
                             self.require_resource(*resource)?;
                         }
+                        md::EnhancedBarrier::DescriptorHeap {
+                            descriptor,
+                            num_descriptors,
+                            ..
+                        } => {
+                            self.require_descriptor_bounds(*descriptor, *num_descriptors)?;
+                        }
                     }
                 }
                 for fence in fences {
@@ -1179,6 +1207,13 @@ impl Capture {
                         | md::EnhancedBarrier::Buffer { resource, .. } => {
                             self.require_resource(*resource)?;
                         }
+                        md::EnhancedBarrier::DescriptorHeap {
+                            descriptor,
+                            num_descriptors,
+                            ..
+                        } => {
+                            self.require_descriptor_bounds(*descriptor, *num_descriptors)?;
+                        }
                     }
                 }
                 self.require_fence(*fence)?;
@@ -1187,6 +1222,19 @@ impl Capture {
                 for conversion in conversions {
                     self.require_buffer_address(conversion.source)?;
                     self.require_buffer_address(conversion.destination)?;
+                }
+            }
+            md::Command::CopyDescriptors { ranges, .. } => {
+                for range in ranges {
+                    self.require_descriptor_bounds(range.destination, range.num_descriptors)?;
+                    self.require_descriptor_bounds(range.source, range.num_descriptors)?;
+                }
+            }
+            md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
+                for operation in operations {
+                    for (address, _) in operation.addresses() {
+                        self.require_buffer_address(address)?;
+                    }
                 }
             }
         }
@@ -1290,6 +1338,22 @@ impl Capture {
                 session: Some(session),
                 ..
             } => self.require_shader_cache_session(*session)?,
+            md::StateSubobject::PartialGraphicsProgram { subobjects, .. } => {
+                let object = self
+                    .state_objects
+                    .get(&_state_object)
+                    .expect("validated state object exists");
+                for subobject in subobjects {
+                    if *subobject as usize >= object.desc.subobjects.len() {
+                        return Err(Error::Windows(format!(
+                            "direct3d state object {} partial graphics program references subobject {} of {}",
+                            _state_object.raw(),
+                            subobject,
+                            object.desc.subobjects.len()
+                        )));
+                    }
+                }
+            }
             md::StateSubobject::StateObjectConfig { .. }
             | md::StateSubobject::GlobalRootSignature {
                 root_signature: None,
@@ -1307,7 +1371,14 @@ impl Capture {
             | md::StateSubobject::NodeMask { .. }
             | md::StateSubobject::Flags { .. }
             | md::StateSubobject::WorkGraph { .. }
-            | md::StateSubobject::Psdb { session: None, .. } => {}
+            | md::StateSubobject::Psdb { session: None, .. }
+            | md::StateSubobject::GlobalSerializedRootSignature { .. }
+            | md::StateSubobject::LocalSerializedRootSignature { .. }
+            | md::StateSubobject::OutputLinkageSignature { .. }
+            | md::StateSubobject::PrerasterizationOutputLinkageSignature { .. }
+            | md::StateSubobject::PrerasterizationShadersPartialProgramFields { .. }
+            | md::StateSubobject::PixelShaderPartialProgramFields { .. }
+            | md::StateSubobject::MlirProgram { .. } => {}
         }
         Ok(())
     }
@@ -1351,6 +1422,29 @@ impl Capture {
                 "direct3d frame {frame} command references unrecorded descriptor {}:{}",
                 reference.heap.raw(),
                 reference.index
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_descriptor_bounds(
+        &self,
+        reference: md::DescriptorRef,
+        count: u32,
+    ) -> Result<(), Error> {
+        let heap =
+            self.descriptor_heaps
+                .get(&reference.heap)
+                .ok_or(Error::MissingDescriptorHeap {
+                    heap: reference.heap.raw(),
+                })?;
+        let end = reference.index.checked_add(count);
+        if end.is_none_or(|end| end > heap.num_descriptors) {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor range {}:{} count {count} exceeds heap capacity {}",
+                reference.heap.raw(),
+                reference.index,
+                heap.num_descriptors
             )));
         }
         Ok(())

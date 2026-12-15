@@ -22,6 +22,44 @@ fn wide_string(pointer: PCWSTR, what: &str) -> Result<String, String> {
     }
 }
 
+fn c_string(pointer: *const u8, what: &str) -> Result<String, String> {
+    if pointer.is_null() {
+        return Err(format!("Direct3D 12 {what} has a null string"));
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        let slice = std::slice::from_raw_parts(pointer, length);
+        std::str::from_utf8(slice)
+            .map(str::to_owned)
+            .map_err(|_| format!("Direct3D 12 {what} is not valid UTF-8"))
+    }
+}
+
+fn read_linkage_elements(
+    desc: &crate::windows::agility::OutputLinkageSignatureDesc,
+) -> Result<Vec<md::OutputLinkageElement>, String> {
+    if desc.num_elements == 0 {
+        return Ok(Vec::new());
+    }
+    if desc.elements.is_null() {
+        return Err("Direct3D 12 output linkage elements are null".to_owned());
+    }
+    let mut elements = Vec::with_capacity(desc.num_elements as usize);
+    for element in unsafe { std::slice::from_raw_parts(desc.elements, desc.num_elements as usize) }
+    {
+        elements.push(md::OutputLinkageElement {
+            semantic_name: c_string(element.semantic_name, "output linkage semantic name")?,
+            semantic_index: element.semantic_index,
+            start_component: element.start_component,
+            component_count: element.component_count,
+        });
+    }
+    Ok(elements)
+}
+
 fn optional_wide_string(pointer: PCWSTR, what: &str) -> Result<Option<String>, String> {
     if pointer.0.is_null() {
         Ok(None)
@@ -521,6 +559,159 @@ impl ParseContext<'_> {
                     subobjects,
                 }
             }
+            31 | 32 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 serialized root signature descriptor is null".to_owned()
+                    );
+                }
+                let value =
+                    unsafe { &*desc.cast::<crate::windows::agility::SerializedRootSignature>() };
+                if value.size_in_bytes != 0 && value.blob.is_null() {
+                    return Err("Direct3D 12 serialized root signature blob is null".to_owned());
+                }
+                let blob = if value.size_in_bytes == 0 {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(value.blob.cast::<u8>(), value.size_in_bytes)
+                    }
+                    .to_vec()
+                };
+                if kind == 31 {
+                    md::StateSubobject::GlobalSerializedRootSignature { blob }
+                } else {
+                    md::StateSubobject::LocalSerializedRootSignature { blob }
+                }
+            }
+            37 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 partial graphics program descriptor is null".to_owned()
+                    );
+                }
+                let value =
+                    unsafe { &*desc.cast::<crate::windows::agility::PartialGraphicsProgramDesc>() };
+                let mut subobjects = Vec::new();
+                if value.num_subobjects != 0 {
+                    if value.subobjects.is_null() {
+                        return Err(
+                            "Direct3D 12 partial graphics program subobjects are null".to_owned()
+                        );
+                    }
+                    for pointer in unsafe {
+                        std::slice::from_raw_parts(value.subobjects, value.num_subobjects as usize)
+                    } {
+                        subobjects.push(
+                            self.index_for_subobject((*pointer).cast::<D3D12_STATE_SUBOBJECT>())?,
+                        );
+                    }
+                }
+                md::StateSubobject::PartialGraphicsProgram {
+                    program_name: wide_string(
+                        PCWSTR(value.program_name),
+                        "partial graphics program name",
+                    )?,
+                    exports: read_export_names(
+                        value.num_exports,
+                        value.exports.cast::<PCWSTR>(),
+                        "partial graphics program",
+                    )?,
+                    subobjects,
+                    program_type: value.program_type as u32,
+                }
+            }
+            38 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 output linkage signature descriptor is null".to_owned()
+                    );
+                }
+                let value =
+                    unsafe { &*desc.cast::<crate::windows::agility::OutputLinkageSignatureDesc>() };
+                md::StateSubobject::OutputLinkageSignature {
+                    elements: read_linkage_elements(value)?,
+                }
+            }
+            39 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 prerasterization output linkage signature descriptor is null"
+                            .to_owned(),
+                    );
+                }
+                let value =
+                    unsafe { &*desc.cast::<crate::windows::agility::OutputLinkageSignatureDesc>() };
+                md::StateSubobject::PrerasterizationOutputLinkageSignature {
+                    elements: read_linkage_elements(value)?,
+                }
+            }
+            40 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 prerasterization shaders partial program fields are null"
+                            .to_owned(),
+                    );
+                }
+                let value = unsafe {
+                    &*desc.cast::<crate::windows::agility::PrerasterizationShadersPartialProgramFieldsDesc>()
+                };
+                md::StateSubobject::PrerasterizationShadersPartialProgramFields {
+                    exclude_ps: value.exclude_ps != 0,
+                    late_link_input_layout_subobject: value.late_link_input_layout_subobject != 0,
+                }
+            }
+            41 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 pixel shader partial program fields are null".to_owned()
+                    );
+                }
+                let value = unsafe {
+                    &*desc.cast::<crate::windows::agility::PixelShaderPartialProgramFieldsDesc>()
+                };
+                md::StateSubobject::PixelShaderPartialProgramFields {
+                    line_rasterization_mode: value.line_rasterization_mode as u32,
+                    forced_sample_count: value.forced_sample_count,
+                    alpha_to_coverage_enable: value.alpha_to_coverage_enable != 0,
+                    dual_source_blend_enable: value.dual_source_blend_enable != 0,
+                    late_link_rasterizer_subobject: value.late_link_rasterizer_subobject != 0,
+                    late_link_blend_subobject: value.late_link_blend_subobject != 0,
+                    late_link_sample_mask_subobject: value.late_link_sample_mask_subobject != 0,
+                    late_link_sample_desc_subobject: value.late_link_sample_desc_subobject != 0,
+                    late_link_depth_stencil_format_subobject: value
+                        .late_link_depth_stencil_format_subobject
+                        != 0,
+                    late_link_render_target_format_subobject: value
+                        .late_link_render_target_format_subobject
+                        != 0,
+                    late_link_depth_stencil_subobject: value.late_link_depth_stencil_subobject != 0,
+                }
+            }
+            42 => {
+                if desc.is_null() {
+                    return Err("Direct3D 12 MLIR program descriptor is null".to_owned());
+                }
+                let value = unsafe { &*desc.cast::<crate::windows::agility::MlirProgramDesc>() };
+                if value.bytecode_size_in_bytes != 0 && value.bytecode.is_null() {
+                    return Err("Direct3D 12 MLIR program bytecode is null".to_owned());
+                }
+                let bytecode = if value.bytecode_size_in_bytes == 0 {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            value.bytecode.cast::<u8>(),
+                            value.bytecode_size_in_bytes,
+                        )
+                    }
+                    .to_vec()
+                };
+                md::StateSubobject::MlirProgram {
+                    program_name: wide_string(PCWSTR(value.program_name), "MLIR program name")?,
+                    bytecode,
+                }
+            }
             43 => {
                 if desc.is_null() {
                     return Err("Direct3D 12 PSDB descriptor is null".to_owned());
@@ -702,6 +893,42 @@ fn alloc_wide(arena: &mut Vec<Box<dyn Any>>, value: &str) -> PCWSTR {
 
 fn alloc_optional_wide(arena: &mut Vec<Box<dyn Any>>, value: Option<&String>) -> PCWSTR {
     value.map_or(PCWSTR(std::ptr::null()), |value| alloc_wide(arena, value))
+}
+
+fn alloc_cstr(arena: &mut Vec<Box<dyn Any>>, value: &str) -> *const u8 {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+    let pointer = bytes.as_ptr();
+    let _ = alloc(arena, bytes);
+    pointer
+}
+
+fn alloc_linkage_elements(
+    arena: &mut Vec<Box<dyn Any>>,
+    elements: &[md::OutputLinkageElement],
+) -> (
+    *const crate::windows::agility::OutputLinkageElementDesc,
+    u32,
+) {
+    let mut descs = Vec::with_capacity(elements.len());
+    for element in elements {
+        descs.push(crate::windows::agility::OutputLinkageElementDesc {
+            semantic_name: alloc_cstr(arena, &element.semantic_name),
+            semantic_index: element.semantic_index,
+            start_component: element.start_component,
+            component_count: element.component_count,
+        });
+    }
+    let count = descs.len() as u32;
+    let pointer = if descs.is_empty() {
+        std::ptr::null()
+    } else {
+        let data = descs.into_boxed_slice();
+        let pointer = data.as_ptr();
+        arena.push(Box::new(data));
+        pointer
+    };
+    (pointer, count)
 }
 
 fn alloc_bytes(arena: &mut Vec<Box<dyn Any>>, bytes: &[u8]) -> *const c_void {
@@ -1233,6 +1460,149 @@ fn build_subobject(
                 },
             );
             (D3D12_STATE_SUBOBJECT_TYPE(43), value.cast::<c_void>())
+        }
+        md::StateSubobject::GlobalSerializedRootSignature { blob }
+        | md::StateSubobject::LocalSerializedRootSignature { blob } => {
+            let blob_pointer = alloc_bytes(arena, blob);
+            let value = alloc(
+                arena,
+                crate::windows::agility::SerializedRootSignature {
+                    blob: blob_pointer,
+                    size_in_bytes: blob.len(),
+                },
+            );
+            let kind = if matches!(
+                subobject,
+                md::StateSubobject::GlobalSerializedRootSignature { .. }
+            ) {
+                31
+            } else {
+                32
+            };
+            (D3D12_STATE_SUBOBJECT_TYPE(kind), value.cast::<c_void>())
+        }
+        md::StateSubobject::PartialGraphicsProgram {
+            program_name,
+            exports,
+            subobjects: indices,
+            program_type,
+        } => {
+            let mut pointers = Vec::with_capacity(indices.len());
+            for index in indices {
+                let pointer = *node_pointers.get(*index as usize).ok_or_else(|| {
+                    format!(
+                        "Direct3D 12 partial graphics program references subobject {index} of {}",
+                        subobjects.len()
+                    )
+                })?;
+                pointers.push(pointer.cast::<c_void>());
+            }
+            let subobject_count = pointers.len() as u32;
+            let subobjects_pointer = if pointers.is_empty() {
+                std::ptr::null()
+            } else {
+                let data = pointers.into_boxed_slice();
+                let pointer = data.as_ptr();
+                arena.push(Box::new(data));
+                pointer
+            };
+            let names = alloc_export_names(arena, exports);
+            let program_name_pointer = alloc_wide(arena, program_name).0;
+            let value = alloc(
+                arena,
+                crate::windows::agility::PartialGraphicsProgramDesc {
+                    program_name: program_name_pointer,
+                    num_exports: exports.len() as u32,
+                    exports: names.0.cast::<*const u16>(),
+                    num_subobjects: subobject_count,
+                    subobjects: subobjects_pointer,
+                    program_type: *program_type as i32,
+                },
+            );
+            (D3D12_STATE_SUBOBJECT_TYPE(37), value.cast::<c_void>())
+        }
+        md::StateSubobject::OutputLinkageSignature { elements }
+        | md::StateSubobject::PrerasterizationOutputLinkageSignature { elements } => {
+            let (pointer, count) = alloc_linkage_elements(arena, elements);
+            let value = alloc(
+                arena,
+                crate::windows::agility::OutputLinkageSignatureDesc {
+                    elements: pointer,
+                    num_elements: count,
+                },
+            );
+            let kind = if matches!(subobject, md::StateSubobject::OutputLinkageSignature { .. }) {
+                38
+            } else {
+                39
+            };
+            (D3D12_STATE_SUBOBJECT_TYPE(kind), value.cast::<c_void>())
+        }
+        md::StateSubobject::PrerasterizationShadersPartialProgramFields {
+            exclude_ps,
+            late_link_input_layout_subobject,
+        } => {
+            let value = alloc(
+                arena,
+                crate::windows::agility::PrerasterizationShadersPartialProgramFieldsDesc {
+                    exclude_ps: i32::from(*exclude_ps),
+                    late_link_input_layout_subobject: i32::from(*late_link_input_layout_subobject),
+                },
+            );
+            (D3D12_STATE_SUBOBJECT_TYPE(40), value.cast::<c_void>())
+        }
+        md::StateSubobject::PixelShaderPartialProgramFields {
+            line_rasterization_mode,
+            forced_sample_count,
+            alpha_to_coverage_enable,
+            dual_source_blend_enable,
+            late_link_rasterizer_subobject,
+            late_link_blend_subobject,
+            late_link_sample_mask_subobject,
+            late_link_sample_desc_subobject,
+            late_link_depth_stencil_format_subobject,
+            late_link_render_target_format_subobject,
+            late_link_depth_stencil_subobject,
+        } => {
+            let value = alloc(
+                arena,
+                crate::windows::agility::PixelShaderPartialProgramFieldsDesc {
+                    line_rasterization_mode: *line_rasterization_mode as i32,
+                    forced_sample_count: *forced_sample_count,
+                    alpha_to_coverage_enable: i32::from(*alpha_to_coverage_enable),
+                    dual_source_blend_enable: i32::from(*dual_source_blend_enable),
+                    late_link_rasterizer_subobject: i32::from(*late_link_rasterizer_subobject),
+                    late_link_blend_subobject: i32::from(*late_link_blend_subobject),
+                    late_link_sample_mask_subobject: i32::from(*late_link_sample_mask_subobject),
+                    late_link_sample_desc_subobject: i32::from(*late_link_sample_desc_subobject),
+                    late_link_depth_stencil_format_subobject: i32::from(
+                        *late_link_depth_stencil_format_subobject,
+                    ),
+                    late_link_render_target_format_subobject: i32::from(
+                        *late_link_render_target_format_subobject,
+                    ),
+                    late_link_depth_stencil_subobject: i32::from(
+                        *late_link_depth_stencil_subobject,
+                    ),
+                },
+            );
+            (D3D12_STATE_SUBOBJECT_TYPE(41), value.cast::<c_void>())
+        }
+        md::StateSubobject::MlirProgram {
+            program_name,
+            bytecode,
+        } => {
+            let program_name_pointer = alloc_wide(arena, program_name).0;
+            let bytecode_pointer = alloc_bytes(arena, bytecode);
+            let value = alloc(
+                arena,
+                crate::windows::agility::MlirProgramDesc {
+                    program_name: program_name_pointer,
+                    bytecode: bytecode_pointer,
+                    bytecode_size_in_bytes: bytecode.len(),
+                },
+            );
+            (D3D12_STATE_SUBOBJECT_TYPE(42), value.cast::<c_void>())
         }
     };
     Ok((entry.0, entry.1.cast_const()))

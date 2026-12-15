@@ -1685,3 +1685,257 @@ fn direct3d_linear_algebra_conversion_validates_resource_addresses() {
         Err(Error::MissingResource { resource: 2 })
     ));
 }
+
+#[test]
+fn direct3d_preview_rtas_gpu_copy_descriptors_mlir_and_partial_programs_validate() {
+    let scratch = Scratch::new("preview");
+    let address = md::BufferAddress {
+        resource: id(1),
+        offset: 16,
+    };
+    let limits = md::RtAsClusterLimits {
+        max_arg_count: 1,
+        max_geometry_index_value: 1,
+        max_unique_geometry_index_and_flags_count_per_cluster: 1,
+        max_triangle_count_per_cluster: 256,
+        max_unique_vertex_index_count_per_cluster: 256,
+        max_total_triangle_count: 256,
+        max_sum_of_unique_vertex_index_counts: 256,
+        max_opacity_micromap_indices_per_cluster: 0,
+    };
+    let commands = vec![
+        md::Command::SetProgram {
+            program: md::SetProgram::MlirProgram {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [1, 2, 3, 4],
+                },
+                flags: 0,
+            },
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::MlirProgram(vec![
+                md::MlirProgramBinding {
+                    bind_point_index: 0,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::GpuVirtualAddress(md::BufferRange {
+                        address,
+                        size: 64,
+                    }),
+                },
+                md::MlirProgramBinding {
+                    bind_point_index: 1,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::GpuDescriptor(md::DescriptorRef {
+                        heap: id(9),
+                        index: 0,
+                    }),
+                },
+                md::MlirProgramBinding {
+                    bind_point_index: 2,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::Cpu(vec![1, 2, 3]),
+                },
+            ]),
+        },
+        md::Command::CopyDescriptors {
+            heap_type: 0,
+            ranges: vec![md::CopyDescriptorsRange {
+                num_descriptors: 2,
+                destination: md::DescriptorRef {
+                    heap: id(9),
+                    index: 2,
+                },
+                source: md::DescriptorRef {
+                    heap: id(9),
+                    index: 0,
+                },
+            }],
+        },
+        md::Command::EnhancedBarriers {
+            barriers: vec![md::EnhancedBarrier::DescriptorHeap {
+                descriptor: md::DescriptorRef {
+                    heap: id(9),
+                    index: 0,
+                },
+                num_descriptors: 4,
+                sync_before: 0x4,
+                sync_after: 0x8,
+                access_before: 0x10,
+                access_after: 0x80,
+            }],
+        },
+        md::Command::ExecuteIndirectRtasOperations {
+            flags: 0,
+            operations: vec![md::RtAsOperationDesc {
+                inputs: md::RtAsOperationInputs::BuildClasFromTriangles {
+                    cluster_limits: limits,
+                    flags: 0x404,
+                    mode: 1,
+                    vertex_format: 14,
+                    index_format: 2,
+                    geometry_index_and_flags_index_format: 2,
+                    opacity_micromap_index_format: 2,
+                    position_parameter: 8,
+                },
+                data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                    address_resolution_flags: 0,
+                    batch_result_data: Some(address),
+                    batch_scratch_data: Some(md::BufferAddress {
+                        resource: id(2),
+                        offset: 0,
+                    }),
+                    result_address_array: None,
+                    result_size_array: None,
+                    indirect_argument_array: None,
+                    indirect_argument_array_size: None,
+                    tools_info: None,
+                }),
+            }],
+        },
+    ];
+    let records = vec![
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer_resource("indirect", 256, md::HeapType::Default),
+            created: 1,
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: buffer_resource("scratch", 256, md::HeapType::Default),
+            created: 1,
+        },
+        md::Record::DescriptorHeap {
+            id: id(9),
+            heap: md::DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 8,
+                flags: 1,
+                node_mask: 0,
+            },
+        },
+        md::Record::StateObject {
+            id: id(10),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 0,
+                    roots: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    subobjects: vec![
+                        md::StateSubobject::GlobalSerializedRootSignature {
+                            blob: vec![1, 2, 3],
+                        },
+                        md::StateSubobject::PartialGraphicsProgram {
+                            program_name: "VSOnly".to_owned(),
+                            exports: vec!["VSMain".to_owned()],
+                            subobjects: vec![0],
+                            program_type: 1,
+                        },
+                        md::StateSubobject::OutputLinkageSignature {
+                            elements: vec![md::OutputLinkageElement {
+                                semantic_name: "TEXCOORD".to_owned(),
+                                semantic_index: 0,
+                                start_component: 0,
+                                component_count: 2,
+                            }],
+                        },
+                        md::StateSubobject::PrerasterizationOutputLinkageSignature {
+                            elements: Vec::new(),
+                        },
+                        md::StateSubobject::PrerasterizationShadersPartialProgramFields {
+                            exclude_ps: false,
+                            late_link_input_layout_subobject: true,
+                        },
+                        md::StateSubobject::PixelShaderPartialProgramFields {
+                            line_rasterization_mode: 0,
+                            forced_sample_count: 0,
+                            alpha_to_coverage_enable: false,
+                            dual_source_blend_enable: false,
+                            late_link_rasterizer_subobject: true,
+                            late_link_blend_subobject: true,
+                            late_link_sample_mask_subobject: false,
+                            late_link_sample_desc_subobject: false,
+                            late_link_depth_stencil_format_subobject: false,
+                            late_link_render_target_format_subobject: true,
+                            late_link_depth_stencil_subobject: false,
+                        },
+                        md::StateSubobject::MlirProgram {
+                            program_name: "Graph".to_owned(),
+                            bytecode: vec![7, 8, 9],
+                        },
+                        md::StateSubobject::LocalSerializedRootSignature { blob: Vec::new() },
+                    ],
+                },
+            },
+        },
+        md::Record::Queue {
+            id: id(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands: commands.clone(),
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    let capture = load_records(&scratch.dir, "preview", &records).unwrap();
+    assert_eq!(capture.frames[&1].commands().count(), commands.len());
+    assert!(validate_text(&capture).contains("stateObjects 1"));
+    let bad_range_command = md::Command::CopyDescriptors {
+        heap_type: 0,
+        ranges: vec![md::CopyDescriptorsRange {
+            num_descriptors: 4,
+            destination: md::DescriptorRef {
+                heap: id(9),
+                index: 6,
+            },
+            source: md::DescriptorRef {
+                heap: id(9),
+                index: 0,
+            },
+        }],
+    };
+    let mut invalid = records.clone();
+    for record in &mut invalid {
+        if let md::Record::Submission {
+            submission: md::Submission::Execute { commands, .. },
+            ..
+        } = record
+        {
+            commands.retain(|command| {
+                !matches!(
+                    command,
+                    md::Command::CopyDescriptors { .. }
+                        | md::Command::ExecuteIndirectRtasOperations { .. }
+                )
+            });
+            commands.push(bad_range_command.clone());
+        }
+    }
+    assert!(
+        load_records(&scratch.dir, "bad-range", &invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds heap capacity")
+    );
+    let mut missing = records.clone();
+    missing.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Resource { id: resource, .. } if *resource == id(2)
+        )
+    });
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-resource", &missing),
+        Err(Error::MissingResource { resource: 2 })
+    ));
+}

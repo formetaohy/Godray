@@ -22,9 +22,9 @@ pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
 pub use agility::{ApplicationIdentity, PsdbBinding, ShaderCacheFileDesc, ShaderCacheSessionDesc};
 pub use command::{
     AtomicCopyDependency, BarrierSubresourceRange, BoundRenderTargetClear, Box3D, BufferFillDesc,
-    BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, DiscardRegion,
-    EnhancedBarrier, FenceWait, IndexBufferView, LinearAlgebraMatrixConversion, Rect,
-    RenderPassBeginningAccess, RenderPassDepthStencil, RenderPassEndingAccess,
+    BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, CopyDescriptorsRange,
+    DiscardRegion, EnhancedBarrier, FenceWait, IndexBufferView, LinearAlgebraMatrixConversion,
+    Rect, RenderPassBeginningAccess, RenderPassDepthStencil, RenderPassEndingAccess,
     RenderPassRenderTarget, RenderPassResolve, RenderPassResolveSubresource, ResourceBarrier,
     ResourceCopyPair, RootBufferViewKind, SamplePosition, StreamOutputTarget, SubresourceFootprint,
     TextureCopyBatch, TextureCopyDesc, TextureCopyLocation, TextureCopyRegion, VertexBufferView,
@@ -53,6 +53,8 @@ pub use queue::{
 pub use raytracing::{
     AabbGeometry, AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,
     AccelerationStructureGeometry, AccelerationStructureInputs, DispatchRaysDesc, PostbuildInfo,
+    RtAsAccess, RtAsBatchedOperationData, RtAsClusterLimits, RtAsOperationData, RtAsOperationDesc,
+    RtAsOperationInputs, RtAsOperationPrebuildInfo, RtAsPartitionedTlasOperationData,
     TrianglesGeometry,
 };
 pub use resource::{
@@ -61,11 +63,14 @@ pub use resource::{
     ResourcePlacement, TEXTURE_LAYOUT_GUID, TextureDesc, TextureDimension,
 };
 pub use state_object::{
-    IdentifierKind, NodeId, NodeOutputOverride, NodeOverrides, ShaderExport, StateObject,
-    StateObjectDesc, StateObjectIdentifier, StateSubobject, WorkGraphNode,
+    IdentifierKind, NodeId, NodeOutputOverride, NodeOverrides, OutputLinkageElement, ShaderExport,
+    StateObject, StateObjectDesc, StateObjectIdentifier, StateSubobject, WorkGraphNode,
 };
 pub use swapchain::{Present, SwapchainDesc};
-pub use workgraph::{DispatchGraphInput, NodeCpuInput, ProgramIdentifier, SetProgram};
+pub use workgraph::{
+    DispatchGraphInput, MlirProgramBinding, MlirProgramBindingValue, NodeCpuInput,
+    ProgramIdentifier, SetProgram,
+};
 
 use crate::error::{Error, Result};
 use crate::stage::ContentStage;

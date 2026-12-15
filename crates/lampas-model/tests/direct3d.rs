@@ -2109,3 +2109,279 @@ fn direct3d_agility_records_and_commands_round_trip() {
         },
     });
 }
+
+#[test]
+fn direct3d_indirect_rtas_copy_descriptors_mlir_and_partial_program_records_round_trip() {
+    let address = md::BufferAddress {
+        resource: id(1),
+        offset: 16,
+    };
+    let limits = md::RtAsClusterLimits {
+        max_arg_count: 4,
+        max_geometry_index_value: 8,
+        max_unique_geometry_index_and_flags_count_per_cluster: 8,
+        max_triangle_count_per_cluster: 256,
+        max_unique_vertex_index_count_per_cluster: 256,
+        max_total_triangle_count: 1024,
+        max_sum_of_unique_vertex_index_counts: 1024,
+        max_opacity_micromap_indices_per_cluster: 256,
+    };
+    let operations = vec![
+        md::RtAsOperationDesc {
+            inputs: md::RtAsOperationInputs::MoveClusterObjects {
+                flags: 0x200,
+                max_arg_count: 2,
+                mode: 1,
+                move_type: 1,
+                max_bytes_moved: 65536,
+            },
+            data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                address_resolution_flags: 0,
+                batch_result_data: Some(address),
+                batch_scratch_data: Some(address),
+                result_address_array: Some(md::BufferStride {
+                    address,
+                    stride: 16,
+                }),
+                result_size_array: Some(md::BufferStride { address, stride: 8 }),
+                indirect_argument_array: Some(md::BufferStride {
+                    address,
+                    stride: 32,
+                }),
+                indirect_argument_array_size: Some(address),
+                tools_info: Some(address),
+            }),
+        },
+        md::RtAsOperationDesc {
+            inputs: md::RtAsOperationInputs::BuildBlasFromClas {
+                flags: 4,
+                max_arg_count: 3,
+                mode: 1,
+                max_total_clas_count: 12,
+                max_clas_count_per_arg: 4,
+            },
+            data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                address_resolution_flags: 0x3f,
+                batch_result_data: None,
+                batch_scratch_data: None,
+                result_address_array: None,
+                result_size_array: None,
+                indirect_argument_array: None,
+                indirect_argument_array_size: None,
+                tools_info: None,
+            }),
+        },
+        md::RtAsOperationDesc {
+            inputs: md::RtAsOperationInputs::BuildClasFromTriangles {
+                cluster_limits: limits,
+                flags: 0x404,
+                mode: 1,
+                vertex_format: 14,
+                index_format: 2,
+                geometry_index_and_flags_index_format: 2,
+                opacity_micromap_index_format: 2,
+                position_parameter: 11,
+            },
+            data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                address_resolution_flags: 0,
+                batch_result_data: Some(address),
+                batch_scratch_data: None,
+                result_address_array: None,
+                result_size_array: None,
+                indirect_argument_array: None,
+                indirect_argument_array_size: None,
+                tools_info: None,
+            }),
+        },
+        md::RtAsOperationDesc {
+            inputs: md::RtAsOperationInputs::BuildClusterTemplatesFromTriangles {
+                cluster_limits: limits,
+                flags: 4,
+                mode: 1,
+                vertex_hint_format: 2,
+                vertex_instantiation_format: 14,
+                index_format: 2,
+                geometry_index_and_flags_index_format: 2,
+                opacity_micromap_index_format: 0,
+            },
+            data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                address_resolution_flags: 0,
+                batch_result_data: Some(address),
+                batch_scratch_data: Some(address),
+                result_address_array: None,
+                result_size_array: None,
+                indirect_argument_array: None,
+                indirect_argument_array_size: None,
+                tools_info: None,
+            }),
+        },
+        md::RtAsOperationDesc {
+            inputs: md::RtAsOperationInputs::InstantiateClusterTemplates {
+                cluster_limits: limits,
+                flags: 4,
+                mode: 1,
+                vertex_source_format: 2,
+            },
+            data: md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                address_resolution_flags: 0,
+                batch_result_data: Some(address),
+                batch_scratch_data: None,
+                result_address_array: None,
+                result_size_array: None,
+                indirect_argument_array: None,
+                indirect_argument_array_size: None,
+                tools_info: None,
+            }),
+        },
+        md::RtAsOperationDesc {
+            inputs: md::RtAsOperationInputs::PartitionedTlas {
+                flags: 5,
+                instance_count: 100,
+                max_instance_per_partition_count: 32,
+                partition_count: 4,
+                max_instance_in_global_partition_count: 8,
+            },
+            data: md::RtAsOperationData::PartitionedTlas(md::RtAsPartitionedTlasOperationData {
+                source: Some(address),
+                destination: Some(address),
+                scratch: Some(address),
+                indirect_operation_count: Some(address),
+                indirect_operations: Some(address),
+            }),
+        },
+    ];
+    let commands = vec![
+        md::Command::CopyDescriptors {
+            heap_type: 0,
+            ranges: vec![md::CopyDescriptorsRange {
+                num_descriptors: 4,
+                destination: md::DescriptorRef {
+                    heap: id(20),
+                    index: 0,
+                },
+                source: md::DescriptorRef {
+                    heap: id(20),
+                    index: 8,
+                },
+            }],
+        },
+        md::Command::ExecuteIndirectRtasOperations {
+            operations,
+            flags: 0,
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::MlirProgram {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [20, 21, 22, 23],
+                },
+                flags: 0,
+            },
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::MlirProgram(vec![
+                md::MlirProgramBinding {
+                    bind_point_index: 0,
+                    flags: 1,
+                    value: md::MlirProgramBindingValue::GpuVirtualAddress(md::BufferRange {
+                        address,
+                        size: 256,
+                    }),
+                },
+                md::MlirProgramBinding {
+                    bind_point_index: 1,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::GpuDescriptor(md::DescriptorRef {
+                        heap: id(20),
+                        index: 2,
+                    }),
+                },
+                md::MlirProgramBinding {
+                    bind_point_index: 2,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::Cpu(vec![1, 2, 3, 4]),
+                },
+            ]),
+        },
+        md::Command::EnhancedBarriers {
+            barriers: vec![md::EnhancedBarrier::DescriptorHeap {
+                descriptor: md::DescriptorRef {
+                    heap: id(20),
+                    index: 0,
+                },
+                num_descriptors: 8,
+                sync_before: 4,
+                sync_after: 8,
+                access_before: 16,
+                access_after: 128,
+            }],
+        },
+    ];
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Execute {
+            queue: id(30),
+            commands,
+        },
+    });
+    let subobjects = vec![
+        md::StateSubobject::GlobalSerializedRootSignature {
+            blob: vec![1, 2, 3],
+        },
+        md::StateSubobject::LocalSerializedRootSignature { blob: vec![4, 5] },
+        md::StateSubobject::PartialGraphicsProgram {
+            program_name: "VSOnly".to_owned(),
+            exports: vec!["VSMain".to_owned()],
+            subobjects: vec![0, 1],
+            program_type: 1,
+        },
+        md::StateSubobject::OutputLinkageSignature {
+            elements: vec![md::OutputLinkageElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 1,
+                start_component: 0,
+                component_count: 2,
+            }],
+        },
+        md::StateSubobject::PrerasterizationOutputLinkageSignature {
+            elements: vec![md::OutputLinkageElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                start_component: 0,
+                component_count: 4,
+            }],
+        },
+        md::StateSubobject::PrerasterizationShadersPartialProgramFields {
+            exclude_ps: true,
+            late_link_input_layout_subobject: false,
+        },
+        md::StateSubobject::PixelShaderPartialProgramFields {
+            line_rasterization_mode: 2,
+            forced_sample_count: 4,
+            alpha_to_coverage_enable: true,
+            dual_source_blend_enable: false,
+            late_link_rasterizer_subobject: true,
+            late_link_blend_subobject: false,
+            late_link_sample_mask_subobject: true,
+            late_link_sample_desc_subobject: false,
+            late_link_depth_stencil_format_subobject: true,
+            late_link_render_target_format_subobject: false,
+            late_link_depth_stencil_subobject: true,
+        },
+        md::StateSubobject::MlirProgram {
+            program_name: "Graph".to_owned(),
+            bytecode: vec![7, 8, 9, 10],
+        },
+    ];
+    let roots = (0..subobjects.len() as u32).collect();
+    round_trip(md::Record::StateObject {
+        id: id(40),
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 4,
+                roots,
+                subobjects,
+            },
+        },
+    });
+}

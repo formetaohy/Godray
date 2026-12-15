@@ -249,6 +249,16 @@ pub fn set_program_from_windows(
     desc: &D3D12_SET_PROGRAM_DESC,
     resolve: &mut ResolveAddress<'_>,
 ) -> Result<md::SetProgram, String> {
+    if desc.Type.0 == 6 {
+        let raw = unsafe {
+            &*(std::ptr::from_ref(desc).cast::<crate::windows::agility::SetProgramDesc>())
+        };
+        let value = unsafe { raw.data.mlir_program };
+        return Ok(md::SetProgram::MlirProgram {
+            program_identifier: program_identifier_from_windows(&value.program_identifier),
+            flags: value.flags as u32,
+        });
+    }
     match desc.Type {
         D3D12_PROGRAM_TYPE_GENERIC_PIPELINE => {
             let value = unsafe { desc.Anonymous.GenericPipeline };
@@ -321,7 +331,73 @@ fn node_cpu_from_windows(value: &D3D12_NODE_CPU_INPUT) -> Result<md::NodeCpuInpu
 pub fn dispatch_graph_from_windows(
     desc: &D3D12_DISPATCH_GRAPH_DESC,
     resolve: &mut ResolveAddress<'_>,
+    resolve_descriptor: &mut dyn FnMut(u64) -> Result<md::DescriptorRef, String>,
 ) -> Result<md::DispatchGraphInput, String> {
+    if desc.Mode.0 == 4 {
+        let raw = unsafe {
+            &*(std::ptr::from_ref(desc).cast::<crate::windows::agility::DispatchGraphDesc>())
+        };
+        let bindings = unsafe { raw.data.mlir_program_bindings };
+        if bindings.num_bindings != 0 && bindings.bindings.is_null() {
+            return Err("Direct3D 12 MLIR program bindings are null".to_owned());
+        }
+        let mut model = Vec::with_capacity(bindings.num_bindings as usize);
+        if bindings.num_bindings != 0 {
+            for binding in unsafe {
+                std::slice::from_raw_parts(bindings.bindings, bindings.num_bindings as usize)
+            } {
+                let value = match binding.kind {
+                    0 => {
+                        let range = unsafe { binding.data.gpu_virtual_address_binding };
+                        let address =
+                            resolve_optional(range.StartAddress, resolve)?.ok_or_else(|| {
+                                "Direct3D 12 MLIR GPU virtual address binding is null".to_owned()
+                            })?;
+                        md::MlirProgramBindingValue::GpuVirtualAddress(md::BufferRange {
+                            address,
+                            size: range.SizeInBytes,
+                        })
+                    }
+                    1 => {
+                        let handle = unsafe { binding.data.gpu_descriptor_binding };
+                        if handle.ptr == 0 {
+                            return Err(
+                                "Direct3D 12 MLIR GPU descriptor binding is null".to_owned()
+                            );
+                        }
+                        md::MlirProgramBindingValue::GpuDescriptor(resolve_descriptor(handle.ptr)?)
+                    }
+                    2 => {
+                        let cpu = unsafe { binding.data.cpu_binding };
+                        if cpu.data_size_in_bytes != 0 && cpu.data.is_null() {
+                            return Err("Direct3D 12 MLIR CPU binding data is null".to_owned());
+                        }
+                        let length = usize::try_from(cpu.data_size_in_bytes).map_err(|_| {
+                            "Direct3D 12 MLIR CPU binding exceeds host size".to_owned()
+                        })?;
+                        let data = if length == 0 {
+                            Vec::new()
+                        } else {
+                            unsafe { std::slice::from_raw_parts(cpu.data.cast::<u8>(), length) }
+                                .to_vec()
+                        };
+                        md::MlirProgramBindingValue::Cpu(data)
+                    }
+                    other => {
+                        return Err(format!(
+                            "Direct3D 12 MLIR binding type {other} is not supported"
+                        ));
+                    }
+                };
+                model.push(md::MlirProgramBinding {
+                    bind_point_index: binding.bind_point_index,
+                    flags: binding.flags as u32,
+                    value,
+                });
+            }
+        }
+        return Ok(md::DispatchGraphInput::MlirProgram(model));
+    }
     match desc.Mode {
         D3D12_DISPATCH_MODE_NODE_CPU_INPUT => {
             let value = unsafe { desc.Anonymous.NodeCPUInput };
@@ -382,4 +458,191 @@ pub fn read_identifier_bytes(pointer: *const c_void) -> Vec<u8> {
         return Vec::new();
     }
     unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 32).to_vec() }
+}
+
+pub fn rtas_operations_from_windows(
+    descs: *const crate::windows::agility::RtAsOperationDesc,
+    count: u32,
+    resolve: &mut ResolveAddress<'_>,
+) -> Result<Vec<md::RtAsOperationDesc>, String> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if descs.is_null() {
+        return Err(
+            "Direct3D 12 ExecuteIndirectRTASOperations received null descriptors".to_owned(),
+        );
+    }
+    let mut operations = Vec::with_capacity(count as usize);
+    for desc in unsafe { std::slice::from_raw_parts(descs, count as usize) } {
+        let kind = desc.inputs.kind;
+        let pointer = unsafe { desc.inputs.data.clas_desc };
+        let require = |pointer: *const c_void, what: &str| {
+            if pointer.is_null() {
+                Err(format!("Direct3D 12 RTAS {what} inputs are null"))
+            } else {
+                Ok(())
+            }
+        };
+        let inputs = match kind {
+            0 => {
+                require(pointer.cast(), "move cluster objects")?;
+                let value =
+                    unsafe { &*pointer.cast::<crate::windows::agility::RtAsClusterMovesDesc>() };
+                md::RtAsOperationInputs::MoveClusterObjects {
+                    flags: value.flags as u32,
+                    max_arg_count: value.max_arg_count,
+                    mode: value.mode as u32,
+                    move_type: value.move_type as u32,
+                    max_bytes_moved: value.max_bytes_moved,
+                }
+            }
+            1 => {
+                require(pointer.cast(), "build BLAS from CLAS")?;
+                let value =
+                    unsafe { &*pointer.cast::<crate::windows::agility::RtAsClasInputsDesc>() };
+                md::RtAsOperationInputs::BuildBlasFromClas {
+                    flags: value.flags as u32,
+                    max_arg_count: value.max_arg_count,
+                    mode: value.mode as u32,
+                    max_total_clas_count: value.max_total_clas_count,
+                    max_clas_count_per_arg: value.max_clas_count_per_arg,
+                }
+            }
+            2 => {
+                require(pointer.cast(), "build CLAS from triangles")?;
+                let value = unsafe {
+                    &*pointer.cast::<crate::windows::agility::RtAsClusterTrianglesInputsDesc>()
+                };
+                md::RtAsOperationInputs::BuildClasFromTriangles {
+                    cluster_limits: rtas_cluster_limits(value.cluster_limits),
+                    flags: value.flags as u32,
+                    mode: value.mode as u32,
+                    vertex_format: value.vertex_format as u32,
+                    index_format: value.index_format as u32,
+                    geometry_index_and_flags_index_format: value
+                        .geometry_index_and_flags_index_format
+                        as u32,
+                    opacity_micromap_index_format: value.opacity_micromap_index_format as u32,
+                    position_parameter: value.position_parameter,
+                }
+            }
+            3 => {
+                require(pointer.cast(), "build cluster templates from triangles")?;
+                let value = unsafe {
+                    &*pointer
+                        .cast::<crate::windows::agility::RtAsClusterTemplateTrianglesInputsDesc>()
+                };
+                md::RtAsOperationInputs::BuildClusterTemplatesFromTriangles {
+                    cluster_limits: rtas_cluster_limits(value.cluster_limits),
+                    flags: value.flags as u32,
+                    mode: value.mode as u32,
+                    vertex_hint_format: value.vertex_hint_format as u32,
+                    vertex_instantiation_format: value.vertex_instantiation_format as u32,
+                    index_format: value.index_format as u32,
+                    geometry_index_and_flags_index_format: value
+                        .geometry_index_and_flags_index_format
+                        as u32,
+                    opacity_micromap_index_format: value.opacity_micromap_index_format as u32,
+                }
+            }
+            4 => {
+                require(pointer.cast(), "instantiate cluster templates")?;
+                let value = unsafe {
+                    &*pointer
+                        .cast::<crate::windows::agility::RtAsInstantiateClusterTemplateInputsDesc>()
+                };
+                md::RtAsOperationInputs::InstantiateClusterTemplates {
+                    cluster_limits: rtas_cluster_limits(value.cluster_limits),
+                    flags: value.flags as u32,
+                    mode: value.mode as u32,
+                    vertex_source_format: value.vertex_source_format as u32,
+                }
+            }
+            8 => {
+                require(pointer.cast(), "partitioned TLAS")?;
+                let value = unsafe {
+                    &*pointer.cast::<crate::windows::agility::RtAsPartitionedTlasInputsDesc>()
+                };
+                md::RtAsOperationInputs::PartitionedTlas {
+                    flags: value.flags as u32,
+                    instance_count: value.instance_count,
+                    max_instance_per_partition_count: value.max_instance_per_partition_count,
+                    partition_count: value.partition_count,
+                    max_instance_in_global_partition_count: value
+                        .max_instance_in_global_partition_count,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Direct3D 12 RTAS operation type {other} is not supported"
+                ));
+            }
+        };
+        let data = if inputs.uses_partitioned_tlas_data() {
+            let pointer = unsafe { desc.data.partitioned_tlas_operation_data };
+            require(pointer.cast(), "partitioned TLAS operation data")?;
+            let value = unsafe { &*pointer };
+            md::RtAsOperationData::PartitionedTlas(md::RtAsPartitionedTlasOperationData {
+                source: resolve_optional(value.source_acceleration_structure_data, resolve)?,
+                destination: resolve_optional(value.dest_acceleration_structure_data, resolve)?,
+                scratch: resolve_optional(value.scratch_acceleration_structure_data, resolve)?,
+                indirect_operation_count: resolve_optional(
+                    value.indirect_partitioned_tlas_op_count,
+                    resolve,
+                )?,
+                indirect_operations: resolve_optional(
+                    value.indirect_partitioned_tlas_ops,
+                    resolve,
+                )?,
+            })
+        } else {
+            let pointer = unsafe { desc.data.batched_operation_data };
+            require(pointer.cast(), "batched operation data")?;
+            let value = unsafe { &*pointer };
+            let resolve_stride = |value: crate::windows::agility::GpuVirtualAddressAndStride,
+                                  resolve: &mut ResolveAddress<'_>|
+             -> Result<Option<md::BufferStride>, String> {
+                let Some(address) = resolve_optional(value.start_address, resolve)? else {
+                    return Ok(None);
+                };
+                Ok(Some(md::BufferStride {
+                    address,
+                    stride: value.stride_in_bytes,
+                }))
+            };
+            let result_address_array = resolve_stride(value.result_address_array, resolve)?;
+            let result_size_array = resolve_stride(value.result_size_array, resolve)?;
+            let indirect_argument_array = resolve_stride(value.indirect_argument_array, resolve)?;
+            md::RtAsOperationData::Batched(md::RtAsBatchedOperationData {
+                address_resolution_flags: value.address_resolution_flags as u32,
+                batch_result_data: resolve_optional(value.batch_result_data, resolve)?,
+                batch_scratch_data: resolve_optional(value.batch_scratch_data, resolve)?,
+                result_address_array,
+                result_size_array,
+                indirect_argument_array,
+                indirect_argument_array_size: resolve_optional(
+                    value.indirect_argument_array_size,
+                    resolve,
+                )?,
+                tools_info: resolve_optional(value.tools_info, resolve)?,
+            })
+        };
+        operations.push(md::RtAsOperationDesc { inputs, data });
+    }
+    Ok(operations)
+}
+
+fn rtas_cluster_limits(value: crate::windows::agility::RtAsClusterLimits) -> md::RtAsClusterLimits {
+    md::RtAsClusterLimits {
+        max_arg_count: value.max_arg_count,
+        max_geometry_index_value: value.max_geometry_index_value,
+        max_unique_geometry_index_and_flags_count_per_cluster: value
+            .max_unique_geometry_index_and_flags_count_per_cluster,
+        max_triangle_count_per_cluster: value.max_triangle_count_per_cluster,
+        max_unique_vertex_index_count_per_cluster: value.max_unique_vertex_index_count_per_cluster,
+        max_total_triangle_count: value.max_total_triangle_count,
+        max_sum_of_unique_vertex_index_counts: value.max_sum_of_unique_vertex_index_counts,
+        max_opacity_micromap_indices_per_cluster: value.max_opacity_micromap_indices_per_cluster,
+    }
 }

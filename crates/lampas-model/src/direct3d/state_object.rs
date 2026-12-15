@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+﻿use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::{get_option_object, put_option_object};
@@ -179,6 +179,33 @@ impl WorkGraphNode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputLinkageElement {
+    pub semantic_name: String,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+}
+
+impl OutputLinkageElement {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.semantic_name)?;
+        writer.u32(self.semantic_index);
+        writer.u8(self.start_component);
+        writer.u8(self.component_count);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            semantic_name: reader.string()?,
+            semantic_index: reader.u32()?,
+            start_component: reader.u8()?,
+            component_count: reader.u8()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateSubobject {
     StateObjectConfig {
         flags: u32,
@@ -243,6 +270,45 @@ pub enum StateSubobject {
         session: Option<ObjectId>,
         flags: u32,
     },
+    GlobalSerializedRootSignature {
+        blob: Vec<u8>,
+    },
+    LocalSerializedRootSignature {
+        blob: Vec<u8>,
+    },
+    PartialGraphicsProgram {
+        program_name: String,
+        exports: Vec<String>,
+        subobjects: Vec<u32>,
+        program_type: u32,
+    },
+    OutputLinkageSignature {
+        elements: Vec<OutputLinkageElement>,
+    },
+    PrerasterizationOutputLinkageSignature {
+        elements: Vec<OutputLinkageElement>,
+    },
+    PrerasterizationShadersPartialProgramFields {
+        exclude_ps: bool,
+        late_link_input_layout_subobject: bool,
+    },
+    PixelShaderPartialProgramFields {
+        line_rasterization_mode: u32,
+        forced_sample_count: u32,
+        alpha_to_coverage_enable: bool,
+        dual_source_blend_enable: bool,
+        late_link_rasterizer_subobject: bool,
+        late_link_blend_subobject: bool,
+        late_link_sample_mask_subobject: bool,
+        late_link_sample_desc_subobject: bool,
+        late_link_depth_stencil_format_subobject: bool,
+        late_link_render_target_format_subobject: bool,
+        late_link_depth_stencil_subobject: bool,
+    },
+    MlirProgram {
+        program_name: String,
+        bytecode: Vec<u8>,
+    },
 }
 
 impl StateSubobject {
@@ -264,6 +330,14 @@ impl StateSubobject {
             Self::GenericProgram { .. } => 13,
             Self::WorkGraph { .. } => 14,
             Self::Psdb { .. } => 15,
+            Self::GlobalSerializedRootSignature { .. } => 16,
+            Self::LocalSerializedRootSignature { .. } => 17,
+            Self::PartialGraphicsProgram { .. } => 18,
+            Self::OutputLinkageSignature { .. } => 19,
+            Self::PrerasterizationOutputLinkageSignature { .. } => 20,
+            Self::PrerasterizationShadersPartialProgramFields { .. } => 21,
+            Self::PixelShaderPartialProgramFields { .. } => 22,
+            Self::MlirProgram { .. } => 23,
         }
     }
 
@@ -359,6 +433,72 @@ impl StateSubobject {
                 put_option_object(writer, *session);
                 writer.u32(*flags);
             }
+            Self::GlobalSerializedRootSignature { blob }
+            | Self::LocalSerializedRootSignature { blob } => {
+                writer.count(blob.len())?;
+                writer.bytes(blob);
+            }
+            Self::PartialGraphicsProgram {
+                program_name,
+                exports,
+                subobjects,
+                program_type,
+            } => {
+                writer.string(program_name)?;
+                put_strings(writer, exports)?;
+                writer.count(subobjects.len())?;
+                for subobject in subobjects {
+                    writer.u32(*subobject);
+                }
+                writer.u32(*program_type);
+            }
+            Self::OutputLinkageSignature { elements }
+            | Self::PrerasterizationOutputLinkageSignature { elements } => {
+                writer.count(elements.len())?;
+                for element in elements {
+                    element.encode(writer)?;
+                }
+            }
+            Self::PrerasterizationShadersPartialProgramFields {
+                exclude_ps,
+                late_link_input_layout_subobject,
+            } => {
+                writer.bool(*exclude_ps);
+                writer.bool(*late_link_input_layout_subobject);
+            }
+            Self::PixelShaderPartialProgramFields {
+                line_rasterization_mode,
+                forced_sample_count,
+                alpha_to_coverage_enable,
+                dual_source_blend_enable,
+                late_link_rasterizer_subobject,
+                late_link_blend_subobject,
+                late_link_sample_mask_subobject,
+                late_link_sample_desc_subobject,
+                late_link_depth_stencil_format_subobject,
+                late_link_render_target_format_subobject,
+                late_link_depth_stencil_subobject,
+            } => {
+                writer.u32(*line_rasterization_mode);
+                writer.u32(*forced_sample_count);
+                writer.bool(*alpha_to_coverage_enable);
+                writer.bool(*dual_source_blend_enable);
+                writer.bool(*late_link_rasterizer_subobject);
+                writer.bool(*late_link_blend_subobject);
+                writer.bool(*late_link_sample_mask_subobject);
+                writer.bool(*late_link_sample_desc_subobject);
+                writer.bool(*late_link_depth_stencil_format_subobject);
+                writer.bool(*late_link_render_target_format_subobject);
+                writer.bool(*late_link_depth_stencil_subobject);
+            }
+            Self::MlirProgram {
+                program_name,
+                bytecode,
+            } => {
+                writer.string(program_name)?;
+                writer.count(bytecode.len())?;
+                writer.bytes(bytecode);
+            }
         }
         Ok(())
     }
@@ -450,6 +590,54 @@ impl StateSubobject {
             15 => Ok(Self::Psdb {
                 session: get_option_object(reader)?,
                 flags: reader.u32()?,
+            }),
+            16 => Ok(Self::GlobalSerializedRootSignature {
+                blob: reader.bytes()?,
+            }),
+            17 => Ok(Self::LocalSerializedRootSignature {
+                blob: reader.bytes()?,
+            }),
+            18 => {
+                let program_name = reader.string()?;
+                let exports = get_strings(reader)?;
+                let count = reader.count()?;
+                let mut subobjects = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    subobjects.push(reader.u32()?);
+                }
+                Ok(Self::PartialGraphicsProgram {
+                    program_name,
+                    exports,
+                    subobjects,
+                    program_type: reader.u32()?,
+                })
+            }
+            19 => Ok(Self::OutputLinkageSignature {
+                elements: get_linkage_elements(reader)?,
+            }),
+            20 => Ok(Self::PrerasterizationOutputLinkageSignature {
+                elements: get_linkage_elements(reader)?,
+            }),
+            21 => Ok(Self::PrerasterizationShadersPartialProgramFields {
+                exclude_ps: reader.bool()?,
+                late_link_input_layout_subobject: reader.bool()?,
+            }),
+            22 => Ok(Self::PixelShaderPartialProgramFields {
+                line_rasterization_mode: reader.u32()?,
+                forced_sample_count: reader.u32()?,
+                alpha_to_coverage_enable: reader.bool()?,
+                dual_source_blend_enable: reader.bool()?,
+                late_link_rasterizer_subobject: reader.bool()?,
+                late_link_blend_subobject: reader.bool()?,
+                late_link_sample_mask_subobject: reader.bool()?,
+                late_link_sample_desc_subobject: reader.bool()?,
+                late_link_depth_stencil_format_subobject: reader.bool()?,
+                late_link_render_target_format_subobject: reader.bool()?,
+                late_link_depth_stencil_subobject: reader.bool()?,
+            }),
+            23 => Ok(Self::MlirProgram {
+                program_name: reader.string()?,
+                bytecode: reader.bytes()?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d state subobject",
@@ -620,6 +808,15 @@ fn put_strings(writer: &mut Writer, values: &[String]) -> Result<()> {
         writer.string(value)?;
     }
     Ok(())
+}
+
+fn get_linkage_elements(reader: &mut Reader<'_>) -> Result<Vec<OutputLinkageElement>> {
+    let count = reader.count()?;
+    let mut elements = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        elements.push(OutputLinkageElement::decode(reader)?);
+    }
+    Ok(elements)
 }
 
 fn get_strings(reader: &mut Reader<'_>) -> Result<Vec<String>> {

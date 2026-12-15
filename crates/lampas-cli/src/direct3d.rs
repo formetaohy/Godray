@@ -596,7 +596,8 @@ pub(crate) fn command_resources(
                 match barrier {
                     md::EnhancedBarrier::Texture { resource, .. }
                     | md::EnhancedBarrier::Buffer { resource, .. } => out.push(*resource),
-                    md::EnhancedBarrier::Global { .. } => {}
+                    md::EnhancedBarrier::Global { .. }
+                    | md::EnhancedBarrier::DescriptorHeap { .. } => {}
                 }
             }
         }
@@ -699,7 +700,27 @@ pub(crate) fn command_resources(
                 out.push(address.resource);
             }
             md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
+            md::DispatchGraphInput::MlirProgram(bindings) => {
+                for binding in bindings {
+                    match &binding.value {
+                        md::MlirProgramBindingValue::GpuVirtualAddress(range) => {
+                            out.push(range.address.resource);
+                        }
+                        md::MlirProgramBindingValue::GpuDescriptor(reference) => {
+                            pushed_descriptor_resources(capture, frame, *reference, &mut out);
+                        }
+                        md::MlirProgramBindingValue::Cpu(_) => {}
+                    }
+                }
+            }
         },
+        md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
+            for operation in operations {
+                for (address, _) in operation.addresses() {
+                    out.push(address.resource);
+                }
+            }
+        }
         md::Command::BeginRenderPass {
             render_targets,
             depth_stencil,
@@ -803,7 +824,8 @@ pub(crate) fn command_resources(
                 match barrier {
                     md::EnhancedBarrier::Texture { resource, .. }
                     | md::EnhancedBarrier::Buffer { resource, .. } => out.push(*resource),
-                    md::EnhancedBarrier::Global { .. } => {}
+                    md::EnhancedBarrier::Global { .. }
+                    | md::EnhancedBarrier::DescriptorHeap { .. } => {}
                 }
             }
         }
@@ -813,6 +835,7 @@ pub(crate) fn command_resources(
                 out.push(conversion.destination.resource);
             }
         }
+        md::Command::CopyDescriptors { .. } => {}
         md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
@@ -896,6 +919,18 @@ fn describe_enhanced_barrier(barrier: &md::EnhancedBarrier) -> String {
         } => format!(
             "buffer {}@{offset}+{size} sync {sync_before:#x}->{sync_after:#x} access {access_before:#x}->{access_after:#x}",
             resource.raw()
+        ),
+        md::EnhancedBarrier::DescriptorHeap {
+            descriptor,
+            num_descriptors,
+            sync_before,
+            sync_after,
+            access_before,
+            access_after,
+        } => format!(
+            "descriptor-heap {}:{} count {num_descriptors} sync {sync_before:#x}->{sync_after:#x} access {access_before:#x}->{access_after:#x}",
+            descriptor.heap.raw(),
+            descriptor.index
         ),
     }
 }
@@ -1399,6 +1434,9 @@ pub(crate) fn command_description(command: &md::Command) -> String {
                 backing_memory.is_some(),
                 node_local_root_arguments_table.is_some()
             ),
+            md::SetProgram::MlirProgram { flags, .. } => {
+                format!("set-program mlir flags {flags:#x}")
+            }
         },
         md::Command::DispatchGraph { input } => match input {
             md::DispatchGraphInput::NodeCpu(node) => format!(
@@ -1418,6 +1456,9 @@ pub(crate) fn command_description(command: &md::Command) -> String {
                 address.resource.raw(),
                 address.offset
             ),
+            md::DispatchGraphInput::MlirProgram(bindings) => {
+                format!("dispatch-graph mlir bindings {}", bindings.len())
+            }
         },
         md::Command::BeginRenderPass {
             render_targets,
@@ -1560,6 +1601,22 @@ pub(crate) fn command_description(command: &md::Command) -> String {
                     item.destination.resource.raw(),
                     item.destination.offset
                 )
+            )
+        ),
+        md::Command::CopyDescriptors { heap_type, ranges } => format!(
+            "copy-descriptors type {heap_type} ranges {} descriptors {}",
+            ranges.len(),
+            ranges
+                .iter()
+                .map(|range| range.num_descriptors)
+                .sum::<u32>()
+        ),
+        md::Command::ExecuteIndirectRtasOperations { operations, flags } => format!(
+            "execute-indirect-rtas count {} flags {flags:#x} first {}",
+            operations.len(),
+            operations.first().map_or_else(
+                || "none".to_owned(),
+                |operation| format!("{:#x}", operation.inputs.operation_type())
             )
         ),
     }
