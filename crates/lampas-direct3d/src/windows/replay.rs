@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLO
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 
 use crate::file::{Capture, Error, Frame};
 use crate::windows::barrier as barrier_state;
@@ -33,6 +33,23 @@ pub struct Comparison {
     pub differing: u64,
     pub differing_resources: Vec<u32>,
     pub identical: bool,
+    pub validation: Option<ValidationReport>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProfilePhase {
+    pub name: &'static str,
+    pub nanos: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub frame: u32,
+    pub phases: Vec<ProfilePhase>,
+    pub commands: usize,
+    pub resources: usize,
+    pub submissions: usize,
+    pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
 }
 
@@ -315,6 +332,7 @@ struct ReplayState {
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
     query_heaps: BTreeMap<ObjectId, ID3D12QueryHeap>,
     command_signatures: BTreeMap<ObjectId, ID3D12CommandSignature>,
+    meta_commands: BTreeMap<ObjectId, ID3D12MetaCommand>,
     in_flight: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
@@ -322,6 +340,83 @@ struct ReplayState {
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
     move |error| Error::Windows(format!("{operation} failed: {error}"))
+}
+
+fn bytes_to_guid(bytes: [u8; 16]) -> windows::core::GUID {
+    let mut guid = windows::core::GUID::default();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            std::ptr::from_mut(&mut guid).cast::<u8>(),
+            16,
+        );
+    }
+    guid
+}
+
+fn patch_meta_command_payload(
+    state: &ReplayState,
+    payload: &md::MetaCommandPayload,
+) -> Result<Vec<u8>, Error> {
+    let mut data = payload.data.clone();
+    for reference in &payload.references {
+        let offset = reference.offset() as usize;
+        let end = offset.checked_add(8).ok_or_else(|| {
+            Error::Windows("Direct3D 12 meta command reference offset overflow".to_owned())
+        })?;
+        if end > data.len() {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 meta command reference offset {offset} exceeds {} payload bytes",
+                data.len()
+            )));
+        }
+        let value = match reference {
+            md::MetaCommandReference::BufferAddress { address, .. } => {
+                state.buffer_address(*address)?
+            }
+            md::MetaCommandReference::CpuDescriptor { descriptor, .. } => {
+                state.cpu_handle(*descriptor)?.ptr as u64
+            }
+            md::MetaCommandReference::GpuDescriptor { descriptor, .. } => {
+                state.gpu_handle(*descriptor)?.ptr
+            }
+        };
+        data[offset..end].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(data)
+}
+
+fn create_root_signature(
+    device: &ID3D12Device,
+    root: &md::RootSignature,
+) -> Result<ID3D12RootSignature, Error> {
+    if let Some(library) = &root.library {
+        let mut wide: Vec<u16> = library.subobject_name.encode_utf16().collect();
+        wide.push(0);
+        let raw_device = Interface::as_raw(device);
+        let vtable = unsafe { &**(raw_device as *const *const ID3D12Device14_Vtbl) };
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            (vtable.CreateRootSignatureFromSubobjectInLibrary)(
+                raw_device,
+                root.node_mask,
+                library.blob.as_ptr().cast(),
+                library.blob.len(),
+                PCWSTR(wide.as_ptr()),
+                &ID3D12RootSignature::IID,
+                &mut raw,
+            )
+        };
+        if result.0 < 0 || raw.is_null() {
+            return Err(Error::Windows(format!(
+                "CreateRootSignatureFromSubobjectInLibrary failed: 0x{:08x}",
+                result.0
+            )));
+        }
+        return Ok(unsafe { ID3D12RootSignature::from_raw(raw) });
+    }
+    unsafe { device.CreateRootSignature(root.node_mask, &root.blob) }
+        .map_err(windows_error("CreateRootSignature"))
 }
 
 fn enable_debug_layer() -> Result<(), Error> {
@@ -409,6 +504,49 @@ unsafe fn resource_option(raw: *mut c_void) -> ManuallyDrop<Option<ID3D12Resourc
     })
 }
 
+fn create_replay_device(capture: &Capture, feature_level: u32) -> Result<ID3D12Device, Error> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    if let Some(info) = &capture.device
+        && let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
+    {
+        let mut index = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+            index += 1;
+            let Ok(description) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let luid = (u64::from(description.AdapterLuid.HighPart as u32) << 32)
+                | u64::from(description.AdapterLuid.LowPart);
+            if luid != info.adapter_luid {
+                continue;
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if unsafe {
+                D3D12CreateDevice(
+                    &adapter,
+                    D3D_FEATURE_LEVEL(feature_level as i32),
+                    &mut device,
+                )
+            }
+            .is_ok()
+                && let Some(device) = device
+            {
+                return Ok(device);
+            }
+        }
+    }
+    let mut device: Option<ID3D12Device> = None;
+    unsafe {
+        D3D12CreateDevice(
+            None::<&windows::core::IUnknown>,
+            D3D_FEATURE_LEVEL(feature_level as i32),
+            &mut device,
+        )
+    }
+    .map_err(|error| Error::Windows(format!("D3D12CreateDevice failed: {error}")))?;
+    device.ok_or_else(|| Error::Windows("D3D12CreateDevice returned no device".to_owned()))
+}
+
 impl ReplayState {
     fn multisampler(&mut self) -> Result<&mut Multisampler, Error> {
         if self.multisampler.is_none() {
@@ -429,17 +567,7 @@ impl ReplayState {
             .info
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
-        let mut device: Option<ID3D12Device> = None;
-        unsafe {
-            D3D12CreateDevice(
-                None::<&windows::core::IUnknown>,
-                D3D_FEATURE_LEVEL(feature as i32),
-                &mut device,
-            )
-        }
-        .map_err(|error| Error::Windows(format!("D3D12CreateDevice failed: {error}")))?;
-        let device = device
-            .ok_or_else(|| Error::Windows("D3D12CreateDevice returned no device".to_owned()))?;
+        let device = create_replay_device(capture, feature)?;
         let info_queue = if validate {
             let queue: ID3D12InfoQueue = device
                 .cast()
@@ -472,6 +600,7 @@ impl ReplayState {
             memory_heaps: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
             command_signatures: BTreeMap::new(),
+            meta_commands: BTreeMap::new(),
             in_flight: Vec::new(),
             info_queue,
             multisampler: None,
@@ -542,9 +671,7 @@ impl ReplayState {
             state.resources.insert(id, replay);
         }
         for (&id, root) in &capture.root_signatures {
-            let signature: ID3D12RootSignature =
-                unsafe { state.device.CreateRootSignature(root.node_mask, &root.blob) }
-                    .map_err(windows_error("CreateRootSignature"))?;
+            let signature = create_root_signature(&state.device, root)?;
             state.roots.insert(id, signature);
         }
         for (&id, model) in &capture.state_objects {
@@ -638,6 +765,39 @@ impl ReplayState {
                     increment,
                 },
             );
+        }
+        for (&id, model) in &capture.meta_commands {
+            let creation = patch_meta_command_payload(&state, &model.creation)?;
+            let command_id = bytes_to_guid(model.command_id);
+            let raw_device = Interface::as_raw(&state.device);
+            let vtable = unsafe { &**(raw_device as *const *const ID3D12Device5_Vtbl) };
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let pointer = if creation.is_empty() {
+                std::ptr::null()
+            } else {
+                creation.as_ptr().cast()
+            };
+            let result = unsafe {
+                (vtable.CreateMetaCommand)(
+                    raw_device,
+                    &command_id,
+                    model.node_mask,
+                    pointer,
+                    creation.len(),
+                    &ID3D12MetaCommand::IID,
+                    &mut raw,
+                )
+            };
+            if result.0 < 0 || raw.is_null() {
+                return Err(Error::Windows(format!(
+                    "CreateMetaCommand for meta command {} failed: 0x{:08x}",
+                    id.raw(),
+                    result.0
+                )));
+            }
+            state
+                .meta_commands
+                .insert(id, unsafe { ID3D12MetaCommand::from_raw(raw) });
         }
         for (&id, desc) in &capture.pipelines {
             let root_raw = desc.root_signature().map_or(std::ptr::null_mut(), |root| {
@@ -951,55 +1111,124 @@ fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation
 
 fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<ReplayResource, Error> {
     let windows_desc = resource::resource_to_windows(desc);
+    let windows_desc1 = resource::resource_to_windows1(desc);
     let clear = desc.clear.map(resource::clear_to_windows);
     let clear_pointer = clear.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let raw_device = Interface::as_raw(&state.device);
     let vtable = device_vtable(&state.device);
     let mut raw: *mut c_void = std::ptr::null_mut();
-    let result = match desc.placement {
-        md::ResourcePlacement::Committed => {
-            let properties = resource::heap_properties(desc.heap);
-            unsafe {
-                (vtable.CreateCommittedResource)(
+    let result = if let Some(layout) = desc.initial_layout {
+        let castable: Vec<DXGI_FORMAT> = desc
+            .castable_formats
+            .iter()
+            .map(|format| DXGI_FORMAT(*format as i32))
+            .collect();
+        let castable_count = castable.len() as u32;
+        let castable_pointer = if castable.is_empty() {
+            std::ptr::null()
+        } else {
+            castable.as_ptr()
+        };
+        let vtable10 = unsafe { &**(raw_device as *const *const ID3D12Device10_Vtbl) };
+        match desc.placement {
+            md::ResourcePlacement::Committed => {
+                let properties = resource::heap_properties(desc.heap);
+                unsafe {
+                    (vtable10.CreateCommittedResource3)(
+                        raw_device,
+                        &properties,
+                        D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                        &windows_desc1,
+                        D3D12_BARRIER_LAYOUT(layout as i32),
+                        clear_pointer,
+                        std::ptr::null_mut(),
+                        castable_count,
+                        castable_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Placed { heap, offset } => {
+                let heap_ref = state
+                    .memory_heaps
+                    .get(&heap)
+                    .ok_or(Error::MissingHeap { heap: heap.raw() })?;
+                unsafe {
+                    (vtable10.CreatePlacedResource2)(
+                        raw_device,
+                        Interface::as_raw(heap_ref),
+                        offset,
+                        &windows_desc1,
+                        D3D12_BARRIER_LAYOUT(layout as i32),
+                        clear_pointer,
+                        castable_count,
+                        castable_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Reserved => unsafe {
+                (vtable10.CreateReservedResource2)(
                     raw_device,
-                    &properties,
-                    D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                    &windows_desc,
+                    D3D12_BARRIER_LAYOUT(layout as i32),
+                    clear_pointer,
+                    std::ptr::null_mut(),
+                    castable_count,
+                    castable_pointer,
+                    &ID3D12Resource::IID,
+                    &mut raw,
+                )
+            },
+        }
+    } else {
+        match desc.placement {
+            md::ResourcePlacement::Committed => {
+                let properties = resource::heap_properties(desc.heap);
+                unsafe {
+                    (vtable.CreateCommittedResource)(
+                        raw_device,
+                        &properties,
+                        D3D12_HEAP_FLAGS(desc.heap_flags as i32),
+                        &windows_desc,
+                        D3D12_RESOURCE_STATES(desc.initial_state as i32),
+                        clear_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Placed { heap, offset } => {
+                let heap_ref = state
+                    .memory_heaps
+                    .get(&heap)
+                    .ok_or(Error::MissingHeap { heap: heap.raw() })?;
+                unsafe {
+                    (vtable.CreatePlacedResource)(
+                        raw_device,
+                        Interface::as_raw(heap_ref),
+                        offset,
+                        &windows_desc,
+                        D3D12_RESOURCE_STATES(desc.initial_state as i32),
+                        clear_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Reserved => unsafe {
+                (vtable.CreateReservedResource)(
+                    raw_device,
                     &windows_desc,
                     D3D12_RESOURCE_STATES(desc.initial_state as i32),
                     clear_pointer,
                     &ID3D12Resource::IID,
                     &mut raw,
                 )
-            }
+            },
         }
-        md::ResourcePlacement::Placed { heap, offset } => {
-            let heap_ref = state
-                .memory_heaps
-                .get(&heap)
-                .ok_or(Error::MissingHeap { heap: heap.raw() })?;
-            unsafe {
-                (vtable.CreatePlacedResource)(
-                    raw_device,
-                    Interface::as_raw(heap_ref),
-                    offset,
-                    &windows_desc,
-                    D3D12_RESOURCE_STATES(desc.initial_state as i32),
-                    clear_pointer,
-                    &ID3D12Resource::IID,
-                    &mut raw,
-                )
-            }
-        }
-        md::ResourcePlacement::Reserved => unsafe {
-            (vtable.CreateReservedResource)(
-                raw_device,
-                &windows_desc,
-                D3D12_RESOURCE_STATES(desc.initial_state as i32),
-                clear_pointer,
-                &ID3D12Resource::IID,
-                &mut raw,
-            )
-        },
     };
     if result.0 < 0 || raw.is_null() {
         return Err(Error::Windows(format!(
@@ -1019,7 +1248,7 @@ fn create_resource(state: &ReplayState, desc: &md::ResourceDesc) -> Result<Repla
         desc: desc.clone(),
         gpu_base,
         states: vec![desc.initial_state; count],
-        layouts: vec![None; count],
+        layouts: vec![desc.initial_layout; count],
     })
 }
 
@@ -1118,8 +1347,33 @@ fn create_descriptor(
             unsafe { (vtable.CreateDepthStencilView)(device_raw, raw, pointer, handle) };
         }
         md::Descriptor::Sampler(desc) => {
-            let windows_desc: D3D12_SAMPLER_DESC = view::sampler_to_windows(*desc);
-            unsafe { (vtable.CreateSampler)(device_raw, &windows_desc, handle) };
+            if view::sampler_requires_windows2(desc) {
+                let windows_desc = view::sampler_to_windows2(*desc);
+                let vtable11 = unsafe { &**(device_raw as *const *const ID3D12Device11_Vtbl) };
+                unsafe { (vtable11.CreateSampler2)(device_raw, &windows_desc, handle) };
+            } else {
+                let windows_desc = view::sampler_to_windows(*desc);
+                unsafe { (vtable.CreateSampler)(device_raw, &windows_desc, handle) };
+            }
+        }
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+            let raw = match resource {
+                Some(id) => state.resource_raw(*id)?,
+                None => std::ptr::null_mut(),
+            };
+            let feedback_raw = match feedback {
+                Some(id) => state.resource_raw(*id)?,
+                None => std::ptr::null_mut(),
+            };
+            let vtable8 = unsafe { &**(device_raw as *const *const ID3D12Device8_Vtbl) };
+            unsafe {
+                (vtable8.CreateSamplerFeedbackUnorderedAccessView)(
+                    device_raw,
+                    raw,
+                    feedback_raw,
+                    handle,
+                )
+            };
         }
     }
     Ok(())
@@ -1509,6 +1763,20 @@ fn apply_initial_tile_mappings(
 }
 
 fn sync_frame_states(state: &mut ReplayState, capture: &Capture, frame: u32) -> Result<(), Error> {
+    enum SyncStep {
+        Legacy {
+            resource: *mut c_void,
+            subresource: u32,
+            before: u32,
+            after: u32,
+        },
+        Enhanced {
+            resource: *mut c_void,
+            subresource: u32,
+            before: u32,
+            after: u32,
+        },
+    }
     let Some(entry) = capture.frames.get(&frame) else {
         return Ok(());
     };
@@ -1518,100 +1786,135 @@ fn sync_frame_states(state: &mut ReplayState, capture: &Capture, frame: u32) -> 
         .chain(entry.resource_layouts.keys())
         .copied()
         .collect();
-    let mut transitions = Vec::new();
-    let mut enhanced = Vec::new();
+    let mut steps = Vec::new();
     for id in ids {
         let Some(resource) = state.resources.get_mut(&id) else {
             continue;
         };
-        let states = resource.states.clone();
-        let count = states.len();
+        let count = resource.states.len();
         let target_states = entry.resource_states.get(&id);
         let target_layouts = entry.resource_layouts.get(&id);
         for index in 0..count {
-            let layout = target_layouts.and_then(|layouts| layouts.get(index).copied().flatten());
-            if let Some(layout) = layout
-                && layout != 0
-            {
-                let current = resource.states[index];
-                if current != D3D12_RESOURCE_STATE_COMMON.0 as u32 {
-                    transitions.push((
-                        Interface::as_raw(&resource.resource),
-                        index as u32,
-                        current,
-                        D3D12_RESOURCE_STATE_COMMON.0 as u32,
-                    ));
-                    resource.states[index] = D3D12_RESOURCE_STATE_COMMON.0 as u32;
-                }
-                if resource.layouts[index] != Some(layout) {
-                    enhanced.push((Interface::as_raw(&resource.resource), index as u32, layout));
-                    resource.layouts[index] = Some(layout);
-                    if let Some(mapped) = barrier_state::layout_to_legacy_state(layout) {
-                        resource.states[index] = mapped;
-                    }
-                }
-                continue;
-            }
-            let target = target_states
+            let current_state = resource.states[index];
+            let current_layout = resource.layouts[index];
+            let target_layout =
+                target_layouts.and_then(|layouts| layouts.get(index).copied().flatten());
+            let target_state = target_states
                 .and_then(|states| states.get(index).copied())
-                .unwrap_or(resource.states[index]);
-            if resource.states[index] != target {
-                transitions.push((
-                    Interface::as_raw(&resource.resource),
-                    index as u32,
-                    resource.states[index],
-                    target,
-                ));
-                resource.states[index] = target;
+                .unwrap_or(current_state);
+            match target_layout {
+                Some(target_layout) => {
+                    if let Some(current_layout) = current_layout {
+                        if current_layout != target_layout {
+                            steps.push(SyncStep::Enhanced {
+                                resource: Interface::as_raw(&resource.resource),
+                                subresource: index as u32,
+                                before: current_layout,
+                                after: target_layout,
+                            });
+                        }
+                    } else {
+                        if current_state != D3D12_RESOURCE_STATE_COMMON.0 as u32 {
+                            steps.push(SyncStep::Legacy {
+                                resource: Interface::as_raw(&resource.resource),
+                                subresource: index as u32,
+                                before: current_state,
+                                after: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                            });
+                        }
+                        if target_layout != 0 {
+                            steps.push(SyncStep::Enhanced {
+                                resource: Interface::as_raw(&resource.resource),
+                                subresource: index as u32,
+                                before: 0,
+                                after: target_layout,
+                            });
+                        }
+                    }
+                    resource.layouts[index] = Some(target_layout);
+                    resource.states[index] = barrier_state::layout_to_legacy_state(target_layout)
+                        .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+                }
+                None => {
+                    if let Some(current_layout) = current_layout {
+                        if current_layout != 0 {
+                            steps.push(SyncStep::Enhanced {
+                                resource: Interface::as_raw(&resource.resource),
+                                subresource: index as u32,
+                                before: current_layout,
+                                after: 0,
+                            });
+                        }
+                        resource.layouts[index] = None;
+                        resource.states[index] = D3D12_RESOURCE_STATE_COMMON.0 as u32;
+                    }
+                    let before = resource.states[index];
+                    if before != target_state {
+                        steps.push(SyncStep::Legacy {
+                            resource: Interface::as_raw(&resource.resource),
+                            subresource: index as u32,
+                            before,
+                            after: target_state,
+                        });
+                        resource.states[index] = target_state;
+                    }
+                    resource.layouts[index] = None;
+                }
             }
-            resource.layouts[index] = None;
         }
     }
-    if transitions.is_empty() && enhanced.is_empty() {
+    if steps.is_empty() {
         return Ok(());
     }
-    state.internal.begin()?;
     let list = state.internal.list.clone();
-    for (raw, subresource, before, after) in transitions {
-        let barrier = transition_barrier(raw, subresource, before, after, 0);
-        unsafe { list.ResourceBarrier(&[barrier]) };
-    }
-    if !enhanced.is_empty() {
-        let mut barriers = Vec::with_capacity(enhanced.len());
-        for (raw, subresource, layout) in enhanced {
-            let (sync_after, access_after) = layout_sync_access(layout);
-            barriers.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: D3D12_BARRIER_SYNC(sync_after as i32),
-                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
-                LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
-                LayoutAfter: D3D12_BARRIER_LAYOUT(layout as i32),
-                pResource: unsafe { resource_option(raw) },
-                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                    IndexOrFirstMipLevel: subresource,
-                    NumMipLevels: 0,
-                    FirstArraySlice: 0,
-                    NumArraySlices: 0,
-                    FirstPlane: 0,
-                    NumPlanes: 0,
-                },
-                Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
-            });
-        }
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pTextureBarriers: barriers.as_ptr(),
-            },
-        };
-        let list7: ID3D12GraphicsCommandList7 = list.cast().map_err(|error| {
+    let has_enhanced = steps
+        .iter()
+        .any(|step| matches!(step, SyncStep::Enhanced { .. }));
+    let list7: Option<ID3D12GraphicsCommandList7> = if has_enhanced {
+        Some(list.cast().map_err(|error| {
             Error::Windows(format!(
                 "replay device does not expose ID3D12GraphicsCommandList7 for frame layouts: {error}"
             ))
-        })?;
-        unsafe { list7.Barrier(&[group]) };
+        })?)
+    } else {
+        None
+    };
+    state.internal.begin()?;
+    for step in steps {
+        match step {
+            SyncStep::Legacy {
+                resource,
+                subresource,
+                before,
+                after,
+            } => {
+                let barrier = transition_barrier(resource, subresource, before, after, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            SyncStep::Enhanced {
+                resource,
+                subresource,
+                before,
+                after,
+            } => {
+                let list7 = list7.as_ref().expect("enhanced steps require list7");
+                let (sync_before, access_before) = layout_sync_access(before);
+                let (sync_after, access_after) = layout_sync_access(after);
+                unsafe {
+                    replay_enhanced_texture_barrier(
+                        list7,
+                        resource,
+                        subresource,
+                        before,
+                        after,
+                        sync_before,
+                        sync_after,
+                        access_before,
+                        access_after,
+                    )
+                };
+            }
+        }
     }
     state.internal.close()?;
     state.internal.finish()?;
@@ -2107,6 +2410,200 @@ fn call_queue_marker(queue: &ID3D12CommandQueue, marker: &md::Marker) {
         md::MarkerKind::Begin => unsafe { queue.BeginEvent(marker.metadata, data, size) },
         md::MarkerKind::End => unsafe { queue.EndEvent() },
     }
+}
+
+fn replay_beginning_access(
+    access: &md::RenderPassBeginningAccess,
+) -> D3D12_RENDER_PASS_BEGINNING_ACCESS {
+    let empty = || D3D12_RENDER_PASS_BEGINNING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+        AdditionalWidth: 0,
+        AdditionalHeight: 0,
+    };
+    let (kind, anonymous) = match *access {
+        md::RenderPassBeginningAccess::Discard => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                PreserveLocal: empty(),
+            },
+        ),
+        md::RenderPassBeginningAccess::Preserve => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                PreserveLocal: empty(),
+            },
+        ),
+        md::RenderPassBeginningAccess::Clear(clear) => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                Clear: D3D12_RENDER_PASS_BEGINNING_ACCESS_CLEAR_PARAMETERS {
+                    ClearValue: resource::clear_to_windows(clear),
+                },
+            },
+        ),
+        md::RenderPassBeginningAccess::NoAccess => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                PreserveLocal: empty(),
+            },
+        ),
+        md::RenderPassBeginningAccess::PreserveLocalRender {
+            additional_width,
+            additional_height,
+        } => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE_LOCAL_RENDER,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                PreserveLocal: D3D12_RENDER_PASS_BEGINNING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+                    AdditionalWidth: additional_width,
+                    AdditionalHeight: additional_height,
+                },
+            },
+        ),
+        md::RenderPassBeginningAccess::PreserveLocalSrv {
+            additional_width,
+            additional_height,
+        } => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE_LOCAL_SRV,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                PreserveLocal: D3D12_RENDER_PASS_BEGINNING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+                    AdditionalWidth: additional_width,
+                    AdditionalHeight: additional_height,
+                },
+            },
+        ),
+        md::RenderPassBeginningAccess::PreserveLocalUav {
+            additional_width,
+            additional_height,
+        } => (
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE_LOCAL_UAV,
+            D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                PreserveLocal: D3D12_RENDER_PASS_BEGINNING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+                    AdditionalWidth: additional_width,
+                    AdditionalHeight: additional_height,
+                },
+            },
+        ),
+    };
+    D3D12_RENDER_PASS_BEGINNING_ACCESS {
+        Type: kind,
+        Anonymous: anonymous,
+    }
+}
+
+fn replay_ending_access(
+    state: &ReplayState,
+    access: &md::RenderPassEndingAccess,
+    storage: &mut Vec<Vec<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>>,
+) -> Result<D3D12_RENDER_PASS_ENDING_ACCESS, Error> {
+    let empty = || D3D12_RENDER_PASS_ENDING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+        AdditionalWidth: 0,
+        AdditionalHeight: 0,
+    };
+    let (kind, anonymous) = match access {
+        md::RenderPassEndingAccess::Discard => (
+            D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD,
+            D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                PreserveLocal: empty(),
+            },
+        ),
+        md::RenderPassEndingAccess::Preserve => (
+            D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE,
+            D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                PreserveLocal: empty(),
+            },
+        ),
+        md::RenderPassEndingAccess::NoAccess => (
+            D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS,
+            D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                PreserveLocal: empty(),
+            },
+        ),
+        md::RenderPassEndingAccess::PreserveLocalRender {
+            additional_width,
+            additional_height,
+        } => (
+            D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE_LOCAL_RENDER,
+            D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                PreserveLocal: D3D12_RENDER_PASS_ENDING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+                    AdditionalWidth: *additional_width,
+                    AdditionalHeight: *additional_height,
+                },
+            },
+        ),
+        md::RenderPassEndingAccess::PreserveLocalSrv {
+            additional_width,
+            additional_height,
+        } => (
+            D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE_LOCAL_SRV,
+            D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                PreserveLocal: D3D12_RENDER_PASS_ENDING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+                    AdditionalWidth: *additional_width,
+                    AdditionalHeight: *additional_height,
+                },
+            },
+        ),
+        md::RenderPassEndingAccess::PreserveLocalUav {
+            additional_width,
+            additional_height,
+        } => (
+            D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE_LOCAL_UAV,
+            D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                PreserveLocal: D3D12_RENDER_PASS_ENDING_ACCESS_PRESERVE_LOCAL_PARAMETERS {
+                    AdditionalWidth: *additional_width,
+                    AdditionalHeight: *additional_height,
+                },
+            },
+        ),
+        md::RenderPassEndingAccess::Resolve(resolve) => {
+            let source_raw = state.resource_raw(resolve.source)?;
+            let destination_raw = state.resource_raw(resolve.destination)?;
+            let mut subresources = Vec::with_capacity(resolve.subresources.len());
+            for item in &resolve.subresources {
+                subresources.push(
+                    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS {
+                        SrcSubresource: item.source_subresource,
+                        DstSubresource: item.destination_subresource,
+                        DstX: item.destination_x,
+                        DstY: item.destination_y,
+                        SrcRect: RECT {
+                            left: item.source_rect.left,
+                            top: item.source_rect.top,
+                            right: item.source_rect.right,
+                            bottom: item.source_rect.bottom,
+                        },
+                    },
+                );
+            }
+            let pointer = if subresources.is_empty() {
+                std::ptr::null()
+            } else {
+                subresources.as_ptr()
+            };
+            let count = subresources.len() as u32;
+            storage.push(subresources);
+            (
+                D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE,
+                D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                    Resolve: ManuallyDrop::new(
+                        D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS {
+                            pSrcResource: unsafe { resource_option(source_raw) },
+                            pDstResource: unsafe { resource_option(destination_raw) },
+                            SubresourceCount: count,
+                            pSubresourceParameters: pointer,
+                            Format: DXGI_FORMAT(resolve.format as i32),
+                            ResolveMode: D3D12_RESOLVE_MODE(resolve.mode as i32),
+                            PreserveResolveSource: windows::core::BOOL::from(
+                                resolve.preserve_source,
+                            ),
+                        },
+                    ),
+                },
+            )
+        }
+    };
+    Ok(D3D12_RENDER_PASS_ENDING_ACCESS {
+        Type: kind,
+        Anonymous: anonymous,
+    })
 }
 
 fn record_command(
@@ -3303,6 +3800,188 @@ fn record_command(
             }
             unsafe { list10.DispatchGraph(&native) };
         }
+        md::Command::BeginRenderPass {
+            render_targets,
+            depth_stencil,
+            flags,
+        } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let mut storage = Vec::new();
+            let mut targets = Vec::with_capacity(render_targets.len());
+            for target in render_targets {
+                targets.push(D3D12_RENDER_PASS_RENDER_TARGET_DESC {
+                    cpuDescriptor: state.cpu_handle(target.view)?,
+                    BeginningAccess: replay_beginning_access(&target.beginning),
+                    EndingAccess: replay_ending_access(state, &target.ending, &mut storage)?,
+                });
+            }
+            let depth = match depth_stencil {
+                Some(depth) => Some(D3D12_RENDER_PASS_DEPTH_STENCIL_DESC {
+                    cpuDescriptor: state.cpu_handle(depth.view)?,
+                    DepthBeginningAccess: replay_beginning_access(&depth.depth_beginning),
+                    StencilBeginningAccess: replay_beginning_access(&depth.stencil_beginning),
+                    DepthEndingAccess: replay_ending_access(
+                        state,
+                        &depth.depth_ending,
+                        &mut storage,
+                    )?,
+                    StencilEndingAccess: replay_ending_access(
+                        state,
+                        &depth.stencil_ending,
+                        &mut storage,
+                    )?,
+                }),
+                None => None,
+            };
+            let targets_slice = if targets.is_empty() {
+                None
+            } else {
+                Some(targets.as_slice())
+            };
+            let depth_pointer = depth.as_ref().map(std::ptr::from_ref);
+            unsafe {
+                list4.BeginRenderPass(
+                    targets_slice,
+                    depth_pointer,
+                    D3D12_RENDER_PASS_FLAGS(*flags as i32),
+                )
+            };
+        }
+        md::Command::EndRenderPass => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            unsafe { list4.EndRenderPass() };
+        }
+        md::Command::AtomicCopyBuffer {
+            destination,
+            destination_offset,
+            source,
+            source_offset,
+            dependencies,
+            wide,
+        } => {
+            let mut dependency_pointers = Vec::with_capacity(dependencies.len());
+            let mut ranges = Vec::with_capacity(dependencies.len());
+            for dependency in dependencies {
+                dependency_pointers.push(state.resource_raw(dependency.resource)?);
+                ranges.push(D3D12_SUBRESOURCE_RANGE_UINT64 {
+                    Subresource: dependency.subresource,
+                    Range: D3D12_RANGE_UINT64 {
+                        Begin: dependency.range_begin,
+                        End: dependency.range_end,
+                    },
+                });
+            }
+            let pointer = if dependency_pointers.is_empty() {
+                std::ptr::null()
+            } else {
+                dependency_pointers.as_ptr()
+            };
+            let ranges_pointer = if ranges.is_empty() {
+                std::ptr::null()
+            } else {
+                ranges.as_ptr()
+            };
+            let destination_raw = state.resource_raw(*destination)?;
+            let source_raw = state.resource_raw(*source)?;
+            let list_raw = Interface::as_raw(list);
+            let vtable = unsafe { &**(list_raw as *const *const ID3D12GraphicsCommandList1_Vtbl) };
+            unsafe {
+                if *wide {
+                    (vtable.AtomicCopyBufferUINT64)(
+                        list_raw,
+                        destination_raw,
+                        *destination_offset,
+                        source_raw,
+                        *source_offset,
+                        dependencies.len() as u32,
+                        pointer,
+                        ranges_pointer,
+                    )
+                } else {
+                    (vtable.AtomicCopyBufferUINT)(
+                        list_raw,
+                        destination_raw,
+                        *destination_offset,
+                        source_raw,
+                        *source_offset,
+                        dependencies.len() as u32,
+                        pointer,
+                        ranges_pointer,
+                    )
+                }
+            };
+        }
+        md::Command::DiscardResource { resource, region } => {
+            let entry = state
+                .resources
+                .get(resource)
+                .ok_or(Error::MissingResource {
+                    resource: resource.raw(),
+                })?;
+            match region {
+                Some(region) => {
+                    let rects = rects_to_windows(&region.rects);
+                    let native = D3D12_DISCARD_REGION {
+                        NumRects: rects.len() as u32,
+                        pRects: if rects.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            rects.as_ptr()
+                        },
+                        FirstSubresource: region.first_subresource,
+                        NumSubresources: region.num_subresources,
+                    };
+                    unsafe { list.DiscardResource(&entry.resource, Some(&native)) };
+                }
+                None => unsafe { list.DiscardResource(&entry.resource, None) },
+            }
+        }
+        md::Command::InitializeMetaCommand {
+            meta_command,
+            payload,
+        } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let meta = state
+                .meta_commands
+                .get(meta_command)
+                .ok_or(Error::MissingMetaCommand {
+                    meta_command: meta_command.raw(),
+                })?;
+            let data = patch_meta_command_payload(state, payload)?;
+            let pointer = if data.is_empty() {
+                None
+            } else {
+                Some(data.as_ptr().cast::<c_void>())
+            };
+            unsafe { list4.InitializeMetaCommand(meta, pointer, data.len()) };
+        }
+        md::Command::ExecuteMetaCommand {
+            meta_command,
+            payload,
+        } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let meta = state
+                .meta_commands
+                .get(meta_command)
+                .ok_or(Error::MissingMetaCommand {
+                    meta_command: meta_command.raw(),
+                })?;
+            let data = patch_meta_command_payload(state, payload)?;
+            let pointer = if data.is_empty() {
+                None
+            } else {
+                Some(data.as_ptr().cast::<c_void>())
+            };
+            unsafe { list4.ExecuteMetaCommand(meta, pointer, data.len()) };
+        }
     }
     Ok(())
 }
@@ -3905,6 +4584,55 @@ fn compare_end(
         comparison.identical = true;
     }
     Ok(comparison)
+}
+
+pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {
+    let frame_ref = capture.check_replayable(frame)?;
+    let total = std::time::Instant::now();
+    let phase_start = std::time::Instant::now();
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    let create_nanos = phase_start.elapsed().as_nanos() as u64;
+    let phase_start = std::time::Instant::now();
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    let sync_nanos = phase_start.elapsed().as_nanos() as u64;
+    let phase_start = std::time::Instant::now();
+    upload_start(&mut state, capture, frame)?;
+    let upload_nanos = phase_start.elapsed().as_nanos() as u64;
+    let phase_start = std::time::Instant::now();
+    run_commands(&mut state, frame_ref)?;
+    let replay_nanos = phase_start.elapsed().as_nanos() as u64;
+    let total_nanos = total.elapsed().as_nanos() as u64;
+    let validation = match &state.info_queue {
+        Some(info) => Some(collect_validation(info)?),
+        None => None,
+    };
+    Ok(Profile {
+        frame,
+        phases: vec![
+            ProfilePhase {
+                name: "create",
+                nanos: create_nanos,
+            },
+            ProfilePhase {
+                name: "sync",
+                nanos: sync_nanos,
+            },
+            ProfilePhase {
+                name: "upload",
+                nanos: upload_nanos,
+            },
+            ProfilePhase {
+                name: "replay",
+                nanos: replay_nanos,
+            },
+        ],
+        commands: frame_ref.commands().count(),
+        resources: capture.resources.len(),
+        submissions: frame_ref.submissions.len(),
+        total_nanos,
+        validation,
+    })
 }
 
 pub fn replay(

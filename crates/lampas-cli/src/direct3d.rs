@@ -313,12 +313,97 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(pipelines_text(&data)))
         }
-        Command::Draw { capture, .. } => unsupported_if_direct3d(capture, "draw"),
-        Command::Usage { capture, .. } => unsupported_if_direct3d(capture, "usage"),
-        Command::Profile { capture, .. } => unsupported_if_direct3d(capture, "profile"),
+        Command::Draw {
+            capture,
+            event,
+            frame,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d_report::draw_text(
+                &data, index, *event,
+            )?))
+        }
+        Command::Usage {
+            capture,
+            resource,
+            frame,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d_report::usage_text(
+                &data,
+                index,
+                ObjectId::from_raw(*resource),
+            )?))
+        }
+        Command::Profile {
+            capture,
+            validate,
+            frame,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            let profile = lampas_direct3d::windows::profile(&data, index, *validate)?;
+            let text = crate::direct3d_report::profile_text(&profile);
+            if let Some(validation) = &profile.validation
+                && validation.errors > 0
+            {
+                return Err(Error::Direct3DValidation {
+                    count: validation.errors,
+                    messages: validation.messages.join("\n"),
+                });
+            }
+            Ok(Some(text))
+        }
         Command::Geometry { capture, .. } => unsupported_if_direct3d(capture, "geometry"),
-        Command::History { capture, .. } => unsupported_if_direct3d(capture, "history"),
-        Command::Shaders { capture, .. } => unsupported_if_direct3d(capture, "shaders"),
+        Command::History {
+            capture,
+            x,
+            y,
+            id,
+            aspect,
+            mip,
+            layer,
+            events,
+            validate,
+            frame,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(crate::direct3d_report::history_text(
+                &data, index, *x, *y, *id, *aspect, *mip, *layer, *events, *validate,
+            )?))
+        }
+        Command::Shaders {
+            capture,
+            dump,
+            disassemble,
+            force,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            Ok(Some(crate::direct3d_report::shaders_text(
+                &data,
+                dump.as_deref(),
+                disassemble.as_deref(),
+                *force,
+            )?))
+        }
         Command::Minimize { capture, .. } => unsupported_if_direct3d(capture, "minimize"),
         Command::Diff { left, .. } => unsupported_if_direct3d(left, "diff"),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session => Ok(None),
@@ -345,7 +430,7 @@ fn is_draw(command: &md::Command) -> bool {
     )
 }
 
-fn descriptor_resource(
+pub(crate) fn descriptor_resource(
     capture: &Capture,
     frame: u32,
     reference: md::DescriptorRef,
@@ -364,6 +449,7 @@ fn descriptor_resource_id(descriptor: &md::Descriptor) -> Option<ObjectId> {
         | md::Descriptor::RenderTargetView { resource, .. }
         | md::Descriptor::DepthStencilView { resource, .. } => *resource,
         md::Descriptor::Sampler(_) => None,
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, .. } => *resource,
     }
 }
 
@@ -378,7 +464,11 @@ fn pushed_descriptor_resources(
     }
 }
 
-fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -> Vec<ObjectId> {
+pub(crate) fn command_resources(
+    capture: &Capture,
+    frame: u32,
+    command: &md::Command,
+) -> Vec<ObjectId> {
     let mut out = Vec::new();
     match command {
         md::Command::CopyBufferRegion {
@@ -604,6 +694,47 @@ fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -> Ve
             }
             md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
         },
+        md::Command::BeginRenderPass {
+            render_targets,
+            depth_stencil,
+            ..
+        } => {
+            for target in render_targets {
+                pushed_descriptor_resources(capture, frame, target.view, &mut out);
+                if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
+                    out.push(resolve.source);
+                    out.push(resolve.destination);
+                }
+            }
+            if let Some(depth) = depth_stencil {
+                pushed_descriptor_resources(capture, frame, depth.view, &mut out);
+                for ending in [&depth.depth_ending, &depth.stencil_ending] {
+                    if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
+                        out.push(resolve.source);
+                        out.push(resolve.destination);
+                    }
+                }
+            }
+        }
+        md::Command::AtomicCopyBuffer {
+            destination,
+            source,
+            dependencies,
+            ..
+        } => {
+            out.push(*destination);
+            out.push(*source);
+            out.extend(dependencies.iter().map(|dependency| dependency.resource));
+        }
+        md::Command::DiscardResource { resource, .. } => out.push(*resource),
+        md::Command::InitializeMetaCommand { payload, .. }
+        | md::Command::ExecuteMetaCommand { payload, .. } => {
+            for reference in &payload.references {
+                if let md::MetaCommandReference::BufferAddress { address, .. } = reference {
+                    out.push(address.resource);
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -1208,6 +1339,65 @@ pub(crate) fn command_description(command: &md::Command) -> String {
                 address.offset
             ),
         },
+        md::Command::BeginRenderPass {
+            render_targets,
+            depth_stencil,
+            flags,
+        } => format!(
+            "begin-render-pass targets {} depth {} flags {flags:#x}",
+            render_targets.len(),
+            depth_stencil.as_ref().map_or_else(
+                || "none".to_owned(),
+                |depth| format!("{}:{}", depth.view.heap.raw(), depth.view.index)
+            )
+        ),
+        md::Command::EndRenderPass => "end-render-pass".to_owned(),
+        md::Command::AtomicCopyBuffer {
+            destination,
+            destination_offset,
+            source,
+            source_offset,
+            dependencies,
+            wide,
+        } => format!(
+            "atomic-copy{} {}@{} -> {}@{} deps {}",
+            if *wide { "-u64" } else { "" },
+            source.raw(),
+            source_offset,
+            destination.raw(),
+            destination_offset,
+            dependencies.len()
+        ),
+        md::Command::DiscardResource { resource, region } => match region {
+            Some(region) => format!(
+                "discard {} subresources {}..{} rects {}",
+                resource.raw(),
+                region.first_subresource,
+                region
+                    .first_subresource
+                    .saturating_add(region.num_subresources),
+                region.rects.len()
+            ),
+            None => format!("discard {}", resource.raw()),
+        },
+        md::Command::InitializeMetaCommand {
+            meta_command,
+            payload,
+        } => format!(
+            "initialize-meta-command {} bytes {} refs {}",
+            meta_command.raw(),
+            payload.data.len(),
+            payload.references.len()
+        ),
+        md::Command::ExecuteMetaCommand {
+            meta_command,
+            payload,
+        } => format!(
+            "execute-meta-command {} bytes {} refs {}",
+            meta_command.raw(),
+            payload.data.len(),
+            payload.references.len()
+        ),
     }
 }
 

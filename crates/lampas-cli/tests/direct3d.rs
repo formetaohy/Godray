@@ -115,6 +115,8 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
                 alignment: 0,
                 flags: 0,
                 initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 64 },
                 placement: md::ResourcePlacement::Committed,
@@ -130,6 +132,8 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
                 alignment: 0,
                 flags: 0,
                 initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 64 },
                 placement: md::ResourcePlacement::Committed,
@@ -451,12 +455,7 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     let quoted_capture = quoted(&capture);
     let out = dir.path().join("out.bin");
     let lines = [
-        ("draw", format!("draw {quoted_capture} 1")),
-        ("usage", format!("usage {quoted_capture} 1")),
-        ("profile", format!("profile {quoted_capture}")),
         ("geometry", format!("geometry {quoted_capture} 1")),
-        ("history", format!("history {quoted_capture}")),
-        ("shaders", format!("shaders {quoted_capture}")),
         (
             "minimize",
             format!(
@@ -473,6 +472,25 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
             &format!("Direct3D 12 captures do not support {command} yet"),
         );
     }
+    let draw = run_command(format!("draw {quoted_capture} 1"));
+    assert_success(&draw, "frame 1 event 1");
+    assert_success(&draw, "pipeline none");
+    assert_success(&draw, "event-resources 2");
+    let draw_missing = run_command(format!("draw {quoted_capture} 9"));
+    assert_failure(&draw_missing, "has no event 9");
+    let usage = run_command(format!("usage {quoted_capture} 1"));
+    assert_success(&usage, "resource 1 buffer upload");
+    assert_success(&usage, "2 read copy 1@0 -> 2@0 bytes 64");
+    let usage_missing = run_command(format!("usage {quoted_capture} 9"));
+    assert_failure(&usage_missing, "has no resource 9");
+    let shaders = run_command(format!("shaders {quoted_capture}"));
+    assert_success(&shaders, "shaders 0");
+    let history = run_command(format!("history {quoted_capture}"));
+    assert_failure(&history, "has no presented image");
+    let history_buffer = run_command(format!("history {quoted_capture} --id 1"));
+    assert_failure(&history_buffer, "is a buffer and has no pixels");
+    let profile = run_command(format!("profile {quoted_capture} --frame 9"));
+    assert_failure(&profile, "direct3d capture frame 9 is missing");
     let calls = run_command(format!("calls {quoted_capture}"));
     assert_success(&calls, "seq queue depth call");
     assert_success(&calls, "1 q10 0 barrier 2 0x0 -> 0x8");
@@ -534,6 +552,8 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
                 alignment: 0,
                 flags: 0,
                 initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 1024 },
                 placement: md::ResourcePlacement::Committed,
@@ -549,6 +569,8 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
                 alignment: 0,
                 flags: 0,
                 initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 1024 },
                 placement: md::ResourcePlacement::Reserved,
@@ -559,6 +581,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::CommandSignature {
@@ -793,6 +816,8 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
                 alignment: 0,
                 flags: 1,
                 initial_state: 4,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Texture(md::TextureDesc {
                     dimension: md::TextureDimension::Texture2D,
@@ -813,6 +838,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::Pipeline {
@@ -920,6 +946,30 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     assert_success(&reply, "pipelines 1");
     assert_success(&reply, "descriptorHeaps 1");
     assert_success(&reply, "descriptors 1");
+    let draw = run_command(format!("draw {quoted_capture} 7"));
+    assert_success(&draw, "frame 1 event 7");
+    assert_success(
+        &draw,
+        "command draw vertices 3 instances 1 first 0 first-instance 0",
+    );
+    assert_success(&draw, "pipeline 10");
+    assert_success(&draw, "pipeline-compute cs=3 root=20 flags=0x0 nodeMask=0");
+    assert_success(&draw, "render-targets 30:0(resource 3) depth none");
+    assert_success(&draw, "state-object none");
+    let usage = run_command(format!("usage {quoted_capture} 3"));
+    assert_success(&usage, "resource 3 texture2d target");
+    assert_success(&usage, "5 write render-targets 30:0 depth none");
+    assert_success(&usage, "6 write clear-render-target 30:0");
+    let shaders = run_command(format!("shaders {quoted_capture}"));
+    assert_success(&shaders, "pipeline:10 cs 3 -");
+    assert_success(&shaders, "shaders 1");
+    let dump = dir.path().join("dxil");
+    let shaders = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
+    assert_success(&shaders, "shaders 1");
+    assert_eq!(
+        std::fs::read(dump.join("pipeline-10-cs.dxil")).unwrap(),
+        vec![9, 8, 7]
+    );
     let out = dir.path().join("texture.raw");
     let reply = run_command(format!(
         "content {quoted_capture} --id 3 --stage end --out {}",
@@ -987,6 +1037,8 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
                 alignment: 0,
                 flags: 0,
                 initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 64 },
                 placement: md::ResourcePlacement::Committed,
@@ -1002,6 +1054,8 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
                 alignment: 0,
                 flags: 1,
                 initial_state: 4,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Texture(md::TextureDesc {
                     dimension: md::TextureDimension::Texture2D,
@@ -1022,6 +1076,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::Pipeline {
@@ -1283,6 +1338,18 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
     ));
     assert_success(&reply, "16B");
     assert_eq!(std::fs::read(&raw).unwrap(), image);
+    let history = run_command(format!("history {quoted_capture} --x 0 --y 0"));
+    assert_success(&history, "image 3 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 0,0");
+    assert_success(&history, "mip=0 layer=0 aspect=color samples=1 writers=1");
+    assert_success(&history, "initial unknown");
+    assert_success(&history, "event 4 resolve-region");
+    assert_success(&history, "outcome=unprobed");
+    assert_success(&history, "end (0.04,0.08,0.12,1)");
+    assert_success(&history, "firstChange -");
+    let history_buffer = run_command(format!("history {quoted_capture} --id 1 --x 0 --y 0"));
+    assert_failure(&history_buffer, "is a buffer and has no pixels");
+    let history_outside = run_command(format!("history {quoted_capture} --x 2 --y 0"));
+    assert_failure(&history_outside, "pixel 2,0 is outside 2x2 mip 0");
 }
 
 #[test]
@@ -1302,6 +1369,8 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
             alignment: 0,
             flags,
             initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
             clear: None,
             kind: md::ResourceKind::Texture(md::TextureDesc {
                 dimension: md::TextureDimension::Texture2D,
@@ -1445,6 +1514,8 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
                 alignment: 0,
                 flags: md::RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
                 initial_state: 0x400000,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Buffer { size: 4096 },
                 placement: md::ResourcePlacement::Committed,
@@ -1459,6 +1530,7 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::StateObject {

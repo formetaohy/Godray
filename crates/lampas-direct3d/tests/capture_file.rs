@@ -46,6 +46,8 @@ fn buffer_resource(name: &str, size: u64, heap: md::HeapType) -> md::ResourceDes
         alignment: 0,
         flags: 0,
         initial_state: 0,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear: None,
         kind: md::ResourceKind::Buffer { size },
         placement: md::ResourcePlacement::Committed,
@@ -85,6 +87,8 @@ fn sample_records() -> Vec<md::Record> {
                 alignment: 0,
                 flags: 1,
                 initial_state: 4,
+                initial_layout: None,
+                castable_formats: Vec::new(),
                 clear: None,
                 kind: md::ResourceKind::Texture(md::TextureDesc {
                     dimension: md::TextureDimension::Texture2D,
@@ -105,6 +109,7 @@ fn sample_records() -> Vec<md::Record> {
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::DescriptorHeap {
@@ -433,9 +438,10 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
             mip_lod_bias: 0.0,
             max_anisotropy: 0,
             comparison_func: 0,
-            border_color: [0.0; 4],
+            border_color: md::SamplerBorderColor::Float([0.0; 4]),
             min_lod: 0.0,
             max_lod: 0.0,
+            flags: 0,
         }),
     }];
     assert!(matches!(
@@ -526,6 +532,7 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::CommandSignature {
@@ -1055,6 +1062,7 @@ fn capture_file_round_trips_state_objects_stream_pipelines_and_raytracing_comman
             root_signature: md::RootSignature {
                 node_mask: 0,
                 blob: vec![1, 2, 3],
+                library: None,
             },
         },
         md::Record::StateObject {
@@ -1248,4 +1256,213 @@ fn capture_file_round_trips_state_objects_stream_pipelines_and_raytracing_comman
         load_records(&scratch.dir, "duplicate-address", &duplicate_address),
         Err(Error::DuplicateBufferAddress { resource: 1 })
     ));
+}
+
+#[test]
+fn capture_validates_render_pass_atomic_discard_and_meta_commands() {
+    let scratch = Scratch::new("remaining-interfaces");
+    let payload = |reference| md::MetaCommandPayload {
+        data: vec![0u8; 16],
+        references: vec![reference],
+    };
+    let buffer_ref = md::MetaCommandReference::BufferAddress {
+        offset: 0,
+        address: md::BufferAddress {
+            resource: id(1),
+            offset: 4,
+        },
+    };
+    let descriptor_ref = md::MetaCommandReference::CpuDescriptor {
+        offset: 8,
+        descriptor: md::DescriptorRef {
+            heap: id(9),
+            index: 0,
+        },
+    };
+    let meta_command = md::MetaCommand {
+        command_id: [9; 16],
+        node_mask: 0,
+        initial_dirty_state: 0,
+        execution_dirty_state: 0,
+        stages: vec![
+            md::MetaCommandStage {
+                stage: 0,
+                structure_size: 16,
+                parameters: vec![md::MetaCommandParameter {
+                    name: "Source".to_owned(),
+                    parameter_type: 2,
+                    flags: 0,
+                    required_resource_state: 8,
+                    structure_offset: 0,
+                }],
+            },
+            md::MetaCommandStage {
+                stage: 1,
+                structure_size: 16,
+                parameters: Vec::new(),
+            },
+            md::MetaCommandStage {
+                stage: 2,
+                structure_size: 16,
+                parameters: Vec::new(),
+            },
+        ],
+        creation: payload(buffer_ref.clone()),
+    };
+    let build = |submission_commands: Vec<md::Command>, extra_meta: Option<md::Record>| {
+        let mut records = sample_records();
+        records.retain(|record| {
+            !matches!(
+                record,
+                md::Record::Submission { .. } | md::Record::FrameBegin(_) | md::Record::FrameEnd(_)
+            )
+        });
+        records.push(md::Record::MetaCommand {
+            id: id(50),
+            meta_command: meta_command.clone(),
+        });
+        if let Some(extra) = extra_meta {
+            records.push(extra);
+        }
+        records.push(md::Record::FrameBegin(1));
+        records.push(md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands: submission_commands,
+            },
+        });
+        records.push(md::Record::FrameEnd(1));
+        records
+    };
+    let commands = vec![
+        md::Command::BeginRenderPass {
+            render_targets: vec![md::RenderPassRenderTarget {
+                view: md::DescriptorRef {
+                    heap: id(9),
+                    index: 0,
+                },
+                beginning: md::RenderPassBeginningAccess::Clear(md::ResourceClear::Color {
+                    format: 28,
+                    value: [0.0, 0.0, 0.0, 1.0],
+                }),
+                ending: md::RenderPassEndingAccess::Resolve(md::RenderPassResolve {
+                    source: id(3),
+                    destination: id(2),
+                    subresources: Vec::new(),
+                    format: 28,
+                    mode: 0,
+                    preserve_source: false,
+                }),
+            }],
+            depth_stencil: None,
+            flags: 0,
+        },
+        md::Command::EndRenderPass,
+        md::Command::AtomicCopyBuffer {
+            destination: id(2),
+            destination_offset: 0,
+            source: id(1),
+            source_offset: 0,
+            dependencies: vec![md::AtomicCopyDependency {
+                resource: id(1),
+                subresource: 0,
+                range_begin: 0,
+                range_end: 16,
+            }],
+            wide: true,
+        },
+        md::Command::DiscardResource {
+            resource: id(3),
+            region: Some(md::DiscardRegion {
+                rects: vec![md::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }],
+                first_subresource: 0,
+                num_subresources: 1,
+            }),
+        },
+        md::Command::InitializeMetaCommand {
+            meta_command: id(50),
+            payload: payload(buffer_ref.clone()),
+        },
+        md::Command::ExecuteMetaCommand {
+            meta_command: id(50),
+            payload: payload(descriptor_ref),
+        },
+    ];
+    let capture = load_records(&scratch.dir, "valid", &build(commands.clone(), None)).unwrap();
+    let summary = summary(&capture);
+    assert!(summary.contains("metaCommands 1"), "{summary}");
+    let validated = validate_text(&capture);
+    assert!(validated.contains("metaCommands 1"), "{validated}");
+    assert_eq!(capture.meta_commands.len(), 1);
+    let missing_meta = vec![
+        md::Command::InitializeMetaCommand {
+            meta_command: id(50),
+            payload: payload(buffer_ref),
+        },
+        md::Command::ExecuteMetaCommand {
+            meta_command: id(99),
+            payload: payload(md::MetaCommandReference::CpuDescriptor {
+                offset: 8,
+                descriptor: md::DescriptorRef {
+                    heap: id(9),
+                    index: 0,
+                },
+            }),
+        },
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-meta", &build(missing_meta, None)),
+        Err(Error::MissingMetaCommand { meta_command: 99 })
+    ));
+    let duplicate_meta = build(
+        Vec::new(),
+        Some(md::Record::MetaCommand {
+            id: id(50),
+            meta_command: meta_command.clone(),
+        }),
+    );
+    assert!(matches!(
+        load_records(&scratch.dir, "duplicate-meta", &duplicate_meta),
+        Err(Error::DuplicateMetaCommand { meta_command: 50 })
+    ));
+    let bad_view = vec![md::Command::BeginRenderPass {
+        render_targets: vec![md::RenderPassRenderTarget {
+            view: md::DescriptorRef {
+                heap: id(9),
+                index: 3,
+            },
+            beginning: md::RenderPassBeginningAccess::Discard,
+            ending: md::RenderPassEndingAccess::Discard,
+        }],
+        depth_stencil: None,
+        flags: 0,
+    }];
+    assert!(
+        load_records(&scratch.dir, "bad-view", &build(bad_view, None))
+            .unwrap_err()
+            .to_string()
+            .contains("unrecorded descriptor")
+    );
+    let bad_meta_ref = vec![md::Command::ExecuteMetaCommand {
+        meta_command: id(50),
+        payload: payload(md::MetaCommandReference::GpuDescriptor {
+            offset: 8,
+            descriptor: md::DescriptorRef {
+                heap: id(9),
+                index: 2,
+            },
+        }),
+    }];
+    assert!(
+        load_records(&scratch.dir, "bad-meta-ref", &build(bad_meta_ref, None))
+            .unwrap_err()
+            .to_string()
+            .contains("unrecorded descriptor")
+    );
 }

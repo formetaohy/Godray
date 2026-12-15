@@ -202,6 +202,40 @@ fn texture_slices<'a>(
     Ok(slices)
 }
 
+pub(crate) fn sample_pixel(
+    capture: &Capture,
+    resource: ObjectId,
+    stage: ContentStage,
+    frame: u32,
+    selection: Selection,
+    x: u32,
+    y: u32,
+) -> Result<Option<[f32; 4]>, Error> {
+    let entry = capture.resource(resource)?;
+    if entry.resource.is_buffer() {
+        return Err(d3d_error(format!(
+            "Direct3D 12 resource {} is a buffer and has no pixels",
+            resource.raw()
+        )));
+    }
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return Ok(None);
+    };
+    let slices = texture_slices(&entry.resource, data)?;
+    let selected = select_slice(&slices, resource.raw(), selection)?;
+    if x >= selected.extent[0] || y >= selected.extent[1] {
+        return Err(d3d_error(format!(
+            "pixel {},{} is outside {}x{}",
+            x, y, selected.extent[0], selected.extent[1]
+        )));
+    }
+    let view = selected.view()?;
+    let value = view
+        .texel_rgba32f([x, y])
+        .map_err(|error| d3d_error(format!("Direct3D 12 pixel read failed: {error}")))?;
+    Ok(Some(value))
+}
+
 pub(crate) fn export(
     capture: &Capture,
     resource: ObjectId,

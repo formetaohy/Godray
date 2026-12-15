@@ -1,6 +1,6 @@
 use lampas_model::direct3d::{
-    BufferAddress, DsvDesc, DsvDimension, RtvDesc, RtvDimension, SamplerDesc, SrvDesc,
-    SrvDimension, UavDesc, UavDimension,
+    BufferAddress, DsvDesc, DsvDimension, RtvDesc, RtvDimension, SamplerBorderColor, SamplerDesc,
+    SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_RTV, D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAGS, D3D12_BUFFER_UAV,
@@ -12,20 +12,21 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RTV_DIMENSION_TEXTURE1D, D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
     D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
     D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
-    D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
-    D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_SRV_DIMENSION_TEXTURE1D,
-    D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2D,
-    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DMS,
-    D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
-    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX1D_ARRAY_DSV,
-    D3D12_TEX1D_ARRAY_RTV, D3D12_TEX1D_ARRAY_SRV, D3D12_TEX1D_ARRAY_UAV, D3D12_TEX1D_DSV,
-    D3D12_TEX1D_RTV, D3D12_TEX1D_SRV, D3D12_TEX1D_UAV, D3D12_TEX2D_ARRAY_DSV,
-    D3D12_TEX2D_ARRAY_RTV, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV, D3D12_TEX2D_DSV,
-    D3D12_TEX2D_RTV, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEX2DMS_ARRAY_DSV,
-    D3D12_TEX2DMS_ARRAY_RTV, D3D12_TEX2DMS_ARRAY_SRV, D3D12_TEX2DMS_ARRAY_UAV, D3D12_TEX2DMS_DSV,
-    D3D12_TEX2DMS_RTV, D3D12_TEX2DMS_SRV, D3D12_TEX2DMS_UAV, D3D12_TEX3D_RTV, D3D12_TEX3D_SRV,
-    D3D12_TEX3D_UAV, D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC2, D3D12_SAMPLER_DESC2_0,
+    D3D12_SAMPLER_FLAGS, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX1D_ARRAY_DSV, D3D12_TEX1D_ARRAY_RTV,
+    D3D12_TEX1D_ARRAY_SRV, D3D12_TEX1D_ARRAY_UAV, D3D12_TEX1D_DSV, D3D12_TEX1D_RTV,
+    D3D12_TEX1D_SRV, D3D12_TEX1D_UAV, D3D12_TEX2D_ARRAY_DSV, D3D12_TEX2D_ARRAY_RTV,
+    D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV, D3D12_TEX2D_DSV, D3D12_TEX2D_RTV,
+    D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEX2DMS_ARRAY_DSV, D3D12_TEX2DMS_ARRAY_RTV,
+    D3D12_TEX2DMS_ARRAY_SRV, D3D12_TEX2DMS_ARRAY_UAV, D3D12_TEX2DMS_DSV, D3D12_TEX2DMS_RTV,
+    D3D12_TEX2DMS_SRV, D3D12_TEX2DMS_UAV, D3D12_TEX3D_RTV, D3D12_TEX3D_SRV, D3D12_TEX3D_UAV,
+    D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
     D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
     D3D12_UAV_DIMENSION_TEXTURE2DMS, D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY,
@@ -772,13 +773,41 @@ pub fn sampler_from_windows(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
         mip_lod_bias: desc.MipLODBias,
         max_anisotropy: desc.MaxAnisotropy,
         comparison_func: desc.ComparisonFunc.0 as u32,
-        border_color: desc.BorderColor,
+        border_color: SamplerBorderColor::Float(desc.BorderColor),
         min_lod: desc.MinLOD,
         max_lod: desc.MaxLOD,
+        flags: 0,
+    }
+}
+
+pub fn sampler_from_windows2(desc: &D3D12_SAMPLER_DESC2) -> SamplerDesc {
+    let border_color = if desc.Flags.0
+        & windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR.0
+        != 0
+    {
+        SamplerBorderColor::Uint(unsafe { desc.Anonymous.UintBorderColor })
+    } else {
+        SamplerBorderColor::Float(unsafe { desc.Anonymous.FloatBorderColor })
+    };
+    SamplerDesc {
+        filter: desc.Filter.0 as u32,
+        address_u: desc.AddressU.0 as u32,
+        address_v: desc.AddressV.0 as u32,
+        address_w: desc.AddressW.0 as u32,
+        mip_lod_bias: desc.MipLODBias,
+        max_anisotropy: desc.MaxAnisotropy,
+        comparison_func: desc.ComparisonFunc.0 as u32,
+        border_color,
+        min_lod: desc.MinLOD,
+        max_lod: desc.MaxLOD,
+        flags: desc.Flags.0 as u32,
     }
 }
 
 pub fn sampler_to_windows(desc: SamplerDesc) -> D3D12_SAMPLER_DESC {
+    let SamplerBorderColor::Float(border_color) = desc.border_color else {
+        panic!("integer border color samplers require CreateSampler2");
+    };
     D3D12_SAMPLER_DESC {
         Filter: windows::Win32::Graphics::Direct3D12::D3D12_FILTER(desc.filter as i32),
         AddressU: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_ADDRESS_MODE(
@@ -795,8 +824,44 @@ pub fn sampler_to_windows(desc: SamplerDesc) -> D3D12_SAMPLER_DESC {
         ComparisonFunc: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(
             desc.comparison_func as i32,
         ),
-        BorderColor: desc.border_color,
+        BorderColor: border_color,
         MinLOD: desc.min_lod,
         MaxLOD: desc.max_lod,
     }
+}
+
+pub fn sampler_to_windows2(desc: SamplerDesc) -> D3D12_SAMPLER_DESC2 {
+    let anonymous = match desc.border_color {
+        SamplerBorderColor::Float(color) => D3D12_SAMPLER_DESC2_0 {
+            FloatBorderColor: color,
+        },
+        SamplerBorderColor::Uint(color) => D3D12_SAMPLER_DESC2_0 {
+            UintBorderColor: color,
+        },
+    };
+    D3D12_SAMPLER_DESC2 {
+        Filter: windows::Win32::Graphics::Direct3D12::D3D12_FILTER(desc.filter as i32),
+        AddressU: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_ADDRESS_MODE(
+            desc.address_u as i32,
+        ),
+        AddressV: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_ADDRESS_MODE(
+            desc.address_v as i32,
+        ),
+        AddressW: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_ADDRESS_MODE(
+            desc.address_w as i32,
+        ),
+        MipLODBias: desc.mip_lod_bias,
+        MaxAnisotropy: desc.max_anisotropy,
+        ComparisonFunc: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(
+            desc.comparison_func as i32,
+        ),
+        Anonymous: anonymous,
+        MinLOD: desc.min_lod,
+        MaxLOD: desc.max_lod,
+        Flags: D3D12_SAMPLER_FLAGS(desc.flags as i32),
+    }
+}
+
+pub fn sampler_requires_windows2(desc: &SamplerDesc) -> bool {
+    desc.flags != 0 || matches!(desc.border_color, SamplerBorderColor::Uint(_))
 }

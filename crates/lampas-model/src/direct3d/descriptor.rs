@@ -2,7 +2,7 @@ use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::address::{BufferAddress, get_optional_buffer_address, put_optional_buffer_address};
-use super::{get_f32x4, get_option_object, put_f32x4, put_option_object};
+use super::{get_option_object, put_f32x4, put_option_object};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -239,6 +239,50 @@ pub struct DsvDesc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SamplerBorderColor {
+    Float([f32; 4]),
+    Uint([u32; 4]),
+}
+
+impl SamplerBorderColor {
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Float(value) => {
+                writer.u8(0);
+                put_f32x4(writer, value);
+            }
+            Self::Uint(value) => {
+                writer.u8(1);
+                for word in value {
+                    writer.u32(word);
+                }
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Float([
+                reader.f32()?,
+                reader.f32()?,
+                reader.f32()?,
+                reader.f32()?,
+            ])),
+            1 => Ok(Self::Uint([
+                reader.u32()?,
+                reader.u32()?,
+                reader.u32()?,
+                reader.u32()?,
+            ])),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d sampler border color",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDesc {
     pub filter: u32,
     pub address_u: u32,
@@ -247,9 +291,10 @@ pub struct SamplerDesc {
     pub mip_lod_bias: f32,
     pub max_anisotropy: u32,
     pub comparison_func: u32,
-    pub border_color: [f32; 4],
+    pub border_color: SamplerBorderColor,
     pub min_lod: f32,
     pub max_lod: f32,
+    pub flags: u32,
 }
 
 impl SamplerDesc {
@@ -261,9 +306,10 @@ impl SamplerDesc {
         writer.f32(self.mip_lod_bias);
         writer.u32(self.max_anisotropy);
         writer.u32(self.comparison_func);
-        put_f32x4(writer, self.border_color);
+        self.border_color.encode(writer);
         writer.f32(self.min_lod);
         writer.f32(self.max_lod);
+        writer.u32(self.flags);
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -275,9 +321,10 @@ impl SamplerDesc {
             mip_lod_bias: reader.f32()?,
             max_anisotropy: reader.u32()?,
             comparison_func: reader.u32()?,
-            border_color: get_f32x4(reader)?,
+            border_color: SamplerBorderColor::decode(reader)?,
             min_lod: reader.f32()?,
             max_lod: reader.f32()?,
+            flags: reader.u32()?,
         })
     }
 }
@@ -307,6 +354,10 @@ pub enum Descriptor {
         desc: Option<DsvDesc>,
     },
     Sampler(SamplerDesc),
+    SamplerFeedbackUnorderedAccessView {
+        resource: Option<ObjectId>,
+        feedback: Option<ObjectId>,
+    },
 }
 
 impl Descriptor {
@@ -351,6 +402,11 @@ impl Descriptor {
                 writer.u8(5);
                 desc.encode(writer);
             }
+            Self::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+                writer.u8(6);
+                put_option_object(writer, *resource);
+                put_option_object(writer, *feedback);
+            }
         }
         Ok(())
     }
@@ -380,6 +436,10 @@ impl Descriptor {
                 desc: get_optional_dsv(reader)?,
             }),
             5 => Ok(Self::Sampler(SamplerDesc::decode(reader)?)),
+            6 => Ok(Self::SamplerFeedbackUnorderedAccessView {
+                resource: get_option_object(reader)?,
+                feedback: get_option_object(reader)?,
+            }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d descriptor",
                 value: u32::from(value),

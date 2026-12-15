@@ -162,9 +162,16 @@ impl CommandSignature {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootSignatureLibrary {
+    pub blob: Vec<u8>,
+    pub subobject_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootSignature {
     pub node_mask: u32,
     pub blob: Vec<u8>,
+    pub library: Option<RootSignatureLibrary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

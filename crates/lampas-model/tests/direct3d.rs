@@ -27,6 +27,8 @@ fn buffer_resource(
         alignment: 64,
         flags: 0,
         initial_state,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear: None,
         kind: md::ResourceKind::Buffer { size },
         placement: md::ResourcePlacement::Committed,
@@ -41,6 +43,8 @@ fn texture_resource() -> md::ResourceDesc {
         alignment: 0,
         flags: 0x1,
         initial_state: 0x4,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear: Some(md::ResourceClear::Color {
             format: 28,
             value: [0.25, 0.5, 0.75, 1.0],
@@ -557,6 +561,7 @@ fn direct3d_records_round_trip() {
         root_signature: md::RootSignature {
             node_mask: 0,
             blob: vec![1, 2, 3, 4],
+            library: None,
         },
     });
     round_trip(md::Record::Pipeline {
@@ -643,9 +648,10 @@ fn direct3d_records_round_trip() {
             mip_lod_bias: 0.0,
             max_anisotropy: 1,
             comparison_func: 8,
-            border_color: [0.0, 0.0, 0.0, 0.0],
+            border_color: md::SamplerBorderColor::Float([0.0, 0.0, 0.0, 0.0]),
             min_lod: 0.0,
             max_lod: 1.0,
+            flags: 0,
         }),
     ];
     for descriptor in descriptors {
@@ -925,6 +931,8 @@ fn direct3d_planar_texture_subresource_count_includes_planes() {
         alignment: 0,
         flags: 0,
         initial_state: 0,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear: None,
         kind: md::ResourceKind::Texture(md::TextureDesc {
             dimension: md::TextureDimension::Texture2D,
@@ -952,6 +960,8 @@ fn direct3d_depth_stencil_and_multisample_subresource_counts_include_planes() {
         alignment: 0,
         flags,
         initial_state: 0,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear: None,
         kind: md::ResourceKind::Texture(md::TextureDesc {
             dimension: md::TextureDimension::Texture2D,
@@ -1532,6 +1542,222 @@ fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
         },
         md::Command::DispatchGraph {
             input: md::DispatchGraphInput::MultiNodeGpu(address),
+        },
+    ];
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::Execute {
+            queue: id(20),
+            commands,
+        },
+    });
+}
+
+#[test]
+fn direct3d_remaining_interface_records_round_trip() {
+    let mut resource = texture_resource();
+    resource.initial_layout = Some(6);
+    resource.castable_formats = vec![28, 29];
+    round_trip(md::Record::Resource {
+        id: id(3),
+        resource,
+        created: 1,
+    });
+    round_trip(md::Record::RootSignature {
+        id: id(8),
+        root_signature: md::RootSignature {
+            node_mask: 1,
+            blob: Vec::new(),
+            library: Some(md::RootSignatureLibrary {
+                blob: vec![1, 2, 3],
+                subobject_name: "GlobalSig".to_owned(),
+            }),
+        },
+    });
+    round_trip(md::Record::Descriptor {
+        frame: 1,
+        heap: id(20),
+        index: 4,
+        descriptor: md::Descriptor::Sampler(md::SamplerDesc {
+            filter: 0x55,
+            address_u: 1,
+            address_v: 2,
+            address_w: 3,
+            mip_lod_bias: 0.5,
+            max_anisotropy: 8,
+            comparison_func: 8,
+            border_color: md::SamplerBorderColor::Uint([1, 2, 3, 4]),
+            min_lod: 0.25,
+            max_lod: 4.0,
+            flags: 1,
+        }),
+    });
+    round_trip(md::Record::Descriptor {
+        frame: 1,
+        heap: id(20),
+        index: 5,
+        descriptor: md::Descriptor::SamplerFeedbackUnorderedAccessView {
+            resource: Some(id(3)),
+            feedback: Some(id(4)),
+        },
+    });
+    let payload = md::MetaCommandPayload {
+        data: vec![0u8; 24],
+        references: vec![
+            md::MetaCommandReference::BufferAddress {
+                offset: 0,
+                address: md::BufferAddress {
+                    resource: id(1),
+                    offset: 16,
+                },
+            },
+            md::MetaCommandReference::CpuDescriptor {
+                offset: 8,
+                descriptor: md::DescriptorRef {
+                    heap: id(20),
+                    index: 0,
+                },
+            },
+            md::MetaCommandReference::GpuDescriptor {
+                offset: 16,
+                descriptor: md::DescriptorRef {
+                    heap: id(20),
+                    index: 1,
+                },
+            },
+        ],
+    };
+    round_trip(md::Record::MetaCommand {
+        id: id(50),
+        meta_command: md::MetaCommand {
+            command_id: [7; 16],
+            node_mask: 1,
+            initial_dirty_state: 4,
+            execution_dirty_state: 5,
+            stages: vec![
+                md::MetaCommandStage {
+                    stage: 0,
+                    structure_size: 24,
+                    parameters: vec![md::MetaCommandParameter {
+                        name: "Target".to_owned(),
+                        parameter_type: 2,
+                        flags: 1,
+                        required_resource_state: 8,
+                        structure_offset: 8,
+                    }],
+                },
+                md::MetaCommandStage {
+                    stage: 1,
+                    structure_size: 0,
+                    parameters: Vec::new(),
+                },
+                md::MetaCommandStage {
+                    stage: 2,
+                    structure_size: 24,
+                    parameters: Vec::new(),
+                },
+            ],
+            creation: payload.clone(),
+        },
+    });
+    let render_target = md::RenderPassRenderTarget {
+        view: md::DescriptorRef {
+            heap: id(20),
+            index: 0,
+        },
+        beginning: md::RenderPassBeginningAccess::Clear(md::ResourceClear::Color {
+            format: 28,
+            value: [0.0, 0.5, 0.25, 1.0],
+        }),
+        ending: md::RenderPassEndingAccess::Resolve(md::RenderPassResolve {
+            source: id(3),
+            destination: id(4),
+            subresources: vec![md::RenderPassResolveSubresource {
+                source_subresource: 0,
+                destination_subresource: 1,
+                destination_x: 2,
+                destination_y: 3,
+                source_rect: md::Rect {
+                    left: 1,
+                    top: 2,
+                    right: 3,
+                    bottom: 4,
+                },
+            }],
+            format: 28,
+            mode: 1,
+            preserve_source: true,
+        }),
+    };
+    let depth = md::RenderPassDepthStencil {
+        view: md::DescriptorRef {
+            heap: id(20),
+            index: 1,
+        },
+        depth_beginning: md::RenderPassBeginningAccess::Clear(md::ResourceClear::DepthStencil {
+            format: 45,
+            depth: 1.0,
+            stencil: 2,
+        }),
+        depth_ending: md::RenderPassEndingAccess::Discard,
+        stencil_beginning: md::RenderPassBeginningAccess::PreserveLocalRender {
+            additional_width: 2,
+            additional_height: 3,
+        },
+        stencil_ending: md::RenderPassEndingAccess::Preserve,
+    };
+    let commands = vec![
+        md::Command::BeginRenderPass {
+            render_targets: vec![render_target],
+            depth_stencil: Some(depth),
+            flags: 1,
+        },
+        md::Command::EndRenderPass,
+        md::Command::AtomicCopyBuffer {
+            destination: id(1),
+            destination_offset: 8,
+            source: id(2),
+            source_offset: 16,
+            dependencies: vec![md::AtomicCopyDependency {
+                resource: id(3),
+                subresource: 2,
+                range_begin: 4,
+                range_end: 64,
+            }],
+            wide: false,
+        },
+        md::Command::AtomicCopyBuffer {
+            destination: id(1),
+            destination_offset: 8,
+            source: id(2),
+            source_offset: 16,
+            dependencies: Vec::new(),
+            wide: true,
+        },
+        md::Command::DiscardResource {
+            resource: id(3),
+            region: Some(md::DiscardRegion {
+                rects: vec![md::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }],
+                first_subresource: 0,
+                num_subresources: 1,
+            }),
+        },
+        md::Command::DiscardResource {
+            resource: id(3),
+            region: None,
+        },
+        md::Command::InitializeMetaCommand {
+            meta_command: id(50),
+            payload: payload.clone(),
+        },
+        md::Command::ExecuteMetaCommand {
+            meta_command: id(50),
+            payload,
         },
     ];
     round_trip(md::Record::Submission {

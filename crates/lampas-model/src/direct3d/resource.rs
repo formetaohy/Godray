@@ -133,7 +133,7 @@ pub enum ResourceClear {
 }
 
 impl ResourceClear {
-    fn encode(self, writer: &mut Writer) {
+    pub(crate) fn encode(self, writer: &mut Writer) {
         match self {
             Self::Color { format, value } => {
                 writer.u8(0);
@@ -155,7 +155,7 @@ impl ResourceClear {
         }
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         match reader.u8()? {
             0 => Ok(Self::Color {
                 format: reader.u32()?,
@@ -271,6 +271,8 @@ pub struct ResourceDesc {
     pub alignment: u64,
     pub flags: u32,
     pub initial_state: u32,
+    pub initial_layout: Option<u32>,
+    pub castable_formats: Vec<u32>,
     pub clear: Option<ResourceClear>,
     pub kind: ResourceKind,
     pub placement: ResourcePlacement,
@@ -362,6 +364,17 @@ impl ResourceDesc {
         writer.u64(self.alignment);
         writer.u32(self.flags);
         writer.u32(self.initial_state);
+        match self.initial_layout {
+            Some(layout) => {
+                writer.bool(true);
+                writer.u32(layout);
+            }
+            None => writer.bool(false),
+        }
+        writer.count(self.castable_formats.len())?;
+        for format in &self.castable_formats {
+            writer.u32(*format);
+        }
         match self.clear {
             Some(clear) => {
                 writer.bool(true);
@@ -394,6 +407,16 @@ impl ResourceDesc {
         let alignment = reader.u64()?;
         let flags = reader.u32()?;
         let initial_state = reader.u32()?;
+        let initial_layout = if reader.bool()? {
+            Some(reader.u32()?)
+        } else {
+            None
+        };
+        let castable_count = reader.count()?;
+        let mut castable_formats = Vec::with_capacity(castable_count.min(1 << 16));
+        for _ in 0..castable_count {
+            castable_formats.push(reader.u32()?);
+        }
         let clear = if reader.bool()? {
             Some(ResourceClear::decode(reader)?)
         } else {
@@ -419,6 +442,8 @@ impl ResourceDesc {
             alignment,
             flags,
             initial_state,
+            initial_layout,
+            castable_formats,
             clear,
             kind,
             placement,

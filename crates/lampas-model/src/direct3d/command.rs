@@ -2,11 +2,13 @@ use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::descriptor::DescriptorRef;
+use super::meta_command::MetaCommandPayload;
 use super::queue::Marker;
 use super::raytracing::{
     AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,
     DispatchRaysDesc,
 };
+use super::resource::ResourceClear;
 use super::workgraph::{DispatchGraphInput, SetProgram};
 use super::{
     get_f32x4, get_option_object, get_u32_slice, put_f32x4, put_option_object, put_u32_slice,
@@ -560,6 +562,350 @@ fn get_descriptor_ref(reader: &mut Reader<'_>) -> Result<DescriptorRef> {
     DescriptorRef::decode_ref(reader)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RenderPassBeginningAccess {
+    Discard,
+    Preserve,
+    Clear(ResourceClear),
+    NoAccess,
+    PreserveLocalRender {
+        additional_width: u32,
+        additional_height: u32,
+    },
+    PreserveLocalSrv {
+        additional_width: u32,
+        additional_height: u32,
+    },
+    PreserveLocalUav {
+        additional_width: u32,
+        additional_height: u32,
+    },
+}
+
+impl RenderPassBeginningAccess {
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Discard => writer.u8(0),
+            Self::Preserve => writer.u8(1),
+            Self::Clear(clear) => {
+                writer.u8(2);
+                clear.encode(writer);
+            }
+            Self::NoAccess => writer.u8(3),
+            Self::PreserveLocalRender {
+                additional_width,
+                additional_height,
+            } => {
+                writer.u8(4);
+                writer.u32(additional_width);
+                writer.u32(additional_height);
+            }
+            Self::PreserveLocalSrv {
+                additional_width,
+                additional_height,
+            } => {
+                writer.u8(5);
+                writer.u32(additional_width);
+                writer.u32(additional_height);
+            }
+            Self::PreserveLocalUav {
+                additional_width,
+                additional_height,
+            } => {
+                writer.u8(6);
+                writer.u32(additional_width);
+                writer.u32(additional_height);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Discard),
+            1 => Ok(Self::Preserve),
+            2 => Ok(Self::Clear(ResourceClear::decode(reader)?)),
+            3 => Ok(Self::NoAccess),
+            4 => Ok(Self::PreserveLocalRender {
+                additional_width: reader.u32()?,
+                additional_height: reader.u32()?,
+            }),
+            5 => Ok(Self::PreserveLocalSrv {
+                additional_width: reader.u32()?,
+                additional_height: reader.u32()?,
+            }),
+            6 => Ok(Self::PreserveLocalUav {
+                additional_width: reader.u32()?,
+                additional_height: reader.u32()?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d render pass beginning access",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderPassResolveSubresource {
+    pub source_subresource: u32,
+    pub destination_subresource: u32,
+    pub destination_x: u32,
+    pub destination_y: u32,
+    pub source_rect: Rect,
+}
+
+impl RenderPassResolveSubresource {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.source_subresource);
+        writer.u32(self.destination_subresource);
+        writer.u32(self.destination_x);
+        writer.u32(self.destination_y);
+        self.source_rect.encode(writer);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            source_subresource: reader.u32()?,
+            destination_subresource: reader.u32()?,
+            destination_x: reader.u32()?,
+            destination_y: reader.u32()?,
+            source_rect: Rect::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassResolve {
+    pub source: ObjectId,
+    pub destination: ObjectId,
+    pub subresources: Vec<RenderPassResolveSubresource>,
+    pub format: u32,
+    pub mode: u32,
+    pub preserve_source: bool,
+}
+
+impl RenderPassResolve {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.source.raw());
+        writer.u32(self.destination.raw());
+        writer.count(self.subresources.len())?;
+        for subresource in &self.subresources {
+            subresource.encode(writer);
+        }
+        writer.u32(self.format);
+        writer.u32(self.mode);
+        writer.bool(self.preserve_source);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let source = ObjectId::from_raw(reader.u32()?);
+        let destination = ObjectId::from_raw(reader.u32()?);
+        let count = reader.count()?;
+        let mut subresources = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            subresources.push(RenderPassResolveSubresource::decode(reader)?);
+        }
+        Ok(Self {
+            source,
+            destination,
+            subresources,
+            format: reader.u32()?,
+            mode: reader.u32()?,
+            preserve_source: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderPassEndingAccess {
+    Discard,
+    Preserve,
+    Resolve(RenderPassResolve),
+    NoAccess,
+    PreserveLocalRender {
+        additional_width: u32,
+        additional_height: u32,
+    },
+    PreserveLocalSrv {
+        additional_width: u32,
+        additional_height: u32,
+    },
+    PreserveLocalUav {
+        additional_width: u32,
+        additional_height: u32,
+    },
+}
+
+impl RenderPassEndingAccess {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Discard => writer.u8(0),
+            Self::Preserve => writer.u8(1),
+            Self::Resolve(resolve) => {
+                writer.u8(2);
+                resolve.encode(writer)?;
+            }
+            Self::NoAccess => writer.u8(3),
+            Self::PreserveLocalRender {
+                additional_width,
+                additional_height,
+            } => {
+                writer.u8(4);
+                writer.u32(*additional_width);
+                writer.u32(*additional_height);
+            }
+            Self::PreserveLocalSrv {
+                additional_width,
+                additional_height,
+            } => {
+                writer.u8(5);
+                writer.u32(*additional_width);
+                writer.u32(*additional_height);
+            }
+            Self::PreserveLocalUav {
+                additional_width,
+                additional_height,
+            } => {
+                writer.u8(6);
+                writer.u32(*additional_width);
+                writer.u32(*additional_height);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Discard),
+            1 => Ok(Self::Preserve),
+            2 => Ok(Self::Resolve(RenderPassResolve::decode(reader)?)),
+            3 => Ok(Self::NoAccess),
+            4 => Ok(Self::PreserveLocalRender {
+                additional_width: reader.u32()?,
+                additional_height: reader.u32()?,
+            }),
+            5 => Ok(Self::PreserveLocalSrv {
+                additional_width: reader.u32()?,
+                additional_height: reader.u32()?,
+            }),
+            6 => Ok(Self::PreserveLocalUav {
+                additional_width: reader.u32()?,
+                additional_height: reader.u32()?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d render pass ending access",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassRenderTarget {
+    pub view: DescriptorRef,
+    pub beginning: RenderPassBeginningAccess,
+    pub ending: RenderPassEndingAccess,
+}
+
+impl RenderPassRenderTarget {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_descriptor_ref(writer, self.view);
+        self.beginning.encode(writer);
+        self.ending.encode(writer)
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            view: get_descriptor_ref(reader)?,
+            beginning: RenderPassBeginningAccess::decode(reader)?,
+            ending: RenderPassEndingAccess::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassDepthStencil {
+    pub view: DescriptorRef,
+    pub depth_beginning: RenderPassBeginningAccess,
+    pub depth_ending: RenderPassEndingAccess,
+    pub stencil_beginning: RenderPassBeginningAccess,
+    pub stencil_ending: RenderPassEndingAccess,
+}
+
+impl RenderPassDepthStencil {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_descriptor_ref(writer, self.view);
+        self.depth_beginning.encode(writer);
+        self.depth_ending.encode(writer)?;
+        self.stencil_beginning.encode(writer);
+        self.stencil_ending.encode(writer)
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            view: get_descriptor_ref(reader)?,
+            depth_beginning: RenderPassBeginningAccess::decode(reader)?,
+            depth_ending: RenderPassEndingAccess::decode(reader)?,
+            stencil_beginning: RenderPassBeginningAccess::decode(reader)?,
+            stencil_ending: RenderPassEndingAccess::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomicCopyDependency {
+    pub resource: ObjectId,
+    pub subresource: u32,
+    pub range_begin: u64,
+    pub range_end: u64,
+}
+
+impl AtomicCopyDependency {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.resource.raw());
+        writer.u32(self.subresource);
+        writer.u64(self.range_begin);
+        writer.u64(self.range_end);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource: ObjectId::from_raw(reader.u32()?),
+            subresource: reader.u32()?,
+            range_begin: reader.u64()?,
+            range_end: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscardRegion {
+    pub rects: Vec<Rect>,
+    pub first_subresource: u32,
+    pub num_subresources: u32,
+}
+
+impl DiscardRegion {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.count(self.rects.len())?;
+        for rect in &self.rects {
+            rect.encode(writer);
+        }
+        writer.u32(self.first_subresource);
+        writer.u32(self.num_subresources);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            rects: get_rects(reader)?,
+            first_subresource: reader.u32()?,
+            num_subresources: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     CopyBufferRegion {
@@ -832,6 +1178,32 @@ pub enum Command {
     },
     DispatchGraph {
         input: DispatchGraphInput,
+    },
+    BeginRenderPass {
+        render_targets: Vec<RenderPassRenderTarget>,
+        depth_stencil: Option<RenderPassDepthStencil>,
+        flags: u32,
+    },
+    EndRenderPass,
+    AtomicCopyBuffer {
+        destination: ObjectId,
+        destination_offset: u64,
+        source: ObjectId,
+        source_offset: u64,
+        dependencies: Vec<AtomicCopyDependency>,
+        wide: bool,
+    },
+    DiscardResource {
+        resource: ObjectId,
+        region: Option<DiscardRegion>,
+    },
+    InitializeMetaCommand {
+        meta_command: ObjectId,
+        payload: MetaCommandPayload,
+    },
+    ExecuteMetaCommand {
+        meta_command: ObjectId,
+        payload: MetaCommandPayload,
     },
 }
 
@@ -1377,6 +1749,74 @@ impl Command {
                 writer.u8(59);
                 input.encode(writer)?;
             }
+            Self::BeginRenderPass {
+                render_targets,
+                depth_stencil,
+                flags,
+            } => {
+                writer.u8(60);
+                writer.count(render_targets.len())?;
+                for target in render_targets {
+                    target.encode(writer)?;
+                }
+                match depth_stencil {
+                    Some(depth_stencil) => {
+                        writer.bool(true);
+                        depth_stencil.encode(writer)?;
+                    }
+                    None => writer.bool(false),
+                }
+                writer.u32(*flags);
+            }
+            Self::EndRenderPass => {
+                writer.u8(61);
+            }
+            Self::AtomicCopyBuffer {
+                destination,
+                destination_offset,
+                source,
+                source_offset,
+                dependencies,
+                wide,
+            } => {
+                writer.u8(62);
+                writer.u32(destination.raw());
+                writer.u64(*destination_offset);
+                writer.u32(source.raw());
+                writer.u64(*source_offset);
+                writer.count(dependencies.len())?;
+                for dependency in dependencies {
+                    dependency.encode(writer);
+                }
+                writer.bool(*wide);
+            }
+            Self::DiscardResource { resource, region } => {
+                writer.u8(63);
+                writer.u32(resource.raw());
+                match region {
+                    Some(region) => {
+                        writer.bool(true);
+                        region.encode(writer)?;
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::InitializeMetaCommand {
+                meta_command,
+                payload,
+            } => {
+                writer.u8(64);
+                writer.u32(meta_command.raw());
+                payload.encode(writer)?;
+            }
+            Self::ExecuteMetaCommand {
+                meta_command,
+                payload,
+            } => {
+                writer.u8(65);
+                writer.u32(meta_command.raw());
+                payload.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -1764,6 +2204,59 @@ impl Command {
             }),
             59 => Ok(Self::DispatchGraph {
                 input: DispatchGraphInput::decode(reader)?,
+            }),
+            60 => {
+                let count = reader.count()?;
+                let mut render_targets = Vec::with_capacity(count.min(8));
+                for _ in 0..count {
+                    render_targets.push(RenderPassRenderTarget::decode(reader)?);
+                }
+                let depth_stencil = if reader.bool()? {
+                    Some(RenderPassDepthStencil::decode(reader)?)
+                } else {
+                    None
+                };
+                Ok(Self::BeginRenderPass {
+                    render_targets,
+                    depth_stencil,
+                    flags: reader.u32()?,
+                })
+            }
+            61 => Ok(Self::EndRenderPass),
+            62 => {
+                let destination = ObjectId::from_raw(reader.u32()?);
+                let destination_offset = reader.u64()?;
+                let source = ObjectId::from_raw(reader.u32()?);
+                let source_offset = reader.u64()?;
+                let count = reader.count()?;
+                let mut dependencies = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    dependencies.push(AtomicCopyDependency::decode(reader)?);
+                }
+                Ok(Self::AtomicCopyBuffer {
+                    destination,
+                    destination_offset,
+                    source,
+                    source_offset,
+                    dependencies,
+                    wide: reader.bool()?,
+                })
+            }
+            63 => Ok(Self::DiscardResource {
+                resource: ObjectId::from_raw(reader.u32()?),
+                region: if reader.bool()? {
+                    Some(DiscardRegion::decode(reader)?)
+                } else {
+                    None
+                },
+            }),
+            64 => Ok(Self::InitializeMetaCommand {
+                meta_command: ObjectId::from_raw(reader.u32()?),
+                payload: MetaCommandPayload::decode(reader)?,
+            }),
+            65 => Ok(Self::ExecuteMetaCommand {
+                meta_command: ObjectId::from_raw(reader.u32()?),
+                payload: MetaCommandPayload::decode(reader)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",

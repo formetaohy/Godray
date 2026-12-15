@@ -6,6 +6,7 @@ use lampas_format::ids;
 pub mod address;
 pub mod command;
 pub mod descriptor;
+pub mod meta_command;
 pub mod pipeline;
 pub mod query;
 pub mod queue;
@@ -17,20 +18,25 @@ pub mod workgraph;
 
 pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
 pub use command::{
-    BarrierSubresourceRange, Box3D, BufferImmediateWrite, Command, EnhancedBarrier,
-    IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind, SamplePosition, StreamOutputTarget,
-    SubresourceFootprint, TextureCopyLocation, VertexBufferView, Viewport,
+    AtomicCopyDependency, BarrierSubresourceRange, Box3D, BufferImmediateWrite, Command,
+    DiscardRegion, EnhancedBarrier, IndexBufferView, Rect, RenderPassBeginningAccess,
+    RenderPassDepthStencil, RenderPassEndingAccess, RenderPassRenderTarget, RenderPassResolve,
+    RenderPassResolveSubresource, ResourceBarrier, RootBufferViewKind, SamplePosition,
+    StreamOutputTarget, SubresourceFootprint, TextureCopyLocation, VertexBufferView, Viewport,
 };
 pub use descriptor::{
     Descriptor, DescriptorHeapDesc, DescriptorRef, DsvDesc, DsvDimension, RtvDesc, RtvDimension,
-    SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
+    SamplerBorderColor, SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
+};
+pub use meta_command::{
+    MetaCommand, MetaCommandParameter, MetaCommandPayload, MetaCommandReference, MetaCommandStage,
 };
 pub use pipeline::{
     BlendDesc, CachedPipeline, CommandSignature, ComputePipeline, DepthStencilDesc,
     DepthStencilDesc1, DepthStencilDesc2, DepthStencilOp, DepthStencilOp1, GraphicsPipeline,
     IndirectArgument, InputElement, PipelineDesc, PipelineSubobject, RasterizerDesc,
-    RasterizerDesc1, RasterizerDesc2, RenderTargetBlend, RootSignature, StreamOutput,
-    StreamOutputEntry, StreamPipeline, ViewInstanceLocation,
+    RasterizerDesc1, RasterizerDesc2, RenderTargetBlend, RootSignature, RootSignatureLibrary,
+    StreamOutput, StreamOutputEntry, StreamPipeline, ViewInstanceLocation,
 };
 pub use query::{QueryHeapDesc, QueryResult};
 pub use queue::{
@@ -253,6 +259,10 @@ pub enum Record {
         resource: ObjectId,
         address: u64,
     },
+    MetaCommand {
+        id: ObjectId,
+        meta_command: MetaCommand,
+    },
     Blocker(String),
     Warning(String),
 }
@@ -286,6 +296,7 @@ impl Record {
             Self::StateObject { .. } => ids::D3D_STATE_OBJECT,
             Self::StateObjectIdentifier(_) => ids::D3D_STATE_IDENTIFIER,
             Self::BufferAddress { .. } => ids::D3D_BUFFER_ADDRESS,
+            Self::MetaCommand { .. } => ids::D3D_META_COMMAND,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -318,6 +329,15 @@ impl Record {
                 writer.u32(root_signature.node_mask);
                 writer.count(root_signature.blob.len())?;
                 writer.bytes(&root_signature.blob);
+                match &root_signature.library {
+                    Some(library) => {
+                        writer.bool(true);
+                        writer.count(library.blob.len())?;
+                        writer.bytes(&library.blob);
+                        writer.string(&library.subobject_name)?;
+                    }
+                    None => writer.bool(false),
+                }
             }
             Self::Pipeline { id, pipeline } => {
                 writer.u32(id.raw());
@@ -441,6 +461,10 @@ impl Record {
                 writer.u32(resource.raw());
                 writer.u64(*address);
             }
+            Self::MetaCommand { id, meta_command } => {
+                writer.u32(id.raw());
+                meta_command.encode(&mut writer)?;
+            }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -465,9 +489,21 @@ impl Record {
             let id = ObjectId::from_raw(reader.u32()?);
             let node_mask = reader.u32()?;
             let blob = reader.bytes()?;
+            let library = if reader.bool()? {
+                Some(RootSignatureLibrary {
+                    blob: reader.bytes()?,
+                    subobject_name: reader.string()?,
+                })
+            } else {
+                None
+            };
             Self::RootSignature {
                 id,
-                root_signature: RootSignature { node_mask, blob },
+                root_signature: RootSignature {
+                    node_mask,
+                    blob,
+                    library,
+                },
             }
         } else if id == ids::D3D_PIPELINE {
             Self::Pipeline {
@@ -591,6 +627,11 @@ impl Record {
             Self::BufferAddress {
                 resource: ObjectId::from_raw(reader.u32()?),
                 address: reader.u64()?,
+            }
+        } else if id == ids::D3D_META_COMMAND {
+            Self::MetaCommand {
+                id: ObjectId::from_raw(reader.u32()?),
+                meta_command: MetaCommand::decode(&mut reader)?,
             }
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)

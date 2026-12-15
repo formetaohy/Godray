@@ -120,8 +120,9 @@ pub mod ids {
     pub const D3D_STATE_OBJECT: ChunkId = chunk_id(b"D3SO");
     pub const D3D_STATE_IDENTIFIER: ChunkId = chunk_id(b"D3SI");
     pub const D3D_BUFFER_ADDRESS: ChunkId = chunk_id(b"D3BA");
+    pub const D3D_META_COMMAND: ChunkId = chunk_id(b"D3MC");
 
-    pub const KNOWN: [ChunkId; 79] = [
+    pub const KNOWN: [ChunkId; 80] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -201,5 +202,6 @@ pub mod ids {
         D3D_STATE_OBJECT,
         D3D_STATE_IDENTIFIER,
         D3D_BUFFER_ADDRESS,
+        D3D_META_COMMAND,
     ];
 }

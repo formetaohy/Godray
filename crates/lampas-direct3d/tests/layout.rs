@@ -18,6 +18,8 @@ fn texture(
         alignment: 0,
         flags,
         initial_state: 0,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear: None,
         kind: md::ResourceKind::Texture(md::TextureDesc {
             dimension: md::TextureDimension::Texture2D,

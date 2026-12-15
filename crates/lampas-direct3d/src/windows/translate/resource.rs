@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0, D3D12_CPU_PAGE_PROPERTY,
     D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_MEMORY_POOL, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_MEMORY_POOL, D3D12_MEMORY_POOL_UNKNOWN, D3D12_MIP_REGION, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -151,6 +151,8 @@ pub fn resource_from_windows(
         alignment: desc.Alignment,
         flags: desc.Flags.0 as u32,
         initial_state: initial_state.0 as u32,
+        initial_layout: None,
+        castable_formats: Vec::new(),
         clear,
         kind,
         placement,
@@ -212,6 +214,23 @@ pub fn resource_to_windows(desc: &ResourceDesc) -> D3D12_RESOURCE_DESC {
             Layout: D3D12_TEXTURE_LAYOUT(texture.layout as i32),
             Flags: D3D12_RESOURCE_FLAGS(desc.flags as i32),
         },
+    }
+}
+
+pub fn resource_to_windows1(desc: &ResourceDesc) -> D3D12_RESOURCE_DESC1 {
+    let base = resource_to_windows(desc);
+    D3D12_RESOURCE_DESC1 {
+        Dimension: base.Dimension,
+        Alignment: base.Alignment,
+        Width: base.Width,
+        Height: base.Height,
+        DepthOrArraySize: base.DepthOrArraySize,
+        MipLevels: base.MipLevels,
+        Format: base.Format,
+        SampleDesc: base.SampleDesc,
+        Layout: base.Layout,
+        Flags: base.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     }
 }
 

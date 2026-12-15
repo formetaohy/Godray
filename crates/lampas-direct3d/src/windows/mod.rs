@@ -12,6 +12,8 @@ mod multisample;
 #[cfg(windows)]
 mod replay;
 #[cfg(windows)]
+mod shader;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod translate;
@@ -23,7 +25,9 @@ pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
-pub use replay::{Comparison, ValidationReport, replay};
+pub use replay::{Comparison, Profile, ProfilePhase, ValidationReport, profile, replay};
+#[cfg(windows)]
+pub use shader::disassemble_dxil;
 
 #[cfg(not(windows))]
 pub fn spawn_captured(
@@ -49,6 +53,41 @@ pub struct Comparison {
     pub differing_resources: Vec<u32>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
+pub struct ProfilePhase {
+    pub name: &'static str,
+    pub nanos: u64,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub frame: u32,
+    pub phases: Vec<ProfilePhase>,
+    pub commands: usize,
+    pub resources: usize,
+    pub submissions: usize,
+    pub total_nanos: u64,
+    pub validation: Option<ValidationReport>,
+}
+
+#[cfg(not(windows))]
+pub fn profile(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _validate: bool,
+) -> Result<Profile, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 replay is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn disassemble_dxil(_code: &[u8]) -> Result<String, String> {
+    Err("Direct3D 12 shader disassembly is only available on Windows".to_owned())
 }
 
 #[cfg(not(windows))]

@@ -12,6 +12,7 @@ pub mod capture;
 pub mod content;
 mod direct3d;
 mod direct3d_content;
+mod direct3d_report;
 pub mod format;
 pub mod report;
 pub mod session;

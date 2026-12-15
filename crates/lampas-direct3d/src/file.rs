@@ -71,6 +71,10 @@ pub enum Error {
     DuplicateBufferAddress { resource: u32 },
     #[error("direct3d capture state object {state_object} is missing")]
     MissingStateObject { state_object: u32 },
+    #[error("direct3d capture meta command {meta_command} is missing")]
+    MissingMetaCommand { meta_command: u32 },
+    #[error("direct3d capture duplicates meta command {meta_command}")]
+    DuplicateMetaCommand { meta_command: u32 },
     #[error("direct3d capture frame {frame} duplicates its {part}")]
     DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
@@ -130,6 +134,7 @@ pub struct Capture {
     pub command_signatures: BTreeMap<ObjectId, md::CommandSignature>,
     pub swapchains: BTreeMap<ObjectId, md::SwapchainDesc>,
     pub state_objects: BTreeMap<ObjectId, md::StateObject>,
+    pub meta_commands: BTreeMap<ObjectId, md::MetaCommand>,
     pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
@@ -166,6 +171,7 @@ impl Capture {
             command_signatures: BTreeMap::new(),
             swapchains: BTreeMap::new(),
             state_objects: BTreeMap::new(),
+            meta_commands: BTreeMap::new(),
             state_object_identifiers: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
             tile_mappings: Vec::new(),
@@ -281,6 +287,13 @@ impl Capture {
                     if capture.state_objects.insert(id, state_object).is_some() {
                         return Err(Error::DuplicateStateObject {
                             state_object: id.raw(),
+                        });
+                    }
+                }
+                md::Record::MetaCommand { id, meta_command } => {
+                    if capture.meta_commands.insert(id, meta_command).is_some() {
+                        return Err(Error::DuplicateMetaCommand {
+                            meta_command: id.raw(),
                         });
                     }
                 }
@@ -463,6 +476,12 @@ impl Capture {
         }
         for &resource in capture.buffer_addresses.keys() {
             capture.require_resource(resource)?;
+        }
+        for (&meta_command, entry) in &capture.meta_commands {
+            if !entry.creation.references.is_empty() {
+                capture.validate_meta_payload(None, &entry.creation)?;
+            }
+            let _ = meta_command;
         }
         for (&state_object, entry) in &capture.state_objects {
             if let Some(base) = entry.base {
@@ -926,8 +945,97 @@ impl Capture {
                 }
                 md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
             },
+            md::Command::BeginRenderPass {
+                render_targets,
+                depth_stencil,
+                ..
+            } => {
+                for target in render_targets {
+                    self.require_descriptor_ref(frame, target.view)?;
+                    if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
+                        self.require_resource(resolve.source)?;
+                        self.require_resource(resolve.destination)?;
+                    }
+                }
+                if let Some(depth) = depth_stencil {
+                    self.require_descriptor_ref(frame, depth.view)?;
+                    for ending in [&depth.depth_ending, &depth.stencil_ending] {
+                        if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
+                            self.require_resource(resolve.source)?;
+                            self.require_resource(resolve.destination)?;
+                        }
+                    }
+                }
+            }
+            md::Command::EndRenderPass => {}
+            md::Command::AtomicCopyBuffer {
+                destination,
+                source,
+                dependencies,
+                ..
+            } => {
+                self.require_resource(*destination)?;
+                self.require_resource(*source)?;
+                for dependency in dependencies {
+                    self.require_resource(dependency.resource)?;
+                }
+            }
+            md::Command::DiscardResource { resource, .. } => {
+                self.require_resource(*resource)?;
+            }
+            md::Command::InitializeMetaCommand {
+                meta_command,
+                payload,
+            }
+            | md::Command::ExecuteMetaCommand {
+                meta_command,
+                payload,
+            } => {
+                self.require_meta_command(*meta_command)?;
+                self.validate_meta_payload(Some(frame), payload)?;
+            }
         }
         Ok(())
+    }
+
+    fn validate_meta_payload(
+        &self,
+        frame: Option<u32>,
+        payload: &md::MetaCommandPayload,
+    ) -> Result<(), Error> {
+        for reference in &payload.references {
+            let offset = reference.offset() as usize;
+            if offset
+                .checked_add(8)
+                .is_none_or(|end| end > payload.data.len())
+            {
+                return Err(Error::Windows(format!(
+                    "direct3d meta command reference offset {offset} exceeds {} payload bytes",
+                    payload.data.len()
+                )));
+            }
+            match reference {
+                md::MetaCommandReference::BufferAddress { address, .. } => {
+                    self.require_buffer_address(*address)?;
+                }
+                md::MetaCommandReference::CpuDescriptor { descriptor, .. }
+                | md::MetaCommandReference::GpuDescriptor { descriptor, .. } => match frame {
+                    Some(frame) => self.require_descriptor_ref(frame, *descriptor)?,
+                    None => self.require_descriptor_heap(descriptor.heap)?,
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn require_meta_command(&self, meta_command: ObjectId) -> Result<(), Error> {
+        if self.meta_commands.contains_key(&meta_command) {
+            Ok(())
+        } else {
+            Err(Error::MissingMetaCommand {
+                meta_command: meta_command.raw(),
+            })
+        }
     }
 
     fn validate_subobject(
@@ -1268,6 +1376,7 @@ pub fn summary(capture: &Capture) -> String {
     );
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
+    let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
     let _ = writeln!(
         out,
         "stateObjectIdentifiers {}\n",
@@ -1329,6 +1438,7 @@ pub fn validate_text(capture: &Capture) -> String {
     );
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
+    let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
     let _ = writeln!(
         out,
         "stateObjectIdentifiers {}\n",
