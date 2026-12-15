@@ -1283,6 +1283,9 @@ fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAcc
         }
         | ResourceDescriptor::AccelerationStructure {
             descriptor_type, ..
+        }
+        | ResourceDescriptor::Tensor {
+            descriptor_type, ..
         } => *descriptor_type,
     };
     match DescriptorKind::from_vulkan(descriptor_type) {
@@ -1293,7 +1296,11 @@ fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAcc
             ResourceAccess::ReadWrite,
             access::storage_readwrite_detail(stages),
         ),
-        Some(DescriptorKind::StorageImage | DescriptorKind::StorageTexelBuffer) => (
+        Some(
+            DescriptorKind::StorageImage
+            | DescriptorKind::StorageTexelBuffer
+            | DescriptorKind::Tensor,
+        ) => (
             ResourceAccess::ReadWrite,
             access::storage_readwrite_detail(stages),
         ),
@@ -1321,6 +1328,9 @@ fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool 
             descriptor_type, ..
         }
         | ResourceDescriptor::AccelerationStructure {
+            descriptor_type, ..
+        }
+        | ResourceDescriptor::Tensor {
             descriptor_type, ..
         } => *descriptor_type,
     };
@@ -1389,6 +1399,14 @@ fn push_resource_descriptor(
             edges.push(
                 ResourceEdge::accessed_span(*structure, ResourceAccess::Read, ResourceSpan::Whole)
                     .detailed(detail),
+            );
+        }
+        ResourceDescriptor::Tensor { tensor, .. } => {
+            if tensor.is_none() {
+                return Ok(());
+            }
+            edges.push(
+                ResourceEdge::accessed_span(*tensor, access, ResourceSpan::Whole).detailed(detail),
             );
         }
     }

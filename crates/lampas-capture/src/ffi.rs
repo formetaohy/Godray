@@ -1558,6 +1558,38 @@ pub type FnCmdCopyTensorArm = unsafe extern "system" fn(
     vk::CommandBuffer,
     *const lampas_model::vulkan::tensor::CopyTensorInfoArm,
 );
+pub type FnCreateDataGraphPipelinesArm = unsafe extern "system" fn(
+    vk::Device,
+    vk::DeferredOperationKHR,
+    vk::PipelineCache,
+    u32,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineCreateInfoArm,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::Pipeline,
+) -> vk::Result;
+pub type FnCreateDataGraphPipelineSessionArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineSessionCreateInfoArm,
+    *const vk::AllocationCallbacks<'_>,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyDataGraphPipelineSessionArm =
+    unsafe extern "system" fn(vk::Device, u64, *const vk::AllocationCallbacks<'_>);
+pub type FnGetDataGraphPipelineSessionMemoryRequirementsArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineSessionMemoryRequirementsInfoArm,
+    *mut vk::MemoryRequirements2<'static>,
+);
+pub type FnBindDataGraphPipelineSessionMemoryArm = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const lampas_model::vulkan::data_graph::BindDataGraphPipelineSessionMemoryInfoArm,
+) -> vk::Result;
+pub type FnCmdDispatchDataGraphArm = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u64,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm,
+);
 
 pub struct DeviceNext {
     pub device: vk::Device,
@@ -1853,6 +1885,14 @@ pub struct DeviceNext {
     pub bind_tensor_memory_arm: Option<FnBindTensorMemoryArm>,
     pub get_tensor_memory_requirements_arm: Option<FnGetTensorMemoryRequirementsArm>,
     pub cmd_copy_tensor_arm: Option<FnCmdCopyTensorArm>,
+    pub create_data_graph_pipelines_arm: Option<FnCreateDataGraphPipelinesArm>,
+    pub create_data_graph_pipeline_session_arm: Option<FnCreateDataGraphPipelineSessionArm>,
+    pub destroy_data_graph_pipeline_session_arm: Option<FnDestroyDataGraphPipelineSessionArm>,
+    pub get_data_graph_pipeline_session_memory_requirements_arm:
+        Option<FnGetDataGraphPipelineSessionMemoryRequirementsArm>,
+    pub bind_data_graph_pipeline_session_memory_arm:
+        Option<FnBindDataGraphPipelineSessionMemoryArm>,
+    pub cmd_dispatch_data_graph_arm: Option<FnCmdDispatchDataGraphArm>,
     pub get_memory_win32_handle: Option<FnGetMemoryWin32Handle>,
     pub get_memory_fd: Option<FnGetMemoryFd>,
     pub get_memory_remote_address: Option<FnGetMemoryRemoteAddress>,
@@ -2491,6 +2531,20 @@ impl DeviceNext {
                     c"vkGetTensorMemoryRequirementsARM"
                 ),
                 cmd_copy_tensor_arm: load_optional!(c"vkCmdCopyTensorARM"),
+                create_data_graph_pipelines_arm: load_optional!(c"vkCreateDataGraphPipelinesARM"),
+                create_data_graph_pipeline_session_arm: load_optional!(
+                    c"vkCreateDataGraphPipelineSessionARM"
+                ),
+                destroy_data_graph_pipeline_session_arm: load_optional!(
+                    c"vkDestroyDataGraphPipelineSessionARM"
+                ),
+                get_data_graph_pipeline_session_memory_requirements_arm: load_optional!(
+                    c"vkGetDataGraphPipelineSessionMemoryRequirementsARM"
+                ),
+                bind_data_graph_pipeline_session_memory_arm: load_optional!(
+                    c"vkBindDataGraphPipelineSessionMemoryARM"
+                ),
+                cmd_dispatch_data_graph_arm: load_optional!(c"vkCmdDispatchDataGraphARM"),
                 get_memory_win32_handle: load_optional!(c"vkGetMemoryWin32HandleKHR"),
                 get_memory_fd: load_optional!(c"vkGetMemoryFdKHR"),
                 get_memory_remote_address: load_optional!(c"vkGetMemoryRemoteAddressNV"),

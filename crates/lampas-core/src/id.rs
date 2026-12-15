@@ -90,6 +90,8 @@ pub enum ObjectKind {
     CuFunction,
     Tensor,
     TensorView,
+    DataGraphPipeline,
+    DataGraphPipelineSession,
 }
 
 impl ObjectKind {
@@ -131,6 +133,8 @@ impl ObjectKind {
             Self::CuFunction => "CU function",
             Self::Tensor => "tensor",
             Self::TensorView => "tensor view",
+            Self::DataGraphPipeline => "data graph pipeline",
+            Self::DataGraphPipelineSession => "data graph pipeline session",
         }
     }
 }

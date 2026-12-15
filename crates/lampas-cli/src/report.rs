@@ -1037,6 +1037,21 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 pipeline.flags
             ));
         }
+        Some(Object::DataGraphPipeline(pipeline)) => {
+            out.push_str(&format!(
+                "pipeline {} dataGraph {}:{}@{} layout={} resources={} constants={}\n",
+                label(
+                    capture,
+                    event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
+                ),
+                "graph",
+                pipeline.shader.entry_point,
+                pipeline.shader.module.raw(),
+                label(capture, pipeline.layout),
+                pipeline.resources.len(),
+                pipeline.shader.constants.len()
+            ));
+        }
         _ => out.push_str("pipeline -\n"),
     }
     if !state.dynamic.is_empty() {
@@ -1717,6 +1732,38 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             names::format(view.format).unwrap_or("?"),
             view.flags
         ),
+        Object::DataGraphPipeline(pipeline) => format!(
+            "entry={} module={} layout={} resources={} constants={} compiler={} engines={}",
+            quote(&pipeline.shader.entry_point),
+            label(capture, pipeline.shader.module),
+            label(capture, pipeline.layout),
+            pipeline.resources.len(),
+            pipeline.shader.constants.len(),
+            pipeline
+                .compiler_options
+                .as_ref()
+                .map(|options| quote(options))
+                .unwrap_or_else(|| "-".to_owned()),
+            pipeline.engines.as_ref().map_or(0, Vec::len)
+        ),
+        Object::DataGraphPipelineSession(session) => format!(
+            "pipeline={} flags={:#x} bindings={}",
+            label(capture, session.pipeline),
+            session.flags,
+            session
+                .bindings
+                .iter()
+                .map(|binding| format!(
+                    "{}#{}:{}@{}+{}",
+                    binding.bind_point,
+                    binding.object_index,
+                    label(capture, binding.memory),
+                    binding.offset,
+                    bytes(binding.size)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         Object::RenderPass(pass) => format!(
             "attachments={} subpasses={}",
             pass.attachments.len(),
@@ -2131,6 +2178,19 @@ pub fn pipelines(capture: &Capture) -> String {
                     "{} graphics {} {details}\n",
                     entry.id.raw(),
                     stage_summary(pipeline)
+                ));
+                rows += 1;
+            }
+            Object::DataGraphPipeline(pipeline) => {
+                out.push_str(&format!(
+                    "{} dataGraph {}:{}@{} layout={} resources={} constants={}\n",
+                    entry.id.raw(),
+                    "graph",
+                    pipeline.shader.entry_point,
+                    pipeline.shader.module.raw(),
+                    label(capture, pipeline.layout),
+                    pipeline.resources.len(),
+                    pipeline.shader.constants.len()
                 ));
                 rows += 1;
             }

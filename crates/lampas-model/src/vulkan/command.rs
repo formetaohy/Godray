@@ -285,6 +285,7 @@ pub mod tag {
     pub const CUDA_LAUNCH_KERNEL: u8 = 110;
     pub const CU_LAUNCH_KERNEL: u8 = 111;
     pub const COPY_TENSOR: u8 = 112;
+    pub const DATA_GRAPH_DISPATCH: u8 = 113;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1157,6 +1158,10 @@ pub enum Command {
         source: ObjectId,
         destination: ObjectId,
         regions: Vec<TensorCopy>,
+    },
+    DataGraphDispatch {
+        session: ObjectId,
+        flags: u64,
     },
 }
 
@@ -2626,7 +2631,8 @@ impl Command {
             | Self::BindShadingRateImage { .. }
             | Self::CopyAccelerationStructureToMemory { .. }
             | Self::CopyMemoryToAccelerationStructure { .. }
-            | Self::ExecuteGeneratedCommands { .. } => 0,
+            | Self::ExecuteGeneratedCommands { .. }
+            | Self::DataGraphDispatch { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -2697,6 +2703,7 @@ impl Command {
                 | Self::CudaLaunchKernel { .. }
                 | Self::CuLaunchKernel { .. }
                 | Self::CopyTensor { .. }
+                | Self::DataGraphDispatch { .. }
         )
     }
 
@@ -3358,6 +3365,10 @@ impl Command {
                 source: get_object(reader)?,
                 destination: get_object(reader)?,
                 regions: get_vec(reader, get_tensor_copy)?,
+            },
+            tag::DATA_GRAPH_DISPATCH => Self::DataGraphDispatch {
+                session: get_object(reader)?,
+                flags: reader.u64()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -4285,6 +4296,9 @@ impl std::fmt::Display for Command {
                 "CopyTensor(#{source}, #{destination}, {} regions)",
                 regions.len()
             ),
+            Self::DataGraphDispatch { session, flags } => {
+                write!(formatter, "DataGraphDispatch(#{session}, flags {flags:#x})")
+            }
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(
                     formatter,

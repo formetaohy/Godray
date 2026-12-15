@@ -1,6 +1,7 @@
 use std::ffi::{CString, c_void};
 
 use ash::vk;
+use ash::vk::Handle;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
@@ -17,6 +18,7 @@ pub struct CompileTarget {
     pub device: ash::Device,
     pub pipeline_cache: vk::PipelineCache,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
+    pub data_graph: Option<crate::context::FnCreateDataGraphPipelinesArm>,
 }
 
 impl CompileTarget {
@@ -25,6 +27,7 @@ impl CompileTarget {
             device: context.device.clone(),
             pipeline_cache: context.pipeline_cache,
             ray_tracing: context.ray_tracing.clone(),
+            data_graph: context.optional.create_data_graph_pipelines_arm,
         }
     }
 }
@@ -54,6 +57,7 @@ pub fn split_by_realm(
             graphics: Vec::new(),
             compute: Vec::new(),
             ray_tracing: Vec::new(),
+            data_graph: Vec::new(),
         })
     }
     let mut grouped: std::collections::BTreeMap<usize, PipelineInputs> =
@@ -70,6 +74,10 @@ pub fn split_by_realm(
     for (id, pipeline) in inputs.ray_tracing {
         let realm = attributed(scene, id, realms)?;
         group(&mut grouped, realm).ray_tracing.push((id, pipeline));
+    }
+    for (id, pipeline) in inputs.data_graph {
+        let realm = attributed(scene, id, realms)?;
+        group(&mut grouped, realm).data_graph.push((id, pipeline));
     }
     let mut result = Vec::new();
     for (realm, mut inputs) in grouped {
@@ -150,6 +158,7 @@ pub struct PipelineInputs {
     pub graphics: Vec<(ObjectId, GraphicsPipeline)>,
     pub compute: Vec<(ObjectId, lampas_model::vulkan::ComputePipeline)>,
     pub ray_tracing: Vec<(ObjectId, lampas_model::vulkan::RayTracingPipeline)>,
+    pub data_graph: Vec<(ObjectId, lampas_model::vulkan::DataGraphPipeline)>,
 }
 
 fn include_libraries(capture: &Capture, used: &mut std::collections::BTreeSet<ObjectId>) {
@@ -216,6 +225,11 @@ impl PipelineInputs {
         let mut compute = Vec::new();
         let mut ray_tracing = Vec::new();
         for entry in capture.objects.iter() {
+            if matches!(&entry.object, Object::DataGraphPipeline(_)) {
+                bound.insert(entry.id);
+            }
+        }
+        for entry in capture.objects.iter() {
             if !bound.contains(&entry.id) {
                 continue;
             }
@@ -230,6 +244,12 @@ impl PipelineInputs {
                 _ => {}
             }
         }
+        let mut data_graph = Vec::new();
+        for entry in capture.objects.iter() {
+            if let Object::DataGraphPipeline(pipeline) = &entry.object {
+                data_graph.push((entry.id, pipeline.as_ref().clone()));
+            }
+        }
         let referenced: std::collections::BTreeSet<ObjectId> = graphics
             .iter()
             .flat_map(|(_, pipeline)| pipeline.referenced_pipelines.iter().copied())
@@ -240,7 +260,11 @@ impl PipelineInputs {
                 pipeline.flags &= !indirect;
             }
         }
-        if graphics.is_empty() && compute.is_empty() && ray_tracing.is_empty() {
+        if graphics.is_empty()
+            && compute.is_empty()
+            && ray_tracing.is_empty()
+            && data_graph.is_empty()
+        {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -274,11 +298,15 @@ impl PipelineInputs {
             graphics,
             compute,
             ray_tracing,
+            data_graph,
         }))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.graphics.is_empty() && self.compute.is_empty() && self.ray_tracing.is_empty()
+        self.graphics.is_empty()
+            && self.compute.is_empty()
+            && self.ray_tracing.is_empty()
+            && self.data_graph.is_empty()
     }
 }
 
@@ -287,6 +315,7 @@ pub struct CompiledPipelines {
     pub graphics: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
     pub compute: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
     pub ray_tracing: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    pub data_graph: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
 }
 
 #[derive(Clone, Copy)]
@@ -294,6 +323,7 @@ enum CompileTask {
     Graphics(usize),
     Compute(usize),
     RayTracing(usize),
+    DataGraph(usize),
 }
 
 impl CompileTask {
@@ -302,14 +332,16 @@ impl CompileTask {
             Self::Graphics(_) => 0,
             Self::Compute(_) => 1,
             Self::RayTracing(_) => 2,
+            Self::DataGraph(_) => 3,
         }
     }
 
     fn position(self) -> usize {
         match self {
-            Self::Graphics(position) | Self::Compute(position) | Self::RayTracing(position) => {
-                position
-            }
+            Self::Graphics(position)
+            | Self::Compute(position)
+            | Self::RayTracing(position)
+            | Self::DataGraph(position) => position,
         }
     }
 }
@@ -407,6 +439,12 @@ fn schedule(inputs: &PipelineInputs) -> Vec<Vec<CompileTask>> {
             .or_default()
             .push(CompileTask::RayTracing(position));
     }
+    for position in 0..inputs.data_graph.len() {
+        waves
+            .entry(0)
+            .or_default()
+            .push(CompileTask::DataGraph(position));
+    }
     waves.into_values().collect()
 }
 
@@ -450,6 +488,10 @@ impl CompileShares<'_> {
                     .expect("lampas pipeline compilation ray tracing links lock")
                     .clone();
                 compile_ray_tracing(&self.inputs.tables, &linked, self.target, *id, pipeline)
+            }
+            CompileTask::DataGraph(position) => {
+                let (_, pipeline) = &self.inputs.data_graph[position];
+                compile_data_graph(&self.inputs.tables, self.target, pipeline)
             }
         }
     }
@@ -499,6 +541,8 @@ pub fn compile_pipelines(
         (0..inputs.compute.len()).map(|_| None).collect();
     let mut ray_tracing: Vec<Option<Result<vk::Pipeline, Error>>> =
         (0..inputs.ray_tracing.len()).map(|_| None).collect();
+    let mut data_graph: Vec<Option<Result<vk::Pipeline, Error>>> =
+        (0..inputs.data_graph.len()).map(|_| None).collect();
     let mut graphics_compiled: Linked = Linked::new();
     let mut ray_tracing_compiled: Linked = Linked::new();
     let counters: Vec<std::sync::atomic::AtomicUsize> = waves
@@ -551,7 +595,8 @@ pub fn compile_pipelines(
                 let slot = match outcome.kind {
                     0 => &mut graphics[outcome.position],
                     1 => &mut compute[outcome.position],
-                    _ => &mut ray_tracing[outcome.position],
+                    2 => &mut ray_tracing[outcome.position],
+                    _ => &mut data_graph[outcome.position],
                 };
                 *slot = Some(outcome.result);
             }
@@ -578,7 +623,12 @@ pub fn compile_pipelines(
         "compiled {total} pipelines in {}ms",
         start.elapsed().as_millis()
     ));
-    for outcomes in [&mut graphics, &mut compute, &mut ray_tracing] {
+    for outcomes in [
+        &mut graphics,
+        &mut compute,
+        &mut ray_tracing,
+        &mut data_graph,
+    ] {
         for outcome in outcomes.iter_mut() {
             if matches!(outcome, Some(Err(_)))
                 && let Some(Err(error)) = outcome.take()
@@ -607,6 +657,13 @@ pub fn compile_pipelines(
                 .insert(inputs.ray_tracing[position].0, *handle);
         }
     }
+    for (position, outcome) in data_graph.iter().enumerate() {
+        if let Some(Ok(handle)) = outcome {
+            compiled
+                .data_graph
+                .insert(inputs.data_graph[position].0, *handle);
+        }
+    }
     Ok(compiled)
 }
 impl Scene {
@@ -623,6 +680,9 @@ impl Scene {
         }
         for (id, handle) in &compiled.ray_tracing {
             self.ray_tracing_pipelines.insert(*id, *handle);
+        }
+        for (id, handle) in &compiled.data_graph {
+            self.data_graph_pipelines.insert(*id, *handle);
         }
         for (id, handle) in &compiled.ray_tracing {
             let Some(entry) = capture.objects.get(*id) else {
@@ -2053,16 +2113,273 @@ fn compile_compute(
     Ok(pipelines[0])
 }
 
+fn compile_data_graph(
+    tables: &PipelineTables,
+    target: &CompileTarget,
+    pipeline: &lampas_model::vulkan::DataGraphPipeline,
+) -> Result<vk::Pipeline, Error> {
+    let create = target
+        .data_graph
+        .ok_or(Error::MissingExtension("VK_ARM_data_graph"))?;
+    let module = tables
+        .shaders
+        .get(&pipeline.shader.module)
+        .copied()
+        .ok_or(Error::MissingObject(pipeline.shader.module.raw()))?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
+    let entry = c_string(&pipeline.shader.entry_point)?;
+    let resources: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineResourceInfoArm> =
+        pipeline
+            .resources
+            .iter()
+            .map(
+                |resource| lampas_model::vulkan::data_graph::DataGraphPipelineResourceInfoArm {
+                    s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_RESOURCE_INFO_ARM,
+                    p_next: std::ptr::null(),
+                    descriptor_set: resource.descriptor_set,
+                    binding: resource.binding,
+                    array_element: resource.array_element,
+                },
+            )
+            .collect();
+    let mut sparsities: Vec<
+        Vec<
+            lampas_model::vulkan::data_graph::DataGraphPipelineConstantTensorSemiStructuredSparsityInfoArm,
+        >,
+    > = pipeline
+        .shader
+        .constants
+        .iter()
+        .map(|constant| {
+            constant
+                .sparsity
+                .iter()
+                .map(|sparsity| {
+                    lampas_model::vulkan::data_graph::DataGraphPipelineConstantTensorSemiStructuredSparsityInfoArm {
+                        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CONSTANT_TENSOR_SEMI_STRUCTURED_SPARSITY_INFO_ARM,
+                        p_next: std::ptr::null(),
+                        dimension: sparsity.dimension,
+                        zero_count: sparsity.zero_count,
+                        group_size: sparsity.group_size,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    for list in &mut sparsities {
+        for index in 0..list.len().saturating_sub(1) {
+            let next = list.as_ptr().wrapping_add(index + 1);
+            list[index].p_next = next.cast();
+        }
+    }
+    let tensors: Vec<lampas_model::vulkan::tensor::TensorDescriptionArm> = pipeline
+        .shader
+        .constants
+        .iter()
+        .enumerate()
+        .map(|(index, constant)| -> Result<_, Error> {
+            let tensor = constant.tensor.as_ref().ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "a data graph constant carries no tensor description, so replay cannot rebuild its size"
+                        .to_owned(),
+                )
+            })?;
+            let sparsity = &sparsities[index];
+            Ok(lampas_model::vulkan::tensor::TensorDescriptionArm {
+                s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM,
+                p_next: if sparsity.is_empty() {
+                    std::ptr::null()
+                } else {
+                    sparsity.as_ptr().cast()
+                },
+                tiling: tensor.tiling as i32,
+                format: tensor.format as i32,
+                dimension_count: u32::try_from(tensor.dimensions.len()).map_err(|_| {
+                    Error::UnsupportedCapture(
+                        "a data graph constant tensor carries more dimensions than replay can express"
+                            .to_owned(),
+                    )
+                })?,
+                p_dimensions: tensor.dimensions.as_ptr(),
+                p_strides: if tensor.strides.is_empty() {
+                    std::ptr::null()
+                } else {
+                    tensor.strides.as_ptr()
+                },
+                usage: tensor.usage,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let constants: Vec<lampas_model::vulkan::data_graph::DataGraphPipelineConstantArm> = pipeline
+        .shader
+        .constants
+        .iter()
+        .enumerate()
+        .map(
+            |(index, constant)| lampas_model::vulkan::data_graph::DataGraphPipelineConstantArm {
+                s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CONSTANT_ARM,
+                p_next: tensors.as_ptr().wrapping_add(index).cast(),
+                id: constant.id,
+                p_constant_data: if constant.data.is_empty() {
+                    std::ptr::NonNull::<u8>::dangling().as_ptr().cast()
+                } else {
+                    constant.data.as_ptr().cast()
+                },
+            },
+        )
+        .collect();
+    let specialization = SpecializationBuild::from_specialization(&pipeline.shader.specialization);
+    let specialization_entries: Vec<lampas_model::vulkan::data_graph::SpecializationMapEntryArm> =
+        specialization
+            .entries
+            .iter()
+            .map(
+                |entry| lampas_model::vulkan::data_graph::SpecializationMapEntryArm {
+                    constant_id: entry.constant_id,
+                    offset: entry.offset,
+                    size: entry.size,
+                },
+            )
+            .collect();
+    let specialization_info = if specialization_entries.is_empty() {
+        None
+    } else {
+        Some(lampas_model::vulkan::data_graph::SpecializationInfoArm {
+            map_entry_count: specialization_entries.len() as u32,
+            p_map_entries: specialization_entries.as_ptr(),
+            data_size: specialization.data.len(),
+            p_data: if specialization.data.is_empty() {
+                std::ptr::NonNull::<u8>::dangling().as_ptr().cast()
+            } else {
+                specialization.data.as_ptr().cast()
+            },
+        })
+    };
+    let compiler_options = pipeline
+        .compiler_options
+        .as_ref()
+        .map(|options| c_string(options))
+        .transpose()?;
+    let mut compiler = compiler_options.as_ref().map(|options| {
+        lampas_model::vulkan::data_graph::DataGraphPipelineCompilerControlCreateInfoArm {
+            s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_COMPILER_CONTROL_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+            p_vendor_options: options.as_ptr(),
+        }
+    });
+    let engines: Option<Vec<lampas_model::vulkan::data_graph::DataGraphProcessingEngineArm>> =
+        pipeline.engines.as_ref().map(|engines| {
+            engines
+                .iter()
+                .map(
+                    |engine| lampas_model::vulkan::data_graph::DataGraphProcessingEngineArm {
+                        ty: engine.ty,
+                        is_foreign: u32::from(engine.is_foreign),
+                    },
+                )
+                .collect()
+        });
+    let constant_count = u32::try_from(constants.len()).map_err(|_| {
+        Error::UnsupportedCapture(
+            "a data graph pipeline carries more constants than replay can express".to_owned(),
+        )
+    })?;
+    let engine_count = u32::try_from(engines.as_ref().map_or(0, Vec::len)).map_err(|_| {
+        Error::UnsupportedCapture(
+            "a data graph pipeline carries more processing engines than replay can express"
+                .to_owned(),
+        )
+    })?;
+    let mut engine_info = pipeline
+        .engines
+        .as_ref()
+        .map(|_| {
+            let raw = engines.as_deref().unwrap_or(&[]);
+            lampas_model::vulkan::data_graph::DataGraphProcessingEngineCreateInfoArm {
+                s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PROCESSING_ENGINE_CREATE_INFO_ARM,
+                p_next: std::ptr::null(),
+                processing_engine_count: engine_count,
+                p_processing_engines: if raw.is_empty() {
+                    std::ptr::null()
+                } else {
+                    raw.as_ptr()
+                },
+            }
+        });
+    let mut shader = lampas_model::vulkan::data_graph::DataGraphPipelineShaderModuleCreateInfoArm {
+        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SHADER_MODULE_CREATE_INFO_ARM,
+        p_next: std::ptr::null(),
+        module: module.as_raw(),
+        p_name: entry.as_ptr(),
+        p_specialization_info: specialization_info
+            .as_ref()
+            .map_or(std::ptr::null(), |info| info as *const _),
+        constant_count,
+        p_constants: if constants.is_empty() {
+            std::ptr::null()
+        } else {
+            constants.as_ptr()
+        },
+    };
+    let mut head: *const std::ffi::c_void = std::ptr::null();
+    if let Some(info) = compiler.as_mut() {
+        info.p_next = head;
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
+    if let Some(info) = engine_info.as_mut() {
+        info.p_next = head;
+        head = std::ptr::from_ref(&*info).cast::<std::ffi::c_void>();
+    }
+    shader.p_next = head;
+    head = std::ptr::from_ref(&shader).cast::<std::ffi::c_void>();
+    let info = lampas_model::vulkan::data_graph::DataGraphPipelineCreateInfoArm {
+        s_type:
+            lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_CREATE_INFO_ARM,
+        p_next: head,
+        flags: pipeline.flags,
+        layout: layout.as_raw(),
+        resource_info_count: u32::try_from(resources.len()).map_err(|_| {
+            Error::UnsupportedCapture(
+                "a data graph pipeline carries more resource infos than replay can express"
+                    .to_owned(),
+            )
+        })?,
+        p_resource_infos: if resources.is_empty() {
+            std::ptr::null()
+        } else {
+            resources.as_ptr()
+        },
+    };
+    let mut handle = vk::Pipeline::null();
+    let result = unsafe {
+        create(
+            target.device.handle().as_raw(),
+            vk::DeferredOperationKHR::null(),
+            target.pipeline_cache,
+            1,
+            &info,
+            std::ptr::null(),
+            &mut handle,
+        )
+    };
+    if result != vk::Result::SUCCESS {
+        return Err(Error::Vulkan {
+            call: "vkCreateDataGraphPipelinesARM",
+            source: result,
+        });
+    }
+    Ok(handle)
+}
+
 struct SpecializationBuild {
     entries: Vec<vk::SpecializationMapEntry>,
     data: Vec<u8>,
 }
 
 impl SpecializationBuild {
-    fn from(stage: &PipelineStage) -> Self {
+    fn from_specialization(specialization: &lampas_model::vulkan::Specialization) -> Self {
         Self {
-            entries: stage
-                .specialization
+            entries: specialization
                 .constants
                 .iter()
                 .map(|constant| vk::SpecializationMapEntry {
@@ -2071,8 +2388,12 @@ impl SpecializationBuild {
                     size: constant.size as usize,
                 })
                 .collect(),
-            data: stage.specialization.data.clone(),
+            data: specialization.data.clone(),
         }
+    }
+
+    fn from(stage: &PipelineStage) -> Self {
+        Self::from_specialization(&stage.specialization)
     }
 
     fn info(&self) -> Option<vk::SpecializationInfo<'_>> {

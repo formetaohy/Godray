@@ -4592,6 +4592,9 @@ pub fn pipeline_kind_shared(handle: usize) -> Option<ObjectKind> {
     if handles.contains(ObjectKind::RayTracingPipeline, handle) {
         return Some(ObjectKind::RayTracingPipeline);
     }
+    if handles.contains(ObjectKind::DataGraphPipeline, handle) {
+        return Some(ObjectKind::DataGraphPipeline);
+    }
     None
 }
 

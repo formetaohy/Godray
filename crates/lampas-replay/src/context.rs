@@ -50,6 +50,38 @@ pub type FnCmdCopyTensorArm = unsafe extern "system" fn(
     vk::CommandBuffer,
     *const lampas_model::vulkan::tensor::CopyTensorInfoArm,
 );
+pub type FnCreateDataGraphPipelinesArm = unsafe extern "system" fn(
+    u64,
+    vk::DeferredOperationKHR,
+    vk::PipelineCache,
+    u32,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineCreateInfoArm,
+    *const std::ffi::c_void,
+    *mut vk::Pipeline,
+) -> vk::Result;
+pub type FnCreateDataGraphPipelineSessionArm = unsafe extern "system" fn(
+    u64,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineSessionCreateInfoArm,
+    *const std::ffi::c_void,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyDataGraphPipelineSessionArm =
+    unsafe extern "system" fn(u64, u64, *const std::ffi::c_void);
+pub type FnGetDataGraphPipelineSessionMemoryRequirementsArm = unsafe extern "system" fn(
+    u64,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineSessionMemoryRequirementsInfoArm,
+    *mut vk::MemoryRequirements2<'static>,
+);
+pub type FnBindDataGraphPipelineSessionMemoryArm = unsafe extern "system" fn(
+    u64,
+    u32,
+    *const lampas_model::vulkan::data_graph::BindDataGraphPipelineSessionMemoryInfoArm,
+) -> vk::Result;
+pub type FnCmdDispatchDataGraphArm = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u64,
+    *const lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm,
+);
 
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
@@ -209,6 +241,14 @@ pub struct OptionalCommands {
     pub get_tensor_memory_requirements_arm: Option<FnGetTensorMemoryRequirementsArm>,
     pub bind_tensor_memory_arm: Option<FnBindTensorMemoryArm>,
     pub cmd_copy_tensor_arm: Option<FnCmdCopyTensorArm>,
+    pub create_data_graph_pipelines_arm: Option<FnCreateDataGraphPipelinesArm>,
+    pub create_data_graph_pipeline_session_arm: Option<FnCreateDataGraphPipelineSessionArm>,
+    pub destroy_data_graph_pipeline_session_arm: Option<FnDestroyDataGraphPipelineSessionArm>,
+    pub get_data_graph_pipeline_session_memory_requirements_arm:
+        Option<FnGetDataGraphPipelineSessionMemoryRequirementsArm>,
+    pub bind_data_graph_pipeline_session_memory_arm:
+        Option<FnBindDataGraphPipelineSessionMemoryArm>,
+    pub cmd_dispatch_data_graph_arm: Option<FnCmdDispatchDataGraphArm>,
 }
 
 #[repr(C)]

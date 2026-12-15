@@ -7293,3 +7293,58 @@ pub unsafe extern "system" fn build_partitioned_acceleration_structures_nv(
         || {},
     );
 }
+
+pub unsafe extern "system" fn dispatch_data_graph_arm(
+    command_buffer: vk::CommandBuffer,
+    session: u64,
+    info: *const lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(dispatch) = state::next_function(
+                next.cmd_dispatch_data_graph_arm,
+                "vkCmdDispatchDataGraphARM",
+            ) else {
+                crate::coverage::abort_unresolved("vkCmdDispatchDataGraphARM");
+            };
+            unsafe { dispatch(command_buffer, session, info) };
+            if !state::tables().capturing() {
+                return;
+            }
+            let flags = if info.is_null() {
+                0
+            } else {
+                let info = unsafe { &*info };
+                if info.s_type
+                    != lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM
+                {
+                    state::blocker_now(format!(
+                        "vkCmdDispatchDataGraphARM carried dispatch info structure type {}",
+                        info.s_type
+                    ));
+                    return;
+                }
+                if !info.p_next.is_null() {
+                    state::blocker_now(
+                        "vkCmdDispatchDataGraphARM carried pNext structures, which lampas does not model"
+                            .to_owned(),
+                    );
+                    return;
+                }
+                info.flags
+            };
+            let session =
+                state::object_id_of(ObjectKind::DataGraphPipelineSession, session as usize);
+            if session.is_none() {
+                state::blocker_now(
+                    "vkCmdDispatchDataGraphARM named a data graph pipeline session the capture does not hold"
+                        .to_owned(),
+                );
+                return;
+            }
+            crate::emit::data_graph::dispatch(entry, session, flags);
+        },
+        || {},
+    );
+}

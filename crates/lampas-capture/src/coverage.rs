@@ -46,16 +46,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_dispatch_data_graph_arm,
-    "vkCmdDispatchDataGraphARM",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        session: u64,
-        p_info: *const c_void
-    ]
-);
-forwarded_command!(
     cmd_dispatch_graph_amdx,
     "vkCmdDispatchGraphAMDX",
     (),
@@ -132,7 +122,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
         "vkCmdDecodeVideoKHR" => entry(cmd_decode_video_khr as *const ()),
-        "vkCmdDispatchDataGraphARM" => entry(cmd_dispatch_data_graph_arm as *const ()),
         "vkCmdDispatchGraphAMDX" => entry(cmd_dispatch_graph_amdx as *const ()),
         "vkCmdDispatchGraphIndirectAMDX" => entry(cmd_dispatch_graph_indirect_amdx as *const ()),
         "vkCmdDispatchGraphIndirectCountAMDX" => {

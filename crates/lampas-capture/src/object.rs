@@ -1231,6 +1231,30 @@ unsafe fn capture_resource_descriptors(
             });
             continue;
         }
+        if resource.descriptor_type as u32
+            == lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM as u32
+        {
+            let info = unsafe {
+                &*(resource.data as *const lampas_model::vulkan::tensor::TensorViewCreateInfoArm)
+            };
+            if info.s_type
+                != lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM
+                || !info.p_next.is_null()
+            {
+                return false;
+            }
+            let tensor = state::object_id_of(ObjectKind::Tensor, info.tensor as usize);
+            if tensor.is_none() {
+                return false;
+            }
+            targets.push(ResourceDescriptor::Tensor {
+                tensor,
+                descriptor_type: resource.descriptor_type as u32,
+                flags: info.flags,
+                format: info.format as u32,
+            });
+            continue;
+        }
         if matches!(
             kind,
             vk::DescriptorType::SAMPLED_IMAGE
@@ -1337,6 +1361,7 @@ unsafe fn capture_resource_descriptors(
             ResourceDescriptor::Buffer { buffer, .. } => *buffer,
             ResourceDescriptor::Image { image, .. } => *image,
             ResourceDescriptor::AccelerationStructure { structure, .. } => *structure,
+            ResourceDescriptor::Tensor { tensor, .. } => *tensor,
         };
         state::note_host_descriptor_resource(resource);
     }
@@ -5427,6 +5452,228 @@ pub unsafe extern "system" fn destroy_cu_function_nvx(
     };
     unsafe { destroy(device, function, allocator) };
     state::destroy_object_shared(ObjectKind::CuFunction, handle_of(function));
+}
+
+pub unsafe extern "system" fn create_data_graph_pipelines(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    pipeline_cache: vk::PipelineCache,
+    create_info_count: u32,
+    create_infos: *const lampas_model::vulkan::data_graph::DataGraphPipelineCreateInfoArm,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    pipelines: *mut vk::Pipeline,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_data_graph_pipelines_arm,
+        "vkCreateDataGraphPipelinesARM",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe {
+        create(
+            device,
+            deferred_operation,
+            pipeline_cache,
+            create_info_count,
+            create_infos,
+            allocator,
+            pipelines,
+        )
+    };
+    if result != vk::Result::SUCCESS
+        || create_infos.is_null()
+        || pipelines.is_null()
+        || create_info_count == 0
+        || !state::tables().capturing()
+    {
+        return result;
+    }
+    if deferred_operation != vk::DeferredOperationKHR::null() {
+        state::blocker_now(
+            "vkCreateDataGraphPipelinesARM used a deferred operation, which lampas does not model"
+                .to_owned(),
+        );
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, create_info_count as usize) };
+    let created = unsafe { std::slice::from_raw_parts(pipelines, create_info_count as usize) };
+    for (info, pipeline) in infos.iter().zip(created.iter()) {
+        if pipeline.as_raw() == 0 {
+            continue;
+        }
+        match unsafe { crate::data_graph::translate_pipeline(info) } {
+            Ok(model) => {
+                state::register_object_shared(
+                    device,
+                    ObjectKind::DataGraphPipeline,
+                    handle_of(*pipeline),
+                    Object::DataGraphPipeline(Box::new(model)),
+                    ResourceEntry::Other,
+                );
+            }
+            Err(message) => state::blocker_now(message),
+        }
+    }
+    result
+}
+
+pub unsafe extern "system" fn create_data_graph_pipeline_session(
+    device: vk::Device,
+    create_info: *const lampas_model::vulkan::data_graph::DataGraphPipelineSessionCreateInfoArm,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    session: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_data_graph_pipeline_session_arm,
+        "vkCreateDataGraphPipelineSessionARM",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, session) };
+    if result != vk::Result::SUCCESS
+        || create_info.is_null()
+        || session.is_null()
+        || !state::tables().capturing()
+    {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    match unsafe { crate::data_graph::session_created(info) } {
+        Ok((flags, pipeline)) => {
+            state::register_object_shared(
+                device,
+                ObjectKind::DataGraphPipelineSession,
+                unsafe { *session } as usize,
+                Object::DataGraphPipelineSession(lampas_model::vulkan::DataGraphPipelineSession {
+                    flags,
+                    pipeline,
+                    bindings: Vec::new(),
+                }),
+                ResourceEntry::Other,
+            );
+        }
+        Err(message) => state::blocker_now(message),
+    }
+    result
+}
+
+pub unsafe extern "system" fn destroy_data_graph_pipeline_session(
+    device: vk::Device,
+    session: u64,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_data_graph_pipeline_session_arm,
+        "vkDestroyDataGraphPipelineSessionARM",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device, session, allocator) };
+    state::destroy_object_shared(ObjectKind::DataGraphPipelineSession, session as usize);
+}
+
+pub unsafe extern "system" fn bind_data_graph_pipeline_session_memory(
+    device: vk::Device,
+    bind_info_count: u32,
+    bind_infos: *const lampas_model::vulkan::data_graph::BindDataGraphPipelineSessionMemoryInfoArm,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind) = state::next_function(
+        next.bind_data_graph_pipeline_session_memory_arm,
+        "vkBindDataGraphPipelineSessionMemoryARM",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { bind(device, bind_info_count, bind_infos) };
+    if result != vk::Result::SUCCESS
+        || bind_infos.is_null()
+        || bind_info_count == 0
+        || !state::tables().capturing()
+    {
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(bind_infos, bind_info_count as usize) };
+    let mut updates = Vec::new();
+    for info in infos {
+        if info.s_type
+            != lampas_model::vulkan::data_graph::STRUCTURE_TYPE_BIND_DATA_GRAPH_PIPELINE_SESSION_MEMORY_INFO_ARM
+        {
+            state::blocker_now(format!(
+                "vkBindDataGraphPipelineSessionMemoryARM carried structure type {}",
+                info.s_type
+            ));
+            continue;
+        }
+        if !info.p_next.is_null() {
+            state::blocker_now(
+                "vkBindDataGraphPipelineSessionMemoryARM carried pNext structures, which lampas does not model"
+                    .to_owned(),
+            );
+            continue;
+        }
+        let session =
+            state::object_id_of(ObjectKind::DataGraphPipelineSession, info.session as usize);
+        if session.is_none() {
+            state::blocker_now(
+                "vkBindDataGraphPipelineSessionMemoryARM named a session the capture does not hold"
+                    .to_owned(),
+            );
+            continue;
+        }
+        let memory = state::object_id_of(ObjectKind::Memory, info.memory as usize);
+        if memory.is_none() {
+            state::blocker_now(
+                "vkBindDataGraphPipelineSessionMemoryARM named memory the capture does not hold"
+                    .to_owned(),
+            );
+            continue;
+        }
+        let Some(query) = next.get_data_graph_pipeline_session_memory_requirements_arm else {
+            state::blocker_now(
+                "vkGetDataGraphPipelineSessionMemoryRequirementsARM is unavailable, so lampas cannot determine a data graph session binding size"
+                    .to_owned(),
+            );
+            continue;
+        };
+        let request = lampas_model::vulkan::data_graph::DataGraphPipelineSessionMemoryRequirementsInfoArm {
+            s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_MEMORY_REQUIREMENTS_INFO_ARM,
+            p_next: std::ptr::null(),
+            session: info.session,
+            bind_point: info.bind_point,
+            object_index: info.object_index,
+        };
+        let mut requirements = vk::MemoryRequirements2::default();
+        unsafe { query(device, &request, &mut requirements) };
+        updates.push((
+            session,
+            lampas_model::vulkan::DataGraphSessionBinding {
+                bind_point: info.bind_point,
+                object_index: info.object_index,
+                memory,
+                offset: info.memory_offset,
+                size: requirements.memory_requirements.size,
+            },
+        ));
+    }
+    for (session, binding) in updates {
+        state::update_object_shared(session, |object| {
+            if let Object::DataGraphPipelineSession(session) = object {
+                session.bind(binding);
+            }
+        });
+    }
+    result
 }
 
 #[cfg(test)]

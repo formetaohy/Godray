@@ -13,6 +13,7 @@ pub(crate) const GRAPHICS_BIND_POINT: u32 = 0;
 pub(crate) const COMPUTE_BIND_POINT: u32 = 1;
 pub(crate) const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
 pub(crate) const SUBPASS_SHADING_BIND_POINT: u32 = 1_000_369_003;
+pub(crate) const DATA_GRAPH_BIND_POINT: u32 = 1_000_507_000;
 
 pub const fn bind_point_name(bind_point: u32) -> &'static str {
     match bind_point {
@@ -20,6 +21,7 @@ pub const fn bind_point_name(bind_point: u32) -> &'static str {
         COMPUTE_BIND_POINT => "compute",
         RAY_TRACING_BIND_POINT => "ray tracing",
         SUBPASS_SHADING_BIND_POINT => "subpass shading",
+        DATA_GRAPH_BIND_POINT => "data graph",
         _ => "unknown",
     }
 }
@@ -31,6 +33,7 @@ const fn binds_descriptors(bind_point: u32) -> bool {
             | COMPUTE_BIND_POINT
             | RAY_TRACING_BIND_POINT
             | SUBPASS_SHADING_BIND_POINT
+            | DATA_GRAPH_BIND_POINT
     )
 }
 
@@ -370,11 +373,13 @@ pub struct DrawState {
     pub compute_pipeline: Option<ObjectId>,
     pub ray_tracing_pipeline: Option<ObjectId>,
     pub subpass_pipeline: Option<ObjectId>,
+    pub data_graph_pipeline: Option<ObjectId>,
     pub shader_objects: BTreeMap<u32, ObjectId>,
     pub descriptor_sets: Vec<DescriptorSlotState>,
     pub compute_descriptor_sets: Vec<DescriptorSlotState>,
     pub ray_tracing_descriptor_sets: Vec<DescriptorSlotState>,
     pub subpass_descriptor_sets: Vec<DescriptorSlotState>,
+    pub data_graph_descriptor_sets: Vec<DescriptorSlotState>,
     pub invocation_mask: Option<ShadingRateImageState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
@@ -482,6 +487,7 @@ impl DrawState {
             COMPUTE_BIND_POINT => self.compute_pipeline,
             RAY_TRACING_BIND_POINT => self.ray_tracing_pipeline,
             SUBPASS_SHADING_BIND_POINT => self.subpass_pipeline,
+            DATA_GRAPH_BIND_POINT => self.data_graph_pipeline,
             _ => None,
         }
     }
@@ -491,6 +497,7 @@ impl DrawState {
             COMPUTE_BIND_POINT => &self.compute_descriptor_sets,
             RAY_TRACING_BIND_POINT => &self.ray_tracing_descriptor_sets,
             SUBPASS_SHADING_BIND_POINT => &self.subpass_descriptor_sets,
+            DATA_GRAPH_BIND_POINT => &self.data_graph_descriptor_sets,
             _ => &self.descriptor_sets,
         }
     }
@@ -501,6 +508,7 @@ impl DrawState {
             COMPUTE_BIND_POINT => Some(&mut self.compute_descriptor_sets),
             RAY_TRACING_BIND_POINT => Some(&mut self.ray_tracing_descriptor_sets),
             SUBPASS_SHADING_BIND_POINT => Some(&mut self.subpass_descriptor_sets),
+            DATA_GRAPH_BIND_POINT => Some(&mut self.data_graph_descriptor_sets),
             _ => None,
         }
     }
@@ -2934,6 +2942,7 @@ impl<'a> Walker<'a> {
                     COMPUTE_BIND_POINT => self.state.compute_pipeline = Some(*pipeline),
                     RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
                     SUBPASS_SHADING_BIND_POINT => self.state.subpass_pipeline = Some(*pipeline),
+                    DATA_GRAPH_BIND_POINT => self.state.data_graph_pipeline = Some(*pipeline),
                     _ => {}
                 }
                 self.state.shader_groups.insert(*bind_point, *group);
@@ -2942,6 +2951,14 @@ impl<'a> Walker<'a> {
                     format!("BindPipelineShaderGroup(#{pipeline}, {group})"),
                     Vec::new(),
                 );
+            }
+            Command::DataGraphDispatch { session, flags } => {
+                let label = format!(
+                    "DataGraphDispatch({}, flags {flags:#x})",
+                    self.capture.object_label(*session)
+                );
+                let edges = self.dispatch_edges(DATA_GRAPH_BIND_POINT)?;
+                self.push_leaf_with_at(EventKind::Dispatch, label, edges, DATA_GRAPH_BIND_POINT);
             }
             Command::BindPipeline {
                 bind_point,
@@ -2962,6 +2979,10 @@ impl<'a> Walker<'a> {
                 }
                 SUBPASS_SHADING_BIND_POINT => {
                     self.state.subpass_pipeline = Some(*pipeline);
+                    self.state.shader_groups.remove(bind_point);
+                }
+                DATA_GRAPH_BIND_POINT => {
+                    self.state.data_graph_pipeline = Some(*pipeline);
                     self.state.shader_groups.remove(bind_point);
                 }
                 _ => self.warning(format!(
@@ -6774,6 +6795,9 @@ impl<'a> Walker<'a> {
             }
             Some(lampas_model::vulkan::Object::RayTracingPipeline(_)) => {
                 crate::access::stage::RAY_TRACING_SHADER
+            }
+            Some(lampas_model::vulkan::Object::DataGraphPipeline(_)) => {
+                crate::access::stage::COMPUTE_SHADER
             }
             _ => match bind_point {
                 COMPUTE_BIND_POINT => crate::access::stage::COMPUTE_SHADER,

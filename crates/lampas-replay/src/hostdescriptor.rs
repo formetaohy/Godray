@@ -215,10 +215,12 @@ pub fn apply_one(
         let mut view_ycbcr = Vec::new();
         let mut view_astc = Vec::new();
         let mut view_sample_weight = Vec::new();
+        let mut tensor_infos = Vec::new();
         enum ResourceRef {
             Range(usize),
             Texel(usize),
             Image(usize),
+            Tensor(usize),
         }
         let mut references = Vec::with_capacity(write.resources.len());
         for resource in &write.resources {
@@ -229,6 +231,7 @@ pub fn apply_one(
                     structure,
                     ..
                 } => *structure,
+                lampas_model::vulkan::ResourceDescriptor::Tensor { tensor, .. } => *tensor,
             };
             if !std::ptr::eq(federation.object_realm(capture, object)?, context) {
                 return Err(Error::UnsupportedCommand(
@@ -275,6 +278,23 @@ pub fn apply_one(
                         address: scene.acceleration_structure(*structure)?.address,
                         size: *size,
                     });
+                }
+                lampas_model::vulkan::ResourceDescriptor::Tensor {
+                    tensor,
+                    flags,
+                    format,
+                    ..
+                } => {
+                    references.push(ResourceRef::Tensor(tensor_infos.len()));
+                    tensor_infos.push(
+                        lampas_model::vulkan::tensor::TensorViewCreateInfoArm {
+                            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM,
+                            p_next: std::ptr::null(),
+                            flags: *flags,
+                            tensor: scene.tensor(*tensor)?,
+                            format: *format as i32,
+                        },
+                    );
                 }
                 lampas_model::vulkan::ResourceDescriptor::Image {
                     image,
@@ -474,16 +494,24 @@ pub fn apply_one(
                     | lampas_model::vulkan::ResourceDescriptor::AccelerationStructure {
                         descriptor_type,
                         ..
+                    }
+                    | lampas_model::vulkan::ResourceDescriptor::Tensor {
+                        descriptor_type, ..
                     } => *descriptor_type as i32,
                 },
                 data: match reference {
-                    ResourceRef::Range(index) => &device_ranges[index],
+                    ResourceRef::Range(index) => {
+                        (&device_ranges[index] as *const DeviceAddressRange).cast()
+                    }
                     ResourceRef::Texel(index) => {
                         (&texel_infos[index] as *const TexelBufferDescriptorInfo).cast()
                     }
                     ResourceRef::Image(index) => {
                         (&image_infos[index] as *const ImageDescriptorInfo).cast()
                     }
+                    ResourceRef::Tensor(index) => (&tensor_infos[index]
+                        as *const lampas_model::vulkan::tensor::TensorViewCreateInfoArm)
+                        .cast(),
                 },
             })
             .collect();

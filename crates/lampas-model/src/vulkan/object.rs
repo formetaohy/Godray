@@ -95,6 +95,8 @@ pub enum Object {
     CuFunction(CuFunction),
     Tensor(Tensor),
     TensorView(TensorView),
+    DataGraphPipeline(Box<DataGraphPipeline>),
+    DataGraphPipelineSession(DataGraphPipelineSession),
 }
 
 impl Object {
@@ -154,6 +156,8 @@ impl Object {
             Self::CuFunction(_) => ObjectKind::CuFunction,
             Self::Tensor(_) => ObjectKind::Tensor,
             Self::TensorView(_) => ObjectKind::TensorView,
+            Self::DataGraphPipeline(_) => ObjectKind::DataGraphPipeline,
+            Self::DataGraphPipelineSession(_) => ObjectKind::DataGraphPipelineSession,
         }
     }
 
@@ -309,6 +313,14 @@ impl Object {
                 writer.u8(35);
                 value.encode(writer)
             }
+            Self::DataGraphPipeline(value) => {
+                writer.u8(36);
+                value.encode(writer)
+            }
+            Self::DataGraphPipelineSession(value) => {
+                writer.u8(37);
+                value.encode(writer)
+            }
         }
     }
 
@@ -350,6 +362,8 @@ impl Object {
             33 => Self::CuFunction(CuFunction::decode(reader)?),
             34 => Self::Tensor(Tensor::decode(reader)?),
             35 => Self::TensorView(TensorView::decode(reader)?),
+            36 => Self::DataGraphPipeline(Box::new(DataGraphPipeline::decode(reader)?)),
+            37 => Self::DataGraphPipelineSession(DataGraphPipelineSession::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -3476,6 +3490,395 @@ impl TensorView {
             tensor: ObjectId::from_raw(reader.u32()?),
             format: reader.u32()?,
             flags: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataGraphTensorDescription {
+    pub tiling: u32,
+    pub format: u32,
+    pub dimensions: Vec<i64>,
+    pub strides: Vec<i64>,
+    pub usage: u64,
+}
+
+impl DataGraphTensorDescription {
+    fn validate(&self) -> Result<()> {
+        if self.dimensions.is_empty() {
+            return Err(Error::MissingDimension {
+                kind: "data graph tensor dimension count",
+            });
+        }
+        if self.dimensions.len() > MAX_TENSOR_DIMENSIONS {
+            return Err(Error::OutOfRange {
+                kind: "data graph tensor dimension count",
+                value: self.dimensions.len() as u64,
+                limit: MAX_TENSOR_DIMENSIONS as u64,
+            });
+        }
+        if self.dimensions.iter().any(|dimension| *dimension <= 0) {
+            return Err(Error::MissingDimension {
+                kind: "data graph tensor dimension",
+            });
+        }
+        if !self.strides.is_empty() && self.strides.len() != self.dimensions.len() {
+            return Err(Error::OutOfRange {
+                kind: "data graph tensor stride count",
+                value: self.strides.len() as u64,
+                limit: self.dimensions.len() as u64,
+            });
+        }
+        if self.strides.iter().any(|stride| *stride <= 0) {
+            return Err(Error::MissingDimension {
+                kind: "data graph tensor stride",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn byte_size(&self) -> Result<u64> {
+        self.validate()?;
+        let format = lampas_image::PixelFormat::from_vulkan_raw(self.format)
+            .ok_or(Error::UnknownPixelFormat { code: self.format })?;
+        let element = u64::from(
+            format
+                .aspect_bytes(lampas_image::ImageAspect::Color)
+                .ok_or(Error::UnknownPixelFormat { code: self.format })?,
+        );
+        let mut size = element;
+        if self.strides.is_empty() {
+            for dimension in self.dimensions.iter().rev() {
+                size = size
+                    .checked_mul(*dimension as u64)
+                    .ok_or(Error::OutOfRange {
+                        kind: "data graph tensor byte size",
+                        value: u64::MAX,
+                        limit: u64::MAX,
+                    })?;
+            }
+        } else {
+            for (dimension, stride) in self.dimensions.iter().zip(&self.strides) {
+                let span = (*dimension as u64 - 1)
+                    .checked_mul(*stride as u64)
+                    .and_then(|value| value.checked_add(element))
+                    .ok_or(Error::OutOfRange {
+                        kind: "data graph tensor byte size",
+                        value: u64::MAX,
+                        limit: u64::MAX,
+                    })?;
+                size = size.max(span);
+            }
+        }
+        Ok(size)
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.validate()?;
+        writer.u32(self.tiling);
+        writer.u32(self.format);
+        writer.count(self.dimensions.len())?;
+        for dimension in &self.dimensions {
+            writer.u64(*dimension as u64);
+        }
+        put_vec(writer, &self.strides, |writer, stride| {
+            writer.u64(*stride as u64);
+            Ok(())
+        })?;
+        writer.u64(self.usage);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let tiling = reader.u32()?;
+        let format = reader.u32()?;
+        let dimensions = get_vec(reader, |reader| Ok(reader.u64()? as i64))?;
+        let strides = get_vec(reader, |reader| Ok(reader.u64()? as i64))?;
+        let usage = reader.u64()?;
+        let description = Self {
+            tiling,
+            format,
+            dimensions,
+            strides,
+            usage,
+        };
+        description.validate()?;
+        Ok(description)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DataGraphResource {
+    pub descriptor_set: u32,
+    pub binding: u32,
+    pub array_element: u32,
+}
+
+impl DataGraphResource {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.descriptor_set);
+        writer.u32(self.binding);
+        writer.u32(self.array_element);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            descriptor_set: reader.u32()?,
+            binding: reader.u32()?,
+            array_element: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataGraphSparsity {
+    pub dimension: u32,
+    pub zero_count: u32,
+    pub group_size: u32,
+}
+
+impl DataGraphSparsity {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.dimension);
+        writer.u32(self.zero_count);
+        writer.u32(self.group_size);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            dimension: reader.u32()?,
+            zero_count: reader.u32()?,
+            group_size: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataGraphConstant {
+    pub id: u32,
+    pub data: Vec<u8>,
+    pub tensor: Option<DataGraphTensorDescription>,
+    pub sparsity: Vec<DataGraphSparsity>,
+}
+
+impl DataGraphConstant {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.id);
+        put_bytes(writer, &self.data)?;
+        match &self.tensor {
+            Some(tensor) => {
+                writer.bool(true);
+                tensor.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        put_vec(writer, &self.sparsity, |writer, sparsity| {
+            sparsity.encode(writer);
+            Ok(())
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            id: reader.u32()?,
+            data: get_bytes(reader)?,
+            tensor: reader
+                .bool()?
+                .then(|| DataGraphTensorDescription::decode(reader))
+                .transpose()?,
+            sparsity: get_vec(reader, DataGraphSparsity::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DataGraphShader {
+    pub module: ObjectId,
+    pub entry_point: String,
+    pub specialization: Specialization,
+    pub constants: Vec<DataGraphConstant>,
+}
+
+impl DataGraphShader {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.module.raw());
+        writer.string(&self.entry_point)?;
+        put_vec(
+            writer,
+            &self.specialization.constants,
+            |writer, constant| {
+                writer.u32(constant.id);
+                writer.u32(constant.offset);
+                writer.u32(constant.size);
+                Ok(())
+            },
+        )?;
+        put_bytes(writer, &self.specialization.data)?;
+        put_vec(writer, &self.constants, |writer, constant| {
+            constant.encode(writer)
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            module: ObjectId::from_raw(reader.u32()?),
+            entry_point: reader.string()?,
+            specialization: Specialization {
+                constants: get_vec(reader, |reader| {
+                    Ok(SpecializationConstant {
+                        id: reader.u32()?,
+                        offset: reader.u32()?,
+                        size: reader.u32()?,
+                    })
+                })?,
+                data: get_bytes(reader)?,
+            },
+            constants: get_vec(reader, DataGraphConstant::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataGraphEngine {
+    pub ty: i32,
+    pub is_foreign: bool,
+}
+
+impl DataGraphEngine {
+    fn encode(&self, writer: &mut Writer) {
+        writer.i32(self.ty);
+        writer.bool(self.is_foreign);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            ty: reader.i32()?,
+            is_foreign: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DataGraphPipeline {
+    pub flags: u64,
+    pub layout: ObjectId,
+    pub resources: Vec<DataGraphResource>,
+    pub shader: DataGraphShader,
+    pub compiler_options: Option<String>,
+    pub engines: Option<Vec<DataGraphEngine>>,
+}
+
+impl DataGraphPipeline {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.flags);
+        writer.u32(self.layout.raw());
+        put_vec(writer, &self.resources, |writer, resource| {
+            resource.encode(writer);
+            Ok(())
+        })?;
+        self.shader.encode(writer)?;
+        match &self.compiler_options {
+            Some(options) => {
+                writer.bool(true);
+                writer.string(options)?;
+            }
+            None => writer.bool(false),
+        }
+        match &self.engines {
+            Some(engines) => {
+                writer.bool(true);
+                put_vec(writer, engines, |writer, engine| {
+                    engine.encode(writer);
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let flags = reader.u64()?;
+        let layout = ObjectId::from_raw(reader.u32()?);
+        let resources = get_vec(reader, DataGraphResource::decode)?;
+        let shader = DataGraphShader::decode(reader)?;
+        let compiler_options = reader.bool()?.then(|| reader.string()).transpose()?;
+        let engines = reader
+            .bool()?
+            .then(|| get_vec(reader, DataGraphEngine::decode))
+            .transpose()?;
+        Ok(Self {
+            flags,
+            layout,
+            resources,
+            shader,
+            compiler_options,
+            engines,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DataGraphSessionBinding {
+    pub bind_point: i32,
+    pub object_index: u32,
+    pub memory: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl DataGraphSessionBinding {
+    fn encode(&self, writer: &mut Writer) {
+        writer.i32(self.bind_point);
+        writer.u32(self.object_index);
+        writer.u32(self.memory.raw());
+        writer.u64(self.offset);
+        writer.u64(self.size);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            bind_point: reader.i32()?,
+            object_index: reader.u32()?,
+            memory: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            size: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DataGraphPipelineSession {
+    pub flags: u64,
+    pub pipeline: ObjectId,
+    pub bindings: Vec<DataGraphSessionBinding>,
+}
+
+impl DataGraphPipelineSession {
+    pub fn bind(&mut self, binding: DataGraphSessionBinding) {
+        self.bindings.retain(|existing| {
+            (existing.bind_point, existing.object_index)
+                != (binding.bind_point, binding.object_index)
+        });
+        self.bindings.push(binding);
+        self.bindings
+            .sort_unstable_by_key(|binding| (binding.bind_point, binding.object_index));
+    }
+
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.flags);
+        writer.u32(self.pipeline.raw());
+        put_vec(writer, &self.bindings, |writer, binding| {
+            binding.encode(writer);
+            Ok(())
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u64()?,
+            pipeline: ObjectId::from_raw(reader.u32()?),
+            bindings: get_vec(reader, DataGraphSessionBinding::decode)?,
         })
     }
 }

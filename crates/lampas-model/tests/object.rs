@@ -543,3 +543,116 @@ fn tensor_objects_views_descriptors_and_dedicated_memory_round_trip() {
     assert_eq!(DescriptorKind::from_raw(15), Some(DescriptorKind::Tensor));
     assert!(DescriptorKind::Tensor.writable());
 }
+
+#[test]
+fn data_graph_pipeline_and_session_round_trip() {
+    use lampas_model::vulkan::{
+        DataGraphConstant, DataGraphEngine, DataGraphPipeline, DataGraphPipelineSession,
+        DataGraphResource, DataGraphSessionBinding, DataGraphShader, DataGraphSparsity,
+        DataGraphTensorDescription, Specialization, SpecializationConstant,
+    };
+    let pipeline = DataGraphPipeline {
+        flags: 0x1_0000_0000,
+        layout: ObjectId::from_raw(3),
+        resources: vec![DataGraphResource {
+            descriptor_set: 1,
+            binding: 4,
+            array_element: 2,
+        }],
+        shader: DataGraphShader {
+            module: ObjectId::from_raw(8),
+            entry_point: "main_graph".to_owned(),
+            specialization: Specialization {
+                constants: vec![SpecializationConstant {
+                    id: 2,
+                    offset: 4,
+                    size: 8,
+                }],
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            },
+            constants: vec![DataGraphConstant {
+                id: 7,
+                data: vec![0x11; 64],
+                tensor: Some(DataGraphTensorDescription {
+                    tiling: 1,
+                    format: 100,
+                    dimensions: vec![4, 8, 2],
+                    strides: Vec::new(),
+                    usage: 0x20,
+                }),
+                sparsity: vec![DataGraphSparsity {
+                    dimension: 0,
+                    zero_count: 2,
+                    group_size: 4,
+                }],
+            }],
+        },
+        compiler_options: Some("--enable-fast".to_owned()),
+        engines: Some(vec![DataGraphEngine {
+            ty: 0,
+            is_foreign: false,
+        }]),
+    };
+    let Object::DataGraphPipeline(decoded) =
+        round_trip_object(Object::DataGraphPipeline(Box::new(pipeline.clone())))
+    else {
+        panic!("expected data graph pipeline object");
+    };
+    assert_eq!(decoded.flags, pipeline.flags);
+    assert_eq!(decoded.layout, pipeline.layout);
+    assert_eq!(decoded.resources, pipeline.resources);
+    assert_eq!(decoded.shader.module, pipeline.shader.module);
+    assert_eq!(decoded.shader.entry_point, pipeline.shader.entry_point);
+    assert_eq!(
+        decoded.shader.specialization.constants.len(),
+        pipeline.shader.specialization.constants.len()
+    );
+    assert_eq!(
+        decoded.shader.specialization.data,
+        pipeline.shader.specialization.data
+    );
+    assert_eq!(decoded.shader.constants, pipeline.shader.constants);
+    assert_eq!(decoded.compiler_options, pipeline.compiler_options);
+    assert_eq!(decoded.engines, pipeline.engines);
+    assert_eq!(
+        Object::DataGraphPipeline(decoded).kind(),
+        ObjectKind::DataGraphPipeline
+    );
+
+    let session = DataGraphPipelineSession {
+        flags: 0x2,
+        pipeline: ObjectId::from_raw(9),
+        bindings: vec![DataGraphSessionBinding {
+            bind_point: 0,
+            object_index: 1,
+            memory: ObjectId::from_raw(10),
+            offset: 4096,
+            size: 65536,
+        }],
+    };
+    let Object::DataGraphPipelineSession(decoded) =
+        round_trip_object(Object::DataGraphPipelineSession(session.clone()))
+    else {
+        panic!("expected data graph pipeline session object");
+    };
+    assert_eq!(decoded.flags, session.flags);
+    assert_eq!(decoded.pipeline, session.pipeline);
+    assert_eq!(decoded.bindings, session.bindings);
+    assert_eq!(
+        Object::DataGraphPipelineSession(decoded).kind(),
+        ObjectKind::DataGraphPipelineSession
+    );
+
+    assert_eq!(
+        DataGraphTensorDescription {
+            tiling: 1,
+            format: 100,
+            dimensions: vec![4, 8, 2],
+            strides: Vec::new(),
+            usage: 0x20,
+        }
+        .byte_size()
+        .unwrap(),
+        256
+    );
+}

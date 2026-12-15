@@ -1540,3 +1540,173 @@ fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
             .any(|edge| { edge.resource == buffer() && edge.access == ResourceAccess::Read })
     );
 }
+
+#[test]
+fn data_graph_dispatch_uses_data_graph_pipeline_and_tensor_edges() {
+    use lampas_model::vulkan::{
+        DataGraphPipeline, DataGraphPipelineSession, DataGraphResource, DataGraphShader,
+        PipelineLayout, Shader, Specialization, Tensor, TensorView,
+    };
+    let mut capture = base_capture();
+    let tensor = id(60);
+    let view = id(61);
+    let tensor_layout = id(70);
+    let tensor_set = id(71);
+    let pipeline_id = id(72);
+    let pipeline_layout_id = id(73);
+    let module_id = id(74);
+    let session_id = id(75);
+    capture.objects.insert(
+        tensor,
+        Some(0),
+        "graph-tensor".to_owned(),
+        Object::Tensor(Tensor {
+            flags: 0,
+            tiling: 1,
+            format: 106,
+            dimensions: vec![4, 8, 16],
+            strides: Vec::new(),
+            usage: 0x20,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            external_handle_types: 0,
+            memory: MemoryBinding::default(),
+        }),
+    );
+    capture.objects.insert(
+        view,
+        Some(0),
+        "graph-view".to_owned(),
+        Object::TensorView(TensorView {
+            tensor,
+            format: 106,
+            flags: 0,
+        }),
+    );
+    capture.objects.insert(
+        module_id,
+        Some(0),
+        "graph-module".to_owned(),
+        Object::Shader(Shader { code: Vec::new() }),
+    );
+    capture.objects.insert(
+        tensor_layout,
+        Some(0),
+        "tensor-layout".to_owned(),
+        Object::DescriptorSetLayout(DescriptorSetLayout {
+            flags: 0,
+            bindings: vec![DescriptorBinding {
+                binding: 0,
+                descriptor_type: 1_000_460_000,
+                count: 1,
+                stages: 0x7fff_ffff,
+                flags: 0,
+                immutable_samplers: Vec::new(),
+                mutable_types: Vec::new(),
+            }],
+            descriptor_buffer: None,
+        }),
+    );
+    capture.objects.insert(
+        tensor_set,
+        Some(0),
+        "tensor-set".to_owned(),
+        Object::DescriptorSet(DescriptorSet {
+            layout: tensor_layout,
+            counts: DescriptorCounts::of(&[(0, 1)]),
+        }),
+    );
+    capture.objects.insert(
+        pipeline_layout_id,
+        Some(0),
+        "graph-layout".to_owned(),
+        Object::PipelineLayout(PipelineLayout {
+            flags: 0,
+            set_layouts: vec![tensor_layout],
+            push_constants: Vec::new(),
+        }),
+    );
+    capture.objects.insert(
+        pipeline_id,
+        Some(0),
+        "graph-pipeline".to_owned(),
+        Object::DataGraphPipeline(Box::new(DataGraphPipeline {
+            flags: 0,
+            layout: pipeline_layout_id,
+            resources: vec![DataGraphResource {
+                descriptor_set: 0,
+                binding: 0,
+                array_element: 0,
+            }],
+            shader: DataGraphShader {
+                module: module_id,
+                entry_point: "graph".to_owned(),
+                specialization: Specialization::default(),
+                constants: Vec::new(),
+            },
+            compiler_options: None,
+            engines: None,
+        })),
+    );
+    capture.objects.insert(
+        session_id,
+        Some(0),
+        "graph-session".to_owned(),
+        Object::DataGraphPipelineSession(DataGraphPipelineSession {
+            flags: 0,
+            pipeline: pipeline_id,
+            bindings: Vec::new(),
+        }),
+    );
+    capture.descriptor_snapshots.insert(
+        (tensor_set, 0),
+        vec![DescriptorBindingContent {
+            binding: 0,
+            array_index: 0,
+            descriptor_type: DescriptorKind::Tensor,
+            content: DescriptorContent::Tensor { view },
+        }],
+    );
+    submit(
+        &mut capture,
+        vec![
+            Command::BindPipeline {
+                bind_point: 1_000_507_000,
+                pipeline: pipeline_id,
+            },
+            Command::BindDescriptorSets {
+                bind_point: 1_000_507_000,
+                layout: pipeline_layout_id,
+                first_set: 0,
+                sets: vec![tensor_set],
+                dynamic_offsets: Vec::new(),
+            },
+            Command::DataGraphDispatch {
+                session: session_id,
+                flags: 0x1,
+            },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let dispatch = frame
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Dispatch)
+        .expect("data graph dispatch event");
+    assert_eq!(
+        dispatch.label,
+        "DataGraphDispatch(graph-session, flags 0x1)"
+    );
+    assert_eq!(dispatch.bind_point, 1_000_507_000);
+    assert_eq!(dispatch.pipeline, Some(pipeline_id));
+    let edge = dispatch
+        .edges
+        .iter()
+        .find(|edge| edge.resource == tensor)
+        .expect("data graph tensor edge");
+    assert_eq!(edge.access, ResourceAccess::ReadWrite);
+    assert_eq!(
+        edge.detail.stage,
+        lampas_frame::access::stage::COMPUTE_SHADER
+    );
+}

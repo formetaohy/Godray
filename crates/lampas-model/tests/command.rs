@@ -1659,3 +1659,23 @@ fn tensors_and_cuda_extras_round_trip_through_command_encoding() {
     assert!(command.to_string().contains("extras 4"));
     assert!(command.deep_bytes() > std::mem::size_of::<Command>() as u64);
 }
+
+#[test]
+fn data_graph_dispatch_round_trips() {
+    use lampas_model::vulkan::command::{put_object, tag};
+    let mut writer = Writer::new();
+    writer.u8(tag::DATA_GRAPH_DISPATCH);
+    put_object(&mut writer, ObjectId::from_raw(17));
+    writer.u64(0x2);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::DataGraphDispatch { session, flags } = &command else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*session, ObjectId::from_raw(17));
+    assert_eq!(*flags, 0x2);
+    assert!(command.is_action());
+    assert_eq!(command.to_string(), "DataGraphDispatch(#17, flags 0x2)");
+}

@@ -607,6 +607,8 @@ fn execute_core_with(
             .expect("lampas pipeline compilation thread must not panic")?;
         scene.adopt_pipelines(&compiled, capture)?;
     }
+    trace("create data graph sessions");
+    scene.create_data_graph_sessions(&federation, capture, &mut warnings)?;
     trace("create indirect commands objects");
     scene.create_indirect_objects(capture)?;
     trace("reserve acceleration scratch");
@@ -3480,6 +3482,19 @@ impl Replayer {
                         .device
                         .cmd_copy_buffer(buffer, source, destination, &regions)
                 };
+            }
+            Command::DataGraphDispatch { session, flags } => {
+                let Some(call) = self.realm().optional.cmd_dispatch_data_graph_arm else {
+                    return Err(Error::MissingExtension("VK_ARM_data_graph"));
+                };
+                let session = self.scene.data_graph_session(*session)?;
+                let info =
+                    lampas_model::vulkan::data_graph::DataGraphPipelineDispatchInfoArm {
+                        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_DISPATCH_INFO_ARM,
+                        p_next: std::ptr::null_mut(),
+                        flags: *flags,
+                    };
+                unsafe { call(buffer, session, &info) };
             }
             Command::CopyTensor {
                 source,
@@ -6872,6 +6887,7 @@ impl Replayer {
             lampas_model::vulkan::Object::GraphicsPipeline(pipeline) => pipeline.layout,
             lampas_model::vulkan::Object::ComputePipeline(pipeline) => pipeline.layout,
             lampas_model::vulkan::Object::RayTracingPipeline(pipeline) => pipeline.layout,
+            lampas_model::vulkan::Object::DataGraphPipeline(pipeline) => pipeline.layout,
             _ => {
                 return Err(Error::UnsupportedObject {
                     id: pipeline.raw(),

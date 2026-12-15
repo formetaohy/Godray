@@ -1,6 +1,7 @@
 pub mod acceleration;
 pub mod command;
 pub mod content;
+pub mod data_graph;
 pub mod host;
 pub mod indirect;
 pub mod layout;
@@ -58,21 +59,23 @@ pub use metadata::{
 pub use object::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool,
     ComputePipeline, ConservativeRasterization, CuFunction, CuModule, CudaFunction, CudaModule,
-    DedicatedMemory, DepthStencilResolve, DescriptorBinding, DescriptorBindingContent,
-    DescriptorBufferLayout, DescriptorContent, DescriptorCount, DescriptorCounts, DescriptorKind,
-    DescriptorSet, DescriptorSetContent, DescriptorSetLayout, ExternalFormatProperties,
-    ExternalHandle, ExternalHandleKind, ExternalMemory, FragmentShadingRate, Framebuffer,
-    FramebufferAttachmentImage, GraphicsPipeline, GraphicsShaderGroup, Image, ImageView, Memory,
-    MemoryBinding, Micromap, Object, OpticalFlowSession, PipelineCoarseSampleOrder,
-    PipelineCoverage, PipelineCoverageToColor, PipelineDepthClampControl,
-    PipelineDiscardRectangles, PipelineFragmentShadingRateEnum, PipelineIndirectBuffer,
-    PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage, PipelineStage,
-    PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading, Sampler,
-    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal, Shader,
-    ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
-    SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor, TensorView, VertexAttribute,
-    VertexBinding, pipeline_state,
+    DataGraphConstant, DataGraphEngine, DataGraphPipeline, DataGraphPipelineSession,
+    DataGraphResource, DataGraphSessionBinding, DataGraphShader, DataGraphSparsity,
+    DataGraphTensorDescription, DedicatedMemory, DepthStencilResolve, DescriptorBinding,
+    DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorCount,
+    DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetContent, DescriptorSetLayout,
+    ExternalFormatProperties, ExternalHandle, ExternalHandleKind, ExternalMemory,
+    FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
+    GraphicsShaderGroup, Image, ImageView, Memory, MemoryBinding, Micromap, Object,
+    OpticalFlowSession, PipelineCoarseSampleOrder, PipelineCoverage, PipelineCoverageToColor,
+    PipelineDepthClampControl, PipelineDiscardRectangles, PipelineFragmentShadingRateEnum,
+    PipelineIndirectBuffer, PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage,
+    PipelineStage, PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange,
+    RayTracingPipeline, RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading,
+    Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal,
+    Shader, ShaderGroup, ShaderObject, ShadingRateReference, Specialization,
+    SpecializationConstant, SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor,
+    TensorView, VertexAttribute, VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,

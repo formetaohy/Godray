@@ -624,6 +624,19 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroyTensorViewARM" => entry(crate::object::destroy_tensor_view as *const ()),
         b"vkBindTensorMemoryARM" => entry(crate::object::bind_tensor_memory as *const ()),
         b"vkCmdCopyTensorARM" => entry(crate::command::copy_tensor as *const ()),
+        b"vkCreateDataGraphPipelinesARM" => {
+            entry(crate::object::create_data_graph_pipelines as *const ())
+        }
+        b"vkCreateDataGraphPipelineSessionARM" => {
+            entry(crate::object::create_data_graph_pipeline_session as *const ())
+        }
+        b"vkDestroyDataGraphPipelineSessionARM" => {
+            entry(crate::object::destroy_data_graph_pipeline_session as *const ())
+        }
+        b"vkBindDataGraphPipelineSessionMemoryARM" => {
+            entry(crate::object::bind_data_graph_pipeline_session_memory as *const ())
+        }
+        b"vkCmdDispatchDataGraphARM" => entry(crate::command::dispatch_data_graph_arm as *const ()),
         b"vkCmdDispatchIndirect2KHR" => entry(crate::command::dispatch_indirect2 as *const ()),
         b"vkCmdDrawIndirect2KHR" => entry(crate::command::draw_indirect2 as *const ()),
         b"vkCmdDrawIndexedIndirect2KHR" => {

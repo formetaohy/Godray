@@ -330,6 +330,12 @@ pub enum ResourceDescriptor {
         descriptor_type: u32,
         size: u64,
     },
+    Tensor {
+        tensor: ObjectId,
+        descriptor_type: u32,
+        flags: u64,
+        format: u32,
+    },
 }
 
 impl ResourceDescriptor {
@@ -417,6 +423,18 @@ impl ResourceDescriptor {
                 writer.u32(*descriptor_type);
                 writer.u64(*size);
             }
+            Self::Tensor {
+                tensor,
+                descriptor_type,
+                flags,
+                format,
+            } => {
+                writer.u8(3);
+                writer.u32(tensor.raw());
+                writer.u32(*descriptor_type);
+                writer.u64(*flags);
+                writer.u32(*format);
+            }
         }
         Ok(())
     }
@@ -485,6 +503,12 @@ impl ResourceDescriptor {
                 structure: ObjectId::from_raw(reader.u32()?),
                 descriptor_type: reader.u32()?,
                 size: reader.u64()?,
+            }),
+            3 => Ok(Self::Tensor {
+                tensor: ObjectId::from_raw(reader.u32()?),
+                descriptor_type: reader.u32()?,
+                flags: reader.u64()?,
+                format: reader.u32()?,
             }),
             value => Err(crate::error::Error::UnknownTag {
                 kind: "resource descriptor",

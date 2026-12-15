@@ -614,3 +614,66 @@ fn device_descriptor_writes_copies_and_unsynchronized_operations_update_heap_own
         .expect("descriptor heap read edge");
     assert_eq!(heap.span, ResourceSpan::bytes(0, 128));
 }
+
+#[test]
+fn descriptor_heap_tensor_descriptors_produce_tensor_edges() {
+    use lampas_model::vulkan::Tensor;
+    let (mut capture, commands) = bind_and_dispatch(constant_offset());
+    capture.objects.insert(
+        id(30),
+        Some(0),
+        "shader".to_owned(),
+        Object::Shader(Shader { code: Vec::new() }),
+    );
+    let tensor = id(70);
+    capture.objects.insert(
+        tensor,
+        Some(0),
+        "heap-tensor".to_owned(),
+        Object::Tensor(Tensor {
+            flags: 0,
+            tiling: 1,
+            format: 100,
+            dimensions: vec![4, 8],
+            strides: Vec::new(),
+            usage: 0x2,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            external_handle_types: 0,
+            memory: MemoryBinding::default(),
+        }),
+    );
+    capture.host_descriptor_writes.push(HostDescriptorWrite {
+        sequence: 1,
+        frame_index: 0,
+        samplers: Vec::new(),
+        resources: vec![ResourceDescriptor::Tensor {
+            tensor,
+            descriptor_type: 1_000_460_000,
+            flags: 0,
+            format: 100,
+        }],
+        ranges: vec![HostDescriptorRange {
+            memory: id(60),
+            offset: 32,
+            size: 16,
+        }],
+    });
+    submit(&mut capture, 2, commands);
+    let frame = Frame::build(&capture, 0).unwrap();
+    let event = dispatch_event(&frame);
+    let edge = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == tensor)
+        .expect("tensor heap descriptor edge");
+    assert_eq!(edge.access, ResourceAccess::ReadWrite);
+    assert_eq!(edge.span, ResourceSpan::Whole);
+    assert_ne!(edge.detail.writes & access::bits::SHADER_STORAGE_WRITE, 0);
+    let heap = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == id(20))
+        .expect("descriptor heap read edge");
+    assert_ne!(heap.detail.reads & access::bits::RESOURCE_HEAP_READ, 0);
+}

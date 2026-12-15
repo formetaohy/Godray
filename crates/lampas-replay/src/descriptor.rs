@@ -429,12 +429,49 @@ pub fn push_descriptors(
         .copied()
         .ok_or(Error::MissingPushDescriptorSet(set))?;
     let written = Writes::build(scene, descriptor_layout(capture, set_layout)?, bindings)?;
-    if !written.extension.is_empty() {
+    if written
+        .extension
+        .iter()
+        .any(|extension| !matches!(extension, ExtensionWrite::Tensor { .. }))
+    {
         return Err(Error::UnsupportedCommand(
             "push descriptor of an extension descriptor type",
         ));
     }
-    let writes = written.writes();
+    let tensor_writes: Vec<(u32, u32, u64)> = written
+        .extension
+        .iter()
+        .filter_map(|extension| match extension {
+            ExtensionWrite::Tensor {
+                binding,
+                array_index,
+                view,
+            } => Some((*binding, *array_index, *view)),
+            _ => None,
+        })
+        .collect();
+    let mut writes = written.writes();
+    if !tensor_writes.is_empty() {
+        let views: Vec<[u64; 1]> = tensor_writes.iter().map(|(_, _, view)| [*view]).collect();
+        let infos: Vec<lampas_model::vulkan::tensor::WriteDescriptorSetTensorArm> = views
+            .iter()
+            .map(|view| lampas_model::vulkan::tensor::WriteDescriptorSetTensorArm {
+                s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_TENSOR_ARM,
+                p_next: std::ptr::null(),
+                tensor_view_count: 1,
+                p_tensor_views: view.as_ptr(),
+            })
+            .collect();
+        for (index, (binding, array_index, _)) in tensor_writes.iter().enumerate() {
+            let mut write = vk::WriteDescriptorSet::default()
+                .dst_binding(*binding)
+                .dst_array_element(*array_index)
+                .descriptor_type(TENSOR_DESCRIPTOR_TYPE)
+                .descriptor_count(1);
+            write.p_next = std::ptr::from_ref(&infos[index]).cast();
+            writes.push(write);
+        }
+    }
     if writes.is_empty() {
         return Ok(());
     }

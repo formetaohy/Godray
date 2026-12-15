@@ -524,6 +524,35 @@ fn host_descriptor_records_round_trip_buffer_and_image_resources() {
     assert_eq!(*astc_decode, Some(37));
     assert_eq!(*sample_weight, Some((1, 2, 3, 4, 5)));
     assert_eq!(*layout, 1);
+
+    let tensor = Record::HostDescriptor(HostDescriptorWrite {
+        sequence: 12,
+        frame_index: 1,
+        samplers: Vec::new(),
+        resources: vec![ResourceDescriptor::Tensor {
+            tensor: ObjectId::from_raw(15),
+            descriptor_type: 1_000_460_000,
+            flags: 0x8,
+            format: 106,
+        }],
+        ranges: vec![request(32)],
+    });
+    let Record::HostDescriptor(write) = round_trip(&tensor) else {
+        panic!("expected host descriptor record");
+    };
+    let ResourceDescriptor::Tensor {
+        tensor,
+        descriptor_type,
+        flags,
+        format,
+    } = &write.resources[0]
+    else {
+        panic!("expected tensor descriptor");
+    };
+    assert_eq!(*tensor, ObjectId::from_raw(15));
+    assert_eq!(*descriptor_type, 1_000_460_000);
+    assert_eq!(*flags, 0x8);
+    assert_eq!(*format, 106);
 }
 
 #[test]

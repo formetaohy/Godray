@@ -1003,6 +1003,12 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_tensor_memory_requirements_arm: None,
         bind_tensor_memory_arm: None,
         cmd_copy_tensor_arm: None,
+        create_data_graph_pipelines_arm: None,
+        create_data_graph_pipeline_session_arm: None,
+        destroy_data_graph_pipeline_session_arm: None,
+        get_data_graph_pipeline_session_memory_requirements_arm: None,
+        bind_data_graph_pipeline_session_memory_arm: None,
+        cmd_dispatch_data_graph_arm: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1351,5 +1357,26 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     );
     extended!(bind_tensor_memory_arm, c"vkBindTensorMemoryARM");
     extended!(cmd_copy_tensor_arm, c"vkCmdCopyTensorARM");
+    extended!(
+        create_data_graph_pipelines_arm,
+        c"vkCreateDataGraphPipelinesARM"
+    );
+    extended!(
+        create_data_graph_pipeline_session_arm,
+        c"vkCreateDataGraphPipelineSessionARM"
+    );
+    extended!(
+        destroy_data_graph_pipeline_session_arm,
+        c"vkDestroyDataGraphPipelineSessionARM"
+    );
+    extended!(
+        get_data_graph_pipeline_session_memory_requirements_arm,
+        c"vkGetDataGraphPipelineSessionMemoryRequirementsARM"
+    );
+    extended!(
+        bind_data_graph_pipeline_session_memory_arm,
+        c"vkBindDataGraphPipelineSessionMemoryARM"
+    );
+    extended!(cmd_dispatch_data_graph_arm, c"vkCmdDispatchDataGraphARM");
     optional
 }

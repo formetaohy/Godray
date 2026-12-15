@@ -262,6 +262,7 @@ enum Resource {
     Buffer(vk::Buffer),
     Image(vk::Image),
     Tensor(u64),
+    DataGraphSession,
 }
 
 fn buffer_requirements(context: &Context, handle: vk::Buffer) -> (vk::MemoryRequirements, bool) {
@@ -401,6 +402,9 @@ fn allocate_dedicated(
             tensor,
             device_address,
         )?,
+        Resource::DataGraphSession => {
+            context.allocate_memory(requirements.size.max(1), memory_type, None, device_address)?
+        }
     };
     Ok((memory, 0))
 }
@@ -473,6 +477,7 @@ pub struct Scene {
     cu_function_destroys: Vec<Option<vk::PFN_vkDestroyCuFunctionNVX>>,
     tensor_destroys: Vec<Option<crate::context::FnDestroyTensorArm>>,
     tensor_view_destroys: Vec<Option<crate::context::FnDestroyTensorViewArm>>,
+    data_graph_session_destroys: Vec<Option<crate::context::FnDestroyDataGraphPipelineSessionArm>>,
     pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
     scratch: Vec<Option<ScratchBuffer>>,
     scratch_generation: u64,
@@ -492,6 +497,8 @@ pub struct Scene {
     pub cu_functions: HashMap<ObjectId, vk::CuFunctionNVX>,
     pub tensors: HashMap<ObjectId, u64>,
     pub tensor_views: HashMap<ObjectId, u64>,
+    pub data_graph_pipelines: HashMap<ObjectId, vk::Pipeline>,
+    pub data_graph_sessions: HashMap<ObjectId, u64>,
     pub micromap_pnext:
         std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
@@ -652,6 +659,11 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_tensor_view_arm)
                 .collect(),
+            data_graph_session_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_data_graph_pipeline_session_arm)
+                .collect(),
             descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
             scratch: (0..realm_count).map(|_| None).collect(),
             scratch_generation: 0,
@@ -676,6 +688,8 @@ impl Scene {
             cu_functions: HashMap::new(),
             tensors: HashMap::new(),
             tensor_views: HashMap::new(),
+            data_graph_pipelines: HashMap::new(),
+            data_graph_sessions: HashMap::new(),
             micromap_pnext: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
@@ -1115,8 +1129,121 @@ impl Scene {
             .get(&id)
             .or_else(|| self.compute_pipelines.get(&id))
             .or_else(|| self.ray_tracing_pipelines.get(&id))
+            .or_else(|| self.data_graph_pipelines.get(&id))
             .copied()
             .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn data_graph_session(&self, id: ObjectId) -> Result<u64, Error> {
+        self.data_graph_sessions
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn create_data_graph_sessions(
+        &mut self,
+        federation: &crate::federation::Federation,
+        capture: &Capture,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        for entry in capture.objects.iter() {
+            let Object::DataGraphPipelineSession(session) = &entry.object else {
+                continue;
+            };
+            let context = federation.object_realm(capture, entry.id)?;
+            let create = context
+                .optional
+                .create_data_graph_pipeline_session_arm
+                .ok_or(Error::MissingExtension("VK_ARM_data_graph"))?;
+            let query = context
+                .optional
+                .get_data_graph_pipeline_session_memory_requirements_arm
+                .ok_or(Error::MissingExtension("VK_ARM_data_graph"))?;
+            let bind = context
+                .optional
+                .bind_data_graph_pipeline_session_memory_arm
+                .ok_or(Error::MissingExtension("VK_ARM_data_graph"))?;
+            let pipeline = *self
+                .data_graph_pipelines
+                .get(&session.pipeline)
+                .ok_or(Error::MissingObject(session.pipeline.raw()))?;
+            let create_info =
+                lampas_model::vulkan::data_graph::DataGraphPipelineSessionCreateInfoArm {
+                    s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_CREATE_INFO_ARM,
+                    p_next: std::ptr::null(),
+                    flags: session.flags,
+                    data_graph_pipeline: pipeline.as_raw(),
+                };
+            let mut handle = 0u64;
+            let result = unsafe {
+                create(
+                    context.device.handle().as_raw(),
+                    &create_info,
+                    std::ptr::null(),
+                    &mut handle,
+                )
+            };
+            if result != vk::Result::SUCCESS {
+                return Err(Error::Vulkan {
+                    call: "vkCreateDataGraphPipelineSessionARM",
+                    source: result,
+                });
+            }
+            self.data_graph_sessions.insert(entry.id, handle);
+            for binding in &session.bindings {
+                let request =
+                    lampas_model::vulkan::data_graph::DataGraphPipelineSessionMemoryRequirementsInfoArm {
+                        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_MEMORY_REQUIREMENTS_INFO_ARM,
+                        p_next: std::ptr::null(),
+                        session: handle,
+                        bind_point: binding.bind_point,
+                        object_index: binding.object_index,
+                    };
+                let mut requirements = vk::MemoryRequirements2::default();
+                unsafe {
+                    query(
+                        context.device.handle().as_raw(),
+                        &request,
+                        &mut requirements,
+                    )
+                };
+                let memory_binding = lampas_model::vulkan::MemoryBinding {
+                    memory: Some(binding.memory),
+                    offset: binding.offset,
+                    size: binding.size,
+                };
+                let (memory, offset) = self.memory_for(
+                    context,
+                    entry.id,
+                    &memory_binding,
+                    &requirements.memory_requirements,
+                    false,
+                    Resource::DataGraphSession,
+                    false,
+                    false,
+                    warnings,
+                )?;
+                let bind_info =
+                    lampas_model::vulkan::data_graph::BindDataGraphPipelineSessionMemoryInfoArm {
+                        s_type: lampas_model::vulkan::data_graph::STRUCTURE_TYPE_BIND_DATA_GRAPH_PIPELINE_SESSION_MEMORY_INFO_ARM,
+                        p_next: std::ptr::null(),
+                        session: handle,
+                        bind_point: binding.bind_point,
+                        object_index: binding.object_index,
+                        memory: memory.as_raw(),
+                        memory_offset: offset,
+                    };
+                let result = unsafe { bind(context.device.handle().as_raw(), 1, &bind_info) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkBindDataGraphPipelineSessionMemoryARM",
+                        source: result,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn create_indirect_objects(&mut self, capture: &Capture) -> Result<(), Error> {
@@ -4512,6 +4639,15 @@ impl Scene {
                 if let Some(destroy) = self.cu_module_destroys[realm] {
                     destroy(devices[realm].handle(), module, std::ptr::null());
                 }
+            }
+            for (id, session) in std::mem::take(&mut self.data_graph_sessions) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.data_graph_session_destroys[realm] {
+                    destroy(devices[realm].handle().as_raw(), session, std::ptr::null());
+                }
+            }
+            for (id, pipeline) in std::mem::take(&mut self.data_graph_pipelines) {
+                device_of(id).destroy_pipeline(pipeline, None);
             }
             for (id, view) in std::mem::take(&mut self.tensor_views) {
                 let realm = owners.get(&id).copied().unwrap_or(0);

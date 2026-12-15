@@ -8,6 +8,7 @@ mod coherence;
 mod command;
 mod coverage;
 mod cuda;
+mod data_graph;
 mod dedup;
 mod descblob;
 mod dgc;

@@ -8,6 +8,7 @@ use crate::state::{self, RecordingState, RecordingUpdate, tables};
 pub mod acceleration;
 pub mod cooperative;
 pub mod cuda;
+pub mod data_graph;
 pub mod descriptor;
 pub mod draw;
 pub mod dynamic;
