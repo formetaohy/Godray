@@ -1,0 +1,2251 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Imp, ProtocolObject, Sel};
+use objc2::sel;
+use objc2_foundation::NSURL;
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLScissorRect, MTLViewport};
+use objc2_quartz_core::CAMetalDrawable;
+
+use super::metadata;
+use super::snapshot;
+use super::state::{self, Capturer, ObjectKind, Pending};
+
+struct Originals {
+    by_class: BTreeMap<(usize, &'static str), usize>,
+    by_name: BTreeMap<&'static str, usize>,
+}
+
+static ORIGINALS: OnceLock<Mutex<Originals>> = OnceLock::new();
+
+fn originals() -> &'static Mutex<Originals> {
+    ORIGINALS.get_or_init(|| {
+        Mutex::new(Originals {
+            by_class: BTreeMap::new(),
+            by_name: BTreeMap::new(),
+        })
+    })
+}
+
+fn object_class(pointer: *mut AnyObject) -> usize {
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    object.class() as *const AnyClass as usize
+}
+
+pub fn original_imp(name: &'static str, this: *mut AnyObject) -> usize {
+    let class = object_class(this);
+    let originals = originals()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let imp = originals
+        .by_class
+        .get(&(class, name))
+        .or_else(|| originals.by_name.get(name))
+        .copied()
+        .unwrap_or(0);
+    if imp == 0 {
+        unsafe { libc::abort() };
+    }
+    imp
+}
+
+macro_rules! original {
+    ($name:literal, $this:expr, $ty:ty) => {{
+        let imp = original_imp($name, $this);
+        let call: $ty = unsafe { std::mem::transmute(imp) };
+        call
+    }};
+}
+
+fn note_missing_hook(selector: &'static str) {
+    state::observe(|capturer| {
+        capturer.note_blocker(format!(
+            "Metal runtime object lacks selector {selector}, so capture cannot stay faithful"
+        ));
+    });
+}
+
+fn install(pointer: *mut AnyObject, selector: &'static str, sel: Sel, replacement: usize) -> bool {
+    if pointer.is_null() {
+        return false;
+    }
+    let class_pointer = object_class(pointer);
+    let class = unsafe { &*(class_pointer as *const AnyClass) };
+    let Some(method) = class.instance_method(sel) else {
+        note_missing_hook(selector);
+        return false;
+    };
+    let current = method.implementation() as usize;
+    if current == replacement {
+        return true;
+    }
+    let mut originals = originals()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    originals
+        .by_class
+        .entry((class_pointer, selector))
+        .or_insert(current);
+    originals.by_name.entry(selector).or_insert(current);
+    drop(originals);
+    unsafe {
+        method.set_implementation(std::mem::transmute::<usize, Imp>(replacement));
+    }
+    true
+}
+
+fn install_device(device: *mut AnyObject) {
+    let _ = install(
+        device,
+        "newCommandQueue",
+        sel!(newCommandQueue),
+        replacement_new_command_queue as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newCommandQueueWithMaxCommandBufferCount:",
+        sel!(newCommandQueueWithMaxCommandBufferCount:),
+        replacement_new_command_queue_count as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newBufferWithLength:options:",
+        sel!(newBufferWithLength:options:),
+        replacement_new_buffer as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newBufferWithBytes:length:options:",
+        sel!(newBufferWithBytes:length:options:),
+        replacement_new_buffer_bytes as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newTextureWithDescriptor:",
+        sel!(newTextureWithDescriptor:),
+        replacement_new_texture as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newLibraryWithSource:options:error:",
+        sel!(newLibraryWithSource:options:error:),
+        replacement_new_library_source as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newLibraryWithURL:error:",
+        sel!(newLibraryWithURL:error:),
+        replacement_new_library_url as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newDefaultLibrary",
+        sel!(newDefaultLibrary),
+        replacement_new_default_library as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newDefaultLibraryWithBundle:error:",
+        sel!(newDefaultLibraryWithBundle:error:),
+        replacement_new_default_library_bundle as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newRenderPipelineStateWithDescriptor:error:",
+        sel!(newRenderPipelineStateWithDescriptor:error:),
+        replacement_new_render_pipeline as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newComputePipelineStateWithFunction:error:",
+        sel!(newComputePipelineStateWithFunction:error:),
+        replacement_new_compute_pipeline as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newDepthStencilStateWithDescriptor:",
+        sel!(newDepthStencilStateWithDescriptor:),
+        replacement_new_depth_stencil as *const () as usize,
+    );
+    let _ = install(
+        device,
+        "newSamplerStateWithDescriptor:",
+        sel!(newSamplerStateWithDescriptor:),
+        replacement_new_sampler as *const () as usize,
+    );
+}
+
+fn install_queue(queue: *mut AnyObject) {
+    let _ = install(
+        queue,
+        "commandBuffer",
+        sel!(commandBuffer),
+        replacement_command_buffer as *const () as usize,
+    );
+    let _ = install(
+        queue,
+        "commandBufferWithDescriptor:",
+        sel!(commandBufferWithDescriptor:),
+        replacement_command_buffer_descriptor as *const () as usize,
+    );
+    let _ = install(
+        queue,
+        "commandBufferWithUnretainedReferences",
+        sel!(commandBufferWithUnretainedReferences),
+        replacement_command_buffer_unretained as *const () as usize,
+    );
+}
+
+fn install_library(library: *mut AnyObject) {
+    let _ = install(
+        library,
+        "newFunctionWithName:",
+        sel!(newFunctionWithName:),
+        replacement_new_function as *const () as usize,
+    );
+    let _ = install(
+        library,
+        "newFunctionWithName:constantValues:error:",
+        sel!(newFunctionWithName:constantValues:error:),
+        replacement_new_function_constants as *const () as usize,
+    );
+}
+
+fn install_command_buffer(command_buffer: *mut AnyObject) {
+    let _ = install(
+        command_buffer,
+        "renderCommandEncoderWithDescriptor:",
+        sel!(renderCommandEncoderWithDescriptor:),
+        replacement_render_encoder as *const () as usize,
+    );
+    let _ = install(
+        command_buffer,
+        "computeCommandEncoder",
+        sel!(computeCommandEncoder),
+        replacement_compute_encoder as *const () as usize,
+    );
+    let _ = install(
+        command_buffer,
+        "blitCommandEncoder",
+        sel!(blitCommandEncoder),
+        replacement_blit_encoder as *const () as usize,
+    );
+    let _ = install(
+        command_buffer,
+        "presentDrawable:",
+        sel!(presentDrawable:),
+        replacement_present_drawable as *const () as usize,
+    );
+    let _ = install(
+        command_buffer,
+        "presentDrawable:atTime:",
+        sel!(presentDrawable:atTime:),
+        replacement_present_drawable_time as *const () as usize,
+    );
+    let _ = install(
+        command_buffer,
+        "presentDrawable:afterMinimumDuration:",
+        sel!(presentDrawable:afterMinimumDuration:),
+        replacement_present_drawable_duration as *const () as usize,
+    );
+    let _ = install(
+        command_buffer,
+        "commit",
+        sel!(commit),
+        replacement_commit as *const () as usize,
+    );
+}
+
+fn install_render_encoder(encoder: *mut AnyObject) {
+    let _ = install(
+        encoder,
+        "setRenderPipelineState:",
+        sel!(setRenderPipelineState:),
+        replacement_set_render_pipeline as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setVertexBuffer:offset:atIndex:",
+        sel!(setVertexBuffer:offset:atIndex:),
+        replacement_set_vertex_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setFragmentBuffer:offset:atIndex:",
+        sel!(setFragmentBuffer:offset:atIndex:),
+        replacement_set_fragment_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setVertexBytes:length:atIndex:",
+        sel!(setVertexBytes:length:atIndex:),
+        replacement_set_vertex_bytes as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setFragmentBytes:length:atIndex:",
+        sel!(setFragmentBytes:length:atIndex:),
+        replacement_set_fragment_bytes as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setVertexTexture:atIndex:",
+        sel!(setVertexTexture:atIndex:),
+        replacement_set_vertex_texture as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setFragmentTexture:atIndex:",
+        sel!(setFragmentTexture:atIndex:),
+        replacement_set_fragment_texture as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setVertexSamplerState:atIndex:",
+        sel!(setVertexSamplerState:atIndex:),
+        replacement_set_vertex_sampler as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setFragmentSamplerState:atIndex:",
+        sel!(setFragmentSamplerState:atIndex:),
+        replacement_set_fragment_sampler as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setViewport:",
+        sel!(setViewport:),
+        replacement_set_viewport as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setScissorRect:",
+        sel!(setScissorRect:),
+        replacement_set_scissor as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setDepthStencilState:",
+        sel!(setDepthStencilState:),
+        replacement_set_depth_stencil as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setBlendColorRed:green:blue:alpha:",
+        sel!(setBlendColorRed:green:blue:alpha:),
+        replacement_set_blend_color as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setCullMode:",
+        sel!(setCullMode:),
+        replacement_set_cull_mode as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setFrontFacingWinding:",
+        sel!(setFrontFacingWinding:),
+        replacement_set_front_facing as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setTriangleFillMode:",
+        sel!(setTriangleFillMode:),
+        replacement_set_fill_mode as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawPrimitives:vertexStart:vertexCount:",
+        sel!(drawPrimitives:vertexStart:vertexCount:),
+        replacement_draw_simple as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+        sel!(drawPrimitives:vertexStart:vertexCount:instanceCount:),
+        replacement_draw_instanced as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+        sel!(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:),
+        replacement_draw_instanced_base as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:),
+        replacement_draw_indexed as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:),
+        replacement_draw_indexed_instanced as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:),
+        replacement_draw_indexed_full as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_end_encoding as *const () as usize,
+    );
+}
+
+fn install_compute_encoder(encoder: *mut AnyObject) {
+    let _ = install(
+        encoder,
+        "setComputePipelineState:",
+        sel!(setComputePipelineState:),
+        replacement_set_compute_pipeline as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setBuffer:offset:atIndex:",
+        sel!(setBuffer:offset:atIndex:),
+        replacement_set_compute_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setBytes:length:atIndex:",
+        sel!(setBytes:length:atIndex:),
+        replacement_set_compute_bytes as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setTexture:atIndex:",
+        sel!(setTexture:atIndex:),
+        replacement_set_compute_texture as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "setSamplerState:atIndex:",
+        sel!(setSamplerState:atIndex:),
+        replacement_set_compute_sampler as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "dispatchThreadgroups:threadsPerThreadgroup:",
+        sel!(dispatchThreadgroups:threadsPerThreadgroup:),
+        replacement_dispatch_threadgroups as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "dispatchThreads:threadsPerThreadgroup:",
+        sel!(dispatchThreads:threadsPerThreadgroup:),
+        replacement_dispatch_threads as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_end_encoding as *const () as usize,
+    );
+}
+
+fn install_blit_encoder(encoder: *mut AnyObject) {
+    let _ = install(
+        encoder,
+        "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+        sel!(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:),
+        replacement_copy_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "fillBuffer:range:value:",
+        sel!(fillBuffer:range:value:),
+        replacement_fill_buffer as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_end_encoding as *const () as usize,
+    );
+}
+
+fn push_encoder_command(capturer: &mut Capturer, owner: usize, command: md::Command) {
+    if let Some(pending) = capturer.pending.get_mut(&owner) {
+        pending.commands.push(command);
+    }
+}
+
+fn with_encoder(encoder: *mut AnyObject, action: impl FnOnce(&mut Capturer, usize)) {
+    state::observe(|capturer| {
+        let Some(owner) = capturer.encoder_owner.get(&(encoder as usize)).copied() else {
+            return;
+        };
+        action(capturer, owner);
+    });
+}
+
+fn resource_option(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    kind: ObjectKind,
+    label: &str,
+) -> Option<lampas_core::ObjectId> {
+    if pointer.is_null() {
+        return None;
+    }
+    let id = capturer.lookup(pointer as usize, kind);
+    if id.is_none() {
+        capturer.note_blocker(format!(
+            "Metal {label} used by a captured frame was not created through a captured call"
+        ));
+    }
+    id
+}
+
+fn collect_resource_ids(command: &md::Command, out: &mut BTreeSet<lampas_core::ObjectId>) {
+    match command {
+        md::Command::BeginRenderPass(desc) => {
+            for attachment in desc.color_attachments.iter().flatten() {
+                out.insert(attachment.texture);
+                if let Some(resolve) = attachment.resolve_texture {
+                    out.insert(resolve);
+                }
+            }
+            if let Some(attachment) = &desc.depth_attachment {
+                out.insert(attachment.texture);
+                if let Some(resolve) = attachment.resolve_texture {
+                    out.insert(resolve);
+                }
+            }
+            if let Some(attachment) = &desc.stencil_attachment {
+                out.insert(attachment.texture);
+                if let Some(resolve) = attachment.resolve_texture {
+                    out.insert(resolve);
+                }
+            }
+        }
+        md::Command::SetVertexBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetFragmentBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeBuffer {
+            resource: Some(resource),
+            ..
+        } => {
+            out.insert(*resource);
+        }
+        md::Command::SetVertexTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetFragmentTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetComputeTexture {
+            texture: Some(texture),
+            ..
+        } => {
+            out.insert(*texture);
+        }
+        md::Command::DrawIndexedPrimitives(draw) => {
+            if let Some(buffer) = draw.index_buffer {
+                out.insert(buffer);
+            }
+        }
+        md::Command::CopyBufferToBuffer {
+            source,
+            destination,
+            ..
+        } => {
+            out.insert(*source);
+            out.insert(*destination);
+        }
+        md::Command::FillBuffer { buffer, .. } => {
+            out.insert(*buffer);
+        }
+        _ => {}
+    }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[repr(C)]
+struct Interpose {
+    replacement: unsafe extern "C-unwind" fn() -> *mut AnyObject,
+    replacee: unsafe extern "C" fn() -> *mut AnyObject,
+}
+
+unsafe extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> *mut AnyObject;
+}
+
+#[used]
+#[unsafe(link_section = "__DATA,__interpose")]
+static INTERPOSE_DEFAULT_DEVICE: Interpose = Interpose {
+    replacement: lampas_create_system_default_device,
+    replacee: MTLCreateSystemDefaultDevice,
+};
+
+unsafe extern "C-unwind" fn lampas_create_system_default_device() -> *mut AnyObject {
+    let symbol = unsafe { libc::dlsym(libc::RTLD_NEXT, c"MTLCreateSystemDefaultDevice".as_ptr()) };
+    if symbol.is_null() {
+        unsafe { libc::abort() };
+    }
+    let call: unsafe extern "C-unwind" fn() -> *mut AnyObject =
+        unsafe { std::mem::transmute(symbol) };
+    let device = unsafe { call() };
+    if !device.is_null() && state::state().is_some() {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            install_device(device);
+            state::observe(|capturer| {
+                if capturer.device_ptr == 0 {
+                    capturer.device_ptr = device as usize;
+                    let (name, registry_id) = metadata::device_info(device);
+                    capturer.record(md::Record::CaptureInfo(md::CaptureInfo {
+                        tool_version: lampas_core::VERSION.to_owned(),
+                        executable: std::env::args().next().unwrap_or_default(),
+                        started_unix_seconds: unix_seconds(),
+                        process_id: std::process::id(),
+                    }));
+                    capturer.record(md::Record::Device(md::DeviceInfo { name, registry_id }));
+                }
+            });
+        }));
+        if outcome.is_err() {
+            state::fail_all("Metal capture device interception panicked");
+        }
+    }
+    device
+}
+
+unsafe extern "C-unwind" fn replacement_new_command_queue(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "newCommandQueue",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        install_queue(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_command_queue_count(
+    this: *mut AnyObject,
+    sel: Sel,
+    count: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newCommandQueueWithMaxCommandBufferCount:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, count) };
+    if !result.is_null() {
+        install_queue(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    options: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newBufferWithLength:options:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, length, options) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let desc = metadata::buffer_desc(result);
+            metadata::register_buffer(capturer, result, desc.length, desc.options);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_buffer_bytes(
+    this: *mut AnyObject,
+    sel: Sel,
+    bytes: *const c_void,
+    length: usize,
+    options: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newBufferWithBytes:length:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *const c_void,
+            usize,
+            usize,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, bytes, length, options) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let desc = metadata::buffer_desc(result);
+            metadata::register_buffer(capturer, result, desc.length, desc.options);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_texture(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newTextureWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            metadata::register_texture(capturer, result);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_library_source(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    options: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newLibraryWithSource:options:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, source, options, error) };
+    if !result.is_null() {
+        let text = unsafe { metadata::nsstring(source) }.to_string();
+        state::observe(|capturer| {
+            metadata::register_library(capturer, result, true, text.into_bytes());
+        });
+        install_library(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_library_url(
+    this: *mut AnyObject,
+    sel: Sel,
+    url: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newLibraryWithURL:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, url, error) };
+    if !result.is_null() {
+        let path = unsafe { &*(url as *const NSURL) }
+            .path()
+            .map(|path| path.to_string());
+        let data = path.and_then(|path| std::fs::read(path).ok());
+        state::observe(|capturer| match data {
+            Some(data) => {
+                metadata::register_library(capturer, result, false, data);
+            }
+            None => capturer
+                .note_blocker("Metal library was loaded from a URL whose bytes could not be read"),
+        });
+        install_library(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_default_library(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "newDefaultLibrary",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            capturer.note_blocker("Metal default library is not captured by the Metal backend yet");
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_default_library_bundle(
+    this: *mut AnyObject,
+    sel: Sel,
+    bundle: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newDefaultLibraryWithBundle:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, bundle, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            capturer.note_blocker("Metal default library is not captured by the Metal backend yet");
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newRenderPipelineStateWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(
+            |capturer| match metadata::render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    metadata::register_render_pipeline(capturer, result, desc);
+                }
+                Err(message) => {
+                    capturer
+                        .note_blocker(format!("Metal render pipeline is not captured: {message}"));
+                }
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_compute_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newComputePipelineStateWithFunction:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if let Some(function_id) = metadata::function_id(capturer, function) {
+                metadata::register_compute_pipeline(capturer, result, function_id);
+            } else {
+                capturer.note_blocker(
+                    "Metal compute pipeline function is not captured by the Metal backend yet",
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_depth_stencil(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newDepthStencilStateWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let desc = metadata::depth_stencil_desc(descriptor);
+            metadata::register_depth_stencil(capturer, result, desc);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_sampler(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newSamplerStateWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let desc = metadata::sampler_desc(descriptor);
+            metadata::register_sampler(capturer, result, desc);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_function(
+    this: *mut AnyObject,
+    sel: Sel,
+    name: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newFunctionWithName:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, name) };
+    if !result.is_null() {
+        let name = unsafe { metadata::nsstring(name) }.to_string();
+        state::observe(|capturer| {
+            if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
+                metadata::register_function(capturer, result, library, name);
+            } else {
+                capturer.note_blocker("Metal function was created from an uncaptured library");
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_function_constants(
+    this: *mut AnyObject,
+    sel: Sel,
+    name: *mut AnyObject,
+    values: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newFunctionWithName:constantValues:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, name, values, error) };
+    if !result.is_null() {
+        let name = unsafe { metadata::nsstring(name) }.to_string();
+        state::observe(|capturer| {
+            if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
+                metadata::register_function(capturer, result, library, name);
+            } else {
+                capturer.note_blocker("Metal function was created from an uncaptured library");
+            }
+        });
+    }
+    result
+}
+
+fn register_pending_command_buffer(
+    capturer: &mut Capturer,
+    queue: *mut AnyObject,
+    result: *mut AnyObject,
+) {
+    capturer.pending.insert(
+        result as usize,
+        Pending {
+            queue: queue as usize,
+            commands: Vec::new(),
+            present_texture: None,
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_command_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "commandBuffer",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| register_pending_command_buffer(capturer, this, result));
+        install_command_buffer(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_command_buffer_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "commandBufferWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| register_pending_command_buffer(capturer, this, result));
+        install_command_buffer(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_command_buffer_unretained(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "commandBufferWithUnretainedReferences",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| register_pending_command_buffer(capturer, this, result));
+        install_command_buffer(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_render_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "renderCommandEncoderWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                let pass = metadata::render_pass_desc(capturer, descriptor);
+                if let Some(pending) = capturer.pending.get_mut(&(this as usize)) {
+                    pending.commands.push(md::Command::BeginRenderPass(pass));
+                }
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+            }
+        });
+        install_render_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compute_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "computeCommandEncoder",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                if let Some(pending) = capturer.pending.get_mut(&(this as usize)) {
+                    pending.commands.push(md::Command::BeginCompute);
+                }
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+            }
+        });
+        install_compute_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_blit_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "blitCommandEncoder",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                if let Some(pending) = capturer.pending.get_mut(&(this as usize)) {
+                    pending.commands.push(md::Command::BeginBlit);
+                }
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+            }
+        });
+        install_blit_encoder(result);
+    }
+    result
+}
+
+fn record_present(command_buffer: *mut AnyObject, drawable: *mut AnyObject) {
+    if drawable.is_null() {
+        return;
+    }
+    let drawable = unsafe { &*(drawable as *const ProtocolObject<dyn CAMetalDrawable>) };
+    let texture: Retained<ProtocolObject<dyn objc2_metal::MTLTexture>> = drawable.texture();
+    let texture_pointer = metadata::raw_pointer(&*texture);
+    state::observe(|capturer| {
+        if !capturer.pending.contains_key(&(command_buffer as usize)) {
+            return;
+        }
+        let texture_id = metadata::register_texture(capturer, texture_pointer);
+        if let Some(pending) = capturer.pending.get_mut(&(command_buffer as usize)) {
+            pending.present_texture = Some(texture_id);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_present_drawable(
+    this: *mut AnyObject,
+    sel: Sel,
+    drawable: *mut AnyObject,
+) {
+    let call = original!(
+        "presentDrawable:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, drawable) };
+    record_present(this, drawable);
+}
+
+unsafe extern "C-unwind" fn replacement_present_drawable_time(
+    this: *mut AnyObject,
+    sel: Sel,
+    drawable: *mut AnyObject,
+    time: f64,
+) {
+    let call = original!(
+        "presentDrawable:atTime:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, f64)
+    );
+    unsafe { call(this, sel, drawable, time) };
+    record_present(this, drawable);
+}
+
+unsafe extern "C-unwind" fn replacement_present_drawable_duration(
+    this: *mut AnyObject,
+    sel: Sel,
+    drawable: *mut AnyObject,
+    duration: f64,
+) {
+    let call = original!(
+        "presentDrawable:afterMinimumDuration:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, f64)
+    );
+    unsafe { call(this, sel, drawable, duration) };
+    record_present(this, drawable);
+}
+
+struct CommitPlan {
+    frame: u32,
+    queue: usize,
+    device: usize,
+    commands: Vec<md::Command>,
+    present_texture: lampas_core::ObjectId,
+    resources: Vec<(lampas_core::ObjectId, md::ResourceKind, usize)>,
+}
+
+unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
+    let mut plan: Option<CommitPlan> = None;
+    state::observe(|capturer| {
+        let Some(pending) = capturer.pending.get(&(this as usize)).cloned() else {
+            return;
+        };
+        let Some(present) = pending.present_texture else {
+            return;
+        };
+        let frame = capturer.frames_presented.saturating_add(1);
+        capturer.frames_presented = frame;
+        if frame < capturer.first_frame || frame > capturer.last_frame {
+            return;
+        }
+        let mut ids = BTreeSet::new();
+        for command in &pending.commands {
+            collect_resource_ids(command, &mut ids);
+        }
+        ids.insert(present);
+        let mut resources = Vec::new();
+        for id in ids {
+            if let (Some(kind), Some(pointer)) = (
+                capturer.resource_kinds.get(&id),
+                capturer.resource_ptrs.get(&id),
+            ) {
+                resources.push((id, *kind, *pointer));
+            }
+        }
+        plan = Some(CommitPlan {
+            frame,
+            queue: pending.queue,
+            device: capturer.device_ptr,
+            commands: pending.commands,
+            present_texture: present,
+            resources,
+        });
+    });
+    let mut start_snapshot: Option<snapshot::Snapshot> = None;
+    let mut start_failed = false;
+    if let Some(plan_ref) = plan.as_ref() {
+        match snapshot::snapshot(
+            plan_ref.device as *mut AnyObject,
+            plan_ref.queue as *mut AnyObject,
+            &plan_ref.resources,
+        ) {
+            Ok(snap) => start_snapshot = Some(snap),
+            Err(message) => {
+                state::fail_all(&format!("Metal capture start snapshot failed: {message}"));
+                start_failed = true;
+            }
+        }
+    }
+    let call = original!(
+        "commit",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    if let Some(plan_ref) = plan.as_ref()
+        && !start_failed
+    {
+        let command_buffer = unsafe { &*(this as *const ProtocolObject<dyn MTLCommandBuffer>) };
+        command_buffer.waitUntilCompleted();
+        if command_buffer.status() != MTLCommandBufferStatus::Completed {
+            let detail = command_buffer
+                .error()
+                .map(|error| error.localizedDescription().to_string())
+                .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+            state::observe(|capturer| {
+                capturer.note_blocker(format!("Metal captured command buffer failed: {detail}"));
+            });
+        }
+        match snapshot::snapshot(
+            plan_ref.device as *mut AnyObject,
+            plan_ref.queue as *mut AnyObject,
+            &plan_ref.resources,
+        ) {
+            Ok(end_snapshot) => {
+                let start_snapshot = start_snapshot.take();
+                state::observe(|capturer| {
+                    let frame = plan_ref.frame;
+                    for blocker in start_snapshot
+                        .iter()
+                        .flat_map(|snapshot| snapshot.blockers.iter())
+                        .chain(end_snapshot.blockers.iter())
+                    {
+                        capturer.note_blocker(blocker.clone());
+                    }
+                    capturer.record(md::Record::FrameBegin(frame));
+                    capturer.record(md::Record::Commands {
+                        frame,
+                        commands: plan_ref.commands.clone(),
+                    });
+                    capturer.record(md::Record::Present {
+                        frame,
+                        texture: plan_ref.present_texture,
+                    });
+                    if let Some(snapshot) = &start_snapshot {
+                        for (resource, data) in &snapshot.contents {
+                            if !data.is_empty() {
+                                capturer.record(md::Record::Content {
+                                    frame,
+                                    stage: ContentStage::Start,
+                                    resource: *resource,
+                                    data: data.clone(),
+                                });
+                            }
+                        }
+                    }
+                    for (resource, data) in &end_snapshot.contents {
+                        if !data.is_empty() {
+                            capturer.record(md::Record::Content {
+                                frame,
+                                stage: ContentStage::End,
+                                resource: *resource,
+                                data: data.clone(),
+                            });
+                        }
+                    }
+                    capturer.record(md::Record::FrameEnd(frame));
+                    if frame == capturer.last_frame {
+                        let _ = capturer.flush();
+                    }
+                    capturer.pending.remove(&(this as usize));
+                });
+            }
+            Err(message) => {
+                state::fail_all(&format!("Metal capture end snapshot failed: {message}"));
+            }
+        }
+    }
+    state::observe(|capturer| {
+        capturer.pending.remove(&(this as usize));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = original!(
+        "setRenderPipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    with_encoder(this, |capturer, owner| {
+        let resource = resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::RenderPipeline,
+            "render pipeline state",
+        );
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetRenderPipelineState(resource),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_compute_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = original!(
+        "setComputePipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    with_encoder(this, |capturer, owner| {
+        let resource = resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::ComputePipeline,
+            "compute pipeline state",
+        );
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetComputePipelineState(resource),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_vertex_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setVertexBuffer:offset:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, index) };
+    with_encoder(this, |capturer, owner| {
+        let resource = resource_option(capturer, buffer, ObjectKind::Buffer, "vertex buffer");
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetVertexBuffer {
+                index: index as u32,
+                resource,
+                offset: offset as u64,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_fragment_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setFragmentBuffer:offset:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, index) };
+    with_encoder(this, |capturer, owner| {
+        let resource = resource_option(capturer, buffer, ObjectKind::Buffer, "fragment buffer");
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetFragmentBuffer {
+                index: index as u32,
+                resource,
+                offset: offset as u64,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_compute_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setBuffer:offset:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, index) };
+    with_encoder(this, |capturer, owner| {
+        let resource = resource_option(capturer, buffer, ObjectKind::Buffer, "compute buffer");
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetComputeBuffer {
+                index: index as u32,
+                resource,
+                offset: offset as u64,
+            },
+        );
+    });
+}
+
+fn read_bytes(pointer: *const c_void, length: usize) -> Vec<u8> {
+    if pointer.is_null() || length == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(pointer as *const u8, length) }.to_vec()
+}
+
+unsafe extern "C-unwind" fn replacement_set_vertex_bytes(
+    this: *mut AnyObject,
+    sel: Sel,
+    bytes: *const c_void,
+    length: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setVertexBytes:length:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const c_void, usize, usize)
+    );
+    unsafe { call(this, sel, bytes, length, index) };
+    let data = read_bytes(bytes, length);
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetVertexBytes {
+                index: index as u32,
+                data,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_fragment_bytes(
+    this: *mut AnyObject,
+    sel: Sel,
+    bytes: *const c_void,
+    length: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setFragmentBytes:length:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const c_void, usize, usize)
+    );
+    unsafe { call(this, sel, bytes, length, index) };
+    let data = read_bytes(bytes, length);
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetFragmentBytes {
+                index: index as u32,
+                data,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_compute_bytes(
+    this: *mut AnyObject,
+    sel: Sel,
+    bytes: *const c_void,
+    length: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setBytes:length:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const c_void, usize, usize)
+    );
+    unsafe { call(this, sel, bytes, length, index) };
+    let data = read_bytes(bytes, length);
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetComputeBytes {
+                index: index as u32,
+                data,
+            },
+        );
+    });
+}
+
+macro_rules! resource_binding_replacement {
+    ($function:ident, $selector:literal, $label:literal, $kind:ident, $command:ident, $field:ident) => {
+        unsafe extern "C-unwind" fn $function(
+            this: *mut AnyObject,
+            sel: Sel,
+            resource: *mut AnyObject,
+            index: usize,
+        ) {
+            let call = original!(
+                $selector,
+                this,
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+            );
+            unsafe { call(this, sel, resource, index) };
+            with_encoder(this, |capturer, owner| {
+                let id = resource_option(capturer, resource, ObjectKind::$kind, $label);
+                push_encoder_command(
+                    capturer,
+                    owner,
+                    md::Command::$command {
+                        index: index as u32,
+                        $field: id,
+                    },
+                );
+            });
+        }
+    };
+}
+
+resource_binding_replacement!(
+    replacement_set_vertex_texture,
+    "setVertexTexture:atIndex:",
+    "vertex texture",
+    Texture,
+    SetVertexTexture,
+    texture
+);
+resource_binding_replacement!(
+    replacement_set_fragment_texture,
+    "setFragmentTexture:atIndex:",
+    "fragment texture",
+    Texture,
+    SetFragmentTexture,
+    texture
+);
+resource_binding_replacement!(
+    replacement_set_compute_texture,
+    "setTexture:atIndex:",
+    "compute texture",
+    Texture,
+    SetComputeTexture,
+    texture
+);
+resource_binding_replacement!(
+    replacement_set_vertex_sampler,
+    "setVertexSamplerState:atIndex:",
+    "vertex sampler",
+    Sampler,
+    SetVertexSampler,
+    sampler
+);
+resource_binding_replacement!(
+    replacement_set_fragment_sampler,
+    "setFragmentSamplerState:atIndex:",
+    "fragment sampler",
+    Sampler,
+    SetFragmentSampler,
+    sampler
+);
+resource_binding_replacement!(
+    replacement_set_compute_sampler,
+    "setSamplerState:atIndex:",
+    "compute sampler",
+    Sampler,
+    SetComputeSampler,
+    sampler
+);
+
+unsafe extern "C-unwind" fn replacement_set_viewport(
+    this: *mut AnyObject,
+    sel: Sel,
+    viewport: MTLViewport,
+) {
+    let call = original!(
+        "setViewport:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLViewport)
+    );
+    unsafe { call(this, sel, viewport) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetViewport(md::Viewport {
+                origin_x: viewport.originX,
+                origin_y: viewport.originY,
+                width: viewport.width,
+                height: viewport.height,
+                znear: viewport.znear,
+                zfar: viewport.zfar,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_scissor(
+    this: *mut AnyObject,
+    sel: Sel,
+    rect: MTLScissorRect,
+) {
+    let call = original!(
+        "setScissorRect:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLScissorRect)
+    );
+    unsafe { call(this, sel, rect) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetScissorRect(md::ScissorRect {
+                x: rect.x as u64,
+                y: rect.y as u64,
+                width: rect.width as u64,
+                height: rect.height as u64,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_depth_stencil(
+    this: *mut AnyObject,
+    sel: Sel,
+    state: *mut AnyObject,
+) {
+    let call = original!(
+        "setDepthStencilState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, state) };
+    with_encoder(this, |capturer, owner| {
+        let id = resource_option(
+            capturer,
+            state,
+            ObjectKind::DepthStencilState,
+            "depth stencil state",
+        );
+        push_encoder_command(capturer, owner, md::Command::SetDepthStencilState(id));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_blend_color(
+    this: *mut AnyObject,
+    sel: Sel,
+    red: f32,
+    green: f32,
+    blue: f32,
+    alpha: f32,
+) {
+    let call = original!(
+        "setBlendColorRed:green:blue:alpha:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32, f32, f32, f32)
+    );
+    unsafe { call(this, sel, red, green, blue, alpha) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetBlendColor([red, green, blue, alpha]),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_cull_mode(this: *mut AnyObject, sel: Sel, mode: usize) {
+    let call = original!(
+        "setCullMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(capturer, owner, md::Command::SetCullMode(mode as u32));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_front_facing(
+    this: *mut AnyObject,
+    sel: Sel,
+    winding: usize,
+) {
+    let call = original!(
+        "setFrontFacingWinding:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, winding) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetFrontFacingWinding(winding as u32),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_fill_mode(this: *mut AnyObject, sel: Sel, mode: usize) {
+    let call = original!(
+        "setTriangleFillMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetTriangleFillMode(mode as u32),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_simple(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+) {
+    let call = original!(
+        "drawPrimitives:vertexStart:vertexCount:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, primitive_type, vertex_start, vertex_count) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawPrimitives(md::DrawArguments {
+                primitive_type: primitive_type as u32,
+                vertex_start: vertex_start as u32,
+                vertex_count: vertex_count as u32,
+                instance_count: 1,
+                base_instance: 0,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_instanced(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+    instance_count: usize,
+) {
+    let call = original!(
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawPrimitives(md::DrawArguments {
+                primitive_type: primitive_type as u32,
+                vertex_start: vertex_start as u32,
+                vertex_count: vertex_count as u32,
+                instance_count: instance_count as u32,
+                base_instance: 0,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_instanced_base(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+    instance_count: usize,
+    base_instance: usize,
+) {
+    let call = original!(
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, usize, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawPrimitives(md::DrawArguments {
+                primitive_type: primitive_type as u32,
+                vertex_start: vertex_start as u32,
+                vertex_count: vertex_count as u32,
+                instance_count: instance_count as u32,
+                base_instance: base_instance as u32,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_indexed(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: *mut AnyObject,
+    index_buffer_offset: usize,
+) {
+    let call = original!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(capturer, index_buffer, ObjectKind::Buffer, "index buffer");
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawIndexedPrimitives(md::DrawIndexedArguments {
+                primitive_type: primitive_type as u32,
+                index_count: index_count as u32,
+                index_type: index_type as u32,
+                index_buffer: buffer,
+                index_buffer_offset: index_buffer_offset as u64,
+                instance_count: 1,
+                base_vertex: 0,
+                base_instance: 0,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_indexed_instanced(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: *mut AnyObject,
+    index_buffer_offset: usize,
+    instance_count: usize,
+) {
+    let call = original!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            instance_count,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(capturer, index_buffer, ObjectKind::Buffer, "index buffer");
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawIndexedPrimitives(md::DrawIndexedArguments {
+                primitive_type: primitive_type as u32,
+                index_count: index_count as u32,
+                index_type: index_type as u32,
+                index_buffer: buffer,
+                index_buffer_offset: index_buffer_offset as u64,
+                instance_count: instance_count as u32,
+                base_vertex: 0,
+                base_instance: 0,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_indexed_full(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: *mut AnyObject,
+    index_buffer_offset: usize,
+    instance_count: usize,
+    base_vertex: isize,
+    base_instance: usize,
+) {
+    let call = original!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            isize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            instance_count,
+            base_vertex,
+            base_instance,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(capturer, index_buffer, ObjectKind::Buffer, "index buffer");
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawIndexedPrimitives(md::DrawIndexedArguments {
+                primitive_type: primitive_type as u32,
+                index_count: index_count as u32,
+                index_type: index_type as u32,
+                index_buffer: buffer,
+                index_buffer_offset: index_buffer_offset as u64,
+                instance_count: instance_count as u32,
+                base_vertex: base_vertex as i32,
+                base_instance: base_instance as u32,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_dispatch_threadgroups(
+    this: *mut AnyObject,
+    sel: Sel,
+    groups: objc2_metal::MTLSize,
+    threads: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "dispatchThreadgroups:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, groups, threads) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DispatchThreadgroups {
+                groups: [
+                    groups.width as u32,
+                    groups.height as u32,
+                    groups.depth as u32,
+                ],
+                threads_per_threadgroup: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_dispatch_threads(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads: objc2_metal::MTLSize,
+    threads_per_threadgroup: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "dispatchThreads:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, threads, threads_per_threadgroup) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DispatchThreads {
+                threads: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+                threads_per_threadgroup: [
+                    threads_per_threadgroup.width as u32,
+                    threads_per_threadgroup.height as u32,
+                    threads_per_threadgroup.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_offset: usize,
+    destination: *mut AnyObject,
+    destination_offset: usize,
+    size: usize,
+) {
+    let call = original!(
+        "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_offset,
+            destination,
+            destination_offset,
+            size,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let source_id = resource_option(capturer, source, ObjectKind::Buffer, "copy source buffer");
+        let destination_id = resource_option(
+            capturer,
+            destination,
+            ObjectKind::Buffer,
+            "copy destination buffer",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyBufferToBuffer {
+                    source,
+                    source_offset: source_offset as u64,
+                    destination,
+                    destination_offset: destination_offset as u64,
+                    size: size as u64,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_fill_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    range: objc2_foundation::NSRange,
+    value: u8,
+) {
+    let call = original!(
+        "fillBuffer:range:value:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            objc2_foundation::NSRange,
+            u8,
+        )
+    );
+    unsafe { call(this, sel, buffer, range, value) };
+    with_encoder(this, |capturer, owner| {
+        if let Some(buffer_id) =
+            resource_option(capturer, buffer, ObjectKind::Buffer, "fill buffer")
+        {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::FillBuffer {
+                    buffer: buffer_id,
+                    location: range.location as u64,
+                    length: range.length as u64,
+                    value,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_end_encoding(this: *mut AnyObject, sel: Sel) {
+    let call = original!(
+        "endEncoding",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        if let Some(owner) = capturer.encoder_owner.remove(&(this as usize)) {
+            push_encoder_command(capturer, owner, md::Command::EndEncoding);
+        }
+    });
+}

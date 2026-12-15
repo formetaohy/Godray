@@ -2,6 +2,7 @@ pub mod codec;
 pub mod direct3d;
 pub mod direct3d11;
 pub mod error;
+pub mod metal;
 pub mod record;
 pub mod stage;
 pub mod vulkan;

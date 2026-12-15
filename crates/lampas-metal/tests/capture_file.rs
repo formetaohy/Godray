@@ -1,0 +1,311 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::ObjectId;
+use lampas_format::Verification;
+use lampas_metal::file::{self, Capture};
+use lampas_metal::layout;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-metal-file-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn texture_desc() -> md::TextureDesc {
+    md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 2,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    }
+}
+
+fn records() -> Vec<md::Record> {
+    let texture = texture_desc();
+    let size = layout::content_size(&md::ResourceDesc {
+        name: "image".to_owned(),
+        kind: md::ResourceKind::Texture(texture),
+    })
+    .unwrap();
+    let size = usize::try_from(size).unwrap();
+    vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 8,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: b"vertex float4 v(uint id [[vertex_id]]) { return float4(1); }".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "v".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(5),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(4),
+                fragment_function: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+            },
+        },
+        md::Record::Sampler {
+            id: id(6),
+            desc: md::SamplerDesc {
+                min_filter: 1,
+                mag_filter: 1,
+                mip_filter: 1,
+                max_anisotropy: 1,
+                s_address_mode: 0,
+                t_address_mode: 0,
+                r_address_mode: 0,
+                border_color: 0,
+                reduction_mode: 0,
+                normalized_coordinates: true,
+                lod_min_clamp: 0.0,
+                lod_max_clamp: 16.0,
+                lod_average: false,
+                lod_bias: 0.0,
+                compare_function: 0,
+                support_argument_buffers: false,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(2),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0, 0.25, 0.5, 1.0],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 0,
+                    render_target_height: 0,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(5))),
+                md::Command::SetVertexBytes {
+                    index: 0,
+                    data: vec![1, 2, 3, 4],
+                },
+                md::Command::SetViewport(md::Viewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: 2.0,
+                    height: 2.0,
+                    znear: 0.0,
+                    zfar: 1.0,
+                }),
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(2),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: vec![0; 8],
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![1; 8],
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: (0..size).map(|value| value as u8).collect(),
+        },
+    ]
+}
+
+#[test]
+fn metal_capture_file_round_trips_and_validates() {
+    let dir = TempDir::new("roundtrip");
+    let path = dir.path().join("metal.lcap");
+    file::write(&path, &records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.device.as_ref().unwrap().name, "Apple GPU");
+    assert_eq!(capture.resources.len(), 2);
+    assert_eq!(capture.functions.len(), 1);
+    assert_eq!(capture.frames.len(), 1);
+    assert_eq!(capture.select_frame(None).unwrap(), 1);
+    assert!(capture.select_frame(Some(2)).is_err());
+    assert_eq!(capture.presented_image(1), Some(id(2)));
+    assert_eq!(
+        capture.content(1, id(1), ContentStage::End).unwrap(),
+        &[1u8; 8]
+    );
+    assert_eq!(capture.frames[&1].commands.len(), 6);
+    let summary = file::summary(&capture);
+    assert!(summary.contains("graphics Metal"));
+    assert!(summary.contains("resources 2"));
+    assert!(summary.contains("frame 1 present image 2"));
+    let validation = file::validate_text(&capture);
+    assert!(validation.contains("api Metal"));
+    assert!(validation.contains("valid "));
+}
+
+#[test]
+fn metal_capture_layout_reports_subresources() {
+    let slices = layout::texture_layout(&texture_desc()).unwrap();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(slices[0].row_bytes, 8);
+    assert_eq!(slices[0].rows, 2);
+    assert_eq!(slices[0].len, 16);
+    assert_eq!(slices[1].offset, 16);
+    assert_eq!(slices[1].row_bytes, 4);
+    assert_eq!(slices[1].rows, 1);
+    assert_eq!(slices[1].len, 4);
+    let total = layout::content_size(&md::ResourceDesc {
+        name: "image".to_owned(),
+        kind: md::ResourceKind::Texture(texture_desc()),
+    })
+    .unwrap();
+    assert_eq!(total, 20);
+    assert_eq!(
+        layout::pixel_format_name(texture_desc().pixel_format),
+        "R8G8B8A8_UNORM"
+    );
+}
+
+#[test]
+fn metal_capture_rejects_corrupt_records() {
+    let dir = TempDir::new("corrupt");
+    let path = dir.path().join("bad-content.lcap");
+    let mut bad = records();
+    if let Some(md::Record::Content { data, .. }) = bad
+        .iter_mut()
+        .rev()
+        .find(|record| matches!(record, md::Record::Content { resource, .. } if *resource == id(2)))
+    {
+        data.pop();
+    }
+    file::write(&path, &bad).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("expected 20"));
+
+    let path = dir.path().join("missing-resource.lcap");
+    let mut missing = records();
+    missing.insert(
+        1,
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "duplicate".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 8,
+                    options: 0,
+                }),
+            },
+        },
+    );
+    file::write(&path, &missing).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("duplicates resource 1"));
+}

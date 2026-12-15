@@ -47,7 +47,7 @@ try {
         throw "cannot extract $archive"
     }
 
-    $files = @('lampas.exe', 'lampas_capture.dll', 'lampas_direct3d.dll')
+    $files = @('lampas.exe', 'lampas_capture.dll', 'lampas_direct3d.dll', 'lampas_metal.dll')
     $installDir = Join-Path $env:LOCALAPPDATA 'Lampas'
     New-Item -ItemType Directory -Force $installDir | Out-Null
     foreach ($file in $files) {

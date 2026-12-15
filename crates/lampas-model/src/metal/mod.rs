@@ -1,0 +1,294 @@
+use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
+use lampas_format::ChunkId;
+use lampas_format::ids;
+
+use crate::error::{Error, Result};
+use crate::stage::ContentStage;
+
+pub mod command;
+pub mod pipeline;
+pub mod resource;
+
+pub use command::{
+    Command, DrawArguments, DrawIndexedArguments, RenderPassAttachment, RenderPassDesc,
+    ScissorRect, Viewport,
+};
+pub use pipeline::{
+    ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, RenderPipelineDesc, SamplerDesc,
+    StencilDesc,
+};
+pub use resource::{BufferDesc, Function, Library, ResourceDesc, ResourceKind, TextureDesc};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureInfo {
+    pub tool_version: String,
+    pub executable: String,
+    pub started_unix_seconds: u64,
+    pub process_id: u32,
+}
+
+impl CaptureInfo {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.tool_version)?;
+        writer.string(&self.executable)?;
+        writer.u64(self.started_unix_seconds);
+        writer.u32(self.process_id);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            tool_version: reader.string()?,
+            executable: reader.string()?,
+            started_unix_seconds: reader.u64()?,
+            process_id: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub registry_id: u64,
+}
+
+impl DeviceInfo {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.name)?;
+        writer.u64(self.registry_id);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            name: reader.string()?,
+            registry_id: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Record {
+    CaptureInfo(CaptureInfo),
+    Device(DeviceInfo),
+    Resource {
+        id: ObjectId,
+        created: u32,
+        resource: ResourceDesc,
+    },
+    Library {
+        id: ObjectId,
+        library: Library,
+    },
+    Function {
+        id: ObjectId,
+        function: Function,
+    },
+    RenderPipeline {
+        id: ObjectId,
+        pipeline: RenderPipelineDesc,
+    },
+    ComputePipeline {
+        id: ObjectId,
+        desc: ComputePipelineDesc,
+    },
+    DepthStencilState {
+        id: ObjectId,
+        desc: DepthStencilDesc,
+    },
+    Sampler {
+        id: ObjectId,
+        desc: SamplerDesc,
+    },
+    FrameBegin(u32),
+    Commands {
+        frame: u32,
+        commands: Vec<Command>,
+    },
+    Present {
+        frame: u32,
+        texture: ObjectId,
+    },
+    FrameEnd(u32),
+    Content {
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        data: Vec<u8>,
+    },
+    Blocker(String),
+    Warning(String),
+}
+
+impl Record {
+    pub fn chunk_id(&self) -> ChunkId {
+        match self {
+            Self::CaptureInfo(_) => ids::METAL_CAPTURE_INFO,
+            Self::Device(_) => ids::METAL_DEVICE,
+            Self::Resource { .. } => ids::METAL_RESOURCE,
+            Self::Library { .. } => ids::METAL_LIBRARY,
+            Self::Function { .. } => ids::METAL_FUNCTION,
+            Self::RenderPipeline { .. } => ids::METAL_RENDER_PIPELINE,
+            Self::ComputePipeline { .. } => ids::METAL_COMPUTE_PIPELINE,
+            Self::DepthStencilState { .. } => ids::METAL_DEPTH_STENCIL,
+            Self::Sampler { .. } => ids::METAL_SAMPLER,
+            Self::FrameBegin(_) => ids::METAL_FRAME_BEGIN,
+            Self::FrameEnd(_) => ids::METAL_FRAME_END,
+            Self::Commands { .. } => ids::METAL_COMMANDS,
+            Self::Present { .. } => ids::METAL_PRESENT,
+            Self::Content { .. } => ids::METAL_CONTENT,
+            Self::Blocker(_) => ids::METAL_BLOCKER,
+            Self::Warning(_) => ids::METAL_WARNING,
+        }
+    }
+
+    pub fn category(&self) -> lampas_format::Category {
+        match self {
+            Self::Commands { .. } => lampas_format::Category::Command,
+            Self::Content { .. } => lampas_format::Category::Texture,
+            _ => lampas_format::Category::Metadata,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut writer = Writer::new();
+        match self {
+            Self::CaptureInfo(info) => info.encode(&mut writer)?,
+            Self::Device(info) => info.encode(&mut writer)?,
+            Self::Resource {
+                id,
+                created,
+                resource,
+            } => {
+                writer.u32(id.raw());
+                writer.u32(*created);
+                resource.encode(&mut writer)?;
+            }
+            Self::Library { id, library } => {
+                writer.u32(id.raw());
+                library.encode(&mut writer)?;
+            }
+            Self::Function { id, function } => {
+                writer.u32(id.raw());
+                function.encode(&mut writer)?;
+            }
+            Self::RenderPipeline { id, pipeline } => {
+                writer.u32(id.raw());
+                pipeline.encode(&mut writer)?;
+            }
+            Self::ComputePipeline { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::DepthStencilState { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::Sampler { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::FrameBegin(frame) | Self::FrameEnd(frame) => writer.u32(*frame),
+            Self::Commands { frame, commands } => {
+                writer.u32(*frame);
+                command::encode_commands(&mut writer, commands)?;
+            }
+            Self::Present { frame, texture } => {
+                writer.u32(*frame);
+                writer.u32(texture.raw());
+            }
+            Self::Content {
+                frame,
+                stage,
+                resource,
+                data,
+            } => {
+                writer.u32(*frame);
+                stage.encode(&mut writer);
+                writer.u32(resource.raw());
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
+        }
+        Ok(writer.finish())
+    }
+
+    pub fn decode(id: ChunkId, data: &[u8]) -> Result<Self> {
+        let mut reader = Reader::new(data);
+        let record = if id == ids::METAL_CAPTURE_INFO {
+            Self::CaptureInfo(CaptureInfo::decode(&mut reader)?)
+        } else if id == ids::METAL_DEVICE {
+            Self::Device(DeviceInfo::decode(&mut reader)?)
+        } else if id == ids::METAL_RESOURCE {
+            Self::Resource {
+                id: ObjectId::from_raw(reader.u32()?),
+                created: reader.u32()?,
+                resource: ResourceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_LIBRARY {
+            Self::Library {
+                id: ObjectId::from_raw(reader.u32()?),
+                library: Library::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_FUNCTION {
+            Self::Function {
+                id: ObjectId::from_raw(reader.u32()?),
+                function: Function::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_RENDER_PIPELINE {
+            Self::RenderPipeline {
+                id: ObjectId::from_raw(reader.u32()?),
+                pipeline: RenderPipelineDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_COMPUTE_PIPELINE {
+            Self::ComputePipeline {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: ComputePipelineDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_DEPTH_STENCIL {
+            Self::DepthStencilState {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: DepthStencilDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_SAMPLER {
+            Self::Sampler {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: SamplerDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_FRAME_BEGIN {
+            Self::FrameBegin(reader.u32()?)
+        } else if id == ids::METAL_FRAME_END {
+            Self::FrameEnd(reader.u32()?)
+        } else if id == ids::METAL_COMMANDS {
+            let frame = reader.u32()?;
+            let commands = command::decode_commands(&mut reader)?;
+            Self::Commands { frame, commands }
+        } else if id == ids::METAL_PRESENT {
+            Self::Present {
+                frame: reader.u32()?,
+                texture: ObjectId::from_raw(reader.u32()?),
+            }
+        } else if id == ids::METAL_CONTENT {
+            let frame = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let data = reader.bytes()?;
+            Self::Content {
+                frame,
+                stage,
+                resource,
+                data,
+            }
+        } else if id == ids::METAL_BLOCKER {
+            Self::Blocker(reader.string()?)
+        } else if id == ids::METAL_WARNING {
+            Self::Warning(reader.string()?)
+        } else {
+            return Err(Error::UnknownChunk(id));
+        };
+        reader.finish()?;
+        Ok(record)
+    }
+}

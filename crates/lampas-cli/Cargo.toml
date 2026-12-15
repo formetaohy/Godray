@@ -17,6 +17,7 @@ lampas-replay = { workspace = true }
 lampas-shader = { workspace = true }
 lampas-capture = { workspace = true }
 lampas-direct3d = { workspace = true }
+lampas-metal = { workspace = true }
 lampas-minimize = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }

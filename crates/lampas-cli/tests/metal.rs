@@ -1,0 +1,371 @@
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_cli::session::{END_SENTINEL, run_session};
+use lampas_core::ObjectId;
+use lampas_metal::file as metal_file;
+use lampas_metal::layout;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-cli-metal-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn quoted(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+struct Reply {
+    text: String,
+    code: i32,
+}
+
+fn run_lines(lines: &[String]) -> Vec<Reply> {
+    let mut input = lines.join("\n");
+    input.push('\n');
+    let mut output = Vec::new();
+    run_session(Cursor::new(input.into_bytes()), &mut output, false).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let prefix = format!("{END_SENTINEL} ");
+    let mut replies = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let code = rest.trim().parse().unwrap();
+            replies.push(Reply {
+                text: std::mem::take(&mut current),
+                code,
+            });
+        } else {
+            current.push_str(line);
+        }
+    }
+    replies
+}
+
+fn run_command(line: String) -> Reply {
+    let mut replies = run_lines(&[line]);
+    assert_eq!(replies.len(), 1);
+    replies.remove(0)
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn write_capture(path: &Path) {
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let texture_data: Vec<u8> = (0..16).map(|value| value * 8).collect();
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 8,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: b"source".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "main".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(5),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(4),
+                fragment_function: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(2),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 0,
+                    render_target_height: 0,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(5))),
+                md::Command::SetFragmentBuffer {
+                    index: 0,
+                    resource: Some(id(1)),
+                    offset: 0,
+                },
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(2),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: texture_data,
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_capture_reports_summary_resources_events_and_validation() {
+    let dir = TempDir::new("summary");
+    let capture = dir.path().join("metal.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(summary.text.contains("graphics Metal"));
+    assert!(summary.text.contains("device Apple GPU"));
+    assert!(summary.text.contains("resources 2"));
+    assert!(summary.text.contains("frame 1 commands 5"));
+    assert!(summary.text.contains("frame 1 present image 2"));
+
+    let resources = run_command(format!("resources {quoted_capture}"));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    assert!(resources.text.contains("resource 1 kind buffer size 8"));
+    assert!(
+        resources
+            .text
+            .contains("resource 2 kind texture2d extent 2x2")
+    );
+    assert!(resources.text.contains("R8G8B8A8_UNORM"));
+
+    let filtered = run_command(format!("resources {quoted_capture} --used-by 3"));
+    assert_eq!(filtered.code, 0, "{}", filtered.text);
+    assert!(filtered.text.contains("resource 1 kind buffer"));
+    assert!(!filtered.text.contains("resource 2 kind texture2d"));
+
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    assert!(events.text.contains("event 1 begin-render-pass colors 1"));
+    assert!(events.text.contains("event 2 render-pipeline 5"));
+    assert!(events.text.contains("event 4 draw primitives 3"));
+    assert!(events.text.contains("events 5"));
+
+    let draws = run_command(format!("events {quoted_capture} --draws"));
+    assert!(draws.text.contains("event 4 draw primitives 3"));
+    assert!(!draws.text.contains("event 1"));
+
+    let calls = run_command(format!("calls {quoted_capture}"));
+    assert_eq!(calls.code, 0, "{}", calls.text);
+    assert!(calls.text.contains("seq queue depth call"));
+    assert!(calls.text.contains("4 q0 0 draw primitives 3"));
+
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(validate.text.contains("api Metal"));
+    assert!(validate.text.contains("frames 1"));
+
+    let missing = run_command(format!("summary {quoted_capture} --frame 9"));
+    assert_eq!(missing.code, 1);
+    assert!(missing.text.contains("metal capture frame 9 is missing"));
+}
+
+#[test]
+fn metal_content_exports_buffers_textures_and_presented_images() {
+    let dir = TempDir::new("content");
+    let capture = dir.path().join("metal.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let buffer_out = dir.path().join("buffer.raw");
+    let content = run_command(format!(
+        "content {quoted_capture} --id 1 --stage end --out {}",
+        quoted(&buffer_out)
+    ));
+    assert_eq!(content.code, 0, "{}", content.text);
+    assert_eq!(
+        std::fs::read(&buffer_out).unwrap(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8]
+    );
+
+    let raw_out = dir.path().join("image.raw");
+    let content = run_command(format!(
+        "content {quoted_capture} --id 2 --out {}",
+        quoted(&raw_out)
+    ));
+    assert_eq!(content.code, 0, "{}", content.text);
+    assert_eq!(std::fs::read(&raw_out).unwrap().len(), 16);
+
+    let png_out = dir.path().join("image.png");
+    let content = run_command(format!(
+        "content {quoted_capture} --id 2 --out {}",
+        quoted(&png_out)
+    ));
+    assert_eq!(content.code, 0, "{}", content.text);
+    assert!(png_out.is_file());
+
+    let screenshot = dir.path().join("shot.png");
+    let shot = run_command(format!(
+        "screenshot {quoted_capture} --out {}",
+        quoted(&screenshot)
+    ));
+    assert_eq!(shot.code, 0, "{}", shot.text);
+    assert!(shot.text.contains("png"));
+    assert!(screenshot.is_file());
+
+    let directory = dir.path().join("all");
+    let all = run_command(format!(
+        "content {quoted_capture} --id 2 --dir {}",
+        quoted(&directory)
+    ));
+    assert_eq!(all.code, 0, "{}", all.text);
+    assert!(all.text.contains("files=1"));
+
+    let missing = run_command(format!(
+        "content {quoted_capture} --id 1 --out {}",
+        quoted(&png_out)
+    ));
+    assert_eq!(missing.code, 1);
+    assert!(
+        missing.text.contains("destination exists")
+            || missing.text.contains("already exists")
+            || missing.text.contains("exists")
+    );
+
+    let bad_mip = run_command(format!(
+        "content {quoted_capture} --id 2 --mip 1 --out {}",
+        quoted(&dir.path().join("bad.raw"))
+    ));
+    assert_eq!(bad_mip.code, 1);
+    assert!(bad_mip.text.contains("has no mip 1 layer 0"));
+}
+
+#[test]
+fn metal_replay_and_unsupported_commands_report_clearly() {
+    let dir = TempDir::new("replay");
+    let capture = dir.path().join("metal.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let replay = run_command(format!("replay {quoted_capture}"));
+    assert_eq!(replay.code, 1);
+    if cfg!(target_os = "macos") {
+        assert!(
+            !replay.text.contains("only available on macOS"),
+            "{}",
+            replay.text
+        );
+    } else {
+        assert!(replay.text.contains("only available on macOS"));
+    }
+    let draw = run_command(format!("draw {quoted_capture} 4"));
+    assert_eq!(draw.code, 1);
+    assert!(draw.text.contains("Metal captures do not support draw yet"));
+    let event = run_command(format!("replay {quoted_capture} --event 4"));
+    assert_eq!(event.code, 1);
+    assert!(event.text.contains("does not support --event"));
+}

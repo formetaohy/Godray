@@ -15,6 +15,7 @@ mod direct3d11;
 mod direct3d_content;
 mod direct3d_report;
 pub mod format;
+mod metal;
 pub mod report;
 pub mod session;
 pub mod shader;
@@ -34,10 +35,16 @@ pub enum Error {
     Replay(#[from] lampas_replay::Error),
     #[error("{0}")]
     Direct3D(#[from] lampas_direct3d::file::Error),
+    #[error("{0}")]
+    Metal(#[from] lampas_metal::file::Error),
     #[error("Direct3D 12 captures do not support {command} yet")]
     Direct3DUnsupported { command: &'static str },
     #[error("Direct3D 11 captures do not support {command} yet")]
     Direct3D11Unsupported { command: &'static str },
+    #[error("Metal captures do not support {command} yet")]
+    MetalUnsupported { command: &'static str },
+    #[error("replay raised {count} Metal validation error(s):\n{messages}")]
+    MetalValidation { count: usize, messages: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -672,6 +679,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         return Ok(output);
     }
     if let Some(output) = direct3d11::dispatch(&command)? {
+        return Ok(output);
+    }
+    if let Some(output) = metal::dispatch(&command)? {
         return Ok(output);
     }
     let output = match command {

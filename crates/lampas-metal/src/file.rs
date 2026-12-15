@@ -1,0 +1,724 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use lampas_core::{GraphicsApi, ObjectId};
+use lampas_format::{
+    CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
+};
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+use thiserror::Error;
+
+use crate::layout;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("capture: {0}")]
+    Capture(#[from] lampas_format::Error),
+    #[error("model: {0}")]
+    Model(#[from] lampas_model::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("capture names graphics API {actual}, expected Metal")]
+    UnexpectedApi { actual: GraphicsApi },
+    #[error("metal capture duplicates {kind} {id}")]
+    DuplicateObject { kind: &'static str, id: u32 },
+    #[error("metal capture {kind} {id} is missing")]
+    MissingObject { kind: &'static str, id: u32 },
+    #[error("metal capture frame {frame} is missing")]
+    MissingFrame { frame: u32 },
+    #[error("metal capture duplicates frame {frame}")]
+    DuplicateFrame { frame: u32 },
+    #[error("metal capture frame {frame} duplicates its {part}")]
+    DuplicateFramePart { frame: u32, part: &'static str },
+    #[error("metal capture frame {frame} is missing its {part}")]
+    IncompleteFrame { frame: u32, part: &'static str },
+    #[error("metal capture carries blocker: {0}")]
+    Blocker(String),
+    #[error("metal: {0}")]
+    Metal(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Resource {
+    pub id: ObjectId,
+    pub created: u32,
+    pub resource: md::ResourceDesc,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub commands: Vec<md::Command>,
+    pub present: Option<ObjectId>,
+    pub begun: bool,
+    pub ended: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub info: Option<md::CaptureInfo>,
+    pub device: Option<md::DeviceInfo>,
+    pub resources: BTreeMap<ObjectId, Resource>,
+    pub libraries: BTreeMap<ObjectId, md::Library>,
+    pub functions: BTreeMap<ObjectId, md::Function>,
+    pub render_pipelines: BTreeMap<ObjectId, md::RenderPipelineDesc>,
+    pub compute_pipelines: BTreeMap<ObjectId, md::ComputePipelineDesc>,
+    pub depth_stencil_states: BTreeMap<ObjectId, md::DepthStencilDesc>,
+    pub samplers: BTreeMap<ObjectId, md::SamplerDesc>,
+    pub frames: BTreeMap<u32, Frame>,
+    pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub stats: CaptureStats,
+    pub file_bytes: u64,
+    pub stored_bytes: u64,
+    pub chunks: u64,
+    pub path: PathBuf,
+}
+
+impl Capture {
+    pub fn load(path: &Path, verification: Verification) -> Result<Self, Error> {
+        let mut reader = CaptureReader::open(path, verification)?;
+        let api = reader.api();
+        if api != GraphicsApi::Metal {
+            return Err(Error::UnexpectedApi { actual: api });
+        }
+        let mut capture = Self {
+            info: None,
+            device: None,
+            resources: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            render_pipelines: BTreeMap::new(),
+            compute_pipelines: BTreeMap::new(),
+            depth_stencil_states: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            contents: BTreeMap::new(),
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            stats: CaptureStats {
+                api,
+                chunks: 0,
+                stream: lampas_format::StreamStats::default(),
+            },
+            file_bytes: 0,
+            stored_bytes: 0,
+            chunks: 0,
+            path: path.to_owned(),
+        };
+        while let Some(chunk) = reader.next_metadata_chunk()? {
+            capture.chunks += 1;
+            let record = md::Record::decode(chunk.id, &chunk.data)?;
+            match record {
+                md::Record::CaptureInfo(info) => capture.info = Some(info),
+                md::Record::Device(info) => capture.device = Some(info),
+                md::Record::Resource {
+                    id,
+                    created,
+                    resource,
+                } => {
+                    if capture
+                        .resources
+                        .insert(
+                            id,
+                            Resource {
+                                id,
+                                created,
+                                resource,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "resource",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Library { id, library } => {
+                    if capture.libraries.insert(id, library).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "library",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Function { id, function } => {
+                    if capture.functions.insert(id, function).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "function",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::RenderPipeline { id, pipeline } => {
+                    if capture.render_pipelines.insert(id, pipeline).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "render pipeline",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::ComputePipeline { id, desc } => {
+                    if capture.compute_pipelines.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "compute pipeline",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::DepthStencilState { id, desc } => {
+                    if capture.depth_stencil_states.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "depth stencil state",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Sampler { id, desc } => {
+                    if capture.samplers.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "sampler",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::FrameBegin(frame) => {
+                    if frame == 0 {
+                        return Err(Error::DuplicateFrame { frame });
+                    }
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.begun {
+                        return Err(Error::DuplicateFrame { frame });
+                    }
+                    entry.begun = true;
+                }
+                md::Record::FrameEnd(frame) => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.ended {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "end marker",
+                        });
+                    }
+                    entry.ended = true;
+                }
+                md::Record::Commands { frame, commands } => {
+                    capture
+                        .frames
+                        .entry(frame)
+                        .or_default()
+                        .commands
+                        .extend(commands);
+                }
+                md::Record::Present { frame, texture } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.present.is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "present",
+                        });
+                    }
+                    entry.present = Some(texture);
+                }
+                md::Record::Content {
+                    frame,
+                    stage,
+                    resource,
+                    data,
+                } => {
+                    if capture
+                        .contents
+                        .insert((frame, resource, stage), data)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "content",
+                        });
+                    }
+                }
+                md::Record::Blocker(reason) => capture.blockers.push(reason),
+                md::Record::Warning(reason) => capture.warnings.push(reason),
+            }
+        }
+        let stats = reader.stats();
+        capture.stats = stats;
+        capture.file_bytes = reader.file_len();
+        capture.stored_bytes = stats.stream.stored_bytes;
+        capture.chunks = stats.chunks;
+        capture.validate()?;
+        Ok(capture)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        for function in self.functions.values() {
+            if !self.libraries.contains_key(&function.library) {
+                return Err(Error::MissingObject {
+                    kind: "library",
+                    id: function.library.raw(),
+                });
+            }
+        }
+        for pipeline in self.render_pipelines.values() {
+            self.require_function(pipeline.vertex_function, "vertex function")?;
+            if let Some(fragment) = pipeline.fragment_function {
+                self.require_function(fragment, "fragment function")?;
+            }
+        }
+        for pipeline in self.compute_pipelines.values() {
+            self.require_function(pipeline.function, "compute function")?;
+        }
+        for ((frame, resource, _), data) in &self.contents {
+            let entry = self.require_resource(*resource)?;
+            let expected = layout::content_size(&entry.resource).map_err(Error::Metal)?;
+            if data.len() as u64 != expected {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} content for resource {} has {} bytes, expected {expected}",
+                    resource.raw(),
+                    data.len()
+                )));
+            }
+            if !self.frames.contains_key(frame) {
+                return Err(Error::MissingFrame { frame: *frame });
+            }
+        }
+        for (&frame, entry) in &self.frames {
+            if !entry.begun {
+                return Err(Error::IncompleteFrame {
+                    frame,
+                    part: "begin marker",
+                });
+            }
+            if !entry.ended {
+                return Err(Error::IncompleteFrame {
+                    frame,
+                    part: "end marker",
+                });
+            }
+            if let Some(texture) = entry.present {
+                let resource = self.require_resource(texture)?;
+                if !matches!(resource.resource.kind, md::ResourceKind::Texture(_)) {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} presents resource {} which is not a texture",
+                        texture.raw()
+                    )));
+                }
+                if resource.created > frame {
+                    return Err(Error::MissingObject {
+                        kind: "texture",
+                        id: texture.raw(),
+                    });
+                }
+            }
+            for command in &entry.commands {
+                self.validate_command(frame, command)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_command(&self, frame: u32, command: &md::Command) -> Result<(), Error> {
+        match command {
+            md::Command::BeginRenderPass(desc) => {
+                for attachment in desc.color_attachments.iter().flatten() {
+                    self.require_texture(attachment.texture)?;
+                    if let Some(resolve) = attachment.resolve_texture {
+                        self.require_texture(resolve)?;
+                    }
+                }
+                if let Some(attachment) = &desc.depth_attachment {
+                    self.require_texture(attachment.texture)?;
+                    if let Some(resolve) = attachment.resolve_texture {
+                        self.require_texture(resolve)?;
+                    }
+                }
+                if let Some(attachment) = &desc.stencil_attachment {
+                    self.require_texture(attachment.texture)?;
+                    if let Some(resolve) = attachment.resolve_texture {
+                        self.require_texture(resolve)?;
+                    }
+                }
+            }
+            md::Command::SetRenderPipelineState(Some(pipeline)) => {
+                if !self.render_pipelines.contains_key(pipeline) {
+                    return Err(Error::MissingObject {
+                        kind: "render pipeline",
+                        id: pipeline.raw(),
+                    });
+                }
+            }
+            md::Command::SetComputePipelineState(Some(pipeline)) => {
+                if !self.compute_pipelines.contains_key(pipeline) {
+                    return Err(Error::MissingObject {
+                        kind: "compute pipeline",
+                        id: pipeline.raw(),
+                    });
+                }
+            }
+            md::Command::SetVertexBuffer {
+                resource: Some(resource),
+                offset,
+                ..
+            }
+            | md::Command::SetFragmentBuffer {
+                resource: Some(resource),
+                offset,
+                ..
+            }
+            | md::Command::SetComputeBuffer {
+                resource: Some(resource),
+                offset,
+                ..
+            } => {
+                let entry = self.require_buffer(*resource)?;
+                let length = match entry.resource.kind {
+                    md::ResourceKind::Buffer(desc) => desc.length,
+                    md::ResourceKind::Texture(_) => 0,
+                };
+                if *offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds buffer {} at offset {offset} beyond its {length}-byte length",
+                        resource.raw()
+                    )));
+                }
+            }
+            md::Command::SetVertexTexture {
+                texture: Some(texture),
+                ..
+            }
+            | md::Command::SetFragmentTexture {
+                texture: Some(texture),
+                ..
+            }
+            | md::Command::SetComputeTexture {
+                texture: Some(texture),
+                ..
+            } => {
+                self.require_texture(*texture)?;
+            }
+            md::Command::SetVertexSampler {
+                sampler: Some(sampler),
+                ..
+            }
+            | md::Command::SetFragmentSampler {
+                sampler: Some(sampler),
+                ..
+            }
+            | md::Command::SetComputeSampler {
+                sampler: Some(sampler),
+                ..
+            } => {
+                if !self.samplers.contains_key(sampler) {
+                    return Err(Error::MissingObject {
+                        kind: "sampler",
+                        id: sampler.raw(),
+                    });
+                }
+            }
+            md::Command::SetDepthStencilState(Some(state)) => {
+                if !self.depth_stencil_states.contains_key(state) {
+                    return Err(Error::MissingObject {
+                        kind: "depth stencil state",
+                        id: state.raw(),
+                    });
+                }
+            }
+            md::Command::DrawIndexedPrimitives(draw) => {
+                if let Some(buffer) = draw.index_buffer {
+                    let entry = self.require_buffer(buffer)?;
+                    let length = match entry.resource.kind {
+                        md::ResourceKind::Buffer(desc) => desc.length,
+                        md::ResourceKind::Texture(_) => 0,
+                    };
+                    if draw.index_buffer_offset > length {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} draws indexed from buffer {} at offset {} beyond its {length}-byte length",
+                            buffer.raw(),
+                            draw.index_buffer_offset
+                        )));
+                    }
+                }
+            }
+            md::Command::CopyBufferToBuffer {
+                source,
+                source_offset,
+                destination,
+                destination_offset,
+                size,
+            } => {
+                let source_length = self.buffer_length(*source)?;
+                let destination_length = self.buffer_length(*destination)?;
+                if source_offset.saturating_add(*size) > source_length
+                    || destination_offset.saturating_add(*size) > destination_length
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} buffer copy exceeds source {source_length} or destination {destination_length} bytes"
+                    )));
+                }
+            }
+            md::Command::FillBuffer {
+                buffer,
+                location,
+                length,
+                ..
+            } => {
+                let buffer_length = self.buffer_length(*buffer)?;
+                if location.saturating_add(*length) > buffer_length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} buffer fill exceeds {buffer_length} bytes"
+                    )));
+                }
+            }
+            md::Command::SetRenderPipelineState(None)
+            | md::Command::SetComputePipelineState(None)
+            | md::Command::SetVertexBuffer { resource: None, .. }
+            | md::Command::SetFragmentBuffer { resource: None, .. }
+            | md::Command::SetComputeBuffer { resource: None, .. }
+            | md::Command::SetVertexTexture { texture: None, .. }
+            | md::Command::SetFragmentTexture { texture: None, .. }
+            | md::Command::SetComputeTexture { texture: None, .. }
+            | md::Command::SetVertexSampler { sampler: None, .. }
+            | md::Command::SetFragmentSampler { sampler: None, .. }
+            | md::Command::SetComputeSampler { sampler: None, .. }
+            | md::Command::SetVertexBytes { .. }
+            | md::Command::SetFragmentBytes { .. }
+            | md::Command::SetComputeBytes { .. }
+            | md::Command::SetViewport(_)
+            | md::Command::SetScissorRect(_)
+            | md::Command::SetDepthStencilState(None)
+            | md::Command::SetBlendColor(_)
+            | md::Command::SetCullMode(_)
+            | md::Command::SetFrontFacingWinding(_)
+            | md::Command::SetTriangleFillMode(_)
+            | md::Command::DrawPrimitives(_)
+            | md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreads { .. }
+            | md::Command::BeginCompute
+            | md::Command::BeginBlit
+            | md::Command::EndEncoding => {}
+        }
+        Ok(())
+    }
+
+    fn require_resource(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        self.resources.get(&resource).ok_or(Error::MissingObject {
+            kind: "resource",
+            id: resource.raw(),
+        })
+    }
+
+    fn require_buffer(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        let entry = self.require_resource(resource)?;
+        if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
+            Ok(entry)
+        } else {
+            Err(Error::Metal(format!(
+                "metal resource {} is not a buffer",
+                resource.raw()
+            )))
+        }
+    }
+
+    fn require_texture(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        let entry = self.require_resource(resource)?;
+        if matches!(entry.resource.kind, md::ResourceKind::Texture(_)) {
+            Ok(entry)
+        } else {
+            Err(Error::Metal(format!(
+                "metal resource {} is not a texture",
+                resource.raw()
+            )))
+        }
+    }
+
+    fn buffer_length(&self, resource: ObjectId) -> Result<u64, Error> {
+        let entry = self.require_buffer(resource)?;
+        match entry.resource.kind {
+            md::ResourceKind::Buffer(desc) => Ok(desc.length),
+            md::ResourceKind::Texture(_) => Ok(0),
+        }
+    }
+
+    fn require_function(&self, function: ObjectId, kind: &'static str) -> Result<(), Error> {
+        if self.functions.contains_key(&function) {
+            Ok(())
+        } else {
+            Err(Error::MissingObject {
+                kind,
+                id: function.raw(),
+            })
+        }
+    }
+
+    pub fn frame_indices(&self) -> Vec<u32> {
+        self.frames.keys().copied().collect()
+    }
+
+    pub fn select_frame(&self, requested: Option<u32>) -> Result<u32, Error> {
+        match requested {
+            Some(frame) => {
+                if self.frames.contains_key(&frame) {
+                    Ok(frame)
+                } else {
+                    Err(Error::MissingFrame { frame })
+                }
+            }
+            None => self
+                .frames
+                .keys()
+                .next_back()
+                .copied()
+                .ok_or(Error::MissingFrame { frame: 0 }),
+        }
+    }
+
+    pub fn content(&self, frame: u32, resource: ObjectId, stage: ContentStage) -> Option<&[u8]> {
+        self.contents
+            .get(&(frame, resource, stage))
+            .map(Vec::as_slice)
+    }
+
+    pub fn resource(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        self.require_resource(resource)
+    }
+
+    pub fn presented_image(&self, frame: u32) -> Option<ObjectId> {
+        self.frames.get(&frame).and_then(|entry| entry.present)
+    }
+
+    pub fn check_replayable(&self, frame: u32) -> Result<&Frame, Error> {
+        if let Some(blocker) = self.blockers.first() {
+            return Err(Error::Blocker(blocker.clone()));
+        }
+        self.frames.get(&frame).ok_or(Error::MissingFrame { frame })
+    }
+}
+
+pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Written, Error> {
+    let target = SpoolTarget::temporary();
+    let mut objects = ChunkSpool::new(&target);
+    let mut contents = ChunkSpool::new(&target);
+    let mut recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    for record in records {
+        let payload = record.encode()?;
+        let spool = match record {
+            md::Record::Content { .. } => &mut contents,
+            md::Record::Commands { .. } | md::Record::Present { .. } => &mut recordings,
+            md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
+            _ => &mut objects,
+        };
+        spool.push(record.chunk_id(), record.category(), &payload)?;
+    }
+    lampas_format::write(
+        path,
+        GraphicsApi::Metal,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .map_err(Error::from)
+}
+
+pub fn summary(capture: &Capture) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "capture {}\n", capture.path.display());
+    let _ = writeln!(out, "graphics {}\n", GraphicsApi::Metal);
+    if let Some(info) = &capture.info {
+        let _ = writeln!(out, "executable {}\n", info.executable);
+    }
+    if let Some(device) = &capture.device {
+        let _ = writeln!(out, "device {}\n", device.name);
+        let _ = writeln!(out, "registryId 0x{:016x}\n", device.registry_id);
+    }
+    let _ = writeln!(out, "resources {}\n", capture.resources.len());
+    let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
+    let _ = writeln!(out, "functions {}\n", capture.functions.len());
+    let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
+    let _ = writeln!(
+        out,
+        "computePipelines {}\n",
+        capture.compute_pipelines.len()
+    );
+    let _ = writeln!(
+        out,
+        "depthStencilStates {}\n",
+        capture.depth_stencil_states.len()
+    );
+    let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
+    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    for (&frame, entry) in &capture.frames {
+        let _ = writeln!(out, "frame {frame} commands {}\n", entry.commands.len());
+        if let Some(image) = entry.present {
+            let _ = writeln!(out, "frame {frame} present image {}\n", image.raw());
+        }
+    }
+    let content_bytes: u64 = capture
+        .contents
+        .values()
+        .map(|data| data.len() as u64)
+        .sum();
+    let _ = writeln!(out, "contentBytes {content_bytes}\n");
+    for warning in &capture.warnings {
+        let _ = writeln!(out, "warning {warning}\n");
+    }
+    for blocker in &capture.blockers {
+        let _ = writeln!(out, "blocker {blocker}\n");
+    }
+    out
+}
+
+pub fn validate_text(capture: &Capture) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "valid {}\n", capture.path.display());
+    let _ = writeln!(out, "api {}\n", GraphicsApi::Metal);
+    let _ = writeln!(out, "chunks {}\n", capture.chunks);
+    let _ = writeln!(
+        out,
+        "raw {} stored {}\n",
+        capture.stats.stream.raw_bytes, capture.stored_bytes
+    );
+    let _ = writeln!(out, "resources {}\n", capture.resources.len());
+    let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
+    let _ = writeln!(out, "functions {}\n", capture.functions.len());
+    let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
+    let _ = writeln!(
+        out,
+        "computePipelines {}\n",
+        capture.compute_pipelines.len()
+    );
+    let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
+    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    if !capture.blockers.is_empty() {
+        let _ = writeln!(out, "blockers {}\n", capture.blockers.len());
+        for blocker in &capture.blockers {
+            let _ = writeln!(out, "blocker {blocker}\n");
+        }
+    }
+    if !capture.warnings.is_empty() {
+        let _ = writeln!(out, "warnings {}\n", capture.warnings.len());
+        for warning in &capture.warnings {
+            let _ = writeln!(out, "warning {warning}\n");
+        }
+    }
+    out
+}

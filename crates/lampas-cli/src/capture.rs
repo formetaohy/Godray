@@ -52,6 +52,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         command.env(key, value);
     }
     let d3d_library = direct3d_library(&executable_directory()?)?;
+    lampas_metal::apply_injection_environment(&mut command, &executable_directory()?)?;
     let mut child = spawn_captured(&mut command, d3d_library.as_deref())
         .map_err(|(program, source)| Error::Spawn { program, source })?;
     let deadline = args

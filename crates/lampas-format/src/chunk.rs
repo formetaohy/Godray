@@ -155,8 +155,24 @@ pub mod ids {
     pub const D3D11_CLASS_LINKAGE: ChunkId = chunk_id(b"D1LK");
     pub const D3D11_CLASS_INSTANCE: ChunkId = chunk_id(b"D1IN");
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
+    pub const METAL_CAPTURE_INFO: ChunkId = chunk_id(b"MTCI");
+    pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
+    pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
+    pub const METAL_LIBRARY: ChunkId = chunk_id(b"MTLB");
+    pub const METAL_FUNCTION: ChunkId = chunk_id(b"MTFN");
+    pub const METAL_RENDER_PIPELINE: ChunkId = chunk_id(b"MTRP");
+    pub const METAL_COMPUTE_PIPELINE: ChunkId = chunk_id(b"MTCP");
+    pub const METAL_DEPTH_STENCIL: ChunkId = chunk_id(b"MTDS");
+    pub const METAL_SAMPLER: ChunkId = chunk_id(b"MTSP");
+    pub const METAL_FRAME_BEGIN: ChunkId = chunk_id(b"MTFB");
+    pub const METAL_FRAME_END: ChunkId = chunk_id(b"MTFE");
+    pub const METAL_COMMANDS: ChunkId = chunk_id(b"MTCM");
+    pub const METAL_PRESENT: ChunkId = chunk_id(b"MTPR");
+    pub const METAL_CONTENT: ChunkId = chunk_id(b"MTCT");
+    pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
+    pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
 
-    pub const KNOWN: [ChunkId; 113] = [
+    pub const KNOWN: [ChunkId; 129] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -270,5 +286,21 @@ pub mod ids {
         D3D11_CLASS_LINKAGE,
         D3D11_CLASS_INSTANCE,
         D3D11_SWAPCHAIN_RESIZE,
+        METAL_CAPTURE_INFO,
+        METAL_DEVICE,
+        METAL_RESOURCE,
+        METAL_LIBRARY,
+        METAL_FUNCTION,
+        METAL_RENDER_PIPELINE,
+        METAL_COMPUTE_PIPELINE,
+        METAL_DEPTH_STENCIL,
+        METAL_SAMPLER,
+        METAL_FRAME_BEGIN,
+        METAL_FRAME_END,
+        METAL_COMMANDS,
+        METAL_PRESENT,
+        METAL_CONTENT,
+        METAL_BLOCKER,
+        METAL_WARNING,
     ];
 }

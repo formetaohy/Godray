@@ -1,0 +1,322 @@
+use std::collections::BTreeMap;
+
+use lampas_core::ObjectId;
+use lampas_model::metal as md;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::sel;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLOrigin, MTLSize,
+};
+
+use super::hook;
+use super::metadata;
+use crate::layout;
+
+const ALIGNMENT: u64 = 256;
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+struct BufferTask {
+    id: ObjectId,
+    pointer: usize,
+    length: u64,
+    staging_offset: u64,
+}
+
+struct TextureSliceTask {
+    mip: u32,
+    layer: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_bytes: u32,
+    rows: u32,
+    slices: u32,
+    padded_row: u64,
+    bytes_per_image: u64,
+    staging_offset: u64,
+}
+
+struct TextureTask {
+    id: ObjectId,
+    pointer: usize,
+    slices: Vec<TextureSliceTask>,
+    canonical_len: u64,
+}
+
+enum Task {
+    Buffer(BufferTask),
+    Texture(TextureTask),
+}
+
+pub struct Snapshot {
+    pub contents: BTreeMap<ObjectId, Vec<u8>>,
+    pub blockers: Vec<String>,
+}
+
+unsafe fn raw_command_buffer(queue: *mut AnyObject) -> *mut AnyObject {
+    let imp = hook::original_imp("commandBuffer", queue);
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject =
+        unsafe { std::mem::transmute(imp) };
+    unsafe { call(queue, sel!(commandBuffer)) }
+}
+
+unsafe fn raw_staging_buffer(
+    device: *mut AnyObject,
+    length: usize,
+    options: usize,
+) -> *mut AnyObject {
+    let imp = hook::original_imp("newBufferWithLength:options:", device);
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize) -> *mut AnyObject =
+        unsafe { std::mem::transmute(imp) };
+    unsafe { call(device, sel!(newBufferWithLength:options:), length, options) }
+}
+
+fn build_tasks(resources: &[(ObjectId, md::ResourceKind, usize)]) -> (Vec<Task>, Vec<String>) {
+    let mut blockers = Vec::new();
+    let mut tasks = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut staging_offset = 0u64;
+    for &(id, ref kind, pointer) in resources {
+        if !seen.insert(id) {
+            continue;
+        }
+        match kind {
+            md::ResourceKind::Buffer(desc) => {
+                let length = desc.length;
+                if length == 0 {
+                    continue;
+                }
+                staging_offset = align_up(staging_offset, ALIGNMENT);
+                let offset = staging_offset;
+                staging_offset = align_up(staging_offset.saturating_add(length), ALIGNMENT);
+                tasks.push(Task::Buffer(BufferTask {
+                    id,
+                    pointer,
+                    length,
+                    staging_offset: offset,
+                }));
+            }
+            md::ResourceKind::Texture(desc) => {
+                let slices = match layout::texture_layout(desc) {
+                    Ok(slices) => slices,
+                    Err(error) => {
+                        blockers.push(format!(
+                            "Metal texture {} is not captured: {error}",
+                            id.raw()
+                        ));
+                        continue;
+                    }
+                };
+                let mut slice_tasks = Vec::with_capacity(slices.len());
+                let mut canonical_len = 0u64;
+                for slice in slices {
+                    let padded_row = align_up(u64::from(slice.row_bytes), ALIGNMENT);
+                    let bytes_per_image = padded_row.saturating_mul(u64::from(slice.rows));
+                    let read_len = bytes_per_image.saturating_mul(u64::from(slice.slices));
+                    staging_offset = align_up(staging_offset, ALIGNMENT);
+                    let offset = staging_offset;
+                    staging_offset = align_up(staging_offset.saturating_add(read_len), ALIGNMENT);
+                    slice_tasks.push(TextureSliceTask {
+                        mip: slice.mip,
+                        layer: slice.layer,
+                        width: slice.width,
+                        height: slice.height,
+                        depth: slice.depth,
+                        row_bytes: slice.row_bytes,
+                        rows: slice.rows,
+                        slices: slice.slices,
+                        padded_row,
+                        bytes_per_image,
+                        staging_offset: offset,
+                    });
+                    canonical_len = canonical_len.saturating_add(slice.len);
+                }
+                tasks.push(Task::Texture(TextureTask {
+                    id,
+                    pointer,
+                    slices: slice_tasks,
+                    canonical_len,
+                }));
+            }
+        }
+    }
+    (tasks, blockers)
+}
+
+pub fn snapshot(
+    device: *mut AnyObject,
+    queue: *mut AnyObject,
+    resources: &[(ObjectId, md::ResourceKind, usize)],
+) -> Result<Snapshot, String> {
+    let (tasks, blockers) = build_tasks(resources);
+    if tasks.is_empty() {
+        return Ok(Snapshot {
+            contents: BTreeMap::new(),
+            blockers,
+        });
+    }
+    let mut total = 0u64;
+    for task in &tasks {
+        match task {
+            Task::Buffer(task) => {
+                total = total.max(task.staging_offset.saturating_add(task.length));
+            }
+            Task::Texture(task) => {
+                for slice in &task.slices {
+                    let read_len = slice
+                        .bytes_per_image
+                        .saturating_mul(u64::from(slice.slices));
+                    total = total.max(slice.staging_offset.saturating_add(read_len));
+                }
+            }
+        }
+    }
+    if total == 0 {
+        return Ok(Snapshot {
+            contents: BTreeMap::new(),
+            blockers,
+        });
+    }
+    let total_usize = usize::try_from(total)
+        .map_err(|_| format!("Metal capture snapshot size {total} exceeds addressable memory"))?;
+    let staging_pointer = unsafe { raw_staging_buffer(device, total_usize, 0) };
+    if staging_pointer.is_null() {
+        return Err(format!(
+            "Metal capture could not allocate a {total_usize}-byte staging buffer"
+        ));
+    }
+    let staging: Retained<ProtocolObject<dyn MTLBuffer>> = unsafe {
+        Retained::from_raw(staging_pointer as *mut ProtocolObject<dyn MTLBuffer>)
+            .ok_or_else(|| "Metal staging buffer pointer is null".to_owned())?
+    };
+    let command_buffer_pointer = unsafe { raw_command_buffer(queue) };
+    if command_buffer_pointer.is_null() {
+        return Err("Metal capture could not create a snapshot command buffer".to_owned());
+    }
+    let command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>> = unsafe {
+        Retained::retain(command_buffer_pointer as *mut ProtocolObject<dyn MTLCommandBuffer>)
+            .ok_or_else(|| "Metal snapshot command buffer pointer is null".to_owned())?
+    };
+    let encoder: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> = command_buffer
+        .blitCommandEncoder()
+        .ok_or_else(|| "Metal capture could not create a blit encoder for snapshots".to_owned())?;
+    for task in &tasks {
+        match task {
+            Task::Buffer(task) => {
+                let source = unsafe { metadata::buffer(task.pointer as *mut AnyObject) };
+                unsafe {
+                    encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        source,
+                        0,
+                        &staging,
+                        task.staging_offset as usize,
+                        task.length as usize,
+                    );
+                }
+            }
+            Task::Texture(task) => {
+                let texture = unsafe { metadata::texture(task.pointer as *mut AnyObject) };
+                for slice in &task.slices {
+                    unsafe {
+                        encoder
+                            .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                                texture,
+                                slice.layer as usize,
+                                slice.mip as usize,
+                                MTLOrigin { x: 0, y: 0, z: 0 },
+                                MTLSize {
+                                    width: slice.width as usize,
+                                    height: slice.height as usize,
+                                    depth: slice.depth as usize,
+                                },
+                                &staging,
+                                slice.staging_offset as usize,
+                                slice.padded_row as usize,
+                                slice.bytes_per_image as usize,
+                            );
+                    }
+                }
+            }
+        }
+    }
+    encoder.endEncoding();
+    command_buffer.commit();
+    command_buffer.waitUntilCompleted();
+    let status = command_buffer.status();
+    if status != MTLCommandBufferStatus::Completed {
+        let detail = command_buffer
+            .error()
+            .map(|error| error.localizedDescription().to_string())
+            .unwrap_or_else(|| format!("status {}", status.0));
+        return Err(format!(
+            "Metal capture snapshot command buffer failed: {detail}"
+        ));
+    }
+    let contents_pointer = staging.contents().as_ptr() as *const u8;
+    if contents_pointer.is_null() {
+        return Err("Metal staging buffer has no CPU contents".to_owned());
+    }
+    let staging_bytes = unsafe { std::slice::from_raw_parts(contents_pointer, total_usize) };
+    let mut contents = BTreeMap::new();
+    for task in &tasks {
+        match task {
+            Task::Buffer(task) => {
+                let start = usize::try_from(task.staging_offset)
+                    .map_err(|_| "Metal snapshot offset overflow".to_owned())?;
+                let len = usize::try_from(task.length)
+                    .map_err(|_| "Metal snapshot length overflow".to_owned())?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| "Metal snapshot range overflow".to_owned())?;
+                let data = staging_bytes
+                    .get(start..end)
+                    .ok_or_else(|| "Metal snapshot staging range is truncated".to_owned())?;
+                contents.insert(task.id, data.to_vec());
+            }
+            Task::Texture(task) => {
+                let len = usize::try_from(task.canonical_len)
+                    .map_err(|_| "Metal texture snapshot length overflow".to_owned())?;
+                let mut data = Vec::with_capacity(len);
+                for slice in &task.slices {
+                    let base = usize::try_from(slice.staging_offset)
+                        .map_err(|_| "Metal texture snapshot offset overflow".to_owned())?;
+                    let padded_row = usize::try_from(slice.padded_row)
+                        .map_err(|_| "Metal texture row stride overflow".to_owned())?;
+                    let bytes_per_image = usize::try_from(slice.bytes_per_image)
+                        .map_err(|_| "Metal texture image stride overflow".to_owned())?;
+                    let row_bytes = slice.row_bytes as usize;
+                    for z in 0..slice.slices as usize {
+                        for row in 0..slice.rows as usize {
+                            let start = base
+                                .checked_add(z.saturating_mul(bytes_per_image))
+                                .and_then(|value| value.checked_add(row.saturating_mul(padded_row)))
+                                .ok_or_else(|| {
+                                    "Metal texture snapshot offset overflow".to_owned()
+                                })?;
+                            let end = start.checked_add(row_bytes).ok_or_else(|| {
+                                "Metal texture snapshot offset overflow".to_owned()
+                            })?;
+                            let row_data = staging_bytes.get(start..end).ok_or_else(|| {
+                                "Metal texture snapshot staging range is truncated".to_owned()
+                            })?;
+                            data.extend_from_slice(row_data);
+                        }
+                    }
+                }
+                if data.len() != len {
+                    return Err(format!(
+                        "Metal texture snapshot produced {} bytes, expected {len}",
+                        data.len()
+                    ));
+                }
+                contents.insert(task.id, data);
+            }
+        }
+    }
+    Ok(Snapshot { contents, blockers })
+}

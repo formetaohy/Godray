@@ -101,10 +101,11 @@ fn platform() -> Result<&'static str, Error> {
     }
 }
 
-fn installation_files() -> [String; 3] {
+fn installation_files() -> [String; 4] {
     [
         lampas_capture::library_file_name().to_owned(),
         lampas_direct3d::library_file_name().to_owned(),
+        lampas_metal::library_file_name().to_owned(),
         format!("lampas{}", std::env::consts::EXE_SUFFIX),
     ]
 }

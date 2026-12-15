@@ -1,0 +1,337 @@
+use lampas_core::ObjectId;
+use lampas_format::ids;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn sample_command(index: usize) -> md::Command {
+    match index {
+        0 => md::Command::BeginRenderPass(md::RenderPassDesc {
+            color_attachments: vec![
+                Some(md::RenderPassAttachment {
+                    texture: id(10),
+                    level: 1,
+                    slice: 2,
+                    depth_plane: 0,
+                    load_action: 2,
+                    store_action: 1,
+                    clear_color: [0.25, 0.5, 0.75, 1.0],
+                    clear_depth: 0.0,
+                    clear_stencil: 0,
+                    resolve_texture: Some(id(11)),
+                    resolve_level: 0,
+                    resolve_slice: 0,
+                    resolve_depth_plane: 0,
+                }),
+                None,
+            ],
+            depth_attachment: Some(md::RenderPassAttachment {
+                texture: id(12),
+                level: 0,
+                slice: 0,
+                depth_plane: 0,
+                load_action: 2,
+                store_action: 1,
+                clear_color: [0.0; 4],
+                clear_depth: 1.0,
+                clear_stencil: 0,
+                resolve_texture: None,
+                resolve_level: 0,
+                resolve_slice: 0,
+                resolve_depth_plane: 0,
+            }),
+            stencil_attachment: None,
+            render_target_width: 2,
+            render_target_height: 3,
+        }),
+        1 => md::Command::BeginCompute,
+        2 => md::Command::BeginBlit,
+        3 => md::Command::EndEncoding,
+        4 => md::Command::SetRenderPipelineState(Some(id(20))),
+        5 => md::Command::SetComputePipelineState(None),
+        6 => md::Command::SetVertexBuffer {
+            index: 1,
+            resource: Some(id(30)),
+            offset: 8,
+        },
+        7 => md::Command::SetFragmentBuffer {
+            index: 2,
+            resource: None,
+            offset: 0,
+        },
+        8 => md::Command::SetVertexBytes {
+            index: 0,
+            data: vec![1, 2, 3, 4],
+        },
+        9 => md::Command::SetFragmentBytes {
+            index: 1,
+            data: vec![5, 6, 7, 8],
+        },
+        10 => md::Command::SetVertexTexture {
+            index: 0,
+            texture: Some(id(10)),
+        },
+        11 => md::Command::SetFragmentTexture {
+            index: 1,
+            texture: None,
+        },
+        12 => md::Command::SetVertexSampler {
+            index: 0,
+            sampler: Some(id(40)),
+        },
+        13 => md::Command::SetFragmentSampler {
+            index: 0,
+            sampler: None,
+        },
+        14 => md::Command::SetComputeBuffer {
+            index: 0,
+            resource: Some(id(30)),
+            offset: 16,
+        },
+        15 => md::Command::SetComputeBytes {
+            index: 1,
+            data: vec![9, 10],
+        },
+        16 => md::Command::SetComputeTexture {
+            index: 0,
+            texture: Some(id(10)),
+        },
+        17 => md::Command::SetComputeSampler {
+            index: 0,
+            sampler: Some(id(40)),
+        },
+        18 => md::Command::SetViewport(md::Viewport {
+            origin_x: 1.0,
+            origin_y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            znear: 0.0,
+            zfar: 1.0,
+        }),
+        19 => md::Command::SetScissorRect(md::ScissorRect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        }),
+        20 => md::Command::SetDepthStencilState(Some(id(50))),
+        21 => md::Command::SetBlendColor([0.1, 0.2, 0.3, 0.4]),
+        22 => md::Command::SetCullMode(2),
+        23 => md::Command::SetFrontFacingWinding(1),
+        24 => md::Command::SetTriangleFillMode(1),
+        25 => md::Command::DrawPrimitives(md::DrawArguments {
+            primitive_type: 3,
+            vertex_start: 1,
+            vertex_count: 4,
+            instance_count: 2,
+            base_instance: 1,
+        }),
+        26 => md::Command::DrawIndexedPrimitives(md::DrawIndexedArguments {
+            primitive_type: 3,
+            index_count: 6,
+            index_type: 1,
+            index_buffer: Some(id(30)),
+            index_buffer_offset: 12,
+            instance_count: 1,
+            base_vertex: -2,
+            base_instance: 3,
+        }),
+        27 => md::Command::DispatchThreadgroups {
+            groups: [2, 3, 4],
+            threads_per_threadgroup: [8, 4, 1],
+        },
+        28 => md::Command::DispatchThreads {
+            threads: [16, 16, 1],
+            threads_per_threadgroup: [8, 8, 1],
+        },
+        29 => md::Command::CopyBufferToBuffer {
+            source: id(30),
+            source_offset: 4,
+            destination: id(31),
+            destination_offset: 8,
+            size: 16,
+        },
+        _ => md::Command::FillBuffer {
+            buffer: id(31),
+            location: 2,
+            length: 6,
+            value: 0xab,
+        },
+    }
+}
+
+fn records() -> Vec<md::Record> {
+    let commands = (0..31).map(sample_command).collect();
+    vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 123,
+            process_id: 456,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 0x1234,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "texture".to_owned(),
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    texture_type: 2,
+                    pixel_format: 70,
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                    mipmap_level_count: 1,
+                    sample_count: 1,
+                    array_length: 1,
+                    usage: 5,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: b"metal source".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "main_vertex".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(5),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(4),
+                fragment_function: None,
+                color_attachments: vec![
+                    Some(md::ColorAttachmentDesc {
+                        pixel_format: 80,
+                        blending_enabled: true,
+                        source_rgb_blend_factor: 1,
+                        destination_rgb_blend_factor: 2,
+                        rgb_blend_operation: 0,
+                        source_alpha_blend_factor: 3,
+                        destination_alpha_blend_factor: 4,
+                        alpha_blend_operation: 1,
+                        write_mask: 0xf,
+                    }),
+                    None,
+                ],
+                depth_attachment_format: Some(252),
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 1,
+            },
+        },
+        md::Record::ComputePipeline {
+            id: id(6),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::DepthStencilState {
+            id: id(7),
+            desc: md::DepthStencilDesc {
+                depth_compare_function: 1,
+                depth_write_enabled: true,
+                front: md::StencilDesc {
+                    stencil_compare_function: 2,
+                    stencil_failure_operation: 1,
+                    depth_failure_operation: 2,
+                    depth_stencil_pass_operation: 3,
+                    read_mask: 0xff,
+                    write_mask: 0x7f,
+                },
+                back: md::StencilDesc {
+                    stencil_compare_function: 3,
+                    stencil_failure_operation: 2,
+                    depth_failure_operation: 1,
+                    depth_stencil_pass_operation: 0,
+                    read_mask: 0x0f,
+                    write_mask: 0xf0,
+                },
+            },
+        },
+        md::Record::Sampler {
+            id: id(8),
+            desc: md::SamplerDesc {
+                min_filter: 1,
+                mag_filter: 2,
+                mip_filter: 1,
+                max_anisotropy: 4,
+                s_address_mode: 1,
+                t_address_mode: 2,
+                r_address_mode: 3,
+                border_color: 1,
+                reduction_mode: 1,
+                normalized_coordinates: true,
+                lod_min_clamp: 0.0,
+                lod_max_clamp: 16.0,
+                lod_average: false,
+                lod_bias: -0.5,
+                compare_function: 2,
+                support_argument_buffers: true,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands { frame: 1, commands },
+        md::Record::Present {
+            frame: 1,
+            texture: id(2),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: vec![1, 2, 3, 4],
+        },
+        md::Record::Blocker("blocked".to_owned()),
+        md::Record::Warning("warned".to_owned()),
+    ]
+}
+
+#[test]
+fn metal_records_round_trip_with_all_commands() {
+    for record in records() {
+        let payload = record.encode().unwrap();
+        let decoded = md::Record::decode(record.chunk_id(), &payload).unwrap();
+        assert_eq!(decoded, record);
+    }
+}
+
+#[test]
+fn metal_chunk_ids_are_registered() {
+    for record in records() {
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
+}
+
+#[test]
+fn metal_record_rejects_unknown_tags() {
+    let payload = vec![31];
+    let error = md::Command::decode(&mut lampas_core::binary::Reader::new(&payload)).unwrap_err();
+    assert!(matches!(error, lampas_model::Error::UnknownTag { .. }));
+}

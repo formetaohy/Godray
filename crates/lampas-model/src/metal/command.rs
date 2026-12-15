@@ -1,0 +1,624 @@
+use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
+
+use crate::codec::{get_vec, put_vec};
+use crate::error::Result;
+
+use super::pipeline::{decode_option_object, encode_option_object, unknown_tag};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub znear: f64,
+    pub zfar: f64,
+}
+
+impl Viewport {
+    fn encode(&self, writer: &mut Writer) {
+        writer.f64(self.origin_x);
+        writer.f64(self.origin_y);
+        writer.f64(self.width);
+        writer.f64(self.height);
+        writer.f64(self.znear);
+        writer.f64(self.zfar);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            origin_x: reader.f64()?,
+            origin_y: reader.f64()?,
+            width: reader.f64()?,
+            height: reader.f64()?,
+            znear: reader.f64()?,
+            zfar: reader.f64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScissorRect {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+impl ScissorRect {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.x);
+        writer.u64(self.y);
+        writer.u64(self.width);
+        writer.u64(self.height);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            x: reader.u64()?,
+            y: reader.u64()?,
+            width: reader.u64()?,
+            height: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassAttachment {
+    pub texture: ObjectId,
+    pub level: u32,
+    pub slice: u32,
+    pub depth_plane: u32,
+    pub load_action: u32,
+    pub store_action: u32,
+    pub clear_color: [f64; 4],
+    pub clear_depth: f64,
+    pub clear_stencil: u32,
+    pub resolve_texture: Option<ObjectId>,
+    pub resolve_level: u32,
+    pub resolve_slice: u32,
+    pub resolve_depth_plane: u32,
+}
+
+impl RenderPassAttachment {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.texture.raw());
+        writer.u32(self.level);
+        writer.u32(self.slice);
+        writer.u32(self.depth_plane);
+        writer.u32(self.load_action);
+        writer.u32(self.store_action);
+        for component in self.clear_color {
+            writer.f64(component);
+        }
+        writer.f64(self.clear_depth);
+        writer.u32(self.clear_stencil);
+        encode_option_object(writer, self.resolve_texture);
+        writer.u32(self.resolve_level);
+        writer.u32(self.resolve_slice);
+        writer.u32(self.resolve_depth_plane);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            texture: ObjectId::from_raw(reader.u32()?),
+            level: reader.u32()?,
+            slice: reader.u32()?,
+            depth_plane: reader.u32()?,
+            load_action: reader.u32()?,
+            store_action: reader.u32()?,
+            clear_color: [reader.f64()?, reader.f64()?, reader.f64()?, reader.f64()?],
+            clear_depth: reader.f64()?,
+            clear_stencil: reader.u32()?,
+            resolve_texture: decode_option_object(reader)?,
+            resolve_level: reader.u32()?,
+            resolve_slice: reader.u32()?,
+            resolve_depth_plane: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassDesc {
+    pub color_attachments: Vec<Option<RenderPassAttachment>>,
+    pub depth_attachment: Option<RenderPassAttachment>,
+    pub stencil_attachment: Option<RenderPassAttachment>,
+    pub render_target_width: u32,
+    pub render_target_height: u32,
+}
+
+impl RenderPassDesc {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.count(self.color_attachments.len())?;
+        for attachment in &self.color_attachments {
+            match attachment {
+                Some(attachment) => {
+                    writer.bool(true);
+                    attachment.encode(writer)?;
+                }
+                None => writer.bool(false),
+            }
+        }
+        match &self.depth_attachment {
+            Some(attachment) => {
+                writer.bool(true);
+                attachment.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        match &self.stencil_attachment {
+            Some(attachment) => {
+                writer.bool(true);
+                attachment.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        writer.u32(self.render_target_width);
+        writer.u32(self.render_target_height);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let count = reader.count()?;
+        let mut color_attachments = Vec::with_capacity(count.min(1 << 10));
+        for _ in 0..count {
+            color_attachments.push(if reader.bool()? {
+                Some(RenderPassAttachment::decode(reader)?)
+            } else {
+                None
+            });
+        }
+        let depth_attachment = if reader.bool()? {
+            Some(RenderPassAttachment::decode(reader)?)
+        } else {
+            None
+        };
+        let stencil_attachment = if reader.bool()? {
+            Some(RenderPassAttachment::decode(reader)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            color_attachments,
+            depth_attachment,
+            stencil_attachment,
+            render_target_width: reader.u32()?,
+            render_target_height: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawArguments {
+    pub primitive_type: u32,
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub base_instance: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawIndexedArguments {
+    pub primitive_type: u32,
+    pub index_count: u32,
+    pub index_type: u32,
+    pub index_buffer: Option<ObjectId>,
+    pub index_buffer_offset: u64,
+    pub instance_count: u32,
+    pub base_vertex: i32,
+    pub base_instance: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    BeginRenderPass(RenderPassDesc),
+    BeginCompute,
+    BeginBlit,
+    EndEncoding,
+    SetRenderPipelineState(Option<ObjectId>),
+    SetComputePipelineState(Option<ObjectId>),
+    SetVertexBuffer {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+    },
+    SetFragmentBuffer {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+    },
+    SetVertexBytes {
+        index: u32,
+        data: Vec<u8>,
+    },
+    SetFragmentBytes {
+        index: u32,
+        data: Vec<u8>,
+    },
+    SetVertexTexture {
+        index: u32,
+        texture: Option<ObjectId>,
+    },
+    SetFragmentTexture {
+        index: u32,
+        texture: Option<ObjectId>,
+    },
+    SetVertexSampler {
+        index: u32,
+        sampler: Option<ObjectId>,
+    },
+    SetFragmentSampler {
+        index: u32,
+        sampler: Option<ObjectId>,
+    },
+    SetComputeBuffer {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+    },
+    SetComputeBytes {
+        index: u32,
+        data: Vec<u8>,
+    },
+    SetComputeTexture {
+        index: u32,
+        texture: Option<ObjectId>,
+    },
+    SetComputeSampler {
+        index: u32,
+        sampler: Option<ObjectId>,
+    },
+    SetViewport(Viewport),
+    SetScissorRect(ScissorRect),
+    SetDepthStencilState(Option<ObjectId>),
+    SetBlendColor([f32; 4]),
+    SetCullMode(u32),
+    SetFrontFacingWinding(u32),
+    SetTriangleFillMode(u32),
+    DrawPrimitives(DrawArguments),
+    DrawIndexedPrimitives(DrawIndexedArguments),
+    DispatchThreadgroups {
+        groups: [u32; 3],
+        threads_per_threadgroup: [u32; 3],
+    },
+    DispatchThreads {
+        threads: [u32; 3],
+        threads_per_threadgroup: [u32; 3],
+    },
+    CopyBufferToBuffer {
+        source: ObjectId,
+        source_offset: u64,
+        destination: ObjectId,
+        destination_offset: u64,
+        size: u64,
+    },
+    FillBuffer {
+        buffer: ObjectId,
+        location: u64,
+        length: u64,
+        value: u8,
+    },
+}
+
+fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
+    writer.count(data.len())?;
+    writer.bytes(data);
+    Ok(())
+}
+
+impl Command {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::BeginRenderPass(desc) => {
+                writer.u8(0);
+                desc.encode(writer)?;
+            }
+            Self::BeginCompute => writer.u8(1),
+            Self::BeginBlit => writer.u8(2),
+            Self::EndEncoding => writer.u8(3),
+            Self::SetRenderPipelineState(pipeline) => {
+                writer.u8(4);
+                encode_option_object(writer, *pipeline);
+            }
+            Self::SetComputePipelineState(pipeline) => {
+                writer.u8(5);
+                encode_option_object(writer, *pipeline);
+            }
+            Self::SetVertexBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                writer.u8(6);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+            }
+            Self::SetFragmentBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                writer.u8(7);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+            }
+            Self::SetVertexBytes { index, data } => {
+                writer.u8(8);
+                writer.u32(*index);
+                put_bytes(writer, data)?;
+            }
+            Self::SetFragmentBytes { index, data } => {
+                writer.u8(9);
+                writer.u32(*index);
+                put_bytes(writer, data)?;
+            }
+            Self::SetVertexTexture { index, texture } => {
+                writer.u8(10);
+                writer.u32(*index);
+                encode_option_object(writer, *texture);
+            }
+            Self::SetFragmentTexture { index, texture } => {
+                writer.u8(11);
+                writer.u32(*index);
+                encode_option_object(writer, *texture);
+            }
+            Self::SetVertexSampler { index, sampler } => {
+                writer.u8(12);
+                writer.u32(*index);
+                encode_option_object(writer, *sampler);
+            }
+            Self::SetFragmentSampler { index, sampler } => {
+                writer.u8(13);
+                writer.u32(*index);
+                encode_option_object(writer, *sampler);
+            }
+            Self::SetComputeBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                writer.u8(14);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+            }
+            Self::SetComputeBytes { index, data } => {
+                writer.u8(15);
+                writer.u32(*index);
+                put_bytes(writer, data)?;
+            }
+            Self::SetComputeTexture { index, texture } => {
+                writer.u8(16);
+                writer.u32(*index);
+                encode_option_object(writer, *texture);
+            }
+            Self::SetComputeSampler { index, sampler } => {
+                writer.u8(17);
+                writer.u32(*index);
+                encode_option_object(writer, *sampler);
+            }
+            Self::SetViewport(viewport) => {
+                writer.u8(18);
+                viewport.encode(writer);
+            }
+            Self::SetScissorRect(rect) => {
+                writer.u8(19);
+                rect.encode(writer);
+            }
+            Self::SetDepthStencilState(state) => {
+                writer.u8(20);
+                encode_option_object(writer, *state);
+            }
+            Self::SetBlendColor(color) => {
+                writer.u8(21);
+                for component in color {
+                    writer.f32(*component);
+                }
+            }
+            Self::SetCullMode(mode) => {
+                writer.u8(22);
+                writer.u32(*mode);
+            }
+            Self::SetFrontFacingWinding(winding) => {
+                writer.u8(23);
+                writer.u32(*winding);
+            }
+            Self::SetTriangleFillMode(mode) => {
+                writer.u8(24);
+                writer.u32(*mode);
+            }
+            Self::DrawPrimitives(draw) => {
+                writer.u8(25);
+                writer.u32(draw.primitive_type);
+                writer.u32(draw.vertex_start);
+                writer.u32(draw.vertex_count);
+                writer.u32(draw.instance_count);
+                writer.u32(draw.base_instance);
+            }
+            Self::DrawIndexedPrimitives(draw) => {
+                writer.u8(26);
+                writer.u32(draw.primitive_type);
+                writer.u32(draw.index_count);
+                writer.u32(draw.index_type);
+                encode_option_object(writer, draw.index_buffer);
+                writer.u64(draw.index_buffer_offset);
+                writer.u32(draw.instance_count);
+                writer.i32(draw.base_vertex);
+                writer.u32(draw.base_instance);
+            }
+            Self::DispatchThreadgroups {
+                groups,
+                threads_per_threadgroup,
+            } => {
+                writer.u8(27);
+                for value in groups {
+                    writer.u32(*value);
+                }
+                for value in threads_per_threadgroup {
+                    writer.u32(*value);
+                }
+            }
+            Self::DispatchThreads {
+                threads,
+                threads_per_threadgroup,
+            } => {
+                writer.u8(28);
+                for value in threads {
+                    writer.u32(*value);
+                }
+                for value in threads_per_threadgroup {
+                    writer.u32(*value);
+                }
+            }
+            Self::CopyBufferToBuffer {
+                source,
+                source_offset,
+                destination,
+                destination_offset,
+                size,
+            } => {
+                writer.u8(29);
+                writer.u32(source.raw());
+                writer.u64(*source_offset);
+                writer.u32(destination.raw());
+                writer.u64(*destination_offset);
+                writer.u64(*size);
+            }
+            Self::FillBuffer {
+                buffer,
+                location,
+                length,
+                value,
+            } => {
+                writer.u8(30);
+                writer.u32(buffer.raw());
+                writer.u64(*location);
+                writer.u64(*length);
+                writer.u8(*value);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let tag = reader.u8()?;
+        let command = match tag {
+            0 => Self::BeginRenderPass(RenderPassDesc::decode(reader)?),
+            1 => Self::BeginCompute,
+            2 => Self::BeginBlit,
+            3 => Self::EndEncoding,
+            4 => Self::SetRenderPipelineState(decode_option_object(reader)?),
+            5 => Self::SetComputePipelineState(decode_option_object(reader)?),
+            6 => Self::SetVertexBuffer {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+            },
+            7 => Self::SetFragmentBuffer {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+            },
+            8 => Self::SetVertexBytes {
+                index: reader.u32()?,
+                data: reader.bytes()?,
+            },
+            9 => Self::SetFragmentBytes {
+                index: reader.u32()?,
+                data: reader.bytes()?,
+            },
+            10 => Self::SetVertexTexture {
+                index: reader.u32()?,
+                texture: decode_option_object(reader)?,
+            },
+            11 => Self::SetFragmentTexture {
+                index: reader.u32()?,
+                texture: decode_option_object(reader)?,
+            },
+            12 => Self::SetVertexSampler {
+                index: reader.u32()?,
+                sampler: decode_option_object(reader)?,
+            },
+            13 => Self::SetFragmentSampler {
+                index: reader.u32()?,
+                sampler: decode_option_object(reader)?,
+            },
+            14 => Self::SetComputeBuffer {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+            },
+            15 => Self::SetComputeBytes {
+                index: reader.u32()?,
+                data: reader.bytes()?,
+            },
+            16 => Self::SetComputeTexture {
+                index: reader.u32()?,
+                texture: decode_option_object(reader)?,
+            },
+            17 => Self::SetComputeSampler {
+                index: reader.u32()?,
+                sampler: decode_option_object(reader)?,
+            },
+            18 => Self::SetViewport(Viewport::decode(reader)?),
+            19 => Self::SetScissorRect(ScissorRect::decode(reader)?),
+            20 => Self::SetDepthStencilState(decode_option_object(reader)?),
+            21 => Self::SetBlendColor([reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?]),
+            22 => Self::SetCullMode(reader.u32()?),
+            23 => Self::SetFrontFacingWinding(reader.u32()?),
+            24 => Self::SetTriangleFillMode(reader.u32()?),
+            25 => Self::DrawPrimitives(DrawArguments {
+                primitive_type: reader.u32()?,
+                vertex_start: reader.u32()?,
+                vertex_count: reader.u32()?,
+                instance_count: reader.u32()?,
+                base_instance: reader.u32()?,
+            }),
+            26 => Self::DrawIndexedPrimitives(DrawIndexedArguments {
+                primitive_type: reader.u32()?,
+                index_count: reader.u32()?,
+                index_type: reader.u32()?,
+                index_buffer: decode_option_object(reader)?,
+                index_buffer_offset: reader.u64()?,
+                instance_count: reader.u32()?,
+                base_vertex: reader.i32()?,
+                base_instance: reader.u32()?,
+            }),
+            27 => Self::DispatchThreadgroups {
+                groups: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_threadgroup: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            28 => Self::DispatchThreads {
+                threads: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_threadgroup: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            29 => Self::CopyBufferToBuffer {
+                source: ObjectId::from_raw(reader.u32()?),
+                source_offset: reader.u64()?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_offset: reader.u64()?,
+                size: reader.u64()?,
+            },
+            30 => Self::FillBuffer {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                location: reader.u64()?,
+                length: reader.u64()?,
+                value: reader.u8()?,
+            },
+            value => return Err(unknown_tag("metal command", value)),
+        };
+        Ok(command)
+    }
+}
+
+pub fn encode_commands(writer: &mut Writer, commands: &[Command]) -> Result<()> {
+    put_vec(writer, commands, |writer, command| command.encode(writer))
+}
+
+pub fn decode_commands(reader: &mut Reader<'_>) -> Result<Vec<Command>> {
+    get_vec(reader, Command::decode)
+}

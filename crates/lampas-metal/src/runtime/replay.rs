@@ -1,0 +1,1238 @@
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::ObjectId;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSError, NSRange, NSString, NSURL};
+use objc2_metal::{
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
+    MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState,
+    MTLDevice, MTLFunction, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor,
+    MTLStencilOperation, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLTriangleFillMode, MTLViewport, MTLWinding,
+};
+
+use crate::file;
+use crate::layout;
+use crate::{Comparison, ReplayImage, ReplayOutput, ValidationReport};
+
+const ALIGNMENT: u64 = 256;
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+fn metal(message: impl Into<String>) -> file::Error {
+    file::Error::Metal(message.into())
+}
+
+fn ns_error(error: &NSError) -> String {
+    error.localizedDescription().to_string()
+}
+
+fn temp_path() -> std::path::PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "lampas-metal-library-{}-{sequence}.metallib",
+        std::process::id()
+    ))
+}
+
+fn configure_stencil(stencil: &MTLStencilDescriptor, desc: &md::StencilDesc) {
+    stencil.setStencilCompareFunction(MTLCompareFunction(desc.stencil_compare_function as usize));
+    stencil
+        .setStencilFailureOperation(MTLStencilOperation(desc.stencil_failure_operation as usize));
+    stencil.setDepthFailureOperation(MTLStencilOperation(desc.depth_failure_operation as usize));
+    stencil.setDepthStencilPassOperation(MTLStencilOperation(
+        desc.depth_stencil_pass_operation as usize,
+    ));
+    stencil.setReadMask(desc.read_mask);
+    stencil.setWriteMask(desc.write_mask);
+}
+
+fn read_buffer_content(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    buffer: &ProtocolObject<dyn MTLBuffer>,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    let staging = device
+        .newBufferWithLength_options(length.max(1), MTLResourceOptions(0))
+        .ok_or_else(|| "Metal could not allocate a readback buffer".to_owned())?;
+    let command_buffer = queue
+        .commandBuffer()
+        .ok_or_else(|| "Metal could not create a readback command buffer".to_owned())?;
+    let encoder = command_buffer
+        .blitCommandEncoder()
+        .ok_or_else(|| "Metal could not create a readback blit encoder".to_owned())?;
+    if length > 0 {
+        unsafe {
+            encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                buffer, 0, &staging, 0, length,
+            );
+        }
+    }
+    encoder.endEncoding();
+    command_buffer.commit();
+    command_buffer.waitUntilCompleted();
+    if command_buffer.status() != MTLCommandBufferStatus::Completed {
+        let detail = command_buffer
+            .error()
+            .map(|error| ns_error(&error))
+            .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+        return Err(format!("Metal readback command buffer failed: {detail}"));
+    }
+    let pointer = staging.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err("Metal readback buffer has no CPU contents".to_owned());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec())
+}
+
+fn read_texture_content(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    texture: &ProtocolObject<dyn MTLTexture>,
+    desc: &md::TextureDesc,
+) -> Result<Vec<u8>, String> {
+    let slices = layout::texture_layout(desc)?;
+    let mut offsets = Vec::with_capacity(slices.len());
+    let mut total = 0u64;
+    for slice in &slices {
+        let padded_row = align_up(u64::from(slice.row_bytes), ALIGNMENT);
+        let bytes_per_image = padded_row.saturating_mul(u64::from(slice.rows));
+        let read_len = bytes_per_image.saturating_mul(u64::from(slice.slices));
+        total = align_up(total, ALIGNMENT);
+        offsets.push((total, padded_row, bytes_per_image));
+        total = align_up(total.saturating_add(read_len), ALIGNMENT);
+    }
+    let total_usize =
+        usize::try_from(total).map_err(|_| "Metal texture readback size overflow".to_owned())?;
+    let staging = device
+        .newBufferWithLength_options(total_usize.max(1), MTLResourceOptions(0))
+        .ok_or_else(|| "Metal could not allocate a texture readback buffer".to_owned())?;
+    let command_buffer = queue
+        .commandBuffer()
+        .ok_or_else(|| "Metal could not create a texture readback command buffer".to_owned())?;
+    let encoder = command_buffer
+        .blitCommandEncoder()
+        .ok_or_else(|| "Metal could not create a texture readback blit encoder".to_owned())?;
+    for (slice, &(offset, padded_row, bytes_per_image)) in slices.iter().zip(offsets.iter()) {
+        unsafe {
+            encoder
+                .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    texture,
+                    slice.layer as usize,
+                    slice.mip as usize,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize {
+                        width: slice.width as usize,
+                        height: slice.height as usize,
+                        depth: slice.depth as usize,
+                    },
+                    &staging,
+                    offset as usize,
+                    padded_row as usize,
+                    bytes_per_image as usize,
+                );
+        }
+    }
+    encoder.endEncoding();
+    command_buffer.commit();
+    command_buffer.waitUntilCompleted();
+    if command_buffer.status() != MTLCommandBufferStatus::Completed {
+        let detail = command_buffer
+            .error()
+            .map(|error| ns_error(&error))
+            .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+        return Err(format!(
+            "Metal texture readback command buffer failed: {detail}"
+        ));
+    }
+    let pointer = staging.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err("Metal texture readback buffer has no CPU contents".to_owned());
+    }
+    let staging_bytes = unsafe { std::slice::from_raw_parts(pointer, total_usize) };
+    let mut content = Vec::with_capacity(
+        slices
+            .last()
+            .map_or(0, |slice| (slice.offset + slice.len) as usize),
+    );
+    for (slice, &(offset, padded_row, bytes_per_image)) in slices.iter().zip(offsets.iter()) {
+        let base = offset as usize;
+        let padded_row = padded_row as usize;
+        let bytes_per_image = bytes_per_image as usize;
+        for z in 0..slice.slices as usize {
+            for row in 0..slice.rows as usize {
+                let start = base + z * bytes_per_image + row * padded_row;
+                let end = start + slice.row_bytes as usize;
+                content.extend_from_slice(
+                    staging_bytes
+                        .get(start..end)
+                        .ok_or_else(|| "Metal texture readback staging is truncated".to_owned())?,
+                );
+            }
+        }
+    }
+    Ok(content)
+}
+
+enum ReplayEncoder {
+    Render(Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>),
+    Compute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
+    Blit(Retained<ProtocolObject<dyn objc2_metal::MTLBlitCommandEncoder>>),
+}
+
+impl ReplayEncoder {
+    fn end(self) {
+        match self {
+            Self::Render(encoder) => encoder.endEncoding(),
+            Self::Compute(encoder) => encoder.endEncoding(),
+            Self::Blit(encoder) => encoder.endEncoding(),
+        }
+    }
+}
+
+struct Replay {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    textures: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTexture>>>,
+    libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLLibrary>>>,
+    functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunction>>>,
+    render_pipelines: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    compute_pipelines: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    depth_stencil_states: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    samplers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLSamplerState>>>,
+}
+
+impl Replay {
+    fn create(capture: &file::Capture) -> Result<Self, file::Error> {
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or_else(|| metal("no Metal device is available for replay"))?;
+        let queue = device
+            .newCommandQueue()
+            .ok_or_else(|| metal("Metal device could not create a command queue"))?;
+        let mut replay = Self {
+            device,
+            queue,
+            buffers: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            render_pipelines: BTreeMap::new(),
+            compute_pipelines: BTreeMap::new(),
+            depth_stencil_states: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+        };
+        let device = replay.device.clone();
+        for (&id, library) in &capture.libraries {
+            let created = if library.source {
+                let source = std::str::from_utf8(&library.data)
+                    .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
+                let source = NSString::from_str(source);
+                device
+                    .newLibraryWithSource_options_error(&source, None)
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal shader compilation failed: {}",
+                            ns_error(&error)
+                        ))
+                    })?
+            } else {
+                let path = temp_path();
+                std::fs::write(&path, &library.data)?;
+                let path_text = path
+                    .to_str()
+                    .ok_or_else(|| metal("Metal library temporary path is not UTF-8"))?;
+                let path_ns = NSString::from_str(path_text);
+                let url = NSURL::fileURLWithPath(&path_ns);
+                let result = device.newLibraryWithURL_error(&url);
+                let _ = std::fs::remove_file(&path);
+                result.map_err(|error| {
+                    metal(format!("Metal library load failed: {}", ns_error(&error)))
+                })?
+            };
+            replay.libraries.insert(id, created);
+        }
+        for (&id, function) in &capture.functions {
+            let library = replay.libraries.get(&function.library).ok_or_else(|| {
+                metal(format!(
+                    "Metal function {} references missing library {}",
+                    id.raw(),
+                    function.library.raw()
+                ))
+            })?;
+            let name = NSString::from_str(&function.name);
+            let created = library.newFunctionWithName(&name).ok_or_else(|| {
+                metal(format!("Metal library has no function {:?}", function.name))
+            })?;
+            replay.functions.insert(id, created);
+        }
+        for (&id, resource) in &capture.resources {
+            match &resource.resource.kind {
+                md::ResourceKind::Buffer(desc) => {
+                    let buffer = device
+                        .newBufferWithLength_options(
+                            (desc.length as usize).max(1),
+                            MTLResourceOptions(desc.options as usize),
+                        )
+                        .ok_or_else(|| {
+                            metal(format!("Metal could not recreate buffer {}", id.raw()))
+                        })?;
+                    replay.buffers.insert(id, buffer);
+                }
+                md::ResourceKind::Texture(desc) => {
+                    let descriptor = MTLTextureDescriptor::new();
+                    descriptor.setTextureType(MTLTextureType(desc.texture_type as usize));
+                    descriptor.setPixelFormat(MTLPixelFormat(desc.pixel_format as usize));
+                    unsafe {
+                        descriptor.setWidth(desc.width.max(1) as usize);
+                        descriptor.setHeight(desc.height.max(1) as usize);
+                        descriptor.setDepth(desc.depth.max(1) as usize);
+                        descriptor.setMipmapLevelCount(desc.mipmap_level_count.max(1) as usize);
+                        descriptor.setSampleCount(desc.sample_count.max(1) as usize);
+                        descriptor.setArrayLength(desc.array_length.max(1) as usize);
+                    }
+                    descriptor.setResourceOptions(MTLResourceOptions(desc.options as usize));
+                    descriptor.setUsage(MTLTextureUsage(desc.usage as usize));
+                    let texture =
+                        device
+                            .newTextureWithDescriptor(&descriptor)
+                            .ok_or_else(|| {
+                                metal(format!("Metal could not recreate texture {}", id.raw()))
+                            })?;
+                    replay.textures.insert(id, texture);
+                }
+            }
+        }
+        for (&id, pipeline) in &capture.render_pipelines {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            let vertex = replay
+                .functions
+                .get(&pipeline.vertex_function)
+                .ok_or_else(|| {
+                    metal(format!(
+                        "Metal render pipeline {} references missing vertex function {}",
+                        id.raw(),
+                        pipeline.vertex_function.raw()
+                    ))
+                })?;
+            descriptor.setVertexFunction(Some(vertex));
+            if let Some(fragment) = pipeline.fragment_function {
+                let fragment = replay.functions.get(&fragment).ok_or_else(|| {
+                    metal(format!(
+                        "Metal render pipeline {} references a missing fragment function",
+                        id.raw()
+                    ))
+                })?;
+                descriptor.setFragmentFunction(Some(fragment));
+            }
+            let attachments = descriptor.colorAttachments();
+            for (index, attachment) in pipeline.color_attachments.iter().enumerate() {
+                if let Some(attachment) = attachment {
+                    let descriptor_attachment =
+                        unsafe { attachments.objectAtIndexedSubscript(index) };
+                    descriptor_attachment
+                        .setPixelFormat(MTLPixelFormat(attachment.pixel_format as usize));
+                    descriptor_attachment.setBlendingEnabled(attachment.blending_enabled);
+                    descriptor_attachment.setSourceRGBBlendFactor(MTLBlendFactor(
+                        attachment.source_rgb_blend_factor as usize,
+                    ));
+                    descriptor_attachment.setDestinationRGBBlendFactor(MTLBlendFactor(
+                        attachment.destination_rgb_blend_factor as usize,
+                    ));
+                    descriptor_attachment.setRgbBlendOperation(MTLBlendOperation(
+                        attachment.rgb_blend_operation as usize,
+                    ));
+                    descriptor_attachment.setSourceAlphaBlendFactor(MTLBlendFactor(
+                        attachment.source_alpha_blend_factor as usize,
+                    ));
+                    descriptor_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor(
+                        attachment.destination_alpha_blend_factor as usize,
+                    ));
+                    descriptor_attachment.setAlphaBlendOperation(MTLBlendOperation(
+                        attachment.alpha_blend_operation as usize,
+                    ));
+                    descriptor_attachment
+                        .setWriteMask(MTLColorWriteMask(attachment.write_mask as usize));
+                }
+            }
+            if let Some(format) = pipeline.depth_attachment_format {
+                descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format as usize));
+            }
+            if let Some(format) = pipeline.stencil_attachment_format {
+                descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat(format as usize));
+            }
+            unsafe {
+                descriptor.setRasterSampleCount(pipeline.sample_count.max(1) as usize);
+                descriptor.setInputPrimitiveTopology(MTLPrimitiveTopologyClass(
+                    pipeline.input_primitive_topology as usize,
+                ));
+            }
+            descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
+            descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
+            let created = device
+                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .map_err(|error| {
+                    metal(format!(
+                        "Metal render pipeline {} could not be recreated: {}",
+                        id.raw(),
+                        ns_error(&error)
+                    ))
+                })?;
+            replay.render_pipelines.insert(id, created);
+        }
+        for (&id, pipeline) in &capture.compute_pipelines {
+            let function = replay.functions.get(&pipeline.function).ok_or_else(|| {
+                metal(format!(
+                    "Metal compute pipeline {} references missing function {}",
+                    id.raw(),
+                    pipeline.function.raw()
+                ))
+            })?;
+            let created = device
+                .newComputePipelineStateWithFunction_error(function)
+                .map_err(|error| {
+                    metal(format!(
+                        "Metal compute pipeline {} could not be recreated: {}",
+                        id.raw(),
+                        ns_error(&error)
+                    ))
+                })?;
+            replay.compute_pipelines.insert(id, created);
+        }
+        for (&id, desc) in &capture.depth_stencil_states {
+            let descriptor = MTLDepthStencilDescriptor::new();
+            descriptor
+                .setDepthCompareFunction(MTLCompareFunction(desc.depth_compare_function as usize));
+            descriptor.setDepthWriteEnabled(desc.depth_write_enabled);
+            let front = MTLStencilDescriptor::new();
+            configure_stencil(&front, &desc.front);
+            let back = MTLStencilDescriptor::new();
+            configure_stencil(&back, &desc.back);
+            descriptor.setFrontFaceStencil(Some(&front));
+            descriptor.setBackFaceStencil(Some(&back));
+            let created = device
+                .newDepthStencilStateWithDescriptor(&descriptor)
+                .ok_or_else(|| {
+                    metal(format!(
+                        "Metal could not recreate depth stencil state {}",
+                        id.raw()
+                    ))
+                })?;
+            replay.depth_stencil_states.insert(id, created);
+        }
+        for (&id, desc) in &capture.samplers {
+            let descriptor = MTLSamplerDescriptor::new();
+            descriptor.setMinFilter(MTLSamplerMinMagFilter(desc.min_filter as usize));
+            descriptor.setMagFilter(MTLSamplerMinMagFilter(desc.mag_filter as usize));
+            descriptor.setMipFilter(MTLSamplerMipFilter(desc.mip_filter as usize));
+            descriptor.setMaxAnisotropy(desc.max_anisotropy as usize);
+            descriptor.setSAddressMode(MTLSamplerAddressMode(desc.s_address_mode as usize));
+            descriptor.setTAddressMode(MTLSamplerAddressMode(desc.t_address_mode as usize));
+            descriptor.setRAddressMode(MTLSamplerAddressMode(desc.r_address_mode as usize));
+            descriptor.setBorderColor(MTLSamplerBorderColor(desc.border_color as usize));
+            descriptor.setReductionMode(MTLSamplerReductionMode(desc.reduction_mode as usize));
+            descriptor.setNormalizedCoordinates(desc.normalized_coordinates);
+            descriptor.setLodMinClamp(desc.lod_min_clamp);
+            descriptor.setLodMaxClamp(desc.lod_max_clamp);
+            descriptor.setLodAverage(desc.lod_average);
+            descriptor.setLodBias(desc.lod_bias);
+            descriptor.setCompareFunction(MTLCompareFunction(desc.compare_function as usize));
+            descriptor.setSupportArgumentBuffers(desc.support_argument_buffers);
+            let created = device
+                .newSamplerStateWithDescriptor(&descriptor)
+                .ok_or_else(|| metal(format!("Metal could not recreate sampler {}", id.raw())))?;
+            replay.samplers.insert(id, created);
+        }
+        Ok(replay)
+    }
+
+    fn buffer(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLBuffer>, file::Error> {
+        self.buffers
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no buffer {}", id.raw())))
+    }
+
+    fn texture(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLTexture>, file::Error> {
+        self.textures
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no texture {}", id.raw())))
+    }
+
+    fn sampler(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLSamplerState>, file::Error> {
+        self.samplers
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no sampler {}", id.raw())))
+    }
+
+    fn render_pipeline(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLRenderPipelineState>, file::Error> {
+        self.render_pipelines
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no render pipeline {}", id.raw())))
+    }
+
+    fn compute_pipeline(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, file::Error> {
+        self.compute_pipelines
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no compute pipeline {}", id.raw())))
+    }
+
+    fn depth_stencil(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLDepthStencilState>, file::Error> {
+        self.depth_stencil_states
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal replay has no depth stencil state {}",
+                    id.raw()
+                ))
+            })
+    }
+
+    fn upload(&self, capture: &file::Capture, frame: u32) -> Result<(), file::Error> {
+        let command_buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| metal("Metal replay could not create an upload command buffer"))?;
+        let encoder = command_buffer
+            .blitCommandEncoder()
+            .ok_or_else(|| metal("Metal replay could not create an upload blit encoder"))?;
+        let mut staging_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
+        let mut encoded = false;
+        for (&id, resource) in &capture.resources {
+            let Some(data) = capture.content(frame, id, ContentStage::Start) else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            match &resource.resource.kind {
+                md::ResourceKind::Buffer(_) => {
+                    let buffer = self.buffer(id)?;
+                    let staging = self.shared_buffer(data)?;
+                    unsafe {
+                        encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            &staging,
+                            0,
+                            buffer,
+                            0,
+                            data.len(),
+                        );
+                    }
+                    staging_buffers.push(staging);
+                    encoded = true;
+                }
+                md::ResourceKind::Texture(desc) => {
+                    let texture = self.texture(id)?;
+                    let slices = layout::texture_layout(desc).map_err(metal)?;
+                    let mut offset = 0usize;
+                    for slice in slices {
+                        let len = slice.len as usize;
+                        let end = offset
+                            .checked_add(len)
+                            .ok_or_else(|| metal("Metal texture upload offset overflow"))?;
+                        let slice_data = data.get(offset..end).ok_or_else(|| {
+                            metal(format!(
+                                "Metal texture {} start content is truncated",
+                                id.raw()
+                            ))
+                        })?;
+                        offset = end;
+                        let padded_row = align_up(u64::from(slice.row_bytes), ALIGNMENT) as usize;
+                        let bytes_per_image = padded_row.saturating_mul(slice.rows as usize);
+                        let mut padded =
+                            vec![0u8; bytes_per_image.saturating_mul(slice.slices as usize)];
+                        let row_bytes = slice.row_bytes as usize;
+                        for z in 0..slice.slices as usize {
+                            for row in 0..slice.rows as usize {
+                                let source = (z * slice.rows as usize + row) * row_bytes;
+                                let destination = z * bytes_per_image + row * padded_row;
+                                padded[destination..destination + row_bytes]
+                                    .copy_from_slice(&slice_data[source..source + row_bytes]);
+                            }
+                        }
+                        let staging = self.shared_buffer(&padded)?;
+                        unsafe {
+                            encoder
+                                .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                    &staging,
+                                    0,
+                                    padded_row,
+                                    bytes_per_image,
+                                    MTLSize {
+                                        width: slice.width as usize,
+                                        height: slice.height as usize,
+                                        depth: slice.depth as usize,
+                                    },
+                                    texture,
+                                    slice.layer as usize,
+                                    slice.mip as usize,
+                                    MTLOrigin { x: 0, y: 0, z: 0 },
+                                );
+                        }
+                        staging_buffers.push(staging);
+                        encoded = true;
+                    }
+                }
+            }
+        }
+        encoder.endEncoding();
+        if encoded {
+            command_buffer.commit();
+            command_buffer.waitUntilCompleted();
+            if command_buffer.status() != MTLCommandBufferStatus::Completed {
+                let detail = command_buffer
+                    .error()
+                    .map(|error| ns_error(&error))
+                    .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+                return Err(metal(format!("Metal replay upload failed: {detail}")));
+            }
+        }
+        drop(staging_buffers);
+        Ok(())
+    }
+
+    fn shared_buffer(
+        &self,
+        data: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, file::Error> {
+        let buffer = self
+            .device
+            .newBufferWithLength_options(data.len().max(1), MTLResourceOptions(0))
+            .ok_or_else(|| metal("Metal replay could not allocate a staging buffer"))?;
+        if !data.is_empty() {
+            let destination = buffer.contents().as_ptr() as *mut u8;
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len());
+            }
+        }
+        Ok(buffer)
+    }
+
+    fn render_pass_descriptor(
+        &self,
+        pass: &md::RenderPassDesc,
+    ) -> Result<Retained<MTLRenderPassDescriptor>, file::Error> {
+        let descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
+        let array = descriptor.colorAttachments();
+        for (index, attachment) in pass.color_attachments.iter().enumerate() {
+            let Some(attachment) = attachment else {
+                continue;
+            };
+            let slot = unsafe { array.objectAtIndexedSubscript(index) };
+            let texture = self.texture(attachment.texture)?;
+            slot.setTexture(Some(texture));
+            slot.setLevel(attachment.level as usize);
+            slot.setSlice(attachment.slice as usize);
+            slot.setDepthPlane(attachment.depth_plane as usize);
+            slot.setLoadAction(MTLLoadAction(attachment.load_action as usize));
+            slot.setStoreAction(MTLStoreAction(attachment.store_action as usize));
+            slot.setClearColor(MTLClearColor {
+                red: attachment.clear_color[0],
+                green: attachment.clear_color[1],
+                blue: attachment.clear_color[2],
+                alpha: attachment.clear_color[3],
+            });
+            if let Some(resolve) = attachment.resolve_texture {
+                slot.setResolveTexture(Some(self.texture(resolve)?));
+            }
+            slot.setResolveLevel(attachment.resolve_level as usize);
+            slot.setResolveSlice(attachment.resolve_slice as usize);
+            slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if let Some(attachment) = &pass.depth_attachment {
+            let slot = descriptor.depthAttachment();
+            let texture = self.texture(attachment.texture)?;
+            slot.setTexture(Some(texture));
+            slot.setLevel(attachment.level as usize);
+            slot.setSlice(attachment.slice as usize);
+            slot.setDepthPlane(attachment.depth_plane as usize);
+            slot.setLoadAction(MTLLoadAction(attachment.load_action as usize));
+            slot.setStoreAction(MTLStoreAction(attachment.store_action as usize));
+            slot.setClearDepth(attachment.clear_depth);
+            if let Some(resolve) = attachment.resolve_texture {
+                slot.setResolveTexture(Some(self.texture(resolve)?));
+            }
+            slot.setResolveLevel(attachment.resolve_level as usize);
+            slot.setResolveSlice(attachment.resolve_slice as usize);
+            slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if let Some(attachment) = &pass.stencil_attachment {
+            let slot = descriptor.stencilAttachment();
+            let texture = self.texture(attachment.texture)?;
+            slot.setTexture(Some(texture));
+            slot.setLevel(attachment.level as usize);
+            slot.setSlice(attachment.slice as usize);
+            slot.setDepthPlane(attachment.depth_plane as usize);
+            slot.setLoadAction(MTLLoadAction(attachment.load_action as usize));
+            slot.setStoreAction(MTLStoreAction(attachment.store_action as usize));
+            slot.setClearStencil(attachment.clear_stencil);
+            if let Some(resolve) = attachment.resolve_texture {
+                slot.setResolveTexture(Some(self.texture(resolve)?));
+            }
+            slot.setResolveLevel(attachment.resolve_level as usize);
+            slot.setResolveSlice(attachment.resolve_slice as usize);
+            slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if pass.render_target_width > 0 {
+            descriptor.setRenderTargetWidth(pass.render_target_width as usize);
+        }
+        if pass.render_target_height > 0 {
+            descriptor.setRenderTargetHeight(pass.render_target_height as usize);
+        }
+        Ok(descriptor)
+    }
+
+    fn execute(&self, commands: &[md::Command]) -> Result<(), file::Error> {
+        let command_buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| metal("Metal replay could not create a command buffer"))?;
+        let mut current: Option<ReplayEncoder> = None;
+        for command in commands {
+            match command {
+                md::Command::BeginRenderPass(pass) => {
+                    if current.is_some() {
+                        return Err(metal("Metal replay saw a nested encoder"));
+                    }
+                    let descriptor = self.render_pass_descriptor(pass)?;
+                    let encoder = command_buffer
+                        .renderCommandEncoderWithDescriptor(&descriptor)
+                        .ok_or_else(|| metal("Metal replay could not create a render encoder"))?;
+                    current = Some(ReplayEncoder::Render(encoder));
+                    continue;
+                }
+                md::Command::BeginCompute => {
+                    if current.is_some() {
+                        return Err(metal("Metal replay saw a nested encoder"));
+                    }
+                    let encoder = command_buffer
+                        .computeCommandEncoder()
+                        .ok_or_else(|| metal("Metal replay could not create a compute encoder"))?;
+                    current = Some(ReplayEncoder::Compute(encoder));
+                    continue;
+                }
+                md::Command::BeginBlit => {
+                    if current.is_some() {
+                        return Err(metal("Metal replay saw a nested encoder"));
+                    }
+                    let encoder = command_buffer
+                        .blitCommandEncoder()
+                        .ok_or_else(|| metal("Metal replay could not create a blit encoder"))?;
+                    current = Some(ReplayEncoder::Blit(encoder));
+                    continue;
+                }
+                md::Command::EndEncoding => {
+                    let encoder = current
+                        .take()
+                        .ok_or_else(|| metal("Metal replay saw end-encoding without an encoder"))?;
+                    encoder.end();
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(encoder) = current.as_ref() else {
+                return Err(metal("Metal replay saw a command outside an encoder"));
+            };
+            match (encoder, command) {
+                (ReplayEncoder::Render(encoder), md::Command::SetRenderPipelineState(Some(id))) => {
+                    encoder.setRenderPipelineState(self.render_pipeline(*id)?);
+                }
+                (ReplayEncoder::Render(_), md::Command::SetRenderPipelineState(None)) => {
+                    return Err(metal(
+                        "Metal replay cannot bind an uncaptured render pipeline",
+                    ));
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::SetVertexBuffer {
+                        index,
+                        resource,
+                        offset,
+                    },
+                ) => {
+                    let buffer = match resource {
+                        Some(id) => Some(self.buffer(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setVertexBuffer_offset_atIndex(
+                            buffer,
+                            *offset as usize,
+                            *index as usize,
+                        );
+                    }
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::SetFragmentBuffer {
+                        index,
+                        resource,
+                        offset,
+                    },
+                ) => {
+                    let buffer = match resource {
+                        Some(id) => Some(self.buffer(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setFragmentBuffer_offset_atIndex(
+                            buffer,
+                            *offset as usize,
+                            *index as usize,
+                        );
+                    }
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetVertexBytes { index, data }) => {
+                    let pointer = NonNull::new(data.as_ptr() as *mut c_void)
+                        .unwrap_or_else(NonNull::dangling);
+                    unsafe {
+                        encoder.setVertexBytes_length_atIndex(pointer, data.len(), *index as usize);
+                    }
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetFragmentBytes { index, data }) => {
+                    let pointer = NonNull::new(data.as_ptr() as *mut c_void)
+                        .unwrap_or_else(NonNull::dangling);
+                    unsafe {
+                        encoder.setFragmentBytes_length_atIndex(
+                            pointer,
+                            data.len(),
+                            *index as usize,
+                        );
+                    }
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::SetVertexTexture { index, texture },
+                ) => {
+                    let texture = match texture {
+                        Some(id) => Some(self.texture(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setVertexTexture_atIndex(texture, *index as usize);
+                    }
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::SetFragmentTexture { index, texture },
+                ) => {
+                    let texture = match texture {
+                        Some(id) => Some(self.texture(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setFragmentTexture_atIndex(texture, *index as usize);
+                    }
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::SetVertexSampler { index, sampler },
+                ) => {
+                    let sampler = match sampler {
+                        Some(id) => Some(self.sampler(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setVertexSamplerState_atIndex(sampler, *index as usize);
+                    }
+                }
+                (
+                    ReplayEncoder::Render(encoder),
+                    md::Command::SetFragmentSampler { index, sampler },
+                ) => {
+                    let sampler = match sampler {
+                        Some(id) => Some(self.sampler(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setFragmentSamplerState_atIndex(sampler, *index as usize);
+                    }
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetViewport(viewport)) => {
+                    encoder.setViewport(MTLViewport {
+                        originX: viewport.origin_x,
+                        originY: viewport.origin_y,
+                        width: viewport.width,
+                        height: viewport.height,
+                        znear: viewport.znear,
+                        zfar: viewport.zfar,
+                    });
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetScissorRect(rect)) => {
+                    encoder.setScissorRect(MTLScissorRect {
+                        x: rect.x as usize,
+                        y: rect.y as usize,
+                        width: rect.width as usize,
+                        height: rect.height as usize,
+                    });
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetDepthStencilState(state)) => {
+                    let state = match state {
+                        Some(id) => Some(self.depth_stencil(*id)?),
+                        None => None,
+                    };
+                    encoder.setDepthStencilState(state);
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetBlendColor(color)) => {
+                    encoder
+                        .setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetCullMode(mode)) => {
+                    encoder.setCullMode(MTLCullMode(*mode as usize));
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetFrontFacingWinding(winding)) => {
+                    encoder.setFrontFacingWinding(MTLWinding(*winding as usize));
+                }
+                (ReplayEncoder::Render(encoder), md::Command::SetTriangleFillMode(mode)) => {
+                    encoder.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+                }
+                (ReplayEncoder::Render(encoder), md::Command::DrawPrimitives(draw)) => unsafe {
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        MTLPrimitiveType(draw.primitive_type as usize),
+                        draw.vertex_start as usize,
+                        draw.vertex_count as usize,
+                        draw.instance_count as usize,
+                        draw.base_instance as usize,
+                    );
+                },
+                (ReplayEncoder::Render(encoder), md::Command::DrawIndexedPrimitives(draw)) => {
+                    let buffer = draw.index_buffer.ok_or_else(|| {
+                        metal("Metal replay saw an indexed draw without an index buffer")
+                    })?;
+                    let buffer = self.buffer(buffer)?;
+                    unsafe {
+                        encoder
+                            .drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                                MTLPrimitiveType(draw.primitive_type as usize),
+                                draw.index_count as usize,
+                                MTLIndexType(draw.index_type as usize),
+                                buffer,
+                                draw.index_buffer_offset as usize,
+                                draw.instance_count as usize,
+                                draw.base_vertex as isize,
+                                draw.base_instance as usize,
+                            );
+                    }
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::SetComputePipelineState(Some(id)),
+                ) => {
+                    encoder.setComputePipelineState(self.compute_pipeline(*id)?);
+                }
+                (ReplayEncoder::Compute(_), md::Command::SetComputePipelineState(None)) => {
+                    return Err(metal(
+                        "Metal replay cannot bind an uncaptured compute pipeline",
+                    ));
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::SetComputeBuffer {
+                        index,
+                        resource,
+                        offset,
+                    },
+                ) => {
+                    let buffer = match resource {
+                        Some(id) => Some(self.buffer(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(buffer, *offset as usize, *index as usize);
+                    }
+                }
+                (ReplayEncoder::Compute(encoder), md::Command::SetComputeBytes { index, data }) => {
+                    let pointer = NonNull::new(data.as_ptr() as *mut c_void)
+                        .unwrap_or_else(NonNull::dangling);
+                    unsafe {
+                        encoder.setBytes_length_atIndex(pointer, data.len(), *index as usize);
+                    }
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::SetComputeTexture { index, texture },
+                ) => {
+                    let texture = match texture {
+                        Some(id) => Some(self.texture(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setTexture_atIndex(texture, *index as usize);
+                    }
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::SetComputeSampler { index, sampler },
+                ) => {
+                    let sampler = match sampler {
+                        Some(id) => Some(self.sampler(*id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setSamplerState_atIndex(sampler, *index as usize);
+                    }
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::DispatchThreadgroups {
+                        groups,
+                        threads_per_threadgroup,
+                    },
+                ) => {
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize {
+                            width: groups[0] as usize,
+                            height: groups[1] as usize,
+                            depth: groups[2] as usize,
+                        },
+                        MTLSize {
+                            width: threads_per_threadgroup[0] as usize,
+                            height: threads_per_threadgroup[1] as usize,
+                            depth: threads_per_threadgroup[2] as usize,
+                        },
+                    );
+                }
+                (
+                    ReplayEncoder::Compute(encoder),
+                    md::Command::DispatchThreads {
+                        threads,
+                        threads_per_threadgroup,
+                    },
+                ) => {
+                    encoder.dispatchThreads_threadsPerThreadgroup(
+                        MTLSize {
+                            width: threads[0] as usize,
+                            height: threads[1] as usize,
+                            depth: threads[2] as usize,
+                        },
+                        MTLSize {
+                            width: threads_per_threadgroup[0] as usize,
+                            height: threads_per_threadgroup[1] as usize,
+                            depth: threads_per_threadgroup[2] as usize,
+                        },
+                    );
+                }
+                (
+                    ReplayEncoder::Blit(encoder),
+                    md::Command::CopyBufferToBuffer {
+                        source,
+                        source_offset,
+                        destination,
+                        destination_offset,
+                        size,
+                    },
+                ) => {
+                    let source = self.buffer(*source)?;
+                    let destination = self.buffer(*destination)?;
+                    unsafe {
+                        encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            source,
+                            *source_offset as usize,
+                            destination,
+                            *destination_offset as usize,
+                            *size as usize,
+                        );
+                    }
+                }
+                (
+                    ReplayEncoder::Blit(encoder),
+                    md::Command::FillBuffer {
+                        buffer,
+                        location,
+                        length,
+                        value,
+                    },
+                ) => {
+                    let buffer = self.buffer(*buffer)?;
+                    encoder.fillBuffer_range_value(
+                        buffer,
+                        NSRange {
+                            location: *location as usize,
+                            length: *length as usize,
+                        },
+                        *value,
+                    );
+                }
+                _ => {
+                    return Err(metal(
+                        "Metal replay encountered a command that does not match its encoder",
+                    ));
+                }
+            }
+        }
+        if let Some(encoder) = current.take() {
+            encoder.end();
+        }
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        if command_buffer.status() != MTLCommandBufferStatus::Completed {
+            let detail = command_buffer
+                .error()
+                .map(|error| ns_error(&error))
+                .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+            return Err(metal(format!(
+                "Metal replay command buffer failed: {detail}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_resource(&self, capture: &file::Capture, id: ObjectId) -> Result<Vec<u8>, String> {
+        let resource = capture.resource(id).map_err(|error| error.to_string())?;
+        match &resource.resource.kind {
+            md::ResourceKind::Buffer(desc) => {
+                let buffer = self
+                    .buffers
+                    .get(&id)
+                    .ok_or_else(|| format!("Metal replay has no buffer {}", id.raw()))?;
+                read_buffer_content(&self.device, &self.queue, buffer, desc.length as usize)
+            }
+            md::ResourceKind::Texture(desc) => {
+                let texture = self
+                    .textures
+                    .get(&id)
+                    .ok_or_else(|| format!("Metal replay has no texture {}", id.raw()))?;
+                read_texture_content(&self.device, &self.queue, texture, desc)
+            }
+        }
+    }
+
+    fn read_image(
+        &self,
+        capture: &file::Capture,
+        id: ObjectId,
+    ) -> Result<Option<ReplayImage>, String> {
+        let resource = capture.resource(id).map_err(|error| error.to_string())?;
+        let md::ResourceKind::Texture(desc) = &resource.resource.kind else {
+            return Ok(None);
+        };
+        let Some(format) = layout::pixel_format(desc.pixel_format) else {
+            return Ok(None);
+        };
+        if format.is_multiplanar() || format.is_compressed() || desc.sample_count > 1 {
+            return Ok(None);
+        }
+        let Some(aspect) = layout::primary_aspect(format) else {
+            return Ok(None);
+        };
+        let slices = layout::texture_layout(desc)?;
+        let Some(slice) = slices
+            .iter()
+            .find(|slice| slice.mip == 0 && slice.layer == 0)
+        else {
+            return Ok(None);
+        };
+        if slice.slices > 1 {
+            return Ok(None);
+        }
+        let content = self.read_resource(capture, id)?;
+        let start = slice.offset as usize;
+        let end = start + slice.len as usize;
+        let data = content
+            .get(start..end)
+            .ok_or_else(|| "Metal replayed texture content is truncated".to_owned())?
+            .to_vec();
+        Ok(Some(ReplayImage {
+            width: slice.width,
+            height: slice.height,
+            format,
+            aspect,
+            data,
+        }))
+    }
+}
+
+pub fn replay(
+    capture: &file::Capture,
+    frame: u32,
+    compare: bool,
+    validate: bool,
+    target: Option<ObjectId>,
+) -> Result<ReplayOutput, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let replay = Replay::create(capture)?;
+    replay.upload(capture, frame)?;
+    replay.execute(&frame_data.commands)?;
+    let mut comparison = Comparison {
+        resources: 0,
+        bytes: 0,
+        differing: 0,
+        differing_resources: Vec::new(),
+        identical: true,
+        validation: None,
+        warnings: capture.warnings.clone(),
+    };
+    if compare {
+        for ((content_frame, resource, stage), expected) in &capture.contents {
+            if *content_frame != frame || *stage != ContentStage::End {
+                continue;
+            }
+            let actual = replay.read_resource(capture, *resource).map_err(metal)?;
+            let mut differing = 0u64;
+            let common = actual.len().min(expected.len());
+            for index in 0..common {
+                if actual[index] != expected[index] {
+                    differing += 1;
+                }
+            }
+            differing += actual.len().abs_diff(expected.len()) as u64;
+            comparison.resources += 1;
+            comparison.bytes += expected.len() as u64;
+            comparison.differing += differing;
+            if differing > 0 {
+                comparison.differing_resources.push(resource.raw());
+            }
+        }
+        comparison.identical = comparison.differing == 0 && comparison.resources > 0;
+    }
+    if validate {
+        comparison.validation = Some(ValidationReport {
+            messages: Vec::new(),
+            errors: 0,
+        });
+    }
+    let image_target = target.or_else(|| capture.presented_image(frame));
+    let image = match image_target {
+        Some(id) => replay.read_image(capture, id).map_err(metal)?,
+        None => None,
+    };
+    Ok(ReplayOutput {
+        comparison,
+        image,
+        target: image_target,
+    })
+}

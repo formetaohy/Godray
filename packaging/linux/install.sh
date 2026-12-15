@@ -44,7 +44,7 @@ mkdir -p "$install_dir" "$bin_dir"
 update_dir="${install_dir}/.update.$$"
 mkdir -p "$update_dir"
 tar -xzf "${tmp}/${archive}" -C "$update_dir"
-for file in lampas liblampas_capture.so liblampas_direct3d.so; do
+for file in lampas liblampas_capture.so liblampas_direct3d.so liblampas_metal.so; do
   rm -f "${install_dir}/${file}.old"
   mv -f "${update_dir}/${file}" "${install_dir}/${file}"
 done
