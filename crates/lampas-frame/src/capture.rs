@@ -5,9 +5,10 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{CaptureReader, Verification};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, CaptureInfo, Content, ContentSnapshot, ContentStage,
-    CustomBorderColorEvent, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
-    DescriptorSetContent, DeviceInfo, DriverState, HostDescriptorWrite, HostEvent, InstanceInfo,
+    AccelerationStructureBuild, Acquire, CaptureInfo, CombinedImageSamplerIndex, Content,
+    ContentSnapshot, ContentStage, CustomBorderColorEvent, DescriptorBinding,
+    DescriptorBindingContent, DescriptorContent, DescriptorSetContent, DeviceInfo, DriverState,
+    HostDescriptorWrite, HostEvent, ImageViewAddress, ImageViewHandleKey, InstanceInfo,
     LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording,
     RecordingBegin, Submission,
 };
@@ -366,6 +367,9 @@ pub struct Capture {
     pub acceleration_builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>,
     pub micromap_builds: BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
+    pub image_view_handles: BTreeMap<ImageViewHandleKey, u64>,
+    pub image_view_addresses: BTreeMap<ObjectId, ImageViewAddress>,
+    pub combined_image_sampler_indices: BTreeMap<(u32, u64, u64), u64>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
     pub border_color_events: Vec<CustomBorderColorEvent>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
@@ -716,6 +720,9 @@ impl Capture {
             acceleration_builds: BTreeMap::new(),
             micromap_builds: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
+            image_view_handles: BTreeMap::new(),
+            image_view_addresses: BTreeMap::new(),
+            combined_image_sampler_indices: BTreeMap::new(),
             host_descriptor_writes: Vec::new(),
             border_color_events: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
@@ -1157,6 +1164,22 @@ impl Capture {
                 }
                 Record::BufferAddress { buffer, address } => {
                     capture.buffer_addresses.insert(buffer, address);
+                }
+                Record::ImageViewHandle(handle) => {
+                    capture.image_view_handles.insert(handle.key, handle.value);
+                }
+                Record::ImageViewAddress(address) => {
+                    capture.image_view_addresses.insert(address.view, address);
+                }
+                Record::CombinedImageSamplerIndex(CombinedImageSamplerIndex {
+                    device,
+                    image_view_index,
+                    sampler_index,
+                    index,
+                }) => {
+                    capture
+                        .combined_image_sampler_indices
+                        .insert((device, image_view_index, sampler_index), index);
                 }
                 Record::Indirect2Layout {
                     recording,

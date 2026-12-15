@@ -51,6 +51,9 @@ pub mod ids {
     pub const OBJECT_NAMED: ChunkId = chunk_id(b"OBJN");
     pub const OBJECT_MEMORY: ChunkId = chunk_id(b"OBJM");
     pub const BUFFER_ADDRESS: ChunkId = chunk_id(b"BADR");
+    pub const IMAGE_VIEW_HANDLE: ChunkId = chunk_id(b"IVHK");
+    pub const IMAGE_VIEW_ADDRESS: ChunkId = chunk_id(b"IVAD");
+    pub const COMBINED_IMAGE_SAMPLER_INDEX: ChunkId = chunk_id(b"IVCI");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const DESCRIPTOR_BUFFER_SET: ChunkId = chunk_id(b"DSBF");
     pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
@@ -172,7 +175,7 @@ pub mod ids {
     pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
     pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
 
-    pub const KNOWN: [ChunkId; 129] = [
+    pub const KNOWN: [ChunkId; 132] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -183,6 +186,9 @@ pub mod ids {
         OBJECT_NAMED,
         OBJECT_MEMORY,
         BUFFER_ADDRESS,
+        IMAGE_VIEW_HANDLE,
+        IMAGE_VIEW_ADDRESS,
+        COMBINED_IMAGE_SAMPLER_INDEX,
         DESCRIPTOR_WRITE,
         DESCRIPTOR_BUFFER_SET,
         IMAGE_STATE,

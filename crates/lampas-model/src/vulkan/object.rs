@@ -729,6 +729,91 @@ impl ImageView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImageViewHandleKey {
+    pub view: ObjectId,
+    pub descriptor_type: u32,
+    pub sampler: Option<ObjectId>,
+    pub wide: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageViewHandle {
+    pub key: ImageViewHandleKey,
+    pub value: u64,
+}
+
+impl ImageViewHandle {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.key.view.raw());
+        writer.u32(self.key.descriptor_type);
+        put_option_u32(writer, self.key.sampler.map(ObjectId::raw));
+        writer.bool(self.key.wide);
+        writer.u64(self.value);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            key: ImageViewHandleKey {
+                view: ObjectId::from_raw(reader.u32()?),
+                descriptor_type: reader.u32()?,
+                sampler: get_option_u32(reader)?.map(ObjectId::from_raw),
+                wide: reader.bool()?,
+            },
+            value: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageViewAddress {
+    pub view: ObjectId,
+    pub address: u64,
+    pub size: u64,
+}
+
+impl ImageViewAddress {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.view.raw());
+        writer.u64(self.address);
+        writer.u64(self.size);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            view: ObjectId::from_raw(reader.u32()?),
+            address: reader.u64()?,
+            size: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombinedImageSamplerIndex {
+    pub device: u32,
+    pub image_view_index: u64,
+    pub sampler_index: u64,
+    pub index: u64,
+}
+
+impl CombinedImageSamplerIndex {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.device);
+        writer.u64(self.image_view_index);
+        writer.u64(self.sampler_index);
+        writer.u64(self.index);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            device: reader.u32()?,
+            image_view_index: reader.u64()?,
+            sampler_index: reader.u64()?,
+            index: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SamplerYcbcrConversion {
     pub format: u32,

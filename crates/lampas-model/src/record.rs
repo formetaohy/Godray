@@ -239,6 +239,9 @@ pub enum Record {
         buffer: ObjectId,
         address: u64,
     },
+    ImageViewHandle(crate::vulkan::ImageViewHandle),
+    ImageViewAddress(crate::vulkan::ImageViewAddress),
+    CombinedImageSamplerIndex(crate::vulkan::CombinedImageSamplerIndex),
     DescriptorSetSnapshot {
         set: ObjectId,
         sequence: u64,
@@ -345,6 +348,9 @@ impl Record {
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::ObjectMemory { .. } => ids::OBJECT_MEMORY,
             Self::BufferAddress { .. } => ids::BUFFER_ADDRESS,
+            Self::ImageViewHandle(_) => ids::IMAGE_VIEW_HANDLE,
+            Self::ImageViewAddress(_) => ids::IMAGE_VIEW_ADDRESS,
+            Self::CombinedImageSamplerIndex(_) => ids::COMBINED_IMAGE_SAMPLER_INDEX,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::DescriptorBufferSet { .. } => ids::DESCRIPTOR_BUFFER_SET,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
@@ -426,6 +432,9 @@ impl Record {
                 writer.u32(buffer.raw());
                 writer.u64(*address);
             }
+            Self::ImageViewHandle(handle) => handle.encode(&mut writer),
+            Self::ImageViewAddress(address) => address.encode(&mut writer),
+            Self::CombinedImageSamplerIndex(index) => index.encode(&mut writer),
             Self::DescriptorSetSnapshot {
                 set,
                 sequence,
@@ -613,6 +622,14 @@ impl Record {
                 buffer: ObjectId::from_raw(reader.u32()?),
                 address: reader.u64()?,
             }
+        } else if id == ids::IMAGE_VIEW_HANDLE {
+            Self::ImageViewHandle(crate::vulkan::ImageViewHandle::decode(&mut reader)?)
+        } else if id == ids::IMAGE_VIEW_ADDRESS {
+            Self::ImageViewAddress(crate::vulkan::ImageViewAddress::decode(&mut reader)?)
+        } else if id == ids::COMBINED_IMAGE_SAMPLER_INDEX {
+            Self::CombinedImageSamplerIndex(crate::vulkan::CombinedImageSamplerIndex::decode(
+                &mut reader,
+            )?)
         } else if id == ids::DESCRIPTOR_WRITE {
             Self::DescriptorSetSnapshot {
                 set: ObjectId::from_raw(reader.u32()?),

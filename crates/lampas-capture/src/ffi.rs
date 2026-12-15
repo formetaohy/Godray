@@ -1388,6 +1388,17 @@ pub type FnGetBufferDeviceAddress = unsafe extern "system" fn(
     vk::Device,
     *const vk::BufferDeviceAddressInfo<'_>,
 ) -> vk::DeviceAddress;
+pub type FnGetImageViewHandleNvx =
+    unsafe extern "system" fn(vk::Device, *const vk::ImageViewHandleInfoNVX<'_>) -> u32;
+pub type FnGetImageViewHandle64Nvx =
+    unsafe extern "system" fn(vk::Device, *const vk::ImageViewHandleInfoNVX<'_>) -> u64;
+pub type FnGetImageViewAddressNvx = unsafe extern "system" fn(
+    vk::Device,
+    vk::ImageView,
+    *mut vk::ImageViewAddressPropertiesNVX<'_>,
+) -> vk::Result;
+pub type FnGetDeviceCombinedImageSamplerIndexNvx =
+    unsafe extern "system" fn(vk::Device, u64, u64) -> u64;
 pub type FnCreateRayTracingPipelines = for<'a> unsafe extern "system" fn(
     vk::Device,
     vk::DeferredOperationKHR,
@@ -1880,6 +1891,11 @@ pub struct DeviceNext {
     pub destroy_acceleration_structure: Option<FnDestroyAccelerationStructure>,
     pub get_acceleration_structure_device_address: Option<FnGetAccelerationStructureDeviceAddress>,
     pub get_buffer_device_address: Option<FnGetBufferDeviceAddress>,
+    pub get_image_view_handle_nvx: Option<FnGetImageViewHandleNvx>,
+    pub get_image_view_handle64_nvx: Option<FnGetImageViewHandle64Nvx>,
+    pub get_image_view_address_nvx: Option<FnGetImageViewAddressNvx>,
+    pub get_device_combined_image_sampler_index_nvx:
+        Option<FnGetDeviceCombinedImageSamplerIndexNvx>,
     pub create_ray_tracing_pipelines: Option<FnCreateRayTracingPipelines>,
     pub get_ray_tracing_shader_group_handles: Option<FnGetRayTracingShaderGroupHandles>,
     pub get_ray_tracing_capture_replay_shader_group_handles:
@@ -2506,6 +2522,12 @@ impl DeviceNext {
                     c"vkGetBufferDeviceAddress",
                     c"vkGetBufferDeviceAddressKHR",
                     c"vkGetBufferDeviceAddressEXT"
+                ),
+                get_image_view_handle_nvx: load_optional!(c"vkGetImageViewHandleNVX"),
+                get_image_view_handle64_nvx: load_optional!(c"vkGetImageViewHandle64NVX"),
+                get_image_view_address_nvx: load_optional!(c"vkGetImageViewAddressNVX"),
+                get_device_combined_image_sampler_index_nvx: load_optional!(
+                    c"vkGetDeviceCombinedImageSamplerIndexNVX"
                 ),
                 create_ray_tracing_pipelines: load_optional!(c"vkCreateRayTracingPipelinesKHR"),
                 get_ray_tracing_shader_group_handles: load_optional!(

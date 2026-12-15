@@ -1613,15 +1613,45 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             }
             text
         }
-        Object::ImageView(view) => format!(
-            "image={} format={} type={} mip={}+{} layers={}",
-            label(capture, view.image),
-            names::format(view.format).unwrap_or("?"),
-            names::image_view_type(view.view_type).unwrap_or("?"),
-            view.base_mip_level,
-            view.level_count,
-            view.layer_count
-        ),
+        Object::ImageView(view) => {
+            let mut text = format!(
+                "image={} format={} type={} mip={}+{} layers={}",
+                label(capture, view.image),
+                names::format(view.format).unwrap_or("?"),
+                names::image_view_type(view.view_type).unwrap_or("?"),
+                view.base_mip_level,
+                view.level_count,
+                view.layer_count
+            );
+            let handles: Vec<String> = capture
+                .image_view_handles
+                .iter()
+                .filter(|(key, _)| key.view == entry.id)
+                .map(|(key, value)| {
+                    let sampler = key
+                        .sampler
+                        .map(|sampler| format!("+{}", label(capture, sampler)))
+                        .unwrap_or_default();
+                    format!(
+                        "{}{}:{}={value:#x}",
+                        names::descriptor_type(key.descriptor_type).unwrap_or("?"),
+                        sampler,
+                        if key.wide { "64" } else { "32" }
+                    )
+                })
+                .collect();
+            if !handles.is_empty() {
+                text.push_str(&format!(" nvxHandles={}", handles.join(",")));
+            }
+            if let Some(address) = capture.image_view_addresses.get(&entry.id) {
+                text.push_str(&format!(
+                    " nvxAddress={:#x}/{}",
+                    address.address,
+                    bytes(address.size)
+                ));
+            }
+            text
+        }
         Object::Sampler(sampler) => format!(
             "filter={}/{} address={}/{}/{} aniso={}({}) cmp={}({}) bias={} lod={},{} border={} unnormalized={}",
             names::filter(sampler.mag_filter).unwrap_or("?"),

@@ -111,6 +111,17 @@ pub type FnCmdDispatchGraphIndirectCountAmdx = unsafe extern "system" fn(
     vk::DeviceSize,
     vk::DeviceAddress,
 );
+pub type FnGetImageViewHandleNvx =
+    unsafe extern "system" fn(vk::Device, *const vk::ImageViewHandleInfoNVX<'_>) -> u32;
+pub type FnGetImageViewHandle64Nvx =
+    unsafe extern "system" fn(vk::Device, *const vk::ImageViewHandleInfoNVX<'_>) -> u64;
+pub type FnGetImageViewAddressNvx = unsafe extern "system" fn(
+    vk::Device,
+    vk::ImageView,
+    *mut vk::ImageViewAddressPropertiesNVX<'_>,
+) -> vk::Result;
+pub type FnGetDeviceCombinedImageSamplerIndexNvx =
+    unsafe extern "system" fn(vk::Device, u64, u64) -> u64;
 
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
@@ -285,6 +296,11 @@ pub struct OptionalCommands {
     pub cmd_dispatch_graph_amdx: Option<FnCmdDispatchGraphAmdx>,
     pub cmd_dispatch_graph_indirect_amdx: Option<FnCmdDispatchGraphIndirectAmdx>,
     pub cmd_dispatch_graph_indirect_count_amdx: Option<FnCmdDispatchGraphIndirectCountAmdx>,
+    pub get_image_view_handle_nvx: Option<FnGetImageViewHandleNvx>,
+    pub get_image_view_handle64_nvx: Option<FnGetImageViewHandle64Nvx>,
+    pub get_image_view_address_nvx: Option<FnGetImageViewAddressNvx>,
+    pub get_device_combined_image_sampler_index_nvx:
+        Option<FnGetDeviceCombinedImageSamplerIndexNvx>,
 }
 
 #[repr(C)]

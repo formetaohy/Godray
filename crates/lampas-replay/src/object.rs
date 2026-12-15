@@ -19,8 +19,8 @@ use lampas_model::vulkan::indirect::{
 };
 use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask, single_aspect_layout};
 use lampas_model::vulkan::{
-    Command, Content, ContentSnapshot, LayoutTransition, Object, SubresourceLayouts,
-    SubresourceRange,
+    Command, Content, ContentSnapshot, ImageViewAddress, ImageViewHandleKey, LayoutTransition,
+    Object, SubresourceLayouts, SubresourceRange,
 };
 
 use crate::context::{Context, image_layout};
@@ -513,6 +513,9 @@ pub struct Scene {
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
+    pub image_view_handles: BTreeMap<ImageViewHandleKey, u64>,
+    pub image_view_addresses: BTreeMap<ObjectId, ImageViewAddress>,
+    pub combined_image_sampler_indices: BTreeMap<(u32, u64, u64), u64>,
     pub indirect_layouts: HashMap<ObjectId, IndirectLayout>,
     pub indirect_execution_sets: HashMap<ObjectId, u64>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
@@ -707,6 +710,9 @@ impl Scene {
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
+            image_view_handles: BTreeMap::new(),
+            image_view_addresses: BTreeMap::new(),
+            combined_image_sampler_indices: BTreeMap::new(),
             indirect_layouts: HashMap::new(),
             indirect_execution_sets: HashMap::new(),
             views: HashMap::new(),
@@ -976,6 +982,7 @@ impl Scene {
                 )?;
             }
         }
+        scene.resolve_nvx_image_view_queries(federation, capture, warnings)?;
         for (content_frame, id) in capture.contents.keys().copied() {
             if content_frame == frame
                 && let Some(content) = capture.resource_content(frame, id)
@@ -986,6 +993,118 @@ impl Scene {
         }
 
         Ok(scene)
+    }
+
+    fn resolve_nvx_image_view_queries(
+        &mut self,
+        federation: &crate::federation::Federation,
+        capture: &Capture,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        for (key, captured) in &capture.image_view_handles {
+            let owner = self.owner(key.view)?;
+            let context = &federation.realms[owner];
+            let view = *self
+                .views
+                .get(&key.view)
+                .ok_or(Error::MissingObject(key.view.raw()))?;
+            let sampler = match key.sampler {
+                Some(id) => {
+                    if self.owner(id)? != owner {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "VK_NVX_image_view_handle queried image view #{} with sampler #{id} on another device, which replay cannot pair",
+                            key.view.raw()
+                        )));
+                    }
+                    *self
+                        .samplers
+                        .get(&id)
+                        .ok_or(Error::MissingObject(id.raw()))?
+                }
+                None => vk::Sampler::null(),
+            };
+            let info = vk::ImageViewHandleInfoNVX::default()
+                .image_view(view)
+                .descriptor_type(vk::DescriptorType::from_raw(key.descriptor_type as i32))
+                .sampler(sampler);
+            let replay = if key.wide {
+                let query = context
+                    .optional
+                    .get_image_view_handle64_nvx
+                    .ok_or(Error::MissingExtension("VK_NVX_image_view_handle"))?;
+                unsafe { query(context.device.handle(), &info) }
+            } else {
+                let query = context
+                    .optional
+                    .get_image_view_handle_nvx
+                    .ok_or(Error::MissingExtension("VK_NVX_image_view_handle"))?;
+                u64::from(unsafe { query(context.device.handle(), &info) })
+            };
+            if replay != *captured {
+                warnings.push(format!(
+                    "the replay device resolved the VK_NVX_image_view_handle handle for image view #{} differently from the capture ({captured:#x} captured, {replay:#x} replay); the opaque handle belongs to external interop and replay cannot substitute it",
+                    key.view.raw()
+                ));
+            }
+            self.image_view_handles.insert(*key, replay);
+        }
+        for (view_id, address) in &capture.image_view_addresses {
+            let owner = self.owner(address.view)?;
+            let context = &federation.realms[owner];
+            let view = *self
+                .views
+                .get(view_id)
+                .ok_or(Error::MissingObject(view_id.raw()))?;
+            let query = context
+                .optional
+                .get_image_view_address_nvx
+                .ok_or(Error::MissingExtension("VK_NVX_image_view_handle"))?;
+            let mut properties = vk::ImageViewAddressPropertiesNVX::default();
+            let result = unsafe { query(context.device.handle(), view, &mut properties) };
+            if result != vk::Result::SUCCESS {
+                return Err(Error::Vulkan {
+                    call: "vkGetImageViewAddressNVX",
+                    source: result,
+                });
+            }
+            if properties.device_address != address.address || properties.size != address.size {
+                warnings.push(format!(
+                    "the replay device resolved the VK_NVX_image_view_handle address of image view #{} differently from the capture ({:#x}/{:#x} captured, {:#x}/{:#x} replay); the opaque address belongs to external interop and replay cannot substitute it",
+                    view_id.raw(),
+                    address.address,
+                    address.size,
+                    properties.device_address,
+                    properties.size
+                ));
+            }
+            self.image_view_addresses.insert(
+                *view_id,
+                ImageViewAddress {
+                    view: *view_id,
+                    address: properties.device_address,
+                    size: properties.size,
+                },
+            );
+        }
+        for (&(device_index, image_view_index, sampler_index), &captured) in
+            &capture.combined_image_sampler_indices
+        {
+            let owner = device_index as usize;
+            let context = federation.realms.get(owner).ok_or(Error::NoDevice)?;
+            let query = context
+                .optional
+                .get_device_combined_image_sampler_index_nvx
+                .ok_or(Error::MissingExtension("VK_NVX_image_view_handle"))?;
+            let replay = unsafe { query(context.device.handle(), image_view_index, sampler_index) };
+            if replay != captured {
+                warnings.push(format!(
+                    "the replay device resolved the VK_NVX_image_view_handle combined image sampler index for indices ({image_view_index}, {sampler_index}) differently from the capture ({captured:#x} captured, {replay:#x} replay)"
+                ));
+            }
+            self.combined_image_sampler_indices
+                .insert((device_index, image_view_index, sampler_index), replay);
+        }
+        Ok(())
     }
 
     fn revalidate_external_plan(&mut self, capture: &Capture) {

@@ -227,6 +227,78 @@ fn report_summary_and_resources_expose_capture_structure() {
 }
 
 #[test]
+fn image_view_detail_reports_nvx_handles_and_address() {
+    use lampas_cli::report::detail;
+    use lampas_model::vulkan::{ImageView, ImageViewAddress, ImageViewHandleKey, Object};
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture
+        .objects
+        .insert(ObjectId::from_raw(1), None, "view".to_owned(), buffer(16));
+    capture.objects.insert(
+        ObjectId::from_raw(2),
+        None,
+        "sampler".to_owned(),
+        buffer(16),
+    );
+    capture.objects.insert(
+        ObjectId::from_raw(3),
+        None,
+        "iv".to_owned(),
+        Object::ImageView(ImageView {
+            image: ObjectId::from_raw(1),
+            format: 37,
+            view_type: 1,
+            aspects: 1,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+            components: [0; 4],
+            flags: 0,
+            usage: None,
+            min_lod: None,
+            slice: None,
+            ycbcr_conversion: None,
+        }),
+    );
+    capture.image_view_handles.insert(
+        ImageViewHandleKey {
+            view: ObjectId::from_raw(3),
+            descriptor_type: 2,
+            sampler: None,
+            wide: false,
+        },
+        0x8,
+    );
+    capture.image_view_handles.insert(
+        ImageViewHandleKey {
+            view: ObjectId::from_raw(3),
+            descriptor_type: 1,
+            sampler: Some(ObjectId::from_raw(2)),
+            wide: true,
+        },
+        0x0011_0000_0008,
+    );
+    capture.image_view_addresses.insert(
+        ObjectId::from_raw(3),
+        ImageViewAddress {
+            view: ObjectId::from_raw(3),
+            address: 0x700_0000,
+            size: 1024,
+        },
+    );
+    let entry = capture.objects.get(ObjectId::from_raw(3)).unwrap();
+    let text = detail(&capture, 0, entry);
+    assert!(text.contains("nvxHandles="), "{text}");
+    assert!(
+        text.contains("COMBINED_IMAGE_SAMPLER+sampler:64=0x1100000008"),
+        "{text}"
+    );
+    assert!(text.contains("SAMPLED_IMAGE:32=0x8"), "{text}");
+    assert!(text.contains("nvxAddress=0x7000000/1KiB"), "{text}");
+}
+
+#[test]
 fn multi_device_capture_attributes_resources_and_submissions() {
     let mut capture = Capture::blank(GraphicsApi::Vulkan);
     capture.devices.push(device_info());

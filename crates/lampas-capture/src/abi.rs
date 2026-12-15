@@ -227,6 +227,8 @@ pub fn verify() {
             same(crate::object::get_ray_tracing_shader_group_handles);
         let _: vk::PFN_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR =
             same(crate::object::get_ray_tracing_capture_replay_shader_group_handles);
+        let _: vk::PFN_vkGetImageViewHandleNVX = same(crate::object::get_image_view_handle_nvx);
+        let _: vk::PFN_vkGetImageViewAddressNVX = same(crate::object::get_image_view_address_nvx);
         let _: vk::PFN_vkBuildAccelerationStructuresKHR =
             same(crate::object::build_acceleration_structures);
         let _: vk::PFN_vkCopyAccelerationStructureKHR =

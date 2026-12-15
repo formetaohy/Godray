@@ -2043,6 +2043,8 @@ fn record_object_key(record: &Record) -> Option<ObjectId> {
         Record::DescriptorSetSnapshot { set, .. } => Some(*set),
         Record::DescriptorBufferSet { buffer, .. } => Some(*buffer),
         Record::ShaderGroupHandles { pipeline, .. } => Some(*pipeline),
+        Record::ImageViewHandle(handle) => Some(handle.key.view),
+        Record::ImageViewAddress(address) => Some(address.view),
         Record::AccelerationStructureBuilds { structure, .. } => Some(*structure),
         Record::LinearImageMemory(memory) => Some(memory.image),
         Record::ImageLayout(layout) => Some(layout.image),

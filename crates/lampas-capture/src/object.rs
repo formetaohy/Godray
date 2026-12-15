@@ -4777,6 +4777,169 @@ pub unsafe extern "system" fn get_buffer_device_address(
     address
 }
 
+pub unsafe extern "system" fn get_image_view_handle_nvx(
+    device: vk::Device,
+    info: *const vk::ImageViewHandleInfoNVX<'_>,
+) -> u32 {
+    let Some(next) = state::device_next(device) else {
+        return 0;
+    };
+    let Some(get) = next.get_image_view_handle_nvx else {
+        return 0;
+    };
+    let value = unsafe { get(device, info) };
+    record_image_view_handle_nvx(device, info, false, u64::from(value));
+    value
+}
+
+pub unsafe extern "system" fn get_image_view_handle64_nvx(
+    device: vk::Device,
+    info: *const vk::ImageViewHandleInfoNVX<'_>,
+) -> u64 {
+    let Some(next) = state::device_next(device) else {
+        return 0;
+    };
+    let Some(get) = next.get_image_view_handle64_nvx else {
+        return 0;
+    };
+    let value = unsafe { get(device, info) };
+    record_image_view_handle_nvx(device, info, true, value);
+    value
+}
+
+fn record_image_view_handle_nvx(
+    device: vk::Device,
+    info: *const vk::ImageViewHandleInfoNVX<'_>,
+    wide: bool,
+    value: u64,
+) {
+    if !state::tables().capturing() {
+        return;
+    }
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return;
+    };
+    if !info.p_next.is_null() {
+        state::warning_now(
+            "a VkImageViewHandleInfoNVX carried pNext structures, which lampas does not model, so it ignored them"
+                .to_owned(),
+        );
+    }
+    let view = state::object_id_of(ObjectKind::ImageView, handle_of(info.image_view));
+    if view.is_none() {
+        state::warning_now(
+            "vkGetImageViewHandleNVX queried an image view whose creation the capture did not record"
+                .to_owned(),
+        );
+        return;
+    }
+    let sampler = if info.sampler.is_null() {
+        None
+    } else {
+        let id = state::object_id_of(ObjectKind::Sampler, handle_of(info.sampler));
+        if id.is_none() {
+            state::warning_now(
+                "vkGetImageViewHandleNVX queried an image view with a sampler the capture did not record"
+                    .to_owned(),
+            );
+            return;
+        }
+        Some(id)
+    };
+    if state::device_index_of_handle(device.as_raw() as usize).is_none() {
+        state::warning_now(
+            "vkGetImageViewHandleNVX was called on a device the capture does not know".to_owned(),
+        );
+        return;
+    }
+    let record =
+        lampas_model::record::Record::ImageViewHandle(lampas_model::vulkan::ImageViewHandle {
+            key: lampas_model::vulkan::ImageViewHandleKey {
+                view,
+                descriptor_type: info.descriptor_type.as_raw() as u32,
+                sampler,
+                wide,
+            },
+            value,
+        });
+    state::tables().push_object_record_for(view, record);
+}
+
+pub unsafe extern "system" fn get_image_view_address_nvx(
+    device: vk::Device,
+    image_view: vk::ImageView,
+    properties: *mut vk::ImageViewAddressPropertiesNVX<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = next.get_image_view_address_nvx else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { get(device, image_view, properties) };
+    if result != vk::Result::SUCCESS || !state::tables().capturing() {
+        return result;
+    }
+    let Some(properties) = (unsafe { properties.as_ref() }) else {
+        return result;
+    };
+    if !properties.p_next.is_null() {
+        state::warning_now(
+            "a VkImageViewAddressPropertiesNVX carried pNext structures, which lampas does not model, so it ignored them"
+                .to_owned(),
+        );
+    }
+    let view = state::object_id_of(ObjectKind::ImageView, handle_of(image_view));
+    if view.is_none() {
+        state::warning_now(
+            "vkGetImageViewAddressNVX queried an image view whose creation the capture did not record"
+                .to_owned(),
+        );
+        return result;
+    }
+    state::tables().push_object_record_for(
+        view,
+        lampas_model::record::Record::ImageViewAddress(lampas_model::vulkan::ImageViewAddress {
+            view,
+            address: properties.device_address,
+            size: properties.size,
+        }),
+    );
+    result
+}
+
+pub unsafe extern "system" fn get_device_combined_image_sampler_index_nvx(
+    device: vk::Device,
+    image_view_index: u64,
+    sampler_index: u64,
+) -> u64 {
+    let Some(next) = state::device_next(device) else {
+        return 0;
+    };
+    let Some(get) = next.get_device_combined_image_sampler_index_nvx else {
+        return 0;
+    };
+    let index = unsafe { get(device, image_view_index, sampler_index) };
+    if state::tables().capturing() {
+        let Some(device_index) = state::device_index_of_handle(device.as_raw() as usize) else {
+            state::warning_now(
+                "vkGetDeviceCombinedImageSamplerIndexNVX was called on a device the capture does not know"
+                    .to_owned(),
+            );
+            return index;
+        };
+        state::tables().push_meta_record(lampas_model::record::Record::CombinedImageSamplerIndex(
+            lampas_model::vulkan::CombinedImageSamplerIndex {
+                device: device_index,
+                image_view_index,
+                sampler_index,
+                index,
+            },
+        ));
+    }
+    index
+}
+
 pub unsafe extern "system" fn create_ray_tracing_pipelines(
     device: vk::Device,
     _deferred_operation: vk::DeferredOperationKHR,

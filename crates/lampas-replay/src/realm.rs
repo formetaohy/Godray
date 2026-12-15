@@ -1021,6 +1021,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_dispatch_graph_amdx: None,
         cmd_dispatch_graph_indirect_amdx: None,
         cmd_dispatch_graph_indirect_count_amdx: None,
+        get_image_view_handle_nvx: None,
+        get_image_view_handle64_nvx: None,
+        get_image_view_address_nvx: None,
+        get_device_combined_image_sampler_index_nvx: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1388,6 +1392,13 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(
         bind_data_graph_pipeline_session_memory_arm,
         c"vkBindDataGraphPipelineSessionMemoryARM"
+    );
+    extended!(get_image_view_handle_nvx, c"vkGetImageViewHandleNVX");
+    extended!(get_image_view_handle64_nvx, c"vkGetImageViewHandle64NVX");
+    extended!(get_image_view_address_nvx, c"vkGetImageViewAddressNVX");
+    extended!(
+        get_device_combined_image_sampler_index_nvx,
+        c"vkGetDeviceCombinedImageSamplerIndexNVX"
     );
     extended!(cmd_dispatch_data_graph_arm, c"vkCmdDispatchDataGraphARM");
     extended!(

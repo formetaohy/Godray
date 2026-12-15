@@ -357,6 +357,16 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         | b"vkGetBufferDeviceAddressEXT" => {
             entry(crate::object::get_buffer_device_address as *const ())
         }
+        b"vkGetImageViewHandleNVX" => entry(crate::object::get_image_view_handle_nvx as *const ()),
+        b"vkGetImageViewHandle64NVX" => {
+            entry(crate::object::get_image_view_handle64_nvx as *const ())
+        }
+        b"vkGetImageViewAddressNVX" => {
+            entry(crate::object::get_image_view_address_nvx as *const ())
+        }
+        b"vkGetDeviceCombinedImageSamplerIndexNVX" => {
+            entry(crate::object::get_device_combined_image_sampler_index_nvx as *const ())
+        }
         b"vkBuildAccelerationStructuresKHR" => {
             entry(crate::object::build_acceleration_structures as *const ())
         }

@@ -721,6 +721,60 @@ fn recording_inheritance_round_trips_tile_shading() {
 }
 
 #[test]
+fn nvx_image_view_handle_records_round_trip() {
+    use lampas_model::vulkan::{
+        CombinedImageSamplerIndex, ImageViewAddress, ImageViewHandle, ImageViewHandleKey,
+    };
+    let handle = Record::ImageViewHandle(ImageViewHandle {
+        key: ImageViewHandleKey {
+            view: ObjectId::from_raw(7),
+            descriptor_type: vk_descriptor_type::COMBINED_IMAGE_SAMPLER,
+            sampler: Some(ObjectId::from_raw(8)),
+            wide: true,
+        },
+        value: 0x0011_0000_000a,
+    });
+    assert_eq!(handle.chunk_id(), ids::IMAGE_VIEW_HANDLE);
+    assert_eq!(handle.category(), Category::Metadata);
+    let decoded = round_trip(&handle);
+    let Record::ImageViewHandle(decoded) = decoded else {
+        panic!("expected image view handle");
+    };
+    assert_eq!(decoded.key.view, ObjectId::from_raw(7));
+    assert_eq!(decoded.key.descriptor_type, 1);
+    assert_eq!(decoded.key.sampler, Some(ObjectId::from_raw(8)));
+    assert!(decoded.key.wide);
+    assert_eq!(decoded.value, 0x0011_0000_000a);
+
+    let address = Record::ImageViewAddress(ImageViewAddress {
+        view: ObjectId::from_raw(7),
+        address: 0x700_0000,
+        size: 1024,
+    });
+    assert_eq!(address.chunk_id(), ids::IMAGE_VIEW_ADDRESS);
+    assert_eq!(round_trip(&address).chunk_id(), ids::IMAGE_VIEW_ADDRESS);
+
+    let combined = Record::CombinedImageSamplerIndex(CombinedImageSamplerIndex {
+        device: 1,
+        image_view_index: 2,
+        sampler_index: 3,
+        index: 0x0000_0003_0000_0002,
+    });
+    assert_eq!(combined.chunk_id(), ids::COMBINED_IMAGE_SAMPLER_INDEX);
+    let Record::CombinedImageSamplerIndex(decoded) = round_trip(&combined) else {
+        panic!("expected combined image sampler index");
+    };
+    assert_eq!(decoded.device, 1);
+    assert_eq!(decoded.image_view_index, 2);
+    assert_eq!(decoded.sampler_index, 3);
+    assert_eq!(decoded.index, 0x0000_0003_0000_0002);
+}
+
+mod vk_descriptor_type {
+    pub const COMBINED_IMAGE_SAMPLER: u32 = 1;
+}
+
+#[test]
 fn indirect_acceleration_layout_record_round_trips_and_reports_identity() {
     use lampas_model::vulkan::{AddressPatch, ExecutionLayout, ResourceRange};
     let record = Record::IndirectAccelerationLayout {

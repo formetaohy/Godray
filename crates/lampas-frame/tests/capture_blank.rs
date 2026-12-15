@@ -59,6 +59,68 @@ fn capture_loads_application_driver_state_records() {
 }
 
 #[test]
+fn capture_loads_nvx_image_view_handle_records() {
+    use lampas_model::vulkan::{
+        CombinedImageSamplerIndex, ImageViewAddress, ImageViewHandle, ImageViewHandleKey,
+    };
+    let directory = std::env::temp_dir().join(format!("lampas-frame-nvx-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let handle = ImageViewHandle {
+        key: ImageViewHandleKey {
+            view: id(5),
+            descriptor_type: 2,
+            sampler: None,
+            wide: false,
+        },
+        value: 8,
+    };
+    let address = ImageViewAddress {
+        view: id(5),
+        address: 0x700_0000,
+        size: 1024,
+    };
+    let combined = CombinedImageSamplerIndex {
+        device: 0,
+        image_view_index: 1,
+        sampler_index: 2,
+        index: 0x0000_0002_0000_0001,
+    };
+    for record in [
+        Record::ImageViewHandle(handle),
+        Record::ImageViewAddress(address),
+        Record::CombinedImageSamplerIndex(combined),
+    ] {
+        objects
+            .push(
+                record.chunk_id(),
+                Category::Metadata,
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    let capture = Capture::load_metadata(&path).unwrap();
+    assert_eq!(capture.image_view_handles.get(&handle.key), Some(&8));
+    assert_eq!(capture.image_view_addresses.get(&id(5)), Some(&address));
+    assert_eq!(
+        capture.combined_image_sampler_indices.get(&(0, 1, 2)),
+        Some(&0x0000_0002_0000_0001)
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn capture_table_tracks_content_objects_and_lossy_summary() {
     let capture = Capture::blank(GraphicsApi::Vulkan);
     assert!(capture.frames.is_empty());
