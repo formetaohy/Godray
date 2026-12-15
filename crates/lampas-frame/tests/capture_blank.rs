@@ -145,6 +145,7 @@ fn capture_table_tracks_content_objects_and_lossy_summary() {
         Object::Buffer(Buffer {
             size: 64,
             usage: 0,
+            usage_flags2: false,
             flags: 0,
             sharing_mode: 0,
             queue_families: Vec::new(),

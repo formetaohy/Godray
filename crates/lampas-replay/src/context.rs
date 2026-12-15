@@ -133,7 +133,51 @@ pub struct OptionalCommands {
     pub destroy_optical_flow_session: Option<vk::PFN_vkDestroyOpticalFlowSessionNV>,
     pub bind_optical_flow_session_image: Option<vk::PFN_vkBindOpticalFlowSessionImageNV>,
     pub cmd_optical_flow_execute: Option<vk::PFN_vkCmdOpticalFlowExecuteNV>,
+    pub cmd_copy_memory_indirect_khr: Option<crate::address::FnCmdCopyMemoryIndirectKhr>,
+    pub cmd_copy_memory_indirect_nv: Option<crate::address::FnCmdCopyMemoryIndirectNv>,
+    pub cmd_copy_memory_to_image_indirect_khr:
+        Option<crate::address::FnCmdCopyMemoryToImageIndirectKhr>,
+    pub cmd_copy_memory_to_image_indirect_nv:
+        Option<crate::address::FnCmdCopyMemoryToImageIndirectNv>,
+    pub cmd_decompress_memory_ext: Option<crate::address::FnCmdDecompressMemoryExt>,
+    pub cmd_decompress_memory_indirect_count_ext:
+        Option<crate::address::FnCmdDecompressMemoryIndirectCountExt>,
+    pub cmd_decompress_memory_nv: Option<crate::address::FnCmdDecompressMemoryNv>,
+    pub cmd_decompress_memory_indirect_count_nv:
+        Option<crate::address::FnCmdDecompressMemoryIndirectCountNv>,
+    pub cmd_set_performance_marker_intel: Option<crate::address::FnCmdSetPerformanceMarkerIntel>,
+    pub cmd_set_performance_override_intel:
+        Option<crate::address::FnCmdSetPerformanceOverrideIntel>,
+    pub cmd_set_performance_stream_marker_intel:
+        Option<crate::address::FnCmdSetPerformanceStreamMarkerIntel>,
 }
+
+#[repr(C)]
+pub struct PerformanceMarkerInfoIntel {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub marker: u64,
+}
+
+#[repr(C)]
+pub struct PerformanceOverrideInfoIntel {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub ty: i32,
+    pub enable: vk::Bool32,
+    pub parameter: u64,
+}
+
+#[repr(C)]
+pub struct PerformanceStreamMarkerInfoIntel {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub marker: u32,
+}
+
+pub const STRUCTURE_TYPE_PERFORMANCE_MARKER_INFO_INTEL: i32 = 1_000_210_002;
+pub const STRUCTURE_TYPE_PERFORMANCE_OVERRIDE_INFO_INTEL: i32 = 1_000_210_004;
+pub const STRUCTURE_TYPE_PERFORMANCE_STREAM_MARKER_INFO_INTEL: i32 = 1_000_210_003;
 
 #[repr(C)]
 pub struct ResourceDescriptorInfo {

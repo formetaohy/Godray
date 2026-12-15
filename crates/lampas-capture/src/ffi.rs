@@ -1629,6 +1629,23 @@ pub struct DeviceNext {
         Option<crate::address::FnCmdDrawMeshTasksIndirectCount2>,
     pub cmd_fill_memory: Option<crate::address::FnCmdFillMemory>,
     pub cmd_update_memory: Option<crate::address::FnCmdUpdateMemory>,
+    pub cmd_copy_memory_indirect_khr: Option<crate::address::FnCmdCopyMemoryIndirectKhr>,
+    pub cmd_copy_memory_indirect_nv: Option<crate::address::FnCmdCopyMemoryIndirectNv>,
+    pub cmd_copy_memory_to_image_indirect_khr:
+        Option<crate::address::FnCmdCopyMemoryToImageIndirectKhr>,
+    pub cmd_copy_memory_to_image_indirect_nv:
+        Option<crate::address::FnCmdCopyMemoryToImageIndirectNv>,
+    pub cmd_decompress_memory_ext: Option<crate::address::FnCmdDecompressMemoryExt>,
+    pub cmd_decompress_memory_indirect_count_ext:
+        Option<crate::address::FnCmdDecompressMemoryIndirectCountExt>,
+    pub cmd_decompress_memory_nv: Option<crate::address::FnCmdDecompressMemoryNv>,
+    pub cmd_decompress_memory_indirect_count_nv:
+        Option<crate::address::FnCmdDecompressMemoryIndirectCountNv>,
+    pub cmd_set_performance_marker_intel: Option<crate::address::FnCmdSetPerformanceMarkerIntel>,
+    pub cmd_set_performance_override_intel:
+        Option<crate::address::FnCmdSetPerformanceOverrideIntel>,
+    pub cmd_set_performance_stream_marker_intel:
+        Option<crate::address::FnCmdSetPerformanceStreamMarkerIntel>,
     pub cmd_begin_conditional_rendering2: Option<crate::address::FnCmdBeginConditionalRendering2>,
     pub cmd_write_marker_to_memory_amd: Option<crate::address::FnCmdWriteMarkerToMemoryAmd>,
     pub create_acceleration_structure2: Option<crate::address::FnCreateAccelerationStructure2>,
@@ -2067,6 +2084,29 @@ impl DeviceNext {
                 ),
                 cmd_fill_memory: load_optional!(c"vkCmdFillMemoryKHR"),
                 cmd_update_memory: load_optional!(c"vkCmdUpdateMemoryKHR"),
+                cmd_copy_memory_indirect_khr: load_optional!(c"vkCmdCopyMemoryIndirectKHR"),
+                cmd_copy_memory_indirect_nv: load_optional!(c"vkCmdCopyMemoryIndirectNV"),
+                cmd_copy_memory_to_image_indirect_khr: load_optional!(
+                    c"vkCmdCopyMemoryToImageIndirectKHR"
+                ),
+                cmd_copy_memory_to_image_indirect_nv: load_optional!(
+                    c"vkCmdCopyMemoryToImageIndirectNV"
+                ),
+                cmd_decompress_memory_ext: load_optional!(c"vkCmdDecompressMemoryEXT"),
+                cmd_decompress_memory_indirect_count_ext: load_optional!(
+                    c"vkCmdDecompressMemoryIndirectCountEXT"
+                ),
+                cmd_decompress_memory_nv: load_optional!(c"vkCmdDecompressMemoryNV"),
+                cmd_decompress_memory_indirect_count_nv: load_optional!(
+                    c"vkCmdDecompressMemoryIndirectCountNV"
+                ),
+                cmd_set_performance_marker_intel: load_optional!(c"vkCmdSetPerformanceMarkerINTEL"),
+                cmd_set_performance_override_intel: load_optional!(
+                    c"vkCmdSetPerformanceOverrideINTEL"
+                ),
+                cmd_set_performance_stream_marker_intel: load_optional!(
+                    c"vkCmdSetPerformanceStreamMarkerINTEL"
+                ),
                 cmd_begin_conditional_rendering2: load_optional!(
                     c"vkCmdBeginConditionalRendering2EXT"
                 ),

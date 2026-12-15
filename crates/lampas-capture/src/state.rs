@@ -681,9 +681,27 @@ pub struct RecordingScan {
     pub range_arrays: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
     pub instance_pointers: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
     pub dgc_tokens: JournalSnapshot<DgcTokenRange>,
+    pub memory_indirect: JournalSnapshot<MemoryIndirectRequest>,
     pub transfer_writes: JournalSnapshot<WriteNote>,
     pub shader_writes: bool,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryIndirectRequest {
+    pub ordinal: u32,
+    pub kind: u8,
+    pub commands: lampas_model::vulkan::BufferSlice,
+    pub count: Option<lampas_model::vulkan::BufferSlice>,
+    pub copy_count: u32,
+    pub commands_size: u64,
+    pub stride: u64,
+    pub max_count: Option<u32>,
+}
+
+pub const MEMORY_INDIRECT_COPY_MEMORY: u8 = 0;
+pub const MEMORY_INDIRECT_COPY_IMAGE: u8 = 1;
+pub const MEMORY_INDIRECT_DECOMPRESS_NV: u8 = 2;
+pub const MEMORY_INDIRECT_DECOMPRESS_EXT: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub enum WriteNote {
@@ -745,6 +763,7 @@ pub struct RecordingState {
     pub range_arrays: JournalVec<(lampas_core::ObjectId, u64, u64)>,
     pub instance_pointers: JournalVec<(lampas_core::ObjectId, u64, u64)>,
     pub dgc_tokens: JournalVec<DgcTokenRange>,
+    pub memory_indirect: JournalVec<MemoryIndirectRequest>,
     pub transfer_writes: JournalVec<WriteNote>,
     pub shader_writes: bool,
     pub commands: u32,
@@ -766,6 +785,7 @@ impl RecordingState {
             range_arrays: JournalVec::new(),
             instance_pointers: JournalVec::new(),
             dgc_tokens: JournalVec::new(),
+            memory_indirect: JournalVec::new(),
             transfer_writes: JournalVec::new(),
             shader_writes: false,
             commands: 0,
@@ -835,6 +855,7 @@ impl RecordingBuffer {
             range_arrays: self.state.range_arrays.seal(),
             instance_pointers: self.state.instance_pointers.seal(),
             dgc_tokens: self.state.dgc_tokens.seal(),
+            memory_indirect: self.state.memory_indirect.seal(),
             transfer_writes: self.state.transfer_writes.seal(),
             shader_writes: self.state.shader_writes,
         });
@@ -2394,8 +2415,9 @@ pub fn probe_buffer_address_shared(device: vk::Device, buffer: vk::Buffer) {
         return;
     };
     let flags = vk::BufferCreateFlags::from_raw(object.flags);
-    if object.usage & vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() == 0
-        || flags.contains(vk::BufferCreateFlags::SPARSE_BINDING)
+    if !object.contains_usage(u64::from(
+        vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+    )) || flags.contains(vk::BufferCreateFlags::SPARSE_BINDING)
     {
         return;
     }

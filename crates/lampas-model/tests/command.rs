@@ -997,3 +997,170 @@ fn cooperative_vector_conversion_commands_round_trip_all_fields() {
         "ConvertCooperativeVectorMatrix(1 conversions)"
     );
 }
+
+#[test]
+fn memory_indirect_decompression_and_intel_marker_commands_round_trip() {
+    let decode = |bytes: Vec<u8>| {
+        let mut reader = Reader::new(&bytes);
+        let command = Command::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        command
+    };
+    let slice = |buffer: u32, offset: u64| BufferSlice {
+        buffer: ObjectId::from_raw(buffer),
+        offset,
+    };
+
+    let mut writer = Writer::new();
+    writer.u8(tag::COPY_MEMORY_INDIRECT);
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &slice(3, 32));
+    writer.u32(2);
+    writer.u64(32);
+    writer.u32(1);
+    writer.u32(4);
+    lampas_model::vulkan::command::put_optional_u64(&mut writer, Some(64));
+    let command = decode(writer.finish());
+    let Command::CopyMemoryIndirect {
+        commands,
+        copy_count,
+        stride,
+        source_flags,
+        destination_flags,
+        range_size,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*commands, slice(3, 32));
+    assert_eq!((*copy_count, *stride), (2, 32));
+    assert_eq!((*source_flags, *destination_flags), (1, 4));
+    assert_eq!(*range_size, Some(64));
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "CopyMemoryIndirect(2 copies, stride 32, flags 0x1/0x4, range Some(64))"
+    );
+
+    let layers = vec![SubresourceLayers {
+        aspect: 1,
+        mip_level: 2,
+        base_array_layer: 3,
+        layer_count: 1,
+    }];
+    let mut writer = Writer::new();
+    writer.u8(tag::COPY_MEMORY_TO_IMAGE_INDIRECT);
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &slice(7, 0));
+    writer.u32(1);
+    writer.u64(64);
+    writer.u32(1);
+    lampas_model::vulkan::command::put_optional_u64(&mut writer, None);
+    lampas_model::vulkan::command::put_object(&mut writer, ObjectId::from_raw(18));
+    writer.u32(6);
+    writer.count(layers.len()).unwrap();
+    for layer in &layers {
+        lampas_model::vulkan::command::put_layers(&mut writer, layer);
+    }
+    let command = decode(writer.finish());
+    let Command::CopyMemoryToImageIndirect {
+        commands,
+        copy_count,
+        stride,
+        source_flags,
+        range_size,
+        image,
+        image_layout,
+        subresources,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*commands, slice(7, 0));
+    assert_eq!((*copy_count, *stride, *source_flags), (1, 64, 1));
+    assert_eq!(*range_size, None);
+    assert_eq!(*image, ObjectId::from_raw(18));
+    assert_eq!(*image_layout, 6);
+    assert_eq!(subresources.len(), 1);
+    assert_eq!(subresources[0].aspect, 1);
+    assert_eq!(subresources[0].mip_level, 2);
+    assert_eq!(subresources[0].base_array_layer, 3);
+    assert_eq!(subresources[0].layer_count, 1);
+    assert!(command.is_action());
+
+    let regions = vec![lampas_model::vulkan::MemoryDecompressionRegion {
+        source: slice(4, 8),
+        destination: slice(5, 16),
+        compressed_size: 388,
+        decompressed_size: 256,
+        method: 1,
+    }];
+    let mut writer = Writer::new();
+    writer.u8(tag::DECOMPRESS_MEMORY);
+    writer.count(regions.len()).unwrap();
+    for region in &regions {
+        lampas_model::vulkan::command::put_memory_decompression_region(&mut writer, region);
+    }
+    let command = decode(writer.finish());
+    let Command::DecompressMemory { regions: decoded } = &command else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].source, slice(4, 8));
+    assert_eq!(decoded[0].destination, slice(5, 16));
+    assert_eq!(
+        (decoded[0].compressed_size, decoded[0].decompressed_size),
+        (388, 256)
+    );
+    assert_eq!(decoded[0].method, 1);
+    assert!(command.is_action());
+    assert_eq!(command.to_string(), "DecompressMemory(1 regions)");
+
+    let mut writer = Writer::new();
+    writer.u8(tag::DECOMPRESS_MEMORY_INDIRECT);
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &slice(8, 0));
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &slice(9, 4));
+    writer.u32(48);
+    lampas_model::vulkan::command::put_optional_u64(&mut writer, Some(1));
+    lampas_model::vulkan::command::put_optional_u32(&mut writer, Some(4));
+    let command = decode(writer.finish());
+    let Command::DecompressMemoryIndirect {
+        commands,
+        count,
+        stride,
+        method,
+        max_count,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*commands, slice(8, 0));
+    assert_eq!(*count, slice(9, 4));
+    assert_eq!(*stride, 48);
+    assert_eq!((*method, *max_count), (Some(1), Some(4)));
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "DecompressMemoryIndirect(stride 48, method Some(1), max Some(4))"
+    );
+
+    let mut writer = Writer::new();
+    writer.u8(tag::SET_PERFORMANCE_MARKER_INTEL);
+    writer.u64(0x1234);
+    let command = decode(writer.finish());
+    assert!(!command.is_action());
+    assert_eq!(command.to_string(), "SetPerformanceMarkerINTEL(0x1234)");
+    let mut writer = Writer::new();
+    writer.u8(tag::SET_PERFORMANCE_OVERRIDE_INTEL);
+    writer.u32(1);
+    writer.bool(true);
+    writer.u64(9);
+    let command = decode(writer.finish());
+    assert_eq!(
+        command.to_string(),
+        "SetPerformanceOverrideINTEL(type 1, enable true, parameter 0x9)"
+    );
+    let mut writer = Writer::new();
+    writer.u8(tag::SET_PERFORMANCE_STREAM_MARKER_INTEL);
+    writer.u32(7);
+    let command = decode(writer.finish());
+    assert_eq!(command.to_string(), "SetPerformanceStreamMarkerINTEL(0x7)");
+}

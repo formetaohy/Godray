@@ -578,7 +578,9 @@ impl Layer {
                 recording: scan.recording,
                 dispatches: scan.dispatches.clone(),
                 range_arrays: scan.range_arrays.clone(),
+                memory: scan.memory.clone(),
                 reads: Default::default(),
+                memory_reads: Default::default(),
             };
             let mut regions = Vec::new();
             for declaration in &scan.declarations {
@@ -1380,7 +1382,9 @@ impl Layer {
                 if matches!(
                     buffer,
                     Some(Object::Buffer(object))
-                        if object.usage & vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() != 0
+                        if object.contains_usage(u64::from(
+                            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+                        ))
                 ) {
                     targets.insert(owner.resource);
                 }

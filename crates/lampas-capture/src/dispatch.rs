@@ -574,6 +574,33 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdCopyMemoryKHR" => entry(crate::command::copy_memory as *const ()),
         b"vkCmdCopyMemoryToImageKHR" => entry(crate::command::copy_memory_to_image as *const ()),
         b"vkCmdCopyImageToMemoryKHR" => entry(crate::command::copy_image_to_memory as *const ()),
+        b"vkCmdCopyMemoryIndirectKHR" => {
+            entry(crate::command::copy_memory_indirect_khr as *const ())
+        }
+        b"vkCmdCopyMemoryIndirectNV" => entry(crate::command::copy_memory_indirect_nv as *const ()),
+        b"vkCmdCopyMemoryToImageIndirectKHR" => {
+            entry(crate::command::copy_memory_to_image_indirect_khr as *const ())
+        }
+        b"vkCmdCopyMemoryToImageIndirectNV" => {
+            entry(crate::command::copy_memory_to_image_indirect_nv as *const ())
+        }
+        b"vkCmdDecompressMemoryNV" => entry(crate::command::decompress_memory_nv as *const ()),
+        b"vkCmdDecompressMemoryIndirectCountNV" => {
+            entry(crate::command::decompress_memory_indirect_count_nv as *const ())
+        }
+        b"vkCmdDecompressMemoryEXT" => entry(crate::command::decompress_memory_ext as *const ()),
+        b"vkCmdDecompressMemoryIndirectCountEXT" => {
+            entry(crate::command::decompress_memory_indirect_count_ext as *const ())
+        }
+        b"vkCmdSetPerformanceMarkerINTEL" => {
+            entry(crate::command::set_performance_marker_intel as *const ())
+        }
+        b"vkCmdSetPerformanceOverrideINTEL" => {
+            entry(crate::command::set_performance_override_intel as *const ())
+        }
+        b"vkCmdSetPerformanceStreamMarkerINTEL" => {
+            entry(crate::command::set_performance_stream_marker_intel as *const ())
+        }
         b"vkCmdConvertCooperativeVectorMatrixEXT" | b"vkCmdConvertCooperativeVectorMatrixNV" => {
             entry(crate::command::convert_cooperative_vector_matrix as *const ())
         }

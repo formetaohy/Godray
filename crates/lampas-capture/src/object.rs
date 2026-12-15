@@ -125,15 +125,9 @@ pub unsafe extern "system" fn create_buffer(
         .map(|info| *info)
     };
     let effective = usage2
-        .map(|info| info.usage.as_raw() as u32)
-        .unwrap_or(original.usage.as_raw());
-    if usage2.is_some_and(|info| info.usage.as_raw() > u64::from(u32::MAX)) {
-        state::blocker_now(
-            "vkCreateBuffer used VkBufferUsageFlags2 bits above the capture model's 32-bit usage, so replay cannot preserve every usage bit"
-                .to_owned(),
-        );
-    }
-    let micromap_storage = effective & MICROMAP_STORAGE_USAGE != 0;
+        .map(|info| info.usage.as_raw())
+        .unwrap_or_else(|| u64::from(original.usage.as_raw()));
+    let micromap_storage = effective & u64::from(MICROMAP_STORAGE_USAGE) != 0;
     let patches = with_usage(&original);
     let capturing = state::tables().capturing();
     let patched = capturing && (usage2.is_some() || patches.usage != original.usage);
@@ -157,13 +151,13 @@ pub unsafe extern "system" fn create_buffer(
         return result;
     }
     let mut used = if usage2.is_some() {
-        let mut usage = effective | TRANSFER_USAGE.as_raw();
+        let mut usage = effective | u64::from(TRANSFER_USAGE.as_raw());
         if micromap_storage {
-            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw();
+            usage |= u64::from(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw());
         }
         usage
     } else {
-        patches.usage.as_raw()
+        u64::from(patches.usage.as_raw())
     };
     if patched && result != vk::Result::SUCCESS {
         result = unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
@@ -172,14 +166,15 @@ pub unsafe extern "system" fn create_buffer(
     if result != vk::Result::SUCCESS {
         return result;
     }
-    let readable = used & vk::BufferUsageFlags::TRANSFER_SRC.as_raw() != 0;
+    let readable = used & u64::from(vk::BufferUsageFlags::TRANSFER_SRC.as_raw()) != 0;
     let created = unsafe { *buffer };
     let sparse = original
         .flags
         .contains(vk::BufferCreateFlags::SPARSE_BINDING);
-    let mut model = original;
-    model.usage = vk::BufferUsageFlags::from_raw(used);
-    let object = Object::Buffer(translate::buffer(&model));
+    let mut object_model = translate::buffer(&original);
+    object_model.usage = used;
+    object_model.usage_flags2 = usage2.is_some();
+    let object = Object::Buffer(object_model);
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
         size: original.size,
@@ -3304,7 +3299,7 @@ fn note_bda_binding(buffer: lampas_core::ObjectId, memory: lampas_core::ObjectId
         Some(Object::Buffer(object)) => object.usage,
         _ => 0,
     };
-    if usage & vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() != 0 {
+    if usage & u64::from(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw()) != 0 {
         crate::writerproof::note_bda_binding(memory);
     }
 }

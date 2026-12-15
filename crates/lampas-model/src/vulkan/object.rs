@@ -319,7 +319,8 @@ impl Object {
 #[derive(Clone, Debug)]
 pub struct Buffer {
     pub size: u64,
-    pub usage: u32,
+    pub usage: u64,
+    pub usage_flags2: bool,
     pub flags: u32,
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
@@ -332,9 +333,14 @@ impl Buffer {
         self.flags & SPARSE_BINDING_FLAG != 0
     }
 
+    pub fn contains_usage(&self, usage: u64) -> bool {
+        self.usage & usage == usage
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.size);
-        writer.u32(self.usage);
+        writer.u64(self.usage);
+        writer.bool(self.usage_flags2);
         writer.u32(self.flags);
         writer.u32(self.sharing_mode);
         put_vec(writer, &self.queue_families, |writer, value| {
@@ -349,7 +355,8 @@ impl Buffer {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             size: reader.u64()?,
-            usage: reader.u32()?,
+            usage: reader.u64()?,
+            usage_flags2: reader.bool()?,
             flags: reader.u32()?,
             sharing_mode: reader.u32()?,
             queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,

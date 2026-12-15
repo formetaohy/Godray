@@ -232,6 +232,7 @@ fn pointer_capture() -> Capture {
             Object::Buffer(Buffer {
                 size,
                 usage: 0,
+                usage_flags2: false,
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),

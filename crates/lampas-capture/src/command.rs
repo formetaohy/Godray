@@ -4,9 +4,11 @@ use lampas_core::ObjectKind;
 use crate::address::{
     BindIndexBuffer3Info, BindTransformFeedbackBuffer2Info, BindVertexBuffer3Info,
     ConditionalRenderingBeginInfo2, CopyDeviceMemoryImageInfo, CopyDeviceMemoryInfo,
-    DeviceAddressRange, DispatchIndirect2Info, DrawIndirect2Info, DrawIndirectCount2Info,
-    MemoryMarkerInfoAmd, STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
-    StridedDeviceAddressRange,
+    CopyMemoryIndirectInfoKhr, CopyMemoryToImageIndirectInfoKhr, DecompressMemoryInfoExt,
+    DecompressMemoryRegionNv, DeviceAddressRange, DispatchIndirect2Info, DrawIndirect2Info,
+    DrawIndirectCount2Info, MemoryMarkerInfoAmd, PerformanceMarkerInfoIntel,
+    PerformanceOverrideInfoIntel, PerformanceStreamMarkerInfoIntel,
+    STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT, StridedDeviceAddressRange,
 };
 use crate::state;
 
@@ -2692,6 +2694,528 @@ pub unsafe extern "system" fn update_memory(
         },
         || {},
     );
+}
+
+pub unsafe extern "system" fn copy_memory_indirect_khr(
+    command_buffer: vk::CommandBuffer,
+    info: *const CopyMemoryIndirectInfoKhr,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_copy_memory_indirect_khr,
+                "vkCmdCopyMemoryIndirectKHR",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            warn_unmodeled_chain("vkCmdCopyMemoryIndirectKHR", info.p_next);
+            if info.copy_count == 0 {
+                return;
+            }
+            let range = info.copy_address_range;
+            let Some(commands) =
+                crate::emit::transfer::resolve_slice(range.address, "vkCmdCopyMemoryIndirectKHR")
+            else {
+                state::blocker_now(
+                    "vkCmdCopyMemoryIndirectKHR uses a null copy address range, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            };
+            crate::emit::memory_indirect::copy_memory_indirect(
+                entry,
+                commands,
+                info.copy_count,
+                range.stride,
+                info.src_copy_flags,
+                info.dst_copy_flags,
+                Some(range.size),
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_memory_indirect_nv(
+    command_buffer: vk::CommandBuffer,
+    copy_buffer_address: vk::DeviceAddress,
+    copy_count: u32,
+    stride: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_copy_memory_indirect_nv,
+                "vkCmdCopyMemoryIndirectNV",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, copy_buffer_address, copy_count, stride) };
+            if copy_count == 0 {
+                return;
+            }
+            let Some(commands) = crate::emit::transfer::resolve_slice(
+                copy_buffer_address,
+                "vkCmdCopyMemoryIndirectNV",
+            ) else {
+                state::blocker_now(
+                    "vkCmdCopyMemoryIndirectNV uses a null copy buffer address, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            };
+            crate::emit::memory_indirect::copy_memory_indirect(
+                entry,
+                commands,
+                copy_count,
+                u64::from(stride),
+                0,
+                0,
+                None,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_memory_to_image_indirect_khr(
+    command_buffer: vk::CommandBuffer,
+    info: *const CopyMemoryToImageIndirectInfoKhr,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_copy_memory_to_image_indirect_khr,
+                "vkCmdCopyMemoryToImageIndirectKHR",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            warn_unmodeled_chain("vkCmdCopyMemoryToImageIndirectKHR", info.p_next);
+            if info.copy_count == 0 {
+                return;
+            }
+            if info.p_image_subresources.is_null() {
+                state::blocker_now(
+                    "vkCmdCopyMemoryToImageIndirectKHR carries no image subresource list, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            }
+            let range = info.copy_address_range;
+            let Some(commands) = crate::emit::transfer::resolve_slice(
+                range.address,
+                "vkCmdCopyMemoryToImageIndirectKHR",
+            ) else {
+                state::blocker_now(
+                    "vkCmdCopyMemoryToImageIndirectKHR uses a null copy address range, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            };
+            let subresources = unsafe {
+                std::slice::from_raw_parts(info.p_image_subresources, info.copy_count as usize)
+            }
+            .iter()
+            .map(crate::emit::subresource_layers)
+            .collect::<Vec<_>>();
+            let image = state::object_id_of(ObjectKind::Image, handle_of(info.dst_image));
+            crate::emit::memory_indirect::copy_memory_to_image_indirect(
+                entry,
+                commands,
+                info.copy_count,
+                range.stride,
+                info.src_copy_flags,
+                Some(range.size),
+                image,
+                info.dst_image_layout.as_raw() as u32,
+                &subresources,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_memory_to_image_indirect_nv(
+    command_buffer: vk::CommandBuffer,
+    copy_buffer_address: vk::DeviceAddress,
+    copy_count: u32,
+    stride: u32,
+    dst_image: vk::Image,
+    dst_image_layout: vk::ImageLayout,
+    p_image_subresources: *const vk::ImageSubresourceLayers,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_copy_memory_to_image_indirect_nv,
+                "vkCmdCopyMemoryToImageIndirectNV",
+            ) else {
+                return;
+            };
+            unsafe {
+                call(
+                    command_buffer,
+                    copy_buffer_address,
+                    copy_count,
+                    stride,
+                    dst_image,
+                    dst_image_layout,
+                    p_image_subresources,
+                )
+            };
+            if copy_count == 0 {
+                return;
+            }
+            if p_image_subresources.is_null() {
+                state::blocker_now(
+                    "vkCmdCopyMemoryToImageIndirectNV carries no image subresource list, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            }
+            let Some(commands) = crate::emit::transfer::resolve_slice(
+                copy_buffer_address,
+                "vkCmdCopyMemoryToImageIndirectNV",
+            ) else {
+                state::blocker_now(
+                    "vkCmdCopyMemoryToImageIndirectNV uses a null copy buffer address, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            };
+            let subresources =
+                unsafe { std::slice::from_raw_parts(p_image_subresources, copy_count as usize) }
+                    .iter()
+                    .map(crate::emit::subresource_layers)
+                    .collect::<Vec<_>>();
+            let image = state::object_id_of(ObjectKind::Image, handle_of(dst_image));
+            crate::emit::memory_indirect::copy_memory_to_image_indirect(
+                entry,
+                commands,
+                copy_count,
+                u64::from(stride),
+                0,
+                None,
+                image,
+                dst_image_layout.as_raw() as u32,
+                &subresources,
+            );
+        },
+        || {},
+    );
+}
+
+fn memory_decompression_region(
+    source_address: vk::DeviceAddress,
+    destination_address: vk::DeviceAddress,
+    compressed_size: vk::DeviceSize,
+    decompressed_size: vk::DeviceSize,
+    method: u64,
+    subject: &str,
+) -> Option<lampas_model::vulkan::MemoryDecompressionRegion> {
+    if source_address == 0 || destination_address == 0 {
+        state::blocker_now(format!(
+            "{subject} carries a null compression address, so the command cannot be replayed"
+        ));
+        return None;
+    }
+    let source = crate::emit::transfer::resolve_slice(source_address, subject)?;
+    let destination = crate::emit::transfer::resolve_slice(destination_address, subject)?;
+    Some(lampas_model::vulkan::MemoryDecompressionRegion {
+        source,
+        destination,
+        compressed_size,
+        decompressed_size,
+        method,
+    })
+}
+
+pub unsafe extern "system" fn decompress_memory_nv(
+    command_buffer: vk::CommandBuffer,
+    decompress_region_count: u32,
+    regions: *const DecompressMemoryRegionNv,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) =
+                state::next_function(next.cmd_decompress_memory_nv, "vkCmdDecompressMemoryNV")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, decompress_region_count, regions) };
+            if regions.is_null() || decompress_region_count == 0 {
+                return;
+            }
+            let native =
+                unsafe { std::slice::from_raw_parts(regions, decompress_region_count as usize) };
+            let mut translated = Vec::with_capacity(native.len());
+            for region in native {
+                let Some(region) = memory_decompression_region(
+                    region.src_address,
+                    region.dst_address,
+                    region.compressed_size,
+                    region.decompressed_size,
+                    region.decompression_method,
+                    "vkCmdDecompressMemoryNV",
+                ) else {
+                    return;
+                };
+                translated.push(region);
+            }
+            crate::emit::memory_indirect::decompress_memory(entry, &translated);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn decompress_memory_ext(
+    command_buffer: vk::CommandBuffer,
+    info: *const DecompressMemoryInfoExt,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) =
+                state::next_function(next.cmd_decompress_memory_ext, "vkCmdDecompressMemoryEXT")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            warn_unmodeled_chain("vkCmdDecompressMemoryEXT", info.p_next);
+            if info.p_regions.is_null() || info.region_count == 0 {
+                return;
+            }
+            let native =
+                unsafe { std::slice::from_raw_parts(info.p_regions, info.region_count as usize) };
+            let mut translated = Vec::with_capacity(native.len());
+            for region in native {
+                let Some(region) = memory_decompression_region(
+                    region.src_address,
+                    region.dst_address,
+                    region.compressed_size,
+                    region.decompressed_size,
+                    info.decompression_method,
+                    "vkCmdDecompressMemoryEXT",
+                ) else {
+                    return;
+                };
+                translated.push(region);
+            }
+            crate::emit::memory_indirect::decompress_memory(entry, &translated);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn decompress_memory_indirect_count_nv(
+    command_buffer: vk::CommandBuffer,
+    indirect_commands_address: vk::DeviceAddress,
+    indirect_commands_count_address: vk::DeviceAddress,
+    stride: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_decompress_memory_indirect_count_nv,
+                "vkCmdDecompressMemoryIndirectCountNV",
+            ) else {
+                return;
+            };
+            unsafe {
+                call(
+                    command_buffer,
+                    indirect_commands_address,
+                    indirect_commands_count_address,
+                    stride,
+                )
+            };
+            if indirect_commands_address == 0 || indirect_commands_count_address == 0 {
+                state::blocker_now(
+                    "vkCmdDecompressMemoryIndirectCountNV carries a null indirect address, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            }
+            let Some(commands) = crate::emit::transfer::resolve_slice(
+                indirect_commands_address,
+                "vkCmdDecompressMemoryIndirectCountNV",
+            ) else {
+                return;
+            };
+            let Some(count) = crate::emit::transfer::resolve_slice(
+                indirect_commands_count_address,
+                "vkCmdDecompressMemoryIndirectCountNV",
+            ) else {
+                return;
+            };
+            crate::emit::memory_indirect::decompress_memory_indirect(
+                entry, commands, count, stride, None, None,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn decompress_memory_indirect_count_ext(
+    command_buffer: vk::CommandBuffer,
+    decompression_method: u64,
+    indirect_commands_address: vk::DeviceAddress,
+    indirect_commands_count_address: vk::DeviceAddress,
+    max_decompression_count: u32,
+    stride: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_decompress_memory_indirect_count_ext,
+                "vkCmdDecompressMemoryIndirectCountEXT",
+            ) else {
+                return;
+            };
+            unsafe {
+                call(
+                    command_buffer,
+                    decompression_method,
+                    indirect_commands_address,
+                    indirect_commands_count_address,
+                    max_decompression_count,
+                    stride,
+                )
+            };
+            if indirect_commands_address == 0 || indirect_commands_count_address == 0 {
+                state::blocker_now(
+                    "vkCmdDecompressMemoryIndirectCountEXT carries a null indirect address, so the command cannot be replayed"
+                        .to_owned(),
+                );
+                return;
+            }
+            let Some(commands) = crate::emit::transfer::resolve_slice(
+                indirect_commands_address,
+                "vkCmdDecompressMemoryIndirectCountEXT",
+            ) else {
+                return;
+            };
+            let Some(count) = crate::emit::transfer::resolve_slice(
+                indirect_commands_count_address,
+                "vkCmdDecompressMemoryIndirectCountEXT",
+            ) else {
+                return;
+            };
+            crate::emit::memory_indirect::decompress_memory_indirect(
+                entry,
+                commands,
+                count,
+                stride,
+                Some(decompression_method),
+                Some(max_decompression_count),
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_performance_marker_intel(
+    command_buffer: vk::CommandBuffer,
+    info: *const PerformanceMarkerInfoIntel,
+) -> vk::Result {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_set_performance_marker_intel,
+                "vkCmdSetPerformanceMarkerINTEL",
+            ) else {
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            };
+            let result = unsafe { call(command_buffer, info) };
+            if result == vk::Result::SUCCESS
+                && let Some(info) = (unsafe { info.as_ref() })
+            {
+                warn_unmodeled_chain("vkCmdSetPerformanceMarkerINTEL", info.p_next);
+                crate::emit::memory_indirect::set_performance_marker_intel(entry, info.marker);
+            }
+            result
+        },
+        || vk::Result::ERROR_INITIALIZATION_FAILED,
+    )
+}
+
+pub unsafe extern "system" fn set_performance_override_intel(
+    command_buffer: vk::CommandBuffer,
+    info: *const PerformanceOverrideInfoIntel,
+) -> vk::Result {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_set_performance_override_intel,
+                "vkCmdSetPerformanceOverrideINTEL",
+            ) else {
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            };
+            let result = unsafe { call(command_buffer, info) };
+            if result == vk::Result::SUCCESS
+                && let Some(info) = (unsafe { info.as_ref() })
+            {
+                warn_unmodeled_chain("vkCmdSetPerformanceOverrideINTEL", info.p_next);
+                crate::emit::memory_indirect::set_performance_override_intel(
+                    entry,
+                    info.ty as u32,
+                    info.enable != 0,
+                    info.parameter,
+                );
+            }
+            result
+        },
+        || vk::Result::ERROR_INITIALIZATION_FAILED,
+    )
+}
+
+pub unsafe extern "system" fn set_performance_stream_marker_intel(
+    command_buffer: vk::CommandBuffer,
+    info: *const PerformanceStreamMarkerInfoIntel,
+) -> vk::Result {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_set_performance_stream_marker_intel,
+                "vkCmdSetPerformanceStreamMarkerINTEL",
+            ) else {
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            };
+            let result = unsafe { call(command_buffer, info) };
+            if result == vk::Result::SUCCESS
+                && let Some(info) = (unsafe { info.as_ref() })
+            {
+                warn_unmodeled_chain("vkCmdSetPerformanceStreamMarkerINTEL", info.p_next);
+                crate::emit::memory_indirect::set_performance_stream_marker_intel(
+                    entry,
+                    info.marker,
+                );
+            }
+            result
+        },
+        || vk::Result::ERROR_INITIALIZATION_FAILED,
+    )
 }
 
 pub unsafe extern "system" fn copy_buffer_to_image(

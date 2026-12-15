@@ -11,6 +11,7 @@ pub mod draw;
 pub mod dynamic;
 pub mod indirect;
 pub mod marker;
+pub mod memory_indirect;
 pub mod micromap;
 pub mod optical_flow;
 pub mod render;

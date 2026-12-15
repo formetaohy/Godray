@@ -1311,6 +1311,45 @@ fn copy_buffer_region_span(
     buffer_span(capture, buffer, region.buffer_offset, Some(end))
 }
 
+pub(crate) fn captured_buffer_range(
+    capture: &Capture,
+    address: u64,
+    size: u64,
+) -> Option<(ObjectId, u64)> {
+    let end = address.checked_add(size)?;
+    let mut best: Option<(u64, ObjectId, u64)> = None;
+    for (&buffer, &base) in &capture.buffer_addresses {
+        let Some(Object::Buffer(record)) = capture.objects.get(buffer).map(|entry| &entry.object)
+        else {
+            continue;
+        };
+        let buffer_end = base.checked_add(record.size)?;
+        if address >= base
+            && end <= buffer_end
+            && best.is_none_or(|(best_base, _, _)| base >= best_base)
+        {
+            best = Some((base, buffer, address - base));
+        }
+    }
+    best.map(|(_, buffer, offset)| (buffer, offset))
+}
+
+fn read_le_u32(bytes: &[u8], offset: u64) -> Option<u32> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(4)?;
+    Some(u32::from_le_bytes(
+        bytes.get(start..end)?.try_into().expect("four bytes"),
+    ))
+}
+
+fn read_le_u64(bytes: &[u8], offset: u64) -> Option<u64> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(8)?;
+    Some(u64::from_le_bytes(
+        bytes.get(start..end)?.try_into().expect("eight bytes"),
+    ))
+}
+
 pub(crate) fn image_span(
     capture: &Capture,
     image: ObjectId,
@@ -4864,6 +4903,341 @@ impl<'a> Walker<'a> {
                 }
                 let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
                 self.events[index].flows = flows;
+            }
+            Command::CopyMemoryIndirect {
+                commands,
+                copy_count,
+                stride,
+                ..
+            } => {
+                let label = format!("CopyMemoryIndirect({copy_count} copies, stride {stride})");
+                let commands_bytes = u64::from(*copy_count).saturating_mul(*stride);
+                let mut edges = Vec::new();
+                if !commands.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            commands.buffer,
+                            buffer_span(
+                                self.capture,
+                                commands.buffer,
+                                commands.offset,
+                                Some(commands_bytes),
+                            )?,
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                }
+                let mut flows = Vec::new();
+                let mut copied_regions = Vec::new();
+                if let Some(content) = self.heap.buffer_bytes(
+                    self.capture,
+                    self.capture_frame,
+                    self.submission,
+                    commands.buffer,
+                ) {
+                    for index in 0..u64::from(*copy_count) {
+                        let base = commands
+                            .offset
+                            .saturating_add(index.saturating_mul(*stride));
+                        let Some(source_address) = read_le_u64(&content, base) else {
+                            break;
+                        };
+                        let Some(destination_address) = read_le_u64(&content, base + 8) else {
+                            break;
+                        };
+                        let Some(size) = read_le_u64(&content, base + 16) else {
+                            break;
+                        };
+                        let Some((source, source_offset)) =
+                            captured_buffer_range(self.capture, source_address, size)
+                        else {
+                            continue;
+                        };
+                        let Some((destination, destination_offset)) =
+                            captured_buffer_range(self.capture, destination_address, size)
+                        else {
+                            continue;
+                        };
+                        let source_span =
+                            buffer_span(self.capture, source, source_offset, Some(size))?;
+                        let destination_span =
+                            buffer_span(self.capture, destination, destination_offset, Some(size))?;
+                        edges.push(
+                            ResourceEdge::read_span(source, source_span)
+                                .detailed(crate::access::TRANSFER_READ_DETAIL),
+                        );
+                        edges.push(
+                            ResourceEdge::write_span(destination, destination_span)
+                                .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                        );
+                        flows.push(DataFlow::bytes(
+                            source,
+                            source_offset,
+                            destination,
+                            destination_offset,
+                            size,
+                        ));
+                        copied_regions.push((
+                            source,
+                            source_offset,
+                            destination,
+                            destination_offset,
+                            size,
+                        ));
+                    }
+                }
+                let copied = self.heap.copy_snapshot(self.capture, &copied_regions);
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
+                self.heap.apply_copied(copied);
+            }
+            Command::CopyMemoryToImageIndirect {
+                commands,
+                copy_count,
+                stride,
+                image,
+                subresources,
+                ..
+            } => {
+                let label = format!(
+                    "CopyMemoryToImageIndirect({}, {copy_count} copies, stride {stride})",
+                    self.capture.object_label(*image)
+                );
+                let commands_bytes = u64::from(*copy_count).saturating_mul(*stride);
+                let mut edges = Vec::new();
+                if !commands.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            commands.buffer,
+                            buffer_span(
+                                self.capture,
+                                commands.buffer,
+                                commands.offset,
+                                Some(commands_bytes),
+                            )?,
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                }
+                let mut flows = Vec::new();
+                let content = self.heap.buffer_bytes(
+                    self.capture,
+                    self.capture_frame,
+                    self.submission,
+                    commands.buffer,
+                );
+                for (index, subresource) in subresources.iter().enumerate() {
+                    let span = image_span(
+                        self.capture,
+                        *image,
+                        Some(SubresourceRange::of_layers(*subresource)),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(*image, span)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                    if (index as u64) >= u64::from(*copy_count) {
+                        continue;
+                    }
+                    let Some(content) = content.as_ref() else {
+                        continue;
+                    };
+                    let base = commands
+                        .offset
+                        .saturating_add((index as u64).saturating_mul(*stride));
+                    let Some(source_address) = read_le_u64(content, base) else {
+                        continue;
+                    };
+                    let Some((source, source_offset)) =
+                        captured_buffer_range(self.capture, source_address, 0)
+                    else {
+                        continue;
+                    };
+                    let source_span = buffer_span(self.capture, source, source_offset, None)?;
+                    edges.push(
+                        ResourceEdge::read_span(source, source_span)
+                            .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    flows.push(DataFlow::mixing(source, source_span, *image, span));
+                }
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
+            }
+            Command::DecompressMemory { regions } => {
+                let label = format!("DecompressMemory({} regions)", regions.len());
+                let mut edges = Vec::new();
+                let mut flows = Vec::new();
+                for region in regions {
+                    let source = region.source.buffer;
+                    let destination = region.destination.buffer;
+                    let source_span = buffer_span(
+                        self.capture,
+                        source,
+                        region.source.offset,
+                        Some(region.compressed_size),
+                    )?;
+                    let destination_span = buffer_span(
+                        self.capture,
+                        destination,
+                        region.destination.offset,
+                        Some(region.decompressed_size),
+                    )?;
+                    edges.push(
+                        ResourceEdge::read_span(source, source_span)
+                            .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(destination, destination_span)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                    flows.push(DataFlow::mixing(
+                        source,
+                        source_span,
+                        destination,
+                        destination_span,
+                    ));
+                }
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
+            }
+            Command::DecompressMemoryIndirect {
+                commands,
+                count,
+                stride,
+                method,
+                max_count,
+            } => {
+                let label = format!(
+                    "DecompressMemoryIndirect(stride {stride}, method {method:?}, max {max_count:?})"
+                );
+                let mut edges = Vec::new();
+                if !commands.buffer.is_none() {
+                    let commands_bytes = max_count
+                        .map(|maximum| u64::from(maximum).saturating_mul(u64::from(*stride)));
+                    edges.push(
+                        ResourceEdge::read_span(
+                            commands.buffer,
+                            buffer_span(
+                                self.capture,
+                                commands.buffer,
+                                commands.offset,
+                                commands_bytes,
+                            )?,
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                }
+                if !count.buffer.is_none() {
+                    edges.push(
+                        ResourceEdge::read_span(
+                            count.buffer,
+                            buffer_span(self.capture, count.buffer, count.offset, Some(4))?,
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                }
+                let mut flows = Vec::new();
+                let count_value = self
+                    .heap
+                    .buffer_bytes(
+                        self.capture,
+                        self.capture_frame,
+                        self.submission,
+                        count.buffer,
+                    )
+                    .and_then(|bytes| read_le_u32(&bytes, count.offset));
+                if let (Some(content), Some(mut regions)) = (
+                    self.heap.buffer_bytes(
+                        self.capture,
+                        self.capture_frame,
+                        self.submission,
+                        commands.buffer,
+                    ),
+                    count_value,
+                ) {
+                    if let Some(maximum) = max_count {
+                        regions = regions.min(*maximum);
+                    }
+                    let entry_size = if method.is_some() { 32u64 } else { 40u64 };
+                    for index in 0..u64::from(regions) {
+                        let base = commands
+                            .offset
+                            .saturating_add(index.saturating_mul(u64::from(*stride)));
+                        let Some(source_address) = read_le_u64(&content, base) else {
+                            break;
+                        };
+                        let Some(destination_address) = read_le_u64(&content, base + 8) else {
+                            break;
+                        };
+                        let Some(compressed) = read_le_u64(&content, base + 16) else {
+                            break;
+                        };
+                        let Some(decompressed) = read_le_u64(&content, base + 24) else {
+                            break;
+                        };
+                        if entry_size == 40 && read_le_u64(&content, base + 32).is_none() {
+                            break;
+                        }
+                        let Some((source, source_offset)) =
+                            captured_buffer_range(self.capture, source_address, compressed)
+                        else {
+                            continue;
+                        };
+                        let Some((destination, destination_offset)) =
+                            captured_buffer_range(self.capture, destination_address, decompressed)
+                        else {
+                            continue;
+                        };
+                        let source_span =
+                            buffer_span(self.capture, source, source_offset, Some(compressed))?;
+                        let destination_span = buffer_span(
+                            self.capture,
+                            destination,
+                            destination_offset,
+                            Some(decompressed),
+                        )?;
+                        edges.push(
+                            ResourceEdge::read_span(source, source_span)
+                                .detailed(crate::access::TRANSFER_READ_DETAIL),
+                        );
+                        edges.push(
+                            ResourceEdge::write_span(destination, destination_span)
+                                .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                        );
+                        flows.push(DataFlow::mixing(
+                            source,
+                            source_span,
+                            destination,
+                            destination_span,
+                        ));
+                    }
+                }
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
+            }
+            Command::SetPerformanceMarkerIntel { marker } => {
+                self.push_leaf(
+                    EventKind::Label,
+                    format!("SetPerformanceMarkerINTEL({marker:#x})"),
+                );
+            }
+            Command::SetPerformanceOverrideIntel {
+                ty,
+                enable,
+                parameter,
+            } => {
+                self.push_leaf(
+                    EventKind::Label,
+                    format!(
+                        "SetPerformanceOverrideINTEL(type {ty}, enable {enable}, parameter {parameter:#x})"
+                    ),
+                );
+            }
+            Command::SetPerformanceStreamMarkerIntel { marker } => {
+                self.push_leaf(
+                    EventKind::Label,
+                    format!("SetPerformanceStreamMarkerINTEL({marker:#x})"),
+                );
             }
             Command::FillMemory {
                 destination,

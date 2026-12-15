@@ -438,6 +438,16 @@ impl HeapModel {
         parsed
     }
 
+    pub(crate) fn buffer_bytes(
+        &self,
+        capture: &Capture,
+        frame: u32,
+        sequence: u64,
+        buffer: ObjectId,
+    ) -> Option<Rc<Vec<u8>>> {
+        self.buffer_content(capture, frame, sequence, buffer)
+    }
+
     fn buffer_content(
         &self,
         capture: &Capture,

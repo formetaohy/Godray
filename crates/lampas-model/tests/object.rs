@@ -3,7 +3,7 @@ use lampas_core::ObjectKind;
 use lampas_core::binary::{Reader, Writer};
 use lampas_model::Error;
 use lampas_model::vulkan::{
-    DedicatedMemory, DescriptorBinding, DescriptorBufferLayout, DescriptorCounts,
+    Buffer, DedicatedMemory, DescriptorBinding, DescriptorBufferLayout, DescriptorCounts,
     DescriptorSetLayout, ExternalFormatProperties, ExternalHandle, ExternalHandleKind,
     ExternalMemory, Image, Memory, MemoryBinding, Object, OpticalFlowSession,
 };
@@ -192,6 +192,28 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     assert_eq!(counts.get(3), Some(2));
     assert_eq!(counts.get(2), None);
     assert_eq!(counts.total(), 6);
+}
+
+#[test]
+fn buffer_round_trips_extended_usage_flags() {
+    let buffer = Buffer {
+        size: 4096,
+        usage: 0x1_0002_0123,
+        usage_flags2: true,
+        flags: 0,
+        sharing_mode: 0,
+        queue_families: Vec::new(),
+        external_handle_types: 0,
+        memory: MemoryBinding::default(),
+    };
+    assert!(buffer.contains_usage(0x100));
+    assert!(buffer.contains_usage(0x1_0000_0000));
+    assert!(!buffer.contains_usage(0x8));
+    let Object::Buffer(decoded) = round_trip_object(Object::Buffer(buffer)) else {
+        panic!("expected buffer object");
+    };
+    assert_eq!(decoded.usage, 0x1_0002_0123);
+    assert!(decoded.usage_flags2);
 }
 
 #[test]

@@ -114,3 +114,118 @@ pub struct ConvertCooperativeVectorMatrixInfo {
 
 pub type FnCmdConvertCooperativeVectorMatrix =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const ConvertCooperativeVectorMatrixInfo);
+
+pub const STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR: i32 = 1_000_549_002;
+pub const STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INDIRECT_INFO_KHR: i32 = 1_000_549_003;
+pub const STRUCTURE_TYPE_DECOMPRESS_MEMORY_INFO_EXT: i32 = 1_000_550_002;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CopyMemoryIndirectInfoKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub src_copy_flags: u32,
+    pub dst_copy_flags: u32,
+    pub copy_count: u32,
+    pub copy_address_range: StridedDeviceAddressRange,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct StridedDeviceAddressRange {
+    pub address: vk::DeviceAddress,
+    pub size: vk::DeviceSize,
+    pub stride: vk::DeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CopyMemoryToImageIndirectInfoKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub src_copy_flags: u32,
+    pub copy_count: u32,
+    pub copy_address_range: StridedDeviceAddressRange,
+    pub dst_image: vk::Image,
+    pub dst_image_layout: vk::ImageLayout,
+    pub p_image_subresources: *const vk::ImageSubresourceLayers,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DecompressMemoryRegionExt {
+    pub src_address: vk::DeviceAddress,
+    pub dst_address: vk::DeviceAddress,
+    pub compressed_size: vk::DeviceSize,
+    pub decompressed_size: vk::DeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DecompressMemoryRegionNv {
+    pub src_address: vk::DeviceAddress,
+    pub dst_address: vk::DeviceAddress,
+    pub compressed_size: vk::DeviceSize,
+    pub decompressed_size: vk::DeviceSize,
+    pub decompression_method: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DecompressMemoryInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub decompression_method: u64,
+    pub region_count: u32,
+    pub p_regions: *const DecompressMemoryRegionExt,
+}
+
+pub type FnCmdCopyMemoryIndirectKhr =
+    unsafe extern "system" fn(vk::CommandBuffer, *const CopyMemoryIndirectInfoKhr);
+pub type FnCmdCopyMemoryIndirectNv =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress, u32, u32);
+pub type FnCmdCopyMemoryToImageIndirectKhr =
+    unsafe extern "system" fn(vk::CommandBuffer, *const CopyMemoryToImageIndirectInfoKhr);
+pub type FnCmdCopyMemoryToImageIndirectNv = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::DeviceAddress,
+    u32,
+    u32,
+    vk::Image,
+    vk::ImageLayout,
+    *const vk::ImageSubresourceLayers,
+);
+pub type FnCmdDecompressMemoryExt =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DecompressMemoryInfoExt);
+pub type FnCmdDecompressMemoryIndirectCountExt = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u64,
+    vk::DeviceAddress,
+    vk::DeviceAddress,
+    u32,
+    u32,
+);
+pub type FnCmdDecompressMemoryNv =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const DecompressMemoryRegionNv);
+pub type FnCmdDecompressMemoryIndirectCountNv =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress, vk::DeviceAddress, u32);
+pub type FnCmdSetPerformanceMarkerIntel = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const crate::context::PerformanceMarkerInfoIntel,
+) -> vk::Result;
+pub type FnCmdSetPerformanceOverrideIntel = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const crate::context::PerformanceOverrideInfoIntel,
+) -> vk::Result;
+pub type FnCmdSetPerformanceStreamMarkerIntel = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const crate::context::PerformanceStreamMarkerInfoIntel,
+) -> vk::Result;
+
+const _: () = {
+    assert!(std::mem::size_of::<CopyMemoryIndirectInfoKhr>() == 56);
+    assert!(std::mem::size_of::<CopyMemoryToImageIndirectInfoKhr>() == 72);
+    assert!(std::mem::size_of::<DecompressMemoryRegionExt>() == 32);
+    assert!(std::mem::size_of::<DecompressMemoryRegionNv>() == 40);
+    assert!(std::mem::size_of::<DecompressMemoryInfoExt>() == 40);
+};

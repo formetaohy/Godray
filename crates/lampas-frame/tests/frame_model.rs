@@ -1,15 +1,16 @@
 use lampas_core::{GraphicsApi, ObjectId};
-use lampas_frame::capture::FrameOp;
+use lampas_frame::capture::{FrameOp, ResourceContent};
 use lampas_frame::{
     Capture, Error, EventKind, Frame, LayoutTransition, ResourceAccess, ResourceSpan,
 };
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
-    AttachmentReference, Buffer, Command, DescriptorBinding, DescriptorBindingContent,
-    DescriptorContent, DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetLayout,
-    Framebuffer, HostEvent, HostEventKind, Image, ImageView, MemoryBinding, Object,
-    OpticalFlowSession, QueueInfo, Recording, Rect, RenderPass, RenderPassAttachment,
-    RenderPassSubpass, SemaphoreSignal, Submission, SubmissionKind,
+    AttachmentReference, Buffer, BufferSlice, Command, Completeness, Content, ContentSnapshot,
+    ContentStage, DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorCounts,
+    DescriptorKind, DescriptorSet, DescriptorSetLayout, Framebuffer, HostEvent, HostEventKind,
+    Image, ImageView, MemoryBinding, Object, OpticalFlowSession, QueueInfo, Recording, Rect,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, SemaphoreSignal, Submission,
+    SubmissionKind,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -53,6 +54,7 @@ fn base_capture() -> Capture {
         Object::Buffer(Buffer {
             size: 128,
             usage: 0,
+            usage_flags2: false,
             flags: 0,
             sharing_mode: 0,
             queue_families: Vec::new(),
@@ -451,6 +453,230 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             )
             && edge.detail.writes & lampas_frame::access::bits::COLOR_ATTACHMENT_WRITE != 0
     }));
+}
+
+#[test]
+fn memory_indirect_and_decompression_commands_drive_frame_edges() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture.queues.insert(
+        0,
+        QueueInfo {
+            id: 0,
+            device: 0,
+            family: 0,
+            index: 0,
+        },
+    );
+    let mut put_buffer = |id: u32, size: u64, address: Option<u64>| {
+        capture.objects.insert(
+            ObjectId::from_raw(id),
+            Some(0),
+            format!("buffer-{id}"),
+            Object::Buffer(Buffer {
+                size,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+        if let Some(address) = address {
+            capture
+                .buffer_addresses
+                .insert(ObjectId::from_raw(id), address);
+        }
+    };
+    for (id, size, address) in [
+        (50, 128, None),
+        (51, 256, Some(0x1000)),
+        (52, 256, Some(0x2000)),
+        (53, 256, Some(0x3000)),
+        (54, 256, Some(0x4000)),
+        (55, 128, Some(0x5000)),
+        (56, 64, Some(0x6000)),
+    ] {
+        put_buffer(id, size, address);
+    }
+    let snapshot = |buffer: ObjectId, data: Vec<u8>| {
+        let mut content = ResourceContent::default();
+        content.insert(ContentSnapshot {
+            stage: ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Buffer { buffer, data },
+            completeness: Completeness::complete(),
+        });
+        content
+    };
+    let mut indirect = vec![0u8; 64];
+    indirect[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+    indirect[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    indirect[16..24].copy_from_slice(&16u64.to_le_bytes());
+    indirect[32..40].copy_from_slice(&0x1010u64.to_le_bytes());
+    indirect[40..48].copy_from_slice(&0x2080u64.to_le_bytes());
+    indirect[48..56].copy_from_slice(&32u64.to_le_bytes());
+    capture
+        .contents
+        .insert((0, id(50)), snapshot(id(50), indirect));
+    let mut decompress = vec![0u8; 48];
+    decompress[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+    decompress[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    decompress[16..24].copy_from_slice(&16u64.to_le_bytes());
+    decompress[24..32].copy_from_slice(&32u64.to_le_bytes());
+    capture
+        .contents
+        .insert((0, id(55)), snapshot(id(55), decompress));
+    capture
+        .contents
+        .insert((0, id(56)), snapshot(id(56), 1u32.to_le_bytes().to_vec()));
+    submit(
+        &mut capture,
+        vec![
+            Command::CopyMemoryIndirect {
+                commands: BufferSlice {
+                    buffer: id(50),
+                    offset: 0,
+                },
+                copy_count: 2,
+                stride: 32,
+                source_flags: 1,
+                destination_flags: 1,
+                range_size: Some(64),
+            },
+            Command::DecompressMemory {
+                regions: vec![lampas_model::vulkan::MemoryDecompressionRegion {
+                    source: BufferSlice {
+                        buffer: id(53),
+                        offset: 0,
+                    },
+                    destination: BufferSlice {
+                        buffer: id(54),
+                        offset: 0,
+                    },
+                    compressed_size: 16,
+                    decompressed_size: 32,
+                    method: 1,
+                }],
+            },
+            Command::DecompressMemoryIndirect {
+                commands: BufferSlice {
+                    buffer: id(55),
+                    offset: 0,
+                },
+                count: BufferSlice {
+                    buffer: id(56),
+                    offset: 0,
+                },
+                stride: 48,
+                method: None,
+                max_count: None,
+            },
+            Command::SetPerformanceMarkerIntel { marker: 0x1234 },
+            Command::SetPerformanceOverrideIntel {
+                ty: 1,
+                enable: true,
+                parameter: 9,
+            },
+            Command::SetPerformanceStreamMarkerIntel { marker: 7 },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let copy = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("CopyMemoryIndirect"))
+        .expect("copy memory indirect event");
+    assert!(copy.edges.iter().any(|edge| {
+        edge.resource == id(51)
+            && edge.access == ResourceAccess::Read
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 16,
+                }
+    }));
+    assert!(copy.edges.iter().any(|edge| {
+        edge.resource == id(52)
+            && edge.access == ResourceAccess::Write
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 16,
+                }
+    }));
+    assert!(copy.edges.iter().any(|edge| {
+        edge.resource == id(52)
+            && edge.access == ResourceAccess::Write
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 128,
+                    size: 32,
+                }
+    }));
+    assert_eq!(copy.flows.len(), 2);
+
+    let direct = frame
+        .events
+        .iter()
+        .find(|event| event.label == "DecompressMemory(1 regions)")
+        .expect("direct decompression event");
+    assert!(direct.edges.iter().any(|edge| {
+        edge.resource == id(53)
+            && edge.access == ResourceAccess::Read
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 16,
+                }
+    }));
+    assert!(direct.edges.iter().any(|edge| {
+        edge.resource == id(54)
+            && edge.access == ResourceAccess::Write
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 32,
+                }
+    }));
+
+    let indirect = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("DecompressMemoryIndirect"))
+        .expect("indirect decompression event");
+    assert!(indirect.edges.iter().any(|edge| {
+        edge.resource == id(51)
+            && edge.access == ResourceAccess::Read
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 16,
+                }
+    }));
+    assert!(indirect.edges.iter().any(|edge| {
+        edge.resource == id(52)
+            && edge.access == ResourceAccess::Write
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 32,
+                }
+    }));
+
+    for label in [
+        "SetPerformanceMarkerINTEL(0x1234)",
+        "SetPerformanceOverrideINTEL(type 1, enable true, parameter 0x9)",
+        "SetPerformanceStreamMarkerINTEL(0x7)",
+    ] {
+        let event = frame
+            .events
+            .iter()
+            .find(|event| event.label == label)
+            .unwrap_or_else(|| panic!("missing event {label}"));
+        assert_eq!(event.kind, EventKind::Label);
+    }
 }
 
 #[test]

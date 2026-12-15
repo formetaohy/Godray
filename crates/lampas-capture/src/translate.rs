@@ -312,9 +312,17 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
     }
     .map(|external| unsafe { (*external).handle_types.as_raw() })
     .unwrap_or(0);
+    let usage2 = unsafe {
+        crate::ffi::chain_find::<vk::BufferUsageFlags2CreateInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+        )
+    }
+    .map(|info| unsafe { (*info).usage.as_raw() });
     Buffer {
         size: info.size,
-        usage: info.usage.as_raw(),
+        usage: usage2.unwrap_or(u64::from(info.usage.as_raw())),
+        usage_flags2: usage2.is_some(),
         flags: info.flags.as_raw(),
         sharing_mode: info.sharing_mode.as_raw() as u32,
         queue_families: sharing_queue_families(

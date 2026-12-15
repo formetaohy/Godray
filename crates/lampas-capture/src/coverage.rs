@@ -93,49 +93,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_copy_memory_indirect_khr,
-    "vkCmdCopyMemoryIndirectKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_copy_memory_indirect_info: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_copy_memory_indirect_nv,
-    "vkCmdCopyMemoryIndirectNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        copy_buffer_address: vk::DeviceAddress,
-        copy_count: u32,
-        stride: u32
-    ]
-);
-forwarded_command!(
-    cmd_copy_memory_to_image_indirect_khr,
-    "vkCmdCopyMemoryToImageIndirectKHR",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_copy_memory_to_image_indirect_info: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_copy_memory_to_image_indirect_nv,
-    "vkCmdCopyMemoryToImageIndirectNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        copy_buffer_address: vk::DeviceAddress,
-        copy_count: u32,
-        stride: u32,
-        dst_image: vk::Image,
-        dst_image_layout: vk::ImageLayout,
-        p_image_subresources: *const vk::ImageSubresourceLayers
-    ]
-);
-forwarded_command!(
     cmd_copy_memory_to_micromap_ext,
     "vkCmdCopyMemoryToMicromapEXT",
     (),
@@ -196,27 +153,6 @@ forwarded_command!(
     [
         command_buffer: vk::CommandBuffer,
         p_decode_info: *const vk::VideoDecodeInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_decompress_memory_indirect_count_nv,
-    "vkCmdDecompressMemoryIndirectCountNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        indirect_commands_address: vk::DeviceAddress,
-        indirect_commands_count_address: vk::DeviceAddress,
-        stride: u32
-    ]
-);
-forwarded_command!(
-    cmd_decompress_memory_nv,
-    "vkCmdDecompressMemoryNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        decompress_region_count: u32,
-        p_decompress_memory_regions: *const vk::DecompressMemoryRegionNV
     ]
 );
 forwarded_command!(
@@ -349,33 +285,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_set_performance_marker_intel,
-    "vkCmdSetPerformanceMarkerINTEL",
-    vk::Result,
-    [
-        command_buffer: vk::CommandBuffer,
-        p_marker_info: *const vk::PerformanceMarkerInfoINTEL<'static>
-    ]
-);
-forwarded_command!(
-    cmd_set_performance_override_intel,
-    "vkCmdSetPerformanceOverrideINTEL",
-    vk::Result,
-    [
-        command_buffer: vk::CommandBuffer,
-        p_override_info: *const vk::PerformanceOverrideInfoINTEL<'static>
-    ]
-);
-forwarded_command!(
-    cmd_set_performance_stream_marker_intel,
-    "vkCmdSetPerformanceStreamMarkerINTEL",
-    vk::Result,
-    [
-        command_buffer: vk::CommandBuffer,
-        p_marker_info: *const vk::PerformanceStreamMarkerInfoINTEL<'static>
-    ]
-);
-forwarded_command!(
     cmd_subpass_shading_huawei,
     "vkCmdSubpassShadingHUAWEI",
     (),
@@ -409,14 +318,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
             entry(cmd_build_partitioned_acceleration_structures_nv as *const ())
         }
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
-        "vkCmdCopyMemoryIndirectKHR" => entry(cmd_copy_memory_indirect_khr as *const ()),
-        "vkCmdCopyMemoryIndirectNV" => entry(cmd_copy_memory_indirect_nv as *const ()),
-        "vkCmdCopyMemoryToImageIndirectKHR" => {
-            entry(cmd_copy_memory_to_image_indirect_khr as *const ())
-        }
-        "vkCmdCopyMemoryToImageIndirectNV" => {
-            entry(cmd_copy_memory_to_image_indirect_nv as *const ())
-        }
         "vkCmdCopyMemoryToMicromapEXT" => entry(cmd_copy_memory_to_micromap_ext as *const ()),
         "vkCmdCopyMicromapEXT" => entry(cmd_copy_micromap_ext as *const ()),
         "vkCmdCopyMicromapToMemoryEXT" => entry(cmd_copy_micromap_to_memory_ext as *const ()),
@@ -424,10 +325,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdCuLaunchKernelNVX" => entry(cmd_cu_launch_kernel_nvx as *const ()),
         "vkCmdCudaLaunchKernelNV" => entry(cmd_cuda_launch_kernel_nv as *const ()),
         "vkCmdDecodeVideoKHR" => entry(cmd_decode_video_khr as *const ()),
-        "vkCmdDecompressMemoryIndirectCountNV" => {
-            entry(cmd_decompress_memory_indirect_count_nv as *const ())
-        }
-        "vkCmdDecompressMemoryNV" => entry(cmd_decompress_memory_nv as *const ()),
         "vkCmdDispatchDataGraphARM" => entry(cmd_dispatch_data_graph_arm as *const ()),
         "vkCmdDispatchGraphAMDX" => entry(cmd_dispatch_graph_amdx as *const ()),
         "vkCmdDispatchGraphIndirectAMDX" => entry(cmd_dispatch_graph_indirect_amdx as *const ()),
@@ -445,13 +342,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         }
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
         "vkCmdSetCheckpointNV" => entry(cmd_set_checkpoint_nv as *const ()),
-        "vkCmdSetPerformanceMarkerINTEL" => entry(cmd_set_performance_marker_intel as *const ()),
-        "vkCmdSetPerformanceOverrideINTEL" => {
-            entry(cmd_set_performance_override_intel as *const ())
-        }
-        "vkCmdSetPerformanceStreamMarkerINTEL" => {
-            entry(cmd_set_performance_stream_marker_intel as *const ())
-        }
         "vkCmdSubpassShadingHUAWEI" => entry(cmd_subpass_shading_huawei as *const ()),
         "vkCmdWriteMicromapsPropertiesEXT" => {
             entry(cmd_write_micromaps_properties_ext as *const ())

@@ -551,42 +551,60 @@ pub fn image_usage(value: u32) -> String {
     )
 }
 
-pub fn buffer_usage(value: u32) -> String {
-    combine(
-        &[
-            (1, "TRANSFER_SRC"),
-            (2, "TRANSFER_DST"),
-            (4, "UNIFORM_TEXEL_BUFFER"),
-            (8, "STORAGE_TEXEL_BUFFER"),
-            (16, "UNIFORM_BUFFER"),
-            (32, "STORAGE_BUFFER"),
-            (64, "INDEX_BUFFER"),
-            (128, "VERTEX_BUFFER"),
-            (256, "INDIRECT_BUFFER"),
-            (512, "CONDITIONAL_RENDERING_BIT_EXT"),
-            (1024, "SHADER_BINDING_TABLE_BIT_KHR"),
-            (2048, "TRANSFORM_FEEDBACK_BUFFER_BIT_EXT"),
-            (4096, "TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT"),
-            (8192, "VIDEO_DECODE_SRC_BIT_KHR"),
-            (16384, "VIDEO_DECODE_DST_BIT_KHR"),
-            (32768, "VIDEO_ENCODE_DST_BIT_KHR"),
-            (65536, "VIDEO_ENCODE_SRC_BIT_KHR"),
-            (131072, "SHADER_DEVICE_ADDRESS"),
-            (
-                524288,
-                "ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR",
-            ),
-            (1048576, "ACCELERATION_STRUCTURE_STORAGE_BIT_KHR"),
-            (2097152, "SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT"),
-            (4194304, "RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT"),
-            (8388608, "MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT"),
-            (16777216, "MICROMAP_STORAGE_BIT_EXT"),
-            (33554432, "EXECUTION_GRAPH_SCRATCH_BIT_AMDX"),
-            (67108864, "PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT"),
-            (134217728, "TILE_MEMORY_BIT_QCOM"),
-        ],
-        value,
-    )
+pub fn buffer_usage(value: u64) -> String {
+    let flags: &[(u64, &'static str)] = &[
+        (1, "TRANSFER_SRC"),
+        (2, "TRANSFER_DST"),
+        (4, "UNIFORM_TEXEL_BUFFER"),
+        (8, "STORAGE_TEXEL_BUFFER"),
+        (16, "UNIFORM_BUFFER"),
+        (32, "STORAGE_BUFFER"),
+        (64, "INDEX_BUFFER"),
+        (128, "VERTEX_BUFFER"),
+        (256, "INDIRECT_BUFFER"),
+        (512, "CONDITIONAL_RENDERING_BIT_EXT"),
+        (1024, "SHADER_BINDING_TABLE_BIT_KHR"),
+        (2048, "TRANSFORM_FEEDBACK_BUFFER_BIT_EXT"),
+        (4096, "TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT"),
+        (8192, "VIDEO_DECODE_SRC_BIT_KHR"),
+        (16384, "VIDEO_DECODE_DST_BIT_KHR"),
+        (32768, "VIDEO_ENCODE_DST_BIT_KHR"),
+        (65536, "VIDEO_ENCODE_SRC_BIT_KHR"),
+        (131072, "SHADER_DEVICE_ADDRESS"),
+        (
+            524288,
+            "ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR",
+        ),
+        (1048576, "ACCELERATION_STRUCTURE_STORAGE_BIT_KHR"),
+        (2097152, "SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT"),
+        (4194304, "RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT"),
+        (8388608, "MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT"),
+        (16777216, "MICROMAP_STORAGE_BIT_EXT"),
+        (33554432, "EXECUTION_GRAPH_SCRATCH_BIT_AMDX"),
+        (67108864, "PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT"),
+        (134217728, "TILE_MEMORY_BIT_QCOM"),
+        (0x8000_0000, "PREPROCESS_BUFFER_BIT_EXT"),
+        (0x1_0000_0000, "MEMORY_DECOMPRESSION_BIT_EXT"),
+        (0x2_0000_0000, "COMPRESSED_DATA_DGF1_BIT_AMDX"),
+    ];
+    if let Some((_, name)) = flags.iter().find(|(mask, _)| *mask == value) {
+        return (*name).to_owned();
+    }
+    let mut remaining = value;
+    let mut parts: Vec<&str> = Vec::new();
+    for (bit, name) in flags {
+        if remaining & bit == *bit {
+            parts.push(name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        parts.push("unknown");
+    }
+    if parts.is_empty() {
+        return "none".to_owned();
+    }
+    parts.join("|")
 }
 
 pub fn memory_property(value: u32) -> String {

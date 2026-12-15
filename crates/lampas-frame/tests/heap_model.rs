@@ -56,6 +56,7 @@ fn buffer(size: u64, memory: MemoryBinding) -> Object {
     Object::Buffer(Buffer {
         size,
         usage: 0,
+        usage_flags2: false,
         flags: 0,
         sharing_mode: 0,
         queue_families: Vec::new(),

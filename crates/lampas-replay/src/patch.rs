@@ -39,6 +39,7 @@ enum PatchKind {
     Handle,
     Reference,
     Address,
+    AddressOptional,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +53,7 @@ impl PatchPosition {
         match self.kind {
             PatchKind::Handle => handle_size as u64,
             PatchKind::Reference => INSTANCE_REFERENCE_BYTES,
-            PatchKind::Address => DEVICE_ADDRESS_BYTES,
+            PatchKind::Address | PatchKind::AddressOptional => DEVICE_ADDRESS_BYTES,
         }
     }
 }
@@ -168,7 +169,7 @@ impl Translated {
         match self.kind {
             PatchKind::Handle => handle_size as u64,
             PatchKind::Reference => INSTANCE_REFERENCE_BYTES,
-            PatchKind::Address => DEVICE_ADDRESS_BYTES,
+            PatchKind::Address | PatchKind::AddressOptional => DEVICE_ADDRESS_BYTES,
         }
     }
 }
@@ -568,6 +569,31 @@ impl Patcher {
                     }
                 }
             }
+            PatchKind::AddressOptional => {
+                let captured =
+                    u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
+                if captured == 0 {
+                    None
+                } else if let Some(replacement) = self.references.get(&captured) {
+                    Some(replacement.to_le_bytes().to_vec())
+                } else if self.references.values().any(|value| *value == captured) {
+                    None
+                } else if let Some((target, offset)) = self
+                    .addresses
+                    .device_of(buffer)
+                    .and_then(|device| self.addresses.locate(captured, device))
+                {
+                    Some(
+                        self.addresses
+                            .replay_address(target)?
+                            .saturating_add(offset)
+                            .to_le_bytes()
+                            .to_vec(),
+                    )
+                } else {
+                    None
+                }
+            }
         };
         let Some(replacement) = replacement else {
             return Ok(());
@@ -834,6 +860,122 @@ fn declare_positions(
         }
         Command::ExecuteGeneratedCommands { info } => {
             dgc_positions(capture, info, positions)?;
+        }
+        Command::CopyMemoryIndirect {
+            commands,
+            copy_count,
+            stride,
+            ..
+        } => {
+            if commands.buffer.is_none() || *copy_count == 0 {
+                return Ok(());
+            }
+            let size = buffer_size(capture, commands.buffer)?;
+            let entries = positions.entry(commands.buffer).or_default();
+            for index in 0..u64::from(*copy_count) {
+                let base = index
+                    .checked_mul(*stride)
+                    .and_then(|shift| commands.offset.checked_add(shift))
+                    .ok_or_else(|| {
+                        Error::UnsupportedCapture(
+                            "an indirect memory copy command offset overflows its own byte space"
+                                .to_owned(),
+                        )
+                    })?;
+                if base.saturating_add(24) > size {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "indirect memory copy command {index} reaches offset {base}, beyond the {size} captured bytes of buffer #{}",
+                        commands.buffer.raw()
+                    )));
+                }
+                for field in [0u64, 8] {
+                    entries.push(PatchPosition {
+                        offset: base + field,
+                        kind: PatchKind::Address,
+                    });
+                }
+            }
+        }
+        Command::CopyMemoryToImageIndirect {
+            commands,
+            copy_count,
+            stride,
+            ..
+        } => {
+            if commands.buffer.is_none() || *copy_count == 0 {
+                return Ok(());
+            }
+            let size = buffer_size(capture, commands.buffer)?;
+            let entries = positions.entry(commands.buffer).or_default();
+            for index in 0..u64::from(*copy_count) {
+                let base = index
+                    .checked_mul(*stride)
+                    .and_then(|shift| commands.offset.checked_add(shift))
+                    .ok_or_else(|| {
+                        Error::UnsupportedCapture(
+                            "an indirect memory to image copy command offset overflows its own byte space"
+                                .to_owned(),
+                        )
+                    })?;
+                if base.saturating_add(56) > size {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "indirect memory to image copy command {index} reaches offset {base}, beyond the {size} captured bytes of buffer #{}",
+                        commands.buffer.raw()
+                    )));
+                }
+                entries.push(PatchPosition {
+                    offset: base,
+                    kind: PatchKind::Address,
+                });
+            }
+        }
+        Command::DecompressMemoryIndirect {
+            commands,
+            stride,
+            method,
+            max_count,
+            ..
+        } => {
+            if commands.buffer.is_none() {
+                return Ok(());
+            }
+            let entry_size = if method.is_some() { 32u64 } else { 40u64 };
+            let stride = u64::from(*stride);
+            if stride < entry_size {
+                return Err(Error::UnsupportedCapture(
+                    "an indirect memory decompression stride is smaller than its command structure"
+                        .to_owned(),
+                ));
+            }
+            let size = buffer_size(capture, commands.buffer)?;
+            let limit = match max_count {
+                Some(maximum) => u64::from(*maximum),
+                None => {
+                    let count = size.saturating_sub(commands.offset) / stride;
+                    u32::try_from(count).unwrap_or(u32::MAX) as u64
+                }
+            };
+            let entries = positions.entry(commands.buffer).or_default();
+            for index in 0..limit {
+                let base = index
+                    .checked_mul(stride)
+                    .and_then(|shift| commands.offset.checked_add(shift))
+                    .ok_or_else(|| {
+                        Error::UnsupportedCapture(
+                            "an indirect memory decompression command offset overflows its own byte space"
+                                .to_owned(),
+                        )
+                    })?;
+                if base.saturating_add(8) > size {
+                    break;
+                }
+                for field in [0u64, 8] {
+                    entries.push(PatchPosition {
+                        offset: base + field,
+                        kind: PatchKind::AddressOptional,
+                    });
+                }
+            }
         }
         Command::CopyMemoryToAccelerationStructure {
             source,
@@ -1615,6 +1757,23 @@ fn apply(
             let address = addresses.replay_address(target)?.saturating_add(offset);
             slice.copy_from_slice(&address.to_le_bytes());
         }
+        PatchKind::AddressOptional => {
+            let captured = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
+            if captured == 0 || references.values().any(|value| *value == captured) {
+                return Ok(());
+            }
+            if let Some(replacement) = references.get(&captured) {
+                slice.copy_from_slice(&replacement.to_le_bytes());
+                return Ok(());
+            }
+            if let Some((target, offset)) = addresses
+                .device_of(object)
+                .and_then(|device| addresses.locate(captured, device))
+            {
+                let address = addresses.replay_address(target)?.saturating_add(offset);
+                slice.copy_from_slice(&address.to_le_bytes());
+            }
+        }
     }
     Ok(())
 }
@@ -1742,6 +1901,7 @@ fn propagate_positions(
             PatchKind::Handle => 0,
             PatchKind::Reference => 1,
             PatchKind::Address => 2,
+            PatchKind::AddressOptional => 3,
         }
     }
     let mut by_destination: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
@@ -1865,6 +2025,7 @@ mod tests {
             Object::Buffer(Buffer {
                 size: 256,
                 usage: 0,
+                usage_flags2: false,
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),
@@ -2319,6 +2480,7 @@ mod tests {
             Object::Buffer(Buffer {
                 size: 256,
                 usage: 0,
+                usage_flags2: false,
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),
@@ -2538,6 +2700,7 @@ mod tests {
             Object::Buffer(Buffer {
                 size: 256,
                 usage: 0,
+                usage_flags2: false,
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),

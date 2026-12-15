@@ -648,9 +648,9 @@ impl Scene {
             let Object::Buffer(buffer) = &entry.object else {
                 continue;
             };
-            let usage = vk::BufferUsageFlags::from_raw(buffer.usage);
-            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-                && let Some(memory) = buffer.memory.memory
+            if buffer.contains_usage(u64::from(
+                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+            )) && let Some(memory) = buffer.memory.memory
             {
                 device_address_memories.insert(memory);
             }
@@ -665,8 +665,9 @@ impl Scene {
                     .objects
                     .get(*resource)
                     .is_some_and(|entry| match &entry.object {
-                        Object::Buffer(buffer) => vk::BufferUsageFlags::from_raw(buffer.usage)
-                            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
+                        Object::Buffer(buffer) => buffer.contains_usage(u64::from(
+                            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+                        )),
                         _ => false,
                     }),
                 _ => false,
@@ -920,8 +921,9 @@ impl Scene {
         id: ObjectId,
         buffer: &lampas_model::vulkan::Buffer,
     ) -> Result<(), Error> {
-        let usage = vk::BufferUsageFlags::from_raw(buffer.usage);
-        if !usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+        if !buffer.contains_usage(u64::from(
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+        )) {
             return Ok(());
         }
         let handle = self.buffer(id)?;
@@ -1962,16 +1964,16 @@ impl Scene {
         buffer: &lampas_model::vulkan::Buffer,
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(buffer.sharing_mode as i32);
-        let wide = buffer.usage & 0x8000_0000 != 0;
+        let wide = buffer.usage_flags2;
         let mut usage2 = vk::BufferUsageFlags2CreateInfoKHR::default()
-            .usage(vk::BufferUsageFlags2KHR::from_raw(u64::from(buffer.usage)));
+            .usage(vk::BufferUsageFlags2KHR::from_raw(buffer.usage));
         let mut info = vk::BufferCreateInfo::default()
             .flags(vk::BufferCreateFlags::from_raw(buffer.flags))
             .size(buffer.size)
             .usage(if wide {
                 vk::BufferUsageFlags::empty()
             } else {
-                vk::BufferUsageFlags::from_raw(buffer.usage)
+                vk::BufferUsageFlags::from_raw(buffer.usage as u32)
             })
             .sharing_mode(sharing)
             .queue_family_indices(&buffer.queue_families);
@@ -2015,8 +2017,9 @@ impl Scene {
         }
         let handle = self.buffer(id)?;
         let (requirements, requires_dedicated) = buffer_requirements(context, handle);
-        let device_address = vk::BufferUsageFlags::from_raw(buffer.usage)
-            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let device_address = buffer.contains_usage(u64::from(
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+        ));
         let (memory, offset) = self.memory_for(
             context,
             id,

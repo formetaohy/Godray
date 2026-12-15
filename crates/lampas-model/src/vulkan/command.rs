@@ -262,6 +262,13 @@ pub mod tag {
     pub const BIND_PIPELINE_SHADER_GROUP: u8 = 89;
     pub const CONVERT_COOPERATIVE_VECTOR_MATRIX: u8 = 90;
     pub const OPTICAL_FLOW_EXECUTE: u8 = 91;
+    pub const COPY_MEMORY_INDIRECT: u8 = 92;
+    pub const COPY_MEMORY_TO_IMAGE_INDIRECT: u8 = 93;
+    pub const DECOMPRESS_MEMORY: u8 = 94;
+    pub const DECOMPRESS_MEMORY_INDIRECT: u8 = 95;
+    pub const SET_PERFORMANCE_MARKER_INTEL: u8 = 96;
+    pub const SET_PERFORMANCE_OVERRIDE_INTEL: u8 = 97;
+    pub const SET_PERFORMANCE_STREAM_MARKER_INTEL: u8 = 98;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1019,6 +1026,54 @@ pub enum Command {
         flags: u32,
         regions: Vec<Rect>,
     },
+    CopyMemoryIndirect {
+        commands: BufferSlice,
+        copy_count: u32,
+        stride: u64,
+        source_flags: u32,
+        destination_flags: u32,
+        range_size: Option<u64>,
+    },
+    CopyMemoryToImageIndirect {
+        commands: BufferSlice,
+        copy_count: u32,
+        stride: u64,
+        source_flags: u32,
+        range_size: Option<u64>,
+        image: ObjectId,
+        image_layout: u32,
+        subresources: Vec<SubresourceLayers>,
+    },
+    DecompressMemory {
+        regions: Vec<MemoryDecompressionRegion>,
+    },
+    DecompressMemoryIndirect {
+        commands: BufferSlice,
+        count: BufferSlice,
+        stride: u32,
+        method: Option<u64>,
+        max_count: Option<u32>,
+    },
+    SetPerformanceMarkerIntel {
+        marker: u64,
+    },
+    SetPerformanceOverrideIntel {
+        ty: u32,
+        enable: bool,
+        parameter: u64,
+    },
+    SetPerformanceStreamMarkerIntel {
+        marker: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryDecompressionRegion {
+    pub source: BufferSlice,
+    pub destination: BufferSlice,
+    pub compressed_size: u64,
+    pub decompressed_size: u64,
+    pub method: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1516,6 +1571,50 @@ fn get_memory_image_copy(reader: &mut Reader<'_>) -> Result<MemoryImageCopy> {
         image_offset: get_ints(reader)?,
         image_extent: get_uints(reader)?,
     })
+}
+
+pub fn put_memory_decompression_region(writer: &mut Writer, region: &MemoryDecompressionRegion) {
+    put_buffer_slice(writer, &region.source);
+    put_buffer_slice(writer, &region.destination);
+    writer.u64(region.compressed_size);
+    writer.u64(region.decompressed_size);
+    writer.u64(region.method);
+}
+
+fn get_memory_decompression_region(reader: &mut Reader<'_>) -> Result<MemoryDecompressionRegion> {
+    Ok(MemoryDecompressionRegion {
+        source: get_buffer_slice(reader)?,
+        destination: get_buffer_slice(reader)?,
+        compressed_size: reader.u64()?,
+        decompressed_size: reader.u64()?,
+        method: reader.u64()?,
+    })
+}
+
+pub fn put_optional_u64(writer: &mut Writer, value: Option<u64>) {
+    put_option_u64(writer, value);
+}
+
+fn get_optional_u64(reader: &mut Reader<'_>) -> Result<Option<u64>> {
+    get_option_u64(reader)
+}
+
+pub fn put_optional_u32(writer: &mut Writer, value: Option<u32>) {
+    match value {
+        Some(value) => {
+            writer.bool(true);
+            writer.u32(value);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_u32(reader: &mut Reader<'_>) -> Result<Option<u32>> {
+    if reader.bool()? {
+        Ok(Some(reader.u32()?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn put_sbt_region(writer: &mut Writer, region: &SbtRegion) {
@@ -2204,7 +2303,14 @@ impl Command {
             Self::UpdateMemory { data, .. } => heap_vec(data),
             Self::ConvertCooperativeVectorMatrix { conversions } => heap_vec(conversions),
             Self::OpticalFlowExecute { regions, .. } => heap_vec(regions),
-            Self::NextSubpass { .. }
+            Self::CopyMemoryToImageIndirect { subresources, .. } => heap_vec(subresources),
+            Self::DecompressMemory { regions } => heap_vec(regions),
+            Self::CopyMemoryIndirect { .. }
+            | Self::DecompressMemoryIndirect { .. }
+            | Self::SetPerformanceMarkerIntel { .. }
+            | Self::SetPerformanceOverrideIntel { .. }
+            | Self::SetPerformanceStreamMarkerIntel { .. }
+            | Self::NextSubpass { .. }
             | Self::EndRenderPass
             | Self::EndRendering
             | Self::BindPipeline { .. }
@@ -2311,6 +2417,10 @@ impl Command {
                 | Self::ConvertCooperativeVectorMatrix { .. }
                 | Self::UpdatePipelineIndirectBuffer { .. }
                 | Self::OpticalFlowExecute { .. }
+                | Self::CopyMemoryIndirect { .. }
+                | Self::CopyMemoryToImageIndirect { .. }
+                | Self::DecompressMemory { .. }
+                | Self::DecompressMemoryIndirect { .. }
         )
     }
 
@@ -2879,6 +2989,45 @@ impl Command {
                 session: get_object(reader)?,
                 flags: reader.u32()?,
                 regions: get_vec(reader, get_rect)?,
+            },
+            tag::COPY_MEMORY_INDIRECT => Self::CopyMemoryIndirect {
+                commands: get_buffer_slice(reader)?,
+                copy_count: reader.u32()?,
+                stride: reader.u64()?,
+                source_flags: reader.u32()?,
+                destination_flags: reader.u32()?,
+                range_size: get_optional_u64(reader)?,
+            },
+            tag::COPY_MEMORY_TO_IMAGE_INDIRECT => Self::CopyMemoryToImageIndirect {
+                commands: get_buffer_slice(reader)?,
+                copy_count: reader.u32()?,
+                stride: reader.u64()?,
+                source_flags: reader.u32()?,
+                range_size: get_optional_u64(reader)?,
+                image: get_object(reader)?,
+                image_layout: reader.u32()?,
+                subresources: get_vec(reader, get_layers)?,
+            },
+            tag::DECOMPRESS_MEMORY => Self::DecompressMemory {
+                regions: get_vec(reader, get_memory_decompression_region)?,
+            },
+            tag::DECOMPRESS_MEMORY_INDIRECT => Self::DecompressMemoryIndirect {
+                commands: get_buffer_slice(reader)?,
+                count: get_buffer_slice(reader)?,
+                stride: reader.u32()?,
+                method: get_optional_u64(reader)?,
+                max_count: get_optional_u32(reader)?,
+            },
+            tag::SET_PERFORMANCE_MARKER_INTEL => Self::SetPerformanceMarkerIntel {
+                marker: reader.u64()?,
+            },
+            tag::SET_PERFORMANCE_OVERRIDE_INTEL => Self::SetPerformanceOverrideIntel {
+                ty: reader.u32()?,
+                enable: reader.bool()?,
+                parameter: reader.u64()?,
+            },
+            tag::SET_PERFORMANCE_STREAM_MARKER_INTEL => Self::SetPerformanceStreamMarkerIntel {
+                marker: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -3651,6 +3800,57 @@ impl std::fmt::Display for Command {
                 "OpticalFlowExecute(#{session}, {} regions, flags {flags:#x})",
                 regions.len()
             ),
+            Self::CopyMemoryIndirect {
+                copy_count,
+                stride,
+                source_flags,
+                destination_flags,
+                range_size,
+                ..
+            } => write!(
+                formatter,
+                "CopyMemoryIndirect({copy_count} copies, stride {stride}, flags {source_flags:#x}/{destination_flags:#x}, range {range_size:?})"
+            ),
+            Self::CopyMemoryToImageIndirect {
+                copy_count,
+                stride,
+                source_flags,
+                range_size,
+                image,
+                image_layout,
+                subresources,
+                ..
+            } => write!(
+                formatter,
+                "CopyMemoryToImageIndirect(#{image}, layout {image_layout}, {copy_count} copies, stride {stride}, flags {source_flags:#x}, range {range_size:?}, {} subresources)",
+                subresources.len()
+            ),
+            Self::DecompressMemory { regions } => {
+                write!(formatter, "DecompressMemory({} regions)", regions.len())
+            }
+            Self::DecompressMemoryIndirect {
+                stride,
+                method,
+                max_count,
+                ..
+            } => write!(
+                formatter,
+                "DecompressMemoryIndirect(stride {stride}, method {method:?}, max {max_count:?})"
+            ),
+            Self::SetPerformanceMarkerIntel { marker } => {
+                write!(formatter, "SetPerformanceMarkerINTEL({marker:#x})")
+            }
+            Self::SetPerformanceOverrideIntel {
+                ty,
+                enable,
+                parameter,
+            } => write!(
+                formatter,
+                "SetPerformanceOverrideINTEL(type {ty}, enable {enable}, parameter {parameter:#x})"
+            ),
+            Self::SetPerformanceStreamMarkerIntel { marker } => {
+                write!(formatter, "SetPerformanceStreamMarkerINTEL({marker:#x})")
+            }
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(
                     formatter,

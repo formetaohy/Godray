@@ -37,9 +37,6 @@ impl FrameScan {
             frame,
             ..Self::default()
         };
-        if !needs_scan(capture) {
-            return Ok(scan);
-        }
         let mut pending: Vec<(u64, u32)> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -185,20 +182,6 @@ impl FrameScan {
     pub fn events(&self) -> &BTreeMap<u32, Vec<BuildEvent>> {
         &self.events
     }
-}
-
-fn needs_scan(capture: &Capture) -> bool {
-    !capture.acceleration_builds.is_empty()
-        || !capture.micromap_builds.is_empty()
-        || capture.objects.iter().any(|entry| match &entry.object {
-            Object::AccelerationStructure(_)
-            | Object::RayTracingPipeline(_)
-            | Object::Micromap(_)
-            | Object::IndirectCommandsLayoutExt(_)
-            | Object::IndirectCommandsLayoutNv(_) => true,
-            Object::ComputePipeline(pipeline) => pipeline.indirect.is_some(),
-            _ => false,
-        })
 }
 
 fn write_targets(command: &Command) -> Vec<ObjectId> {
@@ -734,40 +717,43 @@ pub fn acceleration_dependencies(
 
 #[cfg(test)]
 mod tests {
-    use super::needs_scan;
     use lampas_core::{GraphicsApi, ObjectId};
     use lampas_frame::Capture;
-    use lampas_model::vulkan::Object;
-    use lampas_model::vulkan::indirect::{ExtIndirectCommandsLayout, NvIndirectCommandsLayout};
+    use lampas_frame::capture::FrameOp;
+    use lampas_model::vulkan::{QueueInfo, Recording, Submission, SubmissionKind};
+
+    use super::FrameScan;
 
     #[test]
-    fn generated_command_layouts_enable_recording_scan_for_relocation() {
+    fn frame_scan_visits_recordings_without_acceleration_structures() {
         let mut capture = Capture::blank(GraphicsApi::Vulkan);
-        assert!(!needs_scan(&capture));
-        capture.objects.insert(
-            ObjectId::from_raw(1),
-            Some(0),
-            "layout".to_owned(),
-            Object::IndirectCommandsLayoutNv(NvIndirectCommandsLayout {
-                flags: 0,
-                bind_point: 0,
-                stream_strides: Vec::new(),
-                tokens: Vec::new(),
-            }),
+        capture.queues.insert(
+            0,
+            QueueInfo {
+                id: 0,
+                device: 0,
+                family: 0,
+                index: 0,
+            },
         );
-        assert!(needs_scan(&capture));
-        capture.objects.insert(
-            ObjectId::from_raw(2),
-            Some(0),
-            "ext".to_owned(),
-            Object::IndirectCommandsLayoutExt(ExtIndirectCommandsLayout {
-                flags: 0,
-                shader_stages: 0,
-                stride: 0,
-                pipeline_layout: ObjectId::NONE,
-                tokens: Vec::new(),
-            }),
-        );
-        assert!(needs_scan(&capture));
+        let buffer = ObjectId::from_raw(1);
+        capture.seed_commands(1, buffer, Vec::new());
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: vec![Recording {
+                buffer,
+                recording: 1,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+        }));
+        let scan = FrameScan::load(&capture, 0).unwrap();
+        assert!(scan.recordings().contains(&1));
+        assert_eq!(scan.write_positions().len(), 0);
     }
 }

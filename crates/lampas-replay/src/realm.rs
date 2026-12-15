@@ -940,6 +940,17 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         destroy_optical_flow_session: None,
         bind_optical_flow_session_image: None,
         cmd_optical_flow_execute: None,
+        cmd_copy_memory_indirect_khr: None,
+        cmd_copy_memory_indirect_nv: None,
+        cmd_copy_memory_to_image_indirect_khr: None,
+        cmd_copy_memory_to_image_indirect_nv: None,
+        cmd_decompress_memory_ext: None,
+        cmd_decompress_memory_indirect_count_ext: None,
+        cmd_decompress_memory_nv: None,
+        cmd_decompress_memory_indirect_count_nv: None,
+        cmd_set_performance_marker_intel: None,
+        cmd_set_performance_override_intel: None,
+        cmd_set_performance_stream_marker_intel: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1207,5 +1218,37 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         c"vkBindOpticalFlowSessionImageNV"
     );
     extended!(cmd_optical_flow_execute, c"vkCmdOpticalFlowExecuteNV");
+    extended!(cmd_copy_memory_indirect_khr, c"vkCmdCopyMemoryIndirectKHR");
+    extended!(cmd_copy_memory_indirect_nv, c"vkCmdCopyMemoryIndirectNV");
+    extended!(
+        cmd_copy_memory_to_image_indirect_khr,
+        c"vkCmdCopyMemoryToImageIndirectKHR"
+    );
+    extended!(
+        cmd_copy_memory_to_image_indirect_nv,
+        c"vkCmdCopyMemoryToImageIndirectNV"
+    );
+    extended!(cmd_decompress_memory_ext, c"vkCmdDecompressMemoryEXT");
+    extended!(
+        cmd_decompress_memory_indirect_count_ext,
+        c"vkCmdDecompressMemoryIndirectCountEXT"
+    );
+    extended!(cmd_decompress_memory_nv, c"vkCmdDecompressMemoryNV");
+    extended!(
+        cmd_decompress_memory_indirect_count_nv,
+        c"vkCmdDecompressMemoryIndirectCountNV"
+    );
+    extended!(
+        cmd_set_performance_marker_intel,
+        c"vkCmdSetPerformanceMarkerINTEL"
+    );
+    extended!(
+        cmd_set_performance_override_intel,
+        c"vkCmdSetPerformanceOverrideINTEL"
+    );
+    extended!(
+        cmd_set_performance_stream_marker_intel,
+        c"vkCmdSetPerformanceStreamMarkerINTEL"
+    );
     optional
 }

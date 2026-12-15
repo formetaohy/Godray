@@ -2652,6 +2652,287 @@ impl Replayer {
                 }
                 unsafe { call(buffer, built.len() as u32, built.as_ptr()) };
             }
+            Command::CopyMemoryIndirect {
+                commands,
+                copy_count,
+                stride,
+                source_flags,
+                destination_flags,
+                range_size,
+            } => {
+                let address = self.scene.slice_address(commands)?;
+                match range_size {
+                    Some(size) => {
+                        let Some(call) = self.realm().optional.cmd_copy_memory_indirect_khr else {
+                            return Err(Error::MissingExtension("VK_KHR_copy_memory_indirect"));
+                        };
+                        let info = crate::address::CopyMemoryIndirectInfoKhr {
+                            s_type: crate::address::STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR,
+                            p_next: std::ptr::null(),
+                            src_copy_flags: *source_flags,
+                            dst_copy_flags: *destination_flags,
+                            copy_count: *copy_count,
+                            copy_address_range: crate::address::StridedDeviceAddressRange {
+                                address,
+                                size: *size,
+                                stride: *stride,
+                            },
+                        };
+                        unsafe { call(buffer, &info) };
+                    }
+                    None => {
+                        let Some(call) = self.realm().optional.cmd_copy_memory_indirect_nv else {
+                            return Err(Error::MissingExtension("VK_NV_copy_memory_indirect"));
+                        };
+                        let stride = u32::try_from(*stride).map_err(|_| {
+                            Error::UnsupportedCapture(
+                                "an indirect memory copy stride exceeds 32 bits".to_owned(),
+                            )
+                        })?;
+                        unsafe { call(buffer, address, *copy_count, stride) };
+                    }
+                }
+            }
+            Command::CopyMemoryToImageIndirect {
+                commands,
+                copy_count,
+                stride,
+                source_flags,
+                range_size,
+                image,
+                image_layout: destination_layout,
+                subresources,
+            } => {
+                let image_id = *image;
+                let handle = self.scene.image(image_id)?;
+                for subresource in subresources {
+                    self.ensure_image_layout(
+                        buffer,
+                        image_id,
+                        &Self::subresource_layout_range(subresource),
+                        *destination_layout,
+                    )?;
+                }
+                let address = self.scene.slice_address(commands)?;
+                let native: Vec<vk::ImageSubresourceLayers> = subresources
+                    .iter()
+                    .map(|subresource| vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::from_raw(subresource.aspect),
+                        mip_level: subresource.mip_level,
+                        base_array_layer: subresource.base_array_layer,
+                        layer_count: subresource.layer_count,
+                    })
+                    .collect();
+                let pointer = if native.is_empty() {
+                    std::ptr::null()
+                } else {
+                    native.as_ptr()
+                };
+                match range_size {
+                    Some(size) => {
+                        let Some(call) =
+                            self.realm().optional.cmd_copy_memory_to_image_indirect_khr
+                        else {
+                            return Err(Error::MissingExtension("VK_KHR_copy_memory_indirect"));
+                        };
+                        let info = crate::address::CopyMemoryToImageIndirectInfoKhr {
+                            s_type:
+                                crate::address::STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INDIRECT_INFO_KHR,
+                            p_next: std::ptr::null(),
+                            src_copy_flags: *source_flags,
+                            copy_count: *copy_count,
+                            copy_address_range: crate::address::StridedDeviceAddressRange {
+                                address,
+                                size: *size,
+                                stride: *stride,
+                            },
+                            dst_image: handle,
+                            dst_image_layout: image_layout(*destination_layout),
+                            p_image_subresources: pointer,
+                        };
+                        unsafe { call(buffer, &info) };
+                    }
+                    None => {
+                        let Some(call) = self.realm().optional.cmd_copy_memory_to_image_indirect_nv
+                        else {
+                            return Err(Error::MissingExtension("VK_NV_copy_memory_indirect"));
+                        };
+                        let stride = u32::try_from(*stride).map_err(|_| {
+                            Error::UnsupportedCapture(
+                                "an indirect memory to image copy stride exceeds 32 bits"
+                                    .to_owned(),
+                            )
+                        })?;
+                        unsafe {
+                            call(
+                                buffer,
+                                address,
+                                *copy_count,
+                                stride,
+                                handle,
+                                image_layout(*destination_layout),
+                                pointer,
+                            )
+                        };
+                    }
+                }
+            }
+            Command::DecompressMemory { regions } => {
+                if regions.is_empty() {
+                    return Ok(());
+                }
+                let mut native = Vec::with_capacity(regions.len());
+                for region in regions {
+                    let source = self.scene.slice_address(&region.source)?;
+                    let destination = self.scene.slice_address(&region.destination)?;
+                    native.push(crate::address::DecompressMemoryRegionNv {
+                        src_address: source,
+                        dst_address: destination,
+                        compressed_size: region.compressed_size,
+                        decompressed_size: region.decompressed_size,
+                        decompression_method: region.method,
+                    });
+                }
+                let uniform = regions
+                    .first()
+                    .map(|region| region.method)
+                    .filter(|method| regions.iter().all(|region| region.method == *method));
+                if let (Some(method), Some(call)) =
+                    (uniform, self.realm().optional.cmd_decompress_memory_ext)
+                {
+                    let ext: Vec<crate::address::DecompressMemoryRegionExt> = native
+                        .iter()
+                        .map(|region| crate::address::DecompressMemoryRegionExt {
+                            src_address: region.src_address,
+                            dst_address: region.dst_address,
+                            compressed_size: region.compressed_size,
+                            decompressed_size: region.decompressed_size,
+                        })
+                        .collect();
+                    let info = crate::address::DecompressMemoryInfoExt {
+                        s_type: crate::address::STRUCTURE_TYPE_DECOMPRESS_MEMORY_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        decompression_method: method,
+                        region_count: ext.len() as u32,
+                        p_regions: ext.as_ptr(),
+                    };
+                    unsafe { call(buffer, &info) };
+                } else if let Some(call) = self.realm().optional.cmd_decompress_memory_nv {
+                    unsafe { call(buffer, native.len() as u32, native.as_ptr()) };
+                } else {
+                    return Err(Error::MissingExtension(
+                        "VK_EXT_memory_decompression or VK_NV_memory_decompression",
+                    ));
+                }
+            }
+            Command::DecompressMemoryIndirect {
+                commands,
+                count,
+                stride,
+                method,
+                max_count,
+            } => {
+                let commands_address = self.scene.slice_address(commands)?;
+                let count_address = self.scene.slice_address(count)?;
+                match (method, max_count) {
+                    (Some(method), Some(maximum)) => {
+                        let Some(call) = self
+                            .realm()
+                            .optional
+                            .cmd_decompress_memory_indirect_count_ext
+                        else {
+                            return Err(Error::MissingExtension("VK_EXT_memory_decompression"));
+                        };
+                        unsafe {
+                            call(
+                                buffer,
+                                *method,
+                                commands_address,
+                                count_address,
+                                *maximum,
+                                *stride,
+                            )
+                        };
+                    }
+                    (None, None) => {
+                        let Some(call) = self
+                            .realm()
+                            .optional
+                            .cmd_decompress_memory_indirect_count_nv
+                        else {
+                            return Err(Error::MissingExtension("VK_NV_memory_decompression"));
+                        };
+                        unsafe { call(buffer, commands_address, count_address, *stride) };
+                    }
+                    _ => {
+                        return Err(Error::UnsupportedCapture(
+                            "an indirect memory decompression mixes EXT and NV parameters"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+            Command::SetPerformanceMarkerIntel { marker } => {
+                let Some(call) = self.realm().optional.cmd_set_performance_marker_intel else {
+                    return Err(Error::MissingExtension("VK_INTEL_performance_query"));
+                };
+                let info = crate::context::PerformanceMarkerInfoIntel {
+                    s_type: crate::context::STRUCTURE_TYPE_PERFORMANCE_MARKER_INFO_INTEL,
+                    p_next: std::ptr::null(),
+                    marker: *marker,
+                };
+                let result = unsafe { call(buffer, &info) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkCmdSetPerformanceMarkerINTEL",
+                        source: result,
+                    });
+                }
+            }
+            Command::SetPerformanceOverrideIntel {
+                ty,
+                enable,
+                parameter,
+            } => {
+                let Some(call) = self.realm().optional.cmd_set_performance_override_intel else {
+                    return Err(Error::MissingExtension("VK_INTEL_performance_query"));
+                };
+                let info = crate::context::PerformanceOverrideInfoIntel {
+                    s_type: crate::context::STRUCTURE_TYPE_PERFORMANCE_OVERRIDE_INFO_INTEL,
+                    p_next: std::ptr::null(),
+                    ty: *ty as i32,
+                    enable: u32::from(*enable),
+                    parameter: *parameter,
+                };
+                let result = unsafe { call(buffer, &info) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkCmdSetPerformanceOverrideINTEL",
+                        source: result,
+                    });
+                }
+            }
+            Command::SetPerformanceStreamMarkerIntel { marker } => {
+                let Some(call) = self
+                    .realm()
+                    .optional
+                    .cmd_set_performance_stream_marker_intel
+                else {
+                    return Err(Error::MissingExtension("VK_INTEL_performance_query"));
+                };
+                let info = crate::context::PerformanceStreamMarkerInfoIntel {
+                    s_type: crate::context::STRUCTURE_TYPE_PERFORMANCE_STREAM_MARKER_INFO_INTEL,
+                    p_next: std::ptr::null(),
+                    marker: *marker,
+                };
+                let result = unsafe { call(buffer, &info) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkCmdSetPerformanceStreamMarkerINTEL",
+                        source: result,
+                    });
+                }
+            }
             Command::CopyMemory { regions } => {
                 let Some(call) = self.realm().optional.cmd_copy_memory else {
                     return Err(Error::MissingExtension("VK_KHR_device_address_commands"));

@@ -16,7 +16,22 @@ pub struct IndirectScan {
     pub recording: u32,
     pub dispatches: Vec<(u32, BufferSlice)>,
     pub range_arrays: Vec<(lampas_core::ObjectId, u64, u64)>,
+    pub memory: Vec<crate::state::MemoryIndirectRequest>,
     pub reads: BTreeMap<u32, Vec<u8>>,
+    pub memory_reads: BTreeMap<u32, MemoryIndirectReads>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MemoryIndirectReads {
+    pub commands: Vec<u8>,
+    pub count: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedMemoryIndirect {
+    pub resources: BTreeSet<ObjectId>,
+    pub writes: Vec<(ObjectId, u64, u64)>,
+    pub blockers: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -26,46 +41,332 @@ pub struct IndirectDeclaration {
 }
 
 pub fn read_structs(mut scans: Vec<IndirectScan>, trigger: vk::Queue) -> Vec<IndirectScan> {
-    let mut grouped: BTreeMap<usize, Vec<(usize, u32, vk::Buffer, u64)>> = BTreeMap::new();
-    for (scan_index, scan) in scans.iter().enumerate() {
-        for (ordinal, slice) in &scan.dispatches {
-            let device = match tables().resources_read().get(&slice.buffer) {
-                Some(crate::state::ResourceEntry::Buffer {
-                    device, readable, ..
-                }) if *readable => Some(*device),
-                _ => None,
-            };
-            let handle = tables().handles().handle(slice.buffer);
-            let (Some(device), Some(handle)) = (device, handle) else {
+    let dispatch_reads = {
+        let mut grouped: BTreeMap<usize, Vec<(usize, u32, BufferSlice)>> = BTreeMap::new();
+        for (scan_index, scan) in scans.iter().enumerate() {
+            for (ordinal, slice) in &scan.dispatches {
+                if let Some(device) = device_of_slice(slice) {
+                    grouped
+                        .entry(device)
+                        .or_default()
+                        .push((scan_index, *ordinal, *slice));
+                }
+            }
+        }
+        let mut reads: BTreeMap<(usize, u32), Vec<u8>> = BTreeMap::new();
+        for (device, requests) in grouped {
+            let Some(snapshot) = harness(device, trigger) else {
                 continue;
             };
-            grouped.entry(device).or_default().push((
-                scan_index,
-                *ordinal,
-                vk::Buffer::from_raw(handle as u64),
-                slice.offset,
-            ));
+            let ranges: Vec<(vk::Buffer, u64, u64)> = requests
+                .iter()
+                .filter_map(|(_, _, slice)| {
+                    let handle = tables().handles().handle(slice.buffer)?;
+                    Some((
+                        vk::Buffer::from_raw(handle as u64),
+                        slice.offset,
+                        INDIRECT2_WIDTH,
+                    ))
+                })
+                .collect();
+            if ranges.len() != requests.len() {
+                continue;
+            }
+            let mut read_warnings = Vec::new();
+            let Some(contents) = snapshot.read_ranges(&ranges, &mut read_warnings) else {
+                continue;
+            };
+            for ((scan_index, ordinal, _), bytes) in requests.iter().zip(contents) {
+                reads.insert((*scan_index, *ordinal), bytes);
+            }
+        }
+        reads
+    };
+    for (key, bytes) in dispatch_reads {
+        if let Some(scan) = scans.get_mut(key.0) {
+            scan.reads.insert(key.1, bytes);
         }
     }
-    for (device, reads) in grouped {
-        let Some(snapshot) = harness(device, trigger) else {
-            continue;
-        };
-        let ranges: Vec<(vk::Buffer, u64, u64)> = reads
-            .iter()
-            .map(|&(_, _, buffer, offset)| (buffer, offset, INDIRECT2_WIDTH))
-            .collect();
-        let mut read_warnings = Vec::new();
-        let Some(contents) = snapshot.read_ranges(&ranges, &mut read_warnings) else {
-            continue;
-        };
-        for (position, (scan_index, ordinal, _, _)) in reads.iter().enumerate() {
-            if let Some(scan) = scans.get_mut(*scan_index) {
-                scan.reads.insert(*ordinal, contents[position].clone());
+
+    #[derive(Clone, Copy)]
+    struct MemoryRangeRequest {
+        scan: usize,
+        request: usize,
+        slice: BufferSlice,
+        size: u64,
+    }
+    fn read_memory_ranges(
+        requests: &[MemoryRangeRequest],
+        trigger: vk::Queue,
+    ) -> BTreeMap<(usize, usize), Vec<u8>> {
+        let mut grouped: BTreeMap<usize, Vec<MemoryRangeRequest>> = BTreeMap::new();
+        for request in requests {
+            if request.slice.buffer.is_none() || request.size == 0 {
+                continue;
+            }
+            let Some(device) = device_of_slice(&request.slice) else {
+                continue;
+            };
+            grouped.entry(device).or_default().push(*request);
+        }
+        let mut output = BTreeMap::new();
+        for (device, requests) in grouped {
+            let Some(snapshot) = harness(device, trigger) else {
+                continue;
+            };
+            let mut ranges: Vec<(vk::Buffer, u64, u64)> = Vec::with_capacity(requests.len());
+            let mut usable: Vec<MemoryRangeRequest> = Vec::with_capacity(requests.len());
+            for request in requests {
+                let Some(handle) = tables().handles().handle(request.slice.buffer) else {
+                    continue;
+                };
+                usable.push(request);
+                ranges.push((
+                    vk::Buffer::from_raw(handle as u64),
+                    request.slice.offset,
+                    request.size,
+                ));
+            }
+            if usable.is_empty() {
+                continue;
+            }
+            let mut read_warnings = Vec::new();
+            let Some(contents) = snapshot.read_ranges(&ranges, &mut read_warnings) else {
+                continue;
+            };
+            for (request, bytes) in usable.into_iter().zip(contents) {
+                output.insert((request.scan, request.request), bytes);
+            }
+        }
+        output
+    }
+
+    let mut count_requests = Vec::new();
+    for (scan_index, scan) in scans.iter().enumerate() {
+        for (request_index, request) in scan.memory.iter().enumerate() {
+            if let Some(count) = request.count {
+                count_requests.push(MemoryRangeRequest {
+                    scan: scan_index,
+                    request: request_index,
+                    slice: count,
+                    size: 4,
+                });
             }
         }
     }
+    let counts = read_memory_ranges(&count_requests, trigger);
+    let mut command_requests = Vec::new();
+    let mut parsed_counts: BTreeMap<(usize, usize), Option<u32>> = BTreeMap::new();
+    for (scan_index, scan) in scans.iter().enumerate() {
+        for (request_index, request) in scan.memory.iter().enumerate() {
+            let count_value = if request.count.is_some() {
+                counts
+                    .get(&(scan_index, request_index))
+                    .and_then(|bytes| bytes.get(0..4))
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+            } else {
+                None
+            };
+            parsed_counts.insert((scan_index, request_index), count_value);
+            let size = match request.count {
+                Some(_) => {
+                    let Some(value) = count_value else {
+                        continue;
+                    };
+                    let value = request
+                        .max_count
+                        .map_or(value, |maximum| value.min(maximum));
+                    u64::from(value).saturating_mul(request.stride)
+                }
+                None => request.commands_size,
+            };
+            command_requests.push(MemoryRangeRequest {
+                scan: scan_index,
+                request: request_index,
+                slice: request.commands,
+                size,
+            });
+        }
+    }
+    let command_reads = read_memory_ranges(&command_requests, trigger);
+    for (scan_index, scan) in scans.iter_mut().enumerate() {
+        for (request_index, request) in scan.memory.iter().enumerate() {
+            let count = parsed_counts
+                .get(&(scan_index, request_index))
+                .copied()
+                .flatten();
+            let commands = command_reads
+                .get(&(scan_index, request_index))
+                .cloned()
+                .unwrap_or_default();
+            scan.memory_reads
+                .insert(request.ordinal, MemoryIndirectReads { commands, count });
+        }
+    }
     scans
+}
+
+pub fn resolve_memory_indirect(scan: &IndirectScan) -> ResolvedMemoryIndirect {
+    let mut resolved = ResolvedMemoryIndirect::default();
+    for request in &scan.memory {
+        let Some(read) = scan.memory_reads.get(&request.ordinal) else {
+            resolved.blockers.push(format!(
+                "recording {} command {} reads indirect memory command data that the capture could not read back, so its resources cannot be tracked",
+                scan.recording, request.ordinal
+            ));
+            continue;
+        };
+        let subject = match request.kind {
+            crate::state::MEMORY_INDIRECT_COPY_MEMORY => "vkCmdCopyMemoryIndirect",
+            crate::state::MEMORY_INDIRECT_COPY_IMAGE => "vkCmdCopyMemoryToImageIndirect",
+            crate::state::MEMORY_INDIRECT_DECOMPRESS_NV => "vkCmdDecompressMemoryIndirectCountNV",
+            crate::state::MEMORY_INDIRECT_DECOMPRESS_EXT => "vkCmdDecompressMemoryIndirectCountEXT",
+            _ => "indirect memory copy",
+        };
+        match request.kind {
+            crate::state::MEMORY_INDIRECT_COPY_MEMORY => {
+                let entry = 24u64;
+                for index in 0..u64::from(request.copy_count) {
+                    let base = index.saturating_mul(request.stride);
+                    let Some(bytes) = slice_entry(&read.commands, base, entry) else {
+                        resolved.blockers.push(format!(
+                            "recording {} command {} {subject} command {index} lies beyond the captured indirect command bytes",
+                            scan.recording, request.ordinal
+                        ));
+                        break;
+                    };
+                    let source = u64::from_le_bytes(bytes[0..8].try_into().expect("eight bytes"));
+                    let destination =
+                        u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes"));
+                    let size = u64::from_le_bytes(bytes[16..24].try_into().expect("eight bytes"));
+                    let Some((source_buffer, _)) =
+                        resolve_span(source, 0, subject, &mut resolved.blockers)
+                    else {
+                        continue;
+                    };
+                    let Some((destination_buffer, destination_offset)) =
+                        resolve_span(destination, size, subject, &mut resolved.blockers)
+                    else {
+                        continue;
+                    };
+                    resolved.resources.insert(source_buffer);
+                    resolved.resources.insert(destination_buffer);
+                    if !destination_buffer.is_none() {
+                        resolved.writes.push((
+                            destination_buffer,
+                            destination_offset,
+                            destination_offset.saturating_add(size),
+                        ));
+                    }
+                }
+            }
+            crate::state::MEMORY_INDIRECT_COPY_IMAGE => {
+                let entry = 56u64;
+                for index in 0..u64::from(request.copy_count) {
+                    let base = index.saturating_mul(request.stride);
+                    let Some(bytes) = slice_entry(&read.commands, base, entry) else {
+                        resolved.blockers.push(format!(
+                            "recording {} command {} {subject} command {index} lies beyond the captured indirect command bytes",
+                            scan.recording, request.ordinal
+                        ));
+                        break;
+                    };
+                    let source = u64::from_le_bytes(bytes[0..8].try_into().expect("eight bytes"));
+                    if let Some((source_buffer, _)) =
+                        resolve_span(source, 0, subject, &mut resolved.blockers)
+                    {
+                        resolved.resources.insert(source_buffer);
+                    }
+                }
+            }
+            crate::state::MEMORY_INDIRECT_DECOMPRESS_NV
+            | crate::state::MEMORY_INDIRECT_DECOMPRESS_EXT => {
+                let entry = if request.kind == crate::state::MEMORY_INDIRECT_DECOMPRESS_EXT {
+                    32u64
+                } else {
+                    40u64
+                };
+                let Some(count) = read.count else {
+                    resolved.blockers.push(format!(
+                        "recording {} command {} {subject} indirect decompression count could not be read back",
+                        scan.recording, request.ordinal
+                    ));
+                    continue;
+                };
+                let count = request
+                    .max_count
+                    .map_or(count, |maximum| count.min(maximum));
+                for index in 0..u64::from(count) {
+                    let base = index.saturating_mul(request.stride);
+                    let Some(bytes) = slice_entry(&read.commands, base, entry) else {
+                        resolved.blockers.push(format!(
+                            "recording {} command {} {subject} region {index} lies beyond the captured indirect command bytes",
+                            scan.recording, request.ordinal
+                        ));
+                        break;
+                    };
+                    let source = u64::from_le_bytes(bytes[0..8].try_into().expect("eight bytes"));
+                    let destination =
+                        u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes"));
+                    let compressed =
+                        u64::from_le_bytes(bytes[16..24].try_into().expect("eight bytes"));
+                    let decompressed =
+                        u64::from_le_bytes(bytes[24..32].try_into().expect("eight bytes"));
+                    let Some((source_buffer, _)) =
+                        resolve_span(source, compressed, subject, &mut resolved.blockers)
+                    else {
+                        continue;
+                    };
+                    let Some((destination_buffer, destination_offset)) =
+                        resolve_span(destination, decompressed, subject, &mut resolved.blockers)
+                    else {
+                        continue;
+                    };
+                    resolved.resources.insert(source_buffer);
+                    resolved.resources.insert(destination_buffer);
+                    if !destination_buffer.is_none() {
+                        resolved.writes.push((
+                            destination_buffer,
+                            destination_offset,
+                            destination_offset.saturating_add(decompressed),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    resolved
+}
+
+fn slice_entry(bytes: &[u8], base: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(base).ok()?;
+    let length = usize::try_from(size).ok()?;
+    let end = start.checked_add(length)?;
+    bytes.get(start..end)
+}
+
+fn resolve_span(
+    address: u64,
+    size: u64,
+    subject: &str,
+    blockers: &mut Vec<String>,
+) -> Option<(ObjectId, u64)> {
+    if address == 0 {
+        blockers.push(format!(
+            "{subject} references device address 0, so its resource cannot be tracked"
+        ));
+        return None;
+    }
+    match crate::state::buffer_span_at_address(address, size) {
+        Some(span) => Some(span),
+        None => {
+            blockers.push(format!(
+                "{subject} references device address {address:#x} for {size} byte(s), which does not belong to a captured buffer on the same device"
+            ));
+            None
+        }
+    }
 }
 
 pub fn device_of_slice(slice: &BufferSlice) -> Option<usize> {
@@ -234,6 +535,32 @@ pub fn check_structure_writes(
             scan.recording
         ));
     }
+    let mut memory_ranges: Vec<(ObjectId, u64, u64)> = Vec::new();
+    for request in &scan.memory {
+        if !request.commands.buffer.is_none() {
+            let end = buffer_size(request.commands.buffer)
+                .map(|size| request.commands.offset.saturating_add(size))
+                .unwrap_or(u64::MAX);
+            memory_ranges.push((request.commands.buffer, request.commands.offset, end));
+        }
+        if let Some(count) = request.count
+            && !count.buffer.is_none()
+        {
+            memory_ranges.push((count.buffer, count.offset, count.offset.saturating_add(4)));
+        }
+    }
+    if !memory_ranges.is_empty() && shader_written(window, &memory_ranges) {
+        blockers.push(format!(
+            "recording {} reads an indirect memory command buffer that shaders write inside the captured frame, and replay cannot track the relocated addresses shaders move into the command buffer",
+            scan.recording
+        ));
+    }
+    if !memory_ranges.is_empty() && transfer_written(batch, &memory_ranges) {
+        blockers.push(format!(
+            "recording {} reads an indirect memory command buffer that transfer commands write inside its own submission batch, so the commands the capture read back do not match the execution content",
+            scan.recording
+        ));
+    }
     if !regions.is_empty() && shader_written(window, regions) {
         blockers.push(format!(
             "recording {} traces rays through a shader binding table shaders write inside the captured frame, and replay cannot track relocated shader group handles shaders move into the table",
@@ -241,6 +568,13 @@ pub fn check_structure_writes(
         ));
     }
     blockers
+}
+
+fn buffer_size(buffer: ObjectId) -> Option<u64> {
+    match tables().resources_read().get(&buffer) {
+        Some(crate::state::ResourceEntry::Buffer { size, .. }) => Some(*size),
+        _ => None,
+    }
 }
 
 pub fn parse_structure(bytes: &[u8], warnings: &mut Vec<String>) -> Indirect2Dispatch {

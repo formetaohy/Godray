@@ -490,6 +490,13 @@ unsafe fn submit_impl(
     drain_indirect_devices(&indirect, queue);
     let reads = crate::indirect::read_structs(indirect, queue);
     let resolved = crate::scan::resolve_indirect(reads);
+    let mut memory_writes = Vec::new();
+    for entry in &resolved {
+        for resource in &entry.memory_resources {
+            scan.resources.insert(*resource);
+        }
+        memory_writes.extend(entry.memory_writes.iter().copied());
+    }
     let order = crate::order::submission_order();
     let mut plan = {
         let mut layer = state::layer();
@@ -498,6 +505,9 @@ unsafe fn submit_impl(
     let job = plan.take_job();
     drop(order);
     let staged = ordered_stage(job);
+    if !memory_writes.is_empty() {
+        crate::dirty::note_writes_batch(&memory_writes);
+    }
     let sync = state::queue_timeline_sync(queue);
     let result = match sync {
         Some((device, sync)) => {

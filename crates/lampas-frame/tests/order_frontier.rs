@@ -61,6 +61,7 @@ fn base_capture() -> Capture {
             Object::Buffer(Buffer {
                 size: 2048,
                 usage: 0,
+                usage_flags2: false,
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),
@@ -759,6 +760,7 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
             Object::Buffer(Buffer {
                 size: 16,
                 usage: 0,
+                usage_flags2: false,
                 flags: 0,
                 sharing_mode: 0,
                 queue_families: Vec::new(),
