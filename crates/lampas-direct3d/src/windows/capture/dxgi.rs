@@ -361,7 +361,7 @@ unsafe fn ensure_swapchain_buffer(
     guard: &mut State,
     wrapper: &Wrapper,
     index: u32,
-) -> Result<u32, String> {
+) -> Result<(u32, *mut c_void), String> {
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGISwapChain_Vtbl) };
     let mut raw = std::ptr::null_mut();
     let result =
@@ -374,11 +374,10 @@ unsafe fn ensure_swapchain_buffer(
     }
     let desc = unsafe { swapchain_buffer_desc(raw) }?;
     let (id, wrapped) = unsafe { register_resource(guard, raw, desc, true, false, None) };
-    unsafe { raw_release(wrapped) };
     if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
         swapchain.buffers.insert(index, id);
     }
-    Ok(id)
+    Ok((id, wrapped))
 }
 
 unsafe extern "system" fn swapchain_get_buffer(
@@ -500,6 +499,7 @@ unsafe fn perform_present(
     original: impl FnOnce() -> HRESULT,
 ) -> HRESULT {
     let mut pending = None;
+    let mut released_buffer = None;
     {
         let mut guard = state();
         if guard.finished {
@@ -527,7 +527,10 @@ unsafe fn perform_present(
             let image = match existing {
                 Some(id) => id,
                 None => match unsafe { ensure_swapchain_buffer(&mut guard, wrapper, index) } {
-                    Ok(id) => id,
+                    Ok((id, wrapped)) => {
+                        released_buffer = Some(wrapped);
+                        id
+                    }
                     Err(message) => {
                         drop(guard);
                         abort_capture(&message);
@@ -552,6 +555,9 @@ unsafe fn perform_present(
         } else {
             guard.frames = frame;
         }
+    }
+    if let Some(wrapped) = released_buffer {
+        unsafe { raw_release(wrapped) };
     }
     publish_capture(pending);
     let result = original();

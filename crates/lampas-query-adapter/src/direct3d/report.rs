@@ -4,19 +4,17 @@ use std::path::Path;
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{Capture, Error as FileError};
 use lampas_direct3d::windows::Profile;
-use lampas_image::{ImageAspect, PixelFormat};
+use lampas_image::PixelFormat;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 use lampas_query::{
-    Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame,
-    HistoryRequest, IndexStream, PipelineInfo, PixelInfo, QueryError, QueryValues, ResourceAccess,
-    ResourceInfo, SubmissionInfo, TimestampSample, TimingInfo, VertexStream,
+    Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
+    PipelineInfo, PixelInfo, QueryValues, ResourceAccess, ResourceInfo, SubmissionInfo,
+    TimestampSample, TimingInfo, VertexStream,
 };
 
 use crate::Error;
 use crate::direct3d::descriptor_resource;
-use crate::direct3d::sampling::{pixel_readings, sample_pixel};
-use crate::selection::Selection;
 
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut result = QueryFrame {
@@ -799,6 +797,7 @@ impl<'a> EventBuffers<'a> {
                 validate: false,
                 boundary: Some(self.event.saturating_sub(1)),
                 readback: replayed.clone(),
+                variant: None,
             },
         )?;
         for (buffer, data) in outcome.readback {
@@ -1656,164 +1655,6 @@ pub fn shaders_text(
         eprintln!("dxilasm {} files={written}", directory.display());
     }
     Ok(out)
-}
-
-pub fn history_text(
-    capture: &Capture,
-    frame: u32,
-    x: u32,
-    y: u32,
-    id: Option<u32>,
-    aspect: ImageAspect,
-    mip: u32,
-    layer: u32,
-    events_limit: usize,
-    validate: bool,
-) -> Result<String, Error> {
-    let resource = match id {
-        Some(id) => ObjectId::from_raw(id),
-        None => capture
-            .presented_image(frame)
-            .ok_or_else(|| Error::NoPresentedImage(capture.path.clone()))?,
-    };
-    if !capture.resources.contains_key(&resource) {
-        return Err(Error::MissingResource {
-            path: capture.path.clone(),
-            resource: resource.raw(),
-        });
-    }
-    let query = query_frame(capture, frame);
-    let request = HistoryRequest {
-        image: resource,
-        x,
-        y,
-        mip_level: mip,
-        array_layer: layer,
-        aspect,
-    };
-    let mut history = match lampas_query::history(&query, request, None, None) {
-        Ok(history) => history,
-        Err(error) => return Err(map_history_error(error, &capture.path, resource, aspect)),
-    };
-    let selection = Selection {
-        mip_level: mip,
-        array_layer: layer,
-        sample: 0,
-        aspect: Some(crate::selection::AspectChoice::Aspect(aspect)),
-        depth_slice: None,
-    };
-    history.initial = sample_pixel(
-        capture,
-        resource,
-        ContentStage::Start,
-        frame,
-        selection,
-        x,
-        y,
-    )?;
-    let initial_snapshot = capture
-        .content(frame, resource, ContentStage::Start)
-        .map(|data| {
-            pixel_readings(capture, resource, data, selection, x, y)
-                .map(crate::history::snapshot_from_readings)
-        })
-        .transpose()?;
-    history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
-    crate::history::populate_unprobed(&mut history, events_limit);
-    let probe = crate::history::probe(
-        &mut history,
-        initial_snapshot,
-        |event| {
-            let outcome = lampas_direct3d::windows::replay(
-                capture,
-                frame,
-                &lampas_direct3d::windows::ReplayOptions {
-                    compare: false,
-                    validate: false,
-                    boundary: Some(event),
-                    readback: vec![resource],
-                },
-            )?;
-            Ok(outcome.readback.get(&resource).cloned())
-        },
-        |data| {
-            pixel_readings(capture, resource, data, selection, x, y)
-                .map(crate::history::snapshot_from_readings)
-        },
-    );
-    if let Err(error) = probe {
-        history
-            .notes
-            .push(format!("replay probe unavailable: {error}"));
-    }
-    let mut out = crate::query_report::history_text(&history);
-    if validate {
-        let outcome = lampas_direct3d::windows::replay(
-            capture,
-            frame,
-            &lampas_direct3d::windows::ReplayOptions {
-                compare: false,
-                validate: true,
-                boundary: None,
-                readback: Vec::new(),
-            },
-        )?;
-        if let Some(validation) = outcome.comparison.validation {
-            use std::fmt::Write as _;
-            let _ = writeln!(out, "validation errors {}", validation.errors);
-            for message in &validation.messages {
-                let _ = writeln!(out, "validation {message}");
-            }
-            if validation.errors > 0 {
-                return Err(Error::Direct3DValidation {
-                    count: validation.errors,
-                    messages: validation.messages.join("\n"),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn map_history_error(
-    error: QueryError,
-    path: &Path,
-    resource: ObjectId,
-    aspect: ImageAspect,
-) -> Error {
-    match error {
-        QueryError::MissingResource(_) => Error::MissingResource {
-            path: path.to_path_buf(),
-            resource: resource.raw(),
-        },
-        QueryError::NotImage(_) => Error::Direct3D(FileError::Windows(format!(
-            "Direct3D 12 resource {} is a buffer and has no pixels",
-            resource.raw()
-        ))),
-        QueryError::UnreadableFormat { image, format } => {
-            Error::Direct3D(FileError::Windows(format!(
-                "Direct3D 12 resource {} uses format {format}, which pixel history cannot read",
-                image.raw()
-            )))
-        }
-        QueryError::MissingSubresource { image, mip, layer } => Error::MissingSubresource {
-            id: image.raw(),
-            mip,
-            layer,
-        },
-        QueryError::PixelOutside {
-            extent, mip, x, y, ..
-        } => Error::Direct3D(FileError::Windows(format!(
-            "pixel {x},{y} is outside {}x{} mip {mip}",
-            extent[0], extent[1]
-        ))),
-        QueryError::MissingAspect { image, aspect: _ } => Error::MissingSubresourceAspect {
-            id: image.raw(),
-            mip: 0,
-            layer: 0,
-            aspect: aspect.name(),
-        },
-    }
 }
 
 pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {

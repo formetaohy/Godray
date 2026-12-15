@@ -42,12 +42,50 @@ use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayVariantKind {
+    DepthTestDisabled,
+    StencilTestDisabled,
+    CullingDisabled,
+    WriteMaskDisabled { slot: u32 },
+    BlendDisabled { slot: u32 },
+}
+
+impl ReplayVariantKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DepthTestDisabled => "depthTestDisabled",
+            Self::StencilTestDisabled => "stencilTestDisabled",
+            Self::CullingDisabled => "cullingDisabled",
+            Self::WriteMaskDisabled { .. } => "writeMaskDisabled",
+            Self::BlendDisabled { .. } => "blendDisabled",
+        }
+    }
+
+    pub const fn blocker(self) -> &'static str {
+        match self {
+            Self::DepthTestDisabled => "depth test",
+            Self::StencilTestDisabled => "stencil test",
+            Self::CullingDisabled => "face culling",
+            Self::WriteMaskDisabled { .. } => "color write mask",
+            Self::BlendDisabled { .. } => "blend",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayVariant {
+    pub event: u32,
+    pub kind: ReplayVariantKind,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ReplayOptions {
     pub compare: bool,
     pub validate: bool,
     pub boundary: Option<u32>,
     pub readback: Vec<ObjectId>,
+    pub variant: Option<ReplayVariant>,
 }
 
 #[derive(Clone, Debug, Default)]

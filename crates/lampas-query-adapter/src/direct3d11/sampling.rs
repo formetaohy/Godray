@@ -1,6 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11::{self, Capture};
-use lampas_image::{ImageAspect, ImageView, PixelFormat};
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 use lampas_query::HistoryReading;
@@ -38,20 +38,16 @@ pub fn sample_pixel(
     let Some(data) = capture.content(frame, resource, stage) else {
         return Ok(None);
     };
-    let format = resource_format(&entry.resource.kind).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 texture format has no pixel decoder for resource {}",
-            resource.raw()
-        ))
-    })?;
-    let (bytes, aspect, extent, row_pitch) =
-        sampled_view(entry, data, selection, format, resource)?;
-    let view = ImageView::new(format, aspect, extent, row_pitch, bytes)
-        .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-    let value = view
-        .texel_rgba32f([x, y])
-        .map_err(|error| d3d_error(format!("Direct3D 11 pixel read failed: {error}")))?;
-    Ok(Some(value))
+    let readings = pixel_readings(capture, resource, data, selection, x, y)?;
+    Ok(readings.first().map(|reading| {
+        let value = reading.value();
+        [
+            value[0] as f32,
+            value[1] as f32,
+            value[2] as f32,
+            value[3] as f32,
+        ]
+    }))
 }
 
 pub fn pixel_readings(
@@ -77,7 +73,7 @@ pub fn pixel_readings(
     };
     let mut readings = Vec::with_capacity(samples as usize);
     for sample in 0..samples {
-        let (bytes, aspect, extent, row_pitch) = sampled_view(
+        let view = sampled_view(
             entry,
             data,
             Selection {
@@ -87,29 +83,50 @@ pub fn pixel_readings(
             format,
             resource,
         )?;
+        let aspect = view.aspect;
         let layout = format.aspect_layout(aspect).ok_or_else(|| {
             d3d_error(format!(
                 "Direct3D 11 format {format} has no {} aspect",
                 aspect.name()
             ))
         })?;
-        let window = layout.texel_window(aspect, extent, x, y).ok_or_else(|| {
-            d3d_error(format!(
-                "Direct3D 11 pixel {x},{y} lies outside {}x{}",
-                extent[0], extent[1]
-            ))
-        })?;
-        let offset = window
-            .layer_offset(row_pitch)
+        let window = layout
+            .texel_window(aspect, view.extent, x, y)
+            .ok_or_else(|| {
+                d3d_error(format!(
+                    "Direct3D 11 pixel {x},{y} lies outside {}x{}",
+                    view.extent[0], view.extent[1]
+                ))
+            })?;
+        let offset = u64::from(window.element[1])
+            .checked_mul(u64::from(view.row_pitch))
+            .and_then(|value| {
+                value.checked_add(
+                    u64::from(window.element[0]).checked_mul(u64::from(view.texel_stride))?,
+                )
+            })
+            .and_then(|value| value.checked_add(u64::from(view.value_offset)))
             .ok_or_else(|| d3d_error("Direct3D 11 pixel offset overflow"))?;
         let start = usize::try_from(offset)
             .map_err(|_| d3d_error("Direct3D 11 pixel offset does not fit this host"))?;
         let end = start
-            .checked_add(window.element_bytes as usize)
+            .checked_add(view.value_bytes as usize)
             .ok_or_else(|| d3d_error("Direct3D 11 pixel offset overflow"))?;
-        let element = bytes
+        let element = view
+            .bytes
             .get(start..end)
             .ok_or_else(|| d3d_error("Direct3D 11 texture content is truncated for the pixel"))?;
+        let mut masked = [0u8; 4];
+        let element = if format == PixelFormat::D24UnormS8Uint
+            && aspect == ImageAspect::Depth
+            && element.len() == masked.len()
+        {
+            masked.copy_from_slice(element);
+            masked[3] = 0;
+            &masked[..]
+        } else {
+            element
+        };
         let reading = lampas_frame::history::Reading::of(resource, element, format, aspect, window)
             .map_err(|error| {
                 d3d_error(format!("Direct3D 11 pixel history read failed: {error}"))
@@ -123,7 +140,15 @@ pub fn pixel_readings(
     Ok(readings)
 }
 
-type SampledView<'a> = (&'a [u8], ImageAspect, [u32; 3], u32);
+struct SampledView<'a> {
+    bytes: &'a [u8],
+    aspect: ImageAspect,
+    extent: [u32; 3],
+    row_pitch: u32,
+    texel_stride: u32,
+    value_offset: u32,
+    value_bytes: u32,
+}
 
 fn sampled_view<'a>(
     entry: &d3d11::Resource,
@@ -177,12 +202,15 @@ fn sampled_view<'a>(
         let bytes = data
             .get(start..start + len)
             .ok_or_else(|| d3d_error("Direct3D 11 multisampled texture content is truncated"))?;
-        return Ok((
+        return Ok(SampledView {
             bytes,
             aspect,
-            [layout.width, layout.height, 1],
-            slice.row_bytes,
-        ));
+            extent: [layout.width, layout.height, 1],
+            row_pitch: slice.row_bytes,
+            texel_stride: slice.element_bytes,
+            value_offset: 0,
+            value_bytes: slice.element_bytes,
+        });
     }
     if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
         if selection.mip_level != 0
@@ -221,7 +249,21 @@ fn sampled_view<'a>(
         let bytes = data
             .get(start..start + len)
             .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
-        return Ok((bytes, aspect, slice.extent, slice.row_bytes));
+        let plane_layout = format.aspect_layout(aspect).ok_or_else(|| {
+            d3d_error(format!(
+                "Direct3D 11 format {format} has no {} aspect",
+                aspect.name()
+            ))
+        })?;
+        return Ok(SampledView {
+            bytes,
+            aspect,
+            extent: slice.extent,
+            row_pitch: slice.row_bytes,
+            texel_stride: plane_layout.element_bytes,
+            value_offset: 0,
+            value_bytes: plane_layout.element_bytes,
+        });
     }
     if selection.sample != 0 {
         return Err(d3d_error(format!(
@@ -253,18 +295,45 @@ fn sampled_view<'a>(
             aspect.name()
         ))
     })?;
-    if layout.element_bytes != format.block().bytes {
-        return Err(d3d_error(format!(
-            "Direct3D 11 format {format} cannot read {} independently from its packed storage",
-            aspect.name()
-        )));
-    }
-    Ok((
+    let block_bytes = format.block().bytes;
+    let (texel_stride, value_offset, value_bytes) = if format.combines_depth_stencil() {
+        let offset = match aspect {
+            ImageAspect::Depth => 0,
+            ImageAspect::Stencil => match format {
+                PixelFormat::D24UnormS8Uint => 3,
+                PixelFormat::D32SfloatS8Uint => 4,
+                _ => {
+                    return Err(d3d_error(format!(
+                        "Direct3D 11 format {format} has no packed stencil byte layout"
+                    )));
+                }
+            },
+            _ => {
+                return Err(d3d_error(format!(
+                    "Direct3D 11 format {format} has no {} aspect",
+                    aspect.name()
+                )));
+            }
+        };
+        (block_bytes, offset, layout.element_bytes)
+    } else {
+        if layout.element_bytes != block_bytes {
+            return Err(d3d_error(format!(
+                "Direct3D 11 format {format} cannot read {} independently from its packed storage",
+                aspect.name()
+            )));
+        }
+        (block_bytes, 0, layout.element_bytes)
+    };
+    Ok(SampledView {
         bytes,
         aspect,
-        [slice.width, slice.height, slice.depth],
-        slice.row_bytes,
-    ))
+        extent: [slice.width, slice.height, slice.depth],
+        row_pitch: slice.row_bytes,
+        texel_stride,
+        value_offset,
+        value_bytes,
+    })
 }
 
 fn default_aspect(format: PixelFormat) -> ImageAspect {
@@ -274,5 +343,138 @@ fn default_aspect(format: PixelFormat) -> ImageAspect {
         ImageAspect::Depth
     } else {
         ImageAspect::Color
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lampas_core::ObjectId;
+    use lampas_direct3d::d3d11;
+    use lampas_image::{ImageAspect, PixelFormat};
+    use lampas_model::direct3d11 as md;
+
+    use super::sampled_view;
+    use crate::selection::{AspectChoice, Selection};
+
+    fn depth_stencil_resource(format: PixelFormat) -> d3d11::Resource {
+        d3d11::Resource {
+            id: ObjectId::from_raw(3),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 2,
+                    height: 2,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: format.dxgi_code().unwrap(),
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                }),
+                initial: None,
+            },
+        }
+    }
+
+    fn selection(aspect: ImageAspect) -> Selection {
+        Selection {
+            mip_level: 0,
+            array_layer: 0,
+            sample: 0,
+            aspect: Some(AspectChoice::Aspect(aspect)),
+            depth_slice: None,
+        }
+    }
+
+    #[test]
+    fn packed_d24s8_samples_depth_and_stencil_planes() {
+        let format = PixelFormat::D24UnormS8Uint;
+        let entry = depth_stencil_resource(format);
+        let mut data = Vec::new();
+        for value in 0..4u32 {
+            let depth = 0x10_0000 + value;
+            let stencil = 0x40 + value as u8;
+            data.extend_from_slice(&depth.to_le_bytes());
+            let last = data.len() - 1;
+            data[last] = stencil;
+        }
+        let depth = sampled_view(
+            &entry,
+            &data,
+            selection(ImageAspect::Depth),
+            format,
+            entry.id,
+        )
+        .unwrap();
+        assert_eq!(depth.aspect, ImageAspect::Depth);
+        assert_eq!(depth.row_pitch, 8);
+        assert_eq!(depth.texel_stride, 4);
+        assert_eq!(depth.value_offset, 0);
+        assert_eq!(depth.value_bytes, 4);
+        let stencil = sampled_view(
+            &entry,
+            &data,
+            selection(ImageAspect::Stencil),
+            format,
+            entry.id,
+        )
+        .unwrap();
+        assert_eq!(stencil.aspect, ImageAspect::Stencil);
+        assert_eq!(stencil.row_pitch, 8);
+        assert_eq!(stencil.texel_stride, 4);
+        assert_eq!(stencil.value_offset, 3);
+        assert_eq!(stencil.value_bytes, 1);
+        let layout = format.aspect_layout(ImageAspect::Stencil).unwrap();
+        let window = layout
+            .texel_window(ImageAspect::Stencil, stencil.extent, 1, 0)
+            .unwrap();
+        let start = window.element[1] as usize * stencil.row_pitch as usize
+            + window.element[0] as usize * stencil.texel_stride as usize
+            + stencil.value_offset as usize;
+        let reading = lampas_frame::history::Reading::of(
+            entry.id,
+            &stencil.bytes[start..start + stencil.value_bytes as usize],
+            format,
+            ImageAspect::Stencil,
+            window,
+        )
+        .unwrap();
+        assert_eq!(reading.bytes(), &[0x41]);
+    }
+
+    #[test]
+    fn packed_d32s8_stencil_uses_high_stencil_byte() {
+        let format = PixelFormat::D32SfloatS8Uint;
+        let entry = depth_stencil_resource(format);
+        let mut data = Vec::new();
+        for value in 0..4u32 {
+            data.extend_from_slice(&(f32::from(value as u8) + 0.5).to_le_bytes());
+            data.extend_from_slice(&[0x90 + value as u8, 0, 0, 0]);
+        }
+        let stencil = sampled_view(
+            &entry,
+            &data,
+            selection(ImageAspect::Stencil),
+            format,
+            entry.id,
+        )
+        .unwrap();
+        assert_eq!(stencil.texel_stride, 8);
+        assert_eq!(stencil.value_offset, 4);
+        assert_eq!(stencil.value_bytes, 1);
+        assert_eq!(stencil.bytes[12], 0x91);
+        let depth = sampled_view(
+            &entry,
+            &data,
+            selection(ImageAspect::Depth),
+            format,
+            entry.id,
+        )
+        .unwrap();
+        assert_eq!(depth.texel_stride, 8);
+        assert_eq!(depth.value_offset, 0);
+        assert_eq!(depth.value_bytes, 4);
     }
 }

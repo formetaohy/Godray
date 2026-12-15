@@ -21,7 +21,7 @@ use crate::windows::multisample::{
 };
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
-use crate::windows::{ReplayOptions, ReplayOutcome};
+use crate::windows::{ReplayOptions, ReplayOutcome, ReplayVariantKind};
 
 #[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
@@ -6104,7 +6104,112 @@ fn run_commands(
     frame: u32,
     frame_entry: &Frame,
 ) -> Result<(), Error> {
-    run_commands_until(state, capture, frame, frame_entry, None)
+    run_commands_until(state, capture, frame, frame_entry, None, None)
+}
+
+const D3D12_CULL_NONE: u32 = 1;
+
+fn create_variant_graphics_pipeline(
+    state: &mut ReplayState,
+    capture: &Capture,
+    pipeline: ObjectId,
+    kind: ReplayVariantKind,
+) -> Result<Option<ID3D12PipelineState>, Error> {
+    let Some(desc) = capture.pipelines.get(&pipeline) else {
+        return Err(Error::MissingPipeline {
+            pipeline: pipeline.raw(),
+        });
+    };
+    let md::PipelineDesc::Graphics(graphics) = desc else {
+        return Ok(None);
+    };
+    let mut variant = graphics.as_ref().clone();
+    variant.cached_pso.clear();
+    match kind {
+        ReplayVariantKind::DepthTestDisabled => {
+            variant.depth_stencil_state.depth_enable = false;
+        }
+        ReplayVariantKind::StencilTestDisabled => {
+            variant.depth_stencil_state.stencil_enable = false;
+        }
+        ReplayVariantKind::CullingDisabled => {
+            variant.rasterizer_state.cull_mode = D3D12_CULL_NONE;
+        }
+        ReplayVariantKind::WriteMaskDisabled { slot } => {
+            let Some(target) = variant.blend_state.render_targets.get_mut(slot as usize) else {
+                return Ok(None);
+            };
+            target.render_target_write_mask = 0xf;
+        }
+        ReplayVariantKind::BlendDisabled { slot } => {
+            let Some(target) = variant.blend_state.render_targets.get_mut(slot as usize) else {
+                return Ok(None);
+            };
+            target.blend_enable = false;
+        }
+    }
+    apply_default_psdb(
+        state,
+        capture.psdb_bindings.get(&pipeline).copied().flatten(),
+    )?;
+    let root_raw = variant.root_signature.map_or(std::ptr::null_mut(), |root| {
+        state
+            .roots
+            .get(&root)
+            .map_or(std::ptr::null_mut(), Interface::as_raw)
+    });
+    let description = md::PipelineDesc::Graphics(Box::new(variant));
+    let built =
+        pipeline::BuiltGraphicsPipeline::build(&description, root_raw).map_err(Error::Windows)?;
+    let ps = unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
+        .map_err(windows_error("CreateGraphicsPipelineState"))?;
+    Ok(Some(ps))
+}
+
+fn apply_history_variant(
+    state: &mut ReplayState,
+    capture: &Capture,
+    list: &ID3D12GraphicsCommandList,
+    kind: ReplayVariantKind,
+    command: &md::Command,
+) -> Result<bool, Error> {
+    if !matches!(
+        command,
+        md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. }
+    ) {
+        return Ok(false);
+    }
+    let Some(pipeline) = state.graphics.pipeline else {
+        return Ok(false);
+    };
+    let Some(variant) = create_variant_graphics_pipeline(state, capture, pipeline, kind)? else {
+        return Ok(false);
+    };
+    unsafe { list.SetPipelineState(&variant) };
+    state.keep_alive.push(Box::new(variant));
+    Ok(true)
+}
+
+fn restore_history_variant(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList,
+) -> Result<(), Error> {
+    if let Some(id) = state.graphics.state_object {
+        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+        })?;
+        let object = state.state_object(id)?;
+        unsafe { list4.SetPipelineState1(object) };
+    } else if let Some(id) = state.graphics.pipeline {
+        let pipeline = state
+            .pipelines
+            .get(&id)
+            .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
+        unsafe { list.SetPipelineState(pipeline) };
+    } else {
+        unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) };
+    }
+    Ok(())
 }
 
 fn run_commands_until(
@@ -6113,6 +6218,7 @@ fn run_commands_until(
     frame: u32,
     frame_entry: &Frame,
     stop_after: Option<u32>,
+    variant: Option<crate::windows::ReplayVariant>,
 ) -> Result<(), Error> {
     let mut event = 0u32;
     for submission in &frame_entry.submissions {
@@ -6177,7 +6283,16 @@ fn run_commands_until(
                 for command in commands.iter().take(allowed) {
                     event += 1;
                     apply_event_edits(state, capture, frame, event, &list)?;
+                    let applied = match variant.filter(|target| target.event == event) {
+                        Some(target) => {
+                            apply_history_variant(state, capture, &list, target.kind, command)?
+                        }
+                        None => false,
+                    };
                     record_command(state, &list, command)?;
+                    if applied {
+                        restore_history_variant(state, &list)?;
+                    }
                 }
                 unsafe { list.Close() }.map_err(windows_error("Close"))?;
                 let raw = Interface::as_raw(&list);
@@ -6607,6 +6722,13 @@ pub fn replay(
             "content edits by event cannot be combined with a replay boundary".to_owned(),
         ));
     }
+    if let Some(variant) = options.variant
+        && options.boundary != Some(variant.event)
+    {
+        return Err(Error::Windows(
+            "a replay variant requires a replay boundary at the variant event".to_owned(),
+        ));
+    }
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, options.validate)?;
     apply_initial_tile_mappings(&state, capture, frame)?;
@@ -6615,7 +6737,14 @@ pub fn replay(
     let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
     let requested_ids: Vec<ObjectId> = requested.iter().copied().collect();
     let (mut comparison, readback) = if let Some(boundary) = options.boundary {
-        run_commands_until(&mut state, capture, frame, frame_ref, Some(boundary))?;
+        run_commands_until(
+            &mut state,
+            capture,
+            frame,
+            frame_ref,
+            Some(boundary),
+            options.variant,
+        )?;
         let actual = read_contents(&mut state, &requested_ids)?;
         (
             Comparison {

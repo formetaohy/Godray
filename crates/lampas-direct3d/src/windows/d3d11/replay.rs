@@ -18,7 +18,8 @@ use super::{content, msaa, translate};
 use crate::d3d11::{Capture, planar_layout};
 use crate::file::Error;
 use crate::windows::{
-    Comparison, Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ValidationReport,
+    Comparison, Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ReplayVariant,
+    ReplayVariantKind, ValidationReport,
 };
 
 fn windows_error(message: impl Into<String>) -> Error {
@@ -138,6 +139,216 @@ enum StateHandle {
     Sampler(ID3D11SamplerState),
 }
 
+fn create_state_handle(
+    device: &ID3D11Device,
+    state: &md::StateObject,
+) -> Result<StateHandle, String> {
+    match state {
+        md::StateObject::Rasterizer(desc) => {
+            if desc.conservative_raster != 0 {
+                let device3 = device
+                    .cast::<ID3D11Device3>()
+                    .map_err(|error| format!("requires ID3D11Device3: {error}"))?;
+                let windows_desc = translate::rasterizer2_to_windows(desc);
+                let mut out: Option<ID3D11RasterizerState2> = None;
+                unsafe {
+                    device3
+                        .CreateRasterizerState2(&windows_desc, Some(&mut out))
+                        .map_err(|error| format!("CreateRasterizerState2 failed: {error}"))?;
+                }
+                let state =
+                    out.ok_or_else(|| "CreateRasterizerState2 returned no state".to_owned())?;
+                let base = state
+                    .cast::<ID3D11RasterizerState>()
+                    .map_err(|error| format!("rasterizer state cast failed: {error}"))?;
+                return Ok(StateHandle::Rasterizer(base));
+            }
+            if desc.forced_sample_count != 0 {
+                let device1 = device
+                    .cast::<ID3D11Device1>()
+                    .map_err(|error| format!("requires ID3D11Device1: {error}"))?;
+                let windows_desc = translate::rasterizer1_to_windows(desc);
+                let mut out: Option<ID3D11RasterizerState1> = None;
+                unsafe {
+                    device1
+                        .CreateRasterizerState1(&windows_desc, Some(&mut out))
+                        .map_err(|error| format!("CreateRasterizerState1 failed: {error}"))?;
+                }
+                let state =
+                    out.ok_or_else(|| "CreateRasterizerState1 returned no state".to_owned())?;
+                let base = state
+                    .cast::<ID3D11RasterizerState>()
+                    .map_err(|error| format!("rasterizer state cast failed: {error}"))?;
+                return Ok(StateHandle::Rasterizer(base));
+            }
+            let windows_desc = translate::rasterizer_to_windows(desc);
+            let mut out: Option<ID3D11RasterizerState> = None;
+            unsafe {
+                device
+                    .CreateRasterizerState(&windows_desc, Some(&mut out))
+                    .map_err(|error| format!("CreateRasterizerState failed: {error}"))?;
+            }
+            Ok(StateHandle::Rasterizer(out.ok_or_else(|| {
+                "CreateRasterizerState returned no state".to_owned()
+            })?))
+        }
+        md::StateObject::DepthStencil(desc) => {
+            let windows_desc = translate::depth_stencil_state_to_windows(desc);
+            let mut out: Option<ID3D11DepthStencilState> = None;
+            unsafe {
+                device
+                    .CreateDepthStencilState(&windows_desc, Some(&mut out))
+                    .map_err(|error| format!("CreateDepthStencilState failed: {error}"))?;
+            }
+            Ok(StateHandle::DepthStencil(out.ok_or_else(|| {
+                "CreateDepthStencilState returned no state".to_owned()
+            })?))
+        }
+        md::StateObject::Blend(desc) => {
+            let logic_op = desc
+                .render_targets
+                .iter()
+                .any(|target| target.logic_op_enable);
+            if logic_op {
+                let device1 = device
+                    .cast::<ID3D11Device1>()
+                    .map_err(|error| format!("requires ID3D11Device1: {error}"))?;
+                let windows_desc = translate::blend1_to_windows(desc);
+                let mut out: Option<ID3D11BlendState1> = None;
+                unsafe {
+                    device1
+                        .CreateBlendState1(&windows_desc, Some(&mut out))
+                        .map_err(|error| format!("CreateBlendState1 failed: {error}"))?;
+                }
+                let state = out.ok_or_else(|| "CreateBlendState1 returned no state".to_owned())?;
+                let base = state
+                    .cast::<ID3D11BlendState>()
+                    .map_err(|error| format!("blend state cast failed: {error}"))?;
+                return Ok(StateHandle::Blend(base));
+            }
+            let windows_desc = translate::blend_to_windows(desc);
+            let mut out: Option<ID3D11BlendState> = None;
+            unsafe {
+                device
+                    .CreateBlendState(&windows_desc, Some(&mut out))
+                    .map_err(|error| format!("CreateBlendState failed: {error}"))?;
+            }
+            Ok(StateHandle::Blend(out.ok_or_else(|| {
+                "CreateBlendState returned no state".to_owned()
+            })?))
+        }
+        md::StateObject::Sampler(desc) => {
+            let windows_desc = translate::sampler_to_windows(desc);
+            let mut out: Option<ID3D11SamplerState> = None;
+            unsafe {
+                device
+                    .CreateSamplerState(&windows_desc, Some(&mut out))
+                    .map_err(|error| format!("CreateSamplerState failed: {error}"))?;
+            }
+            Ok(StateHandle::Sampler(out.ok_or_else(|| {
+                "CreateSamplerState returned no state".to_owned()
+            })?))
+        }
+    }
+}
+
+fn default_depth_stencil_desc() -> md::DepthStencilDesc {
+    md::DepthStencilDesc {
+        depth_enable: true,
+        depth_write_mask: 1,
+        depth_func: 2,
+        stencil_enable: false,
+        stencil_read_mask: 0xff,
+        stencil_write_mask: 0xff,
+        front_face: md::StencilOpDesc {
+            stencil_fail_op: 1,
+            stencil_depth_fail_op: 1,
+            stencil_pass_op: 1,
+            stencil_func: 8,
+        },
+        back_face: md::StencilOpDesc {
+            stencil_fail_op: 1,
+            stencil_depth_fail_op: 1,
+            stencil_pass_op: 1,
+            stencil_func: 8,
+        },
+    }
+}
+
+fn default_rasterizer_desc() -> md::RasterizerDesc {
+    md::RasterizerDesc {
+        fill_mode: 3,
+        cull_mode: 3,
+        front_counter_clockwise: false,
+        depth_bias: 0,
+        depth_bias_clamp: 0.0,
+        slope_scaled_depth_bias: 0.0,
+        depth_clip_enable: true,
+        scissor_enable: false,
+        multisample_enable: true,
+        antialiased_line_enable: false,
+        forced_sample_count: 0,
+        conservative_raster: 0,
+    }
+}
+
+fn default_blend_desc() -> md::BlendDesc {
+    md::BlendDesc {
+        alpha_to_coverage_enable: false,
+        independent_blend_enable: false,
+        render_targets: [md::RenderTargetBlendDesc {
+            blend_enable: false,
+            src_blend: 2,
+            dest_blend: 1,
+            blend_op: 1,
+            src_blend_alpha: 2,
+            dest_blend_alpha: 1,
+            blend_op_alpha: 1,
+            render_target_write_mask: 0xf,
+            logic_op_enable: false,
+            logic_op: 0,
+        }; 8],
+    }
+}
+
+#[derive(Clone)]
+struct BoundState {
+    depth_stencil: Option<ObjectId>,
+    rasterizer: Option<ObjectId>,
+    blend: Option<ObjectId>,
+    blend_factor: [f32; 4],
+    sample_mask: u32,
+    stencil_ref: u32,
+}
+
+impl Default for BoundState {
+    fn default() -> Self {
+        Self {
+            depth_stencil: None,
+            rasterizer: None,
+            blend: None,
+            blend_factor: [1.0; 4],
+            sample_mask: u32::MAX,
+            stencil_ref: 0,
+        }
+    }
+}
+
+enum AppliedVariant {
+    DepthStencil {
+        original: *mut c_void,
+        stencil_ref: u32,
+    },
+    Rasterizer {
+        original: *mut c_void,
+    },
+    Blend {
+        original: *mut c_void,
+        factor: [f32; 4],
+        sample_mask: u32,
+    },
+}
+
 struct Scene {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -155,6 +366,8 @@ struct Scene {
     command_lists: BTreeMap<ObjectId, ID3D11CommandList>,
     deferred_contexts: BTreeMap<u32, ID3D11DeviceContext>,
     info_queue: Option<ID3D11InfoQueue>,
+    bound: BoundState,
+    variant_states: Vec<StateHandle>,
 }
 
 impl Scene {
@@ -217,6 +430,8 @@ impl Scene {
             command_lists: BTreeMap::new(),
             deferred_contexts: BTreeMap::new(),
             info_queue,
+            bound: BoundState::default(),
+            variant_states: Vec::new(),
         };
         scene.create_resources(capture)?;
         scene.create_class_linkages(capture)?;
@@ -750,187 +965,9 @@ impl Scene {
 
     fn create_states(&mut self, capture: &Capture) -> Result<(), Error> {
         for (&id, state) in &capture.states {
-            let handle = match state {
-                md::StateObject::Rasterizer(desc) => {
-                    if desc.conservative_raster != 0 {
-                        let device = self.device.cast::<ID3D11Device3>().map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 11 rasterizer state {} requires ID3D11Device3: {error}",
-                                id.raw()
-                            ))
-                        })?;
-                        let windows_desc = translate::rasterizer2_to_windows(desc);
-                        let mut state: Option<ID3D11RasterizerState2> = None;
-                        unsafe {
-                            device
-                                .CreateRasterizerState2(&windows_desc, Some(&mut state))
-                                .map_err(|error| {
-                                    windows_error(format!(
-                                        "Direct3D 11 CreateRasterizerState2 for state {} failed: {error}",
-                                        id.raw()
-                                    ))
-                                })?;
-                        }
-                        let state = state.ok_or_else(|| {
-                            windows_error(format!(
-                                "Direct3D 11 created no rasterizer state {}",
-                                id.raw()
-                            ))
-                        })?;
-                        let base = state.cast::<ID3D11RasterizerState>().map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 11 rasterizer state {} cast failed: {error}",
-                                id.raw()
-                            ))
-                        })?;
-                        self.states.insert(id, StateHandle::Rasterizer(base));
-                        continue;
-                    } else if desc.forced_sample_count != 0 {
-                        let device = self.device.cast::<ID3D11Device1>().map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 11 rasterizer state {} requires ID3D11Device1: {error}",
-                                id.raw()
-                            ))
-                        })?;
-                        let windows_desc = translate::rasterizer1_to_windows(desc);
-                        let mut state: Option<ID3D11RasterizerState1> = None;
-                        unsafe {
-                            device
-                                .CreateRasterizerState1(&windows_desc, Some(&mut state))
-                                .map_err(|error| {
-                                    windows_error(format!(
-                                        "Direct3D 11 CreateRasterizerState1 for state {} failed: {error}",
-                                        id.raw()
-                                    ))
-                                })?;
-                        }
-                        let state = state.ok_or_else(|| {
-                            windows_error(format!(
-                                "Direct3D 11 created no rasterizer state {}",
-                                id.raw()
-                            ))
-                        })?;
-                        let base = state.cast::<ID3D11RasterizerState>().map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 11 rasterizer state {} cast failed: {error}",
-                                id.raw()
-                            ))
-                        })?;
-                        self.states.insert(id, StateHandle::Rasterizer(base));
-                        continue;
-                    }
-                    let windows_desc = translate::rasterizer_to_windows(desc);
-                    let mut state: Option<ID3D11RasterizerState> = None;
-                    unsafe {
-                        self.device
-                            .CreateRasterizerState(&windows_desc, Some(&mut state))
-                            .map_err(|error| {
-                                windows_error(format!(
-                                    "Direct3D 11 CreateRasterizerState for state {} failed: {error}",
-                                    id.raw()
-                                ))
-                            })?;
-                    }
-                    StateHandle::Rasterizer(state.ok_or_else(|| {
-                        windows_error(format!(
-                            "Direct3D 11 created no rasterizer state {}",
-                            id.raw()
-                        ))
-                    })?)
-                }
-                md::StateObject::DepthStencil(desc) => {
-                    let windows_desc = translate::depth_stencil_state_to_windows(desc);
-                    let mut out: Option<ID3D11DepthStencilState> = None;
-                    unsafe {
-                        self.device
-                            .CreateDepthStencilState(&windows_desc, Some(&mut out))
-                            .map_err(|error| {
-                                windows_error(format!(
-                                    "Direct3D 11 CreateDepthStencilState for state {} failed: {error}",
-                                    id.raw()
-                                ))
-                            })?;
-                    }
-                    StateHandle::DepthStencil(out.ok_or_else(|| {
-                        windows_error(format!(
-                            "Direct3D 11 created no depth stencil state {}",
-                            id.raw()
-                        ))
-                    })?)
-                }
-                md::StateObject::Blend(desc) => {
-                    let logic_op = desc
-                        .render_targets
-                        .iter()
-                        .any(|target| target.logic_op_enable);
-                    if logic_op {
-                        let device = self.device.cast::<ID3D11Device1>().map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 11 blend state {} requires ID3D11Device1: {error}",
-                                id.raw()
-                            ))
-                        })?;
-                        let windows_desc = translate::blend1_to_windows(desc);
-                        let mut out: Option<ID3D11BlendState1> = None;
-                        unsafe {
-                            device
-                                .CreateBlendState1(&windows_desc, Some(&mut out))
-                                .map_err(|error| {
-                                    windows_error(format!(
-                                        "Direct3D 11 CreateBlendState1 for state {} failed: {error}",
-                                        id.raw()
-                                    ))
-                                })?;
-                        }
-                        let state = out.ok_or_else(|| {
-                            windows_error(format!(
-                                "Direct3D 11 created no blend state {}",
-                                id.raw()
-                            ))
-                        })?;
-                        let base = state.cast::<ID3D11BlendState>().map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 11 blend state {} cast failed: {error}",
-                                id.raw()
-                            ))
-                        })?;
-                        self.states.insert(id, StateHandle::Blend(base));
-                        continue;
-                    }
-                    let windows_desc = translate::blend_to_windows(desc);
-                    let mut out: Option<ID3D11BlendState> = None;
-                    unsafe {
-                        self.device
-                            .CreateBlendState(&windows_desc, Some(&mut out))
-                            .map_err(|error| {
-                                windows_error(format!(
-                                    "Direct3D 11 CreateBlendState for state {} failed: {error}",
-                                    id.raw()
-                                ))
-                            })?;
-                    }
-                    StateHandle::Blend(out.ok_or_else(|| {
-                        windows_error(format!("Direct3D 11 created no blend state {}", id.raw()))
-                    })?)
-                }
-                md::StateObject::Sampler(desc) => {
-                    let windows_desc = translate::sampler_to_windows(desc);
-                    let mut out: Option<ID3D11SamplerState> = None;
-                    unsafe {
-                        self.device
-                            .CreateSamplerState(&windows_desc, Some(&mut out))
-                            .map_err(|error| {
-                                windows_error(format!(
-                                    "Direct3D 11 CreateSamplerState for state {} failed: {error}",
-                                    id.raw()
-                                ))
-                            })?;
-                    }
-                    StateHandle::Sampler(out.ok_or_else(|| {
-                        windows_error(format!("Direct3D 11 created no sampler state {}", id.raw()))
-                    })?)
-                }
-            };
+            let handle = create_state_handle(&self.device, state).map_err(|message| {
+                windows_error(format!("Direct3D 11 state {}: {message}", id.raw()))
+            })?;
             self.states.insert(id, handle);
         }
         Ok(())
@@ -1701,7 +1738,7 @@ impl Scene {
             }
             let definition = &capture.command_lists[&list_id];
             let context = self.deferred_context(origin)?;
-            self.execute_commands(capture, &context, &definition.commands, None, None)?;
+            self.execute_commands(capture, &context, &definition.commands, None, None, None)?;
             let raw = Interface::as_raw(&context);
             let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext_Vtbl) };
             let mut output = std::ptr::null_mut();
@@ -1726,6 +1763,154 @@ impl Scene {
         })
     }
 
+    fn track_bound_state(&mut self, capture: &Capture, command: &md::Command) -> Result<(), Error> {
+        update_bound_state(capture, command, &mut self.bound, 0)
+    }
+
+    fn store_variant_state(&mut self, handle: StateHandle) -> *mut c_void {
+        let raw = match &handle {
+            StateHandle::Rasterizer(state) => Interface::as_raw(state),
+            StateHandle::DepthStencil(state) => Interface::as_raw(state),
+            StateHandle::Blend(state) => Interface::as_raw(state),
+            StateHandle::Sampler(state) => Interface::as_raw(state),
+        };
+        self.variant_states.push(handle);
+        raw
+    }
+
+    fn apply_variant(
+        &mut self,
+        capture: &Capture,
+        context: &ID3D11DeviceContext,
+        kind: ReplayVariantKind,
+    ) -> Result<Option<AppliedVariant>, Error> {
+        let context_raw = Interface::as_raw(context);
+        let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+        match kind {
+            ReplayVariantKind::DepthTestDisabled | ReplayVariantKind::StencilTestDisabled => {
+                let (mut desc, original) = match self.bound.depth_stencil {
+                    Some(id) => match capture.states.get(&id) {
+                        Some(md::StateObject::DepthStencil(desc)) => {
+                            (*desc, self.depth_stencil_state_raw(id)?)
+                        }
+                        _ => (default_depth_stencil_desc(), std::ptr::null_mut()),
+                    },
+                    None => (default_depth_stencil_desc(), std::ptr::null_mut()),
+                };
+                if kind == ReplayVariantKind::DepthTestDisabled {
+                    desc.depth_enable = false;
+                } else {
+                    desc.stencil_enable = false;
+                }
+                let handle =
+                    create_state_handle(&self.device, &md::StateObject::DepthStencil(desc))
+                        .map_err(|message| {
+                            windows_error(format!(
+                                "Direct3D 11 history state variant failed: {message}"
+                            ))
+                        })?;
+                let raw = self.store_variant_state(handle);
+                let stencil_ref = self.bound.stencil_ref;
+                unsafe { (vtable.OMSetDepthStencilState)(context_raw, raw, stencil_ref) };
+                Ok(Some(AppliedVariant::DepthStencil {
+                    original,
+                    stencil_ref,
+                }))
+            }
+            ReplayVariantKind::CullingDisabled => {
+                let (mut desc, original) = match self.bound.rasterizer {
+                    Some(id) => match capture.states.get(&id) {
+                        Some(md::StateObject::Rasterizer(desc)) => {
+                            (*desc, self.rasterizer_raw(id)?)
+                        }
+                        _ => (default_rasterizer_desc(), std::ptr::null_mut()),
+                    },
+                    None => (default_rasterizer_desc(), std::ptr::null_mut()),
+                };
+                desc.cull_mode = 1;
+                let handle = create_state_handle(&self.device, &md::StateObject::Rasterizer(desc))
+                    .map_err(|message| {
+                        windows_error(format!(
+                            "Direct3D 11 history state variant failed: {message}"
+                        ))
+                    })?;
+                let raw = self.store_variant_state(handle);
+                unsafe { (vtable.RSSetState)(context_raw, raw) };
+                Ok(Some(AppliedVariant::Rasterizer { original }))
+            }
+            ReplayVariantKind::WriteMaskDisabled { slot }
+            | ReplayVariantKind::BlendDisabled { slot } => {
+                let (mut desc, original) = match self.bound.blend {
+                    Some(id) => match capture.states.get(&id) {
+                        Some(md::StateObject::Blend(desc)) => (**desc, self.blend_raw(id)?),
+                        _ => (default_blend_desc(), std::ptr::null_mut()),
+                    },
+                    None => (default_blend_desc(), std::ptr::null_mut()),
+                };
+                let index = if desc.independent_blend_enable {
+                    slot as usize
+                } else {
+                    0
+                };
+                let Some(target) = desc.render_targets.get_mut(index) else {
+                    return Ok(None);
+                };
+                match kind {
+                    ReplayVariantKind::WriteMaskDisabled { .. } => {
+                        target.render_target_write_mask = 0xf;
+                    }
+                    ReplayVariantKind::BlendDisabled { .. } => {
+                        target.blend_enable = false;
+                    }
+                    _ => {}
+                }
+                let handle =
+                    create_state_handle(&self.device, &md::StateObject::Blend(Box::new(desc)))
+                        .map_err(|message| {
+                            windows_error(format!(
+                                "Direct3D 11 history state variant failed: {message}"
+                            ))
+                        })?;
+                let raw = self.store_variant_state(handle);
+                let factor = self.bound.blend_factor;
+                let sample_mask = self.bound.sample_mask;
+                unsafe { (vtable.OMSetBlendState)(context_raw, raw, factor.as_ptr(), sample_mask) };
+                Ok(Some(AppliedVariant::Blend {
+                    original,
+                    factor,
+                    sample_mask,
+                }))
+            }
+        }
+    }
+
+    fn restore_variant(
+        context: &ID3D11DeviceContext,
+        applied: AppliedVariant,
+    ) -> Result<(), Error> {
+        let context_raw = Interface::as_raw(context);
+        let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+        match applied {
+            AppliedVariant::DepthStencil {
+                original,
+                stencil_ref,
+            } => unsafe {
+                (vtable.OMSetDepthStencilState)(context_raw, original, stencil_ref);
+            },
+            AppliedVariant::Rasterizer { original } => unsafe {
+                (vtable.RSSetState)(context_raw, original);
+            },
+            AppliedVariant::Blend {
+                original,
+                factor,
+                sample_mask,
+            } => unsafe {
+                (vtable.OMSetBlendState)(context_raw, original, factor.as_ptr(), sample_mask);
+            },
+        }
+        Ok(())
+    }
+
     fn execute_commands(
         &mut self,
         capture: &Capture,
@@ -1733,6 +1918,7 @@ impl Scene {
         commands: &[md::Command],
         edits: Option<&EventEditMap<'_>>,
         limit: Option<usize>,
+        variant: Option<ReplayVariant>,
     ) -> Result<(), Error> {
         let context_raw = Interface::as_raw(context);
         let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
@@ -1753,6 +1939,15 @@ impl Scene {
                         })?;
                 }
             }
+            let event = index as u32 + 1;
+            let is_main_context = context_raw == Interface::as_raw(&self.context);
+            let active_variant = variant.filter(|target| target.event == event);
+            let applied = match active_variant {
+                Some(target) if is_main_context && is_draw_command(command) => {
+                    self.apply_variant(capture, context, target.kind)?
+                }
+                _ => None,
+            };
             match command {
                 md::Command::SetInputLayout(layout) => {
                     let raw = match layout {
@@ -3059,6 +3254,12 @@ impl Scene {
                 }
                 md::Command::AcquireKeyedMutex { .. } | md::Command::ReleaseKeyedMutex { .. } => {}
             }
+            if let Some(applied) = applied {
+                Self::restore_variant(context, applied)?;
+            }
+            if is_main_context {
+                self.track_bound_state(capture, command)?;
+            }
         }
         Ok(())
     }
@@ -3121,6 +3322,53 @@ struct ProbeState {
 struct ProbeEffects {
     stream_writes: Vec<(ObjectId, u32)>,
     resets: Vec<ObjectId>,
+}
+
+fn update_bound_state(
+    capture: &Capture,
+    command: &md::Command,
+    bound: &mut BoundState,
+    depth: u32,
+) -> Result<(), Error> {
+    match command {
+        md::Command::SetBlendState {
+            state,
+            factor,
+            sample_mask,
+        } => {
+            bound.blend = *state;
+            bound.blend_factor = *factor;
+            bound.sample_mask = *sample_mask;
+        }
+        md::Command::SetDepthStencilState { state, stencil_ref } => {
+            bound.depth_stencil = *state;
+            bound.stencil_ref = *stencil_ref;
+        }
+        md::Command::SetRasterizerState(state) => bound.rasterizer = *state,
+        md::Command::ClearState | md::Command::SwapDeviceContextState { .. } => {
+            *bound = BoundState::default();
+        }
+        md::Command::ExecuteCommandList {
+            list,
+            restore_state: false,
+        } => {
+            if depth >= 8 {
+                return Err(windows_error(
+                    "Direct3D 11 command list nesting exceeds 8 levels",
+                ));
+            }
+            let Some(definition) = capture.command_lists.get(list) else {
+                return Ok(());
+            };
+            let mut inner = bound.clone();
+            for command in &definition.commands {
+                update_bound_state(capture, command, &mut inner, depth + 1)?;
+            }
+            *bound = inner;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn is_draw_command(command: &md::Command) -> bool {
@@ -3326,6 +3574,7 @@ fn probe_stream_output_vertices(
                         std::slice::from_ref(command),
                         None,
                         None,
+                        None,
                     )?;
                     unsafe { (vtable.End)(context_raw, Interface::as_raw(query)) };
                     let primitives = wait_so_statistics(context, query)?;
@@ -3340,6 +3589,7 @@ fn probe_stream_output_vertices(
                         capture,
                         context,
                         std::slice::from_ref(command),
+                        None,
                         None,
                         None,
                     )?;
@@ -3362,6 +3612,7 @@ fn probe_stream_output_vertices(
                         std::slice::from_ref(command),
                         None,
                         None,
+                        None,
                     )?;
                     unsafe { (vtable.End)(context_raw, Interface::as_raw(query)) };
                     let primitives = wait_so_statistics(context, query)?;
@@ -3378,6 +3629,7 @@ fn probe_stream_output_vertices(
                         std::slice::from_ref(command),
                         None,
                         None,
+                        None,
                     )?;
                 }
             }
@@ -3388,6 +3640,7 @@ fn probe_stream_output_vertices(
                     capture,
                     context,
                     std::slice::from_ref(command),
+                    None,
                     None,
                     None,
                 )?;
@@ -3492,6 +3745,13 @@ pub fn replay(
             "content edits by event cannot be combined with a replay boundary",
         ));
     }
+    if let Some(variant) = options.variant
+        && options.boundary != Some(variant.event)
+    {
+        return Err(windows_error(
+            "a replay variant requires a replay boundary at the variant event",
+        ));
+    }
     let frame_entry = capture.check_replayable(frame)?;
     let mut scene = Scene::new(capture, options.validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
@@ -3519,6 +3779,7 @@ pub fn replay(
         &frame_entry.commands,
         (!edits.is_empty()).then_some(&edits),
         limit,
+        options.variant,
     )?;
     flush_context(&context);
     let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
@@ -3600,7 +3861,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();
     let context = scene.context.clone();
-    scene.execute_commands(capture, &context, &frame_entry.commands, None, None)?;
+    scene.execute_commands(capture, &context, &frame_entry.commands, None, None, None)?;
     let commands_nanos = phase_started.elapsed().as_nanos() as u64;
     let validation = scene.validation();
     Ok(Profile {

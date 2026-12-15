@@ -280,6 +280,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     validate: *validate,
                     boundary,
                     readback: target.into_iter().collect(),
+                    variant: None,
                 },
             )?;
             let comparison = &outcome.comparison;
