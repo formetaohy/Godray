@@ -1,0 +1,304 @@
+use lampas_core::binary::{Reader, Writer};
+
+use super::get_f32x4;
+use crate::error::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeapType {
+    Default,
+    Upload,
+    Readback,
+}
+
+impl HeapType {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Upload => 1,
+            Self::Readback => 2,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Default),
+            1 => Some(Self::Upload),
+            2 => Some(Self::Readback),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Upload => "upload",
+            Self::Readback => "readback",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureDimension {
+    Texture1D,
+    Texture2D,
+    Texture3D,
+}
+
+impl TextureDimension {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Texture1D => 0,
+            Self::Texture2D => 1,
+            Self::Texture3D => 2,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Texture1D),
+            1 => Some(Self::Texture2D),
+            2 => Some(Self::Texture3D),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Texture1D => "texture1d",
+            Self::Texture2D => "texture2d",
+            Self::Texture3D => "texture3d",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextureDesc {
+    pub dimension: TextureDimension,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+}
+
+impl TextureDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u8(self.dimension.code());
+        writer.u64(self.width);
+        writer.u32(self.height);
+        writer.u16(self.depth_or_array_size);
+        writer.u16(self.mip_levels);
+        writer.u32(self.format);
+        writer.u32(self.sample_count);
+        writer.u32(self.sample_quality);
+        writer.u32(self.layout);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let code = reader.u8()?;
+        let dimension = TextureDimension::from_code(code).ok_or(Error::UnknownTag {
+            kind: "direct3d texture dimension",
+            value: u32::from(code),
+        })?;
+        Ok(Self {
+            dimension,
+            width: reader.u64()?,
+            height: reader.u32()?,
+            depth_or_array_size: reader.u16()?,
+            mip_levels: reader.u16()?,
+            format: reader.u32()?,
+            sample_count: reader.u32()?,
+            sample_quality: reader.u32()?,
+            layout: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResourceClear {
+    Color {
+        format: u32,
+        value: [f32; 4],
+    },
+    DepthStencil {
+        format: u32,
+        depth: f32,
+        stencil: u8,
+    },
+}
+
+impl ResourceClear {
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Color { format, value } => {
+                writer.u8(0);
+                writer.u32(format);
+                for component in value {
+                    writer.f32(component);
+                }
+            }
+            Self::DepthStencil {
+                format,
+                depth,
+                stencil,
+            } => {
+                writer.u8(1);
+                writer.u32(format);
+                writer.f32(depth);
+                writer.u8(stencil);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Color {
+                format: reader.u32()?,
+                value: get_f32x4(reader)?,
+            }),
+            1 => Ok(Self::DepthStencil {
+                format: reader.u32()?,
+                depth: reader.f32()?,
+                stencil: reader.u8()?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d resource clear",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResourceKind {
+    Buffer { size: u64 },
+    Texture(TextureDesc),
+}
+
+impl ResourceKind {
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Buffer { .. } => "buffer",
+            Self::Texture(texture) => texture.dimension.name(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceDesc {
+    pub name: String,
+    pub heap: HeapType,
+    pub heap_flags: u32,
+    pub alignment: u64,
+    pub flags: u32,
+    pub initial_state: u32,
+    pub clear: Option<ResourceClear>,
+    pub kind: ResourceKind,
+}
+
+impl ResourceDesc {
+    pub fn subresource_count(&self) -> u32 {
+        match &self.kind {
+            ResourceKind::Buffer { .. } => 1,
+            ResourceKind::Texture(texture) => {
+                let mips = u32::from(texture.mip_levels.max(1));
+                match texture.dimension {
+                    TextureDimension::Texture3D => mips,
+                    TextureDimension::Texture1D | TextureDimension::Texture2D => {
+                        let layers = u32::from(texture.depth_or_array_size.max(1));
+                        if texture.sample_count > 1 {
+                            layers
+                        } else {
+                            mips.saturating_mul(layers)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn buffer_size(&self) -> Option<u64> {
+        match self.kind {
+            ResourceKind::Buffer { size } => Some(size),
+            ResourceKind::Texture(_) => None,
+        }
+    }
+
+    pub fn is_buffer(&self) -> bool {
+        matches!(self.kind, ResourceKind::Buffer { .. })
+    }
+
+    pub fn is_texture(&self) -> bool {
+        matches!(self.kind, ResourceKind::Texture(_))
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.name)?;
+        writer.u8(self.heap.code());
+        writer.u32(self.heap_flags);
+        writer.u64(self.alignment);
+        writer.u32(self.flags);
+        writer.u32(self.initial_state);
+        match self.clear {
+            Some(clear) => {
+                writer.bool(true);
+                clear.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match &self.kind {
+            ResourceKind::Buffer { size } => {
+                writer.u8(0);
+                writer.u64(*size);
+            }
+            ResourceKind::Texture(texture) => {
+                writer.u8(1);
+                texture.encode(writer);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let name = reader.string()?;
+        let heap_code = reader.u8()?;
+        let heap = HeapType::from_code(heap_code).ok_or(Error::UnknownTag {
+            kind: "direct3d buffer heap",
+            value: u32::from(heap_code),
+        })?;
+        let heap_flags = reader.u32()?;
+        let alignment = reader.u64()?;
+        let flags = reader.u32()?;
+        let initial_state = reader.u32()?;
+        let clear = if reader.bool()? {
+            Some(ResourceClear::decode(reader)?)
+        } else {
+            None
+        };
+        let kind = match reader.u8()? {
+            0 => ResourceKind::Buffer {
+                size: reader.u64()?,
+            },
+            1 => ResourceKind::Texture(TextureDesc::decode(reader)?),
+            value => {
+                return Err(Error::UnknownTag {
+                    kind: "direct3d resource kind",
+                    value: u32::from(value),
+                });
+            }
+        };
+        Ok(Self {
+            name,
+            heap,
+            heap_flags,
+            alignment,
+            flags,
+            initial_state,
+            clear,
+            kind,
+        })
+    }
+}

@@ -5,6 +5,10 @@ mod inject;
 mod capture;
 #[cfg(windows)]
 mod replay;
+#[cfg(windows)]
+mod texture;
+#[cfg(windows)]
+mod translate;
 
 #[cfg(windows)]
 pub use capture::lampas_direct3d_attach;

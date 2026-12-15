@@ -2,12 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::{GraphicsApi, ObjectId};
-use lampas_direct3d::file::{Capture, Error, frame_resources, write};
+use lampas_direct3d::file::{Capture, Error, frame_resources, summary, validate_text, write};
 use lampas_format::reader::Verification;
 use lampas_model::ContentStage;
-use lampas_model::direct3d::{
-    BufferHeap, BufferResource, CaptureInfo, Command, DeviceInfo, Record, Submission,
-};
+use lampas_model::direct3d as md;
 
 struct Scratch {
     dir: PathBuf,
@@ -36,72 +34,143 @@ impl Drop for Scratch {
     }
 }
 
-fn resource(id: u32, name: &str, heap: BufferHeap) -> Record {
-    Record::Resource {
-        id: ObjectId::from_raw(id),
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn buffer_resource(name: &str, size: u64, heap: md::HeapType) -> md::ResourceDesc {
+    md::ResourceDesc {
         name: name.to_owned(),
-        buffer: BufferResource {
-            size: 64,
-            heap,
-            initial_state: 0,
-        },
+        heap,
+        heap_flags: 0,
+        alignment: 0,
+        flags: 0,
+        initial_state: 0,
+        clear: None,
+        kind: md::ResourceKind::Buffer { size },
     }
 }
 
-fn sample_records() -> Vec<Record> {
+fn sample_records() -> Vec<md::Record> {
     vec![
-        Record::CaptureInfo(CaptureInfo {
+        md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
             executable: "probe.exe".to_owned(),
             started_unix_seconds: 1,
             process_id: 2,
         }),
-        Record::Device(DeviceInfo {
+        md::Record::Device(md::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 3,
         }),
-        resource(1, "upload", BufferHeap::Upload),
-        resource(2, "output", BufferHeap::Default),
-        Record::FrameBegin(1),
-        Record::Submission {
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer_resource("upload", 64, md::HeapType::Upload),
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: buffer_resource("output", 64, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(3),
+            resource: md::ResourceDesc {
+                name: "color".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 1,
+                initial_state: 4,
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture2D,
+                    width: 4,
+                    height: 4,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                }),
+            },
+        },
+        md::Record::RootSignature {
+            id: id(8),
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::DescriptorHeap {
+            id: id(9),
+            heap: md::DescriptorHeapDesc {
+                heap_type: 2,
+                num_descriptors: 4,
+                flags: 0,
+                node_mask: 0,
+            },
+        },
+        md::Record::Descriptor {
             frame: 1,
-            submission: Submission {
+            heap: id(9),
+            index: 0,
+            descriptor: md::Descriptor::RenderTargetView {
+                resource: Some(id(3)),
+                desc: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission {
                 queue: 0,
                 commands: vec![
-                    Command::BufferBarrier {
-                        buffer: ObjectId::from_raw(2),
+                    md::Command::Barrier(md::ResourceBarrier::Transition {
+                        resource: id(2),
+                        subresource: 0,
                         before: 0,
                         after: 8,
-                    },
-                    Command::CopyBufferRegion {
-                        destination: ObjectId::from_raw(2),
+                        flags: 0,
+                    }),
+                    md::Command::CopyBufferRegion {
+                        destination: id(2),
                         destination_offset: 0,
-                        source: ObjectId::from_raw(1),
+                        source: id(1),
                         source_offset: 0,
                         size: 64,
+                    },
+                    md::Command::SetGraphicsRootSignature {
+                        root_signature: Some(id(8)),
+                    },
+                    md::Command::OMSetRenderTargets {
+                        render_targets: vec![md::DescriptorRef {
+                            heap: id(9),
+                            index: 0,
+                        }],
+                        depth_stencil: None,
                     },
                 ],
             },
         },
-        Record::FrameEnd(1),
-        Record::Content {
+        md::Record::FrameEnd(1),
+        md::Record::Content {
             frame: 1,
             stage: ContentStage::Start,
-            resource: ObjectId::from_raw(1),
+            resource: id(1),
             data: vec![7; 64],
         },
-        Record::Content {
+        md::Record::Content {
             frame: 1,
             stage: ContentStage::End,
-            resource: ObjectId::from_raw(2),
+            resource: id(2),
             data: vec![8; 64],
         },
-        Record::Warning("note".to_owned()),
+        md::Record::Warning("note".to_owned()),
     ]
 }
 
-fn load_records(dir: &Path, name: &str, records: &[Record]) -> Result<Capture, Error> {
+fn load_records(dir: &Path, name: &str, records: &[md::Record]) -> Result<Capture, Error> {
     let path = dir.join(format!("{name}.lcap"));
     write(&path, records)?;
     Capture::load(&path, Verification::Complete)
@@ -115,13 +184,18 @@ fn capture_file_round_trips_records_and_exposes_queries() {
     assert_eq!(capture.info.as_ref().unwrap().executable, "probe.exe");
     assert_eq!(capture.device.as_ref().unwrap().name, "adapter");
     assert_eq!(capture.device.as_ref().unwrap().adapter_luid, 3);
-    assert_eq!(capture.resources.len(), 2);
-    let upload = capture.resource(ObjectId::from_raw(1)).unwrap();
+    assert_eq!(capture.resources.len(), 3);
+    let upload = capture.resource(id(1)).unwrap();
     assert_eq!(upload.name, "upload");
-    assert_eq!(upload.buffer.heap, BufferHeap::Upload);
-    assert_eq!(upload.buffer.size, 64);
+    assert_eq!(upload.resource.heap, md::HeapType::Upload);
+    assert_eq!(upload.resource.buffer_size(), Some(64));
+    assert!(capture.resource(id(3)).unwrap().resource.is_texture());
+    assert_eq!(capture.root_signatures.len(), 1);
+    assert_eq!(capture.descriptor_heaps.len(), 1);
+    assert_eq!(capture.descriptors_for_frame(1).len(), 1);
+    assert!(capture.descriptors_for_frame(2).is_empty());
     assert!(matches!(
-        capture.resource(ObjectId::from_raw(99)),
+        capture.resource(id(99)),
         Err(Error::MissingResource { resource: 99 })
     ));
     assert_eq!(capture.frames.len(), 1);
@@ -133,33 +207,40 @@ fn capture_file_round_trips_records_and_exposes_queries() {
         Err(Error::MissingFrame { frame: 9 })
     ));
     assert_eq!(
-        capture
-            .content(1, ObjectId::from_raw(1), ContentStage::Start)
-            .unwrap(),
+        capture.content(1, id(1), ContentStage::Start).unwrap(),
         &vec![7; 64][..]
     );
     assert_eq!(
-        capture
-            .content(1, ObjectId::from_raw(2), ContentStage::End)
-            .unwrap(),
+        capture.content(1, id(2), ContentStage::End).unwrap(),
         &vec![8; 64][..]
     );
-    assert!(
-        capture
-            .content(1, ObjectId::from_raw(1), ContentStage::End)
-            .is_none()
-    );
+    assert!(capture.content(1, id(1), ContentStage::End).is_none());
     assert_eq!(capture.warnings, vec!["note".to_owned()]);
     assert!(capture.blockers.is_empty());
-    assert_eq!(frame_resources(&capture, 1), vec![ObjectId::from_raw(2)]);
+    assert_eq!(frame_resources(&capture, 1), vec![id(2)]);
     assert!(frame_resources(&capture, 2).is_empty());
     let submission = capture.check_replayable(1).unwrap();
     assert_eq!(submission.queue, 0);
-    assert_eq!(submission.commands.len(), 2);
+    assert_eq!(submission.commands.len(), 4);
     assert!(matches!(
         capture.check_replayable(9),
         Err(Error::MissingFrame { frame: 9 })
     ));
+    let summary = summary(&capture);
+    for expected in [
+        "graphics Direct3D 12",
+        "resources 3",
+        "rootSignatures 1",
+        "pipelines 0",
+        "descriptorHeaps 1",
+        "frame 1 commands 4",
+        "contentBytes 128",
+    ] {
+        assert!(summary.contains(expected), "{summary}");
+    }
+    let validated = validate_text(&capture);
+    assert!(validated.contains("descriptors 1"), "{validated}");
+    assert!(validated.contains("frames 1"), "{validated}");
 }
 
 #[test]
@@ -200,45 +281,77 @@ fn capture_rejects_non_direct3d_api() {
 fn capture_rejects_duplicate_and_incomplete_record_graphs() {
     let scratch = Scratch::new("malformed");
     let duplicate_resource = vec![
-        resource(1, "first", BufferHeap::Default),
-        resource(1, "second", BufferHeap::Upload),
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer_resource("first", 64, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer_resource("second", 64, md::HeapType::Upload),
+        },
     ];
     assert!(matches!(
         load_records(&scratch.dir, "duplicate-resource", &duplicate_resource),
         Err(Error::DuplicateResource { resource: 1 })
     ));
-    let submission = Record::Submission {
+    let duplicate_pipeline = vec![
+        md::Record::Pipeline {
+            id: id(2),
+            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                root_signature: None,
+                cs: vec![],
+                node_mask: 0,
+                cached_pso: vec![],
+                flags: 0,
+            })),
+        },
+        md::Record::Pipeline {
+            id: id(2),
+            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                root_signature: None,
+                cs: vec![],
+                node_mask: 0,
+                cached_pso: vec![],
+                flags: 0,
+            })),
+        },
+    ];
+    assert!(matches!(
+        load_records(&scratch.dir, "duplicate-pipeline", &duplicate_pipeline),
+        Err(Error::DuplicatePipeline { pipeline: 2 })
+    ));
+    let submission = md::Record::Submission {
         frame: 1,
-        submission: Submission {
+        submission: md::Submission {
             queue: 0,
             commands: Vec::new(),
         },
     };
     let duplicate_submission = vec![
-        Record::FrameBegin(1),
+        md::Record::FrameBegin(1),
         submission.clone(),
         submission.clone(),
-        Record::FrameEnd(1),
+        md::Record::FrameEnd(1),
     ];
     assert!(matches!(
         load_records(&scratch.dir, "duplicate-submission", &duplicate_submission),
         Err(Error::DuplicateFrame { frame: 1 })
     ));
     let duplicate_begin = vec![
-        Record::FrameBegin(1),
-        Record::FrameBegin(1),
+        md::Record::FrameBegin(1),
+        md::Record::FrameBegin(1),
         submission.clone(),
-        Record::FrameEnd(1),
+        md::Record::FrameEnd(1),
     ];
     assert!(matches!(
         load_records(&scratch.dir, "duplicate-begin", &duplicate_begin),
         Err(Error::DuplicateFrame { frame: 1 })
     ));
     assert!(matches!(
-        load_records(&scratch.dir, "frame-zero", &[Record::FrameBegin(0)]),
+        load_records(&scratch.dir, "frame-zero", &[md::Record::FrameBegin(0)]),
         Err(Error::DuplicateFrame { frame: 0 })
     ));
-    let missing_begin = vec![submission.clone(), Record::FrameEnd(1)];
+    let missing_begin = vec![submission.clone(), md::Record::FrameEnd(1)];
     assert!(matches!(
         load_records(&scratch.dir, "missing-begin", &missing_begin),
         Err(Error::IncompleteFrame {
@@ -246,7 +359,7 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
             part: "begin marker"
         })
     ));
-    let missing_end = vec![Record::FrameBegin(1), submission];
+    let missing_end = vec![md::Record::FrameBegin(1), submission];
     assert!(matches!(
         load_records(&scratch.dir, "missing-end", &missing_end),
         Err(Error::IncompleteFrame {
@@ -254,7 +367,7 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
             part: "end marker"
         })
     ));
-    let missing_submission = vec![Record::FrameBegin(1), Record::FrameEnd(1)];
+    let missing_submission = vec![md::Record::FrameBegin(1), md::Record::FrameEnd(1)];
     assert!(matches!(
         load_records(&scratch.dir, "missing-submission", &missing_submission),
         Err(Error::IncompleteFrame {
@@ -262,23 +375,44 @@ fn capture_rejects_duplicate_and_incomplete_record_graphs() {
             part: "submission"
         })
     ));
+    let descriptor_without_heap = vec![md::Record::Descriptor {
+        frame: 1,
+        heap: id(9),
+        index: 0,
+        descriptor: md::Descriptor::Sampler(md::SamplerDesc {
+            filter: 0,
+            address_u: 0,
+            address_v: 0,
+            address_w: 0,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 0,
+            comparison_func: 0,
+            border_color: [0.0; 4],
+            min_lod: 0.0,
+            max_lod: 0.0,
+        }),
+    }];
+    assert!(matches!(
+        load_records(&scratch.dir, "missing-heap", &descriptor_without_heap),
+        Err(Error::MissingDescriptorHeap { heap: 9 })
+    ));
 }
 
 #[test]
 fn capture_records_blockers_and_reports_missing_selection() {
     let scratch = Scratch::new("blocker");
     let records = vec![
-        Record::FrameBegin(2),
-        Record::Submission {
+        md::Record::FrameBegin(2),
+        md::Record::Submission {
             frame: 2,
-            submission: Submission {
+            submission: md::Submission {
                 queue: 0,
                 commands: Vec::new(),
             },
         },
-        Record::FrameEnd(2),
-        Record::Blocker("unsupported command".to_owned()),
-        Record::Warning("note".to_owned()),
+        md::Record::FrameEnd(2),
+        md::Record::Blocker("unsupported command".to_owned()),
+        md::Record::Warning("note".to_owned()),
     ];
     let capture = load_records(&scratch.dir, "capture", &records).unwrap();
     assert_eq!(capture.blockers, vec!["unsupported command".to_owned()]);

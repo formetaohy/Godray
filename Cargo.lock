@@ -432,6 +432,7 @@ version = "0.1.0"
 dependencies = [
  "lampas-core",
  "lampas-format",
+ "lampas-image",
  "lampas-model",
  "thiserror",
  "windows",

@@ -95,6 +95,10 @@ pub mod ids {
     pub const D3D_CAPTURE_INFO: ChunkId = chunk_id(b"D3CI");
     pub const D3D_DEVICE: ChunkId = chunk_id(b"D3DV");
     pub const D3D_RESOURCE: ChunkId = chunk_id(b"D3DR");
+    pub const D3D_ROOT_SIGNATURE: ChunkId = chunk_id(b"D3RS");
+    pub const D3D_PIPELINE: ChunkId = chunk_id(b"D3PS");
+    pub const D3D_DESCRIPTOR_HEAP: ChunkId = chunk_id(b"D3DH");
+    pub const D3D_DESCRIPTOR: ChunkId = chunk_id(b"D3DD");
     pub const D3D_SUBMISSION: ChunkId = chunk_id(b"D3DS");
     pub const D3D_FRAME_BEGIN: ChunkId = chunk_id(b"D3FB");
     pub const D3D_FRAME_END: ChunkId = chunk_id(b"D3FE");
@@ -102,7 +106,7 @@ pub mod ids {
     pub const D3D_BLOCKER: ChunkId = chunk_id(b"D3DB");
     pub const D3D_WARNING: ChunkId = chunk_id(b"D3DW");
 
-    pub const KNOWN: [ChunkId; 60] = [
+    pub const KNOWN: [ChunkId; 64] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -157,6 +161,10 @@ pub mod ids {
         D3D_CAPTURE_INFO,
         D3D_DEVICE,
         D3D_RESOURCE,
+        D3D_ROOT_SIGNATURE,
+        D3D_PIPELINE,
+        D3D_DESCRIPTOR_HEAP,
+        D3D_DESCRIPTOR,
         D3D_SUBMISSION,
         D3D_FRAME_BEGIN,
         D3D_FRAME_END,

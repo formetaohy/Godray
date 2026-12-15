@@ -1,0 +1,462 @@
+use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
+
+use super::{get_option_object, get_u32_slice, put_option_object, put_u32_slice};
+use crate::error::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootSignature {
+    pub node_mask: u32,
+    pub blob: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutputEntry {
+    pub stream: u32,
+    pub semantic_name: String,
+    pub semantic_index: u32,
+    pub start_component: u32,
+    pub component_count: u32,
+    pub output_slot: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutput {
+    pub entries: Vec<StreamOutputEntry>,
+    pub buffer_strides: Vec<u32>,
+    pub rasterized_stream: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderTargetBlend {
+    pub blend_enable: bool,
+    pub logic_op_enable: bool,
+    pub src_blend: u32,
+    pub dest_blend: u32,
+    pub blend_op: u32,
+    pub src_blend_alpha: u32,
+    pub dest_blend_alpha: u32,
+    pub blend_op_alpha: u32,
+    pub logic_op: u32,
+    pub render_target_write_mask: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlendDesc {
+    pub alpha_to_coverage_enable: bool,
+    pub independent_blend_enable: bool,
+    pub render_targets: [RenderTargetBlend; 8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RasterizerDesc {
+    pub fill_mode: u32,
+    pub cull_mode: u32,
+    pub front_counter_clockwise: bool,
+    pub depth_bias: i32,
+    pub depth_bias_clamp: f32,
+    pub slope_scaled_depth_bias: f32,
+    pub depth_clip_enable: bool,
+    pub multisample_enable: bool,
+    pub antialiased_line_enable: bool,
+    pub forced_sample_count: u32,
+    pub conservative_raster: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthStencilOp {
+    pub stencil_fail_op: u32,
+    pub stencil_depth_fail_op: u32,
+    pub stencil_pass_op: u32,
+    pub stencil_func: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthStencilDesc {
+    pub depth_enable: bool,
+    pub depth_write_mask: u32,
+    pub depth_func: u32,
+    pub stencil_enable: bool,
+    pub stencil_read_mask: u8,
+    pub stencil_write_mask: u8,
+    pub front_face: DepthStencilOp,
+    pub back_face: DepthStencilOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputElement {
+    pub semantic_name: String,
+    pub semantic_index: u32,
+    pub format: u32,
+    pub input_slot: u32,
+    pub aligned_byte_offset: u32,
+    pub input_slot_class: u32,
+    pub instance_data_step_rate: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedPipeline {
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicsPipeline {
+    pub root_signature: Option<ObjectId>,
+    pub vs: Vec<u8>,
+    pub ps: Vec<u8>,
+    pub ds: Vec<u8>,
+    pub hs: Vec<u8>,
+    pub gs: Vec<u8>,
+    pub stream_output: StreamOutput,
+    pub blend_state: BlendDesc,
+    pub sample_mask: u32,
+    pub rasterizer_state: RasterizerDesc,
+    pub depth_stencil_state: DepthStencilDesc,
+    pub input_layout: Vec<InputElement>,
+    pub ib_strip_cut_value: u32,
+    pub primitive_topology_type: u32,
+    pub num_render_targets: u32,
+    pub rtv_formats: [u32; 8],
+    pub dsv_format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub node_mask: u32,
+    pub cached_pso: Vec<u8>,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputePipeline {
+    pub root_signature: Option<ObjectId>,
+    pub cs: Vec<u8>,
+    pub node_mask: u32,
+    pub cached_pso: Vec<u8>,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PipelineDesc {
+    Graphics(Box<GraphicsPipeline>),
+    Compute(Box<ComputePipeline>),
+}
+
+impl PipelineDesc {
+    pub fn root_signature(&self) -> Option<ObjectId> {
+        match self {
+            Self::Graphics(graphics) => graphics.root_signature,
+            Self::Compute(compute) => compute.root_signature,
+        }
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Graphics(graphics) => {
+                let GraphicsPipeline {
+                    root_signature,
+                    vs,
+                    ps,
+                    ds,
+                    hs,
+                    gs,
+                    stream_output,
+                    blend_state,
+                    sample_mask,
+                    rasterizer_state,
+                    depth_stencil_state,
+                    input_layout,
+                    ib_strip_cut_value,
+                    primitive_topology_type,
+                    num_render_targets,
+                    rtv_formats,
+                    dsv_format,
+                    sample_count,
+                    sample_quality,
+                    node_mask,
+                    cached_pso,
+                    flags,
+                } = graphics.as_ref();
+                writer.u8(0);
+                put_option_object(writer, *root_signature);
+                for bytecode in [vs, ps, ds, hs, gs] {
+                    writer.count(bytecode.len())?;
+                    writer.bytes(bytecode);
+                }
+                writer.count(stream_output.entries.len())?;
+                for entry in &stream_output.entries {
+                    writer.u32(entry.stream);
+                    writer.string(&entry.semantic_name)?;
+                    writer.u32(entry.semantic_index);
+                    writer.u32(entry.start_component);
+                    writer.u32(entry.component_count);
+                    writer.u32(entry.output_slot);
+                }
+                put_u32_slice(writer, &stream_output.buffer_strides)?;
+                writer.u32(stream_output.rasterized_stream);
+                writer.bool(blend_state.alpha_to_coverage_enable);
+                writer.bool(blend_state.independent_blend_enable);
+                for target in &blend_state.render_targets {
+                    encode_render_target_blend(writer, *target);
+                }
+                writer.u32(*sample_mask);
+                encode_rasterizer(writer, *rasterizer_state);
+                encode_depth_stencil(writer, *depth_stencil_state);
+                writer.count(input_layout.len())?;
+                for element in input_layout {
+                    writer.string(&element.semantic_name)?;
+                    writer.u32(element.semantic_index);
+                    writer.u32(element.format);
+                    writer.u32(element.input_slot);
+                    writer.u32(element.aligned_byte_offset);
+                    writer.u32(element.input_slot_class);
+                    writer.u32(element.instance_data_step_rate);
+                }
+                writer.u32(*ib_strip_cut_value);
+                writer.u32(*primitive_topology_type);
+                writer.u32(*num_render_targets);
+                for format in rtv_formats {
+                    writer.u32(*format);
+                }
+                writer.u32(*dsv_format);
+                writer.u32(*sample_count);
+                writer.u32(*sample_quality);
+                writer.u32(*node_mask);
+                writer.count(cached_pso.len())?;
+                writer.bytes(cached_pso);
+                writer.u32(*flags);
+            }
+            Self::Compute(compute) => {
+                let ComputePipeline {
+                    root_signature,
+                    cs,
+                    node_mask,
+                    cached_pso,
+                    flags,
+                } = compute.as_ref();
+                writer.u8(1);
+                put_option_object(writer, *root_signature);
+                writer.count(cs.len())?;
+                writer.bytes(cs);
+                writer.u32(*node_mask);
+                writer.count(cached_pso.len())?;
+                writer.bytes(cached_pso);
+                writer.u32(*flags);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => {
+                let root_signature = get_option_object(reader)?;
+                let read_bytecode = |reader: &mut Reader<'_>| reader.bytes();
+                let vs = read_bytecode(reader)?;
+                let ps = read_bytecode(reader)?;
+                let ds = read_bytecode(reader)?;
+                let hs = read_bytecode(reader)?;
+                let gs = read_bytecode(reader)?;
+                let entry_count = reader.count()?;
+                let mut entries = Vec::with_capacity(entry_count.min(1 << 16));
+                for _ in 0..entry_count {
+                    entries.push(StreamOutputEntry {
+                        stream: reader.u32()?,
+                        semantic_name: reader.string()?,
+                        semantic_index: reader.u32()?,
+                        start_component: reader.u32()?,
+                        component_count: reader.u32()?,
+                        output_slot: reader.u32()?,
+                    });
+                }
+                let stream_output = StreamOutput {
+                    entries,
+                    buffer_strides: get_u32_slice(reader)?,
+                    rasterized_stream: reader.u32()?,
+                };
+                let alpha_to_coverage_enable = reader.bool()?;
+                let independent_blend_enable = reader.bool()?;
+                let mut render_targets = [RenderTargetBlend {
+                    blend_enable: false,
+                    logic_op_enable: false,
+                    src_blend: 0,
+                    dest_blend: 0,
+                    blend_op: 0,
+                    src_blend_alpha: 0,
+                    dest_blend_alpha: 0,
+                    blend_op_alpha: 0,
+                    logic_op: 0,
+                    render_target_write_mask: 0,
+                }; 8];
+                for target in &mut render_targets {
+                    *target = decode_render_target_blend(reader)?;
+                }
+                let blend_state = BlendDesc {
+                    alpha_to_coverage_enable,
+                    independent_blend_enable,
+                    render_targets,
+                };
+                let sample_mask = reader.u32()?;
+                let rasterizer_state = decode_rasterizer(reader)?;
+                let depth_stencil_state = decode_depth_stencil(reader)?;
+                let element_count = reader.count()?;
+                let mut input_layout = Vec::with_capacity(element_count.min(1 << 16));
+                for _ in 0..element_count {
+                    input_layout.push(InputElement {
+                        semantic_name: reader.string()?,
+                        semantic_index: reader.u32()?,
+                        format: reader.u32()?,
+                        input_slot: reader.u32()?,
+                        aligned_byte_offset: reader.u32()?,
+                        input_slot_class: reader.u32()?,
+                        instance_data_step_rate: reader.u32()?,
+                    });
+                }
+                let ib_strip_cut_value = reader.u32()?;
+                let primitive_topology_type = reader.u32()?;
+                let num_render_targets = reader.u32()?;
+                let mut rtv_formats = [0u32; 8];
+                for format in &mut rtv_formats {
+                    *format = reader.u32()?;
+                }
+                let dsv_format = reader.u32()?;
+                let sample_count = reader.u32()?;
+                let sample_quality = reader.u32()?;
+                let node_mask = reader.u32()?;
+                let cached_pso = reader.bytes()?;
+                let flags = reader.u32()?;
+                Ok(Self::Graphics(Box::new(GraphicsPipeline {
+                    root_signature,
+                    vs,
+                    ps,
+                    ds,
+                    hs,
+                    gs,
+                    stream_output,
+                    blend_state,
+                    sample_mask,
+                    rasterizer_state,
+                    depth_stencil_state,
+                    input_layout,
+                    ib_strip_cut_value,
+                    primitive_topology_type,
+                    num_render_targets,
+                    rtv_formats,
+                    dsv_format,
+                    sample_count,
+                    sample_quality,
+                    node_mask,
+                    cached_pso,
+                    flags,
+                })))
+            }
+            1 => Ok(Self::Compute(Box::new(ComputePipeline {
+                root_signature: get_option_object(reader)?,
+                cs: reader.bytes()?,
+                node_mask: reader.u32()?,
+                cached_pso: reader.bytes()?,
+                flags: reader.u32()?,
+            }))),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d pipeline kind",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+fn encode_render_target_blend(writer: &mut Writer, target: RenderTargetBlend) {
+    writer.bool(target.blend_enable);
+    writer.bool(target.logic_op_enable);
+    writer.u32(target.src_blend);
+    writer.u32(target.dest_blend);
+    writer.u32(target.blend_op);
+    writer.u32(target.src_blend_alpha);
+    writer.u32(target.dest_blend_alpha);
+    writer.u32(target.blend_op_alpha);
+    writer.u32(target.logic_op);
+    writer.u8(target.render_target_write_mask);
+}
+
+fn decode_render_target_blend(reader: &mut Reader<'_>) -> Result<RenderTargetBlend> {
+    Ok(RenderTargetBlend {
+        blend_enable: reader.bool()?,
+        logic_op_enable: reader.bool()?,
+        src_blend: reader.u32()?,
+        dest_blend: reader.u32()?,
+        blend_op: reader.u32()?,
+        src_blend_alpha: reader.u32()?,
+        dest_blend_alpha: reader.u32()?,
+        blend_op_alpha: reader.u32()?,
+        logic_op: reader.u32()?,
+        render_target_write_mask: reader.u8()?,
+    })
+}
+
+fn encode_rasterizer(writer: &mut Writer, desc: RasterizerDesc) {
+    writer.u32(desc.fill_mode);
+    writer.u32(desc.cull_mode);
+    writer.bool(desc.front_counter_clockwise);
+    writer.i32(desc.depth_bias);
+    writer.f32(desc.depth_bias_clamp);
+    writer.f32(desc.slope_scaled_depth_bias);
+    writer.bool(desc.depth_clip_enable);
+    writer.bool(desc.multisample_enable);
+    writer.bool(desc.antialiased_line_enable);
+    writer.u32(desc.forced_sample_count);
+    writer.u32(desc.conservative_raster);
+}
+
+fn decode_rasterizer(reader: &mut Reader<'_>) -> Result<RasterizerDesc> {
+    Ok(RasterizerDesc {
+        fill_mode: reader.u32()?,
+        cull_mode: reader.u32()?,
+        front_counter_clockwise: reader.bool()?,
+        depth_bias: reader.i32()?,
+        depth_bias_clamp: reader.f32()?,
+        slope_scaled_depth_bias: reader.f32()?,
+        depth_clip_enable: reader.bool()?,
+        multisample_enable: reader.bool()?,
+        antialiased_line_enable: reader.bool()?,
+        forced_sample_count: reader.u32()?,
+        conservative_raster: reader.u32()?,
+    })
+}
+
+fn encode_depth_stencil(writer: &mut Writer, desc: DepthStencilDesc) {
+    writer.bool(desc.depth_enable);
+    writer.u32(desc.depth_write_mask);
+    writer.u32(desc.depth_func);
+    writer.bool(desc.stencil_enable);
+    writer.u8(desc.stencil_read_mask);
+    writer.u8(desc.stencil_write_mask);
+    encode_depth_stencil_op(writer, desc.front_face);
+    encode_depth_stencil_op(writer, desc.back_face);
+}
+
+fn decode_depth_stencil(reader: &mut Reader<'_>) -> Result<DepthStencilDesc> {
+    Ok(DepthStencilDesc {
+        depth_enable: reader.bool()?,
+        depth_write_mask: reader.u32()?,
+        depth_func: reader.u32()?,
+        stencil_enable: reader.bool()?,
+        stencil_read_mask: reader.u8()?,
+        stencil_write_mask: reader.u8()?,
+        front_face: decode_depth_stencil_op(reader)?,
+        back_face: decode_depth_stencil_op(reader)?,
+    })
+}
+
+fn encode_depth_stencil_op(writer: &mut Writer, op: DepthStencilOp) {
+    writer.u32(op.stencil_fail_op);
+    writer.u32(op.stencil_depth_fail_op);
+    writer.u32(op.stencil_pass_op);
+    writer.u32(op.stencil_func);
+}
+
+fn decode_depth_stencil_op(reader: &mut Reader<'_>) -> Result<DepthStencilOp> {
+    Ok(DepthStencilOp {
+        stencil_fail_op: reader.u32()?,
+        stencil_depth_fail_op: reader.u32()?,
+        stencil_pass_op: reader.u32()?,
+        stencil_func: reader.u32()?,
+    })
+}

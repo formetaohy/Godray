@@ -3,9 +3,75 @@ use lampas_core::binary::{Reader, Writer};
 use lampas_format::ChunkId;
 use lampas_format::ids;
 
-use crate::codec::{get_vec, put_vec};
+pub mod command;
+pub mod descriptor;
+pub mod pipeline;
+pub mod resource;
+
+pub use command::{
+    Box3D, Command, IndexBufferView, Rect, ResourceBarrier, RootBufferViewKind,
+    SubresourceFootprint, TextureCopyLocation, VertexBufferView, Viewport,
+};
+pub use descriptor::{
+    Descriptor, DescriptorHeapDesc, DescriptorRef, DsvDesc, DsvDimension, RtvDesc, RtvDimension,
+    SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
+};
+pub use pipeline::{
+    BlendDesc, CachedPipeline, ComputePipeline, DepthStencilDesc, DepthStencilOp, GraphicsPipeline,
+    InputElement, PipelineDesc, RasterizerDesc, RenderTargetBlend, RootSignature, StreamOutput,
+    StreamOutputEntry,
+};
+pub use resource::{
+    HeapType, ResourceClear, ResourceDesc, ResourceKind, TextureDesc, TextureDimension,
+};
+
 use crate::error::{Error, Result};
 use crate::stage::ContentStage;
+
+pub(crate) fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
+    match value {
+        Some(id) => {
+            writer.bool(true);
+            writer.u32(id.raw());
+        }
+        None => writer.bool(false),
+    }
+}
+
+pub(crate) fn get_option_object(reader: &mut Reader<'_>) -> Result<Option<ObjectId>> {
+    Ok(if reader.bool()? {
+        Some(ObjectId::from_raw(reader.u32()?))
+    } else {
+        None
+    })
+}
+
+pub(crate) fn put_u32_slice(writer: &mut Writer, values: &[u32]) -> Result<()> {
+    writer.count(values.len())?;
+    for value in values {
+        writer.u32(*value);
+    }
+    Ok(())
+}
+
+pub(crate) fn get_u32_slice(reader: &mut Reader<'_>) -> Result<Vec<u32>> {
+    let count = reader.count()?;
+    let mut values = Vec::with_capacity(count.min(1 << 20));
+    for _ in 0..count {
+        values.push(reader.u32()?);
+    }
+    Ok(values)
+}
+
+pub(crate) fn put_f32x4(writer: &mut Writer, value: [f32; 4]) {
+    for component in value {
+        writer.f32(component);
+    }
+}
+
+pub(crate) fn get_f32x4(reader: &mut Reader<'_>) -> Result<[f32; 4]> {
+    Ok([reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?])
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureInfo {
@@ -58,141 +124,7 @@ impl DeviceInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BufferHeap {
-    Default,
-    Upload,
-    Readback,
-}
-
-impl BufferHeap {
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Default => 0,
-            Self::Upload => 1,
-            Self::Readback => 2,
-        }
-    }
-
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::Default),
-            1 => Some(Self::Upload),
-            2 => Some(Self::Readback),
-            _ => None,
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Upload => "upload",
-            Self::Readback => "readback",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BufferResource {
-    pub size: u64,
-    pub heap: BufferHeap,
-    pub initial_state: u32,
-}
-
-impl BufferResource {
-    fn encode(&self, writer: &mut Writer) -> Result<()> {
-        writer.u64(self.size);
-        writer.u8(self.heap.code());
-        writer.u32(self.initial_state);
-        Ok(())
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let size = reader.u64()?;
-        let code = reader.u8()?;
-        let heap = BufferHeap::from_code(code).ok_or(Error::UnknownTag {
-            kind: "direct3d buffer heap",
-            value: u32::from(code),
-        })?;
-        Ok(Self {
-            size,
-            heap,
-            initial_state: reader.u32()?,
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
-    CopyBufferRegion {
-        destination: ObjectId,
-        destination_offset: u64,
-        source: ObjectId,
-        source_offset: u64,
-        size: u64,
-    },
-    BufferBarrier {
-        buffer: ObjectId,
-        before: u32,
-        after: u32,
-    },
-}
-
-impl Command {
-    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
-        match self {
-            Self::CopyBufferRegion {
-                destination,
-                destination_offset,
-                source,
-                source_offset,
-                size,
-            } => {
-                writer.u8(0);
-                writer.u32(destination.raw());
-                writer.u64(*destination_offset);
-                writer.u32(source.raw());
-                writer.u64(*source_offset);
-                writer.u64(*size);
-            }
-            Self::BufferBarrier {
-                buffer,
-                before,
-                after,
-            } => {
-                writer.u8(1);
-                writer.u32(buffer.raw());
-                writer.u32(*before);
-                writer.u32(*after);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let tag = reader.u8()?;
-        match tag {
-            0 => Ok(Self::CopyBufferRegion {
-                destination: ObjectId::from_raw(reader.u32()?),
-                destination_offset: reader.u64()?,
-                source: ObjectId::from_raw(reader.u32()?),
-                source_offset: reader.u64()?,
-                size: reader.u64()?,
-            }),
-            1 => Ok(Self::BufferBarrier {
-                buffer: ObjectId::from_raw(reader.u32()?),
-                before: reader.u32()?,
-                after: reader.u32()?,
-            }),
-            value => Err(Error::UnknownTag {
-                kind: "direct3d command",
-                value: u32::from(value),
-            }),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Submission {
     pub queue: u32,
     pub commands: Vec<Command>,
@@ -201,27 +133,49 @@ pub struct Submission {
 impl Submission {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.queue);
-        put_vec(writer, &self.commands, |writer, command| {
-            command.encode(writer)
-        })
+        writer.count(self.commands.len())?;
+        for command in &self.commands {
+            command.encode(writer)?;
+        }
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            queue: reader.u32()?,
-            commands: get_vec(reader, Command::decode)?,
-        })
+        let queue = reader.u32()?;
+        let count = reader.count()?;
+        let mut commands = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            commands.push(Command::decode(reader)?);
+        }
+        Ok(Self { queue, commands })
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
     Device(DeviceInfo),
     Resource {
         id: ObjectId,
-        name: String,
-        buffer: BufferResource,
+        resource: ResourceDesc,
+    },
+    RootSignature {
+        id: ObjectId,
+        root_signature: RootSignature,
+    },
+    Pipeline {
+        id: ObjectId,
+        pipeline: PipelineDesc,
+    },
+    DescriptorHeap {
+        id: ObjectId,
+        heap: DescriptorHeapDesc,
+    },
+    Descriptor {
+        frame: u32,
+        heap: ObjectId,
+        index: u32,
+        descriptor: Descriptor,
     },
     Submission {
         frame: u32,
@@ -245,6 +199,10 @@ impl Record {
             Self::CaptureInfo(_) => ids::D3D_CAPTURE_INFO,
             Self::Device(_) => ids::D3D_DEVICE,
             Self::Resource { .. } => ids::D3D_RESOURCE,
+            Self::RootSignature { .. } => ids::D3D_ROOT_SIGNATURE,
+            Self::Pipeline { .. } => ids::D3D_PIPELINE,
+            Self::DescriptorHeap { .. } => ids::D3D_DESCRIPTOR_HEAP,
+            Self::Descriptor { .. } => ids::D3D_DESCRIPTOR,
             Self::Submission { .. } => ids::D3D_SUBMISSION,
             Self::FrameBegin(_) => ids::D3D_FRAME_BEGIN,
             Self::FrameEnd(_) => ids::D3D_FRAME_END,
@@ -267,10 +225,34 @@ impl Record {
         match self {
             Self::CaptureInfo(info) => info.encode(&mut writer)?,
             Self::Device(info) => info.encode(&mut writer)?,
-            Self::Resource { id, name, buffer } => {
+            Self::Resource { id, resource } => {
                 writer.u32(id.raw());
-                writer.string(name)?;
-                buffer.encode(&mut writer)?;
+                resource.encode(&mut writer)?;
+            }
+            Self::RootSignature { id, root_signature } => {
+                writer.u32(id.raw());
+                writer.u32(root_signature.node_mask);
+                writer.count(root_signature.blob.len())?;
+                writer.bytes(&root_signature.blob);
+            }
+            Self::Pipeline { id, pipeline } => {
+                writer.u32(id.raw());
+                pipeline.encode(&mut writer)?;
+            }
+            Self::DescriptorHeap { id, heap } => {
+                writer.u32(id.raw());
+                heap.encode(&mut writer);
+            }
+            Self::Descriptor {
+                frame,
+                heap,
+                index,
+                descriptor,
+            } => {
+                writer.u32(*frame);
+                writer.u32(heap.raw());
+                writer.u32(*index);
+                descriptor.encode(&mut writer)?;
             }
             Self::Submission { frame, submission } => {
                 writer.u32(*frame);
@@ -303,8 +285,32 @@ impl Record {
         } else if id == ids::D3D_RESOURCE {
             Self::Resource {
                 id: ObjectId::from_raw(reader.u32()?),
-                name: reader.string()?,
-                buffer: BufferResource::decode(&mut reader)?,
+                resource: ResourceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_ROOT_SIGNATURE {
+            let id = ObjectId::from_raw(reader.u32()?);
+            let node_mask = reader.u32()?;
+            let blob = reader.bytes()?;
+            Self::RootSignature {
+                id,
+                root_signature: RootSignature { node_mask, blob },
+            }
+        } else if id == ids::D3D_PIPELINE {
+            Self::Pipeline {
+                id: ObjectId::from_raw(reader.u32()?),
+                pipeline: PipelineDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_DESCRIPTOR_HEAP {
+            Self::DescriptorHeap {
+                id: ObjectId::from_raw(reader.u32()?),
+                heap: DescriptorHeapDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_DESCRIPTOR {
+            Self::Descriptor {
+                frame: reader.u32()?,
+                heap: ObjectId::from_raw(reader.u32()?),
+                index: reader.u32()?,
+                descriptor: Descriptor::decode(&mut reader)?,
             }
         } else if id == ids::D3D_SUBMISSION {
             Self::Submission {

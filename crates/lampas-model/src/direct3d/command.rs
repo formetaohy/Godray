@@ -1,0 +1,996 @@
+use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
+
+use super::descriptor::DescriptorRef;
+use super::{
+    get_f32x4, get_option_object, get_u32_slice, put_f32x4, put_option_object, put_u32_slice,
+};
+use crate::error::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubresourceFootprint {
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+
+impl SubresourceFootprint {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.format);
+        writer.u32(self.width);
+        writer.u32(self.height);
+        writer.u32(self.depth);
+        writer.u32(self.row_pitch);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            format: reader.u32()?,
+            width: reader.u32()?,
+            height: reader.u32()?,
+            depth: reader.u32()?,
+            row_pitch: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextureCopyLocation {
+    Resource {
+        resource: ObjectId,
+        subresource: u32,
+    },
+    PlacedFootprint {
+        resource: ObjectId,
+        offset: u64,
+        footprint: SubresourceFootprint,
+    },
+}
+
+impl TextureCopyLocation {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Resource {
+                resource,
+                subresource,
+            } => {
+                writer.u8(0);
+                writer.u32(resource.raw());
+                writer.u32(*subresource);
+            }
+            Self::PlacedFootprint {
+                resource,
+                offset,
+                footprint,
+            } => {
+                writer.u8(1);
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+                footprint.encode(writer);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Resource {
+                resource: ObjectId::from_raw(reader.u32()?),
+                subresource: reader.u32()?,
+            }),
+            1 => Ok(Self::PlacedFootprint {
+                resource: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                footprint: SubresourceFootprint::decode(reader)?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d texture copy location",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Box3D {
+    pub left: u32,
+    pub top: u32,
+    pub front: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub back: u32,
+}
+
+impl Box3D {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.left);
+        writer.u32(self.top);
+        writer.u32(self.front);
+        writer.u32(self.right);
+        writer.u32(self.bottom);
+        writer.u32(self.back);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            left: reader.u32()?,
+            top: reader.u32()?,
+            front: reader.u32()?,
+            right: reader.u32()?,
+            bottom: reader.u32()?,
+            back: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceBarrier {
+    Transition {
+        resource: ObjectId,
+        subresource: u32,
+        before: u32,
+        after: u32,
+        flags: u32,
+    },
+    Uav {
+        resource: Option<ObjectId>,
+    },
+    Aliasing {
+        before: Option<ObjectId>,
+        after: Option<ObjectId>,
+    },
+}
+
+impl ResourceBarrier {
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Transition {
+                resource,
+                subresource,
+                before,
+                after,
+                flags,
+            } => {
+                writer.u8(0);
+                writer.u32(resource.raw());
+                writer.u32(subresource);
+                writer.u32(before);
+                writer.u32(after);
+                writer.u32(flags);
+            }
+            Self::Uav { resource } => {
+                writer.u8(1);
+                put_option_object(writer, resource);
+            }
+            Self::Aliasing { before, after } => {
+                writer.u8(2);
+                put_option_object(writer, before);
+                put_option_object(writer, after);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Transition {
+                resource: ObjectId::from_raw(reader.u32()?),
+                subresource: reader.u32()?,
+                before: reader.u32()?,
+                after: reader.u32()?,
+                flags: reader.u32()?,
+            }),
+            1 => Ok(Self::Uav {
+                resource: get_option_object(reader)?,
+            }),
+            2 => Ok(Self::Aliasing {
+                before: get_option_object(reader)?,
+                after: get_option_object(reader)?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d resource barrier",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootBufferViewKind {
+    ConstantBuffer,
+    ShaderResource,
+    UnorderedAccess,
+}
+
+impl RootBufferViewKind {
+    const fn code(self) -> u8 {
+        match self {
+            Self::ConstantBuffer => 0,
+            Self::ShaderResource => 1,
+            Self::UnorderedAccess => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::ConstantBuffer),
+            1 => Some(Self::ShaderResource),
+            2 => Some(Self::UnorderedAccess),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexBufferView {
+    pub resource: ObjectId,
+    pub offset: u64,
+    pub size: u32,
+    pub stride: u32,
+}
+
+impl VertexBufferView {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.resource.raw());
+        writer.u64(self.offset);
+        writer.u32(self.size);
+        writer.u32(self.stride);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            size: reader.u32()?,
+            stride: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexBufferView {
+    pub resource: ObjectId,
+    pub offset: u64,
+    pub size: u32,
+    pub format: u32,
+}
+
+impl IndexBufferView {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.resource.raw());
+        writer.u64(self.offset);
+        writer.u32(self.size);
+        writer.u32(self.format);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            size: reader.u32()?,
+            format: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub top_left_x: f32,
+    pub top_left_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+impl Viewport {
+    fn encode(self, writer: &mut Writer) {
+        writer.f32(self.top_left_x);
+        writer.f32(self.top_left_y);
+        writer.f32(self.width);
+        writer.f32(self.height);
+        writer.f32(self.min_depth);
+        writer.f32(self.max_depth);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            top_left_x: reader.f32()?,
+            top_left_y: reader.f32()?,
+            width: reader.f32()?,
+            height: reader.f32()?,
+            min_depth: reader.f32()?,
+            max_depth: reader.f32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    fn encode(self, writer: &mut Writer) {
+        writer.i32(self.left);
+        writer.i32(self.top);
+        writer.i32(self.right);
+        writer.i32(self.bottom);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            left: reader.i32()?,
+            top: reader.i32()?,
+            right: reader.i32()?,
+            bottom: reader.i32()?,
+        })
+    }
+}
+
+fn put_rects(writer: &mut Writer, rects: &[Rect]) -> Result<()> {
+    writer.count(rects.len())?;
+    for rect in rects {
+        rect.encode(writer);
+    }
+    Ok(())
+}
+
+fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
+    let count = reader.count()?;
+    let mut rects = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        rects.push(Rect::decode(reader)?);
+    }
+    Ok(rects)
+}
+
+fn put_descriptor_ref(writer: &mut Writer, value: DescriptorRef) {
+    value.encode_ref(writer);
+}
+
+fn get_descriptor_ref(reader: &mut Reader<'_>) -> Result<DescriptorRef> {
+    DescriptorRef::decode_ref(reader)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    CopyBufferRegion {
+        destination: ObjectId,
+        destination_offset: u64,
+        source: ObjectId,
+        source_offset: u64,
+        size: u64,
+    },
+    Barrier(ResourceBarrier),
+    CopyTextureRegion {
+        destination: TextureCopyLocation,
+        destination_x: u32,
+        destination_y: u32,
+        destination_z: u32,
+        source: TextureCopyLocation,
+        source_box: Option<Box3D>,
+    },
+    CopyResource {
+        destination: ObjectId,
+        source: ObjectId,
+    },
+    SetPipelineState {
+        pipeline: Option<ObjectId>,
+    },
+    SetDescriptorHeaps {
+        heaps: Vec<ObjectId>,
+    },
+    SetGraphicsRootSignature {
+        root_signature: Option<ObjectId>,
+    },
+    SetComputeRootSignature {
+        root_signature: Option<ObjectId>,
+    },
+    SetGraphicsRootDescriptorTable {
+        root_parameter: u32,
+        base: DescriptorRef,
+    },
+    SetComputeRootDescriptorTable {
+        root_parameter: u32,
+        base: DescriptorRef,
+    },
+    SetGraphicsRoot32BitConstant {
+        root_parameter: u32,
+        value: u32,
+        offset: u32,
+    },
+    SetComputeRoot32BitConstant {
+        root_parameter: u32,
+        value: u32,
+        offset: u32,
+    },
+    SetGraphicsRoot32BitConstants {
+        root_parameter: u32,
+        values: Vec<u32>,
+        offset: u32,
+    },
+    SetComputeRoot32BitConstants {
+        root_parameter: u32,
+        values: Vec<u32>,
+        offset: u32,
+    },
+    SetGraphicsRootBufferView {
+        root_parameter: u32,
+        kind: RootBufferViewKind,
+        resource: ObjectId,
+        offset: u64,
+    },
+    SetComputeRootBufferView {
+        root_parameter: u32,
+        kind: RootBufferViewKind,
+        resource: ObjectId,
+        offset: u64,
+    },
+    IASetPrimitiveTopology {
+        topology: u32,
+    },
+    IASetVertexBuffers {
+        start_slot: u32,
+        views: Vec<VertexBufferView>,
+    },
+    IASetIndexBuffer {
+        view: IndexBufferView,
+    },
+    RSSetViewports {
+        viewports: Vec<Viewport>,
+    },
+    RSSetScissorRects {
+        rects: Vec<Rect>,
+    },
+    OMSetBlendFactor {
+        factor: [f32; 4],
+    },
+    OMSetStencilRef {
+        value: u32,
+    },
+    OMSetRenderTargets {
+        render_targets: Vec<DescriptorRef>,
+        depth_stencil: Option<DescriptorRef>,
+    },
+    ClearDepthStencilView {
+        view: DescriptorRef,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: Vec<Rect>,
+    },
+    ClearRenderTargetView {
+        view: DescriptorRef,
+        color: [f32; 4],
+        rects: Vec<Rect>,
+    },
+    ClearUnorderedAccessViewUint {
+        gpu_view: DescriptorRef,
+        cpu_view: DescriptorRef,
+        resource: ObjectId,
+        values: [u32; 4],
+        rects: Vec<Rect>,
+    },
+    ClearUnorderedAccessViewFloat {
+        gpu_view: DescriptorRef,
+        cpu_view: DescriptorRef,
+        resource: ObjectId,
+        values: [f32; 4],
+        rects: Vec<Rect>,
+    },
+    DrawInstanced {
+        vertex_count_per_instance: u32,
+        instance_count: u32,
+        start_vertex_location: u32,
+        start_instance_location: u32,
+    },
+    DrawIndexedInstanced {
+        index_count_per_instance: u32,
+        instance_count: u32,
+        start_index_location: u32,
+        base_vertex_location: i32,
+        start_instance_location: u32,
+    },
+    Dispatch {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+}
+
+impl Command {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::CopyBufferRegion {
+                destination,
+                destination_offset,
+                source,
+                source_offset,
+                size,
+            } => {
+                writer.u8(0);
+                writer.u32(destination.raw());
+                writer.u64(*destination_offset);
+                writer.u32(source.raw());
+                writer.u64(*source_offset);
+                writer.u64(*size);
+            }
+            Self::Barrier(barrier) => {
+                writer.u8(1);
+                barrier.encode(writer);
+            }
+            Self::CopyTextureRegion {
+                destination,
+                destination_x,
+                destination_y,
+                destination_z,
+                source,
+                source_box,
+            } => {
+                writer.u8(2);
+                destination.encode(writer);
+                writer.u32(*destination_x);
+                writer.u32(*destination_y);
+                writer.u32(*destination_z);
+                source.encode(writer);
+                match source_box {
+                    Some(source_box) => {
+                        writer.bool(true);
+                        source_box.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::CopyResource {
+                destination,
+                source,
+            } => {
+                writer.u8(3);
+                writer.u32(destination.raw());
+                writer.u32(source.raw());
+            }
+            Self::SetPipelineState { pipeline } => {
+                writer.u8(4);
+                put_option_object(writer, *pipeline);
+            }
+            Self::SetDescriptorHeaps { heaps } => {
+                writer.u8(5);
+                writer.count(heaps.len())?;
+                for heap in heaps {
+                    writer.u32(heap.raw());
+                }
+            }
+            Self::SetGraphicsRootSignature { root_signature } => {
+                writer.u8(6);
+                put_option_object(writer, *root_signature);
+            }
+            Self::SetComputeRootSignature { root_signature } => {
+                writer.u8(7);
+                put_option_object(writer, *root_signature);
+            }
+            Self::SetGraphicsRootDescriptorTable {
+                root_parameter,
+                base,
+            } => {
+                writer.u8(8);
+                writer.u32(*root_parameter);
+                put_descriptor_ref(writer, *base);
+            }
+            Self::SetComputeRootDescriptorTable {
+                root_parameter,
+                base,
+            } => {
+                writer.u8(9);
+                writer.u32(*root_parameter);
+                put_descriptor_ref(writer, *base);
+            }
+            Self::SetGraphicsRoot32BitConstant {
+                root_parameter,
+                value,
+                offset,
+            } => {
+                writer.u8(10);
+                writer.u32(*root_parameter);
+                writer.u32(*value);
+                writer.u32(*offset);
+            }
+            Self::SetComputeRoot32BitConstant {
+                root_parameter,
+                value,
+                offset,
+            } => {
+                writer.u8(11);
+                writer.u32(*root_parameter);
+                writer.u32(*value);
+                writer.u32(*offset);
+            }
+            Self::SetGraphicsRoot32BitConstants {
+                root_parameter,
+                values,
+                offset,
+            } => {
+                writer.u8(12);
+                writer.u32(*root_parameter);
+                put_u32_slice(writer, values)?;
+                writer.u32(*offset);
+            }
+            Self::SetComputeRoot32BitConstants {
+                root_parameter,
+                values,
+                offset,
+            } => {
+                writer.u8(13);
+                writer.u32(*root_parameter);
+                put_u32_slice(writer, values)?;
+                writer.u32(*offset);
+            }
+            Self::SetGraphicsRootBufferView {
+                root_parameter,
+                kind,
+                resource,
+                offset,
+            } => {
+                writer.u8(14);
+                writer.u32(*root_parameter);
+                writer.u8(kind.code());
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+            }
+            Self::SetComputeRootBufferView {
+                root_parameter,
+                kind,
+                resource,
+                offset,
+            } => {
+                writer.u8(15);
+                writer.u32(*root_parameter);
+                writer.u8(kind.code());
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+            }
+            Self::IASetPrimitiveTopology { topology } => {
+                writer.u8(16);
+                writer.u32(*topology);
+            }
+            Self::IASetVertexBuffers { start_slot, views } => {
+                writer.u8(17);
+                writer.u32(*start_slot);
+                writer.count(views.len())?;
+                for view in views {
+                    view.encode(writer);
+                }
+            }
+            Self::IASetIndexBuffer { view } => {
+                writer.u8(18);
+                view.encode(writer);
+            }
+            Self::RSSetViewports { viewports } => {
+                writer.u8(19);
+                writer.count(viewports.len())?;
+                for viewport in viewports {
+                    viewport.encode(writer);
+                }
+            }
+            Self::RSSetScissorRects { rects } => {
+                writer.u8(20);
+                put_rects(writer, rects)?;
+            }
+            Self::OMSetBlendFactor { factor } => {
+                writer.u8(21);
+                put_f32x4(writer, *factor);
+            }
+            Self::OMSetStencilRef { value } => {
+                writer.u8(22);
+                writer.u32(*value);
+            }
+            Self::OMSetRenderTargets {
+                render_targets,
+                depth_stencil,
+            } => {
+                writer.u8(23);
+                writer.count(render_targets.len())?;
+                for target in render_targets {
+                    put_descriptor_ref(writer, *target);
+                }
+                match depth_stencil {
+                    Some(target) => {
+                        writer.bool(true);
+                        put_descriptor_ref(writer, *target);
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::ClearDepthStencilView {
+                view,
+                flags,
+                depth,
+                stencil,
+                rects,
+            } => {
+                writer.u8(24);
+                put_descriptor_ref(writer, *view);
+                writer.u32(*flags);
+                writer.f32(*depth);
+                writer.u8(*stencil);
+                put_rects(writer, rects)?;
+            }
+            Self::ClearRenderTargetView { view, color, rects } => {
+                writer.u8(25);
+                put_descriptor_ref(writer, *view);
+                put_f32x4(writer, *color);
+                put_rects(writer, rects)?;
+            }
+            Self::ClearUnorderedAccessViewUint {
+                gpu_view,
+                cpu_view,
+                resource,
+                values,
+                rects,
+            } => {
+                writer.u8(29);
+                put_descriptor_ref(writer, *gpu_view);
+                put_descriptor_ref(writer, *cpu_view);
+                writer.u32(resource.raw());
+                for value in values {
+                    writer.u32(*value);
+                }
+                put_rects(writer, rects)?;
+            }
+            Self::ClearUnorderedAccessViewFloat {
+                gpu_view,
+                cpu_view,
+                resource,
+                values,
+                rects,
+            } => {
+                writer.u8(30);
+                put_descriptor_ref(writer, *gpu_view);
+                put_descriptor_ref(writer, *cpu_view);
+                writer.u32(resource.raw());
+                put_f32x4(writer, *values);
+                put_rects(writer, rects)?;
+            }
+            Self::DrawInstanced {
+                vertex_count_per_instance,
+                instance_count,
+                start_vertex_location,
+                start_instance_location,
+            } => {
+                writer.u8(26);
+                writer.u32(*vertex_count_per_instance);
+                writer.u32(*instance_count);
+                writer.u32(*start_vertex_location);
+                writer.u32(*start_instance_location);
+            }
+            Self::DrawIndexedInstanced {
+                index_count_per_instance,
+                instance_count,
+                start_index_location,
+                base_vertex_location,
+                start_instance_location,
+            } => {
+                writer.u8(27);
+                writer.u32(*index_count_per_instance);
+                writer.u32(*instance_count);
+                writer.u32(*start_index_location);
+                writer.i32(*base_vertex_location);
+                writer.u32(*start_instance_location);
+            }
+            Self::Dispatch { x, y, z } => {
+                writer.u8(28);
+                writer.u32(*x);
+                writer.u32(*y);
+                writer.u32(*z);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let tag = reader.u8()?;
+        match tag {
+            0 => Ok(Self::CopyBufferRegion {
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_offset: reader.u64()?,
+                source: ObjectId::from_raw(reader.u32()?),
+                source_offset: reader.u64()?,
+                size: reader.u64()?,
+            }),
+            1 => Ok(Self::Barrier(ResourceBarrier::decode(reader)?)),
+            2 => {
+                let destination = TextureCopyLocation::decode(reader)?;
+                let destination_x = reader.u32()?;
+                let destination_y = reader.u32()?;
+                let destination_z = reader.u32()?;
+                let source = TextureCopyLocation::decode(reader)?;
+                let source_box = if reader.bool()? {
+                    Some(Box3D::decode(reader)?)
+                } else {
+                    None
+                };
+                Ok(Self::CopyTextureRegion {
+                    destination,
+                    destination_x,
+                    destination_y,
+                    destination_z,
+                    source,
+                    source_box,
+                })
+            }
+            3 => Ok(Self::CopyResource {
+                destination: ObjectId::from_raw(reader.u32()?),
+                source: ObjectId::from_raw(reader.u32()?),
+            }),
+            4 => Ok(Self::SetPipelineState {
+                pipeline: get_option_object(reader)?,
+            }),
+            5 => {
+                let count = reader.count()?;
+                let mut heaps = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    heaps.push(ObjectId::from_raw(reader.u32()?));
+                }
+                Ok(Self::SetDescriptorHeaps { heaps })
+            }
+            6 => Ok(Self::SetGraphicsRootSignature {
+                root_signature: get_option_object(reader)?,
+            }),
+            7 => Ok(Self::SetComputeRootSignature {
+                root_signature: get_option_object(reader)?,
+            }),
+            8 => Ok(Self::SetGraphicsRootDescriptorTable {
+                root_parameter: reader.u32()?,
+                base: get_descriptor_ref(reader)?,
+            }),
+            9 => Ok(Self::SetComputeRootDescriptorTable {
+                root_parameter: reader.u32()?,
+                base: get_descriptor_ref(reader)?,
+            }),
+            10 => Ok(Self::SetGraphicsRoot32BitConstant {
+                root_parameter: reader.u32()?,
+                value: reader.u32()?,
+                offset: reader.u32()?,
+            }),
+            11 => Ok(Self::SetComputeRoot32BitConstant {
+                root_parameter: reader.u32()?,
+                value: reader.u32()?,
+                offset: reader.u32()?,
+            }),
+            12 => Ok(Self::SetGraphicsRoot32BitConstants {
+                root_parameter: reader.u32()?,
+                values: get_u32_slice(reader)?,
+                offset: reader.u32()?,
+            }),
+            13 => Ok(Self::SetComputeRoot32BitConstants {
+                root_parameter: reader.u32()?,
+                values: get_u32_slice(reader)?,
+                offset: reader.u32()?,
+            }),
+            14 | 15 => {
+                let root_parameter = reader.u32()?;
+                let code = reader.u8()?;
+                let kind = RootBufferViewKind::from_code(code).ok_or(Error::UnknownTag {
+                    kind: "direct3d root buffer view kind",
+                    value: u32::from(code),
+                })?;
+                let resource = ObjectId::from_raw(reader.u32()?);
+                let offset = reader.u64()?;
+                if tag == 14 {
+                    Ok(Self::SetGraphicsRootBufferView {
+                        root_parameter,
+                        kind,
+                        resource,
+                        offset,
+                    })
+                } else {
+                    Ok(Self::SetComputeRootBufferView {
+                        root_parameter,
+                        kind,
+                        resource,
+                        offset,
+                    })
+                }
+            }
+            16 => Ok(Self::IASetPrimitiveTopology {
+                topology: reader.u32()?,
+            }),
+            17 => {
+                let start_slot = reader.u32()?;
+                let count = reader.count()?;
+                let mut views = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    views.push(VertexBufferView::decode(reader)?);
+                }
+                Ok(Self::IASetVertexBuffers { start_slot, views })
+            }
+            18 => Ok(Self::IASetIndexBuffer {
+                view: IndexBufferView::decode(reader)?,
+            }),
+            19 => {
+                let count = reader.count()?;
+                let mut viewports = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    viewports.push(Viewport::decode(reader)?);
+                }
+                Ok(Self::RSSetViewports { viewports })
+            }
+            20 => Ok(Self::RSSetScissorRects {
+                rects: get_rects(reader)?,
+            }),
+            21 => Ok(Self::OMSetBlendFactor {
+                factor: get_f32x4(reader)?,
+            }),
+            22 => Ok(Self::OMSetStencilRef {
+                value: reader.u32()?,
+            }),
+            23 => {
+                let count = reader.count()?;
+                let mut render_targets = Vec::with_capacity(count.min(16));
+                for _ in 0..count {
+                    render_targets.push(get_descriptor_ref(reader)?);
+                }
+                let depth_stencil = if reader.bool()? {
+                    Some(get_descriptor_ref(reader)?)
+                } else {
+                    None
+                };
+                Ok(Self::OMSetRenderTargets {
+                    render_targets,
+                    depth_stencil,
+                })
+            }
+            24 => Ok(Self::ClearDepthStencilView {
+                view: get_descriptor_ref(reader)?,
+                flags: reader.u32()?,
+                depth: reader.f32()?,
+                stencil: reader.u8()?,
+                rects: get_rects(reader)?,
+            }),
+            25 => Ok(Self::ClearRenderTargetView {
+                view: get_descriptor_ref(reader)?,
+                color: get_f32x4(reader)?,
+                rects: get_rects(reader)?,
+            }),
+            26 => Ok(Self::DrawInstanced {
+                vertex_count_per_instance: reader.u32()?,
+                instance_count: reader.u32()?,
+                start_vertex_location: reader.u32()?,
+                start_instance_location: reader.u32()?,
+            }),
+            27 => Ok(Self::DrawIndexedInstanced {
+                index_count_per_instance: reader.u32()?,
+                instance_count: reader.u32()?,
+                start_index_location: reader.u32()?,
+                base_vertex_location: reader.i32()?,
+                start_instance_location: reader.u32()?,
+            }),
+            28 => Ok(Self::Dispatch {
+                x: reader.u32()?,
+                y: reader.u32()?,
+                z: reader.u32()?,
+            }),
+            29 => Ok(Self::ClearUnorderedAccessViewUint {
+                gpu_view: get_descriptor_ref(reader)?,
+                cpu_view: get_descriptor_ref(reader)?,
+                resource: ObjectId::from_raw(reader.u32()?),
+                values: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+                rects: get_rects(reader)?,
+            }),
+            30 => Ok(Self::ClearUnorderedAccessViewFloat {
+                gpu_view: get_descriptor_ref(reader)?,
+                cpu_view: get_descriptor_ref(reader)?,
+                resource: ObjectId::from_raw(reader.u32()?),
+                values: get_f32x4(reader)?,
+                rects: get_rects(reader)?,
+            }),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d command",
+                value: u32::from(value),
+            }),
+        }
+    }
+}

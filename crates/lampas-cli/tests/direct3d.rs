@@ -6,9 +6,7 @@ use lampas_cli::session::{END_SENTINEL, run_session};
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_direct3d::file as direct3d_file;
 use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
-use lampas_model::direct3d::{
-    BufferHeap, BufferResource, CaptureInfo, Command, DeviceInfo, Record, Submission,
-};
+use lampas_model::direct3d as md;
 use lampas_model::{ContentStage, Record as VulkanRecord};
 
 struct TempDir(PathBuf);
@@ -96,47 +94,57 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
     let upload = ObjectId::from_raw(1);
     let output = ObjectId::from_raw(2);
     let mut records = vec![
-        Record::CaptureInfo(CaptureInfo {
+        md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
             executable: "probe.exe".to_owned(),
             started_unix_seconds: 1,
             process_id: 2,
         }),
-        Record::Device(DeviceInfo {
+        md::Record::Device(md::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 3,
         }),
-        Record::Resource {
+        md::Record::Resource {
             id: upload,
-            name: "upload".to_owned(),
-            buffer: BufferResource {
-                size: 64,
-                heap: BufferHeap::Upload,
+            resource: md::ResourceDesc {
+                name: "upload".to_owned(),
+                heap: md::HeapType::Upload,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
                 initial_state: 0,
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 64 },
             },
         },
-        Record::Resource {
+        md::Record::Resource {
             id: output,
-            name: "output".to_owned(),
-            buffer: BufferResource {
-                size: 64,
-                heap: BufferHeap::Default,
+            resource: md::ResourceDesc {
+                name: "output".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
                 initial_state: 0,
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 64 },
             },
         },
-        Record::FrameBegin(1),
-        Record::Submission {
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
             frame: 1,
-            submission: Submission {
+            submission: md::Submission {
                 queue: 0,
                 commands: vec![
-                    Command::BufferBarrier {
-                        buffer: output,
+                    md::Command::Barrier(md::ResourceBarrier::Transition {
+                        resource: output,
+                        subresource: 0,
                         before: 0,
                         after: 8,
-                    },
-                    Command::CopyBufferRegion {
+                        flags: 0,
+                    }),
+                    md::Command::CopyBufferRegion {
                         destination: output,
                         destination_offset: 0,
                         source: upload,
@@ -146,23 +154,23 @@ fn write_direct3d_capture(path: &Path, blocker: Option<&str>) {
                 ],
             },
         },
-        Record::FrameEnd(1),
-        Record::Content {
+        md::Record::FrameEnd(1),
+        md::Record::Content {
             frame: 1,
             stage: ContentStage::Start,
             resource: upload,
             data: vec![7; 64],
         },
-        Record::Content {
+        md::Record::Content {
             frame: 1,
             stage: ContentStage::End,
             resource: output,
             data: vec![7; 64],
         },
-        Record::Warning("note".to_owned()),
+        md::Record::Warning("note".to_owned()),
     ];
     if let Some(reason) = blocker {
-        records.push(Record::Blocker(reason.to_owned()));
+        records.push(md::Record::Blocker(reason.to_owned()));
     }
     direct3d_file::write(path, &records).unwrap();
 }
@@ -369,7 +377,7 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
         let reply = run_command(line);
         assert_failure(
             &reply,
-            "Direct3D 12 captures only hold whole buffer contents",
+            "Direct3D 12 captures only hold whole resource contents",
         );
     }
     let reply = run_command(format!(
@@ -482,4 +490,154 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     ));
     assert_failure(&reply, "has no resource 1");
     assert!(!reply.text.contains("Direct3D"), "{}", reply.text);
+}
+
+#[test]
+fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
+    let dir = TempDir::new("pipeline");
+    let capture = dir.path().join("pipeline.lcap");
+    let texture = ObjectId::from_raw(3);
+    let root = ObjectId::from_raw(20);
+    let pipeline = ObjectId::from_raw(10);
+    let heap = ObjectId::from_raw(30);
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Resource {
+            id: texture,
+            resource: md::ResourceDesc {
+                name: "target".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 1,
+                initial_state: 4,
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                }),
+            },
+        },
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: vec![1, 2, 3],
+            },
+        },
+        md::Record::Pipeline {
+            id: pipeline,
+            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                root_signature: Some(root),
+                cs: vec![9, 8, 7],
+                node_mask: 0,
+                cached_pso: vec![],
+                flags: 0,
+            })),
+        },
+        md::Record::DescriptorHeap {
+            id: heap,
+            heap: md::DescriptorHeapDesc {
+                heap_type: 2,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+            },
+        },
+        md::Record::Descriptor {
+            frame: 1,
+            heap,
+            index: 0,
+            descriptor: md::Descriptor::RenderTargetView {
+                resource: Some(texture),
+                desc: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission {
+                queue: 0,
+                commands: vec![
+                    md::Command::SetDescriptorHeaps { heaps: vec![heap] },
+                    md::Command::SetGraphicsRootSignature {
+                        root_signature: Some(root),
+                    },
+                    md::Command::SetPipelineState {
+                        pipeline: Some(pipeline),
+                    },
+                    md::Command::SetGraphicsRootDescriptorTable {
+                        root_parameter: 0,
+                        base: md::DescriptorRef { heap, index: 0 },
+                    },
+                    md::Command::OMSetRenderTargets {
+                        render_targets: vec![md::DescriptorRef { heap, index: 0 }],
+                        depth_stencil: None,
+                    },
+                    md::Command::ClearRenderTargetView {
+                        view: md::DescriptorRef { heap, index: 0 },
+                        color: [0.0, 0.0, 0.0, 1.0],
+                        rects: vec![],
+                    },
+                    md::Command::DrawInstanced {
+                        vertex_count_per_instance: 3,
+                        instance_count: 1,
+                        start_vertex_location: 0,
+                        start_instance_location: 0,
+                    },
+                    md::Command::Dispatch { x: 1, y: 1, z: 1 },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: texture,
+            data: vec![1; 16],
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("resources {quoted_capture} --kind image"));
+    assert_success(
+        &reply,
+        "resource 3 kind texture2d extent 2x2x1 mips 1 format 0x1c",
+    );
+    assert_success(&reply, "resources 1");
+    let reply = run_command(format!("resources {quoted_capture} --kind buffer"));
+    assert_success(&reply, "resources 0");
+    let reply = run_command(format!("events {quoted_capture} --draws"));
+    assert_success(&reply, "event 7 draw vertices 3");
+    assert_success(&reply, "event 8 dispatch 1 1 1");
+    assert_success(&reply, "events 2");
+    let reply = run_command(format!("events {quoted_capture}"));
+    assert_success(&reply, "event 1 heaps 30");
+    assert_success(&reply, "event 5 render-targets 30:0 depth none");
+    assert_success(&reply, "event 6 clear-render-target 30:0");
+    let reply = run_command(format!("validate {quoted_capture}"));
+    assert_success(&reply, "rootSignatures 1");
+    assert_success(&reply, "pipelines 1");
+    assert_success(&reply, "descriptorHeaps 1");
+    assert_success(&reply, "descriptors 1");
+    let out = dir.path().join("texture.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 3 --stage end --out {}",
+        quoted(&out)
+    ));
+    assert_success(&reply, "16B texture2d");
+    assert_eq!(std::fs::read(&out).unwrap(), vec![1; 16]);
 }
