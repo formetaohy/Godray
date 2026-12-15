@@ -683,6 +683,61 @@ fn metal_capture_validates_indirect_command_buffers() {
 }
 
 #[test]
+fn metal_capture_overrides_validate_shaders_and_event_content() {
+    let dir = TempDir::new("overrides");
+    let path = dir.path().join("metal.lcap");
+    file::write(&path, &records()).unwrap();
+    let mut capture = Capture::load(&path, Verification::Complete).unwrap();
+    let error = capture
+        .override_shader_library(id(3), vec![0xff, 0xfe])
+        .unwrap_err();
+    assert!(error.to_string().contains("UTF-8"), "{error}");
+    let source = b"vertex float4 v(uint id [[vertex_id]]) { return float4(0); }".to_vec();
+    capture
+        .override_shader_library(id(3), source.clone())
+        .unwrap();
+    assert_eq!(capture.libraries[&id(3)].data, source);
+    let error = capture
+        .override_shader_library(id(3), b"vertex float4 v() { return float4(1); }".to_vec())
+        .unwrap_err();
+    assert!(error.to_string().contains("more than once"), "{error}");
+    let error = capture
+        .override_shader_library(id(99), b"source".to_vec())
+        .unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+
+    capture
+        .override_event_content(1, 5, id(1), vec![5; 8])
+        .unwrap();
+    assert_eq!(capture.event_edits[&(1, 5, id(1))], vec![5; 8]);
+    let error = capture
+        .override_event_content(1, 5, id(1), vec![5; 8])
+        .unwrap_err();
+    assert!(error.to_string().contains("more than once"), "{error}");
+    let error = capture
+        .override_event_content(1, 5, id(1), vec![5; 7])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 8"), "{error}");
+    let error = capture
+        .override_event_content(1, 9, id(1), vec![5; 8])
+        .unwrap_err();
+    assert!(error.to_string().contains("does not exist"), "{error}");
+    let texture_size = layout::content_size(&capture.resources[&id(2)].resource).unwrap() as usize;
+    capture
+        .override_event_content(1, 5, id(2), vec![4; texture_size])
+        .unwrap();
+    let error = capture
+        .override_event_content(1, 5, id(2), vec![4; texture_size - 1])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("expected {texture_size}")),
+        "{error}"
+    );
+}
+
+#[test]
 fn metal_capture_rejects_corrupt_records() {
     let dir = TempDir::new("corrupt");
     let path = dir.path().join("bad-content.lcap");

@@ -751,18 +751,71 @@ fn direct3d11_replay_validates_content_override_shape() {
     ));
     assert_eq!(reply.code, 1, "{}", reply.text);
     assert!(reply.text.contains("expected 16"), "{}", reply.text);
-    let shader = dir.path().join("shader.dxil");
-    std::fs::write(&shader, vec![0u8; 4]).unwrap();
+    let shader = dir.path().join("shader.dxbc");
+    std::fs::write(&shader, vec![0u8; 32]).unwrap();
     let reply = run_command(format!(
         "replay {quoted_capture} --shader 1={}",
         quoted(&shader)
     ));
     assert_eq!(reply.code, 1, "{}", reply.text);
     assert!(
-        reply
-            .text
-            .contains("does not support --shader overrides yet"),
+        reply.text.contains("Direct3D 11 shader 1 is missing"),
         "{}",
         reply.text
+    );
+    let edit = dir.path().join("edit.raw");
+    std::fs::write(&edit, vec![4u8; 15]).unwrap();
+    let reply = run_command(format!(
+        "replay {quoted_capture} --edit 2:4={}",
+        quoted(&edit)
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(
+        reply.text.contains("event 2 does not exist") || reply.text.contains("expected"),
+        "{}",
+        reply.text
+    );
+}
+
+#[test]
+fn direct3d11_lists_and_dumps_shaders() {
+    let dir = TempDir::new("shaders");
+    let capture = dir.path().join("capture.lcap");
+    let mut shader = vec![0u8; 32];
+    shader[..4].copy_from_slice(b"DXBC");
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xb000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Shader {
+            id: id(7),
+            shader: md::Shader {
+                stage: md::ShaderStage::Vertex,
+                bytecode: shader.clone(),
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let shaders = run_command(format!("shaders {quoted_capture}"));
+    assert_eq!(shaders.code, 0, "{}", shaders.text);
+    assert!(
+        shaders.text.contains("shader:7 vs 32 -"),
+        "{}",
+        shaders.text
+    );
+    assert!(shaders.text.contains("shaders 1"), "{}", shaders.text);
+    let dump = dir.path().join("dump");
+    let dumped = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
+    assert_eq!(dumped.code, 0, "{}", dumped.text);
+    assert_eq!(
+        std::fs::read(dump.join("shader-7-vs.dxbc")).unwrap(),
+        shader
     );
 }

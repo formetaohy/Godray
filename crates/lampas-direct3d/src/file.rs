@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{
@@ -100,8 +101,222 @@ pub enum Error {
     IncompleteFrame { frame: u32, part: &'static str },
     #[error("direct3d capture carries blocker: {0}")]
     Blocker(String),
+    #[error("invalid direct3d override: {0}")]
+    InvalidOverride(String),
     #[error("direct3d windows: {0}")]
     Windows(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShaderStage {
+    Vertex,
+    Pixel,
+    Domain,
+    Hull,
+    Geometry,
+    Compute,
+    Amplification,
+    Mesh,
+}
+
+impl ShaderStage {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "vs" => Self::Vertex,
+            "ps" => Self::Pixel,
+            "ds" => Self::Domain,
+            "hs" => Self::Hull,
+            "gs" => Self::Geometry,
+            "cs" => Self::Compute,
+            "as" => Self::Amplification,
+            "ms" => Self::Mesh,
+            _ => return None,
+        })
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Vertex => "vs",
+            Self::Pixel => "ps",
+            Self::Domain => "ds",
+            Self::Hull => "hs",
+            Self::Geometry => "gs",
+            Self::Compute => "cs",
+            Self::Amplification => "as",
+            Self::Mesh => "ms",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShaderTarget {
+    Pipeline {
+        pipeline: ObjectId,
+        stage: ShaderStage,
+    },
+    StateLibrary {
+        state_object: ObjectId,
+        library: u32,
+    },
+}
+
+impl std::fmt::Display for ShaderTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pipeline { pipeline, stage } => {
+                write!(f, "pipeline:{}:{}", pipeline.raw(), stage.name())
+            }
+            Self::StateLibrary {
+                state_object,
+                library,
+            } => write!(f, "state:{}:library:{library}", state_object.raw()),
+        }
+    }
+}
+
+impl FromStr for ShaderTarget {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = text.split(':').collect();
+        match parts.as_slice() {
+            ["pipeline", pipeline, stage] => {
+                let pipeline = pipeline.parse::<u32>().map_err(|_| {
+                    format!("shader target pipeline id {pipeline:?} is not a number")
+                })?;
+                let stage = ShaderStage::parse(stage).ok_or_else(|| {
+                    format!("shader stage {stage:?} is not one of vs ps ds hs gs cs as ms")
+                })?;
+                Ok(Self::Pipeline {
+                    pipeline: ObjectId::from_raw(pipeline),
+                    stage,
+                })
+            }
+            ["state", state_object, "library", library] => {
+                let state_object = state_object.parse::<u32>().map_err(|_| {
+                    format!("shader target state object id {state_object:?} is not a number")
+                })?;
+                let library = library.parse::<u32>().map_err(|_| {
+                    format!("shader target library index {library:?} is not a number")
+                })?;
+                Ok(Self::StateLibrary {
+                    state_object: ObjectId::from_raw(state_object),
+                    library,
+                })
+            }
+            _ => Err(format!(
+                "shader target {text:?} must be pipeline:ID:STAGE or state:ID:library:INDEX"
+            )),
+        }
+    }
+}
+
+fn validate_shader_bytecode(bytecode: &[u8]) -> Result<(), String> {
+    if bytecode.len() < 32 {
+        return Err(format!(
+            "carries {} bytes, expected at least a 32 byte DXBC container",
+            bytecode.len()
+        ));
+    }
+    if &bytecode[..4] != b"DXBC" {
+        return Err("is not a DXBC container".to_owned());
+    }
+    Ok(())
+}
+
+fn replace_shader_slot(
+    stage: ShaderStage,
+    slot: &mut Vec<u8>,
+    bytecode: Vec<u8>,
+) -> Result<(), String> {
+    if slot.is_empty() {
+        return Err(format!("pipeline has no {} shader", stage.name()));
+    }
+    *slot = bytecode;
+    Ok(())
+}
+
+fn replace_pipeline_shader(
+    desc: &mut md::PipelineDesc,
+    stage: ShaderStage,
+    bytecode: Vec<u8>,
+) -> Result<(), String> {
+    match desc {
+        md::PipelineDesc::Graphics(graphics) => match stage {
+            ShaderStage::Vertex => replace_shader_slot(stage, &mut graphics.vs, bytecode),
+            ShaderStage::Pixel => replace_shader_slot(stage, &mut graphics.ps, bytecode),
+            ShaderStage::Domain => replace_shader_slot(stage, &mut graphics.ds, bytecode),
+            ShaderStage::Hull => replace_shader_slot(stage, &mut graphics.hs, bytecode),
+            ShaderStage::Geometry => replace_shader_slot(stage, &mut graphics.gs, bytecode),
+            _ => Err(format!("graphics pipeline has no {} shader", stage.name())),
+        },
+        md::PipelineDesc::Compute(compute) => {
+            if stage == ShaderStage::Compute {
+                replace_shader_slot(stage, &mut compute.cs, bytecode)
+            } else {
+                Err(format!("compute pipeline has no {} shader", stage.name()))
+            }
+        }
+        md::PipelineDesc::Stream(stream) => {
+            let matches = |subobject: &md::PipelineSubobject| {
+                matches!(
+                    (stage, subobject),
+                    (ShaderStage::Vertex, md::PipelineSubobject::VertexShader(_))
+                        | (ShaderStage::Pixel, md::PipelineSubobject::PixelShader(_))
+                        | (ShaderStage::Domain, md::PipelineSubobject::DomainShader(_))
+                        | (ShaderStage::Hull, md::PipelineSubobject::HullShader(_))
+                        | (
+                            ShaderStage::Geometry,
+                            md::PipelineSubobject::GeometryShader(_)
+                        )
+                        | (
+                            ShaderStage::Compute,
+                            md::PipelineSubobject::ComputeShader(_)
+                        )
+                        | (
+                            ShaderStage::Amplification,
+                            md::PipelineSubobject::AmplificationShader(_)
+                        )
+                        | (ShaderStage::Mesh, md::PipelineSubobject::MeshShader(_))
+                )
+            };
+            let indices: Vec<usize> = stream
+                .subobjects
+                .iter()
+                .enumerate()
+                .filter(|(_, subobject)| matches(subobject))
+                .map(|(index, _)| index)
+                .collect();
+            if indices.is_empty() {
+                return Err(format!(
+                    "pipeline state stream has no {} shader",
+                    stage.name()
+                ));
+            }
+            if indices.len() > 1 {
+                return Err(format!(
+                    "pipeline state stream carries {} {} shaders",
+                    indices.len(),
+                    stage.name()
+                ));
+            }
+            let subobject = &mut stream.subobjects[indices[0]];
+            match subobject {
+                md::PipelineSubobject::VertexShader(bytes)
+                | md::PipelineSubobject::PixelShader(bytes)
+                | md::PipelineSubobject::DomainShader(bytes)
+                | md::PipelineSubobject::HullShader(bytes)
+                | md::PipelineSubobject::GeometryShader(bytes)
+                | md::PipelineSubobject::ComputeShader(bytes)
+                | md::PipelineSubobject::AmplificationShader(bytes)
+                | md::PipelineSubobject::MeshShader(bytes) => {
+                    *bytes = bytecode;
+                    Ok(())
+                }
+                _ => unreachable!("matched shader subobject"),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +383,8 @@ pub struct Capture {
     pub descriptors: BTreeMap<(u32, md::DescriptorRef), md::Descriptor>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub shader_overrides: BTreeSet<ShaderTarget>,
+    pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -213,6 +430,8 @@ impl Capture {
             descriptors: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
+            shader_overrides: BTreeSet::new(),
+            event_edits: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -1603,6 +1822,136 @@ impl Capture {
         }
         self.contents
             .insert((frame, resource, ContentStage::Start), data);
+        Ok(())
+    }
+
+    pub fn override_shader(
+        &mut self,
+        target: ShaderTarget,
+        bytecode: Vec<u8>,
+    ) -> Result<(), Error> {
+        if self.shader_overrides.contains(&target) {
+            return Err(Error::InvalidOverride(format!(
+                "shader {target} is replaced more than once"
+            )));
+        }
+        validate_shader_bytecode(&bytecode).map_err(|message| {
+            Error::InvalidOverride(format!("shader {target} replacement {message}"))
+        })?;
+        match target {
+            ShaderTarget::Pipeline { pipeline, stage } => {
+                let desc = self.pipelines.get_mut(&pipeline).ok_or_else(|| {
+                    Error::InvalidOverride(format!(
+                        "Direct3D 12 pipeline {} is missing",
+                        pipeline.raw()
+                    ))
+                })?;
+                replace_pipeline_shader(desc, stage, bytecode).map_err(|message| {
+                    Error::InvalidOverride(format!("shader {target}: {message}"))
+                })?;
+            }
+            ShaderTarget::StateLibrary {
+                state_object,
+                library,
+            } => {
+                let object = self.state_objects.get_mut(&state_object).ok_or_else(|| {
+                    Error::InvalidOverride(format!(
+                        "Direct3D 12 state object {} is missing",
+                        state_object.raw()
+                    ))
+                })?;
+                let mut index = 0u32;
+                let mut found = false;
+                for subobject in &mut object.desc.subobjects {
+                    if let md::StateSubobject::DxilLibrary { library: bytes, .. } = subobject {
+                        if index == library {
+                            *bytes = bytecode.clone();
+                            found = true;
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                if !found {
+                    return Err(Error::InvalidOverride(format!(
+                        "shader {target}: state object {} has {index} DXIL libraries",
+                        state_object.raw()
+                    )));
+                }
+            }
+        }
+        self.shader_overrides.insert(target);
+        Ok(())
+    }
+
+    pub fn override_event_content(
+        &mut self,
+        frame: u32,
+        event: u32,
+        resource: ObjectId,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        let frame_entry = self
+            .frames
+            .get(&frame)
+            .ok_or(Error::MissingFrame { frame })?;
+        let count = frame_entry.commands().count() as u32;
+        if event == 0 || event > count {
+            return Err(Error::InvalidOverride(format!(
+                "event {event} does not exist in frame {frame} with {count} event(s)"
+            )));
+        }
+        let entry = self.resource(resource)?;
+        if let md::ResourceKind::Texture(texture) = &entry.resource.kind
+            && texture.sample_count > 1
+        {
+            return Err(Error::InvalidOverride(format!(
+                "event edit for multisampled texture {} is not supported",
+                resource.raw()
+            )));
+        }
+        let expected = if entry.resource.is_buffer() {
+            match entry.resource.heap {
+                md::HeapType::Default => {}
+                heap => {
+                    return Err(Error::InvalidOverride(format!(
+                        "event edit for resource {} requires a default-heap resource, but it uses {heap:?} heap",
+                        resource.raw()
+                    )));
+                }
+            }
+            entry.resource.buffer_size().ok_or_else(|| {
+                Error::InvalidOverride(format!(
+                    "event edit for buffer {} has no size",
+                    resource.raw()
+                ))
+            })? as usize
+        } else {
+            self.contents
+                .iter()
+                .find(|((_, id, _), _)| *id == resource)
+                .map(|(_, data)| data.len())
+                .ok_or_else(|| {
+                    Error::InvalidOverride(format!(
+                        "texture {} has no captured content shape to edit",
+                        resource.raw()
+                    ))
+                })?
+        };
+        if data.len() != expected {
+            return Err(Error::InvalidOverride(format!(
+                "event edit for resource {} has {} bytes, expected {expected}",
+                resource.raw(),
+                data.len()
+            )));
+        }
+        if self.event_edits.contains_key(&(frame, event, resource)) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} content is replaced more than once at event {event}",
+                resource.raw()
+            )));
+        }
+        self.event_edits.insert((frame, event, resource), data);
         Ok(())
     }
 

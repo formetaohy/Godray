@@ -291,6 +291,129 @@ fn direct3d12_capture_overrides_start_content_and_checks_shape() {
 }
 
 #[test]
+fn direct3d12_overrides_validate_and_replace_shaders_and_event_content() {
+    use lampas_direct3d::file::ShaderTarget;
+    let scratch = Scratch::new("shader-override");
+    let mut records = sample_records();
+    let dxbc = |fill: u8| {
+        let mut bytes = vec![fill; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes
+    };
+    records.push(md::Record::Pipeline {
+        id: id(30),
+        pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+            root_signature: None,
+            cs: dxbc(1),
+            node_mask: 0,
+            cached_pso: Vec::new(),
+            flags: 0,
+        })),
+    });
+    records.push(md::Record::StateObject {
+        id: id(31),
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 3,
+                roots: Vec::new(),
+                subobjects: vec![md::StateSubobject::DxilLibrary {
+                    library: dxbc(2),
+                    exports: Vec::new(),
+                }],
+            },
+        },
+    });
+    records.push(md::Record::Content {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: id(3),
+        data: vec![0; 64],
+    });
+    let mut capture = load_records(&scratch.dir, "shader-override", &records).unwrap();
+
+    let pipeline = "pipeline:30:cs".parse::<ShaderTarget>().unwrap();
+    let error = capture.override_shader(pipeline, vec![0; 32]).unwrap_err();
+    assert!(
+        error.to_string().contains("not a DXBC container"),
+        "{error}"
+    );
+    let error = capture.override_shader(pipeline, vec![0; 8]).unwrap_err();
+    assert!(
+        error.to_string().contains("at least a 32 byte DXBC"),
+        "{error}"
+    );
+    let error = capture
+        .override_shader("pipeline:30:vs".parse().unwrap(), dxbc(8))
+        .unwrap_err();
+    assert!(error.to_string().contains("has no vs shader"), "{error}");
+    let error = capture
+        .override_shader("pipeline:99:cs".parse().unwrap(), dxbc(8))
+        .unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    let replacement = dxbc(9);
+    capture
+        .override_shader(pipeline, replacement.clone())
+        .unwrap();
+    let md::PipelineDesc::Compute(compute) = &capture.pipelines[&id(30)] else {
+        panic!("expected compute pipeline");
+    };
+    assert_eq!(compute.cs, replacement);
+    let error = capture.override_shader(pipeline, dxbc(8)).unwrap_err();
+    assert!(error.to_string().contains("more than once"), "{error}");
+    let error = "pipeline:30:grid".parse::<ShaderTarget>().unwrap_err();
+    assert!(error.contains("shader stage"), "{error}");
+
+    let state_library = "state:31:library:0".parse::<ShaderTarget>().unwrap();
+    let error = capture
+        .override_shader("state:31:library:1".parse().unwrap(), dxbc(6))
+        .unwrap_err();
+    assert!(error.to_string().contains("1 DXIL libraries"), "{error}");
+    let library = dxbc(7);
+    capture
+        .override_shader(state_library, library.clone())
+        .unwrap();
+    let md::StateSubobject::DxilLibrary {
+        library: stored, ..
+    } = &capture.state_objects[&id(31)].desc.subobjects[0]
+    else {
+        panic!("expected DXIL library");
+    };
+    assert_eq!(stored, &library);
+
+    capture
+        .override_event_content(1, 2, id(2), vec![4; 64])
+        .unwrap();
+    assert_eq!(capture.event_edits[&(1, 2, id(2))], vec![4; 64]);
+    let error = capture
+        .override_event_content(1, 2, id(2), vec![4; 64])
+        .unwrap_err();
+    assert!(error.to_string().contains("more than once"), "{error}");
+    let error = capture
+        .override_event_content(1, 2, id(2), vec![4; 63])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 64"), "{error}");
+    let error = capture
+        .override_event_content(1, 9, id(2), vec![4; 64])
+        .unwrap_err();
+    assert!(error.to_string().contains("does not exist"), "{error}");
+    let error = capture
+        .override_event_content(1, 1, id(1), vec![4; 64])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("default-heap resource"),
+        "{error}"
+    );
+    capture
+        .override_event_content(1, 3, id(3), vec![6; 64])
+        .unwrap();
+    let error = capture
+        .override_event_content(1, 3, id(3), vec![6; 63])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 64"), "{error}");
+}
+
+#[test]
 fn capture_rejects_non_direct3d_api() {
     let scratch = Scratch::new("wrong-api");
     let path = scratch.file("vulkan");

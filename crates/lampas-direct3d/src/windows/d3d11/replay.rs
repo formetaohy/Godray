@@ -25,6 +25,8 @@ fn windows_error(message: impl Into<String>) -> Error {
 
 const SHARED_RESOURCE_FLAGS: u32 = 0x2 | 0x100 | 0x800 | 0x100000 | 0x200000;
 
+type EventEditMap<'a> = BTreeMap<u32, Vec<(ObjectId, &'a [u8])>>;
+
 fn replay_resource_desc(desc: &md::ResourceDesc) -> md::ResourceDesc {
     let mut desc = desc.clone();
     match &mut desc.kind {
@@ -1674,7 +1676,7 @@ impl Scene {
             }
             let definition = &capture.command_lists[&list_id];
             let context = self.deferred_context(origin)?;
-            self.execute_commands(capture, &context, &definition.commands)?;
+            self.execute_commands(capture, &context, &definition.commands, None)?;
             let raw = Interface::as_raw(&context);
             let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext_Vtbl) };
             let mut output = std::ptr::null_mut();
@@ -1704,10 +1706,26 @@ impl Scene {
         capture: &Capture,
         context: &ID3D11DeviceContext,
         commands: &[md::Command],
+        edits: Option<&EventEditMap<'_>>,
     ) -> Result<(), Error> {
         let context_raw = Interface::as_raw(context);
         let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
-        for command in commands {
+        for (index, command) in commands.iter().enumerate() {
+            if let Some(edits) = edits
+                && let Some(resources) = edits.get(&(index as u32 + 1))
+            {
+                for (resource, data) in resources {
+                    let desc = self.descriptor(*resource)?.clone();
+                    let raw = self.resource_raw(*resource)?;
+                    unsafe { content::write_contents(&self.device, context, raw, &desc, data) }
+                        .map_err(|message| {
+                            windows_error(format!(
+                                "Direct3D 11 event edit for resource {} failed: {message}",
+                                resource.raw()
+                            ))
+                        })?;
+                }
+            }
             match command {
                 md::Command::SetInputLayout(layout) => {
                     let raw = match layout {
@@ -3074,8 +3092,22 @@ pub fn replay(
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
+    let mut edits: EventEditMap<'_> = BTreeMap::new();
+    for ((edit_frame, event, resource), data) in &capture.event_edits {
+        if *edit_frame == frame {
+            edits
+                .entry(*event)
+                .or_default()
+                .push((*resource, data.as_slice()));
+        }
+    }
     let context = scene.context.clone();
-    scene.execute_commands(capture, &context, &frame_entry.commands)?;
+    scene.execute_commands(
+        capture,
+        &context,
+        &frame_entry.commands,
+        (!edits.is_empty()).then_some(&edits),
+    )?;
     let (resources, bytes, differing, differing_resources) = if compare {
         scene.compare(capture, frame)?
     } else {
@@ -3106,7 +3138,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();
     let context = scene.context.clone();
-    scene.execute_commands(capture, &context, &frame_entry.commands)?;
+    scene.execute_commands(capture, &context, &frame_entry.commands, None)?;
     let commands_nanos = phase_started.elapsed().as_nanos() as u64;
     let validation = scene.validation();
     Ok(Profile {

@@ -432,16 +432,6 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            if !edit.is_empty() {
-                return Err(metal_error(
-                    "Metal replay does not support --edit overrides yet",
-                ));
-            }
-            if !shader.is_empty() {
-                return Err(metal_error(
-                    "Metal replay does not support --shader overrides yet",
-                ));
-            }
             if event.is_some() {
                 return Err(metal_error("Metal replay does not support --event yet"));
             }
@@ -449,11 +439,33 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let mut data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
             data.check_replayable(index)?;
-            let mut override_lines = Vec::with_capacity(content_overrides.len());
+            let mut override_lines = Vec::new();
+            for spec in shader {
+                let (id, path) =
+                    crate::parse_id_file("--shader", spec).map_err(FileError::InvalidOverride)?;
+                let bytes = std::fs::read(&path)?;
+                let length = bytes.len();
+                data.override_shader_library(id, bytes)?;
+                override_lines.push(format!(
+                    "override shader library {} bytes={length}\n",
+                    id.raw()
+                ));
+            }
             for (id, bytes) in content_overrides {
                 let length = bytes.len();
                 data.override_start_content(index, id, bytes)?;
                 override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
+            }
+            for spec in edit {
+                let (event, id, path) =
+                    crate::parse_edit_file(spec).map_err(FileError::InvalidOverride)?;
+                let bytes = std::fs::read(&path)?;
+                let length = bytes.len();
+                data.override_event_content(index, event, id, bytes)?;
+                override_lines.push(format!(
+                    "override edit event {event} resource {} bytes={length}\n",
+                    id.raw()
+                ));
             }
             let compare = !*skip_compare && override_lines.is_empty();
             let target = image.map(ObjectId::from_raw);
@@ -533,11 +545,27 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(file::validate_text(&data)))
         }
+        Command::Shaders {
+            capture,
+            dump,
+            disassemble,
+            force,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            if disassemble.is_some() {
+                return Err(metal_error(
+                    "Metal shader disassembly is not supported; use --dump",
+                ));
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            Ok(Some(shaders_text(&data, dump.as_deref(), *force)?))
+        }
         Command::Draw { capture, .. }
         | Command::Usage { capture, .. }
         | Command::Geometry { capture, .. }
         | Command::History { capture, .. }
-        | Command::Shaders { capture, .. }
         | Command::Pipelines { capture }
         | Command::Submissions { capture, .. }
         | Command::Timing { capture, .. }
@@ -551,6 +579,46 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             Ok(None)
         }
     }
+}
+
+fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    let mut out = String::from("owner stage bytes detail\n");
+    for (id, library) in &capture.libraries {
+        let functions: Vec<String> = capture
+            .functions
+            .iter()
+            .filter(|(_, function)| function.library == *id)
+            .map(|(function_id, function)| format!("{}:{}", function_id.raw(), function.name))
+            .collect();
+        let detail = if functions.is_empty() {
+            "-".to_owned()
+        } else {
+            functions.join(",")
+        };
+        let stage = if library.source { "source" } else { "metallib" };
+        let _ = writeln!(
+            out,
+            "library:{} {} {} {}",
+            id.raw(),
+            stage,
+            library.data.len(),
+            detail
+        );
+    }
+    let _ = writeln!(out, "shaders {}", capture.libraries.len());
+    if let Some(directory) = dump {
+        std::fs::create_dir_all(directory)?;
+        let mut written = 0usize;
+        for (id, library) in &capture.libraries {
+            let extension = if library.source { "metal" } else { "metallib" };
+            let path = directory.join(format!("library-{}.{extension}", id.raw()));
+            crate::content::write_file(&path, &library.data, force)?;
+            written += 1;
+        }
+        eprintln!("metal {} files={written}", directory.display());
+    }
+    Ok(out)
 }
 
 fn write_texture_image(

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use lampas_core::{GraphicsApi, ObjectId};
@@ -35,6 +35,8 @@ pub enum Error {
     IncompleteFrame { frame: u32, part: &'static str },
     #[error("metal capture carries blocker: {0}")]
     Blocker(String),
+    #[error("invalid metal override: {0}")]
+    InvalidOverride(String),
     #[error("metal: {0}")]
     Metal(String),
 }
@@ -68,6 +70,8 @@ pub struct Capture {
     pub samplers: BTreeMap<ObjectId, md::SamplerDesc>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub shader_overrides: BTreeSet<ObjectId>,
+    pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -96,6 +100,8 @@ impl Capture {
             samplers: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
+            shader_overrides: BTreeSet::new(),
+            event_edits: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -856,6 +862,90 @@ impl Capture {
         }
         self.contents
             .insert((frame, resource, ContentStage::Start), data);
+        Ok(())
+    }
+
+    pub fn override_shader_library(
+        &mut self,
+        library: ObjectId,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        if self.shader_overrides.contains(&library) {
+            return Err(Error::InvalidOverride(format!(
+                "library {} is replaced more than once",
+                library.raw()
+            )));
+        }
+        let entry = self.libraries.get(&library).ok_or_else(|| {
+            Error::InvalidOverride(format!("Metal library {} is missing", library.raw()))
+        })?;
+        if data.is_empty() {
+            return Err(Error::InvalidOverride(format!(
+                "library {} replacement is empty",
+                library.raw()
+            )));
+        }
+        if entry.source && std::str::from_utf8(&data).is_err() {
+            return Err(Error::InvalidOverride(format!(
+                "library {} is Metal shader source and replacement must be valid UTF-8",
+                library.raw()
+            )));
+        }
+        self.libraries
+            .get_mut(&library)
+            .expect("library checked present")
+            .data = data;
+        self.shader_overrides.insert(library);
+        Ok(())
+    }
+
+    pub fn override_event_content(
+        &mut self,
+        frame: u32,
+        event: u32,
+        resource: ObjectId,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        let frame_entry = self
+            .frames
+            .get(&frame)
+            .ok_or(Error::MissingFrame { frame })?;
+        let count = frame_entry.commands.len() as u32;
+        if event == 0 || event > count {
+            return Err(Error::InvalidOverride(format!(
+                "event {event} does not exist in frame {frame} with {count} event(s)"
+            )));
+        }
+        let entry = self.require_resource(resource)?;
+        if matches!(
+            entry.resource.kind,
+            md::ResourceKind::IndirectCommandBuffer(_)
+        ) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} is an indirect command buffer and has no editable content",
+                resource.raw()
+            )));
+        }
+        let expected = layout::content_size(&entry.resource).map_err(|message| {
+            Error::InvalidOverride(format!(
+                "resource {} has no editable content shape: {message}",
+                resource.raw()
+            ))
+        })?;
+        if data.len() as u64 != expected {
+            return Err(Error::InvalidOverride(format!(
+                "event edit for resource {} has {} bytes, expected {expected}",
+                resource.raw(),
+                data.len()
+            )));
+        }
+        if self.event_edits.contains_key(&(frame, event, resource)) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} content is replaced more than once at event {event}",
+                resource.raw()
+            )));
+        }
+        self.event_edits.insert((frame, event, resource), data);
         Ok(())
     }
 

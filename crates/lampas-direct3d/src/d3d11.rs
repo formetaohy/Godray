@@ -46,6 +46,8 @@ pub struct Capture {
     pub swapchains: BTreeMap<ObjectId, SwapchainDesc>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub shader_overrides: BTreeSet<ObjectId>,
+    pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -84,6 +86,8 @@ impl Capture {
             swapchains: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
+            shader_overrides: BTreeSet::new(),
+            event_edits: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -400,6 +404,111 @@ impl Capture {
         }
         self.contents
             .insert((frame, resource, ContentStage::Start), data);
+        Ok(())
+    }
+
+    pub fn override_shader(&mut self, id: ObjectId, bytecode: Vec<u8>) -> Result<(), Error> {
+        if self.shader_overrides.contains(&id) {
+            return Err(Error::InvalidOverride(format!(
+                "shader {} is replaced more than once",
+                id.raw()
+            )));
+        }
+        if !self.shaders.contains_key(&id) {
+            return Err(Error::InvalidOverride(format!(
+                "Direct3D 11 shader {} is missing",
+                id.raw()
+            )));
+        }
+        if bytecode.len() < 32 {
+            return Err(Error::InvalidOverride(format!(
+                "shader {} replacement carries {} bytes, expected at least a 32 byte DXBC container",
+                id.raw(),
+                bytecode.len()
+            )));
+        }
+        if &bytecode[..4] != b"DXBC" {
+            return Err(Error::InvalidOverride(format!(
+                "shader {} replacement is not a DXBC container",
+                id.raw()
+            )));
+        }
+        self.shaders
+            .get_mut(&id)
+            .expect("shader checked present")
+            .bytecode = bytecode;
+        self.shader_overrides.insert(id);
+        Ok(())
+    }
+
+    pub fn override_event_content(
+        &mut self,
+        frame: u32,
+        event: u32,
+        resource: ObjectId,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        let frame_entry = self
+            .frames
+            .get(&frame)
+            .ok_or(Error::MissingFrame { frame })?;
+        let count = frame_entry.commands.len() as u32;
+        if event == 0 || event > count {
+            return Err(Error::InvalidOverride(format!(
+                "event {event} does not exist in frame {frame} with {count} event(s)"
+            )));
+        }
+        let entry = self.resource(resource)?;
+        let expected = crate::d3d11::canonical_size(&entry.resource).map_err(|message| {
+            Error::InvalidOverride(format!(
+                "resource {} has no editable content shape: {message}",
+                resource.raw()
+            ))
+        })?;
+        let (usage, cpu_access_flags, misc_flags) = match &entry.resource.kind {
+            md::ResourceKind::Buffer(desc) => (desc.usage, desc.cpu_access_flags, desc.misc_flags),
+            md::ResourceKind::Texture1D(desc) => {
+                (desc.usage, desc.cpu_access_flags, desc.misc_flags)
+            }
+            md::ResourceKind::Texture2D(desc) => {
+                (desc.usage, desc.cpu_access_flags, desc.misc_flags)
+            }
+            md::ResourceKind::Texture3D(desc) => {
+                (desc.usage, desc.cpu_access_flags, desc.misc_flags)
+            }
+        };
+        if usage == 1 {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} is immutable and cannot be edited",
+                resource.raw()
+            )));
+        }
+        if misc_flags & 0x2_0000 != 0 {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} is a tile pool and has no editable content",
+                resource.raw()
+            )));
+        }
+        if (usage == 2 || usage == 3) && cpu_access_flags & 0x1_0000 == 0 {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} uses {usage} usage without CPU write access",
+                resource.raw()
+            )));
+        }
+        if data.len() as u64 != expected {
+            return Err(Error::InvalidOverride(format!(
+                "event edit for resource {} has {} bytes, expected {expected}",
+                resource.raw(),
+                data.len()
+            )));
+        }
+        if self.event_edits.contains_key(&(frame, event, resource)) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} content is replaced more than once at event {event}",
+                resource.raw()
+            )));
+        }
+        self.event_edits.insert((frame, event, resource), data);
         Ok(())
     }
 

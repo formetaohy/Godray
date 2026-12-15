@@ -197,16 +197,6 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
-            if !edit.is_empty() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 11 replay does not support --edit overrides yet".to_owned(),
-                )));
-            }
-            if !shader.is_empty() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 11 replay does not support --shader overrides yet".to_owned(),
-                )));
-            }
             if out.is_some() || event.is_some() || image.is_some() {
                 return Err(Error::Direct3D(FileError::Windows(
                     "Direct3D 11 replay supports only --frame, --skip-compare and --validate"
@@ -216,11 +206,30 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            let mut override_lines = Vec::with_capacity(content_overrides.len());
+            let mut override_lines = Vec::new();
+            for spec in shader {
+                let (id, path) = crate::parse_id_file("--shader", spec)
+                    .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
+                let bytes = std::fs::read(&path)?;
+                let length = bytes.len();
+                data.override_shader(id, bytes)?;
+                override_lines.push(format!("override shader {} bytes={length}\n", id.raw()));
+            }
             for (id, bytes) in content_overrides {
                 let length = bytes.len();
                 data.override_start_content(index, id, bytes)?;
                 override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
+            }
+            for spec in edit {
+                let (event, id, path) = crate::parse_edit_file(spec)
+                    .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
+                let bytes = std::fs::read(&path)?;
+                let length = bytes.len();
+                data.override_event_content(index, event, id, bytes)?;
+                override_lines.push(format!(
+                    "override edit event {event} resource {} bytes={length}\n",
+                    id.raw()
+                ));
             }
             let compare = !*skip_compare && override_lines.is_empty();
             let comparison =
@@ -300,11 +309,27 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             Ok(Some(text))
         }
+        Command::Shaders {
+            capture,
+            dump,
+            disassemble,
+            force,
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            Ok(Some(shaders_text(
+                &data,
+                dump.as_deref(),
+                disassemble.as_deref(),
+                *force,
+            )?))
+        }
         Command::Draw { capture, .. }
         | Command::Usage { capture, .. }
         | Command::Geometry { capture, .. }
         | Command::History { capture, .. }
-        | Command::Shaders { capture, .. }
         | Command::Pipelines { capture }
         | Command::Submissions { capture, .. }
         | Command::Timing { capture, .. }
@@ -317,6 +342,73 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             Ok(None)
         }
     }
+}
+
+fn shaders_text(
+    capture: &d3d11::Capture,
+    dump: Option<&Path>,
+    disassemble: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    let mut out = String::from("owner stage bytes detail\n");
+    for (id, shader) in &capture.shaders {
+        let mut detail = Vec::new();
+        if shader.stream_output.is_some() {
+            detail.push("stream-output".to_owned());
+        }
+        if let Some(linkage) = shader.class_linkage {
+            detail.push(format!("linkage={}", linkage.raw()));
+        }
+        let detail = if detail.is_empty() {
+            "-".to_owned()
+        } else {
+            detail.join(",")
+        };
+        let _ = writeln!(
+            out,
+            "shader:{} {} {} {}",
+            id.raw(),
+            shader.stage.name(),
+            shader.bytecode.len(),
+            detail
+        );
+    }
+    let _ = writeln!(out, "shaders {}", capture.shaders.len());
+    if let Some(directory) = dump {
+        std::fs::create_dir_all(directory)?;
+        let mut written = 0usize;
+        for (id, shader) in &capture.shaders {
+            let path = directory.join(format!("shader-{}-{}.dxbc", id.raw(), shader.stage.name()));
+            crate::content::write_file(&path, &shader.bytecode, force)?;
+            written += 1;
+        }
+        eprintln!("dxbc {} files={written}", directory.display());
+    }
+    if let Some(directory) = disassemble {
+        std::fs::create_dir_all(directory)?;
+        let mut written = 0usize;
+        for (id, shader) in &capture.shaders {
+            let text = lampas_direct3d::windows::disassemble_dxil(&shader.bytecode).map_err(
+                |message| {
+                    Error::Direct3D(FileError::Windows(format!(
+                        "shader-{}-{} disassembly failed: {message}",
+                        id.raw(),
+                        shader.stage.name()
+                    )))
+                },
+            )?;
+            let path = directory.join(format!(
+                "shader-{}-{}.dxbcasm",
+                id.raw(),
+                shader.stage.name()
+            ));
+            crate::content::write_file(&path, text.as_bytes(), force)?;
+            written += 1;
+        }
+        eprintln!("dxbcasm {} files={written}", directory.display());
+    }
+    Ok(out)
 }
 
 fn command_name(command: &Command) -> &'static str {

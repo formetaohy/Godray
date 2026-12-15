@@ -321,6 +321,73 @@ fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_m
 }
 
 #[test]
+fn direct3d11_overrides_validate_shaders_and_event_content() {
+    let scratch = Scratch::new("overrides");
+    let path = scratch.file("overrides");
+    let mut records = records();
+    let mut shader_bytes = vec![0u8; 32];
+    shader_bytes[..4].copy_from_slice(b"DXBC");
+    records.push(md::Record::Shader {
+        id: id(40),
+        shader: md::Shader {
+            stage: md::ShaderStage::Pixel,
+            bytecode: shader_bytes.clone(),
+            stream_output: None,
+            class_linkage: None,
+        },
+    });
+    d3d11::write(&path, &records).unwrap();
+    let mut capture = Capture::load(&path, Verification::Complete).unwrap();
+    let error = capture.override_shader(id(40), vec![0; 32]).unwrap_err();
+    assert!(
+        error.to_string().contains("not a DXBC container"),
+        "{error}"
+    );
+    let error = capture.override_shader(id(40), vec![0; 8]).unwrap_err();
+    assert!(
+        error.to_string().contains("at least a 32 byte DXBC"),
+        "{error}"
+    );
+    let error = capture.override_shader(id(99), vec![0; 32]).unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    let mut replacement = vec![3u8; 32];
+    replacement[..4].copy_from_slice(b"DXBC");
+    capture
+        .override_shader(id(40), replacement.clone())
+        .unwrap();
+    assert_eq!(capture.shaders[&id(40)].bytecode, replacement);
+    let error = capture.override_shader(id(40), replacement).unwrap_err();
+    assert!(error.to_string().contains("more than once"), "{error}");
+
+    let texture_size = d3d11::canonical_size(&capture.resources[&id(2)].resource).unwrap() as usize;
+    capture
+        .override_event_content(2, 2, id(2), vec![9; texture_size])
+        .unwrap();
+    assert_eq!(capture.event_edits[&(2, 2, id(2))], vec![9; texture_size]);
+    let error = capture
+        .override_event_content(2, 2, id(2), vec![9; texture_size])
+        .unwrap_err();
+    assert!(error.to_string().contains("more than once"), "{error}");
+    let error = capture
+        .override_event_content(2, 2, id(2), vec![9; 3])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("expected {texture_size}")),
+        "{error}"
+    );
+    let error = capture
+        .override_event_content(2, 3, id(2), vec![9; texture_size])
+        .unwrap_err();
+    assert!(error.to_string().contains("does not exist"), "{error}");
+    let error = capture
+        .override_event_content(2, 1, id(99), vec![0; 16])
+        .unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+}
+
+#[test]
 fn direct3d11_capture_file_rejects_tile_mappings_with_missing_resources() {
     let scratch = Scratch::new("missingmapping");
     let path = scratch.file("capture");

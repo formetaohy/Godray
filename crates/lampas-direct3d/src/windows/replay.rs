@@ -340,6 +340,7 @@ struct ReplayState {
     shader_cache_sessions: BTreeMap<ObjectId, ID3D12ShaderCacheSession>,
     applied_psdb: Option<md::PsdbBinding>,
     in_flight: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    keep_alive: Vec<Box<dyn Any>>,
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
     warnings: Vec<String>,
@@ -789,6 +790,7 @@ impl ReplayState {
             shader_cache_sessions: BTreeMap::new(),
             applied_psdb: None,
             in_flight: Vec::new(),
+            keep_alive: Vec::new(),
             info_queue,
             multisampler: None,
             warnings: Vec::new(),
@@ -3159,6 +3161,187 @@ fn replay_ending_access(
         Type: kind,
         Anonymous: anonymous,
     })
+}
+
+fn record_event_edit(
+    state: &mut ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    resource: ObjectId,
+    data: &[u8],
+) -> Result<(), Error> {
+    let (desc, states, state_layouts, resource_object) = {
+        let entry = state
+            .resources
+            .get(&resource)
+            .ok_or(Error::MissingResource {
+                resource: resource.raw(),
+            })?;
+        (
+            entry.desc.clone(),
+            entry.states.clone(),
+            entry.layouts.clone(),
+            entry.resource.clone(),
+        )
+    };
+    let resource_raw = Interface::as_raw(&resource_object);
+    if desc.is_buffer() {
+        let Some(size) = desc.buffer_size() else {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 event edit for resource {} is not a sized buffer",
+                resource.raw()
+            )));
+        };
+        if data.len() as u64 != size {
+            return Err(Error::Windows(format!(
+                "event edit for resource {} has {} bytes, expected {size}",
+                resource.raw(),
+                data.len()
+            )));
+        }
+        let mut payload = data.to_vec();
+        state.relocation.forward(&mut payload, 0);
+        let staging = create_buffer(
+            &state.device,
+            md::HeapType::Upload,
+            size,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        map_write(&staging, &payload)?;
+        let current = states.first().copied().unwrap_or(desc.initial_state);
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        if current != copy_dest {
+            let barrier = transition_barrier(resource_raw, 0, current, copy_dest, 0);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        unsafe { list.CopyBufferRegion(&resource_object, 0, &staging, 0, size) };
+        if current != copy_dest {
+            let barrier = transition_barrier(resource_raw, 0, copy_dest, current, 0);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        state.keep_alive.push(Box::new(staging));
+        return Ok(());
+    }
+    if desc.sample_count() > 1 {
+        return Err(Error::InvalidOverride(format!(
+            "event edit for resource {} does not support multisampled textures",
+            resource.raw()
+        )));
+    }
+    let (footprints, total) = texture_layouts(&state.device, &desc).map_err(Error::Windows)?;
+    let expected = canonical_size(&footprints).map_err(Error::Windows)?;
+    if data.len() as u64 != expected {
+        return Err(Error::Windows(format!(
+            "event edit for resource {} has {} bytes, expected {expected}",
+            resource.raw(),
+            data.len()
+        )));
+    }
+    let physical = unpack_canonical(data, &footprints, total).map_err(Error::Windows)?;
+    let staging = create_buffer(
+        &state.device,
+        md::HeapType::Upload,
+        total,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    map_write(&staging, &physical)?;
+    let staging_raw = Interface::as_raw(&staging);
+    let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
+    for (index, layout) in footprints.iter().enumerate() {
+        let current = states.get(index).copied().unwrap_or(desc.initial_state);
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        let enhanced_layout = state_layouts.get(index).copied().flatten();
+        let copy_dest_layout = matches!(enhanced_layout, Some(8 | 23 | 29));
+        if let Some(enhanced_layout) = enhanced_layout {
+            if !copy_dest_layout {
+                let Some(enhanced) = enhanced.as_ref() else {
+                    return Err(Error::Windows(
+                        "replay device does not expose ID3D12GraphicsCommandList7 for event texture edits"
+                            .to_owned(),
+                    ));
+                };
+                let (sync_before, access_before) = layout_sync_access(enhanced_layout);
+                let (sync_after, access_after) = layout_sync_access(8);
+                unsafe {
+                    replay_enhanced_texture_barrier(
+                        enhanced,
+                        resource_raw,
+                        index as u32,
+                        enhanced_layout,
+                        8,
+                        sync_before,
+                        sync_after,
+                        access_before,
+                        access_after,
+                    )
+                };
+            }
+        } else if current != copy_dest {
+            let barrier = transition_barrier(resource_raw, index as u32, current, copy_dest, 0);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { resource_option(resource_raw) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            ..Default::default()
+        };
+        destination.Anonymous.SubresourceIndex = index as u32;
+        let mut source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { resource_option(staging_raw) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            ..Default::default()
+        };
+        source.Anonymous.PlacedFootprint = layout.footprint;
+        unsafe { list.CopyTextureRegion(&destination, 0, 0, 0, &source, None) };
+        if let Some(enhanced_layout) = enhanced_layout {
+            if !copy_dest_layout {
+                let Some(enhanced) = enhanced.as_ref() else {
+                    return Err(Error::Windows(
+                        "replay device does not expose ID3D12GraphicsCommandList7 for event texture edits"
+                            .to_owned(),
+                    ));
+                };
+                let (sync_before, access_before) = layout_sync_access(8);
+                let (sync_after, access_after) = layout_sync_access(enhanced_layout);
+                unsafe {
+                    replay_enhanced_texture_barrier(
+                        enhanced,
+                        resource_raw,
+                        index as u32,
+                        8,
+                        enhanced_layout,
+                        sync_before,
+                        sync_after,
+                        access_before,
+                        access_after,
+                    )
+                };
+            }
+        } else if current != copy_dest {
+            let barrier = transition_barrier(resource_raw, index as u32, copy_dest, current, 0);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+    }
+    state.keep_alive.push(Box::new(staging));
+    Ok(())
+}
+
+fn apply_event_edits(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    list: &ID3D12GraphicsCommandList,
+) -> Result<(), Error> {
+    for ((edit_frame, edit_event, resource), data) in capture
+        .event_edits
+        .range((frame, event, ObjectId::from_raw(0))..)
+    {
+        if *edit_frame != frame || *edit_event != event {
+            break;
+        }
+        record_event_edit(state, list, *resource, data)?;
+    }
+    Ok(())
 }
 
 fn record_command(
@@ -5606,8 +5789,14 @@ fn replay_geometry(
     }
 }
 
-fn run_commands(state: &mut ReplayState, frame: &Frame) -> Result<(), Error> {
-    for submission in &frame.submissions {
+fn run_commands(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    frame_entry: &Frame,
+) -> Result<(), Error> {
+    let mut event = 0u32;
+    for submission in &frame_entry.submissions {
         match submission {
             md::Submission::HostWrite {
                 resource,
@@ -5655,6 +5844,8 @@ fn run_commands(state: &mut ReplayState, frame: &Frame) -> Result<(), Error> {
                 }
                 .map_err(windows_error("CreateCommandList"))?;
                 for command in commands {
+                    event += 1;
+                    apply_event_edits(state, capture, frame, event, &list)?;
                     record_command(state, &list, command)?;
                 }
                 unsafe { list.Close() }.map_err(windows_error("Close"))?;
@@ -6122,7 +6313,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     upload_start(&mut state, capture, frame)?;
     let upload_nanos = phase_start.elapsed().as_nanos() as u64;
     let phase_start = std::time::Instant::now();
-    run_commands(&mut state, frame_ref)?;
+    run_commands(&mut state, capture, frame, frame_ref)?;
     let replay_nanos = phase_start.elapsed().as_nanos() as u64;
     let total_nanos = total.elapsed().as_nanos() as u64;
     let validation = match &state.info_queue {
@@ -6168,7 +6359,7 @@ pub fn replay(
     apply_initial_tile_mappings(&state, capture, frame)?;
     sync_frame_states(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
-    run_commands(&mut state, frame_ref)?;
+    run_commands(&mut state, capture, frame, frame_ref)?;
     let mut comparison = compare_end(&mut state, capture, frame, compare)?;
     if let Some(info) = &state.info_queue {
         comparison.validation = Some(collect_validation(info)?);

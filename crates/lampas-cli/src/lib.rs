@@ -481,7 +481,7 @@ enum Command {
         #[arg(
             long,
             value_name = "ID=FILE",
-            help = "Replace a captured SPIR-V shader module or shader object with a SPIR-V file; may be repeated"
+            help = "Replace a captured shader: Vulkan ID=SPIR-V, Direct3D 11 shader ID=FILE, Metal library ID=FILE, Direct3D 12 pipeline:ID:STAGE=FILE or state:ID:library:INDEX=FILE; may be repeated"
         )]
         shader: Vec<String>,
         #[arg(
@@ -630,9 +630,12 @@ enum Command {
     #[command(about = "List shader modules")]
     Shaders {
         capture: PathBuf,
-        #[arg(long, help = "Write SPIR-V modules into this directory")]
+        #[arg(
+            long,
+            help = "Write captured shader modules into this directory (SPIR-V, DXBC/DXIL or Metal library)"
+        )]
         dump: Option<PathBuf>,
-        #[arg(long, help = "Write spir-v assembly into this directory")]
+        #[arg(long, help = "Write shader disassembly into this directory")]
         disassemble: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
@@ -1544,20 +1547,24 @@ fn parse_override_spec(
     option: &'static str,
     spec: &str,
 ) -> Result<(lampas_core::ObjectId, std::path::PathBuf), Error> {
-    let (id, path) = spec.split_once('=').ok_or_else(|| {
-        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
-            "{option} expects ID=FILE, got {spec:?}"
-        )))
-    })?;
-    let id = id.parse::<u32>().map_err(|_| {
-        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
-            "{option} object id {id:?} is not a number"
-        )))
-    })?;
+    parse_id_file(option, spec)
+        .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))
+}
+
+pub(crate) fn parse_id_file(
+    option: &str,
+    spec: &str,
+) -> Result<(lampas_core::ObjectId, std::path::PathBuf), String> {
+    let (id, path) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("{option} expects ID=FILE, got {spec:?}"))?;
+    let id = id
+        .parse::<u32>()
+        .map_err(|_| format!("{option} object id {id:?} is not a number"))?;
     if path.is_empty() {
-        return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
-            format!("{option} override for object {id} has no file path"),
-        )));
+        return Err(format!(
+            "{option} override for object {id} has no file path"
+        ));
     }
     Ok((
         lampas_core::ObjectId::from_raw(id),
@@ -1565,31 +1572,46 @@ fn parse_override_spec(
     ))
 }
 
-fn parse_edit_spec(spec: &str) -> Result<(u32, lampas_core::ObjectId, std::path::PathBuf), Error> {
-    let (prefix, path) = spec.split_once('=').ok_or_else(|| {
-        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
-            "--edit expects EVENT:ID=FILE, got {spec:?}"
-        )))
-    })?;
-    let (event, id) = prefix.split_once(':').ok_or_else(|| {
-        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
-            "--edit expects EVENT:ID=FILE, got {spec:?}"
-        )))
-    })?;
-    let event = event.parse::<u32>().map_err(|_| {
-        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
-            "--edit event {event:?} is not a number"
-        )))
-    })?;
-    let id = id.parse::<u32>().map_err(|_| {
-        Error::Replay(lampas_replay::Error::InvalidOverride(format!(
-            "--edit object id {id:?} is not a number"
-        )))
-    })?;
+pub(crate) fn parse_target_file(
+    option: &str,
+    spec: &str,
+) -> Result<(String, std::path::PathBuf), String> {
+    let (target, path) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("{option} expects TARGET=FILE, got {spec:?}"))?;
+    if target.is_empty() {
+        return Err(format!("{option} override has no target before '='"));
+    }
     if path.is_empty() {
-        return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
-            format!("--edit override for event {event} resource {id} has no file path"),
-        )));
+        return Err(format!("{option} override for {target} has no file path"));
+    }
+    Ok((target.to_owned(), std::path::PathBuf::from(path)))
+}
+
+fn parse_edit_spec(spec: &str) -> Result<(u32, lampas_core::ObjectId, std::path::PathBuf), Error> {
+    parse_edit_file(spec)
+        .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))
+}
+
+pub(crate) fn parse_edit_file(
+    spec: &str,
+) -> Result<(u32, lampas_core::ObjectId, std::path::PathBuf), String> {
+    let (prefix, path) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--edit expects EVENT:ID=FILE, got {spec:?}"))?;
+    let (event, id) = prefix
+        .split_once(':')
+        .ok_or_else(|| format!("--edit expects EVENT:ID=FILE, got {spec:?}"))?;
+    let event = event
+        .parse::<u32>()
+        .map_err(|_| format!("--edit event {event:?} is not a number"))?;
+    let id = id
+        .parse::<u32>()
+        .map_err(|_| format!("--edit object id {id:?} is not a number"))?;
+    if path.is_empty() {
+        return Err(format!(
+            "--edit override for event {event} resource {id} has no file path"
+        ));
     }
     Ok((
         event,

@@ -230,16 +230,6 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            if !edit.is_empty() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 replay does not support --edit overrides yet".to_owned(),
-                )));
-            }
-            if !shader.is_empty() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 replay does not support --shader overrides yet".to_owned(),
-                )));
-            }
             if out.is_some() || event.is_some() || image.is_some() {
                 return Err(Error::Direct3D(FileError::Windows(
                     "Direct3D 12 replay supports only --frame, --skip-compare and --validate"
@@ -249,11 +239,34 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            let mut override_lines = Vec::with_capacity(content_overrides.len());
+            let mut override_lines = Vec::new();
+            for spec in shader {
+                let (target, path) = crate::parse_target_file("--shader", spec)
+                    .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
+                let target: lampas_direct3d::file::ShaderTarget =
+                    target.parse().map_err(|message: String| {
+                        Error::Direct3D(FileError::InvalidOverride(message))
+                    })?;
+                let bytes = std::fs::read(&path)?;
+                let length = bytes.len();
+                data.override_shader(target, bytes)?;
+                override_lines.push(format!("override shader {target} bytes={length}\n"));
+            }
             for (id, bytes) in content_overrides {
                 let length = bytes.len();
                 data.override_start_content(index, id, bytes)?;
                 override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
+            }
+            for spec in edit {
+                let (event, id, path) = crate::parse_edit_file(spec)
+                    .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
+                let bytes = std::fs::read(&path)?;
+                let length = bytes.len();
+                data.override_event_content(index, event, id, bytes)?;
+                override_lines.push(format!(
+                    "override edit event {event} resource {} bytes={length}\n",
+                    id.raw()
+                ));
             }
             let compare = !*skip_compare && override_lines.is_empty();
             let comparison = lampas_direct3d::windows::replay(&data, index, compare, *validate)?;

@@ -431,13 +431,38 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
         quoted(&bad)
     ));
     assert_failure(&reply, "expected 64");
-    let shader = dir.path().join("shader.spv");
-    std::fs::write(&shader, [0u8; 4]).unwrap();
+    let shader = dir.path().join("shader.dxil");
+    let mut bytes = vec![0u8; 32];
+    bytes[..4].copy_from_slice(b"DXBC");
+    std::fs::write(&shader, bytes).unwrap();
     let reply = run_command(format!(
         "replay {quoted_capture} --shader 1={}",
         quoted(&shader)
     ));
-    assert_failure(&reply, "does not support --shader overrides yet");
+    assert_failure(
+        &reply,
+        "must be pipeline:ID:STAGE or state:ID:library:INDEX",
+    );
+    let reply = run_command(format!(
+        "replay {quoted_capture} --shader pipeline:99:cs={}",
+        quoted(&shader)
+    ));
+    assert_failure(&reply, "Direct3D 12 pipeline 99 is missing");
+    let edit = dir.path().join("edit.raw");
+    std::fs::write(&edit, vec![4u8; 64]).unwrap();
+    let reply = run_command(format!(
+        "replay {quoted_capture} --edit 1:1={}",
+        quoted(&edit)
+    ));
+    assert_failure(
+        &reply,
+        "event edit for resource 1 requires a default-heap resource",
+    );
+    let reply = run_command(format!(
+        "replay {quoted_capture} --edit 9:2={}",
+        quoted(&edit)
+    ));
+    assert_failure(&reply, "event 9 does not exist in frame 1");
     let reply = run_command(format!("replay {} --frame 1", quoted(&blocked)));
     assert_eq!(reply.code, 1, "{}", reply.text);
     if cfg!(windows) {

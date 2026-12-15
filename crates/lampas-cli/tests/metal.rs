@@ -695,18 +695,54 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
         "{}",
         override_content.text
     );
-    let shader = dir.path().join("shader.metallib");
-    std::fs::write(&shader, vec![0u8; 4]).unwrap();
+    let shader = dir.path().join("shader.metal");
+    std::fs::write(&shader, [0xffu8, 0xfe]).unwrap();
     let override_shader = run_command(format!(
+        "replay {quoted_capture} --shader 3={}",
+        quoted(&shader)
+    ));
+    assert_eq!(override_shader.code, 1, "{}", override_shader.text);
+    assert!(
+        override_shader.text.contains("valid UTF-8"),
+        "{}",
+        override_shader.text
+    );
+    let override_missing = run_command(format!(
         "replay {quoted_capture} --shader 1={}",
         quoted(&shader)
     ));
-    assert_eq!(override_shader.code, 1);
+    assert_eq!(override_missing.code, 1, "{}", override_missing.text);
     assert!(
-        override_shader
-            .text
-            .contains("does not support --shader overrides yet"),
+        override_missing.text.contains("Metal library 1 is missing"),
         "{}",
-        override_shader.text
+        override_missing.text
+    );
+    let edit = dir.path().join("edit.raw");
+    std::fs::write(&edit, vec![2u8; 8]).unwrap();
+    let override_edit = run_command(format!(
+        "replay {quoted_capture} --edit 9:1={}",
+        quoted(&edit)
+    ));
+    assert_eq!(override_edit.code, 1, "{}", override_edit.text);
+    assert!(
+        override_edit
+            .text
+            .contains("event 9 does not exist in frame 1"),
+        "{}",
+        override_edit.text
+    );
+    let listed = run_command(format!("shaders {quoted_capture}"));
+    assert_eq!(listed.code, 0, "{}", listed.text);
+    assert!(
+        listed.text.contains("library:3 source 6 4:main"),
+        "{}",
+        listed.text
+    );
+    let dump = dir.path().join("dump");
+    let dumped = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
+    assert_eq!(dumped.code, 0, "{}", dumped.text);
+    assert_eq!(
+        std::fs::read(dump.join("library-3.metal")).unwrap(),
+        b"source"
     );
 }
