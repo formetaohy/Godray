@@ -21,12 +21,41 @@
 - Faithful replay
 - Capture diffing
 
-## Quick Start
+## Install
+
+### Windows
 
 ```sh
-cargo install lampas
-lampas help
+winget install Lampas.Lampas
 ```
+
+Upgrade:
+
+```sh
+winget upgrade Lampas.Lampas
+```
+
+### macOS
+
+```sh
+brew install formetaohy/tap/lampas
+```
+
+Upgrade:
+
+```sh
+brew upgrade lampas
+```
+
+### Linux
+
+```sh
+curl -fsSL https://github.com/formetaohy/Lampas/releases/latest/download/install.sh | sh
+```
+
+To upgrade, run the same command.
+
+Run `lampas help` to verify the installation.
 
 ## License
 
