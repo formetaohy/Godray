@@ -12,12 +12,14 @@ use lampas_model::vulkan::{
 pub(crate) const GRAPHICS_BIND_POINT: u32 = 0;
 pub(crate) const COMPUTE_BIND_POINT: u32 = 1;
 pub(crate) const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
+pub(crate) const SUBPASS_SHADING_BIND_POINT: u32 = 1_000_369_003;
 
 pub const fn bind_point_name(bind_point: u32) -> &'static str {
     match bind_point {
         GRAPHICS_BIND_POINT => "graphics",
         COMPUTE_BIND_POINT => "compute",
         RAY_TRACING_BIND_POINT => "ray tracing",
+        SUBPASS_SHADING_BIND_POINT => "subpass shading",
         _ => "unknown",
     }
 }
@@ -25,7 +27,10 @@ pub const fn bind_point_name(bind_point: u32) -> &'static str {
 const fn binds_descriptors(bind_point: u32) -> bool {
     matches!(
         bind_point,
-        GRAPHICS_BIND_POINT | COMPUTE_BIND_POINT | RAY_TRACING_BIND_POINT
+        GRAPHICS_BIND_POINT
+            | COMPUTE_BIND_POINT
+            | RAY_TRACING_BIND_POINT
+            | SUBPASS_SHADING_BIND_POINT
     )
 }
 
@@ -175,6 +180,13 @@ pub enum DrawCall {
         count_offset: u64,
         max_draw_count: u32,
         stride: u32,
+    },
+    Cluster {
+        group_count: [u32; 3],
+    },
+    ClusterIndirect {
+        buffer: ObjectId,
+        offset: u64,
     },
     Generated {
         sequences: u32,
@@ -357,10 +369,13 @@ pub struct DrawState {
     pub pipeline: Option<ObjectId>,
     pub compute_pipeline: Option<ObjectId>,
     pub ray_tracing_pipeline: Option<ObjectId>,
+    pub subpass_pipeline: Option<ObjectId>,
     pub shader_objects: BTreeMap<u32, ObjectId>,
     pub descriptor_sets: Vec<DescriptorSlotState>,
     pub compute_descriptor_sets: Vec<DescriptorSlotState>,
     pub ray_tracing_descriptor_sets: Vec<DescriptorSlotState>,
+    pub subpass_descriptor_sets: Vec<DescriptorSlotState>,
+    pub invocation_mask: Option<ShadingRateImageState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
     pub transform_feedback: Vec<TransformFeedbackBindingState>,
@@ -466,6 +481,7 @@ impl DrawState {
             GRAPHICS_BIND_POINT => self.pipeline,
             COMPUTE_BIND_POINT => self.compute_pipeline,
             RAY_TRACING_BIND_POINT => self.ray_tracing_pipeline,
+            SUBPASS_SHADING_BIND_POINT => self.subpass_pipeline,
             _ => None,
         }
     }
@@ -474,6 +490,7 @@ impl DrawState {
         match bind_point {
             COMPUTE_BIND_POINT => &self.compute_descriptor_sets,
             RAY_TRACING_BIND_POINT => &self.ray_tracing_descriptor_sets,
+            SUBPASS_SHADING_BIND_POINT => &self.subpass_descriptor_sets,
             _ => &self.descriptor_sets,
         }
     }
@@ -483,6 +500,7 @@ impl DrawState {
             GRAPHICS_BIND_POINT => Some(&mut self.descriptor_sets),
             COMPUTE_BIND_POINT => Some(&mut self.compute_descriptor_sets),
             RAY_TRACING_BIND_POINT => Some(&mut self.ray_tracing_descriptor_sets),
+            SUBPASS_SHADING_BIND_POINT => Some(&mut self.subpass_descriptor_sets),
             _ => None,
         }
     }
@@ -1393,6 +1411,7 @@ const fn mutates_state(command: &Command) -> bool {
             | Command::SetDynamic(_)
             | Command::BindShaders { .. }
             | Command::BindShadingRateImage { .. }
+            | Command::BindInvocationMask { .. }
     )
 }
 
@@ -2764,6 +2783,7 @@ impl<'a> Walker<'a> {
                 stencil,
                 shading_rate,
                 density_map,
+                tile_shading: _,
             } => {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;
@@ -2852,6 +2872,7 @@ impl<'a> Walker<'a> {
                     GRAPHICS_BIND_POINT => self.state.pipeline = Some(*pipeline),
                     COMPUTE_BIND_POINT => self.state.compute_pipeline = Some(*pipeline),
                     RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
+                    SUBPASS_SHADING_BIND_POINT => self.state.subpass_pipeline = Some(*pipeline),
                     _ => {}
                 }
                 self.state.shader_groups.insert(*bind_point, *group);
@@ -2876,6 +2897,10 @@ impl<'a> Walker<'a> {
                 }
                 RAY_TRACING_BIND_POINT => {
                     self.state.ray_tracing_pipeline = Some(*pipeline);
+                    self.state.shader_groups.remove(bind_point);
+                }
+                SUBPASS_SHADING_BIND_POINT => {
+                    self.state.subpass_pipeline = Some(*pipeline);
                     self.state.shader_groups.remove(bind_point);
                 }
                 _ => self.warning(format!(
@@ -3182,6 +3207,73 @@ impl<'a> Walker<'a> {
                     view: *view,
                     layout: *layout,
                 });
+            }
+            Command::BindInvocationMask { view, layout } => {
+                self.state.invocation_mask = (!view.is_none()).then_some(ShadingRateImageState {
+                    view: *view,
+                    layout: *layout,
+                });
+            }
+            Command::SetCheckpoint { marker } => {
+                self.push_leaf(EventKind::Marker, format!("SetCheckpointNV({marker:#x})"));
+            }
+            Command::DrawCluster { group_count } => {
+                let label = format!(
+                    "DrawClusterHUAWEI({} x {} x {})",
+                    group_count[0], group_count[1], group_count[2]
+                );
+                self.push_draw(
+                    label,
+                    false,
+                    DrawCall::Cluster {
+                        group_count: *group_count,
+                    },
+                )?;
+            }
+            Command::DrawClusterIndirect { buffer, offset } => {
+                let label = format!(
+                    "DrawClusterIndirectHUAWEI({}, offset {offset})",
+                    self.capture.object_label(*buffer)
+                );
+                self.push_draw_with(
+                    label,
+                    false,
+                    vec![
+                        ResourceEdge::read_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(12))?,
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    ],
+                    DrawCall::ClusterIndirect {
+                        buffer: *buffer,
+                        offset: *offset,
+                    },
+                )?;
+            }
+            Command::SubpassShading => {
+                self.push_dispatch_at(
+                    SUBPASS_SHADING_BIND_POINT,
+                    "SubpassShadingHUAWEI".to_owned(),
+                )?;
+            }
+            Command::DispatchTile => {
+                self.push_dispatch_at(COMPUTE_BIND_POINT, "DispatchTileQCOM".to_owned())?;
+            }
+            Command::BeginPerTileExecution => {
+                self.push_leaf(EventKind::Marker, "BeginPerTileExecutionQCOM".to_owned());
+            }
+            Command::EndPerTileExecution => {
+                self.push_leaf(EventKind::Marker, "EndPerTileExecutionQCOM".to_owned());
+            }
+            Command::BindTileMemory { memory } => {
+                let label = match memory {
+                    Some(memory) => {
+                        format!("BindTileMemoryQCOM({})", self.capture.object_label(*memory))
+                    }
+                    None => "BindTileMemoryQCOM(unbind)".to_owned(),
+                };
+                self.push_leaf(EventKind::Bind, label);
             }
             Command::ClearAttachments { attachments, .. } => {
                 let mut edges = Vec::new();
@@ -3604,6 +3696,9 @@ impl<'a> Walker<'a> {
                         );
                     }
                 }
+                if let Some(mask) = self.invocation_mask_edge() {
+                    edges.push(mask);
+                }
                 let index = self.push_leaf_at(
                     EventKind::Dispatch,
                     format!("TraceRays({width} x {height} x {depth})"),
@@ -3645,6 +3740,9 @@ impl<'a> Walker<'a> {
                         )
                         .detailed(crate::access::INDIRECT_READ),
                     );
+                }
+                if let Some(mask) = self.invocation_mask_edge() {
+                    edges.push(mask);
                 }
                 let index = self.push_leaf_at(
                     EventKind::Dispatch,
@@ -3696,6 +3794,9 @@ impl<'a> Walker<'a> {
                             ));
                         }
                     }
+                }
+                if let Some(mask) = self.invocation_mask_edge() {
+                    edges.push(mask);
                 }
                 let index = self.push_leaf_at(EventKind::Dispatch, label, RAY_TRACING_BIND_POINT);
                 self.events[index].edges = merge_edges(edges);
@@ -4674,6 +4775,7 @@ impl<'a> Walker<'a> {
                 self.state.descriptor_sets.clear();
                 self.state.compute_descriptor_sets.clear();
                 self.state.ray_tracing_descriptor_sets.clear();
+                self.state.subpass_descriptor_sets.clear();
             }
             Command::BindSamplerHeap {
                 buffer,
@@ -4692,6 +4794,7 @@ impl<'a> Walker<'a> {
                 self.state.descriptor_sets.clear();
                 self.state.compute_descriptor_sets.clear();
                 self.state.ray_tracing_descriptor_sets.clear();
+                self.state.subpass_descriptor_sets.clear();
             }
             Command::PushData { offset, data } => {
                 self.state.push_constants.clear();
@@ -4699,6 +4802,7 @@ impl<'a> Walker<'a> {
                     &mut self.state.descriptor_sets,
                     &mut self.state.compute_descriptor_sets,
                     &mut self.state.ray_tracing_descriptor_sets,
+                    &mut self.state.subpass_descriptor_sets,
                 ] {
                     for slot in slots.iter_mut() {
                         slot.pushed.clear();
@@ -5624,6 +5728,15 @@ impl<'a> Walker<'a> {
         (!target.image.is_none()).then_some(*target)
     }
 
+    fn invocation_mask_edge(&self) -> Option<ResourceEdge> {
+        let binding = self.state.invocation_mask?;
+        let image = self.capture.image_of_view(binding.view)?;
+        Some(
+            ResourceEdge::read_span(image, view_span(self.capture, binding.view))
+                .detailed(crate::access::INVOCATION_MASK_READ_DETAIL),
+        )
+    }
+
     fn push_draw(
         &mut self,
         label: String,
@@ -6445,6 +6558,7 @@ impl<'a> Walker<'a> {
             return match bind_point {
                 COMPUTE_BIND_POINT => crate::access::stage::COMPUTE_SHADER,
                 RAY_TRACING_BIND_POINT => crate::access::stage::RAY_TRACING_SHADER,
+                SUBPASS_SHADING_BIND_POINT => crate::access::stage::SUBPASS_SHADING,
                 _ => crate::access::stage::GRAPHICS_CORE,
             };
         };

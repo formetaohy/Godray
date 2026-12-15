@@ -19,15 +19,6 @@ macro_rules! forwarded_command {
 }
 
 forwarded_command!(
-    cmd_begin_per_tile_execution_qcom,
-    "vkCmdBeginPerTileExecutionQCOM",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_per_tile_begin_info: *const c_void
-    ]
-);
-forwarded_command!(
     cmd_begin_video_coding_khr,
     "vkCmdBeginVideoCodingKHR",
     (),
@@ -37,41 +28,12 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_bind_invocation_mask_huawei,
-    "vkCmdBindInvocationMaskHUAWEI",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        image_view: vk::ImageView,
-        image_layout: vk::ImageLayout
-    ]
-);
-forwarded_command!(
-    cmd_bind_tile_memory_qcom,
-    "vkCmdBindTileMemoryQCOM",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_tile_memory_bind_info: *const c_void
-    ]
-);
-forwarded_command!(
     cmd_build_cluster_acceleration_structure_indirect_nv,
     "vkCmdBuildClusterAccelerationStructureIndirectNV",
     (),
     [
         command_buffer: vk::CommandBuffer,
         p_command_infos: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_build_micromaps_ext,
-    "vkCmdBuildMicromapsEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        info_count: u32,
-        p_infos: *const vk::MicromapBuildInfoEXT<'static>
     ]
 );
 forwarded_command!(
@@ -90,33 +52,6 @@ forwarded_command!(
     [
         command_buffer: vk::CommandBuffer,
         p_coding_control_info: *const vk::VideoCodingControlInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_copy_memory_to_micromap_ext,
-    "vkCmdCopyMemoryToMicromapEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_info: *const vk::CopyMemoryToMicromapInfoEXT<'static>
-    ]
-);
-forwarded_command!(
-    cmd_copy_micromap_ext,
-    "vkCmdCopyMicromapEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_info: *const vk::CopyMicromapInfoEXT<'static>
-    ]
-);
-forwarded_command!(
-    cmd_copy_micromap_to_memory_ext,
-    "vkCmdCopyMicromapToMemoryEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_info: *const vk::CopyMicromapToMemoryInfoEXT<'static>
     ]
 );
 forwarded_command!(
@@ -199,51 +134,12 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_dispatch_tile_qcom,
-    "vkCmdDispatchTileQCOM",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_dispatch_tile_info: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_draw_cluster_huawei,
-    "vkCmdDrawClusterHUAWEI",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        group_count_x: u32,
-        group_count_y: u32,
-        group_count_z: u32
-    ]
-);
-forwarded_command!(
-    cmd_draw_cluster_indirect_huawei,
-    "vkCmdDrawClusterIndirectHUAWEI",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        buffer: vk::Buffer,
-        offset: vk::DeviceSize
-    ]
-);
-forwarded_command!(
     cmd_encode_video_khr,
     "vkCmdEncodeVideoKHR",
     (),
     [
         command_buffer: vk::CommandBuffer,
         p_encode_info: *const vk::VideoEncodeInfoKHR<'static>
-    ]
-);
-forwarded_command!(
-    cmd_end_per_tile_execution_qcom,
-    "vkCmdEndPerTileExecutionQCOM",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_per_tile_end_info: *const c_void
     ]
 );
 forwarded_command!(
@@ -275,52 +171,17 @@ forwarded_command!(
         p_refresh_objects: *const c_void
     ]
 );
-forwarded_command!(
-    cmd_set_checkpoint_nv,
-    "vkCmdSetCheckpointNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_checkpoint_marker: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_subpass_shading_huawei,
-    "vkCmdSubpassShadingHUAWEI",
-    (),
-    [command_buffer: vk::CommandBuffer]
-);
-forwarded_command!(
-    cmd_write_micromaps_properties_ext,
-    "vkCmdWriteMicromapsPropertiesEXT",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        micromap_count: u32,
-        p_micromaps: *const vk::MicromapEXT,
-        query_type: vk::QueryType,
-        query_pool: vk::QueryPool,
-        first_query: u32
-    ]
-);
 
 fn typed(name: &str) -> vk::PFN_vkVoidFunction {
     match name {
-        "vkCmdBeginPerTileExecutionQCOM" => entry(cmd_begin_per_tile_execution_qcom as *const ()),
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
-        "vkCmdBindInvocationMaskHUAWEI" => entry(cmd_bind_invocation_mask_huawei as *const ()),
-        "vkCmdBindTileMemoryQCOM" => entry(cmd_bind_tile_memory_qcom as *const ()),
         "vkCmdBuildClusterAccelerationStructureIndirectNV" => {
             entry(cmd_build_cluster_acceleration_structure_indirect_nv as *const ())
         }
-        "vkCmdBuildMicromapsEXT" => entry(cmd_build_micromaps_ext as *const ()),
         "vkCmdBuildPartitionedAccelerationStructuresNV" => {
             entry(cmd_build_partitioned_acceleration_structures_nv as *const ())
         }
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
-        "vkCmdCopyMemoryToMicromapEXT" => entry(cmd_copy_memory_to_micromap_ext as *const ()),
-        "vkCmdCopyMicromapEXT" => entry(cmd_copy_micromap_ext as *const ()),
-        "vkCmdCopyMicromapToMemoryEXT" => entry(cmd_copy_micromap_to_memory_ext as *const ()),
         "vkCmdCopyTensorARM" => entry(cmd_copy_tensor_arm as *const ()),
         "vkCmdCuLaunchKernelNVX" => entry(cmd_cu_launch_kernel_nvx as *const ()),
         "vkCmdCudaLaunchKernelNV" => entry(cmd_cuda_launch_kernel_nv as *const ()),
@@ -331,21 +192,12 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
         "vkCmdDispatchGraphIndirectCountAMDX" => {
             entry(cmd_dispatch_graph_indirect_count_amdx as *const ())
         }
-        "vkCmdDispatchTileQCOM" => entry(cmd_dispatch_tile_qcom as *const ()),
-        "vkCmdDrawClusterHUAWEI" => entry(cmd_draw_cluster_huawei as *const ()),
-        "vkCmdDrawClusterIndirectHUAWEI" => entry(cmd_draw_cluster_indirect_huawei as *const ()),
         "vkCmdEncodeVideoKHR" => entry(cmd_encode_video_khr as *const ()),
-        "vkCmdEndPerTileExecutionQCOM" => entry(cmd_end_per_tile_execution_qcom as *const ()),
         "vkCmdEndVideoCodingKHR" => entry(cmd_end_video_coding_khr as *const ()),
         "vkCmdInitializeGraphScratchMemoryAMDX" => {
             entry(cmd_initialize_graph_scratch_memory_amdx as *const ())
         }
         "vkCmdRefreshObjectsKHR" => entry(cmd_refresh_objects_khr as *const ()),
-        "vkCmdSetCheckpointNV" => entry(cmd_set_checkpoint_nv as *const ()),
-        "vkCmdSubpassShadingHUAWEI" => entry(cmd_subpass_shading_huawei as *const ()),
-        "vkCmdWriteMicromapsPropertiesEXT" => {
-            entry(cmd_write_micromaps_properties_ext as *const ())
-        }
         _ => None,
     }
 }

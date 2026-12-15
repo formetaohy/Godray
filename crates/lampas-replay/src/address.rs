@@ -9,6 +9,12 @@ pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO: i32 = 1_000_318_003;
 pub const STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD: i32 = 1_000_318_014;
 pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
 pub const STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO: i32 = 1_000_491_004;
+pub const STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM: i32 = 1_000_309_002;
+pub const STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM: i32 = 1_000_309_003;
+pub const STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM: i32 = 1_000_309_004;
+pub const STRUCTURE_TYPE_DISPATCH_TILE_INFO_QCOM: i32 = 1_000_309_005;
+pub const STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM: i32 = 1_000_547_003;
+pub const STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI: i32 = 1_000_369_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -114,6 +120,63 @@ pub struct ConvertCooperativeVectorMatrixInfo {
 
 pub type FnCmdConvertCooperativeVectorMatrix =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const ConvertCooperativeVectorMatrixInfo);
+
+#[repr(C)]
+pub struct RenderPassTileShadingCreateInfoQcom {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub apron: vk::Extent2D,
+}
+
+#[repr(C)]
+pub struct SubpassShadingPipelineCreateInfoHuawei {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub render_pass: vk::RenderPass,
+    pub subpass: u32,
+}
+
+#[repr(C)]
+pub struct PerTileBeginInfoQcom {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+}
+
+#[repr(C)]
+pub struct PerTileEndInfoQcom {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+}
+
+#[repr(C)]
+pub struct DispatchTileInfoQcom {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+}
+
+#[repr(C)]
+pub struct TileMemoryBindInfoQcom {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub memory: vk::DeviceMemory,
+}
+
+pub type FnCmdSetCheckpointNv = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
+pub type FnCmdBindInvocationMaskHuawei =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ImageView, vk::ImageLayout);
+pub type FnCmdDrawClusterHuawei = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
+pub type FnCmdDrawClusterIndirectHuawei =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize);
+pub type FnCmdSimple = unsafe extern "system" fn(vk::CommandBuffer);
+pub type FnCmdPerTileBeginQcom =
+    unsafe extern "system" fn(vk::CommandBuffer, *const PerTileBeginInfoQcom);
+pub type FnCmdPerTileEndQcom =
+    unsafe extern "system" fn(vk::CommandBuffer, *const PerTileEndInfoQcom);
+pub type FnCmdDispatchTileQcom =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DispatchTileInfoQcom);
+pub type FnCmdBindTileMemoryQcom =
+    unsafe extern "system" fn(vk::CommandBuffer, *const TileMemoryBindInfoQcom);
 
 pub const STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR: i32 = 1_000_549_002;
 pub const STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INDIRECT_INFO_KHR: i32 = 1_000_549_003;

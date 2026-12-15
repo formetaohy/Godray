@@ -33,6 +33,9 @@ pub mod stage {
     pub const INDEX_INPUT: u64 = 1 << 36;
     pub const VERTEX_ATTRIBUTE_INPUT: u64 = 1 << 37;
     pub const PRE_RASTERIZATION_SHADERS: u64 = 1 << 38;
+    pub const SUBPASS_SHADING: u64 = 1 << 39;
+    pub const CLUSTER_CULLING: u64 = 1 << 40;
+    pub const INVOCATION_MASK: u64 = 1 << 41;
 
     pub const PRIMITIVE_CHAIN: [u64; 13] = [
         DRAW_INDIRECT,
@@ -88,7 +91,10 @@ pub mod stage {
         | ACCELERATION_STRUCTURE_BUILD
         | MICROMAP_BUILD
         | OPTICAL_FLOW
-        | RAY_TRACING_SHADER;
+        | RAY_TRACING_SHADER
+        | SUBPASS_SHADING
+        | CLUSTER_CULLING
+        | INVOCATION_MASK;
 }
 
 pub mod bits {
@@ -125,6 +131,7 @@ pub mod bits {
     pub const OPTICAL_FLOW_WRITE: u64 = 1 << 43;
     pub const SAMPLER_HEAP_READ: u64 = 1 << 57;
     pub const RESOURCE_HEAP_READ: u64 = 1 << 58;
+    pub const INVOCATION_MASK_READ: u64 = 1 << 59;
 
     pub const SHADER_READS: u64 = SHADER_SAMPLED_READ | SHADER_STORAGE_READ;
     pub const SHADER_WRITES: u64 = SHADER_STORAGE_WRITE;
@@ -145,7 +152,8 @@ pub mod bits {
         | OPTICAL_FLOW_READ
         | FRAGMENT_SHADING_RATE_ATTACHMENT_READ
         | SAMPLER_HEAP_READ
-        | RESOURCE_HEAP_READ;
+        | RESOURCE_HEAP_READ
+        | INVOCATION_MASK_READ;
     pub const DEVICE_WRITES: u64 = SHADER_WRITES
         | TRANSFORM_FEEDBACK_WRITE
         | TRANSFORM_FEEDBACK_COUNTER_WRITE
@@ -358,6 +366,11 @@ pub const SHADING_RATE_READ_DETAIL: AccessDetail = AccessDetail::of(
     bits::FRAGMENT_SHADING_RATE_ATTACHMENT_READ,
     bits::NONE,
 );
+pub const INVOCATION_MASK_READ_DETAIL: AccessDetail = AccessDetail::of(
+    stage::INVOCATION_MASK,
+    bits::INVOCATION_MASK_READ,
+    bits::NONE,
+);
 pub const TRANSFORM_FEEDBACK_WRITE_DETAIL: AccessDetail = AccessDetail::of(
     stage::TRANSFORM_FEEDBACK,
     bits::NONE,
@@ -449,6 +462,8 @@ pub fn shader_stage_bits(shader_stage: u32) -> u64 {
         0x40 => stage::TASK_SHADER,
         0x80 => stage::MESH_SHADER,
         0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 => stage::RAY_TRACING_SHADER,
+        0x4000 => stage::SUBPASS_SHADING,
+        0x80000 => stage::CLUSTER_CULLING,
         _ => stage::NONE,
     }
 }

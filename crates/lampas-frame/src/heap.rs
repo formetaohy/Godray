@@ -13,7 +13,7 @@ use crate::access::{self, AccessDetail};
 use crate::capture::{Capture, FrameOp};
 use crate::frame::{
     COMPUTE_BIND_POINT, DrawState, GRAPHICS_BIND_POINT, RAY_TRACING_BIND_POINT, ResourceAccess,
-    ResourceEdge,
+    ResourceEdge, SUBPASS_SHADING_BIND_POINT,
 };
 use crate::span::ResourceSpan;
 
@@ -1089,6 +1089,21 @@ fn active_stages<'a>(
             {
                 let mut visiting = BTreeSet::new();
                 collect_ray_stages(capture, record, entry.device, &mut stages, &mut visiting);
+            }
+        }
+        SUBPASS_SHADING_BIND_POINT => {
+            if let Some(pipeline) = state.subpass_pipeline
+                && let Some(entry) = capture.objects.get(pipeline)
+                && let Object::ComputePipeline(record) = &entry.object
+            {
+                stages.push(Stage {
+                    stage_flags: record.stage.stage,
+                    entry_point: &record.stage.entry_point,
+                    module: record.stage.module,
+                    object: false,
+                    mappings: &record.stage.mappings,
+                    device: entry.device,
+                });
             }
         }
         _ => {}

@@ -766,6 +766,7 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
         flags: 1,
         flags2: 2,
         indirect: None,
+        subpass_shading: None,
     };
     let object = Object::ComputePipeline(pipeline);
     let mut writer = Writer::new();
@@ -1163,4 +1164,130 @@ fn memory_indirect_decompression_and_intel_marker_commands_round_trip() {
     writer.u32(7);
     let command = decode(writer.finish());
     assert_eq!(command.to_string(), "SetPerformanceStreamMarkerINTEL(0x7)");
+}
+
+#[test]
+fn vendor_commands_round_trip_all_fields() {
+    let mut writer = Writer::new();
+    writer.u8(tag::SET_CHECKPOINT);
+    writer.u64(0x7ff0_1234_5678);
+    writer.u8(tag::BIND_INVOCATION_MASK);
+    lampas_model::vulkan::command::put_object(&mut writer, ObjectId::from_raw(17));
+    writer.u32(4);
+    writer.u8(tag::DRAW_CLUSTER);
+    writer.u32(2);
+    writer.u32(3);
+    writer.u32(4);
+    writer.u8(tag::DRAW_CLUSTER_INDIRECT);
+    lampas_model::vulkan::command::put_object(&mut writer, ObjectId::from_raw(18));
+    writer.u64(96);
+    writer.u8(tag::SUBPASS_SHADING);
+    writer.u8(tag::BEGIN_PER_TILE_EXECUTION);
+    writer.u8(tag::END_PER_TILE_EXECUTION);
+    writer.u8(tag::DISPATCH_TILE);
+    writer.u8(tag::BIND_TILE_MEMORY);
+    lampas_model::codec::put_option_u32(&mut writer, Some(19));
+    writer.u8(tag::BIND_TILE_MEMORY);
+    lampas_model::codec::put_option_u32(&mut writer, None);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+
+    let checkpoint = Command::decode(&mut reader).unwrap();
+    assert!(matches!(checkpoint, Command::SetCheckpoint { marker } if marker == 0x7ff0_1234_5678));
+    assert_eq!(checkpoint.to_string(), "SetCheckpointNV(0x7ff012345678)");
+    let mask = Command::decode(&mut reader).unwrap();
+    assert!(matches!(
+        mask,
+        Command::BindInvocationMask { view, layout }
+            if view == ObjectId::from_raw(17) && layout == 4
+    ));
+    assert_eq!(
+        mask.to_string(),
+        "BindInvocationMaskHUAWEI(view #17, layout 4)"
+    );
+    let cluster = Command::decode(&mut reader).unwrap();
+    assert!(matches!(cluster, Command::DrawCluster { group_count } if group_count == [2, 3, 4]));
+    assert!(cluster.is_action());
+    assert_eq!(cluster.to_string(), "DrawClusterHUAWEI(2 x 3 x 4)");
+    let cluster_indirect = Command::decode(&mut reader).unwrap();
+    assert!(matches!(
+        cluster_indirect,
+        Command::DrawClusterIndirect { buffer, offset }
+            if buffer == ObjectId::from_raw(18) && offset == 96
+    ));
+    assert!(cluster_indirect.is_action());
+    assert_eq!(
+        cluster_indirect.to_string(),
+        "DrawClusterIndirectHUAWEI(#18, 96)"
+    );
+    let subpass = Command::decode(&mut reader).unwrap();
+    assert!(matches!(subpass, Command::SubpassShading));
+    assert!(subpass.is_action());
+    assert_eq!(subpass.to_string(), "SubpassShadingHUAWEI");
+    assert!(matches!(
+        Command::decode(&mut reader).unwrap(),
+        Command::BeginPerTileExecution
+    ));
+    assert!(matches!(
+        Command::decode(&mut reader).unwrap(),
+        Command::EndPerTileExecution
+    ));
+    let tile = Command::decode(&mut reader).unwrap();
+    assert!(matches!(tile, Command::DispatchTile));
+    assert!(tile.is_action());
+    assert_eq!(tile.to_string(), "DispatchTileQCOM");
+    let bound = Command::decode(&mut reader).unwrap();
+    assert!(matches!(
+        bound,
+        Command::BindTileMemory { memory } if memory == Some(ObjectId::from_raw(19))
+    ));
+    assert_eq!(bound.to_string(), "BindTileMemoryQCOM(#19)");
+    let unbound = Command::decode(&mut reader).unwrap();
+    assert!(matches!(unbound, Command::BindTileMemory { memory: None }));
+    assert_eq!(unbound.to_string(), "BindTileMemoryQCOM(unbind)");
+    reader.finish().unwrap();
+}
+
+#[test]
+fn begin_rendering_round_trips_tile_shading() {
+    let tile = Some(lampas_model::vulkan::RenderPassTileShading {
+        flags: 3,
+        apron: [16, 8],
+    });
+    let mut writer = Writer::new();
+    writer.u8(tag::BEGIN_RENDERING);
+    writer.u32(0);
+    writer.u32(1);
+    lampas_model::vulkan::command::put_rect(
+        &mut writer,
+        &Rect {
+            offset: [1, 2],
+            extent: [64, 32],
+        },
+    );
+    writer.u32(0);
+    writer.count(0).unwrap();
+    lampas_model::vulkan::command::put_optional_attachment(&mut writer, &None);
+    lampas_model::vulkan::command::put_optional_attachment(&mut writer, &None);
+    lampas_model::vulkan::command::put_optional_shading_rate(&mut writer, &None);
+    lampas_model::vulkan::command::put_optional_rate(&mut writer, &None);
+    lampas_model::vulkan::command::put_optional_tile_shading(&mut writer, &tile);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert!(matches!(
+        command,
+        Command::BeginRendering {
+            area: Rect {
+                offset: [1, 2],
+                extent: [64, 32]
+            },
+            tile_shading: Some(lampas_model::vulkan::RenderPassTileShading {
+                flags: 3,
+                apron: [16, 8]
+            }),
+            ..
+        }
+    ));
 }

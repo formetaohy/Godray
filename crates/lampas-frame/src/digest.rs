@@ -532,6 +532,13 @@ impl Builder<'_> {
                 self.catalog.label(*buffer),
                 self.catalog.label(*count_buffer)
             ),
+            DrawCall::Cluster { group_count } => {
+                format!("cluster(groups={group_count:?})")
+            }
+            DrawCall::ClusterIndirect { buffer, offset } => format!(
+                "clusterIndirect(buffer={} offset={offset})",
+                self.catalog.label(*buffer)
+            ),
             DrawCall::Generated { sequences, action } => {
                 format!("generated(sequences={sequences} action={})", action.name())
             }

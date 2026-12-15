@@ -951,6 +951,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_set_performance_marker_intel: None,
         cmd_set_performance_override_intel: None,
         cmd_set_performance_stream_marker_intel: None,
+        cmd_set_checkpoint_nv: None,
+        cmd_bind_invocation_mask_huawei: None,
+        cmd_draw_cluster_huawei: None,
+        cmd_draw_cluster_indirect_huawei: None,
+        cmd_subpass_shading_huawei: None,
+        cmd_begin_per_tile_execution_qcom: None,
+        cmd_end_per_tile_execution_qcom: None,
+        cmd_dispatch_tile_qcom: None,
+        cmd_bind_tile_memory_qcom: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1250,5 +1259,26 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_set_performance_stream_marker_intel,
         c"vkCmdSetPerformanceStreamMarkerINTEL"
     );
+    extended!(cmd_set_checkpoint_nv, c"vkCmdSetCheckpointNV");
+    extended!(
+        cmd_bind_invocation_mask_huawei,
+        c"vkCmdBindInvocationMaskHUAWEI"
+    );
+    extended!(cmd_draw_cluster_huawei, c"vkCmdDrawClusterHUAWEI");
+    extended!(
+        cmd_draw_cluster_indirect_huawei,
+        c"vkCmdDrawClusterIndirectHUAWEI"
+    );
+    extended!(cmd_subpass_shading_huawei, c"vkCmdSubpassShadingHUAWEI");
+    extended!(
+        cmd_begin_per_tile_execution_qcom,
+        c"vkCmdBeginPerTileExecutionQCOM"
+    );
+    extended!(
+        cmd_end_per_tile_execution_qcom,
+        c"vkCmdEndPerTileExecutionQCOM"
+    );
+    extended!(cmd_dispatch_tile_qcom, c"vkCmdDispatchTileQCOM");
+    extended!(cmd_bind_tile_memory_qcom, c"vkCmdBindTileMemoryQCOM");
     optional
 }

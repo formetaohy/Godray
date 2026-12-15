@@ -5,10 +5,11 @@ use crate::address::{
     BindIndexBuffer3Info, BindTransformFeedbackBuffer2Info, BindVertexBuffer3Info,
     ConditionalRenderingBeginInfo2, CopyDeviceMemoryImageInfo, CopyDeviceMemoryInfo,
     CopyMemoryIndirectInfoKhr, CopyMemoryToImageIndirectInfoKhr, DecompressMemoryInfoExt,
-    DecompressMemoryRegionNv, DeviceAddressRange, DispatchIndirect2Info, DrawIndirect2Info,
-    DrawIndirectCount2Info, MemoryMarkerInfoAmd, PerformanceMarkerInfoIntel,
-    PerformanceOverrideInfoIntel, PerformanceStreamMarkerInfoIntel,
-    STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT, StridedDeviceAddressRange,
+    DecompressMemoryRegionNv, DeviceAddressRange, DispatchIndirect2Info, DispatchTileInfoQcom,
+    DrawIndirect2Info, DrawIndirectCount2Info, MemoryMarkerInfoAmd, PerTileBeginInfoQcom,
+    PerTileEndInfoQcom, PerformanceMarkerInfoIntel, PerformanceOverrideInfoIntel,
+    PerformanceStreamMarkerInfoIntel, STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+    StridedDeviceAddressRange, TileMemoryBindInfoQcom,
 };
 use crate::state;
 
@@ -6862,6 +6863,208 @@ pub unsafe extern "system" fn bind_shading_rate_image(
             }
             let id = state::object_id_of(ObjectKind::ImageView, handle_of(view));
             crate::emit::dynamic::bind_shading_rate_image(entry, id, layout.as_raw() as u32);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn set_checkpoint_nv(
+    command_buffer: vk::CommandBuffer,
+    marker: *const std::ffi::c_void,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(set) =
+                state::next_function(next.cmd_set_checkpoint_nv, "vkCmdSetCheckpointNV")
+            else {
+                return;
+            };
+            unsafe { set(command_buffer, marker) };
+            crate::emit::vendor::set_checkpoint(entry, marker as usize as u64);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn bind_invocation_mask_huawei(
+    command_buffer: vk::CommandBuffer,
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) = state::next_function(
+                next.cmd_bind_invocation_mask_huawei,
+                "vkCmdBindInvocationMaskHUAWEI",
+            ) else {
+                return;
+            };
+            unsafe { bind(command_buffer, view, layout) };
+            let id = if view.is_null() {
+                lampas_core::ObjectId::NONE
+            } else {
+                state::object_id_of(ObjectKind::ImageView, handle_of(view))
+            };
+            crate::emit::vendor::bind_invocation_mask(entry, id, layout.as_raw() as u32);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_cluster_huawei(
+    command_buffer: vk::CommandBuffer,
+    group_count_x: u32,
+    group_count_y: u32,
+    group_count_z: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(draw) =
+                state::next_function(next.cmd_draw_cluster_huawei, "vkCmdDrawClusterHUAWEI")
+            else {
+                return;
+            };
+            unsafe { draw(command_buffer, group_count_x, group_count_y, group_count_z) };
+            crate::emit::vendor::draw_cluster(entry, [group_count_x, group_count_y, group_count_z]);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_cluster_indirect_huawei(
+    command_buffer: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(draw) = state::next_function(
+                next.cmd_draw_cluster_indirect_huawei,
+                "vkCmdDrawClusterIndirectHUAWEI",
+            ) else {
+                return;
+            };
+            unsafe { draw(command_buffer, buffer, offset) };
+            crate::emit::vendor::draw_cluster_indirect(entry, buffer, offset);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn subpass_shading_huawei(command_buffer: vk::CommandBuffer) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(draw) =
+                state::next_function(next.cmd_subpass_shading_huawei, "vkCmdSubpassShadingHUAWEI")
+            else {
+                return;
+            };
+            unsafe { draw(command_buffer) };
+            crate::emit::vendor::subpass_shading(entry);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn begin_per_tile_execution_qcom(
+    command_buffer: vk::CommandBuffer,
+    info: *const PerTileBeginInfoQcom,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(begin) = state::next_function(
+                next.cmd_begin_per_tile_execution_qcom,
+                "vkCmdBeginPerTileExecutionQCOM",
+            ) else {
+                return;
+            };
+            unsafe { begin(command_buffer, info) };
+            if let Some(info) = unsafe { info.as_ref() } {
+                warn_unmodeled_chain("vkCmdBeginPerTileExecutionQCOM", info.p_next);
+            }
+            crate::emit::vendor::begin_per_tile_execution(entry);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn end_per_tile_execution_qcom(
+    command_buffer: vk::CommandBuffer,
+    info: *const PerTileEndInfoQcom,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(end) = state::next_function(
+                next.cmd_end_per_tile_execution_qcom,
+                "vkCmdEndPerTileExecutionQCOM",
+            ) else {
+                return;
+            };
+            unsafe { end(command_buffer, info) };
+            if let Some(info) = unsafe { info.as_ref() } {
+                warn_unmodeled_chain("vkCmdEndPerTileExecutionQCOM", info.p_next);
+            }
+            crate::emit::vendor::end_per_tile_execution(entry);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn dispatch_tile_qcom(
+    command_buffer: vk::CommandBuffer,
+    info: *const DispatchTileInfoQcom,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(dispatch) =
+                state::next_function(next.cmd_dispatch_tile_qcom, "vkCmdDispatchTileQCOM")
+            else {
+                return;
+            };
+            unsafe { dispatch(command_buffer, info) };
+            if let Some(info) = unsafe { info.as_ref() } {
+                warn_unmodeled_chain("vkCmdDispatchTileQCOM", info.p_next);
+            }
+            crate::emit::vendor::dispatch_tile(entry);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn bind_tile_memory_qcom(
+    command_buffer: vk::CommandBuffer,
+    info: *const TileMemoryBindInfoQcom,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) =
+                state::next_function(next.cmd_bind_tile_memory_qcom, "vkCmdBindTileMemoryQCOM")
+            else {
+                return;
+            };
+            unsafe { bind(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            warn_unmodeled_chain("vkCmdBindTileMemoryQCOM", info.p_next);
+            let memory = if info.memory.is_null() {
+                None
+            } else {
+                Some(state::object_id_of(
+                    ObjectKind::Memory,
+                    handle_of(info.memory),
+                ))
+            };
+            crate::emit::vendor::bind_tile_memory(entry, memory);
         },
         || {},
     );

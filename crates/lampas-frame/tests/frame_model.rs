@@ -372,6 +372,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             dependencies: Vec::new(),
             correlation_masks: Vec::new(),
             density_map: None,
+            tile_shading: None,
         }),
     );
     capture.objects.insert(
@@ -854,5 +855,234 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
             .events
             .iter()
             .all(|event| !event.label.contains("binding point"))
+    );
+}
+
+#[test]
+fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
+    let mut capture = base_capture();
+    let image = id(70);
+    let view = id(71);
+    let pipeline = id(72);
+    let memory = id(73);
+    capture.objects.insert(
+        image,
+        Some(0),
+        "mask image".to_owned(),
+        Object::Image(Image {
+            extent: [16, 16, 1],
+            format: 37,
+            external_format: None,
+            external_properties: None,
+            migration_format: None,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x0004_0000,
+            flags: 0,
+            tiling: 0,
+            image_type: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            downsample_factors: None,
+            optical_flow_usage: None,
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+        }),
+    );
+    capture.objects.insert(
+        view,
+        Some(0),
+        "mask view".to_owned(),
+        Object::ImageView(ImageView {
+            image,
+            format: 37,
+            view_type: 1,
+            aspects: 1,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+            components: [0; 4],
+            flags: 0,
+            usage: None,
+            min_lod: None,
+            slice: None,
+            ycbcr_conversion: None,
+        }),
+    );
+    capture.objects.insert(
+        pipeline,
+        Some(0),
+        "subpass pipeline".to_owned(),
+        Object::ComputePipeline(lampas_model::vulkan::ComputePipeline {
+            layout: ObjectId::NONE,
+            stage: lampas_model::vulkan::PipelineStage {
+                stage: 0x4000,
+                module: ObjectId::NONE,
+                entry_point: "main".to_owned(),
+                specialization: Default::default(),
+                mappings: Vec::new(),
+            },
+            flags: 0,
+            flags2: 0,
+            indirect: None,
+            subpass_shading: Some(lampas_model::vulkan::SubpassShadingPipeline {
+                render_pass: ObjectId::NONE,
+                subpass: 0,
+            }),
+        }),
+    );
+    capture.objects.insert(
+        memory,
+        Some(0),
+        "tile memory".to_owned(),
+        Object::Memory(lampas_model::vulkan::Memory {
+            allocation_size: 4096,
+            memory_type_index: 0,
+            dedicated: None,
+            external: None,
+        }),
+    );
+    submit(
+        &mut capture,
+        vec![
+            Command::BindInvocationMask { view, layout: 1 },
+            Command::BindPipeline {
+                bind_point: 1_000_369_003,
+                pipeline,
+            },
+            Command::SubpassShading,
+            Command::BindPipeline {
+                bind_point: 0,
+                pipeline,
+            },
+            Command::DrawCluster {
+                group_count: [2, 3, 4],
+            },
+            Command::DrawClusterIndirect {
+                buffer: buffer(),
+                offset: 8,
+            },
+            Command::TraceRays {
+                raygen: Default::default(),
+                miss: Default::default(),
+                hit: Default::default(),
+                callable: Default::default(),
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            Command::BindInvocationMask {
+                view: ObjectId::NONE,
+                layout: 0,
+            },
+            Command::Draw {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            Command::BindTileMemory {
+                memory: Some(memory),
+            },
+            Command::BeginPerTileExecution,
+            Command::DispatchTile,
+            Command::EndPerTileExecution,
+            Command::SetCheckpoint { marker: 0x1234 },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let subpass = frame
+        .events
+        .iter()
+        .find(|event| event.label == "SubpassShadingHUAWEI")
+        .expect("subpass shading event");
+    assert_eq!(subpass.kind, EventKind::Dispatch);
+    assert_eq!(subpass.bind_point, 1_000_369_003);
+    assert_eq!(subpass.pipeline, Some(pipeline));
+    let cluster = frame
+        .events
+        .iter()
+        .find(|event| event.label == "DrawClusterHUAWEI(2 x 3 x 4)")
+        .expect("cluster draw event");
+    assert_eq!(cluster.kind, EventKind::Draw);
+    assert_eq!(
+        cluster.draw,
+        Some(lampas_frame::DrawCall::Cluster {
+            group_count: [2, 3, 4]
+        })
+    );
+    assert!(cluster.edges.iter().all(|edge| edge.resource != image));
+    let trace = frame
+        .events
+        .iter()
+        .find(|event| event.label == "TraceRays(4 x 4 x 1)")
+        .expect("ray tracing dispatch event");
+    let mask = trace
+        .edges
+        .iter()
+        .find(|edge| edge.resource == image)
+        .expect("trace rays reads invocation mask");
+    assert_eq!(mask.access, ResourceAccess::Read);
+    assert_eq!(
+        mask.detail.stage,
+        lampas_frame::access::stage::INVOCATION_MASK
+    );
+    assert_eq!(
+        mask.detail.reads,
+        lampas_frame::access::bits::INVOCATION_MASK_READ
+    );
+    let indirect = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("DrawClusterIndirectHUAWEI"))
+        .expect("cluster indirect event");
+    assert_eq!(
+        indirect.draw,
+        Some(lampas_frame::DrawCall::ClusterIndirect {
+            buffer: buffer(),
+            offset: 8
+        })
+    );
+    assert!(
+        indirect
+            .edges
+            .iter()
+            .any(|edge| { edge.resource == buffer() && edge.access == ResourceAccess::Read })
+    );
+    let draw = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("Draw("))
+        .expect("regular draw event");
+    assert!(draw.edges.iter().all(|edge| edge.resource != image));
+    let tile = frame
+        .events
+        .iter()
+        .find(|event| event.label == "DispatchTileQCOM")
+        .expect("dispatch tile event");
+    assert_eq!(tile.kind, EventKind::Dispatch);
+    assert_eq!(tile.bind_point, 1);
+    assert!(frame.events.iter().any(|event| {
+        event.label.contains("BindTileMemoryQCOM") && event.kind == EventKind::Bind
+    }));
+    assert!(frame.events.iter().any(|event| {
+        event.label == "SetCheckpointNV(0x1234)" && event.kind == EventKind::Marker
+    }));
+    assert!(
+        frame
+            .events
+            .iter()
+            .any(|event| event.label == "BeginPerTileExecutionQCOM")
+    );
+    assert!(
+        frame
+            .events
+            .iter()
+            .any(|event| event.label == "EndPerTileExecutionQCOM")
     );
 }

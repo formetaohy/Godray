@@ -1568,8 +1568,10 @@ impl Replayer {
         let mut inheritance = vk::CommandBufferInheritanceInfo::default();
         let mut flags = vk::CommandBufferUsageFlags::from_raw(usage)
             & vk::CommandBufferUsageFlags::SIMULTANEOUS_USE;
+        let mut tile_shading = None;
         match recorded {
             Some(recorded) => {
+                tile_shading = recorded.tile_shading;
                 if recorded.render_pass.raw() != 0 {
                     let render_pass = self
                         .scene
@@ -1623,46 +1625,78 @@ impl Replayer {
                         recorded.pipeline_statistics,
                     ));
             }
-            None => match passes.last().cloned() {
-                Some(PassState::RenderPass {
-                    render_pass,
-                    framebuffer,
-                    subpass,
-                    ..
-                }) => {
-                    inheritance = inheritance
-                        .render_pass(render_pass)
-                        .subpass(subpass)
-                        .framebuffer(framebuffer);
-                    flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+            None => {
+                match passes.last().cloned() {
+                    Some(PassState::RenderPass {
+                        render_pass,
+                        framebuffer,
+                        subpass,
+                        render_pass_id,
+                        ..
+                    }) => {
+                        tile_shading = capture.objects.get(render_pass_id).and_then(|entry| {
+                            match &entry.object {
+                                Object::RenderPass(pass) => pass.tile_shading,
+                                _ => None,
+                            }
+                        });
+                        inheritance = inheritance
+                            .render_pass(render_pass)
+                            .subpass(subpass)
+                            .framebuffer(framebuffer);
+                        flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                    }
+                    Some(PassState::DynamicRendering {
+                        flags: rendering_flags,
+                        view_mask,
+                        colors: formats,
+                        depth,
+                        stencil,
+                        samples,
+                        begin,
+                        ..
+                    }) => {
+                        if let Command::BeginRendering {
+                            tile_shading: Some(tile),
+                            ..
+                        } = begin.as_ref()
+                        {
+                            tile_shading = Some(*tile);
+                        }
+                        colors.extend(formats);
+                        rendering = rendering
+                            .flags(
+                                rendering_flags
+                                    & !(vk::RenderingFlags::SUSPENDING
+                                        | vk::RenderingFlags::RESUMING
+                                        | vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS),
+                            )
+                            .view_mask(view_mask)
+                            .color_attachment_formats(&colors)
+                            .depth_attachment_format(depth)
+                            .stencil_attachment_format(stencil)
+                            .rasterization_samples(samples);
+                        inheritance = inheritance.push_next(&mut rendering);
+                        flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                    }
+                    None => {}
                 }
-                Some(PassState::DynamicRendering {
-                    flags: rendering_flags,
-                    view_mask,
-                    colors: formats,
-                    depth,
-                    stencil,
-                    samples,
-                    ..
-                }) => {
-                    colors.extend(formats);
-                    rendering = rendering
-                        .flags(
-                            rendering_flags
-                                & !(vk::RenderingFlags::SUSPENDING
-                                    | vk::RenderingFlags::RESUMING
-                                    | vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS),
-                        )
-                        .view_mask(view_mask)
-                        .color_attachment_formats(&colors)
-                        .depth_attachment_format(depth)
-                        .stencil_attachment_format(stencil)
-                        .rasterization_samples(samples);
-                    inheritance = inheritance.push_next(&mut rendering);
-                    flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
-                }
-                None => {}
-            },
+            }
+        }
+        let mut tile_info =
+            tile_shading.map(|tile| crate::address::RenderPassTileShadingCreateInfoQcom {
+                s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM,
+                p_next: std::ptr::null(),
+                flags: tile.flags,
+                apron: vk::Extent2D {
+                    width: tile.apron[0],
+                    height: tile.apron[1],
+                },
+            });
+        if let Some(tile) = tile_info.as_mut() {
+            tile.p_next = inheritance.p_next;
+            inheritance.p_next =
+                (tile as *const crate::address::RenderPassTileShadingCreateInfoQcom).cast();
         }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(flags)
@@ -1921,6 +1955,14 @@ impl Replayer {
                     *self
                         .scene
                         .ray_tracing_pipelines
+                        .get(pipeline)
+                        .ok_or(Error::MissingObject(pipeline.raw()))?
+                } else if *bind_point
+                    == vk::PipelineBindPoint::SUBPASS_SHADING_HUAWEI.as_raw() as u32
+                {
+                    *self
+                        .scene
+                        .compute_pipelines
                         .get(pipeline)
                         .ok_or(Error::MissingObject(pipeline.raw()))?
                 } else {
@@ -2932,6 +2974,93 @@ impl Replayer {
                         source: result,
                     });
                 }
+            }
+            Command::SetCheckpoint { marker } => {
+                let Some(call) = self.realm().optional.cmd_set_checkpoint_nv else {
+                    return Err(Error::MissingExtension(
+                        "VK_NV_device_diagnostic_checkpoints",
+                    ));
+                };
+                unsafe { call(buffer, *marker as usize as *const std::ffi::c_void) };
+            }
+            Command::BindInvocationMask { view, layout } => {
+                let Some(call) = self.realm().optional.cmd_bind_invocation_mask_huawei else {
+                    return Err(Error::MissingExtension("VK_HUAWEI_invocation_mask"));
+                };
+                let handle = if view.is_none() {
+                    vk::ImageView::null()
+                } else {
+                    self.scene.view(*view)?
+                };
+                let layout = crate::context::image_layout(*layout);
+                unsafe { call(buffer, handle, layout) };
+            }
+            Command::DrawCluster { group_count } => {
+                let Some(call) = self.realm().optional.cmd_draw_cluster_huawei else {
+                    return Err(Error::MissingExtension("VK_HUAWEI_cluster_culling_shader"));
+                };
+                unsafe { call(buffer, group_count[0], group_count[1], group_count[2]) };
+            }
+            Command::DrawClusterIndirect {
+                buffer: source,
+                offset,
+            } => {
+                let Some(call) = self.realm().optional.cmd_draw_cluster_indirect_huawei else {
+                    return Err(Error::MissingExtension("VK_HUAWEI_cluster_culling_shader"));
+                };
+                let handle = self.scene.buffer(*source)?;
+                unsafe { call(buffer, handle, *offset) };
+            }
+            Command::SubpassShading => {
+                let Some(call) = self.realm().optional.cmd_subpass_shading_huawei else {
+                    return Err(Error::MissingExtension("VK_HUAWEI_subpass_shading"));
+                };
+                unsafe { call(buffer) };
+            }
+            Command::BeginPerTileExecution => {
+                let Some(call) = self.realm().optional.cmd_begin_per_tile_execution_qcom else {
+                    return Err(Error::MissingExtension("VK_QCOM_tile_shading"));
+                };
+                let info = crate::address::PerTileBeginInfoQcom {
+                    s_type: crate::address::STRUCTURE_TYPE_PER_TILE_BEGIN_INFO_QCOM,
+                    p_next: std::ptr::null(),
+                };
+                unsafe { call(buffer, &info) };
+            }
+            Command::EndPerTileExecution => {
+                let Some(call) = self.realm().optional.cmd_end_per_tile_execution_qcom else {
+                    return Err(Error::MissingExtension("VK_QCOM_tile_shading"));
+                };
+                let info = crate::address::PerTileEndInfoQcom {
+                    s_type: crate::address::STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM,
+                    p_next: std::ptr::null(),
+                };
+                unsafe { call(buffer, &info) };
+            }
+            Command::DispatchTile => {
+                let Some(call) = self.realm().optional.cmd_dispatch_tile_qcom else {
+                    return Err(Error::MissingExtension("VK_QCOM_tile_shading"));
+                };
+                let info = crate::address::DispatchTileInfoQcom {
+                    s_type: crate::address::STRUCTURE_TYPE_DISPATCH_TILE_INFO_QCOM,
+                    p_next: std::ptr::null(),
+                };
+                unsafe { call(buffer, &info) };
+            }
+            Command::BindTileMemory { memory } => {
+                let Some(call) = self.realm().optional.cmd_bind_tile_memory_qcom else {
+                    return Err(Error::MissingExtension("VK_QCOM_tile_memory_heap"));
+                };
+                let handle = match memory {
+                    Some(memory) => self.scene.memory(*memory)?,
+                    None => vk::DeviceMemory::null(),
+                };
+                let info = crate::address::TileMemoryBindInfoQcom {
+                    s_type: crate::address::STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM,
+                    p_next: std::ptr::null(),
+                    memory: handle,
+                };
+                unsafe { call(buffer, &info) };
             }
             Command::CopyMemory { regions } => {
                 let Some(call) = self.realm().optional.cmd_copy_memory else {
@@ -4727,6 +4856,7 @@ impl Replayer {
             stencil,
             shading_rate,
             density_map,
+            tile_shading,
         } = command
         else {
             unreachable!("dynamic rendering begin requires a begin rendering command");
@@ -4821,6 +4951,16 @@ impl Replayer {
                 )
             })
             .transpose()?;
+        let mut tile_info =
+            tile_shading.map(|tile| crate::address::RenderPassTileShadingCreateInfoQcom {
+                s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM,
+                p_next: std::ptr::null(),
+                flags: tile.flags,
+                apron: vk::Extent2D {
+                    width: tile.apron[0],
+                    height: tile.apron[1],
+                },
+            });
         let mut info = vk::RenderingInfo::default()
             .flags(vk::RenderingFlags::from_raw(*flags))
             .render_area(rect(area))
@@ -4838,6 +4978,11 @@ impl Replayer {
         }
         if let Some(density) = density_map_info.as_mut() {
             info = info.push_next(density);
+        }
+        if let Some(tile) = tile_info.as_mut() {
+            tile.p_next = info.p_next;
+            info.p_next =
+                (tile as *const crate::address::RenderPassTileShadingCreateInfoQcom).cast();
         }
         unsafe { self.realm().device.cmd_begin_rendering(buffer, &info) };
         self.in_rendering = true;
@@ -9532,6 +9677,7 @@ fn same_rendering_instance(a: &Command, b: &Command) -> bool {
             stencil: a_stencil,
             shading_rate: a_rate,
             density_map: a_density,
+            tile_shading: a_tile,
             ..
         },
         Command::BeginRendering {
@@ -9543,6 +9689,7 @@ fn same_rendering_instance(a: &Command, b: &Command) -> bool {
             stencil: b_stencil,
             shading_rate: b_rate,
             density_map: b_density,
+            tile_shading: b_tile,
             ..
         },
     ) = (a, b)
@@ -9572,6 +9719,7 @@ fn same_rendering_instance(a: &Command, b: &Command) -> bool {
             == b_rate.map(|rate| (rate.view, rate.layout, rate.texel_size))
         && a_density.map(|rate| (rate.view, rate.layout))
             == b_density.map(|rate| (rate.view, rate.layout))
+        && a_tile == b_tile
 }
 
 fn same_attachment(a: &Attachment, b: &Attachment) -> bool {

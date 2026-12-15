@@ -301,3 +301,58 @@ fn object_decode_rejects_unknown_tags_out_of_range_fields_and_missing_dimensions
         })
     ));
 }
+
+#[test]
+fn tile_shading_render_pass_and_subpass_shading_pipeline_round_trip() {
+    let render_pass = lampas_model::vulkan::RenderPass {
+        flags: 2,
+        attachments: Vec::new(),
+        subpasses: Vec::new(),
+        dependencies: Vec::new(),
+        correlation_masks: Vec::new(),
+        density_map: None,
+        tile_shading: Some(lampas_model::vulkan::RenderPassTileShading {
+            flags: 3,
+            apron: [12, 8],
+        }),
+    };
+    let Object::RenderPass(decoded) = round_trip_object(Object::RenderPass(render_pass)) else {
+        panic!("expected render pass object");
+    };
+    assert_eq!(
+        decoded.tile_shading,
+        Some(lampas_model::vulkan::RenderPassTileShading {
+            flags: 3,
+            apron: [12, 8],
+        })
+    );
+
+    let pipeline = lampas_model::vulkan::ComputePipeline {
+        layout: ObjectId::from_raw(3),
+        stage: lampas_model::vulkan::PipelineStage {
+            stage: 0x4000,
+            module: ObjectId::from_raw(4),
+            entry_point: "main".to_owned(),
+            specialization: Default::default(),
+            mappings: Vec::new(),
+        },
+        flags: 1,
+        flags2: 2,
+        indirect: None,
+        subpass_shading: Some(lampas_model::vulkan::SubpassShadingPipeline {
+            render_pass: ObjectId::from_raw(9),
+            subpass: 1,
+        }),
+    };
+    let Object::ComputePipeline(decoded) = round_trip_object(Object::ComputePipeline(pipeline))
+    else {
+        panic!("expected compute pipeline object");
+    };
+    assert_eq!(
+        decoded.subpass_shading,
+        Some(lampas_model::vulkan::SubpassShadingPipeline {
+            render_pass: ObjectId::from_raw(9),
+            subpass: 1,
+        })
+    );
+}

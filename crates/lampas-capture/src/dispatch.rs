@@ -799,6 +799,23 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDebugMarkerSetObjectNameEXT" => {
             entry(crate::object::debug_marker_set_object_name as *const ())
         }
+        b"vkCmdSetCheckpointNV" => entry(crate::command::set_checkpoint_nv as *const ()),
+        b"vkCmdBindInvocationMaskHUAWEI" => {
+            entry(crate::command::bind_invocation_mask_huawei as *const ())
+        }
+        b"vkCmdDrawClusterHUAWEI" => entry(crate::command::draw_cluster_huawei as *const ()),
+        b"vkCmdDrawClusterIndirectHUAWEI" => {
+            entry(crate::command::draw_cluster_indirect_huawei as *const ())
+        }
+        b"vkCmdSubpassShadingHUAWEI" => entry(crate::command::subpass_shading_huawei as *const ()),
+        b"vkCmdBeginPerTileExecutionQCOM" => {
+            entry(crate::command::begin_per_tile_execution_qcom as *const ())
+        }
+        b"vkCmdEndPerTileExecutionQCOM" => {
+            entry(crate::command::end_per_tile_execution_qcom as *const ())
+        }
+        b"vkCmdDispatchTileQCOM" => entry(crate::command::dispatch_tile_qcom as *const ()),
+        b"vkCmdBindTileMemoryQCOM" => entry(crate::command::bind_tile_memory_qcom as *const ()),
         _ => crate::coverage::trap(name.to_bytes()),
     }
 }

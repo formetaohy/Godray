@@ -9,8 +9,9 @@ use lampas_model::vulkan::{
     CustomBorderColorOp, DeviceInfo, DeviceQueue, DriverState, HostDescriptorRange,
     HostDescriptorWrite, ImageLayout, Indirect2Dispatch, InstanceInfo, LayoutRange,
     LinearImageMemory, MAX_DRIVER_STATE_BYTES, MemoryBinding, PhysicalDeviceInfo, QueryPoolReset,
-    QueueInfo, RecordingBegin, ResourceDescriptor, SbtRegion, SemaphoreExternal, ShaderMapping,
-    SubresourceMemory, SubresourceRange,
+    QueueInfo, RecordingBegin, RecordingInheritance, RenderPassTileShading, RenderingInheritance,
+    ResourceDescriptor, SbtRegion, SemaphoreExternal, ShaderMapping, SubresourceMemory,
+    SubresourceRange,
 };
 use lampas_model::{Error, Record};
 
@@ -359,6 +360,7 @@ fn object_created_record_round_trips_wrapped_objects() {
                     offset: 64,
                     size: 128,
                 }),
+                subpass_shading: None,
             })),
         },
         Record::ObjectCreated {
@@ -652,4 +654,38 @@ fn record_decode_rejects_unknown_chunk_truncated_payload_and_trailing_bytes() {
     let mut payload = 7_u32.to_le_bytes().to_vec();
     payload.push(1);
     assert!(Record::decode(ids::FRAME_END, &payload).is_err());
+}
+
+#[test]
+fn recording_inheritance_round_trips_tile_shading() {
+    let record = Record::CommandBuffer {
+        id: ObjectId::from_raw(8),
+        recording: 15,
+        level: 1,
+        begin: RecordingBegin {
+            usage: 1,
+            inheritance: Some(RecordingInheritance {
+                render_pass: ObjectId::NONE,
+                subpass: 1,
+                framebuffer: ObjectId::NONE,
+                occlusion_query: true,
+                query_flags: 2,
+                pipeline_statistics: 4,
+                rendering: Some(RenderingInheritance {
+                    flags: 1,
+                    view_mask: 3,
+                    color_formats: vec![37, 44],
+                    depth_format: 126,
+                    stencil_format: 127,
+                    rasterization_samples: 4,
+                }),
+                tile_shading: Some(RenderPassTileShading {
+                    flags: 3,
+                    apron: [16, 8],
+                }),
+            }),
+        },
+    };
+    let decoded = round_trip(&record);
+    assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
 }

@@ -4,7 +4,7 @@ use lampas_image::ClearValue;
 use lampas_model::codec::put_clear;
 use lampas_model::vulkan::command::{
     put_attachment, put_object, put_optional_attachment, put_optional_rate,
-    put_optional_shading_rate, put_pass_locations, put_rect, tag,
+    put_optional_shading_rate, put_optional_tile_shading, put_pass_locations, put_rect, tag,
 };
 use lampas_model::vulkan::{Attachment, Object, PassSampleLocations, Rect, SampleLocation};
 
@@ -175,6 +175,7 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
             layout: density.image_layout.as_raw() as u32,
         })
     });
+    let tile_shading = crate::translate::tile_shading(info.p_next);
     let flags = info.flags.as_raw();
     let layer_count = info.layer_count;
     let view_mask = info.view_mask;
@@ -243,6 +244,7 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
         {
             state.use_resource(image);
         }
+        put_optional_tile_shading(writer, &tile_shading);
         state.colors = ColorState::Views(color_views);
     });
 }

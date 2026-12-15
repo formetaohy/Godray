@@ -374,6 +374,7 @@ pub fn bind_pipeline(
         vk::PipelineBindPoint::GRAPHICS => ObjectKind::GraphicsPipeline,
         vk::PipelineBindPoint::COMPUTE => ObjectKind::ComputePipeline,
         vk::PipelineBindPoint::RAY_TRACING_KHR => ObjectKind::RayTracingPipeline,
+        vk::PipelineBindPoint::SUBPASS_SHADING_HUAWEI => ObjectKind::ComputePipeline,
         _ => {
             state::warning_now(format!(
                 "vkCmdBindPipeline used bind point {}, which lampas cannot model, so the binding was not recorded",

@@ -9,14 +9,15 @@ use crate::state::{self, tables};
 fn bind_points_for_stage_mask(stage_mask: vk::ShaderStageFlags) -> Vec<vk::PipelineBindPoint> {
     let graphics_stages = vk::ShaderStageFlags::ALL_GRAPHICS
         | vk::ShaderStageFlags::TASK_EXT
-        | vk::ShaderStageFlags::MESH_EXT;
+        | vk::ShaderStageFlags::MESH_EXT
+        | vk::ShaderStageFlags::CLUSTER_CULLING_HUAWEI;
     let ray_tracing_stages = vk::ShaderStageFlags::RAYGEN_KHR
         | vk::ShaderStageFlags::ANY_HIT_KHR
         | vk::ShaderStageFlags::CLOSEST_HIT_KHR
         | vk::ShaderStageFlags::MISS_KHR
         | vk::ShaderStageFlags::INTERSECTION_KHR
         | vk::ShaderStageFlags::CALLABLE_KHR;
-    let mut bind_points = Vec::with_capacity(3);
+    let mut bind_points = Vec::with_capacity(4);
     if stage_mask.intersects(graphics_stages) {
         bind_points.push(vk::PipelineBindPoint::GRAPHICS);
     }
@@ -25,6 +26,9 @@ fn bind_points_for_stage_mask(stage_mask: vk::ShaderStageFlags) -> Vec<vk::Pipel
     }
     if stage_mask.intersects(ray_tracing_stages) {
         bind_points.push(vk::PipelineBindPoint::RAY_TRACING_KHR);
+    }
+    if stage_mask.contains(vk::ShaderStageFlags::SUBPASS_SHADING_HUAWEI) {
+        bind_points.push(vk::PipelineBindPoint::SUBPASS_SHADING_HUAWEI);
     }
     bind_points
 }

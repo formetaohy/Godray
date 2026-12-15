@@ -19,6 +19,7 @@ pub mod rt;
 pub mod sync;
 pub mod transfer;
 pub mod transform;
+pub mod vendor;
 
 pub fn subresource_range(range: &vk::ImageSubresourceRange) -> SubresourceRange {
     SubresourceRange {

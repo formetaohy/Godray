@@ -553,6 +553,9 @@ impl Plan {
             DrawCall::Generated { .. } => {
                 return Err(Error::UnsupportedGenerated { event });
             }
+            DrawCall::Cluster { .. } | DrawCall::ClusterIndirect { .. } => {
+                return Err(Error::UnsupportedDraw("cluster culling"));
+            }
         };
         if indexed && index.is_none() {
             return Err(Error::UnsupportedDraw(

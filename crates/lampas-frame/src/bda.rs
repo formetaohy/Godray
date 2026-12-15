@@ -416,6 +416,7 @@ mod tests {
                 flags: 0,
                 flags2: 0,
                 indirect: None,
+                subpass_shading: None,
             }),
         );
         (capture, pipeline)

@@ -3,10 +3,11 @@ use lampas_core::binary::{Reader, Writer};
 use lampas_image::ClearValue;
 
 use crate::codec::{
-    get_bytes, get_clear, get_ints, get_option_u64, get_uints, get_vec, put_clear, put_ints,
-    put_option_u64, put_uints, put_vec,
+    get_bytes, get_clear, get_ints, get_option_u32, get_option_u64, get_uints, get_vec, put_clear,
+    put_ints, put_option_u64, put_uints, put_vec,
 };
 use crate::error::{Error, Result};
+use crate::vulkan::RenderPassTileShading;
 use crate::vulkan::indirect::GeneratedCommandsInfo;
 use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
@@ -269,6 +270,15 @@ pub mod tag {
     pub const SET_PERFORMANCE_MARKER_INTEL: u8 = 96;
     pub const SET_PERFORMANCE_OVERRIDE_INTEL: u8 = 97;
     pub const SET_PERFORMANCE_STREAM_MARKER_INTEL: u8 = 98;
+    pub const SET_CHECKPOINT: u8 = 99;
+    pub const BIND_INVOCATION_MASK: u8 = 100;
+    pub const DRAW_CLUSTER: u8 = 101;
+    pub const DRAW_CLUSTER_INDIRECT: u8 = 102;
+    pub const SUBPASS_SHADING: u8 = 103;
+    pub const BEGIN_PER_TILE_EXECUTION: u8 = 104;
+    pub const END_PER_TILE_EXECUTION: u8 = 105;
+    pub const DISPATCH_TILE: u8 = 106;
+    pub const BIND_TILE_MEMORY: u8 = 107;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -573,6 +583,7 @@ pub enum Command {
         stencil: Option<Attachment>,
         shading_rate: Option<ShadingRateAttachment>,
         density_map: Option<RateAttachment>,
+        tile_shading: Option<RenderPassTileShading>,
     },
     EndRendering,
     BindPipeline {
@@ -1065,6 +1076,27 @@ pub enum Command {
     SetPerformanceStreamMarkerIntel {
         marker: u32,
     },
+    SetCheckpoint {
+        marker: u64,
+    },
+    BindInvocationMask {
+        view: ObjectId,
+        layout: u32,
+    },
+    DrawCluster {
+        group_count: [u32; 3],
+    },
+    DrawClusterIndirect {
+        buffer: ObjectId,
+        offset: u64,
+    },
+    SubpassShading,
+    BeginPerTileExecution,
+    EndPerTileExecution,
+    DispatchTile,
+    BindTileMemory {
+        memory: Option<ObjectId>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1330,6 +1362,29 @@ fn get_optional_shading_rate(reader: &mut Reader<'_>) -> Result<Option<ShadingRa
             view: get_object(reader)?,
             layout: reader.u32()?,
             texel_size: [reader.u32()?, reader.u32()?],
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn put_optional_tile_shading(writer: &mut Writer, tile: &Option<RenderPassTileShading>) {
+    match tile {
+        Some(tile) => {
+            writer.bool(true);
+            writer.u32(tile.flags);
+            writer.u32(tile.apron[0]);
+            writer.u32(tile.apron[1]);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_tile_shading(reader: &mut Reader<'_>) -> Result<Option<RenderPassTileShading>> {
+    if reader.bool()? {
+        Ok(Some(RenderPassTileShading {
+            flags: reader.u32()?,
+            apron: [reader.u32()?, reader.u32()?],
         }))
     } else {
         Ok(None)
@@ -2310,6 +2365,15 @@ impl Command {
             | Self::SetPerformanceMarkerIntel { .. }
             | Self::SetPerformanceOverrideIntel { .. }
             | Self::SetPerformanceStreamMarkerIntel { .. }
+            | Self::SetCheckpoint { .. }
+            | Self::BindInvocationMask { .. }
+            | Self::DrawCluster { .. }
+            | Self::DrawClusterIndirect { .. }
+            | Self::SubpassShading
+            | Self::BeginPerTileExecution
+            | Self::EndPerTileExecution
+            | Self::DispatchTile
+            | Self::BindTileMemory { .. }
             | Self::NextSubpass { .. }
             | Self::EndRenderPass
             | Self::EndRendering
@@ -2369,6 +2433,10 @@ impl Command {
             self,
             Self::Draw { .. }
                 | Self::DrawIndexed { .. }
+                | Self::DrawCluster { .. }
+                | Self::DrawClusterIndirect { .. }
+                | Self::SubpassShading
+                | Self::DispatchTile
                 | Self::DrawIndirect { .. }
                 | Self::DrawIndirectCount { .. }
                 | Self::DrawIndirectByteCount { .. }
@@ -2466,6 +2534,7 @@ impl Command {
                 stencil: get_optional_attachment(reader)?,
                 shading_rate: get_optional_shading_rate(reader)?,
                 density_map: get_optional_rate(reader)?,
+                tile_shading: get_optional_tile_shading(reader)?,
             },
             tag::END_RENDERING => Self::EndRendering,
             tag::BIND_PIPELINE => Self::BindPipeline {
@@ -3028,6 +3097,27 @@ impl Command {
             },
             tag::SET_PERFORMANCE_STREAM_MARKER_INTEL => Self::SetPerformanceStreamMarkerIntel {
                 marker: reader.u32()?,
+            },
+            tag::SET_CHECKPOINT => Self::SetCheckpoint {
+                marker: reader.u64()?,
+            },
+            tag::BIND_INVOCATION_MASK => Self::BindInvocationMask {
+                view: get_object(reader)?,
+                layout: reader.u32()?,
+            },
+            tag::DRAW_CLUSTER => Self::DrawCluster {
+                group_count: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            tag::DRAW_CLUSTER_INDIRECT => Self::DrawClusterIndirect {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+            },
+            tag::SUBPASS_SHADING => Self::SubpassShading,
+            tag::BEGIN_PER_TILE_EXECUTION => Self::BeginPerTileExecution,
+            tag::END_PER_TILE_EXECUTION => Self::EndPerTileExecution,
+            tag::DISPATCH_TILE => Self::DispatchTile,
+            tag::BIND_TILE_MEMORY => Self::BindTileMemory {
+                memory: get_option_u32(reader)?.map(ObjectId::from_raw),
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -3851,6 +3941,32 @@ impl std::fmt::Display for Command {
             Self::SetPerformanceStreamMarkerIntel { marker } => {
                 write!(formatter, "SetPerformanceStreamMarkerINTEL({marker:#x})")
             }
+            Self::SetCheckpoint { marker } => {
+                write!(formatter, "SetCheckpointNV({marker:#x})")
+            }
+            Self::BindInvocationMask { view, layout } => write!(
+                formatter,
+                "BindInvocationMaskHUAWEI(view #{view}, layout {layout})"
+            ),
+            Self::DrawCluster { group_count } => write!(
+                formatter,
+                "DrawClusterHUAWEI({} x {} x {})",
+                group_count[0], group_count[1], group_count[2]
+            ),
+            Self::DrawClusterIndirect { buffer, offset } => {
+                write!(formatter, "DrawClusterIndirectHUAWEI(#{buffer}, {offset})")
+            }
+            Self::SubpassShading => formatter.write_str("SubpassShadingHUAWEI"),
+            Self::BeginPerTileExecution => formatter.write_str("BeginPerTileExecutionQCOM"),
+            Self::EndPerTileExecution => formatter.write_str("EndPerTileExecutionQCOM"),
+            Self::DispatchTile => formatter.write_str("DispatchTileQCOM"),
+            Self::BindTileMemory { memory } => write!(
+                formatter,
+                "BindTileMemoryQCOM({})",
+                memory
+                    .map(|memory| format!("#{memory}"))
+                    .unwrap_or_else(|| "unbind".to_owned())
+            ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(
                     formatter,

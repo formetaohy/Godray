@@ -1037,6 +1037,12 @@ pub struct PipelineFragmentShadingRateEnum {
     pub combiner_ops: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubpassShadingPipeline {
+    pub render_pass: ObjectId,
+    pub subpass: u32,
+}
+
 fn put_rects(writer: &mut Writer, rectangles: &[Rect]) -> Result<()> {
     writer.count(rectangles.len())?;
     for rectangle in rectangles {
@@ -1831,6 +1837,7 @@ pub struct ComputePipeline {
     pub flags: u32,
     pub flags2: u64,
     pub indirect: Option<PipelineIndirectBuffer>,
+    pub subpass_shading: Option<SubpassShadingPipeline>,
 }
 
 impl ComputePipeline {
@@ -1845,6 +1852,14 @@ impl ComputePipeline {
                 writer.u32(indirect.buffer.raw());
                 writer.u64(indirect.offset);
                 writer.u64(indirect.size);
+            }
+            None => writer.bool(false),
+        }
+        match self.subpass_shading {
+            Some(subpass) => {
+                writer.bool(true);
+                writer.u32(subpass.render_pass.raw());
+                writer.u32(subpass.subpass);
             }
             None => writer.bool(false),
         }
@@ -1864,12 +1879,20 @@ impl ComputePipeline {
             }),
             false => None,
         };
+        let subpass_shading = match reader.bool()? {
+            true => Some(SubpassShadingPipeline {
+                render_pass: ObjectId::from_raw(reader.u32()?),
+                subpass: reader.u32()?,
+            }),
+            false => None,
+        };
         Ok(Self {
             layout,
             stage,
             flags,
             flags2,
             indirect,
+            subpass_shading,
         })
     }
 }
@@ -2074,6 +2097,12 @@ pub struct SubpassDependency {
     pub view_offset: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderPassTileShading {
+    pub flags: u32,
+    pub apron: [u32; 2],
+}
+
 #[derive(Clone, Debug)]
 pub struct RenderPass {
     pub flags: u32,
@@ -2082,6 +2111,7 @@ pub struct RenderPass {
     pub dependencies: Vec<SubpassDependency>,
     pub correlation_masks: Vec<u32>,
     pub density_map: Option<AttachmentReference>,
+    pub tile_shading: Option<RenderPassTileShading>,
 }
 
 impl RenderPass {
@@ -2139,6 +2169,15 @@ impl RenderPass {
             Ok(())
         })?;
         put_optional_reference(writer, self.density_map);
+        match self.tile_shading {
+            Some(tile) => {
+                writer.bool(true);
+                writer.u32(tile.flags);
+                writer.u32(tile.apron[0]);
+                writer.u32(tile.apron[1]);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -2193,6 +2232,14 @@ impl RenderPass {
             })?,
             correlation_masks: get_vec(reader, |reader| Ok(reader.u32()?))?,
             density_map: get_optional_reference(reader)?,
+            tile_shading: if reader.bool()? {
+                Some(RenderPassTileShading {
+                    flags: reader.u32()?,
+                    apron: [reader.u32()?, reader.u32()?],
+                })
+            } else {
+                None
+            },
         })
     }
 }

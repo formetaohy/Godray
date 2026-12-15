@@ -1617,6 +1617,15 @@ pub struct DeviceNext {
     pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
     pub cmd_convert_cooperative_vector_matrix:
         Option<crate::address::FnCmdConvertCooperativeVectorMatrix>,
+    pub cmd_set_checkpoint_nv: Option<crate::address::FnCmdSetCheckpointNv>,
+    pub cmd_bind_invocation_mask_huawei: Option<crate::address::FnCmdBindInvocationMaskHuawei>,
+    pub cmd_draw_cluster_huawei: Option<crate::address::FnCmdDrawClusterHuawei>,
+    pub cmd_draw_cluster_indirect_huawei: Option<crate::address::FnCmdDrawClusterIndirectHuawei>,
+    pub cmd_subpass_shading_huawei: Option<crate::address::FnCmdSimple>,
+    pub cmd_begin_per_tile_execution_qcom: Option<crate::address::FnCmdPerTileBeginQcom>,
+    pub cmd_end_per_tile_execution_qcom: Option<crate::address::FnCmdPerTileEndQcom>,
+    pub cmd_dispatch_tile_qcom: Option<crate::address::FnCmdDispatchTileQcom>,
+    pub cmd_bind_tile_memory_qcom: Option<crate::address::FnCmdBindTileMemoryQcom>,
     pub cmd_copy_query_pool_results_to_memory:
         Option<crate::address::FnCmdCopyQueryPoolResultsToMemory>,
     pub cmd_dispatch_indirect2: Option<crate::address::FnCmdDispatchIndirect2>,
@@ -2068,6 +2077,17 @@ impl DeviceNext {
                     c"vkCmdConvertCooperativeVectorMatrixEXT",
                     c"vkCmdConvertCooperativeVectorMatrixNV"
                 ),
+                cmd_set_checkpoint_nv: load_optional!(c"vkCmdSetCheckpointNV"),
+                cmd_bind_invocation_mask_huawei: load_optional!(c"vkCmdBindInvocationMaskHUAWEI"),
+                cmd_draw_cluster_huawei: load_optional!(c"vkCmdDrawClusterHUAWEI"),
+                cmd_draw_cluster_indirect_huawei: load_optional!(c"vkCmdDrawClusterIndirectHUAWEI"),
+                cmd_subpass_shading_huawei: load_optional!(c"vkCmdSubpassShadingHUAWEI"),
+                cmd_begin_per_tile_execution_qcom: load_optional!(
+                    c"vkCmdBeginPerTileExecutionQCOM"
+                ),
+                cmd_end_per_tile_execution_qcom: load_optional!(c"vkCmdEndPerTileExecutionQCOM"),
+                cmd_dispatch_tile_qcom: load_optional!(c"vkCmdDispatchTileQCOM"),
+                cmd_bind_tile_memory_qcom: load_optional!(c"vkCmdBindTileMemoryQCOM"),
                 cmd_copy_query_pool_results_to_memory: load_optional!(
                     c"vkCmdCopyQueryPoolResultsToMemoryKHR"
                 ),

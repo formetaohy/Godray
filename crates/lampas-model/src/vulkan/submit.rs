@@ -3,6 +3,7 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::Result;
+use crate::vulkan::RenderPassTileShading;
 
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
     put_option_u32(writer, value.map(|id| id.raw()));
@@ -56,6 +57,7 @@ pub struct RecordingInheritance {
     pub query_flags: u32,
     pub pipeline_statistics: u32,
     pub rendering: Option<RenderingInheritance>,
+    pub tile_shading: Option<RenderPassTileShading>,
 }
 
 impl RecordingInheritance {
@@ -73,6 +75,15 @@ impl RecordingInheritance {
             }
             None => writer.bool(false),
         }
+        match self.tile_shading {
+            Some(tile) => {
+                writer.bool(true);
+                writer.u32(tile.flags);
+                writer.u32(tile.apron[0]);
+                writer.u32(tile.apron[1]);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -86,6 +97,14 @@ impl RecordingInheritance {
             pipeline_statistics: reader.u32()?,
             rendering: if reader.bool()? {
                 Some(RenderingInheritance::decode(reader)?)
+            } else {
+                None
+            },
+            tile_shading: if reader.bool()? {
+                Some(RenderPassTileShading {
+                    flags: reader.u32()?,
+                    apron: [reader.u32()?, reader.u32()?],
+                })
             } else {
                 None
             },

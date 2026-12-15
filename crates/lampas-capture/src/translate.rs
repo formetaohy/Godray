@@ -801,6 +801,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
         dependencies,
         correlation_masks,
         density_map: density_map_reference(info.p_next),
+        tile_shading: tile_shading(info.p_next),
     }
 }
 
@@ -890,7 +891,45 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
             info.correlated_view_mask_count,
         ),
         density_map: density_map_reference(info.p_next),
+        tile_shading: tile_shading(info.p_next),
     }
+}
+
+pub(crate) fn tile_shading(
+    p_next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::RenderPassTileShading> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<crate::address::RenderPassTileShadingCreateInfoQcom>(
+            p_next,
+            crate::address::STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM,
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    Some(lampas_model::vulkan::RenderPassTileShading {
+        flags: info.flags,
+        apron: [info.apron.width, info.apron.height],
+    })
+}
+
+fn subpass_shading(
+    p_next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::SubpassShadingPipeline> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<crate::address::SubpassShadingPipelineCreateInfoHuawei>(
+            p_next,
+            crate::address::STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI,
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let render_pass = if info.render_pass.as_raw() == 0 {
+        ObjectId::NONE
+    } else {
+        crate::state::object_id_of(ObjectKind::RenderPass, info.render_pass.as_raw() as usize)
+    };
+    Some(lampas_model::vulkan::SubpassShadingPipeline {
+        render_pass,
+        subpass: info.subpass,
+    })
 }
 
 fn shading_rate_reference(p_next: *const std::ffi::c_void) -> Option<ShadingRateReference> {
@@ -2786,6 +2825,7 @@ pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipe
         flags: info.flags.as_raw(),
         flags2: pipeline_flags2(info.p_next),
         indirect: compute_pipeline_indirect(info.p_next),
+        subpass_shading: subpass_shading(info.p_next),
     }
 }
 

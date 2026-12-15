@@ -3194,6 +3194,17 @@ impl Scene {
                     layout: image_layout(reference.layout),
                 })
         });
+        let mut tile_shading = render_pass.tile_shading.map(|tile| {
+            crate::address::RenderPassTileShadingCreateInfoQcom {
+                s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM,
+                p_next: std::ptr::null(),
+                flags: tile.flags,
+                apron: vk::Extent2D {
+                    width: tile.apron[0],
+                    height: tile.apron[1],
+                },
+            }
+        });
         let mut info = vk::RenderPassCreateInfo2::default()
             .flags(vk::RenderPassCreateFlags::from_raw(render_pass.flags))
             .attachments(&attachments)
@@ -3202,6 +3213,11 @@ impl Scene {
             .correlated_view_masks(&render_pass.correlation_masks);
         if let Some(density) = density_map.as_mut() {
             info = info.push_next(density);
+        }
+        if let Some(tile) = tile_shading.as_mut() {
+            tile.p_next = info.p_next;
+            info.p_next =
+                (tile as *const crate::address::RenderPassTileShadingCreateInfoQcom).cast();
         }
         let handle = check("vkCreateRenderPass2", unsafe {
             context.device.create_render_pass2(&info, None)
@@ -3367,6 +3383,22 @@ impl Scene {
         }
         if let Some(density) = density_map.as_mut() {
             info = info.push_next(density);
+        }
+        let mut tile_shading = render_pass.tile_shading.map(|tile| {
+            crate::address::RenderPassTileShadingCreateInfoQcom {
+                s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM,
+                p_next: std::ptr::null(),
+                flags: tile.flags,
+                apron: vk::Extent2D {
+                    width: tile.apron[0],
+                    height: tile.apron[1],
+                },
+            }
+        });
+        if let Some(tile) = tile_shading.as_mut() {
+            tile.p_next = info.p_next;
+            info.p_next =
+                (tile as *const crate::address::RenderPassTileShadingCreateInfoQcom).cast();
         }
         check("vkCreateRenderPass", unsafe {
             context.device.create_render_pass(&info, None)

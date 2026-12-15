@@ -150,6 +150,15 @@ pub struct OptionalCommands {
         Option<crate::address::FnCmdSetPerformanceOverrideIntel>,
     pub cmd_set_performance_stream_marker_intel:
         Option<crate::address::FnCmdSetPerformanceStreamMarkerIntel>,
+    pub cmd_set_checkpoint_nv: Option<crate::address::FnCmdSetCheckpointNv>,
+    pub cmd_bind_invocation_mask_huawei: Option<crate::address::FnCmdBindInvocationMaskHuawei>,
+    pub cmd_draw_cluster_huawei: Option<crate::address::FnCmdDrawClusterHuawei>,
+    pub cmd_draw_cluster_indirect_huawei: Option<crate::address::FnCmdDrawClusterIndirectHuawei>,
+    pub cmd_subpass_shading_huawei: Option<crate::address::FnCmdSimple>,
+    pub cmd_begin_per_tile_execution_qcom: Option<crate::address::FnCmdPerTileBeginQcom>,
+    pub cmd_end_per_tile_execution_qcom: Option<crate::address::FnCmdPerTileEndQcom>,
+    pub cmd_dispatch_tile_qcom: Option<crate::address::FnCmdDispatchTileQcom>,
+    pub cmd_bind_tile_memory_qcom: Option<crate::address::FnCmdBindTileMemoryQcom>,
 }
 
 #[repr(C)]

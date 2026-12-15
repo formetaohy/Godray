@@ -2005,6 +2005,30 @@ fn compile_compute(
         indirect_info.p_next = info.p_next;
         info.p_next = (indirect_info as *const vk::ComputePipelineIndirectBufferInfoNV<'_>).cast();
     }
+    let mut subpass_shading = match pipeline.subpass_shading {
+        Some(subpass) => {
+            let render_pass = if subpass.render_pass.is_none() {
+                vk::RenderPass::null()
+            } else {
+                *tables
+                    .render_passes
+                    .get(&subpass.render_pass)
+                    .ok_or(Error::MissingObject(subpass.render_pass.raw()))?
+            };
+            Some(crate::address::SubpassShadingPipelineCreateInfoHuawei {
+                s_type: crate::address::STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI,
+                p_next: std::ptr::null(),
+                render_pass,
+                subpass: subpass.subpass,
+            })
+        }
+        None => None,
+    };
+    if let Some(subpass) = subpass_shading.as_mut() {
+        subpass.p_next = info.p_next;
+        info.p_next =
+            (subpass as *const crate::address::SubpassShadingPipelineCreateInfoHuawei).cast();
+    }
     let pipelines = unsafe {
         target.device.create_compute_pipelines(
             target.pipeline_cache,

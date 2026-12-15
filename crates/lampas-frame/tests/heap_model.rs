@@ -156,6 +156,7 @@ fn capture_with_mapping(mapping: ShaderMapping) -> Capture {
             flags: 0,
             flags2: 0,
             indirect: None,
+            subpass_shading: None,
         }),
     );
     capture
