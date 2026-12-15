@@ -659,8 +659,9 @@ pub(crate) fn geometry_text(
     first: u32,
     count: Option<u32>,
 ) -> Result<String, Error> {
-    let input = geometry_input(capture, frame, event)?;
-    let contents = geometry_contents(capture, frame, &input, event)?;
+    let mut buffers = EventBuffers::new(capture, frame, event);
+    let input = geometry_input(capture, frame, event, &mut buffers)?;
+    let contents = geometry_contents(&mut buffers, &input)?;
     let selection = lampas_query::geometry::Selection {
         instance,
         sub: sub.unwrap_or(0),
@@ -694,45 +695,248 @@ pub(crate) fn geometry_text(
     Ok(text)
 }
 
-fn geometry_contents(
-    capture: &Capture,
+struct EventBuffers<'a> {
+    capture: &'a Capture,
     frame: u32,
-    input: &lampas_query::geometry::Input,
     event: u32,
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let buffers = input.ranges();
-    let query = query_frame(capture, frame);
-    for buffer in &buffers {
-        if query.events.iter().any(|candidate| {
-            candidate.id < event
-                && candidate
-                    .accesses
-                    .iter()
-                    .any(|access| access.resource == *buffer && access.access.is_write())
-        }) {
-            return Err(Error::Direct3D(FileError::Windows(format!(
-                "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
-                buffer.raw()
-            ))));
+    written: BTreeSet<ObjectId>,
+    contents: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+impl<'a> EventBuffers<'a> {
+    fn new(capture: &'a Capture, frame: u32, event: u32) -> Self {
+        let query = query_frame(capture, frame);
+        let mut written = BTreeSet::new();
+        for candidate in &query.events {
+            if candidate.id >= event {
+                continue;
+            }
+            for access in &candidate.accesses {
+                if access.access.is_write() {
+                    written.insert(access.resource);
+                }
+            }
+        }
+        Self {
+            capture,
+            frame,
+            event,
+            written,
+            contents: BTreeMap::new(),
         }
     }
-    let mut contents = BTreeMap::new();
-    for buffer in buffers {
-        let data =
-            capture
-                .content(frame, buffer, ContentStage::Start)
-                .ok_or(Error::GeometryQuery(
+
+    fn ensure(&mut self, buffers: &[ObjectId]) -> Result<(), Error> {
+        let mut replayed = Vec::new();
+        for &buffer in buffers {
+            if self.contents.contains_key(&buffer) || replayed.contains(&buffer) {
+                continue;
+            }
+            if self.written.contains(&buffer) {
+                replayed.push(buffer);
+            } else {
+                let data = self
+                    .capture
+                    .content(self.frame, buffer, ContentStage::Start)
+                    .ok_or(Error::GeometryQuery(
+                        lampas_query::geometry::Error::MissingBufferContent { buffer },
+                    ))?;
+                self.contents.insert(buffer, data.to_vec());
+            }
+        }
+        if replayed.is_empty() {
+            return Ok(());
+        }
+        let loaded = lampas_direct3d::windows::read_buffers_at_event(
+            self.capture,
+            self.frame,
+            self.event,
+            false,
+            &replayed,
+        )?;
+        for (buffer, data) in loaded {
+            self.contents.insert(buffer, data);
+        }
+        for buffer in replayed {
+            if !self.contents.contains_key(&buffer) {
+                return Err(Error::GeometryQuery(
                     lampas_query::geometry::Error::MissingBufferContent { buffer },
-                ))?;
-        contents.insert(buffer, data.to_vec());
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn data(&self, buffer: ObjectId) -> Result<&[u8], Error> {
+        self.contents
+            .get(&buffer)
+            .map(Vec::as_slice)
+            .ok_or(Error::GeometryQuery(
+                lampas_query::geometry::Error::MissingBufferContent { buffer },
+            ))
+    }
+}
+
+fn geometry_contents(
+    buffers: &mut EventBuffers<'_>,
+    input: &lampas_query::geometry::Input,
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let ranges = input.ranges();
+    buffers.ensure(&ranges)?;
+    let mut contents = BTreeMap::new();
+    for buffer in ranges {
+        contents.insert(buffer, buffers.data(buffer)?.to_vec());
     }
     Ok(contents)
+}
+
+fn d3d12_error(message: impl Into<String>) -> Error {
+    Error::Direct3D(FileError::Windows(message.into()))
+}
+
+fn d3d12_index_format(code: u32, event: u32) -> Result<lampas_query::geometry::IndexFormat, Error> {
+    match code {
+        57 | 18 => Ok(lampas_query::geometry::IndexFormat::U16),
+        42 | 19 => Ok(lampas_query::geometry::IndexFormat::U32),
+        62 | 17 => Ok(lampas_query::geometry::IndexFormat::U8),
+        _ => Err(Error::GeometryQuery(
+            lampas_query::geometry::Error::UnsupportedIndexType { event, bytes: code },
+        )),
+    }
+}
+
+fn resolve_d3d12_buffer_address(capture: &Capture, address: u64) -> Result<(ObjectId, u64), Error> {
+    if address != 0 {
+        for (&resource, &base) in &capture.buffer_addresses {
+            if base == 0 || address < base {
+                continue;
+            }
+            let Some(entry) = capture.resources.get(&resource) else {
+                continue;
+            };
+            let Some(size) = entry.resource.buffer_size() else {
+                continue;
+            };
+            let Some(end) = base.checked_add(size) else {
+                continue;
+            };
+            if address < end {
+                return Ok((resource, address - base));
+            }
+        }
+    }
+    Err(d3d12_error(format!(
+        "Direct3D 12 indirect vertex or index buffer address {address:#x} does not belong to a captured buffer"
+    )))
+}
+
+#[derive(Clone, Copy)]
+enum IndirectField {
+    Draw,
+    DrawIndexed,
+    VertexBuffer { slot: u32 },
+    IndexBuffer,
+    Skip,
+}
+
+struct IndirectFieldLayout {
+    field: IndirectField,
+    offset: u64,
+    size: u64,
+}
+
+fn indirect_fields(signature: &md::CommandSignature) -> Result<Vec<IndirectFieldLayout>, Error> {
+    let mut offset = 0u64;
+    let mut fields = Vec::with_capacity(signature.arguments.len());
+    let mut has_draw = false;
+    for argument in &signature.arguments {
+        let (field, size) = match argument {
+            md::IndirectArgument::Draw => {
+                has_draw = true;
+                (IndirectField::Draw, 16u64)
+            }
+            md::IndirectArgument::DrawIndexed => {
+                has_draw = true;
+                (IndirectField::DrawIndexed, 20u64)
+            }
+            md::IndirectArgument::VertexBuffer { slot } => {
+                (IndirectField::VertexBuffer { slot: *slot }, 16u64)
+            }
+            md::IndirectArgument::IndexBuffer => (IndirectField::IndexBuffer, 16u64),
+            md::IndirectArgument::Dispatch => (IndirectField::Skip, 12u64),
+            md::IndirectArgument::Constant { count, .. } => (
+                IndirectField::Skip,
+                u64::from(*count)
+                    .checked_mul(4)
+                    .ok_or_else(|| d3d12_error("Direct3D 12 command signature size overflow"))?,
+            ),
+            md::IndirectArgument::ConstantBufferView { .. }
+            | md::IndirectArgument::ShaderResourceView { .. }
+            | md::IndirectArgument::UnorderedAccessView { .. } => (IndirectField::Skip, 8u64),
+            md::IndirectArgument::DispatchMesh => (IndirectField::Skip, 12u64),
+            md::IndirectArgument::IncrementingConstant { .. } => (IndirectField::Skip, 4u64),
+            md::IndirectArgument::DispatchRays => {
+                return Err(d3d12_error(
+                    "Direct3D 12 geometry does not support dispatch-rays command signatures",
+                ));
+            }
+        };
+        fields.push(IndirectFieldLayout {
+            field,
+            offset,
+            size,
+        });
+        offset = offset
+            .checked_add(size)
+            .ok_or_else(|| d3d12_error("Direct3D 12 command signature size overflow"))?;
+    }
+    if !has_draw {
+        return Err(d3d12_error("Direct3D 12 command signature issues no draw"));
+    }
+    Ok(fields)
+}
+
+fn indirect_field_bytes<'a>(
+    data: &'a [u8],
+    record: u64,
+    layout: &IndirectFieldLayout,
+    buffer: ObjectId,
+    sub: u32,
+) -> Result<&'a [u8], Error> {
+    let start = record
+        .checked_add(layout.offset)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| d3d12_error("Direct3D 12 indirect draw offset overflow"))?;
+    let size = usize::try_from(layout.size)
+        .map_err(|_| d3d12_error("Direct3D 12 indirect draw size overflow"))?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| d3d12_error("Direct3D 12 indirect draw offset overflow"))?;
+    data.get(start..end).ok_or_else(|| {
+        d3d12_error(format!(
+            "Direct3D 12 indirect draw {sub} reads outside argument buffer {}",
+            buffer.raw()
+        ))
+    })
+}
+
+fn le_word(bytes: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(
+        bytes[index * 4..index * 4 + 4]
+            .try_into()
+            .expect("four bytes"),
+    )
+}
+
+fn le_qword(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
 }
 
 fn geometry_input(
     capture: &Capture,
     frame: u32,
     event: u32,
+    buffers: &mut EventBuffers<'_>,
 ) -> Result<lampas_query::geometry::Input, Error> {
     let commands = frame_commands(capture, frame);
     if event == 0 || event as usize > commands.len() {
@@ -744,39 +948,35 @@ fn geometry_input(
     let command = commands[event as usize - 1];
     let state = d3d12_state(capture, frame, event)?;
     if state.state_object.is_some() {
-        return Err(Error::Direct3D(FileError::Windows(
-            "geometry cannot resolve Direct3D 12 state objects yet".to_owned(),
-        )));
+        return Err(d3d12_error(
+            "geometry cannot resolve Direct3D 12 state objects yet",
+        ));
     }
-    let pipeline_id = state.pipeline.ok_or_else(|| {
-        Error::Direct3D(FileError::Windows(format!(
-            "event {event} has no graphics pipeline"
-        )))
-    })?;
+    let pipeline_id = state
+        .pipeline
+        .ok_or_else(|| d3d12_error(format!("event {event} has no graphics pipeline")))?;
     let Some(md::PipelineDesc::Graphics(graphics)) = capture.pipelines.get(&pipeline_id) else {
-        return Err(Error::Direct3D(FileError::Windows(format!(
+        return Err(d3d12_error(format!(
             "event {event} has no graphics pipeline"
-        ))));
+        )));
     };
     let mut next_offset: BTreeMap<u32, u32> = BTreeMap::new();
     let mut attributes = Vec::with_capacity(graphics.input_layout.len());
     for (location, element) in graphics.input_layout.iter().enumerate() {
         let format = PixelFormat::from_dxgi_code(element.format).ok_or_else(|| {
-            Error::Direct3D(FileError::Windows(format!(
+            d3d12_error(format!(
                 "vertex attribute {location} uses Direct3D 12 format 0x{:x}, which geometry cannot decode",
                 element.format
-            )))
+            ))
         })?;
         let offset = if element.aligned_byte_offset == u32::MAX {
             *next_offset.entry(element.input_slot).or_insert(0)
         } else {
             element.aligned_byte_offset
         };
-        let end = offset.checked_add(format.block().bytes).ok_or_else(|| {
-            Error::Direct3D(FileError::Windows(
-                "Direct3D 12 input layout offset overflow".to_owned(),
-            ))
-        })?;
+        let end = offset
+            .checked_add(format.block().bytes)
+            .ok_or_else(|| d3d12_error("Direct3D 12 input layout offset overflow"))?;
         next_offset.insert(element.input_slot, end);
         attributes.push(lampas_query::geometry::Attribute {
             location: location as u32,
@@ -785,171 +985,30 @@ fn geometry_input(
             format,
         });
     }
-    let bindings: Vec<lampas_query::geometry::Binding> = state
-        .vertex_buffers
-        .iter()
-        .map(|(slot, view)| lampas_query::geometry::Binding {
-            binding: *slot,
-            buffer: view.resource,
-            offset: view.offset,
-            stride: u64::from(view.stride),
+    let binding_for =
+        |slot: u32, resource: ObjectId, offset: u64, stride: u32| lampas_query::geometry::Binding {
+            binding: slot,
+            buffer: resource,
+            offset,
+            stride: u64::from(stride),
             per_instance: graphics
                 .input_layout
                 .iter()
-                .any(|element| element.input_slot == *slot && element.input_slot_class == 1),
+                .any(|element| element.input_slot == slot && element.input_slot_class == 1),
             divisor: graphics
                 .input_layout
                 .iter()
-                .filter(|element| element.input_slot == *slot)
+                .filter(|element| element.input_slot == slot)
                 .map(|element| element.instance_data_step_rate.max(1))
                 .max()
                 .unwrap_or(1),
-        })
-        .collect();
-    let (indexed, draws, indirect) = match command {
-        md::Command::DrawInstanced { .. } => (
-            false,
-            vec![direct_draw_parameters(command).expect("draw parameters")],
-            false,
-        ),
-        md::Command::DrawIndexedInstanced { .. } => (
-            true,
-            vec![direct_draw_parameters(command).expect("draw parameters")],
-            false,
-        ),
-        md::Command::ExecuteIndirect {
-            command_signature,
-            max_command_count,
-            argument_buffer,
-            argument_buffer_offset,
-            count_buffer,
-            ..
-        } => {
-            if count_buffer.is_some() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 execute-indirect geometry does not support count buffers yet"
-                        .to_owned(),
-                )));
-            }
-            let signature = capture
-                .command_signatures
-                .get(command_signature)
-                .ok_or_else(|| {
-                    Error::Direct3D(FileError::Windows(format!(
-                        "Direct3D 12 command signature {} is missing",
-                        command_signature.raw()
-                    )))
-                })?;
-            let (argument_kind, offset) = draw_argument(signature)?;
-            let stride = u64::from(signature.byte_stride);
-            if stride == 0 {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 command signature has zero byte stride".to_owned(),
-                )));
-            }
-            let query = query_frame(capture, frame);
-            if query.events.iter().any(|candidate| {
-                candidate.id < event
-                    && candidate.accesses.iter().any(|access| {
-                        access.resource == *argument_buffer && access.access.is_write()
-                    })
-            }) {
-                return Err(Error::Direct3D(FileError::Windows(format!(
-                    "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
-                    argument_buffer.raw()
-                ))));
-            }
-            let data = capture
-                .content(frame, *argument_buffer, ContentStage::Start)
-                .ok_or(Error::GeometryQuery(
-                    lampas_query::geometry::Error::MissingBufferContent {
-                        buffer: *argument_buffer,
-                    },
-                ))?;
-            let mut draws = Vec::with_capacity(*max_command_count as usize);
-            for sub in 0..*max_command_count {
-                let start = argument_buffer_offset
-                    .checked_add(u64::from(sub) * stride)
-                    .and_then(|value| value.checked_add(offset))
-                    .ok_or_else(|| {
-                        Error::Direct3D(FileError::Windows(
-                            "Direct3D 12 indirect draw offset overflow".to_owned(),
-                        ))
-                    })?;
-                let size = match argument_kind {
-                    DrawArgument::Draw => 16u64,
-                    DrawArgument::DrawIndexed => 20,
-                };
-                let end = start.checked_add(size).ok_or_else(|| {
-                    Error::Direct3D(FileError::Windows(
-                        "Direct3D 12 indirect draw offset overflow".to_owned(),
-                    ))
-                })?;
-                let bytes = data.get(start as usize..end as usize).ok_or_else(|| {
-                    Error::Direct3D(FileError::Windows(format!(
-                        "Direct3D 12 indirect draw {sub} reads outside argument buffer {}",
-                        argument_buffer.raw()
-                    )))
-                })?;
-                let word = |index: usize| -> u32 {
-                    u32::from_le_bytes(
-                        bytes[index * 4..index * 4 + 4]
-                            .try_into()
-                            .expect("four bytes"),
-                    )
-                };
-                let mut parameters = match argument_kind {
-                    DrawArgument::Draw => {
-                        DrawParameters::direct(word(0), 0, word(1), word(2), 0, 0, word(3))
-                    }
-                    DrawArgument::DrawIndexed => DrawParameters::direct(
-                        0,
-                        word(0),
-                        word(1),
-                        0,
-                        word(2),
-                        word(3) as i32,
-                        word(4),
-                    ),
-                };
-                parameters.sub = sub;
-                draws.push(parameters);
-            }
-            (
-                matches!(argument_kind, DrawArgument::DrawIndexed),
-                draws,
-                true,
-            )
-        }
-        _ => {
-            return Err(Error::Direct3D(FileError::Windows(format!(
-                "event {event} is not a draw"
-            ))));
-        }
-    };
-    let index = if indexed {
-        let view = state.index_buffer.ok_or(Error::GeometryQuery(
-            lampas_query::geometry::Error::MissingIndexBuffer { event },
-        ))?;
-        let format = match view.format {
-            57 | 18 => lampas_query::geometry::IndexFormat::U16,
-            42 | 19 => lampas_query::geometry::IndexFormat::U32,
-            62 | 17 => lampas_query::geometry::IndexFormat::U8,
-            code => {
-                return Err(Error::GeometryQuery(
-                    lampas_query::geometry::Error::UnsupportedIndexType { event, bytes: code },
-                ));
-            }
         };
-        Some(lampas_query::geometry::IndexBinding {
-            buffer: view.resource,
-            offset: view.offset,
-            format,
-        })
-    } else {
-        None
-    };
-    let restart = if indexed && graphics.ib_strip_cut_value != 0 {
+    let bindings: Vec<lampas_query::geometry::Binding> = state
+        .vertex_buffers
+        .iter()
+        .map(|(slot, view)| binding_for(*slot, view.resource, view.offset, view.stride))
+        .collect();
+    let restart = if graphics.ib_strip_cut_value != 0 {
         Some(if graphics.ib_strip_cut_value == 1 {
             0xffff
         } else {
@@ -957,6 +1016,177 @@ fn geometry_input(
         })
     } else {
         None
+    };
+    let mut draw_states: BTreeMap<u32, lampas_query::geometry::DrawState> = BTreeMap::new();
+    let (indexed, draws, indirect, index) = match command {
+        md::Command::DrawInstanced { .. } => (
+            false,
+            vec![direct_draw_parameters(command).expect("draw parameters")],
+            false,
+            None,
+        ),
+        md::Command::DrawIndexedInstanced { .. } => {
+            let view = state.index_buffer.ok_or(Error::GeometryQuery(
+                lampas_query::geometry::Error::MissingIndexBuffer { event },
+            ))?;
+            let format = d3d12_index_format(view.format, event)?;
+            (
+                true,
+                vec![direct_draw_parameters(command).expect("draw parameters")],
+                false,
+                Some(lampas_query::geometry::IndexBinding {
+                    buffer: view.resource,
+                    offset: view.offset,
+                    format,
+                }),
+            )
+        }
+        md::Command::ExecuteIndirect {
+            command_signature,
+            max_command_count,
+            argument_buffer,
+            argument_buffer_offset,
+            count_buffer,
+            count_buffer_offset,
+        } => {
+            let signature = capture
+                .command_signatures
+                .get(command_signature)
+                .ok_or_else(|| {
+                    d3d12_error(format!(
+                        "Direct3D 12 command signature {} is missing",
+                        command_signature.raw()
+                    ))
+                })?;
+            let fields = indirect_fields(signature)?;
+            let stride = u64::from(signature.byte_stride);
+            if stride == 0 {
+                return Err(d3d12_error(
+                    "Direct3D 12 command signature has zero byte stride",
+                ));
+            }
+            let effective_count = if let Some(count_id) = count_buffer {
+                buffers.ensure(&[*count_id])?;
+                let data = buffers.data(*count_id)?;
+                let start = usize::try_from(*count_buffer_offset)
+                    .map_err(|_| d3d12_error("Direct3D 12 indirect count offset overflow"))?;
+                let end = start
+                    .checked_add(4)
+                    .ok_or_else(|| d3d12_error("Direct3D 12 indirect count offset overflow"))?;
+                let bytes = data.get(start..end).ok_or_else(|| {
+                    d3d12_error(format!(
+                        "Direct3D 12 count buffer {} at offset {} is too small",
+                        count_id.raw(),
+                        count_buffer_offset
+                    ))
+                })?;
+                let count = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+                count.min(*max_command_count)
+            } else {
+                *max_command_count
+            };
+            buffers.ensure(&[*argument_buffer])?;
+            let data = buffers.data(*argument_buffer)?;
+            let mut current_bindings: BTreeMap<u32, lampas_query::geometry::Binding> = bindings
+                .iter()
+                .map(|binding| (binding.binding, *binding))
+                .collect();
+            let mut current_index = state
+                .index_buffer
+                .map(|view| (view.resource, view.offset, view.format));
+            let mut draws = Vec::new();
+            for sub in 0..effective_count {
+                let record = argument_buffer_offset
+                    .checked_add(u64::from(sub) * stride)
+                    .ok_or_else(|| d3d12_error("Direct3D 12 indirect draw offset overflow"))?;
+                for layout in &fields {
+                    let bytes = indirect_field_bytes(data, record, layout, *argument_buffer, sub)?;
+                    match layout.field {
+                        IndirectField::Draw => {
+                            let mut parameters = DrawParameters::direct(
+                                le_word(bytes, 0),
+                                0,
+                                le_word(bytes, 1),
+                                le_word(bytes, 2),
+                                0,
+                                0,
+                                le_word(bytes, 3),
+                            );
+                            let draw_sub = draws.len() as u32;
+                            parameters.sub = draw_sub;
+                            draws.push(parameters);
+                            draw_states.insert(
+                                draw_sub,
+                                lampas_query::geometry::DrawState {
+                                    indexed: false,
+                                    bindings: current_bindings.values().copied().collect(),
+                                    index: None,
+                                    restart: None,
+                                },
+                            );
+                        }
+                        IndirectField::DrawIndexed => {
+                            let mut parameters = DrawParameters::direct(
+                                0,
+                                le_word(bytes, 0),
+                                le_word(bytes, 1),
+                                0,
+                                le_word(bytes, 2),
+                                le_word(bytes, 3) as i32,
+                                le_word(bytes, 4),
+                            );
+                            let draw_sub = draws.len() as u32;
+                            parameters.sub = draw_sub;
+                            draws.push(parameters);
+                            let index = match &current_index {
+                                Some((resource, offset, format)) => {
+                                    Some(lampas_query::geometry::IndexBinding {
+                                        buffer: *resource,
+                                        offset: *offset,
+                                        format: d3d12_index_format(*format, event)?,
+                                    })
+                                }
+                                None => None,
+                            };
+                            draw_states.insert(
+                                draw_sub,
+                                lampas_query::geometry::DrawState {
+                                    indexed: true,
+                                    bindings: current_bindings.values().copied().collect(),
+                                    index,
+                                    restart,
+                                },
+                            );
+                        }
+                        IndirectField::VertexBuffer { slot } => {
+                            let location = le_qword(bytes, 0);
+                            let stride = le_word(bytes, 3);
+                            let (resource, offset) =
+                                resolve_d3d12_buffer_address(capture, location)?;
+                            current_bindings
+                                .insert(slot, binding_for(slot, resource, offset, stride));
+                        }
+                        IndirectField::IndexBuffer => {
+                            let location = le_qword(bytes, 0);
+                            let format = le_word(bytes, 3);
+                            let (resource, offset) =
+                                resolve_d3d12_buffer_address(capture, location)?;
+                            current_index = Some((resource, offset, format));
+                        }
+                        IndirectField::Skip => {}
+                    }
+                }
+            }
+            (
+                draw_states.values().any(|state| state.indexed),
+                draws,
+                true,
+                None,
+            )
+        }
+        _ => {
+            return Err(d3d12_error(format!("event {event} is not a draw")));
+        }
     };
     Ok(lampas_query::geometry::Input {
         event,
@@ -968,68 +1198,7 @@ fn geometry_input(
         bindings,
         index,
         restart,
-    })
-}
-
-#[derive(Clone, Copy)]
-enum DrawArgument {
-    Draw,
-    DrawIndexed,
-}
-
-fn draw_argument(signature: &md::CommandSignature) -> Result<(DrawArgument, u64), Error> {
-    let mut offset = 0u64;
-    let mut found = None;
-    for argument in &signature.arguments {
-        let size = match argument {
-            md::IndirectArgument::Draw => {
-                if found.is_none() {
-                    found = Some((DrawArgument::Draw, offset));
-                }
-                16
-            }
-            md::IndirectArgument::DrawIndexed => {
-                if found.is_none() {
-                    found = Some((DrawArgument::DrawIndexed, offset));
-                }
-                20
-            }
-            md::IndirectArgument::Dispatch => 12,
-            md::IndirectArgument::VertexBuffer { .. } => {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 geometry does not support indirect vertex buffer arguments yet"
-                        .to_owned(),
-                )));
-            }
-            md::IndirectArgument::IndexBuffer => {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 geometry does not support indirect index buffer arguments yet"
-                        .to_owned(),
-                )));
-            }
-            md::IndirectArgument::Constant { count, .. } => u64::from(*count) * 4,
-            md::IndirectArgument::ConstantBufferView { .. }
-            | md::IndirectArgument::ShaderResourceView { .. }
-            | md::IndirectArgument::UnorderedAccessView { .. } => 8,
-            md::IndirectArgument::DispatchMesh => 12,
-            md::IndirectArgument::IncrementingConstant { .. } => 4,
-            md::IndirectArgument::DispatchRays => {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 geometry does not support dispatch-rays command signatures"
-                        .to_owned(),
-                )));
-            }
-        };
-        offset = offset.checked_add(size).ok_or_else(|| {
-            Error::Direct3D(FileError::Windows(
-                "Direct3D 12 command signature size overflow".to_owned(),
-            ))
-        })?;
-    }
-    found.ok_or_else(|| {
-        Error::Direct3D(FileError::Windows(
-            "Direct3D 12 command signature issues no draw".to_owned(),
-        ))
+        draw_states,
     })
 }
 

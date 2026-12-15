@@ -5,6 +5,7 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_direct3d::d3d11::{self, Capture};
 use lampas_direct3d::file::{Error, write as write12};
 use lampas_format::Verification;
+use lampas_image::ImageAspect;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md12;
 use lampas_model::direct3d11 as md;
@@ -631,4 +632,130 @@ fn direct3d11_one_and_three_dimensional_layouts_shrink_extents_and_mips() {
         initial: None,
     };
     assert_eq!(d3d11::canonical_size(&resource).unwrap(), 320);
+}
+
+#[test]
+fn direct3d11_planar_layout_packs_planes_and_layers() {
+    let base = md::Texture2DDesc {
+        width: 4,
+        height: 4,
+        mip_levels: 1,
+        array_size: 1,
+        format: 103,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 0x20,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    };
+    let kind = md::ResourceKind::Texture2D(base);
+    let layout = d3d11::planar_layout(&kind).unwrap().unwrap();
+    assert_eq!(layout.total_bytes, 24);
+    assert_eq!(layout.planes.len(), 2);
+    assert_eq!(layout.planes[0].aspect, ImageAspect::Plane0);
+    assert_eq!(layout.planes[0].row_bytes, 4);
+    assert_eq!(layout.planes[0].rows, 4);
+    assert_eq!(layout.planes[1].aspect, ImageAspect::Plane1);
+    assert_eq!(layout.planes[1].row_bytes, 4);
+    assert_eq!(layout.planes[1].rows, 2);
+    assert_eq!(layout.slices[0].offset, 0);
+    assert_eq!(layout.slices[0].len, 16);
+    assert_eq!(layout.slices[1].offset, 16);
+    assert_eq!(layout.slices[1].len, 8);
+    assert_eq!(layout.native_pitch().unwrap(), 4);
+    assert_eq!(layout.native_layer_size(4).unwrap(), 24);
+
+    let resource = md::ResourceDesc {
+        kind: kind.clone(),
+        initial: None,
+    };
+    assert_eq!(d3d11::canonical_size(&resource).unwrap(), 24);
+    assert!(d3d11::resource_layout(&kind).is_err());
+
+    let mut canonical = vec![0u8; 24];
+    let mut native = vec![0u8; 48];
+    for row in 0..4usize {
+        let value = row as u8;
+        native[row * 8..row * 8 + 4].copy_from_slice(&[value, value + 1, value + 2, value + 3]);
+    }
+    for row in 0..2 {
+        let start = (4 + row) * 8;
+        native[start..start + 4].copy_from_slice(&[0x80 + row as u8, 0x90, 0xa0, 0xb0]);
+    }
+    layout.pack_layer(0, &native, 8, &mut canonical).unwrap();
+    assert_eq!(&canonical[0..4], &[0, 1, 2, 3]);
+    assert_eq!(&canonical[12..16], &[3, 4, 5, 6]);
+    assert_eq!(&canonical[16..20], &[0x80, 0x90, 0xa0, 0xb0]);
+    let mut unpacked = vec![0u8; 48];
+    layout
+        .unpack_layer(0, &canonical, 8, &mut unpacked)
+        .unwrap();
+    assert_eq!(&unpacked[0..4], &[0, 1, 2, 3]);
+    assert_eq!(&unpacked[32..36], &[0x80, 0x90, 0xa0, 0xb0]);
+    assert_eq!(&unpacked[5..8], &[0, 0, 0]);
+    let layer = layout.pack_layer_subresource(0, &native, 8).unwrap();
+    assert_eq!(layer, canonical);
+    let mut unpacked_layer = vec![0u8; 48];
+    layout
+        .unpack_layer_subresource(0, &layer, 8, &mut unpacked_layer)
+        .unwrap();
+    assert_eq!(&unpacked_layer[40..44], &[0x81, 0x90, 0xa0, 0xb0]);
+
+    let array_kind = md::ResourceKind::Texture2D(md::Texture2DDesc {
+        array_size: 2,
+        ..base
+    });
+    let array = d3d11::planar_layout(&array_kind).unwrap().unwrap();
+    assert_eq!(array.total_bytes, 48);
+    let offsets: Vec<u64> = array.slices.iter().map(|slice| slice.offset).collect();
+    assert_eq!(offsets, vec![0, 16, 32, 40]);
+    let layers: Vec<u32> = array.slices.iter().map(|slice| slice.layer).collect();
+    assert_eq!(layers, vec![0, 1, 0, 1]);
+
+    let p010 = d3d11::planar_layout(&md::ResourceKind::Texture2D(md::Texture2DDesc {
+        format: 104,
+        ..base
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(p010.total_bytes, 48);
+    assert_eq!(p010.planes[0].row_bytes, 8);
+    assert_eq!(p010.planes[1].row_bytes, 8);
+
+    let odd = d3d11::planar_layout(&md::ResourceKind::Texture2D(md::Texture2DDesc {
+        width: 5,
+        height: 3,
+        ..base
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(odd.total_bytes, 27);
+    assert_eq!(odd.planes[0].row_bytes, 5);
+    assert_eq!(odd.planes[0].rows, 3);
+    assert_eq!(odd.planes[1].row_bytes, 6);
+    assert_eq!(odd.planes[1].rows, 2);
+
+    assert!(
+        d3d11::planar_layout(&md::ResourceKind::Texture2D(md::Texture2DDesc {
+            mip_levels: 2,
+            ..base
+        }))
+        .is_err()
+    );
+    assert!(
+        d3d11::planar_layout(&md::ResourceKind::Texture2D(md::Texture2DDesc {
+            sample_count: 2,
+            ..base
+        }))
+        .is_err()
+    );
+    assert!(
+        d3d11::planar_layout(&md::ResourceKind::Texture2D(md::Texture2DDesc {
+            format: 28,
+            ..base
+        }))
+        .unwrap()
+        .is_none()
+    );
 }

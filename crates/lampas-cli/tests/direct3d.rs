@@ -1417,6 +1417,276 @@ fn direct3d_reports_neutral_geometry_and_indirect_draws() {
 }
 
 #[test]
+fn direct3d_geometry_uses_indirect_count_and_vertex_index_arguments() {
+    let dir = TempDir::new("geometry-indirect");
+    let capture = dir.path().join("geometry-indirect.lcap");
+    let queue = ObjectId::from_raw(20);
+    let pipeline = ObjectId::from_raw(10);
+    let vertex_data = |base: f32| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for vertex in [
+            [base, base + 1.0],
+            [base + 2.0, base + 3.0],
+            [base + 4.0, base + 5.0],
+        ] {
+            for component in vertex {
+                bytes.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        bytes
+    };
+    let indices: Vec<u8> = [2u16, 1, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut arguments = Vec::new();
+    for base in [0x2000u64, 0x1000u64] {
+        arguments.extend_from_slice(&base.to_le_bytes());
+        arguments.extend_from_slice(&24u32.to_le_bytes());
+        arguments.extend_from_slice(&8u32.to_le_bytes());
+        arguments.extend_from_slice(&0x3000u64.to_le_bytes());
+        arguments.extend_from_slice(&6u32.to_le_bytes());
+        arguments.extend_from_slice(&57u32.to_le_bytes());
+        for word in [3u32, 1, 0, 0, 0] {
+            arguments.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    assert_eq!(arguments.len(), 104);
+    let buffer = |id, size| md::Record::Resource {
+        id: ObjectId::from_raw(id),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Buffer { size },
+            placement: md::ResourcePlacement::Committed,
+        },
+    };
+    let records = vec![
+        buffer(1, 24),
+        buffer(2, 24),
+        buffer(3, 6),
+        buffer(4, 104),
+        buffer(5, 4),
+        buffer(6, 4),
+        md::Record::BufferAddress {
+            resource: ObjectId::from_raw(1),
+            address: 0x1000,
+        },
+        md::Record::BufferAddress {
+            resource: ObjectId::from_raw(2),
+            address: 0x2000,
+        },
+        md::Record::BufferAddress {
+            resource: ObjectId::from_raw(3),
+            address: 0x3000,
+        },
+        md::Record::CommandSignature {
+            id: ObjectId::from_raw(9),
+            signature: md::CommandSignature {
+                root_signature: None,
+                byte_stride: 52,
+                node_mask: 0,
+                arguments: vec![
+                    md::IndirectArgument::VertexBuffer { slot: 0 },
+                    md::IndirectArgument::IndexBuffer,
+                    md::IndirectArgument::DrawIndexed,
+                ],
+            },
+        },
+        md::Record::Pipeline {
+            id: pipeline,
+            pipeline: md::PipelineDesc::Graphics(Box::new(md::GraphicsPipeline {
+                root_signature: None,
+                vs: vec![1],
+                ps: vec![2],
+                ds: Vec::new(),
+                hs: Vec::new(),
+                gs: Vec::new(),
+                stream_output: md::StreamOutput {
+                    entries: Vec::new(),
+                    buffer_strides: Vec::new(),
+                    rasterized_stream: 0,
+                },
+                blend_state: md::BlendDesc {
+                    alpha_to_coverage_enable: false,
+                    independent_blend_enable: false,
+                    render_targets: [md::RenderTargetBlend {
+                        blend_enable: false,
+                        logic_op_enable: false,
+                        src_blend: 0,
+                        dest_blend: 0,
+                        blend_op: 0,
+                        src_blend_alpha: 0,
+                        dest_blend_alpha: 0,
+                        blend_op_alpha: 0,
+                        logic_op: 0,
+                        render_target_write_mask: 0xf,
+                    }; 8],
+                },
+                sample_mask: 0xffff_ffff,
+                rasterizer_state: md::RasterizerDesc {
+                    fill_mode: 0,
+                    cull_mode: 0,
+                    front_counter_clockwise: false,
+                    depth_bias: 0,
+                    depth_bias_clamp: 0.0,
+                    slope_scaled_depth_bias: 0.0,
+                    depth_clip_enable: false,
+                    multisample_enable: false,
+                    antialiased_line_enable: false,
+                    forced_sample_count: 0,
+                    conservative_raster: 0,
+                },
+                depth_stencil_state: md::DepthStencilDesc {
+                    depth_enable: false,
+                    depth_write_mask: 0,
+                    depth_func: 0,
+                    stencil_enable: false,
+                    stencil_read_mask: 0,
+                    stencil_write_mask: 0,
+                    front_face: md::DepthStencilOp {
+                        stencil_fail_op: 0,
+                        stencil_depth_fail_op: 0,
+                        stencil_pass_op: 0,
+                        stencil_func: 0,
+                    },
+                    back_face: md::DepthStencilOp {
+                        stencil_fail_op: 0,
+                        stencil_depth_fail_op: 0,
+                        stencil_pass_op: 0,
+                        stencil_func: 0,
+                    },
+                },
+                input_layout: vec![md::InputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    format: 16,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                }],
+                ib_strip_cut_value: 0,
+                primitive_topology_type: 1,
+                num_render_targets: 0,
+                rtv_formats: [0; 8],
+                dsv_format: 0,
+                sample_count: 1,
+                sample_quality: 0,
+                node_mask: 0,
+                cached_pso: Vec::new(),
+                flags: 0,
+            })),
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::IASetVertexBuffers {
+                        start_slot: 0,
+                        views: vec![md::VertexBufferView {
+                            resource: ObjectId::from_raw(1),
+                            offset: 0,
+                            size: 24,
+                            stride: 8,
+                        }],
+                    },
+                    md::Command::SetPipelineState {
+                        pipeline: Some(pipeline),
+                    },
+                    md::Command::ExecuteIndirect {
+                        command_signature: ObjectId::from_raw(9),
+                        max_command_count: 2,
+                        argument_buffer: ObjectId::from_raw(4),
+                        argument_buffer_offset: 0,
+                        count_buffer: Some(ObjectId::from_raw(5)),
+                        count_buffer_offset: 0,
+                    },
+                    md::Command::ExecuteIndirect {
+                        command_signature: ObjectId::from_raw(9),
+                        max_command_count: 2,
+                        argument_buffer: ObjectId::from_raw(4),
+                        argument_buffer_offset: 0,
+                        count_buffer: Some(ObjectId::from_raw(6)),
+                        count_buffer_offset: 0,
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(1),
+            data: vertex_data(1.0),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(2),
+            data: vertex_data(11.0),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(3),
+            data: indices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(4),
+            data: arguments,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(5),
+            data: 1u32.to_le_bytes().to_vec(),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(6),
+            data: 2u32.to_le_bytes().to_vec(),
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let first = run_command(format!("geometry {quoted_capture} 3"));
+    assert_eq!(first.code, 0, "{}", first.text);
+    assert!(first.text.contains("sub=0 of 1"), "{}", first.text);
+    assert!(first.text.contains("2 2 15,16"), "{}", first.text);
+    let both = run_command(format!("geometry {quoted_capture} 4"));
+    assert_eq!(both.code, 0, "{}", both.text);
+    assert!(both.text.contains("draws=2 indexed=true"), "{}", both.text);
+    let second = run_command(format!("geometry {quoted_capture} 4 --sub 1"));
+    assert_eq!(second.code, 0, "{}", second.text);
+    assert!(second.text.contains("sub=1 of 2"), "{}", second.text);
+    assert!(second.text.contains("2 2 5,6"), "{}", second.text);
+}
+
+#[test]
 fn direct3d_reports_guid_texture_layout_resources() {
     let dir = TempDir::new("guid-layout");
     let capture = dir.path().join("guid-layout.lcap");

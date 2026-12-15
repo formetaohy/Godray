@@ -8,7 +8,7 @@ pub(crate) use capture::{
     ORIGINAL_CREATE_DEVICE, ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN, attach,
     create_device_and_swap_chain_hook, create_device_hook,
 };
-pub use replay::{profile, replay};
+pub use replay::{profile, read_buffers_at_event, replay};
 
 pub(crate) fn device_active() -> bool {
     capture::device_active()

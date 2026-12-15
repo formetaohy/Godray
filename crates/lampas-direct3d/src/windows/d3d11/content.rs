@@ -12,7 +12,7 @@ use super::translate::{
     buffer_desc_to_windows, texture1d_desc_to_windows, texture2d_desc_to_windows,
     texture3d_desc_to_windows,
 };
-use crate::d3d11::{resource_layout, resource_slices};
+use crate::d3d11::{PlanarLayout, planar_layout, resource_layout, resource_slices};
 
 unsafe fn resource_view(pointer: *mut c_void) -> ManuallyDrop<ID3D11Resource> {
     ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(pointer) })
@@ -219,6 +219,159 @@ pub(super) unsafe fn read_contents_keyed(
     outcome
 }
 
+unsafe fn read_planar_contents(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    resource: *mut c_void,
+    desc: &md::ResourceDesc,
+    layout: &PlanarLayout,
+) -> Result<Vec<u8>, String> {
+    let staging = unsafe { create_staging(device, desc)? };
+    let source = unsafe { resource_view(resource) };
+    unsafe { context.CopyResource(&staging, &*source) };
+    let total = usize::try_from(layout.total_bytes)
+        .map_err(|_| "Direct3D 11 planar content size does not fit this host".to_owned())?;
+    let mut result = vec![0u8; total];
+    for layer in 0..layout.layers {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context
+                .Map(&staging, layer, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|error| {
+                    format!("Direct3D 11 planar staging layer {layer} Map failed: {error}")
+                })?;
+        }
+        let outcome = if mapped.pData.is_null() {
+            Err(format!(
+                "Direct3D 11 planar staging layer {layer} Map returned a null pointer"
+            ))
+        } else {
+            layout
+                .native_layer_size(mapped.RowPitch)
+                .and_then(|needed| {
+                    let mapped_data =
+                        unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), needed) };
+                    layout.pack_layer(layer, mapped_data, mapped.RowPitch, &mut result)
+                })
+        };
+        unsafe { context.Unmap(&staging, layer) };
+        outcome?;
+    }
+    Ok(result)
+}
+
+unsafe fn write_planar_contents(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    resource: *mut c_void,
+    desc: &md::ResourceDesc,
+    layout: &PlanarLayout,
+    data: &[u8],
+) -> Result<(), String> {
+    if data.len() as u64 != layout.total_bytes {
+        return Err(format!(
+            "Direct3D 11 planar texture content has {} bytes, expected {}",
+            data.len(),
+            layout.total_bytes
+        ));
+    }
+    let md::ResourceKind::Texture2D(texture) = &desc.kind else {
+        return Err("Direct3D 11 planar resource is not a texture2d".to_owned());
+    };
+    let view = unsafe { resource_view(resource) };
+    if texture.usage == D3D11_USAGE_IMMUTABLE.0 as u32 {
+        return Ok(());
+    }
+    if texture.usage == D3D11_USAGE_DYNAMIC.0 as u32
+        || texture.usage == D3D11_USAGE_STAGING.0 as u32
+    {
+        if texture.cpu_access_flags & D3D11_CPU_ACCESS_WRITE.0 as u32 == 0 {
+            return Ok(());
+        }
+        let map_type = if texture.usage == D3D11_USAGE_DYNAMIC.0 as u32 {
+            D3D11_MAP_WRITE_DISCARD
+        } else {
+            D3D11_MAP_WRITE
+        };
+        for layer in 0..layout.layers {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                context
+                    .Map(&*view, layer, map_type, 0, Some(&mut mapped))
+                    .map_err(|error| {
+                        format!("Direct3D 11 planar layer {layer} Map failed: {error}")
+                    })?;
+            }
+            let outcome = if mapped.pData.is_null() {
+                Err(format!(
+                    "Direct3D 11 planar layer {layer} Map returned a null pointer"
+                ))
+            } else {
+                layout
+                    .native_layer_size(mapped.RowPitch)
+                    .and_then(|needed| {
+                        let mapped_data = unsafe {
+                            std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), needed)
+                        };
+                        layout.unpack_layer(layer, data, mapped.RowPitch, mapped_data)
+                    })
+            };
+            unsafe { context.Unmap(&*view, layer) };
+            outcome?;
+        }
+        return Ok(());
+    }
+    let mut staging_desc = *texture;
+    staging_desc.usage = D3D11_USAGE_STAGING.0 as u32;
+    staging_desc.bind_flags = 0;
+    staging_desc.cpu_access_flags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+    staging_desc.misc_flags = 0;
+    let windows_desc = texture2d_desc_to_windows(&staging_desc);
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&windows_desc, None, Some(&mut staging))
+            .map_err(|error| format!("CreateTexture2D planar staging failed: {error}"))?;
+    }
+    let staging =
+        staging.ok_or_else(|| "CreateTexture2D planar staging returned no texture".to_owned())?;
+    let staging_resource = ID3D11Resource::from(staging);
+    for layer in 0..layout.layers {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context
+                .Map(
+                    &staging_resource,
+                    layer,
+                    D3D11_MAP_WRITE,
+                    0,
+                    Some(&mut mapped),
+                )
+                .map_err(|error| {
+                    format!("Direct3D 11 planar staging layer {layer} Map failed: {error}")
+                })?;
+        }
+        let outcome = if mapped.pData.is_null() {
+            Err(format!(
+                "Direct3D 11 planar staging layer {layer} Map returned a null pointer"
+            ))
+        } else {
+            layout
+                .native_layer_size(mapped.RowPitch)
+                .and_then(|needed| {
+                    let mapped_data = unsafe {
+                        std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), needed)
+                    };
+                    layout.unpack_layer(layer, data, mapped.RowPitch, mapped_data)
+                })
+        };
+        unsafe { context.Unmap(&staging_resource, layer) };
+        outcome?;
+    }
+    unsafe { context.CopyResource(&*view, &staging_resource) };
+    Ok(())
+}
+
 pub(super) unsafe fn read_contents(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -229,6 +382,9 @@ pub(super) unsafe fn read_contents(
         && texture.sample_count > 1
     {
         return super::msaa::read_contents(device, context, resource, desc);
+    }
+    if let Some(layout) = planar_layout(&desc.kind)? {
+        return unsafe { read_planar_contents(device, context, resource, desc, &layout) };
     }
     let staging = unsafe { create_staging(device, desc)? };
     let source = unsafe { resource_view(resource) };
@@ -328,6 +484,9 @@ pub(super) unsafe fn write_contents(
         && texture.sample_count > 1
     {
         return super::msaa::write_contents(device, context, resource, desc, data);
+    }
+    if let Some(layout) = planar_layout(&desc.kind)? {
+        return unsafe { write_planar_contents(device, context, resource, desc, &layout, data) };
     }
     let view = unsafe { resource_view(resource) };
     match &desc.kind {
@@ -564,6 +723,35 @@ pub(super) unsafe fn apply_update(
     data: &[u8],
 ) -> Result<(), String> {
     let view = unsafe { resource_view(resource) };
+    if let Some(layout) = planar_layout(&desc.kind)? {
+        if destination_box.is_some() {
+            return Err(
+                "Direct3D 11 planar UpdateSubresource cannot carry a destination box".to_owned(),
+            );
+        }
+        if subresource >= layout.layers {
+            return Err(format!(
+                "Direct3D 11 planar subresource {subresource} is out of range"
+            ));
+        }
+        let pitch = layout.native_pitch()?;
+        let size = layout.native_layer_size(pitch)?;
+        let mut native = vec![0u8; size];
+        layout.unpack_layer_subresource(subresource, data, pitch, &mut native)?;
+        let depth_pitch = u32::try_from(size)
+            .map_err(|_| "Direct3D 11 planar depth pitch exceeds u32".to_owned())?;
+        unsafe {
+            context.UpdateSubresource(
+                &*view,
+                subresource,
+                None,
+                native.as_ptr().cast::<c_void>(),
+                pitch,
+                depth_pitch,
+            );
+        }
+        return Ok(());
+    }
     match &desc.kind {
         md::ResourceKind::Buffer(_) => {
             if destination_box.is_some() {
@@ -624,6 +812,22 @@ pub(super) unsafe fn apply_map_write(
             .map_err(|error| format!("Direct3D 11 Map({map_type}) failed: {error}"))?;
     }
     let result = (|| -> Result<(), String> {
+        if let Some(layout) = planar_layout(&desc.kind)? {
+            if mapped.pData.is_null() {
+                return Err(format!(
+                    "Direct3D 11 planar Map({map_type}) returned a null pointer"
+                ));
+            }
+            let needed = layout.native_layer_size(mapped.RowPitch)?;
+            let mapped_data =
+                unsafe { std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), needed) };
+            return layout.unpack_layer_subresource(
+                subresource,
+                data,
+                mapped.RowPitch,
+                mapped_data,
+            );
+        }
         match &desc.kind {
             md::ResourceKind::Buffer(buffer) => {
                 if buffer.byte_width as usize != data.len() {

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 
 use super::{content, msaa, translate};
-use crate::d3d11::Capture;
+use crate::d3d11::{Capture, planar_layout};
 use crate::file::Error;
 use crate::windows::{Comparison, Profile, ProfilePhase, ValidationReport};
 
@@ -316,41 +316,64 @@ impl Scene {
                     if desc.sample_count > 1 {
                         msaa::adjust_creation_desc(&mut windows_desc);
                     }
+                    let mut planar_buffers: Vec<Vec<u8>> = Vec::new();
                     let subresources = match &entry.resource.initial {
                         Some(data) if desc.sample_count <= 1 => {
                             let kind = md::ResourceKind::Texture2D(*desc);
-                            let slices = crate::d3d11::resource_slices(&kind, data)
-                                .map_err(windows_error)?;
-                            slices
-                                .into_iter()
-                                .map(|(layout, bytes)| D3D11_SUBRESOURCE_DATA {
-                                    pSysMem: bytes.as_ptr().cast(),
-                                    SysMemPitch: layout.row_bytes,
-                                    SysMemSlicePitch: layout.len as u32,
-                                })
-                                .collect::<Vec<_>>()
+                            if let Some(layout) = planar_layout(&kind).map_err(windows_error)? {
+                                let pitch = layout.native_pitch().map_err(windows_error)?;
+                                let size =
+                                    layout.native_layer_size(pitch).map_err(windows_error)?;
+                                for layer in 0..layout.layers {
+                                    let mut memory = vec![0u8; size];
+                                    layout
+                                        .unpack_layer(layer, data, pitch, &mut memory)
+                                        .map_err(windows_error)?;
+                                    planar_buffers.push(memory);
+                                }
+                                planar_buffers
+                                    .iter()
+                                    .map(|memory| D3D11_SUBRESOURCE_DATA {
+                                        pSysMem: memory.as_ptr().cast(),
+                                        SysMemPitch: pitch,
+                                        SysMemSlicePitch: 0,
+                                    })
+                                    .collect::<Vec<_>>()
+                            } else {
+                                let slices = crate::d3d11::resource_slices(&kind, data)
+                                    .map_err(windows_error)?;
+                                slices
+                                    .into_iter()
+                                    .map(|(layout, bytes)| D3D11_SUBRESOURCE_DATA {
+                                        pSysMem: bytes.as_ptr().cast(),
+                                        SysMemPitch: layout.row_bytes,
+                                        SysMemSlicePitch: layout.len as u32,
+                                    })
+                                    .collect::<Vec<_>>()
+                            }
                         }
                         _ => Vec::new(),
                     };
                     let mut texture: Option<ID3D11Texture2D> = None;
-                    unsafe {
-                        self.device
-                            .CreateTexture2D(
-                                &windows_desc,
-                                if subresources.is_empty() {
-                                    None
-                                } else {
-                                    Some(subresources.as_ptr())
-                                },
-                                Some(&mut texture),
-                            )
-                            .map_err(|error| {
-                                windows_error(format!(
-                                    "Direct3D 11 CreateTexture2D for resource {} failed: {error}",
-                                    id.raw()
-                                ))
-                            })?;
-                    }
+                    let create_result = unsafe {
+                        self.device.CreateTexture2D(
+                            &windows_desc,
+                            if subresources.is_empty() {
+                                None
+                            } else {
+                                Some(subresources.as_ptr())
+                            },
+                            Some(&mut texture),
+                        )
+                    };
+                    drop(subresources);
+                    drop(planar_buffers);
+                    create_result.map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateTexture2D for resource {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
                     ResourceHandle::Texture2D(texture.ok_or_else(|| {
                         windows_error(format!(
                             "Direct3D 11 CreateTexture2D returned no resource {}",
@@ -1676,7 +1699,7 @@ impl Scene {
             }
             let definition = &capture.command_lists[&list_id];
             let context = self.deferred_context(origin)?;
-            self.execute_commands(capture, &context, &definition.commands, None)?;
+            self.execute_commands(capture, &context, &definition.commands, None, None)?;
             let raw = Interface::as_raw(&context);
             let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext_Vtbl) };
             let mut output = std::ptr::null_mut();
@@ -1707,10 +1730,12 @@ impl Scene {
         context: &ID3D11DeviceContext,
         commands: &[md::Command],
         edits: Option<&EventEditMap<'_>>,
+        limit: Option<usize>,
     ) -> Result<(), Error> {
         let context_raw = Interface::as_raw(context);
         let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
-        for (index, command) in commands.iter().enumerate() {
+        let count = limit.unwrap_or(commands.len()).min(commands.len());
+        for (index, command) in commands.iter().take(count).enumerate() {
             if let Some(edits) = edits
                 && let Some(resources) = edits.get(&(index as u32 + 1))
             {
@@ -2952,6 +2977,47 @@ impl Scene {
                             }
                         }
                         kind => {
+                            if let Some(layout) = planar_layout(kind).map_err(windows_error)? {
+                                if destination_box.is_some() {
+                                    return Err(windows_error(
+                                        "Direct3D 11 planar WriteToSubresource cannot carry a box",
+                                    ));
+                                }
+                                if *subresource >= layout.layers {
+                                    return Err(windows_error(format!(
+                                        "Direct3D 11 planar subresource {subresource} is out of range"
+                                    )));
+                                }
+                                let pitch = layout.native_pitch().map_err(windows_error)?;
+                                let size =
+                                    layout.native_layer_size(pitch).map_err(windows_error)?;
+                                let mut native = vec![0u8; size];
+                                layout
+                                    .unpack_layer_subresource(
+                                        *subresource,
+                                        data,
+                                        pitch,
+                                        &mut native,
+                                    )
+                                    .map_err(windows_error)?;
+                                let depth_pitch = u32::try_from(size).map_err(|_| {
+                                    windows_error(
+                                        "Direct3D 11 planar WriteToSubresource depth pitch exceeds u32",
+                                    )
+                                })?;
+                                unsafe {
+                                    (vtable3.WriteToSubresource)(
+                                        raw3,
+                                        resource,
+                                        *subresource,
+                                        std::ptr::null(),
+                                        native.as_ptr().cast::<c_void>(),
+                                        pitch,
+                                        depth_pitch,
+                                    );
+                                }
+                                continue;
+                            }
                             let (rect, extent, row_bytes) = content::box_for_subresource(
                                 desc,
                                 *subresource,
@@ -3081,6 +3147,53 @@ impl Scene {
     }
 }
 
+pub fn read_buffers_at_event(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    buffers: &[ObjectId],
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let mut scene = Scene::new(capture, validate)?;
+    scene.apply_initial_tile_mappings(capture, frame)?;
+    scene.upload_start(capture, frame)?;
+    let context = scene.context.clone();
+    let limit = usize::try_from(event.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(frame_entry.commands.len());
+    scene.execute_commands(capture, &context, &frame_entry.commands, None, Some(limit))?;
+    let context_raw = Interface::as_raw(&context);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    unsafe { (vtable.Flush)(context_raw) };
+    let mut result = BTreeMap::new();
+    for &resource in buffers {
+        let desc = scene.descriptor(resource)?.clone();
+        if !matches!(desc.kind, md::ResourceKind::Buffer(_)) {
+            return Err(windows_error(format!(
+                "Direct3D 11 resource {} is not a buffer",
+                resource.raw()
+            )));
+        }
+        if !content::content_readable(&desc) {
+            return Err(windows_error(format!(
+                "Direct3D 11 resource {} has no readable content",
+                resource.raw()
+            )));
+        }
+        let raw = scene.resource_raw(resource)?;
+        let data = unsafe { content::read_contents(&scene.device, &context, raw, &desc) }
+            .map_err(|message| {
+                windows_error(format!(
+                    "Direct3D 11 replay could not read resource {} content before event {event}: {message}",
+                    resource.raw()
+                ))
+            })?;
+        result.insert(resource, data);
+    }
+    Ok(result)
+}
+
 pub fn replay(
     capture: &Capture,
     frame: u32,
@@ -3107,6 +3220,7 @@ pub fn replay(
         &context,
         &frame_entry.commands,
         (!edits.is_empty()).then_some(&edits),
+        None,
     )?;
     let (resources, bytes, differing, differing_resources) = if compare {
         scene.compare(capture, frame)?
@@ -3138,7 +3252,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();
     let context = scene.context.clone();
-    scene.execute_commands(capture, &context, &frame_entry.commands, None)?;
+    scene.execute_commands(capture, &context, &frame_entry.commands, None, None)?;
     let commands_nanos = phase_started.elapsed().as_nanos() as u64;
     let validation = scene.validation();
     Ok(Profile {

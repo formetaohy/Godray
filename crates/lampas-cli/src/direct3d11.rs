@@ -4,7 +4,7 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_direct3d::d3d11;
 use lampas_direct3d::file::Error as FileError;
 use lampas_format::Verification;
-use lampas_image::{ImageAspect, ImageView, PixelFormat, encode_exr, encode_png};
+use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png, recombine};
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 
@@ -1124,7 +1124,9 @@ impl Extension {
 }
 
 fn default_aspect(format: PixelFormat) -> ImageAspect {
-    if format.is_depth() {
+    if format.is_multiplanar() {
+        ImageAspect::Plane0
+    } else if format.is_depth() {
         ImageAspect::Depth
     } else {
         ImageAspect::Color
@@ -1221,6 +1223,49 @@ fn texture_view<'a>(
             [layout.width, layout.height, 1],
             slice.row_bytes,
         ));
+    }
+    if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
+        if selection.mip_level != 0
+            || selection.array_layer >= layout.layers
+            || selection.sample != 0
+        {
+            return Err(Error::MissingSubresource {
+                id: resource,
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+            });
+        }
+        if selection.depth_slice.is_some() {
+            return Err(Error::NotVolumetric { depth: 1 });
+        }
+        let format = resource_format(&entry.resource.kind)?;
+        let aspect = match selection.aspect {
+            Some(AspectChoice::Aspect(aspect)) => aspect,
+            Some(AspectChoice::Recombined) => {
+                return Err(d3d_error(
+                    "Direct3D 11 recombined plane export must select a plane image",
+                ));
+            }
+            None => default_aspect(format),
+        };
+        let slice = layout
+            .slices
+            .iter()
+            .find(|slice| slice.layer == selection.array_layer && slice.aspect == aspect)
+            .ok_or(Error::MissingSubresourceAspect {
+                id: resource,
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+                aspect: aspect.name(),
+            })?;
+        let start = usize::try_from(slice.offset)
+            .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
+        let len = usize::try_from(slice.len)
+            .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
+        let bytes = data
+            .get(start..start + len)
+            .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
+        return Ok((bytes, format, aspect, slice.extent, slice.row_bytes));
     }
     if selection.sample != 0 {
         return Err(Error::MissingSubresource {
@@ -1388,9 +1433,107 @@ fn export(
             format: "buffer",
         });
     }
+    if selection.aspect == Some(AspectChoice::Recombined) {
+        return export_recombined(entry, data, selection, out, force, resource.raw());
+    }
     let (slice, format, aspect, extent, row_pitch) =
         texture_view(entry, data, selection, resource.raw())?;
     write_view(format, aspect, extent, row_pitch, slice, out, force)
+}
+
+fn export_recombined(
+    entry: &d3d11::Resource,
+    data: &[u8],
+    selection: Selection,
+    out: &Path,
+    force: bool,
+    resource: u32,
+) -> Result<Exported, Error> {
+    let format = resource_format(&entry.resource.kind)?;
+    let layout = d3d11::planar_layout(&entry.resource.kind)
+        .map_err(d3d_error)?
+        .ok_or(Error::MissingAspect {
+            id: resource,
+            aspect: "plane",
+        })?;
+    if selection.depth_slice.is_some() {
+        return Err(Error::NotImage);
+    }
+    if selection.mip_level != 0 || selection.array_layer >= layout.layers || selection.sample != 0 {
+        return Err(Error::MissingSubresource {
+            id: resource,
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+        });
+    }
+    let plane = |aspect: ImageAspect, name: &'static str| -> Result<ImageView<'_>, Error> {
+        let slice = layout
+            .slices
+            .iter()
+            .find(|slice| slice.layer == selection.array_layer && slice.aspect == aspect)
+            .ok_or(Error::MissingSubresourceAspect {
+                id: resource,
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+                aspect: name,
+            })?;
+        let start = usize::try_from(slice.offset)
+            .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
+        let len = usize::try_from(slice.len)
+            .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
+        let bytes = data
+            .get(start..start + len)
+            .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
+        ImageView::new(format, aspect, slice.extent, slice.row_bytes, bytes)
+            .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))
+    };
+    let luma = plane(ImageAspect::Plane0, "plane 0")?;
+    let blue = plane(ImageAspect::Plane1, "plane 1")?;
+    let red =
+        match layout.slices.iter().find(|slice| {
+            slice.layer == selection.array_layer && slice.aspect == ImageAspect::Plane2
+        }) {
+            Some(_) => plane(ImageAspect::Plane2, "plane 2")?,
+            None => plane(ImageAspect::Plane1, "plane 1")?,
+        };
+    let converted = recombine(&luma, &blue, &red, Ycbcr::default())
+        .map_err(|error| d3d_error(format!("Direct3D 11 YCbCr recombine failed: {error}")))?;
+    let extension = Extension::parse(out)?;
+    match extension {
+        Extension::Raw => {
+            let bytes: Vec<u8> = converted
+                .pixels
+                .iter()
+                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect();
+            crate::content::write_file(out, &bytes, force)?;
+            Ok(Exported {
+                bytes: bytes.len() as u64,
+                format: "image",
+            })
+        }
+        Extension::Png => {
+            let pixels: Vec<u8> = converted
+                .pixels
+                .iter()
+                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect();
+            let encoded = encode_png(converted.width, converted.height, &pixels)?;
+            crate::content::write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "png",
+            })
+        }
+        Extension::Exr => {
+            let encoded = encode_exr(converted.width, converted.height, &converted.pixels)?;
+            crate::content::write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "exr",
+            })
+        }
+    }
 }
 
 fn export_all(
@@ -1469,12 +1612,48 @@ fn export_all(
         }
         return Ok(ExportedSet { files, bytes });
     }
+    if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
+        let chosen_aspect = match aspect {
+            Some(AspectChoice::Recombined) => {
+                return Err(d3d_error(
+                    "Direct3D 11 recombined plane export requires a single output file",
+                ));
+            }
+            Some(AspectChoice::Aspect(value)) => Some(value),
+            None => None,
+        };
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for slice in &layout.slices {
+            if chosen_aspect.is_some_and(|value| value != slice.aspect) {
+                continue;
+            }
+            let start = usize::try_from(slice.offset)
+                .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
+            let len = usize::try_from(slice.len)
+                .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
+            let slice_data = data
+                .get(start..start + len)
+                .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
+            let path = directory.join(format!(
+                "{}-mip0-layer{}-plane{}-{}.raw",
+                resource.raw(),
+                slice.layer,
+                slice.plane,
+                slice.aspect.name()
+            ));
+            crate::content::write_file(&path, slice_data, force)?;
+            bytes += slice_data.len() as u64;
+            files.push(path);
+        }
+        return Ok(ExportedSet { files, bytes });
+    }
     let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
     let format = resource_format(&entry.resource.kind)?;
     let chosen_aspect = match aspect {
         Some(AspectChoice::Recombined) => {
             return Err(d3d_error(
-                "Direct3D 11 recombined plane export is not supported yet",
+                "Direct3D 11 recombined plane export requires a single output file",
             ));
         }
         Some(AspectChoice::Aspect(value)) => Some(value),

@@ -27,11 +27,16 @@ mod write;
 #[cfg(windows)]
 pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
-pub use d3d11::{profile as profile_d3d11, replay as replay_d3d11};
+pub use d3d11::{
+    profile as profile_d3d11, read_buffers_at_event as read_buffers_at_event_d3d11,
+    replay as replay_d3d11,
+};
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
-pub use replay::{Comparison, Profile, ProfilePhase, ValidationReport, profile, replay};
+pub use replay::{
+    Comparison, Profile, ProfilePhase, ValidationReport, profile, read_buffers_at_event, replay,
+};
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
 
@@ -115,6 +120,32 @@ pub fn profile_d3d11(
     _frame: u32,
     _validate: bool,
 ) -> Result<Profile, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 replay is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn read_buffers_at_event(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _event: u32,
+    _validate: bool,
+    _buffers: &[lampas_core::ObjectId],
+) -> Result<std::collections::BTreeMap<lampas_core::ObjectId, Vec<u8>>, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 replay is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn read_buffers_at_event_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _event: u32,
+    _validate: bool,
+    _buffers: &[lampas_core::ObjectId],
+) -> Result<std::collections::BTreeMap<lampas_core::ObjectId, Vec<u8>>, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 11 replay is only available on Windows".to_owned(),
     ))

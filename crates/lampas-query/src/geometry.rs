@@ -105,6 +105,14 @@ pub struct IndexBinding {
 }
 
 #[derive(Clone, Debug)]
+pub struct DrawState {
+    pub indexed: bool,
+    pub bindings: Vec<Binding>,
+    pub index: Option<IndexBinding>,
+    pub restart: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Input {
     pub event: u32,
     pub label: String,
@@ -115,20 +123,30 @@ pub struct Input {
     pub bindings: Vec<Binding>,
     pub index: Option<IndexBinding>,
     pub restart: Option<u32>,
+    pub draw_states: BTreeMap<u32, DrawState>,
 }
 
 impl Input {
     pub fn ranges(&self) -> Vec<ObjectId> {
         let mut buffers = Vec::new();
-        for binding in &self.bindings {
-            if !buffers.contains(&binding.buffer) {
-                buffers.push(binding.buffer);
+        let mut push = |buffer: ObjectId| {
+            if !buffers.contains(&buffer) {
+                buffers.push(buffer);
             }
+        };
+        for binding in &self.bindings {
+            push(binding.buffer);
         }
-        if let Some(index) = self.index
-            && !buffers.contains(&index.buffer)
-        {
-            buffers.push(index.buffer);
+        if let Some(index) = self.index {
+            push(index.buffer);
+        }
+        for state in self.draw_states.values() {
+            for binding in &state.bindings {
+                push(binding.buffer);
+            }
+            if let Some(index) = state.index {
+                push(index.buffer);
+            }
         }
         buffers
     }
@@ -231,8 +249,14 @@ impl Input {
             .iter()
             .map(attribute_plan)
             .collect::<Result<Vec<_>, Error>>()?;
-        let indices = match self.index {
-            Some(index) if self.indexed => {
+        let draw_state = self.draw_states.get(&selection.sub);
+        let indexed = draw_state.map_or(self.indexed, |state| state.indexed);
+        let bindings =
+            draw_state.map_or(self.bindings.as_slice(), |state| state.bindings.as_slice());
+        let index = draw_state.map_or(self.index, |state| state.index);
+        let restart = draw_state.map_or(self.restart, |state| state.restart);
+        let indices = match index {
+            Some(index) if indexed => {
                 let bytes = index.format.bytes();
                 let data = buffer(index.buffer)?;
                 let start = index
@@ -273,7 +297,7 @@ impl Input {
             }
             _ => None,
         };
-        if self.indexed && indices.is_none() {
+        if indexed && indices.is_none() {
             return Err(Error::MissingIndexBuffer { event: self.event });
         }
         let columns = attributes
@@ -299,7 +323,7 @@ impl Input {
         for position in first..first + count {
             let (index, vertex, restart) = if let Some(values) = &indices {
                 let value = values[position as usize];
-                let restart = self.restart.is_some_and(|sentinel| value == sentinel);
+                let restart = restart.is_some_and(|sentinel| value == sentinel);
                 (
                     Some(value),
                     i64::from(value) + i64::from(draw.vertex_offset),
@@ -328,8 +352,7 @@ impl Input {
             })?;
             let mut values = Vec::with_capacity(attributes.len());
             for attribute in &attributes {
-                let binding = self
-                    .bindings
+                let binding = bindings
                     .iter()
                     .find(|binding| binding.binding == attribute.binding)
                     .ok_or(Error::MissingVertexBinding {
@@ -373,7 +396,7 @@ impl Input {
         Ok(Geometry {
             event: self.event,
             label: self.label.clone(),
-            indexed: self.indexed,
+            indexed,
             indirect: self.indirect,
             draws: self.draws.len() as u32,
             draw,

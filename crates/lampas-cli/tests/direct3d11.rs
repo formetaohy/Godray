@@ -463,6 +463,111 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
 }
 
 #[test]
+fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
+    let dir = TempDir::new("planar");
+    let capture = dir.path().join("nv12.lcap");
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xb000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 2,
+                    height: 2,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 103,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 0x20,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![16, 16, 235, 235, 128, 128],
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let recombined = dir.path().join("rgb.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --aspect planes --out {}",
+        quoted(&recombined)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("16B texture2d"), "{}", reply.text);
+    let pixels = std::fs::read(&recombined).unwrap();
+    assert_eq!(pixels.len(), 16);
+    assert!(pixels[..3].iter().all(|value| *value <= 2), "{pixels:?}");
+    assert_eq!(pixels[3], 255);
+    assert!(
+        pixels[8..11].iter().all(|value| *value >= 253),
+        "{pixels:?}"
+    );
+    assert_eq!(pixels[11], 255);
+    let luma = dir.path().join("luma.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --aspect plane0 --out {}",
+        quoted(&luma)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(std::fs::read(&luma).unwrap(), vec![16, 16, 235, 235]);
+    let chroma = dir.path().join("chroma.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --aspect plane1 --out {}",
+        quoted(&chroma)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(std::fs::read(&chroma).unwrap(), vec![128, 128]);
+    let default = dir.path().join("default.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --out {}",
+        quoted(&default)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(std::fs::read(&default).unwrap(), vec![16, 16, 235, 235]);
+    let directory = dir.path().join("all");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --dir {}",
+        quoted(&directory)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("files=2"), "{}", reply.text);
+    assert!(directory.join("1-mip0-layer0-plane0-plane 0.raw").is_file());
+    assert!(directory.join("1-mip0-layer0-plane1-plane 1.raw").is_file());
+    let png = dir.path().join("rgb.png");
+    let reply = run_command(format!(
+        "content {quoted_capture} --id 1 --aspect planes --out {}",
+        quoted(&png)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(
+        std::fs::read(&png)
+            .unwrap()
+            .starts_with(&[0x89, b'P', b'N', b'G'])
+    );
+}
+
+#[test]
 fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
     let dir = TempDir::new("extended");
     let capture = dir.path().join("capture.lcap");

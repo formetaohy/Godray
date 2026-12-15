@@ -1443,6 +1443,7 @@ fn geometry_input(
         bindings,
         index,
         restart: None,
+        draw_states: BTreeMap::new(),
     })
 }
 

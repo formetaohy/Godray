@@ -905,6 +905,45 @@ fn sampled_view<'a>(
             slice.row_bytes,
         ));
     }
+    if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
+        if selection.mip_level != 0
+            || selection.array_layer >= layout.layers
+            || selection.sample != 0
+        {
+            return Err(Error::MissingSubresource {
+                id: resource.raw(),
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+            });
+        }
+        let aspect = match selection.aspect {
+            Some(crate::content::AspectChoice::Aspect(aspect)) => aspect,
+            Some(crate::content::AspectChoice::Recombined) => {
+                return Err(d3d_error(
+                    "Direct3D 11 recombined plane export must select a plane image",
+                ));
+            }
+            None => default_aspect(format),
+        };
+        let slice = layout
+            .slices
+            .iter()
+            .find(|slice| slice.layer == selection.array_layer && slice.aspect == aspect)
+            .ok_or(Error::MissingSubresourceAspect {
+                id: resource.raw(),
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+                aspect: aspect.name(),
+            })?;
+        let start = usize::try_from(slice.offset)
+            .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
+        let len = usize::try_from(slice.len)
+            .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
+        let bytes = data
+            .get(start..start + len)
+            .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
+        return Ok((bytes, aspect, slice.extent, slice.row_bytes));
+    }
     if selection.sample != 0 {
         return Err(d3d_error(format!(
             "Direct3D 11 resource {resource} has no captured sample {}",
@@ -950,7 +989,9 @@ fn sampled_view<'a>(
 }
 
 fn default_aspect(format: PixelFormat) -> ImageAspect {
-    if format.is_depth() {
+    if format.is_multiplanar() {
+        ImageAspect::Plane0
+    } else if format.is_depth() {
         ImageAspect::Depth
     } else {
         ImageAspect::Color
@@ -966,8 +1007,9 @@ pub(crate) fn geometry_text(
     first: u32,
     count: Option<u32>,
 ) -> Result<String, Error> {
-    let input = geometry_input(capture, frame, event)?;
-    let contents = geometry_contents(capture, frame, &input, event)?;
+    let mut buffers = EventBuffers::new(capture, frame, event);
+    let input = geometry_input(capture, frame, event, &mut buffers)?;
+    let contents = geometry_contents(&mut buffers, &input)?;
     let selection = lampas_query::geometry::Selection {
         instance,
         sub: sub.unwrap_or(0),
@@ -1001,37 +1043,97 @@ pub(crate) fn geometry_text(
     Ok(text)
 }
 
-fn geometry_contents(
-    capture: &Capture,
+struct EventBuffers<'a> {
+    capture: &'a Capture,
     frame: u32,
-    input: &lampas_query::geometry::Input,
     event: u32,
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let buffers = input.ranges();
-    let query = query_frame(capture, frame);
-    for buffer in &buffers {
-        if query.events.iter().any(|candidate| {
-            candidate.id < event
-                && candidate
-                    .accesses
-                    .iter()
-                    .any(|access| access.resource == *buffer && access.access.is_write())
-        }) {
-            return Err(d3d_error(format!(
-                "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
-                buffer.raw()
-            )));
+    written: BTreeSet<ObjectId>,
+    contents: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+impl<'a> EventBuffers<'a> {
+    fn new(capture: &'a Capture, frame: u32, event: u32) -> Self {
+        let query = query_frame(capture, frame);
+        let mut written = BTreeSet::new();
+        for candidate in &query.events {
+            if candidate.id >= event {
+                continue;
+            }
+            for access in &candidate.accesses {
+                if access.access.is_write() {
+                    written.insert(access.resource);
+                }
+            }
+        }
+        Self {
+            capture,
+            frame,
+            event,
+            written,
+            contents: BTreeMap::new(),
         }
     }
-    let mut contents = BTreeMap::new();
-    for buffer in buffers {
-        let data =
-            capture
-                .content(frame, buffer, ContentStage::Start)
-                .ok_or(Error::GeometryQuery(
+
+    fn ensure(&mut self, buffers: &[ObjectId]) -> Result<(), Error> {
+        let mut replayed = Vec::new();
+        for &buffer in buffers {
+            if self.contents.contains_key(&buffer) || replayed.contains(&buffer) {
+                continue;
+            }
+            if self.written.contains(&buffer) {
+                replayed.push(buffer);
+            } else {
+                let data = self
+                    .capture
+                    .content(self.frame, buffer, ContentStage::Start)
+                    .ok_or(Error::GeometryQuery(
+                        lampas_query::geometry::Error::MissingBufferContent { buffer },
+                    ))?;
+                self.contents.insert(buffer, data.to_vec());
+            }
+        }
+        if replayed.is_empty() {
+            return Ok(());
+        }
+        let loaded = lampas_direct3d::windows::read_buffers_at_event_d3d11(
+            self.capture,
+            self.frame,
+            self.event,
+            false,
+            &replayed,
+        )?;
+        for (buffer, data) in loaded {
+            self.contents.insert(buffer, data);
+        }
+        for buffer in replayed {
+            if !self.contents.contains_key(&buffer) {
+                return Err(Error::GeometryQuery(
                     lampas_query::geometry::Error::MissingBufferContent { buffer },
-                ))?;
-        contents.insert(buffer, data.to_vec());
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn data(&self, buffer: ObjectId) -> Result<&[u8], Error> {
+        self.contents
+            .get(&buffer)
+            .map(Vec::as_slice)
+            .ok_or(Error::GeometryQuery(
+                lampas_query::geometry::Error::MissingBufferContent { buffer },
+            ))
+    }
+}
+
+fn geometry_contents(
+    buffers: &mut EventBuffers<'_>,
+    input: &lampas_query::geometry::Input,
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let ranges = input.ranges();
+    buffers.ensure(&ranges)?;
+    let mut contents = BTreeMap::new();
+    for buffer in ranges {
+        contents.insert(buffer, buffers.data(buffer)?.to_vec());
     }
     Ok(contents)
 }
@@ -1040,6 +1142,7 @@ fn geometry_input(
     capture: &Capture,
     frame: u32,
     event: u32,
+    buffers: &mut EventBuffers<'_>,
 ) -> Result<lampas_query::geometry::Input, Error> {
     let (state, command) = d3d11_state(capture, frame, event)?;
     let layout_id = state
@@ -1111,7 +1214,8 @@ fn geometry_input(
             vec![direct_draw_parameters(command).expect("draw parameters")],
         ),
         md::Command::DrawInstancedIndirect { buffer, offset } => {
-            let data = indirect_data(capture, frame, *buffer, event)?;
+            buffers.ensure(&[*buffer])?;
+            let data = buffers.data(*buffer)?;
             let values = read_words(data, u64::from(*offset), 4, *buffer, event)?;
             (
                 false,
@@ -1122,7 +1226,8 @@ fn geometry_input(
             )
         }
         md::Command::DrawIndexedInstancedIndirect { buffer, offset } => {
-            let data = indirect_data(capture, frame, *buffer, event)?;
+            buffers.ensure(&[*buffer])?;
+            let data = buffers.data(*buffer)?;
             let values = read_words(data, u64::from(*offset), 5, *buffer, event)?;
             (
                 true,
@@ -1184,33 +1289,8 @@ fn geometry_input(
         bindings,
         index,
         restart: None,
+        draw_states: BTreeMap::new(),
     })
-}
-
-fn indirect_data(
-    capture: &Capture,
-    frame: u32,
-    buffer: ObjectId,
-    event: u32,
-) -> Result<&[u8], Error> {
-    let query = query_frame(capture, frame);
-    if query.events.iter().any(|candidate| {
-        candidate.id < event
-            && candidate
-                .accesses
-                .iter()
-                .any(|access| access.resource == buffer && access.access.is_write())
-    }) {
-        return Err(d3d_error(format!(
-            "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
-            buffer.raw()
-        )));
-    }
-    capture
-        .content(frame, buffer, ContentStage::Start)
-        .ok_or(Error::GeometryQuery(
-            lampas_query::geometry::Error::MissingBufferContent { buffer },
-        ))
 }
 
 fn read_words(

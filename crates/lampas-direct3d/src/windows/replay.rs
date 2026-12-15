@@ -5795,8 +5795,22 @@ fn run_commands(
     frame: u32,
     frame_entry: &Frame,
 ) -> Result<(), Error> {
+    run_commands_until(state, capture, frame, frame_entry, None)
+}
+
+fn run_commands_until(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    frame_entry: &Frame,
+    stop_before: Option<u32>,
+) -> Result<(), Error> {
     let mut event = 0u32;
+    let mut stopped = false;
     for submission in &frame_entry.submissions {
+        if stopped {
+            break;
+        }
         match submission {
             md::Submission::HostWrite {
                 resource,
@@ -5824,6 +5838,15 @@ fn run_commands(
                 if commands.is_empty() {
                     continue;
                 }
+                let allowed = match stop_before {
+                    Some(limit) => usize::try_from(limit.saturating_sub(event + 1))
+                        .unwrap_or(usize::MAX)
+                        .min(commands.len()),
+                    None => commands.len(),
+                };
+                if allowed == 0 {
+                    break;
+                }
                 let (queue_object, list_type) = {
                     let entry = state
                         .queues
@@ -5843,7 +5866,7 @@ fn run_commands(
                     )
                 }
                 .map_err(windows_error("CreateCommandList"))?;
-                for command in commands {
+                for command in commands.iter().take(allowed) {
                     event += 1;
                     apply_event_edits(state, capture, frame, event, &list)?;
                     record_command(state, &list, command)?;
@@ -5852,6 +5875,9 @@ fn run_commands(
                 let raw = Interface::as_raw(&list);
                 unsafe { execute_lists(&queue_object, &[raw]) };
                 state.in_flight.push((allocator, list));
+                if allowed < commands.len() {
+                    stopped = true;
+                }
             }
             md::Submission::Signal {
                 queue,
@@ -5891,6 +5917,96 @@ fn run_commands(
     }
     state.wait_queues_idle()?;
     Ok(())
+}
+
+fn read_buffer_contents(
+    state: &mut ReplayState,
+    buffers: &[ObjectId],
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let mut direct = BTreeMap::new();
+    let mut pending = Vec::new();
+    for &id in buffers {
+        if direct.contains_key(&id) || pending.iter().any(|(candidate, _, _)| *candidate == id) {
+            continue;
+        }
+        let entry = state
+            .resources
+            .get(&id)
+            .ok_or(Error::MissingResource { resource: id.raw() })?;
+        let Some(size) = entry.desc.buffer_size() else {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 resource {} is not a buffer",
+                id.raw()
+            )));
+        };
+        if entry.desc.heap != md::HeapType::Default {
+            let mut data = map_read(&entry.resource, size)?;
+            state.relocation.inverse(&mut data, 0);
+            direct.insert(id, data);
+            continue;
+        }
+        if size == 0 {
+            direct.insert(id, Vec::new());
+            continue;
+        }
+        let readback = create_buffer(
+            &state.device,
+            md::HeapType::Readback,
+            size,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        pending.push((id, readback, size));
+    }
+    if !pending.is_empty() {
+        state.internal.begin()?;
+        let list = state.internal.list.clone();
+        for (id, readback, size) in &pending {
+            let entry = state
+                .resources
+                .get(id)
+                .ok_or(Error::MissingResource { resource: id.raw() })?;
+            let raw = Interface::as_raw(&entry.resource);
+            let current = entry
+                .states
+                .first()
+                .copied()
+                .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+            let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+            if current != copy_source {
+                let barrier = transition_barrier(raw, 0, current, copy_source, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            unsafe { list.CopyBufferRegion(readback, 0, &entry.resource, 0, *size) };
+            if current != copy_source {
+                let barrier = transition_barrier(raw, 0, copy_source, current, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+        }
+        state.internal.close()?;
+        state.internal.finish()?;
+        for (id, readback, size) in pending {
+            let mut data = map_read(&readback, size)?;
+            state.relocation.inverse(&mut data, 0);
+            direct.insert(id, data);
+        }
+    }
+    Ok(direct)
+}
+
+pub fn read_buffers_at_event(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    buffers: &[ObjectId],
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    upload_start(&mut state, capture, frame)?;
+    run_commands_until(&mut state, capture, frame, frame_ref, Some(event))?;
+    read_buffer_contents(&mut state, buffers)
 }
 
 fn compare_end(

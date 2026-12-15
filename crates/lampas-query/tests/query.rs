@@ -196,6 +196,7 @@ fn geometry_input() -> Input {
             format: IndexFormat::U16,
         }),
         restart: Some(0xffff),
+        draw_states: BTreeMap::new(),
     }
 }
 
@@ -422,4 +423,124 @@ fn geometry_rejects_unsupported_formats_missing_indices_and_bindings() {
         error,
         lampas_query::geometry::Error::IndexOverrun { event: 7, .. }
     ));
+}
+
+#[test]
+fn geometry_per_draw_states_override_bindings_and_indices() {
+    use lampas_query::DrawParameters;
+    use lampas_query::geometry::{DrawState, Input};
+    let input = Input {
+        event: 9,
+        label: "execute-indirect".to_owned(),
+        indexed: false,
+        indirect: true,
+        draws: vec![
+            DrawParameters {
+                sub: 0,
+                vertex_count: 1,
+                index_count: 0,
+                instance_count: 1,
+                first_vertex: 0,
+                first_index: 0,
+                vertex_offset: 0,
+                first_instance: 0,
+            },
+            DrawParameters {
+                sub: 1,
+                vertex_count: 0,
+                index_count: 2,
+                instance_count: 1,
+                first_vertex: 0,
+                first_index: 0,
+                vertex_offset: 0,
+                first_instance: 0,
+            },
+        ],
+        attributes: vec![Attribute {
+            location: 0,
+            binding: 0,
+            offset: 0,
+            format: PixelFormat::R32Sfloat,
+        }],
+        bindings: vec![Binding {
+            binding: 0,
+            buffer: id(1),
+            offset: 0,
+            stride: 4,
+            per_instance: false,
+            divisor: 1,
+        }],
+        index: None,
+        restart: None,
+        draw_states: BTreeMap::from([
+            (
+                0,
+                DrawState {
+                    indexed: false,
+                    bindings: vec![Binding {
+                        binding: 0,
+                        buffer: id(2),
+                        offset: 0,
+                        stride: 4,
+                        per_instance: false,
+                        divisor: 1,
+                    }],
+                    index: None,
+                    restart: None,
+                },
+            ),
+            (
+                1,
+                DrawState {
+                    indexed: true,
+                    bindings: vec![Binding {
+                        binding: 0,
+                        buffer: id(4),
+                        offset: 0,
+                        stride: 4,
+                        per_instance: false,
+                        divisor: 1,
+                    }],
+                    index: Some(IndexBinding {
+                        buffer: id(5),
+                        offset: 0,
+                        format: IndexFormat::U8,
+                    }),
+                    restart: Some(0xff),
+                },
+            ),
+        ]),
+    };
+    assert_eq!(input.ranges(), vec![id(1), id(2), id(4), id(5)]);
+    let mut contents = BTreeMap::new();
+    contents.insert(id(2), 20.0f32.to_le_bytes().to_vec());
+    contents.insert(id(4), 40.0f32.to_le_bytes().to_vec());
+    contents.insert(id(5), vec![0, 0xff]);
+    let first = input
+        .decode(
+            &contents,
+            Selection {
+                instance: 0,
+                sub: 0,
+                first: 0,
+                count: None,
+            },
+        )
+        .unwrap();
+    assert!(!first.indexed);
+    assert_eq!(first.rows[0].values[0][0], 20.0);
+    let second = input
+        .decode(
+            &contents,
+            Selection {
+                instance: 0,
+                sub: 1,
+                first: 0,
+                count: None,
+            },
+        )
+        .unwrap();
+    assert!(second.indexed);
+    assert_eq!(second.rows[0].values[0][0], 40.0);
+    assert!(second.rows[1].restart);
 }

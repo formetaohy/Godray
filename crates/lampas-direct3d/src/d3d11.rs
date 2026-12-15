@@ -5,7 +5,7 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{
     CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
 };
-use lampas_image::PixelFormat;
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::ContentStage;
 use lampas_model::direct3d::{Present, SwapchainDesc};
 use lampas_model::direct3d11 as md;
@@ -686,12 +686,347 @@ fn mip_count(width: u32, height: u32, depth: u32) -> u32 {
     u32::BITS - extent.leading_zeros()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanarSlice {
+    pub plane: u32,
+    pub aspect: ImageAspect,
+    pub layer: u32,
+    pub extent: [u32; 3],
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanarPlane {
+    pub plane: u32,
+    pub aspect: ImageAspect,
+    pub row_bytes: u32,
+    pub rows: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanarLayout {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub planes: Vec<PlanarPlane>,
+    pub slices: Vec<PlanarSlice>,
+    pub total_bytes: u64,
+}
+
+impl PlanarLayout {
+    pub fn native_pitch(&self) -> Result<u32, String> {
+        let row_bytes = self
+            .planes
+            .iter()
+            .map(|plane| plane.row_bytes)
+            .max()
+            .ok_or_else(|| "Direct3D 11 planar layout has no plane".to_owned())?;
+        row_bytes
+            .checked_add(3)
+            .map(|value| value / 4 * 4)
+            .ok_or_else(|| "Direct3D 11 planar row pitch overflow".to_owned())
+    }
+
+    pub fn native_layer_size(&self, pitch: u32) -> Result<usize, String> {
+        let rows = self
+            .planes
+            .iter()
+            .map(|plane| plane.rows)
+            .try_fold(0u32, |total, rows| total.checked_add(rows))
+            .ok_or_else(|| "Direct3D 11 planar row count overflow".to_owned())?;
+        let bytes = u64::from(pitch)
+            .checked_mul(u64::from(rows))
+            .ok_or_else(|| "Direct3D 11 planar layer size overflow".to_owned())?;
+        usize::try_from(bytes)
+            .map_err(|_| "Direct3D 11 planar layer size does not fit this host".to_owned())
+    }
+
+    pub fn layer_slices(&self, layer: u32) -> impl Iterator<Item = &PlanarSlice> {
+        self.slices.iter().filter(move |slice| slice.layer == layer)
+    }
+
+    pub fn native_row_base(&self, slice: &PlanarSlice) -> Result<u32, String> {
+        let plane = usize::try_from(slice.plane)
+            .map_err(|_| "Direct3D 11 planar plane index does not fit this host".to_owned())?;
+        self.planes
+            .get(..plane)
+            .ok_or_else(|| format!("Direct3D 11 planar plane {} is out of range", slice.plane))?
+            .iter()
+            .map(|plane| plane.rows)
+            .try_fold(0u32, |total, rows| total.checked_add(rows))
+            .ok_or_else(|| "Direct3D 11 planar row offset overflow".to_owned())
+    }
+
+    pub fn layer_canonical_bytes(&self, layer: u32) -> Result<u64, String> {
+        if layer >= self.layers {
+            return Err(format!("Direct3D 11 planar layer {layer} is out of range"));
+        }
+        self.layer_slices(layer)
+            .map(|slice| slice.len)
+            .try_fold(0u64, |total, len| total.checked_add(len))
+            .ok_or_else(|| "Direct3D 11 planar layer size overflow".to_owned())
+    }
+
+    pub fn pack_layer_subresource(
+        &self,
+        layer: u32,
+        mapped: &[u8],
+        pitch: u32,
+    ) -> Result<Vec<u8>, String> {
+        let size = usize::try_from(self.layer_canonical_bytes(layer)?)
+            .map_err(|_| "Direct3D 11 planar layer size does not fit this host".to_owned())?;
+        let mut output = vec![0u8; size];
+        let needed = self.native_layer_size(pitch)?;
+        if mapped.len() < needed {
+            return Err(format!(
+                "Direct3D 11 planar mapped layer has {} bytes, needs {needed}",
+                mapped.len()
+            ));
+        }
+        let mut cursor = 0usize;
+        for slice in self.layer_slices(layer) {
+            let base = usize::try_from(self.native_row_base(slice)?)
+                .ok()
+                .and_then(|rows| rows.checked_mul(pitch as usize))
+                .ok_or_else(|| "Direct3D 11 planar row offset overflow".to_owned())?;
+            for row in 0..slice.rows as usize {
+                let source_start = base + row * pitch as usize;
+                let source_end = source_start + slice.row_bytes as usize;
+                let source = mapped
+                    .get(source_start..source_end)
+                    .ok_or_else(|| "Direct3D 11 planar mapped layer is truncated".to_owned())?;
+                output[cursor..cursor + slice.row_bytes as usize].copy_from_slice(source);
+                cursor += slice.row_bytes as usize;
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn unpack_layer_subresource(
+        &self,
+        layer: u32,
+        data: &[u8],
+        pitch: u32,
+        mapped: &mut [u8],
+    ) -> Result<(), String> {
+        let expected = self.layer_canonical_bytes(layer)?;
+        if data.len() as u64 != expected {
+            return Err(format!(
+                "Direct3D 11 planar layer content has {} bytes, expected {expected}",
+                data.len()
+            ));
+        }
+        let needed = self.native_layer_size(pitch)?;
+        if mapped.len() < needed {
+            return Err(format!(
+                "Direct3D 11 planar mapped layer has {} bytes, needs {needed}",
+                mapped.len()
+            ));
+        }
+        let mut cursor = 0usize;
+        for slice in self.layer_slices(layer) {
+            let base = usize::try_from(self.native_row_base(slice)?)
+                .ok()
+                .and_then(|rows| rows.checked_mul(pitch as usize))
+                .ok_or_else(|| "Direct3D 11 planar row offset overflow".to_owned())?;
+            for row in 0..slice.rows as usize {
+                let destination = base + row * pitch as usize;
+                let destination = mapped
+                    .get_mut(destination..destination + slice.row_bytes as usize)
+                    .ok_or_else(|| "Direct3D 11 planar mapped layer is truncated".to_owned())?;
+                destination.copy_from_slice(&data[cursor..cursor + slice.row_bytes as usize]);
+                cursor += slice.row_bytes as usize;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pack_layer(
+        &self,
+        layer: u32,
+        mapped: &[u8],
+        pitch: u32,
+        canonical: &mut [u8],
+    ) -> Result<(), String> {
+        if canonical.len() as u64 != self.total_bytes {
+            return Err(format!(
+                "Direct3D 11 planar content has {} bytes, expected {}",
+                canonical.len(),
+                self.total_bytes
+            ));
+        }
+        let needed = self.native_layer_size(pitch)?;
+        if mapped.len() < needed {
+            return Err(format!(
+                "Direct3D 11 planar mapped layer has {} bytes, needs {needed}",
+                mapped.len()
+            ));
+        }
+        for slice in self.layer_slices(layer) {
+            let base = usize::try_from(self.native_row_base(slice)?)
+                .ok()
+                .and_then(|rows| rows.checked_mul(pitch as usize))
+                .ok_or_else(|| "Direct3D 11 planar row offset overflow".to_owned())?;
+            let target = usize::try_from(slice.offset)
+                .map_err(|_| "Direct3D 11 planar content offset overflow".to_owned())?;
+            for row in 0..slice.rows as usize {
+                let source_start = base + row * pitch as usize;
+                let source_end = source_start + slice.row_bytes as usize;
+                let source = mapped
+                    .get(source_start..source_end)
+                    .ok_or_else(|| "Direct3D 11 planar mapped layer is truncated".to_owned())?;
+                let destination = target + row * slice.row_bytes as usize;
+                let destination = canonical
+                    .get_mut(destination..destination + slice.row_bytes as usize)
+                    .ok_or_else(|| "Direct3D 11 planar content is truncated".to_owned())?;
+                destination.copy_from_slice(source);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unpack_layer(
+        &self,
+        layer: u32,
+        canonical: &[u8],
+        pitch: u32,
+        mapped: &mut [u8],
+    ) -> Result<(), String> {
+        if canonical.len() as u64 != self.total_bytes {
+            return Err(format!(
+                "Direct3D 11 planar content has {} bytes, expected {}",
+                canonical.len(),
+                self.total_bytes
+            ));
+        }
+        let needed = self.native_layer_size(pitch)?;
+        if mapped.len() < needed {
+            return Err(format!(
+                "Direct3D 11 planar mapped layer has {} bytes, needs {needed}",
+                mapped.len()
+            ));
+        }
+        for slice in self.layer_slices(layer) {
+            let base = usize::try_from(self.native_row_base(slice)?)
+                .ok()
+                .and_then(|rows| rows.checked_mul(pitch as usize))
+                .ok_or_else(|| "Direct3D 11 planar row offset overflow".to_owned())?;
+            let source = usize::try_from(slice.offset)
+                .map_err(|_| "Direct3D 11 planar content offset overflow".to_owned())?;
+            for row in 0..slice.rows as usize {
+                let source_start = source + row * slice.row_bytes as usize;
+                let source = canonical
+                    .get(source_start..source_start + slice.row_bytes as usize)
+                    .ok_or_else(|| "Direct3D 11 planar content is truncated".to_owned())?;
+                let destination = base + row * pitch as usize;
+                let destination = mapped
+                    .get_mut(destination..destination + slice.row_bytes as usize)
+                    .ok_or_else(|| "Direct3D 11 planar mapped layer is truncated".to_owned())?;
+                destination.copy_from_slice(source);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn planar_layout(kind: &md::ResourceKind) -> Result<Option<PlanarLayout>, String> {
+    let md::ResourceKind::Texture2D(desc) = kind else {
+        return Ok(None);
+    };
+    let format = PixelFormat::from_dxgi_code(desc.format).ok_or_else(|| {
+        format!(
+            "Direct3D 11 texture format 0x{:x} has no pixel layout",
+            desc.format
+        )
+    })?;
+    let Some(plane_count) = format.plane_count() else {
+        return Ok(None);
+    };
+    if plane_count != 2 {
+        return Err(format!(
+            "Direct3D 11 planar format {format} has {plane_count} planes, which is not supported"
+        ));
+    }
+    if desc.sample_count > 1 {
+        return Err(format!(
+            "Direct3D 11 multisampled texture format {format} with {} samples is not supported",
+            desc.sample_count
+        ));
+    }
+    if desc.mip_levels != 1 {
+        return Err(format!(
+            "Direct3D 11 planar texture format {format} requires exactly one mip level, not {}",
+            desc.mip_levels
+        ));
+    }
+    if desc.width == 0 || desc.height == 0 || desc.array_size == 0 {
+        return Err(format!(
+            "Direct3D 11 planar texture format {format} has an empty extent or array"
+        ));
+    }
+    let layers = desc.array_size;
+    let extent = [desc.width, desc.height, 1];
+    let mut planes = Vec::with_capacity(2);
+    let mut slices = Vec::with_capacity(2 * layers as usize);
+    let mut offset = 0u64;
+    for plane in 0..plane_count {
+        let aspect = match plane {
+            0 => ImageAspect::Plane0,
+            1 => ImageAspect::Plane1,
+            _ => return Err("Direct3D 11 planar plane index is out of range".to_owned()),
+        };
+        let layout = format.aspect_layout(aspect).ok_or_else(|| {
+            format!(
+                "Direct3D 11 format {format} has no {} aspect layout",
+                aspect.name()
+            )
+        })?;
+        let geometry = layout.geometry(extent, 0);
+        let len = u64::from(geometry.row_bytes)
+            .checked_mul(u64::from(geometry.rows))
+            .ok_or_else(|| "Direct3D 11 planar plane size overflow".to_owned())?;
+        planes.push(PlanarPlane {
+            plane,
+            aspect,
+            row_bytes: geometry.row_bytes,
+            rows: geometry.rows,
+        });
+        for layer in 0..layers {
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| "Direct3D 11 planar content size overflow".to_owned())?;
+            slices.push(PlanarSlice {
+                plane,
+                aspect,
+                layer,
+                extent,
+                row_bytes: geometry.row_bytes,
+                rows: geometry.rows,
+                offset,
+                len,
+            });
+            offset = end;
+        }
+    }
+    Ok(Some(PlanarLayout {
+        width: desc.width,
+        height: desc.height,
+        layers,
+        planes,
+        slices,
+        total_bytes: offset,
+    }))
+}
+
 fn pixel_format(format: u32) -> Result<PixelFormat, String> {
     let format = PixelFormat::from_dxgi_code(format)
         .ok_or_else(|| format!("Direct3D 11 texture format 0x{format:x} has no pixel layout"))?;
     if format.is_multiplanar() {
         return Err(format!(
-            "Direct3D 11 multiplanar format {format} is not supported yet"
+            "Direct3D 11 planar format {format} requires the planar texture layout"
         ));
     }
     Ok(format)
@@ -817,6 +1152,9 @@ pub fn resource_layout(kind: &md::ResourceKind) -> Result<Vec<SubresourceLayout>
 }
 
 pub fn canonical_size(resource: &md::ResourceDesc) -> Result<u64, String> {
+    if let Some(layout) = planar_layout(&resource.kind)? {
+        return Ok(layout.total_bytes);
+    }
     match &resource.kind {
         md::ResourceKind::Buffer(desc) => Ok(u64::from(desc.byte_width)),
         md::ResourceKind::Texture2D(desc) if desc.sample_count > 1 => {

@@ -27,7 +27,7 @@ use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 use super::content;
 use super::msaa;
 use super::translate;
-use crate::d3d11::resource_layout;
+use crate::d3d11::{planar_layout, resource_layout};
 
 const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
 const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
@@ -2562,6 +2562,54 @@ unsafe fn texture_initial_data(
     if initial.is_null() {
         return Ok(None);
     }
+    if let Some(layout) = planar_layout(kind)? {
+        let total = usize::try_from(layout.total_bytes)
+            .map_err(|_| "Direct3D 11 planar initial content does not fit this host".to_owned())?;
+        let mut data = vec![0u8; total];
+        for layer in 0..layout.layers {
+            let source = unsafe { &*initial.add(layer as usize) };
+            if source.pSysMem.is_null() {
+                return Err(format!(
+                    "Direct3D 11 planar texture initial data for layer {layer} has a null pointer"
+                ));
+            }
+            let pitch = source.SysMemPitch;
+            let minimum = layout
+                .planes
+                .iter()
+                .map(|plane| plane.row_bytes)
+                .max()
+                .unwrap_or(0);
+            if pitch < minimum {
+                return Err(format!(
+                    "Direct3D 11 planar texture initial data for layer {layer} has row pitch {pitch}, expected at least {minimum}"
+                ));
+            }
+            for slice in layout.layer_slices(layer) {
+                let row_bytes = slice.row_bytes as usize;
+                let base_rows = layout.native_row_base(slice)? as usize;
+                let target = usize::try_from(slice.offset)
+                    .map_err(|_| "Direct3D 11 planar initial offset overflow".to_owned())?;
+                for row in 0..slice.rows as usize {
+                    let source_row = unsafe {
+                        source
+                            .pSysMem
+                            .cast::<u8>()
+                            .add((base_rows + row) * pitch as usize)
+                    };
+                    let destination = target + row * row_bytes;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            source_row,
+                            data.as_mut_ptr().add(destination),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(Some(data));
+    }
     let layouts = resource_layout(kind)?;
     let total = layouts
         .last()
@@ -2597,16 +2645,30 @@ unsafe fn texture_initial_data(
     Ok(Some(data))
 }
 
-fn validate_texture_format(format: u32) -> Result<(), String> {
+fn validate_texture_format(kind: &md::ResourceKind) -> Result<(), String> {
+    let format = match kind {
+        md::ResourceKind::Buffer(_) => return Ok(()),
+        md::ResourceKind::Texture1D(texture) => texture.format,
+        md::ResourceKind::Texture2D(texture) => texture.format,
+        md::ResourceKind::Texture3D(texture) => texture.format,
+    };
     let Some(pixel) = lampas_image::PixelFormat::from_dxgi_code(format) else {
         return Err(format!(
             "Direct3D 11 texture format 0x{format:x} has no pixel layout"
         ));
     };
     if pixel.is_multiplanar() {
-        return Err(format!(
-            "Direct3D 11 multiplanar texture format {pixel} is not supported yet"
-        ));
+        match kind {
+            md::ResourceKind::Texture2D(_) => {
+                planar_layout(kind)?;
+                return Ok(());
+            }
+            _ => {
+                return Err(format!(
+                    "Direct3D 11 multiplanar format {pixel} is only captured for texture2d"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2693,10 +2755,10 @@ unsafe extern "system" fn device_create_texture2d(
             model.misc_flags
         ));
     }
-    if let Err(message) = validate_texture_format(model.format) {
+    let kind = md::ResourceKind::Texture2D(model);
+    if let Err(message) = validate_texture_format(&kind) {
         abort_capture(&message);
     }
-    let kind = md::ResourceKind::Texture2D(model);
     let initial = if model.sample_count > 1 {
         None
     } else {
@@ -2756,10 +2818,10 @@ unsafe extern "system" fn device_create_texture1d(
             model.misc_flags
         ));
     }
-    if let Err(message) = validate_texture_format(model.format) {
+    let kind = md::ResourceKind::Texture1D(model);
+    if let Err(message) = validate_texture_format(&kind) {
         abort_capture(&message);
     }
-    let kind = md::ResourceKind::Texture1D(model);
     let initial = match unsafe { texture_initial_data(&kind, initial) } {
         Ok(initial) => initial,
         Err(message) => abort_capture(&message),
@@ -2815,10 +2877,10 @@ unsafe extern "system" fn device_create_texture3d(
             model.misc_flags
         ));
     }
-    if let Err(message) = validate_texture_format(model.format) {
+    let kind = md::ResourceKind::Texture3D(model);
+    if let Err(message) = validate_texture_format(&kind) {
         abort_capture(&message);
     }
-    let kind = md::ResourceKind::Texture3D(model);
     let initial = match unsafe { texture_initial_data(&kind, initial) } {
         Ok(initial) => initial,
         Err(message) => abort_capture(&message),
@@ -5520,6 +5582,56 @@ unsafe fn canonical_update_data(
             .to_vec())
         }
         kind => {
+            if let Some(layout) = planar_layout(kind)? {
+                if destination_box.is_some() {
+                    return Err(
+                        "Direct3D 11 planar UpdateSubresource sub-box capture is not supported"
+                            .to_owned(),
+                    );
+                }
+                if subresource >= layout.layers {
+                    return Err(format!(
+                        "Direct3D 11 planar subresource {subresource} is out of range"
+                    ));
+                }
+                if source.is_null() {
+                    return Err("Direct3D 11 planar UpdateSubresource has a null source".to_owned());
+                }
+                let required = layout.planes.iter().map(|plane| plane.row_bytes).max();
+                let pitch = if source_row_pitch == 0 {
+                    layout.native_pitch()?
+                } else {
+                    source_row_pitch
+                };
+                if required.is_some_and(|minimum| pitch < minimum) {
+                    return Err(format!(
+                        "Direct3D 11 planar UpdateSubresource source row pitch {pitch} is smaller than the plane row size"
+                    ));
+                }
+                let size =
+                    usize::try_from(layout.layer_canonical_bytes(subresource)?).map_err(|_| {
+                        "Direct3D 11 planar layer size does not fit this host".to_owned()
+                    })?;
+                let mut data = vec![0u8; size];
+                let mut cursor = 0usize;
+                for slice in layout.layer_slices(subresource) {
+                    let base_rows = layout.native_row_base(slice)? as usize;
+                    for row in 0..slice.rows as usize {
+                        let source_row =
+                            unsafe { source.cast::<u8>().add((base_rows + row) * pitch as usize) };
+                        let row_bytes = slice.row_bytes as usize;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                source_row,
+                                data.as_mut_ptr().add(cursor),
+                                row_bytes,
+                            );
+                        }
+                        cursor += row_bytes;
+                    }
+                }
+                return Ok(data);
+            }
             let format = content::format_of(kind).expect("texture kind");
             let (_, extent, _) = content::box_for_subresource(desc, subresource, destination_box)?;
             let row_bytes = content::format_row_bytes(format, extent[0])?;
@@ -5660,6 +5772,47 @@ unsafe fn capture_mapped_data(
         }
         .to_vec()),
         kind => {
+            if let Some(layout) = planar_layout(kind)? {
+                if subresource >= layout.layers {
+                    return Err(format!(
+                        "Direct3D 11 subresource {subresource} is out of range"
+                    ));
+                }
+                let required = layout.planes.iter().map(|plane| plane.row_bytes).max();
+                let pitch = if row_pitch == 0 {
+                    layout.native_pitch()?
+                } else {
+                    row_pitch
+                };
+                if required.is_some_and(|minimum| pitch < minimum) {
+                    return Err(format!(
+                        "Direct3D 11 planar mapped row pitch {pitch} is smaller than the plane row size"
+                    ));
+                }
+                let size =
+                    usize::try_from(layout.layer_canonical_bytes(subresource)?).map_err(|_| {
+                        "Direct3D 11 planar layer size does not fit this host".to_owned()
+                    })?;
+                let mut data = vec![0u8; size];
+                let mut cursor = 0usize;
+                for slice in layout.layer_slices(subresource) {
+                    let base_rows = layout.native_row_base(slice)? as usize;
+                    for row in 0..slice.rows as usize {
+                        let source_row =
+                            unsafe { source.cast::<u8>().add((base_rows + row) * pitch as usize) };
+                        let row_bytes = slice.row_bytes as usize;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                source_row,
+                                data.as_mut_ptr().add(cursor),
+                                row_bytes,
+                            );
+                        }
+                        cursor += row_bytes;
+                    }
+                }
+                return Ok(data);
+            }
             let layouts = resource_layout(kind)?;
             let slice = layouts
                 .iter()
@@ -6820,10 +6973,11 @@ unsafe fn shared_resource_desc(raw: *mut c_void) -> Result<(md::ResourceDesc, Ki
         unsafe { (vtable.GetDesc)(texture1d_ptr, &mut desc) };
         unsafe { raw_release(texture1d_ptr) };
         let model = translate::texture1d_desc_from_windows(&desc);
-        validate_texture_format(model.format)?;
+        let kind = md::ResourceKind::Texture1D(model);
+        validate_texture_format(&kind)?;
         return Ok((
             md::ResourceDesc {
-                kind: md::ResourceKind::Texture1D(model),
+                kind,
                 initial: None,
             },
             Kind::Texture1D,
@@ -6836,10 +6990,11 @@ unsafe fn shared_resource_desc(raw: *mut c_void) -> Result<(md::ResourceDesc, Ki
         unsafe { (vtable.GetDesc)(texture2d_ptr, &mut desc) };
         unsafe { raw_release(texture2d_ptr) };
         let model = translate::texture2d_desc_from_windows(&desc);
-        validate_texture_format(model.format)?;
+        let kind = md::ResourceKind::Texture2D(model);
+        validate_texture_format(&kind)?;
         return Ok((
             md::ResourceDesc {
-                kind: md::ResourceKind::Texture2D(model),
+                kind,
                 initial: None,
             },
             Kind::Texture2D,
@@ -6852,10 +7007,11 @@ unsafe fn shared_resource_desc(raw: *mut c_void) -> Result<(md::ResourceDesc, Ki
         unsafe { (vtable.GetDesc)(texture3d_ptr, &mut desc) };
         unsafe { raw_release(texture3d_ptr) };
         let model = translate::texture3d_desc_from_windows(&desc);
-        validate_texture_format(model.format)?;
+        let kind = md::ResourceKind::Texture3D(model);
+        validate_texture_format(&kind)?;
         return Ok((
             md::ResourceDesc {
-                kind: md::ResourceKind::Texture3D(model),
+                kind,
                 initial: None,
             },
             Kind::Texture3D,
