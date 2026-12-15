@@ -14,6 +14,7 @@ pub mod sparse;
 pub mod state;
 pub mod stats;
 pub mod submit;
+pub mod tensor;
 
 pub use acceleration::{
     AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,
@@ -21,14 +22,14 @@ pub use acceleration::{
 pub use command::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
     BufferSlice, BuildGeometry, BuildRange, BuildRanges, ClearAttachment, ClearRect, Command,
-    CooperativeVectorConversion, DescriptorBufferBinding, DescriptorBufferSet, EventDependency,
-    INDIRECT2_BYTES, ImageBarrier, ImageBlit, ImageCopy, ImageResolve, Indirect2Dispatch,
-    IndirectBuild, MemoryBarrier, MemoryCopy, MemoryDecompressionRegion, MemoryImageCopy,
-    MicromapBuild, MicromapGeometry, MicromapUsageCount, MultiDraw, MultiDrawIndexed,
-    PassSampleLocations, RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect,
-    ResolveImageMode, SbtRegion, ShaderBinding, ShadingRateAttachment, SubresourceLayers,
-    SubresourceRange, TransformFeedbackBuffer, TransformFeedbackCounter, VertexBufferBinding,
-    Viewport,
+    CooperativeVectorConversion, CudaExtras, DescriptorBufferBinding, DescriptorBufferSet,
+    EventDependency, INDIRECT2_BYTES, ImageBarrier, ImageBlit, ImageCopy, ImageResolve,
+    Indirect2Dispatch, IndirectBuild, MemoryBarrier, MemoryCopy, MemoryDecompressionRegion,
+    MemoryImageCopy, MicromapBuild, MicromapGeometry, MicromapUsageCount, MultiDraw,
+    MultiDrawIndexed, PassSampleLocations, RENDERING_RESUMING, RENDERING_SUSPENDING,
+    RateAttachment, Rect, ResolveImageMode, SbtRegion, ShaderBinding, ShadingRateAttachment,
+    SubresourceLayers, SubresourceRange, TensorBarrier, TensorCopy, TransformFeedbackBuffer,
+    TransformFeedbackCounter, VertexBufferBinding, Viewport,
 };
 pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
@@ -70,8 +71,8 @@ pub use object::{
     RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading, Sampler,
     SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal, Shader,
     ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
-    SubpassDependency, SubpassShadingPipeline, Swapchain, VertexAttribute, VertexBinding,
-    pipeline_state,
+    SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor, TensorView, VertexAttribute,
+    VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,

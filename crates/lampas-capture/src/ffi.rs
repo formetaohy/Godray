@@ -1528,6 +1528,37 @@ pub type FnCopyMemoryToImage =
 pub type FnCopyImageToImage =
     unsafe extern "system" fn(vk::Device, *const vk::CopyImageToImageInfoEXT<'_>) -> vk::Result;
 
+pub type FnCreateTensorArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::tensor::TensorCreateInfoArm,
+    *const vk::AllocationCallbacks<'_>,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyTensorArm =
+    unsafe extern "system" fn(vk::Device, u64, *const vk::AllocationCallbacks<'_>);
+pub type FnCreateTensorViewArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::tensor::TensorViewCreateInfoArm,
+    *const vk::AllocationCallbacks<'_>,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyTensorViewArm =
+    unsafe extern "system" fn(vk::Device, u64, *const vk::AllocationCallbacks<'_>);
+pub type FnBindTensorMemoryArm = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const lampas_model::vulkan::tensor::BindTensorMemoryInfoArm,
+) -> vk::Result;
+pub type FnGetTensorMemoryRequirementsArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::tensor::TensorMemoryRequirementsInfoArm,
+    *mut vk::MemoryRequirements2<'static>,
+);
+pub type FnCmdCopyTensorArm = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const lampas_model::vulkan::tensor::CopyTensorInfoArm,
+);
+
 pub struct DeviceNext {
     pub device: vk::Device,
     pub destroy_device: FnDestroyDevice,
@@ -1815,6 +1846,13 @@ pub struct DeviceNext {
     pub create_cu_function_nvx: Option<vk::PFN_vkCreateCuFunctionNVX>,
     pub destroy_cu_function_nvx: Option<vk::PFN_vkDestroyCuFunctionNVX>,
     pub cmd_cu_launch_kernel_nvx: Option<vk::PFN_vkCmdCuLaunchKernelNVX>,
+    pub create_tensor_arm: Option<FnCreateTensorArm>,
+    pub destroy_tensor_arm: Option<FnDestroyTensorArm>,
+    pub create_tensor_view_arm: Option<FnCreateTensorViewArm>,
+    pub destroy_tensor_view_arm: Option<FnDestroyTensorViewArm>,
+    pub bind_tensor_memory_arm: Option<FnBindTensorMemoryArm>,
+    pub get_tensor_memory_requirements_arm: Option<FnGetTensorMemoryRequirementsArm>,
+    pub cmd_copy_tensor_arm: Option<FnCmdCopyTensorArm>,
     pub get_memory_win32_handle: Option<FnGetMemoryWin32Handle>,
     pub get_memory_fd: Option<FnGetMemoryFd>,
     pub get_memory_remote_address: Option<FnGetMemoryRemoteAddress>,
@@ -2444,6 +2482,15 @@ impl DeviceNext {
                 create_cu_function_nvx: load_optional!(c"vkCreateCuFunctionNVX"),
                 destroy_cu_function_nvx: load_optional!(c"vkDestroyCuFunctionNVX"),
                 cmd_cu_launch_kernel_nvx: load_optional!(c"vkCmdCuLaunchKernelNVX"),
+                create_tensor_arm: load_optional!(c"vkCreateTensorARM"),
+                destroy_tensor_arm: load_optional!(c"vkDestroyTensorARM"),
+                create_tensor_view_arm: load_optional!(c"vkCreateTensorViewARM"),
+                destroy_tensor_view_arm: load_optional!(c"vkDestroyTensorViewARM"),
+                bind_tensor_memory_arm: load_optional!(c"vkBindTensorMemoryARM"),
+                get_tensor_memory_requirements_arm: load_optional!(
+                    c"vkGetTensorMemoryRequirementsARM"
+                ),
+                cmd_copy_tensor_arm: load_optional!(c"vkCmdCopyTensorARM"),
                 get_memory_win32_handle: load_optional!(c"vkGetMemoryWin32HandleKHR"),
                 get_memory_fd: load_optional!(c"vkGetMemoryFdKHR"),
                 get_memory_remote_address: load_optional!(c"vkGetMemoryRemoteAddressNV"),

@@ -19,6 +19,7 @@ pub mod optical_flow;
 pub mod render;
 pub mod rt;
 pub mod sync;
+pub mod tensor;
 pub mod transfer;
 pub mod transform;
 pub mod vendor;
@@ -127,6 +128,13 @@ pub fn buffer_of_view_shared(view: ObjectId) -> Option<ObjectId> {
     }
 }
 
+pub fn tensor_of_view_shared(view: ObjectId) -> Option<ObjectId> {
+    match state::object_clone_of(view) {
+        Some(Object::TensorView(view)) if !view.tensor.is_none() => Some(view.tensor),
+        _ => None,
+    }
+}
+
 pub fn note_attachment_resources(
     state: &mut RecordingState,
     attachment: &lampas_model::vulkan::Attachment,
@@ -170,6 +178,11 @@ pub fn note_binding_resources(
             }
             lampas_model::vulkan::DescriptorContent::DeviceAddress { buffer, .. } => {
                 state.use_resource(*buffer);
+            }
+            lampas_model::vulkan::DescriptorContent::Tensor { view } => {
+                if let Some(tensor) = tensor_of_view_shared(*view) {
+                    state.use_resource(tensor);
+                }
             }
             lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
             | lampas_model::vulkan::DescriptorContent::Unused => {}
@@ -247,6 +260,7 @@ pub fn collect_storage_targets(
                 | DescriptorKind::StorageTexelBuffer
                 | DescriptorKind::StorageBuffer
                 | DescriptorKind::StorageBufferDynamic
+                | DescriptorKind::Tensor
         );
         if !writable {
             continue;
@@ -267,6 +281,11 @@ pub fn collect_storage_targets(
             }
             DescriptorContent::TexelBufferRange { buffer, .. } => {
                 targets.extend([*buffer]);
+            }
+            DescriptorContent::Tensor { view } => {
+                if let Some(tensor) = tensor_of_view_shared(*view) {
+                    targets.extend([tensor]);
+                }
             }
             _ => {}
         }
@@ -302,6 +321,11 @@ pub fn collect_binding_resources(
             }
             lampas_model::vulkan::DescriptorContent::DeviceAddress { buffer, .. } => {
                 used.push(*buffer);
+            }
+            lampas_model::vulkan::DescriptorContent::Tensor { view } => {
+                if let Some(tensor) = tensor_of_view_shared(*view) {
+                    used.push(tensor);
+                }
             }
             lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
             | lampas_model::vulkan::DescriptorContent::Unused => {}

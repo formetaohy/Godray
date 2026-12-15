@@ -22,6 +22,35 @@ pub fn image_layout(raw: u32) -> vk::ImageLayout {
     }
 }
 
+pub type FnCreateTensorArm = unsafe extern "system" fn(
+    u64,
+    *const lampas_model::vulkan::tensor::TensorCreateInfoArm,
+    *const std::ffi::c_void,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyTensorArm = unsafe extern "system" fn(u64, u64, *const std::ffi::c_void);
+pub type FnCreateTensorViewArm = unsafe extern "system" fn(
+    u64,
+    *const lampas_model::vulkan::tensor::TensorViewCreateInfoArm,
+    *const std::ffi::c_void,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyTensorViewArm = unsafe extern "system" fn(u64, u64, *const std::ffi::c_void);
+pub type FnGetTensorMemoryRequirementsArm = unsafe extern "system" fn(
+    u64,
+    *const lampas_model::vulkan::tensor::TensorMemoryRequirementsInfoArm,
+    *mut vk::MemoryRequirements2<'static>,
+);
+pub type FnBindTensorMemoryArm = unsafe extern "system" fn(
+    u64,
+    u32,
+    *const lampas_model::vulkan::tensor::BindTensorMemoryInfoArm,
+) -> vk::Result;
+pub type FnCmdCopyTensorArm = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const lampas_model::vulkan::tensor::CopyTensorInfoArm,
+);
+
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
     pub set_color_write_enable: Option<FnCmdSetColorWriteEnable>,
@@ -173,6 +202,13 @@ pub struct OptionalCommands {
     pub create_cu_function_nvx: Option<vk::PFN_vkCreateCuFunctionNVX>,
     pub destroy_cu_function_nvx: Option<vk::PFN_vkDestroyCuFunctionNVX>,
     pub cmd_cu_launch_kernel_nvx: Option<vk::PFN_vkCmdCuLaunchKernelNVX>,
+    pub create_tensor_arm: Option<FnCreateTensorArm>,
+    pub destroy_tensor_arm: Option<FnDestroyTensorArm>,
+    pub create_tensor_view_arm: Option<FnCreateTensorViewArm>,
+    pub destroy_tensor_view_arm: Option<FnDestroyTensorViewArm>,
+    pub get_tensor_memory_requirements_arm: Option<FnGetTensorMemoryRequirementsArm>,
+    pub bind_tensor_memory_arm: Option<FnBindTensorMemoryArm>,
+    pub cmd_copy_tensor_arm: Option<FnCmdCopyTensorArm>,
 }
 
 #[repr(C)]

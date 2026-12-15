@@ -2397,6 +2397,7 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64, size: u64
         .and_then(|object| match object {
             Object::Buffer(buffer) => buffer.memory.memory,
             Object::Image(image) => image.memory.memory,
+            Object::Tensor(tensor) => tensor.memory.memory,
             _ => None,
         })
         .is_some_and(|memory| !memory.is_none());

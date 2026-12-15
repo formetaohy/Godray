@@ -34,7 +34,7 @@ fn dimension(value: u32, kind: &'static str) -> Result<u32> {
     Ok(value)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryBinding {
     pub memory: Option<ObjectId>,
     pub offset: u64,
@@ -93,6 +93,8 @@ pub enum Object {
     CudaFunction(CudaFunction),
     CuModule(CuModule),
     CuFunction(CuFunction),
+    Tensor(Tensor),
+    TensorView(TensorView),
 }
 
 impl Object {
@@ -100,6 +102,7 @@ impl Object {
         match self {
             Self::Buffer(buffer) => buffer.memory = binding,
             Self::Image(image) => image.memory = binding,
+            Self::Tensor(tensor) => tensor.memory = binding,
             _ => {}
         }
     }
@@ -108,6 +111,7 @@ impl Object {
         match self {
             Self::Buffer(buffer) => Some(buffer.memory),
             Self::Image(image) => Some(image.memory),
+            Self::Tensor(tensor) => Some(tensor.memory),
             _ => None,
         }
     }
@@ -148,6 +152,8 @@ impl Object {
             Self::CudaFunction(_) => ObjectKind::CudaFunction,
             Self::CuModule(_) => ObjectKind::CuModule,
             Self::CuFunction(_) => ObjectKind::CuFunction,
+            Self::Tensor(_) => ObjectKind::Tensor,
+            Self::TensorView(_) => ObjectKind::TensorView,
         }
     }
 
@@ -295,6 +301,14 @@ impl Object {
                 writer.u8(33);
                 value.encode(writer)
             }
+            Self::Tensor(value) => {
+                writer.u8(34);
+                value.encode(writer)
+            }
+            Self::TensorView(value) => {
+                writer.u8(35);
+                value.encode(writer)
+            }
         }
     }
 
@@ -334,6 +348,8 @@ impl Object {
             31 => Self::CudaFunction(CudaFunction::decode(reader)?),
             32 => Self::CuModule(CuModule::decode(reader)?),
             33 => Self::CuFunction(CuFunction::decode(reader)?),
+            34 => Self::Tensor(Tensor::decode(reader)?),
+            35 => Self::TensorView(TensorView::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -2646,6 +2662,9 @@ pub enum DescriptorContent {
         size: u64,
         format: u32,
     },
+    Tensor {
+        view: ObjectId,
+    },
     AccelerationStructure {
         acceleration_structure: ObjectId,
     },
@@ -2675,6 +2694,7 @@ pub enum DescriptorKind {
     AccelerationStructure,
     PartitionedAccelerationStructure,
     Mutable,
+    Tensor,
 }
 
 impl DescriptorKind {
@@ -2695,6 +2715,7 @@ impl DescriptorKind {
             Self::AccelerationStructure => 12,
             Self::PartitionedAccelerationStructure => 14,
             Self::Mutable => 13,
+            Self::Tensor => 15,
         }
     }
 
@@ -2715,6 +2736,7 @@ impl DescriptorKind {
             12 => Some(Self::AccelerationStructure),
             14 => Some(Self::PartitionedAccelerationStructure),
             13 => Some(Self::Mutable),
+            15 => Some(Self::Tensor),
             _ => None,
         }
     }
@@ -2736,6 +2758,7 @@ impl DescriptorKind {
             1_000_150_000 => Some(Self::AccelerationStructure),
             1_000_570_000 => Some(Self::PartitionedAccelerationStructure),
             1_000_351_000 => Some(Self::Mutable),
+            1_000_460_000 => Some(Self::Tensor),
             _ => None,
         }
     }
@@ -2754,6 +2777,7 @@ impl DescriptorKind {
                 | Self::StorageTexelBuffer
                 | Self::StorageBuffer
                 | Self::StorageBufferDynamic
+                | Self::Tensor
         )
     }
 }
@@ -2795,6 +2819,10 @@ impl DescriptorBindingContent {
             }
             DescriptorContent::TexelBuffer { view } => {
                 writer.u8(3);
+                writer.u32(view.raw());
+            }
+            DescriptorContent::Tensor { view } => {
+                writer.u8(8);
                 writer.u32(view.raw());
             }
             DescriptorContent::TexelBufferRange {
@@ -2849,6 +2877,9 @@ impl DescriptorBindingContent {
                 layout: reader.u32()?,
             },
             3 => DescriptorContent::TexelBuffer {
+                view: ObjectId::from_raw(reader.u32()?),
+            },
+            8 => DescriptorContent::Tensor {
                 view: ObjectId::from_raw(reader.u32()?),
             },
             6 => DescriptorContent::TexelBufferRange {
@@ -3004,12 +3035,13 @@ impl DescriptorSet {
 pub enum DedicatedMemory {
     Buffer(ObjectId),
     Image(ObjectId),
+    Tensor(ObjectId),
 }
 
 impl DedicatedMemory {
     pub const fn resource(self) -> ObjectId {
         match self {
-            Self::Buffer(id) | Self::Image(id) => id,
+            Self::Buffer(id) | Self::Image(id) | Self::Tensor(id) => id,
         }
     }
 
@@ -3023,18 +3055,22 @@ impl DedicatedMemory {
                 writer.u8(2);
                 writer.u32(id.raw());
             }
+            Self::Tensor(id) => {
+                writer.u8(3);
+                writer.u32(id.raw());
+            }
         }
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Option<Self>> {
         Ok(match reader.u8()? {
             0 => None,
-            tag @ (1 | 2) => {
+            tag @ 1..=3 => {
                 let id = ObjectId::from_raw(reader.u32()?);
-                Some(if tag == 1 {
-                    Self::Buffer(id)
-                } else {
-                    Self::Image(id)
+                Some(match tag {
+                    1 => Self::Buffer(id),
+                    2 => Self::Image(id),
+                    _ => Self::Tensor(id),
                 })
             }
             value => {
@@ -3336,6 +3372,110 @@ impl CuFunction {
         Ok(Self {
             module: ObjectId::from_raw(reader.u32()?),
             name: reader.string()?,
+        })
+    }
+}
+
+pub const MAX_TENSOR_DIMENSIONS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tensor {
+    pub flags: u64,
+    pub tiling: u32,
+    pub format: u32,
+    pub dimensions: Vec<i64>,
+    pub strides: Vec<i64>,
+    pub usage: u64,
+    pub sharing_mode: u32,
+    pub queue_families: Vec<u32>,
+    pub external_handle_types: u32,
+    pub memory: MemoryBinding,
+}
+
+impl Tensor {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.flags);
+        writer.u32(self.tiling);
+        writer.u32(self.format);
+        put_vec(writer, &self.dimensions, |writer, value| {
+            writer.u64(*value as u64);
+            Ok(())
+        })?;
+        put_vec(writer, &self.strides, |writer, value| {
+            writer.u64(*value as u64);
+            Ok(())
+        })?;
+        writer.u64(self.usage);
+        writer.u32(self.sharing_mode);
+        put_vec(writer, &self.queue_families, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
+        writer.u32(self.external_handle_types);
+        self.memory.encode(writer);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let flags = reader.u64()?;
+        let tiling = reader.u32()?;
+        let format = reader.u32()?;
+        let dimensions = get_vec(reader, |reader| Ok(reader.u64()? as i64))?;
+        if dimensions.is_empty() {
+            return Err(Error::MissingDimension {
+                kind: "tensor dimension count",
+            });
+        }
+        if dimensions.len() > MAX_TENSOR_DIMENSIONS {
+            return Err(Error::OutOfRange {
+                kind: "tensor dimension count",
+                value: dimensions.len() as u64,
+                limit: MAX_TENSOR_DIMENSIONS as u64,
+            });
+        }
+        let strides = get_vec(reader, |reader| Ok(reader.u64()? as i64))?;
+        if !strides.is_empty() && strides.len() != dimensions.len() {
+            return Err(Error::OutOfRange {
+                kind: "tensor stride count",
+                value: strides.len() as u64,
+                limit: dimensions.len() as u64,
+            });
+        }
+        Ok(Self {
+            flags,
+            tiling,
+            format,
+            dimensions,
+            strides,
+            usage: reader.u64()?,
+            sharing_mode: reader.u32()?,
+            queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            external_handle_types: reader.u32()?,
+            memory: MemoryBinding::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorView {
+    pub tensor: ObjectId,
+    pub format: u32,
+    pub flags: u64,
+}
+
+impl TensorView {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.tensor.raw());
+        writer.u32(self.format);
+        writer.u64(self.flags);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            tensor: ObjectId::from_raw(reader.u32()?),
+            format: reader.u32()?,
+            flags: reader.u64()?,
         })
     }
 }

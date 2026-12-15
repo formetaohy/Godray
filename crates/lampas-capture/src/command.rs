@@ -7120,7 +7120,7 @@ pub unsafe extern "system" fn cuda_launch_kernel(
                 return;
             }
             let function = state::object_id_of(ObjectKind::CudaFunction, handle_of(info.function));
-            let Some((params, resources)) = crate::cuda::capture_launch(
+            let Some((params, extras, resources)) = crate::cuda::capture_launch(
                 function,
                 ObjectKind::CudaFunction,
                 "vkCmdCudaLaunchKernelNV",
@@ -7139,6 +7139,7 @@ pub unsafe extern "system" fn cuda_launch_kernel(
                 [info.block_dim_x, info.block_dim_y, info.block_dim_z],
                 info.shared_mem_bytes,
                 &params,
+                extras.as_ref(),
                 &resources,
             );
         },
@@ -7173,7 +7174,7 @@ pub unsafe extern "system" fn cu_launch_kernel_nvx(
                 return;
             }
             let function = state::object_id_of(ObjectKind::CuFunction, handle_of(info.function));
-            let Some((params, resources)) = crate::cuda::capture_launch(
+            let Some((params, extras, resources)) = crate::cuda::capture_launch(
                 function,
                 ObjectKind::CuFunction,
                 "vkCmdCuLaunchKernelNVX",
@@ -7192,8 +7193,79 @@ pub unsafe extern "system" fn cu_launch_kernel_nvx(
                 [info.block_dim_x, info.block_dim_y, info.block_dim_z],
                 info.shared_mem_bytes,
                 &params,
+                extras.as_ref(),
                 &resources,
             );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_tensor(
+    command_buffer: vk::CommandBuffer,
+    info: *const lampas_model::vulkan::tensor::CopyTensorInfoArm,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(copy) = state::next_function(next.cmd_copy_tensor_arm, "vkCmdCopyTensorARM")
+            else {
+                crate::coverage::abort_unresolved("vkCmdCopyTensorARM");
+            };
+            unsafe { copy(command_buffer, info) };
+            if !state::tables().capturing() || info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            if !info.p_next.is_null() {
+                state::blocker_now(
+                    "vkCmdCopyTensorARM carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+                return;
+            }
+            let source = state::object_id_of(ObjectKind::Tensor, info.src_tensor as usize);
+            let destination = state::object_id_of(ObjectKind::Tensor, info.dst_tensor as usize);
+            let mut regions = Vec::new();
+            if info.region_count != 0 {
+                if info.p_regions.is_null() {
+                    state::blocker_now(
+                        "vkCmdCopyTensorARM declared regions with a null region pointer".to_owned(),
+                    );
+                    return;
+                }
+                let raw = unsafe {
+                    std::slice::from_raw_parts(info.p_regions, info.region_count as usize)
+                };
+                for region in raw {
+                    if region.dimension_count == 0
+                        || region.dimension_count as usize > 64
+                        || region.p_src_offset.is_null()
+                        || region.p_dst_offset.is_null()
+                        || region.p_extent.is_null()
+                    {
+                        state::blocker_now(
+                            "vkCmdCopyTensorARM described a tensor copy region lampas cannot capture"
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    let count = region.dimension_count as usize;
+                    regions.push(lampas_model::vulkan::TensorCopy {
+                        source_offset: unsafe {
+                            std::slice::from_raw_parts(region.p_src_offset, count)
+                        }
+                        .to_vec(),
+                        destination_offset: unsafe {
+                            std::slice::from_raw_parts(region.p_dst_offset, count)
+                        }
+                        .to_vec(),
+                        extent: unsafe { std::slice::from_raw_parts(region.p_extent, count) }
+                            .to_vec(),
+                    });
+                }
+            }
+            crate::emit::tensor::copy(entry, source, destination, &regions);
         },
         || {},
     );

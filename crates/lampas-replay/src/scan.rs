@@ -187,6 +187,7 @@ impl FrameScan {
 fn write_targets(command: &Command) -> Vec<ObjectId> {
     match command {
         Command::CopyBuffer { destination, .. } => vec![*destination],
+        Command::CopyTensor { destination, .. } => vec![*destination],
         Command::CopyBufferImage {
             buffer,
             to_image: false,

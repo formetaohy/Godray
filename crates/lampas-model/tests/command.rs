@@ -1023,6 +1023,7 @@ fn cuda_and_cu_launch_commands_round_trip_and_report_actions() {
         writer.bytes(&0x1122_3344_5566_7788u64.to_le_bytes());
         writer.count(4).unwrap();
         writer.bytes(&7u32.to_le_bytes());
+        writer.bool(false);
         writer.count(1).unwrap();
         writer.u32(21);
         let command = decode(writer.finish());
@@ -1032,6 +1033,7 @@ fn cuda_and_cu_launch_commands_round_trip_and_report_actions() {
             block,
             shared_mem_bytes,
             params,
+            extras,
             resources,
         } = &command
         else {
@@ -1044,6 +1046,7 @@ fn cuda_and_cu_launch_commands_round_trip_and_report_actions() {
                 block,
                 shared_mem_bytes,
                 params,
+                extras,
                 resources,
             } = &command
             else {
@@ -1056,6 +1059,7 @@ fn cuda_and_cu_launch_commands_round_trip_and_report_actions() {
             assert_eq!(params.len(), 2);
             assert_eq!(params[0], 0x1122_3344_5566_7788u64.to_le_bytes());
             assert_eq!(params[1], 7u32.to_le_bytes());
+            assert!(extras.is_none());
             assert_eq!(resources, &vec![ObjectId::from_raw(21)]);
             assert!(command.is_action());
             assert!(
@@ -1073,6 +1077,7 @@ fn cuda_and_cu_launch_commands_round_trip_and_report_actions() {
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], 0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(params[1], 7u32.to_le_bytes());
+        assert!(extras.is_none());
         assert_eq!(resources, &vec![ObjectId::from_raw(21)]);
         assert!(command.is_action());
         assert_eq!(
@@ -1494,4 +1499,163 @@ fn cluster_and_partitioned_acceleration_commands_round_trip_and_report_layouts()
     let decoded = lampas_model::vulkan::acceleration::get_execution_layout(&mut reader).unwrap();
     reader.finish().unwrap();
     assert_eq!(decoded, layout);
+}
+
+#[test]
+fn tensors_and_cuda_extras_round_trip_through_command_encoding() {
+    use lampas_model::vulkan::command::{
+        put_cuda_extras, put_dependency, put_object, put_tensor_barrier, put_tensor_copy,
+    };
+    use lampas_model::vulkan::{CudaExtras, EventDependency, TensorBarrier, TensorCopy};
+    let decode = |bytes: Vec<u8>| {
+        let mut reader = Reader::new(&bytes);
+        let command = Command::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        command
+    };
+
+    let region = TensorCopy {
+        source_offset: vec![1, 2, 3],
+        destination_offset: vec![4, 5, 6],
+        extent: vec![7, 8, 9],
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::COPY_TENSOR);
+    put_object(&mut writer, ObjectId::from_raw(5));
+    put_object(&mut writer, ObjectId::from_raw(6));
+    writer.count(1).unwrap();
+    put_tensor_copy(&mut writer, &region).unwrap();
+    let command = decode(writer.finish());
+    let Command::CopyTensor {
+        source,
+        destination,
+        regions,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*source, ObjectId::from_raw(5));
+    assert_eq!(*destination, ObjectId::from_raw(6));
+    assert_eq!(regions, &vec![region]);
+    assert!(command.is_action());
+    assert_eq!(command.to_string(), "CopyTensor(#5, #6, 1 regions)");
+    assert!(command.deep_bytes() > std::mem::size_of::<Command>() as u64);
+
+    let bad = TensorCopy {
+        source_offset: vec![1],
+        destination_offset: Vec::new(),
+        extent: vec![1],
+    };
+    assert!(matches!(
+        put_tensor_copy(&mut Writer::new(), &bad),
+        Err(Error::OutOfRange {
+            kind: "tensor copy dimension count",
+            ..
+        })
+    ));
+    let mut huge = Writer::new();
+    huge.u8(tag::COPY_TENSOR);
+    put_object(&mut huge, ObjectId::from_raw(5));
+    put_object(&mut huge, ObjectId::from_raw(6));
+    huge.count(1).unwrap();
+    huge.count(65).unwrap();
+    assert!(matches!(
+        Command::decode(&mut Reader::new(&huge.finish())),
+        Err(Error::OutOfRange {
+            kind: "tensor copy dimension count",
+            value: 65,
+            limit: 64
+        })
+    ));
+
+    let barrier = TensorBarrier {
+        tensor: Some(ObjectId::from_raw(14)),
+        source_stage: 0x10,
+        source_access: 0x20,
+        destination_stage: 0x40,
+        destination_access: 0x80,
+        source_queue_family: 1,
+        destination_queue_family: 2,
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BARRIER);
+    writer.u32(0);
+    writer.u8(1);
+    for _ in 0..3 {
+        writer.count(0).unwrap();
+    }
+    writer.count(1).unwrap();
+    put_tensor_barrier(&mut writer, &barrier);
+    let command = decode(writer.finish());
+    let Command::Barrier {
+        sync2,
+        tensor_barriers,
+        ..
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert!(*sync2);
+    assert_eq!(tensor_barriers, &vec![barrier]);
+    assert_eq!(
+        command.to_string(),
+        "PipelineBarrier(0 buffers, 0 images, 0 memory, 1 tensors)"
+    );
+
+    let dependency = EventDependency {
+        dependency_flags: 3,
+        source_stage: 0,
+        destination_stage: 0,
+        memory_barriers: Vec::new(),
+        buffer_barriers: Vec::new(),
+        image_barriers: Vec::new(),
+        tensor_barriers: vec![barrier],
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::SET_EVENT);
+    put_object(&mut writer, ObjectId::from_raw(22));
+    writer.bool(true);
+    put_dependency(&mut writer, &dependency).unwrap();
+    let command = decode(writer.finish());
+    let Command::SetEvent {
+        event,
+        dependency: decoded,
+        sync2,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*event, ObjectId::from_raw(22));
+    assert!(*sync2);
+    assert_eq!(decoded.tensor_barriers, dependency.tensor_barriers);
+
+    let mut writer = Writer::new();
+    writer.u8(tag::CUDA_LAUNCH_KERNEL);
+    put_object(&mut writer, ObjectId::from_raw(9));
+    for value in [2u32, 1, 1, 32, 4, 1] {
+        writer.u32(value);
+    }
+    writer.u32(1024);
+    writer.count(0).unwrap();
+    let extras = CudaExtras {
+        count: 5,
+        params: vec![1, 2, 3, 4],
+    };
+    put_cuda_extras(&mut writer, Some(&extras)).unwrap();
+    writer.count(1).unwrap();
+    put_object(&mut writer, ObjectId::from_raw(21));
+    let command = decode(writer.finish());
+    let Command::CudaLaunchKernel {
+        extras: decoded,
+        resources,
+        ..
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(decoded.as_ref(), Some(&extras));
+    assert_eq!(resources, &vec![ObjectId::from_raw(21)]);
+    assert!(command.is_action());
+    assert!(command.to_string().contains("extras 4"));
+    assert!(command.deep_bytes() > std::mem::size_of::<Command>() as u64);
 }

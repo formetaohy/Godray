@@ -1565,6 +1565,26 @@ fn descriptor_buffer_content(
 fn descriptor_get_info(
     info: &vk::DescriptorGetInfoEXT<'_>,
 ) -> Option<(DescriptorKind, DescriptorContent)> {
+    if info.ty.as_raw() == lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM {
+        let pointer = unsafe {
+            crate::ffi::chain_find::<lampas_model::vulkan::tensor::DescriptorGetTensorInfoArm>(
+                info.p_next,
+                lampas_model::vulkan::tensor::STRUCTURE_TYPE_DESCRIPTOR_GET_TENSOR_INFO_ARM,
+            )
+        }?;
+        let view = unsafe { (*pointer).tensor_view };
+        let kind = DescriptorKind::from_vulkan(info.ty.as_raw() as u32)?;
+        return Some((
+            kind,
+            DescriptorContent::Tensor {
+                view: if view == 0 {
+                    lampas_core::ObjectId::NONE
+                } else {
+                    state::object_id_of(ObjectKind::TensorView, view as usize)
+                },
+            },
+        ));
+    }
     let content = unsafe {
         match info.ty {
             vk::DescriptorType::SAMPLER => {
@@ -1967,7 +1987,7 @@ pub(crate) fn template_bindings(
     let mut bindings = Vec::new();
     for entry in &template.entries {
         let element_size = match entry.descriptor_type {
-            4 | 5 | 1_000_570_000 => 8,
+            4 | 5 | 1_000_570_000 | 1_000_460_000 => 8,
             _ => 24,
         };
         let stride = if entry.stride == 0 {
@@ -2034,6 +2054,17 @@ pub(crate) fn template_bindings(
                         descriptor_type: kind,
                         content: DescriptorContent::TexelBuffer {
                             view: state::object_id_of(ObjectKind::BufferView, view as usize),
+                        },
+                    });
+                }
+                1_000_460_000 => {
+                    let view = unsafe { std::ptr::read_unaligned(pointer.cast::<u64>()) };
+                    bindings.push(DescriptorBindingContent {
+                        binding: entry.binding,
+                        array_index,
+                        descriptor_type: kind,
+                        content: DescriptorContent::Tensor {
+                            view: state::object_id_of(ObjectKind::TensorView, view as usize),
                         },
                     });
                 }
@@ -2367,6 +2398,39 @@ fn descriptor_contents(
                 (
                     kind,
                     DescriptorContent::DeviceAddress { buffer, offset },
+                )
+            })
+            .collect();
+    }
+    let tensor_type = lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM as u32;
+    if descriptor_type == tensor_type {
+        let Some(pointer) = (unsafe {
+            crate::ffi::chain_find::<lampas_model::vulkan::tensor::WriteDescriptorSetTensorArm>(
+                write.p_next,
+                lampas_model::vulkan::tensor::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_TENSOR_ARM,
+            )
+        }) else {
+            state::blocker_now(
+                "a tensor descriptor write carried no VkWriteDescriptorSetTensorARM, so replay cannot reconstruct its views"
+                    .to_owned(),
+            );
+            return Vec::new();
+        };
+        let info = unsafe { &*pointer };
+        if info.p_tensor_views.is_null() || info.tensor_view_count == 0 {
+            return Vec::new();
+        }
+        let views = unsafe {
+            std::slice::from_raw_parts(info.p_tensor_views, info.tensor_view_count as usize)
+        };
+        return views
+            .iter()
+            .map(|view| {
+                (
+                    kind,
+                    DescriptorContent::Tensor {
+                        view: state::object_id_of(ObjectKind::TensorView, *view as usize),
+                    },
                 )
             })
             .collect();
@@ -3264,6 +3328,21 @@ pub unsafe extern "system" fn get_memory_remote_address(
 }
 
 fn dedicated_target(p_next: *const std::ffi::c_void) -> Option<DedicatedMemory> {
+    if let Some(pointer) = unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::tensor::MemoryDedicatedAllocateInfoTensorArm>(
+            p_next,
+            lampas_model::vulkan::tensor::STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_TENSOR_ARM,
+        )
+    } {
+        let tensor = unsafe { (*pointer).tensor };
+        if tensor != 0 && state::object_known_shared(ObjectKind::Tensor, tensor as usize) {
+            return Some(DedicatedMemory::Tensor(state::object_id_of(
+                ObjectKind::Tensor,
+                tensor as usize,
+            )));
+        }
+        return None;
+    }
     let pointer = unsafe {
         crate::ffi::chain_find::<vk::MemoryDedicatedAllocateInfo<'_>>(
             p_next,
@@ -4839,6 +4918,239 @@ fn c_string(pointer: *const std::ffi::c_char) -> Option<String> {
         .to_str()
         .ok()
         .map(str::to_owned)
+}
+
+pub unsafe extern "system" fn create_tensor(
+    device: vk::Device,
+    create_info: *const lampas_model::vulkan::tensor::TensorCreateInfoArm,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    tensor: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_tensor_arm, "vkCreateTensorARM") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, tensor) };
+    if result != vk::Result::SUCCESS || create_info.is_null() || tensor.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    if info.p_description.is_null() {
+        state::blocker_now(
+            "vkCreateTensorARM named no tensor description, so replay cannot recreate the tensor"
+                .to_owned(),
+        );
+        return result;
+    }
+    let description = unsafe {
+        &*info
+            .p_description
+            .cast::<lampas_model::vulkan::tensor::TensorDescriptionArm>()
+    };
+    if description.dimension_count == 0
+        || description.dimension_count as usize
+            > lampas_model::vulkan::object::MAX_TENSOR_DIMENSIONS
+        || description.p_dimensions.is_null()
+    {
+        state::blocker_now(
+            "vkCreateTensorARM described a tensor whose dimensions lampas cannot capture"
+                .to_owned(),
+        );
+        return result;
+    }
+    let count = description.dimension_count as usize;
+    let dimensions =
+        unsafe { std::slice::from_raw_parts(description.p_dimensions, count) }.to_vec();
+    let strides = if description.p_strides.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(description.p_strides, count) }.to_vec()
+    };
+    let mut external_handle_types = 0u32;
+    if !info.p_next.is_null() {
+        let mut known = true;
+        unsafe {
+            crate::ffi::chain_each(info.p_next, |structure_type| {
+                if structure_type
+                    == lampas_model::vulkan::tensor::STRUCTURE_TYPE_EXTERNAL_MEMORY_TENSOR_CREATE_INFO_ARM
+                {
+                    if let Some(external) = crate::ffi::chain_find::<
+                        lampas_model::vulkan::tensor::ExternalMemoryTensorCreateInfoArm,
+                    >(info.p_next, structure_type)
+                    {
+                        external_handle_types = (*external).handle_types;
+                    }
+                } else {
+                    known = false;
+                }
+            })
+        }
+        if !known {
+            state::warning_now(
+                "vkCreateTensorARM carried pNext structures lampas does not model, so their state is not replayed"
+                    .to_owned(),
+            );
+        }
+    }
+    let queue_families =
+        if info.queue_family_index_count == 0 || info.p_queue_family_indices.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_queue_family_indices,
+                    info.queue_family_index_count as usize,
+                )
+            }
+            .to_vec()
+        };
+    let model = lampas_model::vulkan::Tensor {
+        flags: info.flags,
+        tiling: description.tiling as u32,
+        format: description.format as u32,
+        dimensions,
+        strides,
+        usage: description.usage,
+        sharing_mode: info.sharing_mode as u32,
+        queue_families,
+        external_handle_types,
+        memory: lampas_model::vulkan::MemoryBinding::default(),
+    };
+    state::register_object_shared(
+        device,
+        ObjectKind::Tensor,
+        unsafe { *tensor } as usize,
+        Object::Tensor(model),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_tensor(
+    device: vk::Device,
+    tensor: u64,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(next.destroy_tensor_arm, "vkDestroyTensorARM") else {
+        return;
+    };
+    unsafe { destroy(device, tensor, allocator) };
+    state::destroy_object_shared(ObjectKind::Tensor, tensor as usize);
+}
+
+pub unsafe extern "system" fn create_tensor_view(
+    device: vk::Device,
+    create_info: *const lampas_model::vulkan::tensor::TensorViewCreateInfoArm,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    view: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_tensor_view_arm, "vkCreateTensorViewARM")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, view) };
+    if result != vk::Result::SUCCESS || create_info.is_null() || view.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    if !info.p_next.is_null() {
+        state::warning_now(
+            "vkCreateTensorViewARM carried pNext structures lampas does not model, so their state is not replayed"
+                .to_owned(),
+        );
+    }
+    let tensor = state::object_id_of(ObjectKind::Tensor, info.tensor as usize);
+    let model = lampas_model::vulkan::TensorView {
+        tensor,
+        format: info.format as u32,
+        flags: info.flags,
+    };
+    state::register_object_shared(
+        device,
+        ObjectKind::TensorView,
+        unsafe { *view } as usize,
+        Object::TensorView(model),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_tensor_view(
+    device: vk::Device,
+    view: u64,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) =
+        state::next_function(next.destroy_tensor_view_arm, "vkDestroyTensorViewARM")
+    else {
+        return;
+    };
+    unsafe { destroy(device, view, allocator) };
+    state::destroy_object_shared(ObjectKind::TensorView, view as usize);
+}
+
+pub unsafe extern "system" fn bind_tensor_memory(
+    device: vk::Device,
+    bind_info_count: u32,
+    bind_infos: *const lampas_model::vulkan::tensor::BindTensorMemoryInfoArm,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind) = state::next_function(next.bind_tensor_memory_arm, "vkBindTensorMemoryARM")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { bind(device, bind_info_count, bind_infos) };
+    if result != vk::Result::SUCCESS
+        || bind_infos.is_null()
+        || bind_info_count == 0
+        || !state::tables().capturing()
+    {
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(bind_infos, bind_info_count as usize) };
+    for info in infos {
+        if !info.p_next.is_null() {
+            state::warning_now(
+                "vkBindTensorMemoryARM carried pNext structures lampas does not model".to_owned(),
+            );
+        }
+        let tensor = state::object_id_of(ObjectKind::Tensor, info.tensor as usize);
+        let memory = state::object_id_of(ObjectKind::Memory, info.memory as usize);
+        let size = if let Some(query) = next.get_tensor_memory_requirements_arm {
+            let mut requirements = vk::MemoryRequirements2::default();
+            let request = lampas_model::vulkan::tensor::TensorMemoryRequirementsInfoArm {
+                s_type:
+                    lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_MEMORY_REQUIREMENTS_INFO_ARM,
+                p_next: std::ptr::null(),
+                tensor: info.tensor,
+            };
+            unsafe { query(device, &request, &mut requirements) };
+            requirements.memory_requirements.size
+        } else {
+            0
+        };
+        state::bind_memory_shared(tensor, memory, info.memory_offset, size);
+    }
+    result
 }
 
 pub unsafe extern "system" fn create_cuda_module(

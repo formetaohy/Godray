@@ -588,6 +588,13 @@ impl DrawState {
                         None,
                         None,
                     ),
+                    DescriptorContent::Tensor { view } => (
+                        capture.tensor_of_view(*view),
+                        None,
+                        0,
+                        None,
+                        (!view.is_none()).then_some(*view),
+                    ),
                     DescriptorContent::InlineUniform { .. } => (None, None, 0, None, None),
                 };
                 resolved.push(ResolvedBinding {
@@ -4512,13 +4519,15 @@ impl<'a> Walker<'a> {
                 buffer_barriers,
                 image_barriers,
                 memory_barriers,
+                tensor_barriers,
                 ..
             } => {
                 let label = format!(
-                    "PipelineBarrier({} buffers, {} images, {} memory)",
+                    "PipelineBarrier({} buffers, {} images, {} memory, {} tensors)",
                     buffer_barriers.len(),
                     image_barriers.len(),
-                    memory_barriers.len()
+                    memory_barriers.len(),
+                    tensor_barriers.len()
                 );
                 let mut syncs = Vec::new();
                 for barrier in memory_barriers {
@@ -4594,6 +4603,19 @@ impl<'a> Walker<'a> {
                             ),
                             (None, false) => SyncPoint::masked(image, span, masks),
                         });
+                    }
+                }
+                for barrier in tensor_barriers {
+                    if let Some(tensor) = barrier.tensor
+                        && !tensor.is_none()
+                    {
+                        let masks = SyncMasks::of(
+                            barrier.source_stage,
+                            barrier.source_access,
+                            barrier.destination_stage,
+                            barrier.destination_access,
+                        );
+                        syncs.push(SyncPoint::masked(tensor, ResourceSpan::Whole, masks));
                     }
                 }
                 self.push_leaf_syncs(EventKind::Barrier, label, Vec::new(), merge_syncs(syncs));
@@ -4700,6 +4722,10 @@ impl<'a> Walker<'a> {
                     | dependency
                         .image_barriers
                         .iter()
+                        .fold(0u64, |stages, barrier| stages | barrier.source_stage)
+                    | dependency
+                        .tensor_barriers
+                        .iter()
                         .fold(0u64, |stages, barrier| stages | barrier.source_stage);
                 let index = self.push_leaf(EventKind::Event, label);
                 self.events[index].device_event = Some(DeviceEvent::Set {
@@ -4723,9 +4749,11 @@ impl<'a> Walker<'a> {
                 let mut syncs = Vec::new();
                 let mut buffers = 0usize;
                 let mut images = 0usize;
+                let mut tensors = 0usize;
                 for dependency in dependencies {
                     buffers += dependency.buffer_barriers.len();
                     images += dependency.image_barriers.len();
+                    tensors += dependency.tensor_barriers.len();
                     for barrier in &dependency.memory_barriers {
                         syncs.push(SyncPoint::masked(
                             ObjectId::NONE,
@@ -4807,9 +4835,22 @@ impl<'a> Walker<'a> {
                             );
                         }
                     }
+                    for barrier in &dependency.tensor_barriers {
+                        if let Some(tensor) = barrier.tensor
+                            && !tensor.is_none()
+                        {
+                            let masks = SyncMasks::of(
+                                barrier.source_stage,
+                                barrier.source_access,
+                                barrier.destination_stage,
+                                barrier.destination_access,
+                            );
+                            syncs.push(SyncPoint::masked(tensor, ResourceSpan::Whole, masks));
+                        }
+                    }
                 }
                 let label = format!(
-                    "WaitEvents({} events, {buffers} buffers, {images} images)",
+                    "WaitEvents({} events, {buffers} buffers, {images} images, {tensors} tensors)",
                     events.len()
                 );
                 let index =
@@ -5618,6 +5659,27 @@ impl<'a> Walker<'a> {
                     resources.len()
                 );
                 self.push_leaf_with(EventKind::Dispatch, label, merge_edges(edges));
+            }
+            Command::CopyTensor {
+                source,
+                destination,
+                regions,
+            } => {
+                let label = format!(
+                    "CopyTensor({}, {}, {} regions)",
+                    self.capture.object_label(*source),
+                    self.capture.object_label(*destination),
+                    regions.len()
+                );
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    merge_edges(vec![
+                        ResourceEdge::read(*source).detailed(crate::access::TRANSFER_READ_DETAIL),
+                        ResourceEdge::write(*destination)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ]),
+                );
             }
             Command::ExecuteGeneratedCommands { info } => {
                 let layout_id = info.layout();
@@ -6761,6 +6823,7 @@ impl<'a> Walker<'a> {
             | lampas_model::vulkan::DescriptorKind::StorageTexelBuffer
             | lampas_model::vulkan::DescriptorKind::StorageBuffer
             | lampas_model::vulkan::DescriptorKind::StorageBufferDynamic
+            | lampas_model::vulkan::DescriptorKind::Tensor
             | lampas_model::vulkan::DescriptorKind::Mutable => {
                 crate::access::storage_readwrite_detail(stages)
             }
@@ -6805,6 +6868,10 @@ impl<'a> Walker<'a> {
             DescriptorContent::DeviceAddress { buffer, offset } => {
                 (*buffer, buffer_span(self.capture, *buffer, *offset, None)?)
             }
+            DescriptorContent::Tensor { view } => (
+                self.capture.tensor_of_view(*view).unwrap_or(ObjectId::NONE),
+                ResourceSpan::Whole,
+            ),
             DescriptorContent::InlineUniform { .. } | DescriptorContent::Unused => {
                 (ObjectId::NONE, ResourceSpan::Whole)
             }

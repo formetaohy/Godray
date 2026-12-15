@@ -12,6 +12,7 @@ pub fn launch(
     block: [u32; 3],
     shared_mem_bytes: u32,
     params: &[Vec<u8>],
+    extras: Option<&lampas_model::vulkan::CudaExtras>,
     resources: &[ObjectId],
 ) {
     if !tables().capturing() {
@@ -40,6 +41,8 @@ pub fn launch(
                 .expect("lampas CUDA parameter size fits the capture format");
             writer.bytes(param);
         }
+        lampas_model::vulkan::command::put_cuda_extras(writer, extras)
+            .expect("lampas CUDA extras fit the capture format");
         writer
             .count(resources.len())
             .expect("lampas CUDA resource count fits the capture format");

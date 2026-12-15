@@ -88,6 +88,8 @@ pub enum ObjectKind {
     CudaFunction,
     CuModule,
     CuFunction,
+    Tensor,
+    TensorView,
 }
 
 impl ObjectKind {
@@ -127,6 +129,8 @@ impl ObjectKind {
             Self::CudaFunction => "CUDA function",
             Self::CuModule => "CU module",
             Self::CuFunction => "CU function",
+            Self::Tensor => "tensor",
+            Self::TensorView => "tensor view",
         }
     }
 }

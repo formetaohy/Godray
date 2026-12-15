@@ -284,6 +284,7 @@ pub mod tag {
     pub const BUILD_PARTITIONED_ACCELERATION_STRUCTURES: u8 = 109;
     pub const CUDA_LAUNCH_KERNEL: u8 = 110;
     pub const CU_LAUNCH_KERNEL: u8 = 111;
+    pub const COPY_TENSOR: u8 = 112;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,6 +547,30 @@ pub struct PassSampleLocations {
     pub locations: Vec<SampleLocation>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TensorBarrier {
+    pub tensor: Option<ObjectId>,
+    pub source_stage: u64,
+    pub source_access: u64,
+    pub destination_stage: u64,
+    pub destination_access: u64,
+    pub source_queue_family: u32,
+    pub destination_queue_family: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TensorCopy {
+    pub source_offset: Vec<u64>,
+    pub destination_offset: Vec<u64>,
+    pub extent: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CudaExtras {
+    pub count: usize,
+    pub params: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EventDependency {
     pub dependency_flags: u32,
@@ -554,6 +579,7 @@ pub struct EventDependency {
     pub memory_barriers: Vec<MemoryBarrier>,
     pub buffer_barriers: Vec<BufferBarrier>,
     pub image_barriers: Vec<ImageBarrier>,
+    pub tensor_barriers: Vec<TensorBarrier>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -756,6 +782,7 @@ pub enum Command {
         memory_barriers: Vec<MemoryBarrier>,
         buffer_barriers: Vec<BufferBarrier>,
         image_barriers: Vec<ImageBarrier>,
+        tensor_barriers: Vec<TensorBarrier>,
         sync2: bool,
     },
     MarkerBegin {
@@ -1114,6 +1141,7 @@ pub enum Command {
         block: [u32; 3],
         shared_mem_bytes: u32,
         params: Vec<Vec<u8>>,
+        extras: Option<CudaExtras>,
         resources: Vec<ObjectId>,
     },
     CuLaunchKernel {
@@ -1122,7 +1150,13 @@ pub enum Command {
         block: [u32; 3],
         shared_mem_bytes: u32,
         params: Vec<Vec<u8>>,
+        extras: Option<CudaExtras>,
         resources: Vec<ObjectId>,
+    },
+    CopyTensor {
+        source: ObjectId,
+        destination: ObjectId,
+        regions: Vec<TensorCopy>,
     },
 }
 
@@ -2113,6 +2147,108 @@ fn get_clear_rect(reader: &mut Reader<'_>) -> Result<ClearRect> {
     })
 }
 
+pub fn put_tensor_barrier(writer: &mut Writer, barrier: &TensorBarrier) {
+    put_optional_object(writer, barrier.tensor);
+    writer.u64(barrier.source_stage);
+    writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_stage);
+    writer.u64(barrier.destination_access);
+    writer.u32(barrier.source_queue_family);
+    writer.u32(barrier.destination_queue_family);
+}
+
+pub(crate) fn get_tensor_barrier(reader: &mut Reader<'_>) -> Result<TensorBarrier> {
+    Ok(TensorBarrier {
+        tensor: get_optional_object(reader)?,
+        source_stage: reader.u64()?,
+        source_access: reader.u64()?,
+        destination_stage: reader.u64()?,
+        destination_access: reader.u64()?,
+        source_queue_family: reader.u32()?,
+        destination_queue_family: reader.u32()?,
+    })
+}
+
+pub fn put_tensor_copy(writer: &mut Writer, copy: &TensorCopy) -> Result<()> {
+    if copy.source_offset.len() != copy.destination_offset.len()
+        || copy.source_offset.len() != copy.extent.len()
+    {
+        return Err(Error::OutOfRange {
+            kind: "tensor copy dimension count",
+            value: copy.source_offset.len() as u64,
+            limit: copy.destination_offset.len().min(copy.extent.len()) as u64,
+        });
+    }
+    writer.count(copy.source_offset.len())?;
+    for value in &copy.source_offset {
+        writer.u64(*value);
+    }
+    for value in &copy.destination_offset {
+        writer.u64(*value);
+    }
+    for value in &copy.extent {
+        writer.u64(*value);
+    }
+    Ok(())
+}
+
+pub(crate) fn get_tensor_copy(reader: &mut Reader<'_>) -> Result<TensorCopy> {
+    let count = reader.count()?;
+    if count > 64 {
+        return Err(Error::OutOfRange {
+            kind: "tensor copy dimension count",
+            value: count as u64,
+            limit: 64,
+        });
+    }
+    let mut source_offset = Vec::with_capacity(count);
+    for _ in 0..count {
+        source_offset.push(reader.u64()?);
+    }
+    let mut destination_offset = Vec::with_capacity(count);
+    for _ in 0..count {
+        destination_offset.push(reader.u64()?);
+    }
+    let mut extent = Vec::with_capacity(count);
+    for _ in 0..count {
+        extent.push(reader.u64()?);
+    }
+    Ok(TensorCopy {
+        source_offset,
+        destination_offset,
+        extent,
+    })
+}
+
+pub fn put_cuda_extras(writer: &mut Writer, extras: Option<&CudaExtras>) -> Result<()> {
+    match extras {
+        Some(extras) => {
+            writer.bool(true);
+            writer.u64(extras.count as u64);
+            crate::codec::put_bytes(writer, &extras.params)?;
+        }
+        None => {
+            writer.bool(false);
+        }
+    }
+    Ok(())
+}
+
+fn get_cuda_extras(reader: &mut Reader<'_>) -> Result<Option<CudaExtras>> {
+    if !reader.bool()? {
+        return Ok(None);
+    }
+    let count = usize::try_from(reader.u64()?).map_err(|_| Error::OutOfRange {
+        kind: "CUDA extra count",
+        value: u64::MAX,
+        limit: usize::MAX as u64,
+    })?;
+    Ok(Some(CudaExtras {
+        count,
+        params: crate::codec::get_bytes(reader)?,
+    }))
+}
+
 pub fn put_dependency(writer: &mut Writer, dependency: &EventDependency) -> Result<()> {
     writer.u32(dependency.dependency_flags);
     writer.u64(dependency.source_stage);
@@ -2128,6 +2264,10 @@ pub fn put_dependency(writer: &mut Writer, dependency: &EventDependency) -> Resu
     put_vec(writer, &dependency.image_barriers, |writer, barrier| {
         put_image_barrier(writer, barrier);
         Ok(())
+    })?;
+    put_vec(writer, &dependency.tensor_barriers, |writer, barrier| {
+        put_tensor_barrier(writer, barrier);
+        Ok(())
     })
 }
 
@@ -2139,6 +2279,7 @@ fn get_dependency(reader: &mut Reader<'_>) -> Result<EventDependency> {
         memory_barriers: get_vec(reader, get_memory_barrier)?,
         buffer_barriers: get_vec(reader, get_buffer_barrier)?,
         image_barriers: get_vec(reader, get_image_barrier)?,
+        tensor_barriers: get_vec(reader, get_tensor_barrier)?,
     })
 }
 
@@ -2152,6 +2293,15 @@ impl EventDependency {
             .saturating_add(heap_vec(&self.memory_barriers))
             .saturating_add(heap_vec(&self.buffer_barriers))
             .saturating_add(heap_vec(&self.image_barriers))
+            .saturating_add(heap_vec(&self.tensor_barriers))
+    }
+}
+
+impl TensorCopy {
+    fn deep_bytes(&self) -> u64 {
+        heap_vec(&self.source_offset)
+            .saturating_add(heap_vec(&self.destination_offset))
+            .saturating_add(heap_vec(&self.extent))
     }
 }
 
@@ -2337,10 +2487,12 @@ impl Command {
                 memory_barriers,
                 buffer_barriers,
                 image_barriers,
+                tensor_barriers,
                 ..
             } => heap_vec(memory_barriers)
                 .saturating_add(heap_vec(buffer_barriers))
-                .saturating_add(heap_vec(image_barriers)),
+                .saturating_add(heap_vec(image_barriers))
+                .saturating_add(heap_vec(tensor_barriers)),
             Self::MarkerBegin { name, .. } => name.capacity() as u64,
             Self::InsertLabel { name } => name.capacity() as u64,
             Self::ExecuteCommands { command_buffers } => heap_vec(command_buffers),
@@ -2386,17 +2538,27 @@ impl Command {
             Self::ConvertCooperativeVectorMatrix { conversions } => heap_vec(conversions),
             Self::OpticalFlowExecute { regions, .. } => heap_vec(regions),
             Self::CudaLaunchKernel {
-                params, resources, ..
+                params,
+                extras,
+                resources,
+                ..
             }
             | Self::CuLaunchKernel {
-                params, resources, ..
+                params,
+                extras,
+                resources,
+                ..
             } => heap_vec(params)
                 .saturating_add(
                     params
                         .iter()
                         .fold(0u64, |total, param| total.saturating_add(heap_vec(param))),
                 )
+                .saturating_add(extras.as_ref().map_or(0, |extras| heap_vec(&extras.params)))
                 .saturating_add(heap_vec(resources)),
+            Self::CopyTensor { regions, .. } => regions.iter().fold(0u64, |total, region| {
+                total.saturating_add(region.deep_bytes())
+            }),
             Self::CopyMemoryToImageIndirect { subresources, .. } => heap_vec(subresources),
             Self::DecompressMemory { regions } => heap_vec(regions),
             Self::CopyMemoryIndirect { .. }
@@ -2534,6 +2696,7 @@ impl Command {
                 | Self::BuildPartitionedAccelerationStructures { .. }
                 | Self::CudaLaunchKernel { .. }
                 | Self::CuLaunchKernel { .. }
+                | Self::CopyTensor { .. }
         )
     }
 
@@ -2694,6 +2857,7 @@ impl Command {
                 memory_barriers: get_vec(reader, get_memory_barrier)?,
                 buffer_barriers: get_vec(reader, get_buffer_barrier)?,
                 image_barriers: get_vec(reader, get_image_barrier)?,
+                tensor_barriers: get_vec(reader, get_tensor_barrier)?,
             },
             tag::MARKER_BEGIN => Self::MarkerBegin {
                 name: reader.string()?,
@@ -3178,6 +3342,7 @@ impl Command {
                 block: [reader.u32()?, reader.u32()?, reader.u32()?],
                 shared_mem_bytes: reader.u32()?,
                 params: get_vec(reader, get_bytes)?,
+                extras: get_cuda_extras(reader)?,
                 resources: get_vec(reader, get_object)?,
             },
             tag::CU_LAUNCH_KERNEL => Self::CuLaunchKernel {
@@ -3186,7 +3351,13 @@ impl Command {
                 block: [reader.u32()?, reader.u32()?, reader.u32()?],
                 shared_mem_bytes: reader.u32()?,
                 params: get_vec(reader, get_bytes)?,
+                extras: get_cuda_extras(reader)?,
                 resources: get_vec(reader, get_object)?,
+            },
+            tag::COPY_TENSOR => Self::CopyTensor {
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                regions: get_vec(reader, get_tensor_copy)?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -3521,13 +3692,15 @@ impl std::fmt::Display for Command {
                 memory_barriers,
                 buffer_barriers,
                 image_barriers,
+                tensor_barriers,
                 ..
             } => write!(
                 formatter,
-                "PipelineBarrier({} buffers, {} images, {} memory)",
+                "PipelineBarrier({} buffers, {} images, {} memory, {} tensors)",
                 buffer_barriers.len(),
                 image_barriers.len(),
-                memory_barriers.len()
+                memory_barriers.len(),
+                tensor_barriers.len()
             ),
             Self::MarkerBegin { name, .. } => write!(formatter, "MarkerBegin({name})"),
             Self::MarkerEnd => formatter.write_str("MarkerEnd"),
@@ -4056,38 +4229,61 @@ impl std::fmt::Display for Command {
                 grid,
                 block,
                 params,
+                extras,
                 resources,
                 ..
-            } => write!(
-                formatter,
-                "CudaLaunchKernel(#{function}, grid {}x{}x{}, block {}x{}x{}, {} params, {} buffers)",
-                grid[0],
-                grid[1],
-                grid[2],
-                block[0],
-                block[1],
-                block[2],
-                params.len(),
-                resources.len()
-            ),
+            } => {
+                write!(
+                    formatter,
+                    "CudaLaunchKernel(#{function}, grid {}x{}x{}, block {}x{}x{}, {} params, {} buffers",
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    params.len(),
+                    resources.len()
+                )?;
+                if let Some(extras) = extras {
+                    write!(formatter, ", extras {}", extras.params.len())?;
+                }
+                formatter.write_str(")")
+            }
             Self::CuLaunchKernel {
                 function,
                 grid,
                 block,
                 params,
+                extras,
                 resources,
                 ..
+            } => {
+                write!(
+                    formatter,
+                    "CuLaunchKernel(#{function}, grid {}x{}x{}, block {}x{}x{}, {} params, {} buffers",
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    params.len(),
+                    resources.len()
+                )?;
+                if let Some(extras) = extras {
+                    write!(formatter, ", extras {}", extras.params.len())?;
+                }
+                formatter.write_str(")")
+            }
+            Self::CopyTensor {
+                source,
+                destination,
+                regions,
             } => write!(
                 formatter,
-                "CuLaunchKernel(#{function}, grid {}x{}x{}, block {}x{}x{}, {} params, {} buffers)",
-                grid[0],
-                grid[1],
-                grid[2],
-                block[0],
-                block[1],
-                block[2],
-                params.len(),
-                resources.len()
+                "CopyTensor(#{source}, #{destination}, {} regions)",
+                regions.len()
             ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(

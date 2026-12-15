@@ -1,9 +1,9 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::command::{
-    put_buffer_barrier, put_image_barrier, put_memory_barrier, put_object, tag,
+    put_buffer_barrier, put_image_barrier, put_memory_barrier, put_object, put_tensor_barrier, tag,
 };
-use lampas_model::vulkan::{BufferBarrier, ImageBarrier, MemoryBarrier};
+use lampas_model::vulkan::{BufferBarrier, ImageBarrier, MemoryBarrier, TensorBarrier};
 
 use crate::emit::{emit_command, handle_of, note_layout_transfer, note_query, reset_queries};
 use crate::state::{self, RecordingState, RecordingUpdate, tables};
@@ -161,6 +161,63 @@ fn dependency_two(info: &vk::DependencyInfo<'_>) -> u32 {
     info.dependency_flags.as_raw()
 }
 
+fn tensor_barrier(barrier: &lampas_model::vulkan::tensor::TensorMemoryBarrierArm) -> TensorBarrier {
+    TensorBarrier {
+        tensor: if barrier.tensor == 0 {
+            None
+        } else {
+            Some(state::object_id_of(
+                ObjectKind::Tensor,
+                barrier.tensor as usize,
+            ))
+        },
+        source_stage: barrier.src_stage_mask,
+        source_access: barrier.src_access_mask,
+        destination_stage: barrier.dst_stage_mask,
+        destination_access: barrier.dst_access_mask,
+        source_queue_family: barrier.src_queue_family_index,
+        destination_queue_family: barrier.dst_queue_family_index,
+    }
+}
+
+fn tensor_barriers(info: &vk::DependencyInfo<'_>) -> Vec<TensorBarrier> {
+    let mut result = Vec::new();
+    let mut node = info.p_next;
+    while !node.is_null() {
+        #[repr(C)]
+        struct Header {
+            s_type: i32,
+            p_next: *const std::ffi::c_void,
+        }
+        let header = unsafe { &*(node.cast::<Header>()) };
+        if header.s_type == lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_MEMORY_BARRIER_ARM {
+            let barrier =
+                unsafe { &*(node.cast::<lampas_model::vulkan::tensor::TensorMemoryBarrierArm>()) };
+            result.push(tensor_barrier(barrier));
+        } else if header.s_type
+            == lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_DEPENDENCY_INFO_ARM
+        {
+            let dependency =
+                unsafe { &*(node.cast::<lampas_model::vulkan::tensor::TensorDependencyInfoArm>()) };
+            let count = dependency.tensor_memory_barrier_count as usize;
+            if count != 0 && !dependency.p_tensor_memory_barriers.is_null() {
+                let barriers = unsafe {
+                    std::slice::from_raw_parts(dependency.p_tensor_memory_barriers, count)
+                };
+                result.extend(barriers.iter().map(tensor_barrier));
+            }
+        }
+        node = header.p_next;
+    }
+    result
+}
+
+fn note_tensor_barrier(state: &mut RecordingState, barrier: &TensorBarrier) {
+    if let Some(tensor) = barrier.tensor.filter(|tensor| !tensor.is_none()) {
+        state.use_resource(tensor);
+    }
+}
+
 pub fn address_range_barriers(
     info: &vk::DependencyInfo<'_>,
 ) -> Vec<crate::address::MemoryRangeBarrier> {
@@ -242,6 +299,7 @@ pub fn pipeline_barrier2(entry: &crate::state::RecordingEntry, info: &vk::Depend
         .iter()
         .filter_map(address_buffer_barrier)
         .collect();
+    let tensor_barriers = tensor_barriers(info);
     let dependency_flags = dependency_two(info);
     emit_command(entry, |state, writer| {
         writer.u8(tag::BARRIER);
@@ -272,6 +330,13 @@ pub fn pipeline_barrier2(entry: &crate::state::RecordingEntry, info: &vk::Depend
             let translated = image_barrier_two(barrier);
             put_image_barrier(writer, &translated);
             note_image_barrier(state, &translated);
+        }
+        writer
+            .count(tensor_barriers.len())
+            .expect("lampas barrier count fits the capture format");
+        for barrier in &tensor_barriers {
+            put_tensor_barrier(writer, barrier);
+            note_tensor_barrier(state, barrier);
         }
     });
 }
@@ -338,6 +403,9 @@ pub fn pipeline_barrier(
             put_image_barrier(writer, &translated);
             note_image_barrier(state, &translated);
         }
+        writer
+            .count(0)
+            .expect("lampas barrier count fits the capture format");
     });
 }
 
@@ -543,6 +611,9 @@ pub fn set_event(entry: &crate::state::RecordingEntry, event: vk::Event, stage: 
         writer
             .count(0)
             .expect("lampas barrier count fits the capture format");
+        writer
+            .count(0)
+            .expect("lampas barrier count fits the capture format");
     });
 }
 
@@ -559,6 +630,7 @@ pub fn set_event2(
         .iter()
         .filter_map(address_buffer_barrier)
         .collect();
+    let tensor_barriers = tensor_barriers(info);
     emit_command(entry, |state, writer| {
         let memories = memory_two_slice(info);
         let buffers = buffer_two_slice(info);
@@ -590,6 +662,12 @@ pub fn set_event2(
         for barrier in images {
             put_image_barrier(writer, &image_barrier_two(barrier));
         }
+        writer
+            .count(tensor_barriers.len())
+            .expect("lampas barrier count fits the capture format");
+        for barrier in &tensor_barriers {
+            put_tensor_barrier(writer, barrier);
+        }
         for barrier in images {
             note_image_barrier(state, &image_barrier_two(barrier));
         }
@@ -598,6 +676,9 @@ pub fn set_event2(
         }
         for barrier in &address_barriers {
             note_buffer_barrier(state, barrier);
+        }
+        for barrier in &tensor_barriers {
+            note_tensor_barrier(state, barrier);
         }
     });
 }
@@ -694,6 +775,9 @@ pub fn wait_events(
         for barrier in images {
             put_image_barrier(writer, &image_barrier_one(barrier, source, destination));
         }
+        writer
+            .count(0)
+            .expect("lampas barrier count fits the capture format");
         for barrier in images {
             note_image_barrier(state, &image_barrier_one(barrier, source, destination));
         }
@@ -738,11 +822,14 @@ pub fn wait_events2(
                     .collect()
             })
             .collect();
+        let all_tensor: Vec<Vec<TensorBarrier>> =
+            dependencies.iter().map(tensor_barriers).collect();
         for (index, info) in dependencies.iter().enumerate() {
             let memories = memory_two_slice(info);
             let buffers = buffer_two_slice(info);
             let images = image_two_slice(info);
             let address_barriers = &all_address[index];
+            let tensor_barriers = &all_tensor[index];
             writer.u32(info.dependency_flags.as_raw());
             writer.u64(0);
             writer.u64(0);
@@ -767,6 +854,12 @@ pub fn wait_events2(
             for barrier in images {
                 put_image_barrier(writer, &image_barrier_two(barrier));
             }
+            writer
+                .count(tensor_barriers.len())
+                .expect("lampas barrier count fits the capture format");
+            for barrier in tensor_barriers {
+                put_tensor_barrier(writer, barrier);
+            }
         }
         for (index, info) in dependencies.iter().enumerate() {
             for barrier in image_two_slice(info) {
@@ -777,6 +870,9 @@ pub fn wait_events2(
             }
             for barrier in &all_address[index] {
                 note_buffer_barrier(state, barrier);
+            }
+            for barrier in &all_tensor[index] {
+                note_tensor_barrier(state, barrier);
             }
         }
     });

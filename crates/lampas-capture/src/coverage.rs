@@ -37,33 +37,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_copy_tensor_arm,
-    "vkCmdCopyTensorARM",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_copy_tensor_info: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_cu_launch_kernel_nvx,
-    "vkCmdCuLaunchKernelNVX",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_launch_info: *const vk::CuLaunchInfoNVX<'static>
-    ]
-);
-forwarded_command!(
-    cmd_cuda_launch_kernel_nv,
-    "vkCmdCudaLaunchKernelNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_launch_info: *const vk::CudaLaunchInfoNV<'static>
-    ]
-);
-forwarded_command!(
     cmd_decode_video_khr,
     "vkCmdDecodeVideoKHR",
     (),
@@ -158,9 +131,6 @@ fn typed(name: &str) -> vk::PFN_vkVoidFunction {
     match name {
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
-        "vkCmdCopyTensorARM" => entry(cmd_copy_tensor_arm as *const ()),
-        "vkCmdCuLaunchKernelNVX" => entry(cmd_cu_launch_kernel_nvx as *const ()),
-        "vkCmdCudaLaunchKernelNV" => entry(cmd_cuda_launch_kernel_nv as *const ()),
         "vkCmdDecodeVideoKHR" => entry(cmd_decode_video_khr as *const ()),
         "vkCmdDispatchDataGraphARM" => entry(cmd_dispatch_data_graph_arm as *const ()),
         "vkCmdDispatchGraphAMDX" => entry(cmd_dispatch_graph_amdx as *const ()),

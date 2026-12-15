@@ -261,6 +261,7 @@ struct CapturedMemoryType {
 enum Resource {
     Buffer(vk::Buffer),
     Image(vk::Image),
+    Tensor(u64),
 }
 
 fn buffer_requirements(context: &Context, handle: vk::Buffer) -> (vk::MemoryRequirements, bool) {
@@ -332,6 +333,34 @@ fn image_requirements(context: &Context, handle: vk::Image) -> (vk::MemoryRequir
     )
 }
 
+fn tensor_requirements(
+    context: &Context,
+    query: crate::context::FnGetTensorMemoryRequirementsArm,
+    handle: u64,
+) -> (vk::MemoryRequirements, bool) {
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mut requirements = vk::MemoryRequirements2 {
+        p_next: std::ptr::from_mut(&mut dedicated).cast(),
+        ..Default::default()
+    };
+    let request = lampas_model::vulkan::tensor::TensorMemoryRequirementsInfoArm {
+        s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_MEMORY_REQUIREMENTS_INFO_ARM,
+        p_next: std::ptr::null(),
+        tensor: handle,
+    };
+    unsafe {
+        query(
+            context.device.handle().as_raw(),
+            &request,
+            &mut requirements,
+        )
+    };
+    (
+        requirements.memory_requirements,
+        dedicated.requires_dedicated_allocation == vk::TRUE,
+    )
+}
+
 fn allocate_dedicated(
     context: &Context,
     requirements: &vk::MemoryRequirements,
@@ -357,13 +386,21 @@ fn allocate_dedicated(
         }
         Resource::Image(image) => {
             let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            context.allocate_memory(
+            context.allocate_memory_with(
                 requirements.size.max(1),
                 memory_type,
                 Some(dedicated),
                 device_address,
+                None,
+                None,
             )?
         }
+        Resource::Tensor(tensor) => context.allocate_memory_tensor_dedicated(
+            requirements.size.max(1),
+            memory_type,
+            tensor,
+            device_address,
+        )?,
     };
     Ok((memory, 0))
 }
@@ -434,6 +471,8 @@ pub struct Scene {
     cuda_function_destroys: Vec<Option<vk::PFN_vkDestroyCudaFunctionNV>>,
     cu_module_destroys: Vec<Option<vk::PFN_vkDestroyCuModuleNVX>>,
     cu_function_destroys: Vec<Option<vk::PFN_vkDestroyCuFunctionNVX>>,
+    tensor_destroys: Vec<Option<crate::context::FnDestroyTensorArm>>,
+    tensor_view_destroys: Vec<Option<crate::context::FnDestroyTensorViewArm>>,
     pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
     scratch: Vec<Option<ScratchBuffer>>,
     scratch_generation: u64,
@@ -451,6 +490,8 @@ pub struct Scene {
     pub cuda_functions: HashMap<ObjectId, vk::CudaFunctionNV>,
     pub cu_modules: HashMap<ObjectId, vk::CuModuleNVX>,
     pub cu_functions: HashMap<ObjectId, vk::CuFunctionNVX>,
+    pub tensors: HashMap<ObjectId, u64>,
+    pub tensor_views: HashMap<ObjectId, u64>,
     pub micromap_pnext:
         std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
@@ -601,6 +642,16 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_cu_function_nvx)
                 .collect(),
+            tensor_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_tensor_arm)
+                .collect(),
+            tensor_view_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_tensor_view_arm)
+                .collect(),
             descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
             scratch: (0..realm_count).map(|_| None).collect(),
             scratch_generation: 0,
@@ -623,6 +674,8 @@ impl Scene {
             cuda_functions: HashMap::new(),
             cu_modules: HashMap::new(),
             cu_functions: HashMap::new(),
+            tensors: HashMap::new(),
+            tensor_views: HashMap::new(),
             micromap_pnext: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
@@ -682,6 +735,15 @@ impl Scene {
                 _ => {}
             }
         }
+        for entry in capture.objects.iter() {
+            if let Object::Tensor(tensor) = &entry.object {
+                scene.create_tensor(
+                    federation.object_realm(capture, entry.id)?,
+                    entry.id,
+                    tensor,
+                )?;
+            }
+        }
         scene.validate_sparse_images(federation, capture)?;
         let mut device_address_memories: std::collections::BTreeSet<ObjectId> =
             std::collections::BTreeSet::new();
@@ -730,6 +792,9 @@ impl Scene {
                 }
                 Object::Image(image) => {
                     scene.bind_image(context, entry.id, image, warnings)?;
+                }
+                Object::Tensor(tensor) => {
+                    scene.bind_tensor(context, entry.id, tensor, warnings)?;
                 }
                 _ => {}
             }
@@ -794,6 +859,9 @@ impl Scene {
                 }
                 Object::ImageView(view) => {
                     scene.create_view(context, entry.id, view)?;
+                }
+                Object::TensorView(view) => {
+                    scene.create_tensor_view(context, entry.id, view)?;
                 }
                 Object::Sampler(sampler) => {
                     scene.create_sampler(context, entry.id, sampler)?;
@@ -909,6 +977,18 @@ impl Scene {
                     let handle = self.image(entry.id)?;
                     let (requirement, _) = image_requirements(context, handle);
                     (entry.id, image.memory, requirement)
+                }
+                Object::Tensor(tensor) => {
+                    let handle = *self
+                        .tensors
+                        .get(&entry.id)
+                        .ok_or(Error::MissingObject(entry.id.raw()))?;
+                    let query = context
+                        .optional
+                        .get_tensor_memory_requirements_arm
+                        .ok_or(Error::MissingExtension("VK_ARM_tensors"))?;
+                    let (requirement, _) = tensor_requirements(context, query, handle);
+                    (entry.id, tensor.memory, requirement)
                 }
                 _ => continue,
             };
@@ -2259,6 +2339,7 @@ impl Scene {
             }
             size = source_size;
         }
+        let mut tensor_dedicated = None;
         let dedicated = match memory.dedicated {
             Some(lampas_model::vulkan::DedicatedMemory::Buffer(resource)) => {
                 let buffer = self.buffer(resource)?;
@@ -2267,6 +2348,15 @@ impl Scene {
             Some(lampas_model::vulkan::DedicatedMemory::Image(resource)) => {
                 let image = self.image(resource)?;
                 Some(vk::MemoryDedicatedAllocateInfo::default().image(image))
+            }
+            Some(lampas_model::vulkan::DedicatedMemory::Tensor(resource)) => {
+                tensor_dedicated = Some(
+                    *self
+                        .tensors
+                        .get(&resource)
+                        .ok_or(Error::MissingObject(resource.raw()))?,
+                );
+                None
             }
             None => None,
         };
@@ -2277,6 +2367,7 @@ impl Scene {
             dedicated,
             device_address,
             allocation,
+            tensor_dedicated,
         )?;
         if export_required {
             if export_handle.is_none() && !self.external_fallback_warned {
@@ -2544,6 +2635,176 @@ impl Scene {
         check("vkBindImageMemory", unsafe {
             context.device.bind_image_memory(handle, memory, offset)
         })?;
+        Ok(())
+    }
+
+    fn create_tensor(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        tensor: &lampas_model::vulkan::Tensor,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_tensor_arm
+            .ok_or(Error::MissingExtension("VK_ARM_tensors"))?;
+        if tensor.dimensions.len() > lampas_model::vulkan::object::MAX_TENSOR_DIMENSIONS {
+            return Err(Error::UnsupportedCapture(format!(
+                "tensor #{id} declares {} dimensions, which exceeds the replay limit",
+                tensor.dimensions.len()
+            )));
+        }
+        let description = lampas_model::vulkan::tensor::TensorDescriptionArm {
+            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM,
+            p_next: std::ptr::null(),
+            tiling: tensor.tiling as i32,
+            format: tensor.format as i32,
+            dimension_count: u32::try_from(tensor.dimensions.len()).map_err(|_| {
+                Error::UnsupportedCapture(format!(
+                    "tensor #{id} carries more dimensions than the capture format can address"
+                ))
+            })?,
+            p_dimensions: tensor.dimensions.as_ptr(),
+            p_strides: if tensor.strides.is_empty() {
+                std::ptr::null()
+            } else {
+                tensor.strides.as_ptr()
+            },
+            usage: tensor.usage,
+        };
+        let external = lampas_model::vulkan::tensor::ExternalMemoryTensorCreateInfoArm {
+            s_type:
+                lampas_model::vulkan::tensor::STRUCTURE_TYPE_EXTERNAL_MEMORY_TENSOR_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+            handle_types: tensor.external_handle_types,
+        };
+        let info = lampas_model::vulkan::tensor::TensorCreateInfoArm {
+            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_CREATE_INFO_ARM,
+            p_next: if tensor.external_handle_types != 0 {
+                (&external
+                    as *const lampas_model::vulkan::tensor::ExternalMemoryTensorCreateInfoArm)
+                    .cast()
+            } else {
+                std::ptr::null()
+            },
+            flags: tensor.flags,
+            p_description: &description,
+            sharing_mode: tensor.sharing_mode as i32,
+            queue_family_index_count: u32::try_from(tensor.queue_families.len()).map_err(|_| {
+                Error::UnsupportedCapture(format!(
+                    "tensor #{id} carries more queue families than replay can address"
+                ))
+            })?,
+            p_queue_family_indices: if tensor.queue_families.is_empty() {
+                std::ptr::null()
+            } else {
+                tensor.queue_families.as_ptr()
+            },
+        };
+        let mut handle = 0u64;
+        let result = unsafe {
+            create(
+                context.device.handle().as_raw(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateTensorARM",
+                source: result,
+            });
+        }
+        self.tensors.insert(id, handle);
+        Ok(())
+    }
+
+    fn bind_tensor(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        tensor: &lampas_model::vulkan::Tensor,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        let handle = *self
+            .tensors
+            .get(&id)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        let query = context
+            .optional
+            .get_tensor_memory_requirements_arm
+            .ok_or(Error::MissingExtension("VK_ARM_tensors"))?;
+        let (requirement, requires_dedicated) = tensor_requirements(context, query, handle);
+        let (memory, offset) = self.memory_for(
+            context,
+            id,
+            &tensor.memory,
+            &requirement,
+            requires_dedicated,
+            Resource::Tensor(handle),
+            tensor.tiling == lampas_model::vulkan::tensor::TENSOR_TILING_LINEAR_ARM,
+            false,
+            warnings,
+        )?;
+        let bind = context
+            .optional
+            .bind_tensor_memory_arm
+            .ok_or(Error::MissingExtension("VK_ARM_tensors"))?;
+        let info = lampas_model::vulkan::tensor::BindTensorMemoryInfoArm {
+            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_BIND_TENSOR_MEMORY_INFO_ARM,
+            p_next: std::ptr::null(),
+            tensor: handle,
+            memory: memory.as_raw(),
+            memory_offset: offset,
+        };
+        let result = unsafe { bind(context.device.handle().as_raw(), 1, &info) };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkBindTensorMemoryARM",
+                source: result,
+            });
+        }
+        Ok(())
+    }
+
+    fn create_tensor_view(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        view: &lampas_model::vulkan::TensorView,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_tensor_view_arm
+            .ok_or(Error::MissingExtension("VK_ARM_tensors"))?;
+        let tensor = *self
+            .tensors
+            .get(&view.tensor)
+            .ok_or(Error::MissingObject(view.tensor.raw()))?;
+        let info = lampas_model::vulkan::tensor::TensorViewCreateInfoArm {
+            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+            flags: view.flags,
+            tensor,
+            format: view.format as i32,
+        };
+        let mut handle = 0u64;
+        let result = unsafe {
+            create(
+                context.device.handle().as_raw(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateTensorViewARM",
+                source: result,
+            });
+        }
+        self.tensor_views.insert(id, handle);
         Ok(())
     }
 
@@ -3573,6 +3834,20 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn tensor(&self, id: ObjectId) -> Result<u64, Error> {
+        self.tensors
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn tensor_view(&self, id: ObjectId) -> Result<u64, Error> {
+        self.tensor_views
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
     fn create_cuda_module(
         &mut self,
         context: &crate::realm::Realm,
@@ -4236,6 +4511,18 @@ impl Scene {
                 let realm = owners.get(&id).copied().unwrap_or(0);
                 if let Some(destroy) = self.cu_module_destroys[realm] {
                     destroy(devices[realm].handle(), module, std::ptr::null());
+                }
+            }
+            for (id, view) in std::mem::take(&mut self.tensor_views) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.tensor_view_destroys[realm] {
+                    destroy(devices[realm].handle().as_raw(), view, std::ptr::null());
+                }
+            }
+            for (id, tensor) in std::mem::take(&mut self.tensors) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.tensor_destroys[realm] {
+                    destroy(devices[realm].handle().as_raw(), tensor, std::ptr::null());
                 }
             }
             for (id, session) in std::mem::take(&mut self.optical_flow_sessions) {

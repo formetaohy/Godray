@@ -306,6 +306,7 @@ fn ownership_barrier(source_queue_family: u32, destination_queue_family: u32) ->
             source_queue_family,
             destination_queue_family,
         }],
+        tensor_barriers: Vec::new(),
         sync2: false,
     }
 }
@@ -541,6 +542,7 @@ fn frame_frontier_orders_synchronized_waits_signals_and_ownership() {
                     memory_barriers: Vec::new(),
                     buffer_barriers: Vec::new(),
                     image_barriers: Vec::new(),
+                    tensor_barriers: Vec::new(),
                 },
                 sync2: false,
             },

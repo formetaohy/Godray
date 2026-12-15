@@ -1088,6 +1088,198 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
 }
 
 #[test]
+fn tensor_copy_barriers_and_descriptors_drive_frame_edges_and_syncs() {
+    use lampas_model::vulkan::{EventDependency, Tensor, TensorBarrier, TensorCopy, TensorView};
+    let mut capture = base_capture();
+    let source = id(60);
+    let destination = id(61);
+    let view = id(62);
+    let tensor_layout = id(70);
+    let tensor_set = id(71);
+    let event = id(95);
+    let tensor = Tensor {
+        flags: 0,
+        tiling: 1,
+        format: 106,
+        dimensions: vec![4, 8, 16],
+        strides: vec![128, 16, 1],
+        usage: 0x7,
+        sharing_mode: 0,
+        queue_families: Vec::new(),
+        external_handle_types: 0,
+        memory: MemoryBinding::default(),
+    };
+    for (object, name) in [
+        (source, "tensor-source"),
+        (destination, "tensor-destination"),
+    ] {
+        capture.objects.insert(
+            object,
+            Some(0),
+            name.to_owned(),
+            Object::Tensor(tensor.clone()),
+        );
+    }
+    capture.objects.insert(
+        view,
+        Some(0),
+        "tensor-view".to_owned(),
+        Object::TensorView(TensorView {
+            tensor: source,
+            format: 106,
+            flags: 0,
+        }),
+    );
+    capture.objects.insert(
+        event,
+        Some(0),
+        "event".to_owned(),
+        Object::Event(lampas_model::vulkan::EventObject { flags: 0 }),
+    );
+    capture.objects.insert(
+        tensor_layout,
+        Some(0),
+        "tensor-layout".to_owned(),
+        Object::DescriptorSetLayout(DescriptorSetLayout {
+            flags: 0,
+            bindings: vec![DescriptorBinding {
+                binding: 0,
+                descriptor_type: 1_000_460_000,
+                count: 1,
+                stages: 0x10,
+                flags: 0,
+                immutable_samplers: Vec::new(),
+                mutable_types: Vec::new(),
+            }],
+            descriptor_buffer: None,
+        }),
+    );
+    capture.objects.insert(
+        tensor_set,
+        Some(0),
+        "tensor-set".to_owned(),
+        Object::DescriptorSet(DescriptorSet {
+            layout: tensor_layout,
+            counts: DescriptorCounts::of(&[(0, 1)]),
+        }),
+    );
+    capture.descriptor_snapshots.insert(
+        (tensor_set, 0),
+        vec![DescriptorBindingContent {
+            binding: 0,
+            array_index: 0,
+            descriptor_type: DescriptorKind::Tensor,
+            content: DescriptorContent::Tensor { view },
+        }],
+    );
+    let barrier = TensorBarrier {
+        tensor: Some(source),
+        source_stage: 0x10,
+        source_access: 0x20,
+        destination_stage: 0x40,
+        destination_access: 0x80,
+        source_queue_family: 0,
+        destination_queue_family: 0,
+    };
+    submit(
+        &mut capture,
+        vec![
+            Command::CopyTensor {
+                source,
+                destination,
+                regions: vec![TensorCopy {
+                    source_offset: vec![0, 0, 0],
+                    destination_offset: vec![0, 0, 0],
+                    extent: vec![4, 8, 16],
+                }],
+            },
+            Command::Barrier {
+                dependency_flags: 0,
+                memory_barriers: Vec::new(),
+                buffer_barriers: Vec::new(),
+                image_barriers: Vec::new(),
+                tensor_barriers: vec![barrier],
+                sync2: true,
+            },
+            Command::BindDescriptorSets {
+                bind_point: 0,
+                layout: tensor_layout,
+                first_set: 0,
+                sets: vec![tensor_set],
+                dynamic_offsets: Vec::new(),
+            },
+            draw(),
+            Command::WaitEvents {
+                events: vec![event],
+                dependencies: vec![EventDependency {
+                    dependency_flags: 0,
+                    source_stage: 0,
+                    destination_stage: 0,
+                    memory_barriers: Vec::new(),
+                    buffer_barriers: Vec::new(),
+                    image_barriers: Vec::new(),
+                    tensor_barriers: vec![barrier],
+                }],
+                sync2: true,
+            },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let copy = frame
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Copy)
+        .expect("tensor copy event");
+    assert!(copy.edges.iter().any(|edge| {
+        edge.resource == source
+            && edge.access == ResourceAccess::Read
+            && edge.span == ResourceSpan::Whole
+    }));
+    assert!(copy.edges.iter().any(|edge| {
+        edge.resource == destination
+            && edge.access == ResourceAccess::Write
+            && edge.span == ResourceSpan::Whole
+    }));
+    let barrier_event = frame
+        .events
+        .iter()
+        .find(|event| {
+            event
+                .label
+                .starts_with("PipelineBarrier(0 buffers, 0 images, 0 memory, 1 tensors)")
+        })
+        .expect("tensor barrier event");
+    let sync = barrier_event
+        .syncs
+        .iter()
+        .find(|sync| sync.resource == source)
+        .expect("tensor barrier sync");
+    assert_eq!(sync.span, ResourceSpan::Whole);
+    assert_eq!(sync.masks.source_stage, 0x10);
+    assert_eq!(sync.masks.source_access, 0x20);
+    assert_eq!(sync.masks.destination_stage, 0x40);
+    assert_eq!(sync.masks.destination_access, 0x80);
+    let draw_event = frame
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Draw)
+        .expect("draw event");
+    assert!(
+        draw_event
+            .edges
+            .iter()
+            .any(|edge| { edge.resource == source && edge.access == ResourceAccess::ReadWrite })
+    );
+    let wait = frame
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("WaitEvents(1 events"))
+        .expect("wait events");
+    assert!(wait.label.contains("1 tensors"));
+    assert!(wait.syncs.iter().any(|sync| sync.resource == source));
+}
+
+#[test]
 fn cuda_and_cu_kernel_launches_record_read_write_buffer_edges() {
     use lampas_model::vulkan::{CuFunction, CuModule, CudaFunction, CudaModule};
     let mut capture = base_capture();
@@ -1139,6 +1331,7 @@ fn cuda_and_cu_kernel_launches_record_read_write_buffer_edges() {
                 block: [32, 4, 1],
                 shared_mem_bytes: 1024,
                 params: params.clone(),
+                extras: None,
                 resources: vec![buffer()],
             },
             Command::CuLaunchKernel {
@@ -1147,6 +1340,7 @@ fn cuda_and_cu_kernel_launches_record_read_write_buffer_edges() {
                 block: [1, 1, 1],
                 shared_mem_bytes: 0,
                 params,
+                extras: None,
                 resources: vec![buffer()],
             },
         ],

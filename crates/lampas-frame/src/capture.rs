@@ -1596,6 +1596,13 @@ impl Capture {
         }
     }
 
+    pub fn tensor_of_view(&self, view: ObjectId) -> Option<ObjectId> {
+        match self.objects.get(view).map(|entry| &entry.object) {
+            Some(Object::TensorView(view)) if !view.tensor.is_none() => Some(view.tensor),
+            _ => None,
+        }
+    }
+
     pub fn image_view(&self, view: ObjectId) -> Option<&lampas_model::vulkan::ImageView> {
         match self.objects.get(view).map(|entry| &entry.object) {
             Some(Object::ImageView(image_view)) => Some(image_view),
@@ -1774,6 +1781,7 @@ impl Capture {
                 format!("{} +{offset}", self.object_label(*buffer))
             }
             DescriptorContent::InlineUniform { bytes } => format!("{} B inline", bytes.len()),
+            DescriptorContent::Tensor { view } => self.object_label(*view),
         }
     }
 

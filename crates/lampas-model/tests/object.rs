@@ -4,9 +4,10 @@ use lampas_core::binary::{Reader, Writer};
 use lampas_model::Error;
 use lampas_model::vulkan::{
     Buffer, CuFunction, CuModule, CudaFunction, CudaModule, DedicatedMemory, DescriptorBinding,
-    DescriptorBufferLayout, DescriptorCounts, DescriptorSetLayout, ExternalFormatProperties,
-    ExternalHandle, ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, Object,
-    OpticalFlowSession,
+    DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorCounts,
+    DescriptorKind, DescriptorSetLayout, ExternalFormatProperties, ExternalHandle,
+    ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, Object, OpticalFlowSession,
+    Tensor, TensorView,
 };
 
 fn round_trip_object(object: Object) -> Object {
@@ -347,6 +348,36 @@ fn object_decode_rejects_unknown_tags_out_of_range_fields_and_missing_dimensions
             value: 9
         })
     ));
+
+    let mut empty_tensor = Writer::new();
+    empty_tensor.u8(34);
+    empty_tensor.u64(0);
+    empty_tensor.u32(0);
+    empty_tensor.u32(0);
+    empty_tensor.count(0).unwrap();
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&empty_tensor.finish())),
+        Err(Error::MissingDimension {
+            kind: "tensor dimension count"
+        })
+    ));
+    let mut huge_tensor = Writer::new();
+    huge_tensor.u8(34);
+    huge_tensor.u64(0);
+    huge_tensor.u32(0);
+    huge_tensor.u32(0);
+    huge_tensor.count(65).unwrap();
+    for _ in 0..65 {
+        huge_tensor.u64(1);
+    }
+    assert!(matches!(
+        Object::decode(&mut Reader::new(&huge_tensor.finish())),
+        Err(Error::OutOfRange {
+            kind: "tensor dimension count",
+            value: 65,
+            limit: 64
+        })
+    ));
 }
 
 #[test]
@@ -435,4 +466,80 @@ fn partitioned_acceleration_structure_descriptor_round_trips_device_address() {
         DescriptorContent::DeviceAddress { buffer, offset }
             if buffer == ObjectId::from_raw(9) && offset == 256
     ));
+}
+
+#[test]
+fn tensor_objects_views_descriptors_and_dedicated_memory_round_trip() {
+    let tensor = Tensor {
+        flags: 0x3,
+        tiling: 1,
+        format: 106,
+        dimensions: vec![4, 8, 16],
+        strides: vec![128, 16, 1],
+        usage: 0x7,
+        sharing_mode: 1,
+        queue_families: vec![2, 5],
+        external_handle_types: 0x40,
+        memory: MemoryBinding {
+            memory: Some(ObjectId::from_raw(7)),
+            offset: 4096,
+            size: 32768,
+        },
+    };
+    let Object::Tensor(decoded) = round_trip_object(Object::Tensor(tensor.clone())) else {
+        panic!("expected tensor object");
+    };
+    assert_eq!(decoded, tensor);
+    assert_eq!(Object::Tensor(decoded).kind(), ObjectKind::Tensor);
+
+    let view = TensorView {
+        tensor: ObjectId::from_raw(12),
+        format: 106,
+        flags: 0x9,
+    };
+    let Object::TensorView(decoded) = round_trip_object(Object::TensorView(view.clone())) else {
+        panic!("expected tensor view object");
+    };
+    assert_eq!(decoded, view);
+    assert_eq!(Object::TensorView(decoded).kind(), ObjectKind::TensorView);
+
+    let memory = Memory {
+        allocation_size: 32768,
+        memory_type_index: 2,
+        dedicated: Some(DedicatedMemory::Tensor(ObjectId::from_raw(12))),
+        external: None,
+    };
+    let Object::Memory(decoded) = round_trip_object(Object::Memory(memory)) else {
+        panic!("expected memory object");
+    };
+    assert_eq!(
+        decoded.dedicated,
+        Some(DedicatedMemory::Tensor(ObjectId::from_raw(12)))
+    );
+
+    let binding = DescriptorBindingContent {
+        binding: 3,
+        array_index: 2,
+        descriptor_type: DescriptorKind::Tensor,
+        content: DescriptorContent::Tensor {
+            view: ObjectId::from_raw(13),
+        },
+    };
+    let mut writer = Writer::new();
+    binding.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let decoded = DescriptorBindingContent::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded.descriptor_type, DescriptorKind::Tensor);
+    assert!(matches!(
+        decoded.content,
+        DescriptorContent::Tensor { view } if view == ObjectId::from_raw(13)
+    ));
+    assert_eq!(
+        DescriptorKind::from_vulkan(1_000_460_000),
+        Some(DescriptorKind::Tensor)
+    );
+    assert_eq!(DescriptorKind::from_raw(15), Some(DescriptorKind::Tensor));
+    assert!(DescriptorKind::Tensor.writable());
 }

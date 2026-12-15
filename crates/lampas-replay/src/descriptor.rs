@@ -14,8 +14,9 @@ use crate::object::Scene;
 
 const PARTITIONED_ACCELERATION_STRUCTURE_TYPE: vk::DescriptorType =
     vk::DescriptorType::from_raw(1_000_570_000);
+const TENSOR_DESCRIPTOR_TYPE: vk::DescriptorType = vk::DescriptorType::from_raw(1_000_460_000);
 
-const SUPPORTED: [vk::DescriptorType; 15] = [
+const SUPPORTED: [vk::DescriptorType; 16] = [
     vk::DescriptorType::SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::SAMPLED_IMAGE,
@@ -29,6 +30,7 @@ const SUPPORTED: [vk::DescriptorType; 15] = [
     vk::DescriptorType::INPUT_ATTACHMENT,
     vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
     PARTITIONED_ACCELERATION_STRUCTURE_TYPE,
+    TENSOR_DESCRIPTOR_TYPE,
     vk::DescriptorType::INLINE_UNIFORM_BLOCK,
     vk::DescriptorType::MUTABLE_EXT,
 ];
@@ -429,7 +431,7 @@ pub fn push_descriptors(
     let written = Writes::build(scene, descriptor_layout(capture, set_layout)?, bindings)?;
     if !written.extension.is_empty() {
         return Err(Error::UnsupportedCommand(
-            "push descriptor of an acceleration structure or inline uniform block",
+            "push descriptor of an extension descriptor type",
         ));
     }
     let writes = written.writes();
@@ -522,6 +524,11 @@ pub enum ExtensionWrite {
         offset: u32,
         bytes: Vec<u8>,
     },
+    Tensor {
+        binding: u32,
+        array_index: u32,
+        view: u64,
+    },
 }
 
 impl Writes {
@@ -594,6 +601,20 @@ impl Writes {
                     writes.produced.push((binding.binding, binding.array_index));
                     continue;
                 }
+                DescriptorContent::Tensor { view } => {
+                    let handle = if view.is_none() {
+                        0
+                    } else {
+                        scene.tensor_view(*view)?
+                    };
+                    writes.extension.push(ExtensionWrite::Tensor {
+                        binding: binding.binding,
+                        array_index: binding.array_index,
+                        view: handle,
+                    });
+                    writes.produced.push((binding.binding, binding.array_index));
+                    continue;
+                }
                 _ => {}
             }
             let declared = descriptor_type(descriptor.descriptor_type)
@@ -613,7 +634,8 @@ impl Writes {
                 DescriptorContent::Unused
                 | DescriptorContent::AccelerationStructure { .. }
                 | DescriptorContent::DeviceAddress { .. }
-                | DescriptorContent::InlineUniform { .. } => continue,
+                | DescriptorContent::InlineUniform { .. }
+                | DescriptorContent::Tensor { .. } => continue,
                 DescriptorContent::Buffer {
                     buffer,
                     offset,
@@ -810,6 +832,28 @@ fn write_extension_descriptors(
                     .push_next(&mut inline);
                 unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
             }
+            ExtensionWrite::Tensor {
+                binding,
+                array_index,
+                view,
+            } => {
+                let views = [*view];
+                let info = lampas_model::vulkan::tensor::WriteDescriptorSetTensorArm {
+                    s_type:
+                        lampas_model::vulkan::tensor::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_TENSOR_ARM,
+                    p_next: std::ptr::null(),
+                    tensor_view_count: 1,
+                    p_tensor_views: views.as_ptr(),
+                };
+                let mut descriptor = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .dst_array_element(*array_index)
+                    .descriptor_type(TENSOR_DESCRIPTOR_TYPE)
+                    .descriptor_count(1);
+                descriptor.p_next = std::ptr::from_ref(&info).cast();
+                unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
+            }
         }
     }
     Ok(())
@@ -904,6 +948,29 @@ fn fill_unwritten(
             }
             continue;
         }
+        if resolved_type == TENSOR_DESCRIPTOR_TYPE {
+            let views = [0u64];
+            let info = lampas_model::vulkan::tensor::WriteDescriptorSetTensorArm {
+                s_type:
+                    lampas_model::vulkan::tensor::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_TENSOR_ARM,
+                p_next: std::ptr::null(),
+                tensor_view_count: 1,
+                p_tensor_views: views.as_ptr(),
+            };
+            for element in
+                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
+            {
+                let mut write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(descriptor.binding)
+                    .dst_array_element(element)
+                    .descriptor_type(resolved_type)
+                    .descriptor_count(1);
+                write.p_next = std::ptr::from_ref(&info).cast();
+                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
+            }
+            continue;
+        }
         let missing: Vec<u32> = (0..count)
             .filter(|index| !produced.contains(&(descriptor.binding, *index)))
             .collect();
@@ -982,6 +1049,7 @@ fn descriptor_kind_type(kind: DescriptorKind) -> Option<vk::DescriptorType> {
         DescriptorKind::InlineUniformBlock => vk::DescriptorType::INLINE_UNIFORM_BLOCK,
         DescriptorKind::AccelerationStructure => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
         DescriptorKind::PartitionedAccelerationStructure => PARTITIONED_ACCELERATION_STRUCTURE_TYPE,
+        DescriptorKind::Tensor => TENSOR_DESCRIPTOR_TYPE,
         DescriptorKind::Mutable => return None,
     })
 }

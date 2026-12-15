@@ -1699,6 +1699,24 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             label(capture, function.module),
             quote(&function.name)
         ),
+        Object::Tensor(tensor) => format!(
+            "tiling={} format={} dims={} usage={:#x} mem={}",
+            if tensor.tiling == 1 {
+                "linear"
+            } else {
+                "optimal"
+            },
+            names::format(tensor.format).unwrap_or("?"),
+            tensor.dimensions.len(),
+            tensor.usage,
+            memory_label(capture, &tensor.memory)
+        ),
+        Object::TensorView(view) => format!(
+            "tensor={} format={} flags={:#x}",
+            label(capture, view.tensor),
+            names::format(view.format).unwrap_or("?"),
+            view.flags
+        ),
         Object::RenderPass(pass) => format!(
             "attachments={} subpasses={}",
             pass.attachments.len(),

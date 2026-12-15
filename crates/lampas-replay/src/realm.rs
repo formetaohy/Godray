@@ -653,7 +653,17 @@ impl Realm {
         dedicated: Option<vk::MemoryDedicatedAllocateInfo<'_>>,
         device_address: bool,
     ) -> Result<vk::DeviceMemory, Error> {
-        self.allocate_memory_with(size, memory_type, dedicated, device_address, None)
+        self.allocate_memory_with(size, memory_type, dedicated, device_address, None, None)
+    }
+
+    pub fn allocate_memory_tensor_dedicated(
+        &self,
+        size: u64,
+        memory_type: u32,
+        tensor: u64,
+        device_address: bool,
+    ) -> Result<vk::DeviceMemory, Error> {
+        self.allocate_memory_with(size, memory_type, None, device_address, None, Some(tensor))
     }
 
     pub fn allocate_memory_with(
@@ -663,10 +673,18 @@ impl Realm {
         dedicated: Option<vk::MemoryDedicatedAllocateInfo<'_>>,
         device_address: bool,
         external: Option<crate::external::Allocation>,
+        tensor_dedicated: Option<u64>,
     ) -> Result<vk::DeviceMemory, Error> {
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut dedicated = dedicated;
+        let mut tensor_dedicated = tensor_dedicated.map(|tensor| {
+            lampas_model::vulkan::tensor::MemoryDedicatedAllocateInfoTensorArm {
+                s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_TENSOR_ARM,
+                p_next: std::ptr::null(),
+                tensor,
+            }
+        });
         let mut export = vk::ExportMemoryAllocateInfo::default();
         let mut import_win32 = vk::ImportMemoryWin32HandleInfoKHR::default();
         let mut import_fd = vk::ImportMemoryFdInfoKHR::default();
@@ -720,6 +738,12 @@ impl Realm {
         if let Some(dedicated) = dedicated.as_mut() {
             dedicated.p_next = chain;
             chain = (dedicated as *const vk::MemoryDedicatedAllocateInfo<'_>).cast();
+        }
+        if let Some(tensor) = tensor_dedicated.as_mut() {
+            tensor.p_next = chain;
+            chain = (tensor
+                as *const lampas_model::vulkan::tensor::MemoryDedicatedAllocateInfoTensorArm)
+                .cast();
         }
         if device_address {
             flags.p_next = chain;
@@ -972,6 +996,13 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         create_cu_function_nvx: None,
         destroy_cu_function_nvx: None,
         cmd_cu_launch_kernel_nvx: None,
+        create_tensor_arm: None,
+        destroy_tensor_arm: None,
+        create_tensor_view_arm: None,
+        destroy_tensor_view_arm: None,
+        get_tensor_memory_requirements_arm: None,
+        bind_tensor_memory_arm: None,
+        cmd_copy_tensor_arm: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1310,5 +1341,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(create_cu_function_nvx, c"vkCreateCuFunctionNVX");
     extended!(destroy_cu_function_nvx, c"vkDestroyCuFunctionNVX");
     extended!(cmd_cu_launch_kernel_nvx, c"vkCmdCuLaunchKernelNVX");
+    extended!(create_tensor_arm, c"vkCreateTensorARM");
+    extended!(destroy_tensor_arm, c"vkDestroyTensorARM");
+    extended!(create_tensor_view_arm, c"vkCreateTensorViewARM");
+    extended!(destroy_tensor_view_arm, c"vkDestroyTensorViewARM");
+    extended!(
+        get_tensor_memory_requirements_arm,
+        c"vkGetTensorMemoryRequirementsARM"
+    );
+    extended!(bind_tensor_memory_arm, c"vkBindTensorMemoryARM");
+    extended!(cmd_copy_tensor_arm, c"vkCmdCopyTensorARM");
     optional
 }

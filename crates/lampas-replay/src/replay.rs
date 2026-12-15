@@ -1136,18 +1136,33 @@ struct DependencyBarriers {
     memory: Vec<vk::MemoryBarrier2<'static>>,
     buffers: Vec<vk::BufferMemoryBarrier2<'static>>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
+    tensor_barriers: Vec<lampas_model::vulkan::tensor::TensorMemoryBarrierArm>,
+    tensor_dependency: lampas_model::vulkan::tensor::TensorDependencyInfoArm,
 }
 
 impl DependencyBarriers {
     fn info(&self, dependency_flags: u32) -> vk::DependencyInfo<'_> {
-        vk::DependencyInfo::default()
+        let mut info = vk::DependencyInfo::default()
             .dependency_flags(vk::DependencyFlags::from_raw(dependency_flags))
             .memory_barriers(&self.memory)
             .buffer_memory_barriers(&self.buffers)
-            .image_memory_barriers(&self.images)
+            .image_memory_barriers(&self.images);
+        debug_assert_eq!(
+            self.tensor_barriers.len(),
+            self.tensor_dependency.tensor_memory_barrier_count as usize
+        );
+        if !self.tensor_barriers.is_empty() {
+            info.p_next = std::ptr::from_ref(&self.tensor_dependency).cast();
+        }
+        info
     }
 
     fn legacy(&self, dependency_flags: u32) -> Result<Vec<LegacyBarriers<'_>>, Error> {
+        if !self.tensor_barriers.is_empty() {
+            return Err(Error::UnsupportedCapture(
+                "a legacy pipeline barrier or event wait carries tensor barriers, which only synchronization2 can express".to_owned(),
+            ));
+        }
         let pairs = |stage: vk::PipelineStageFlags2| -> Result<vk::PipelineStageFlags, Error> {
             let wide = stage.as_raw();
             if wide > u64::from(u32::MAX) {
@@ -2649,6 +2664,7 @@ impl Replayer {
                 block,
                 shared_mem_bytes,
                 params,
+                extras,
                 ..
             } => {
                 let Some(call) = self.realm().optional.cmd_cuda_launch_kernel_nv else {
@@ -2664,6 +2680,24 @@ impl Replayer {
                     .iter()
                     .map(|param| param.as_ptr().cast::<std::ffi::c_void>())
                     .collect();
+                let mut extra_params = extras.as_ref().map(|extras| extras.params.clone());
+                let extra_size = extras.as_ref().map_or(0, |extras| extras.params.len());
+                let extra_config = if let Some(buffer) = extra_params.as_mut() {
+                    if buffer.is_empty() {
+                        buffer.push(0);
+                    }
+                    self.patcher
+                        .relocate_addresses(buffer, self.recording_realm)?;
+                    [
+                        std::ptr::without_provenance::<std::ffi::c_void>(1),
+                        buffer.as_ptr().cast::<std::ffi::c_void>(),
+                        std::ptr::without_provenance::<std::ffi::c_void>(2),
+                        (&raw const extra_size).cast::<std::ffi::c_void>(),
+                        std::ptr::null(),
+                    ]
+                } else {
+                    [std::ptr::null(); 5]
+                };
                 let info = vk::CudaLaunchInfoNV {
                     function: handle,
                     grid_dim_x: grid[0],
@@ -2679,8 +2713,12 @@ impl Replayer {
                     } else {
                         pointers.as_ptr()
                     },
-                    extra_count: 0,
-                    p_extras: std::ptr::null(),
+                    extra_count: extras.as_ref().map_or(0, |extras| extras.count),
+                    p_extras: if extras.is_some() {
+                        extra_config.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
                     ..Default::default()
                 };
                 unsafe { call(buffer, &info) };
@@ -2691,6 +2729,7 @@ impl Replayer {
                 block,
                 shared_mem_bytes,
                 params,
+                extras,
                 ..
             } => {
                 let Some(call) = self.realm().optional.cmd_cu_launch_kernel_nvx else {
@@ -2706,6 +2745,24 @@ impl Replayer {
                     .iter()
                     .map(|param| param.as_ptr().cast::<std::ffi::c_void>())
                     .collect();
+                let mut extra_params = extras.as_ref().map(|extras| extras.params.clone());
+                let extra_size = extras.as_ref().map_or(0, |extras| extras.params.len());
+                let extra_config = if let Some(buffer) = extra_params.as_mut() {
+                    if buffer.is_empty() {
+                        buffer.push(0);
+                    }
+                    self.patcher
+                        .relocate_addresses(buffer, self.recording_realm)?;
+                    [
+                        std::ptr::without_provenance::<std::ffi::c_void>(1),
+                        buffer.as_ptr().cast::<std::ffi::c_void>(),
+                        std::ptr::without_provenance::<std::ffi::c_void>(2),
+                        (&raw const extra_size).cast::<std::ffi::c_void>(),
+                        std::ptr::null(),
+                    ]
+                } else {
+                    [std::ptr::null(); 5]
+                };
                 let info = vk::CuLaunchInfoNVX {
                     function: handle,
                     grid_dim_x: grid[0],
@@ -2721,8 +2778,12 @@ impl Replayer {
                     } else {
                         pointers.as_ptr()
                     },
-                    extra_count: 0,
-                    p_extras: std::ptr::null(),
+                    extra_count: extras.as_ref().map_or(0, |extras| extras.count),
+                    p_extras: if extras.is_some() {
+                        extra_config.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
                     ..Default::default()
                 };
                 unsafe { call(buffer, &info) };
@@ -3420,6 +3481,73 @@ impl Replayer {
                         .cmd_copy_buffer(buffer, source, destination, &regions)
                 };
             }
+            Command::CopyTensor {
+                source,
+                destination,
+                regions,
+            } => {
+                let Some(copy) = self.realm().optional.cmd_copy_tensor_arm else {
+                    return Err(Error::MissingExtension("VK_ARM_tensors"));
+                };
+                let source = self.scene.tensor(*source)?;
+                let destination = self.scene.tensor(*destination)?;
+                let raw = regions
+                    .iter()
+                    .map(|region| {
+                        let dimensions = region.extent.len();
+                        if region.source_offset.len() != dimensions
+                            || region.destination_offset.len() != dimensions
+                        {
+                            return Err(Error::UnsupportedCapture(
+                                "a tensor copy region carries offsets and extents of different dimensions"
+                                    .to_owned(),
+                            ));
+                        }
+                        Ok(lampas_model::vulkan::tensor::TensorCopyArm {
+                            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_COPY_ARM,
+                            p_next: std::ptr::null(),
+                            dimension_count: u32::try_from(dimensions).map_err(|_| {
+                                Error::UnsupportedCapture(
+                                    "a tensor copy region carries more dimensions than replay can express"
+                                        .to_owned(),
+                                )
+                            })?,
+                            p_src_offset: if region.source_offset.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                region.source_offset.as_ptr()
+                            },
+                            p_dst_offset: if region.destination_offset.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                region.destination_offset.as_ptr()
+                            },
+                            p_extent: if region.extent.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                region.extent.as_ptr()
+                            },
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                let info = lampas_model::vulkan::tensor::CopyTensorInfoArm {
+                    s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_COPY_TENSOR_INFO_ARM,
+                    p_next: std::ptr::null(),
+                    src_tensor: source,
+                    dst_tensor: destination,
+                    region_count: u32::try_from(raw.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "a tensor copy carries more regions than replay can express".to_owned(),
+                        )
+                    })?,
+                    p_regions: if raw.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        raw.as_ptr()
+                    },
+                };
+                unsafe { copy(buffer, &info) };
+            }
             Command::CopyBufferImage {
                 buffer: source,
                 image,
@@ -3686,6 +3814,7 @@ impl Replayer {
                 memory_barriers,
                 buffer_barriers,
                 image_barriers,
+                tensor_barriers,
                 sync2,
             } => {
                 self.record_barrier(
@@ -3694,6 +3823,7 @@ impl Replayer {
                     memory_barriers,
                     buffer_barriers,
                     image_barriers,
+                    tensor_barriers,
                     *sync2,
                 )?;
                 if crate::scan::orders_builds(memory_barriers, buffer_barriers, image_barriers) {
@@ -4306,6 +4436,7 @@ impl Replayer {
                         &dependency.memory_barriers,
                         &dependency.buffer_barriers,
                         &dependency.image_barriers,
+                        &dependency.tensor_barriers,
                         &mut unused,
                     )?;
                     let info = barriers.info(dependency.dependency_flags);
@@ -4372,6 +4503,7 @@ impl Replayer {
                             &dependency.memory_barriers,
                             &dependency.buffer_barriers,
                             &dependency.image_barriers,
+                            &dependency.tensor_barriers,
                             &mut updates,
                         )?);
                     }
@@ -4412,6 +4544,14 @@ impl Replayer {
                             "wait events without a dependency",
                         ));
                     };
+                    if dependencies
+                        .iter()
+                        .any(|dependency| !dependency.tensor_barriers.is_empty())
+                    {
+                        return Err(Error::UnsupportedCapture(
+                            "a legacy pipeline barrier or event wait carries tensor barriers, which only synchronization2 can express".to_owned(),
+                        ));
+                    }
                     let memory: Vec<vk::MemoryBarrier> = dependency
                         .memory_barriers
                         .iter()
@@ -6474,6 +6614,7 @@ impl Replayer {
         memory_barriers: &[MemoryBarrier],
         buffer_barriers: &[BufferBarrier],
         image_barriers: &[ImageBarrier],
+        tensor_barriers: &[lampas_model::vulkan::TensorBarrier],
         sync2: bool,
     ) -> Result<(), Error> {
         let mut updates = Vec::new();
@@ -6481,6 +6622,7 @@ impl Replayer {
             memory_barriers,
             buffer_barriers,
             image_barriers,
+            tensor_barriers,
             &mut updates,
         )?;
         if sync2 {
@@ -6512,6 +6654,7 @@ impl Replayer {
         memory_barriers: &[MemoryBarrier],
         buffer_barriers: &[BufferBarrier],
         image_barriers: &[ImageBarrier],
+        tensor_barriers: &[lampas_model::vulkan::TensorBarrier],
         updates: &mut Vec<(ObjectId, SubresourceRange, u32)>,
     ) -> Result<DependencyBarriers, Error> {
         let memories: Vec<vk::MemoryBarrier2<'_>> = memory_barriers
@@ -6608,10 +6751,40 @@ impl Replayer {
                 updates.push((image, transition.range, barrier.new_layout));
             }
         }
+        let mut raw_tensors = Vec::with_capacity(tensor_barriers.len());
+        for barrier in tensor_barriers {
+            let Some(tensor) = barrier.tensor else {
+                continue;
+            };
+            let handle = self.scene.tensor(tensor)?;
+            raw_tensors.push(lampas_model::vulkan::tensor::TensorMemoryBarrierArm {
+                s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_MEMORY_BARRIER_ARM,
+                p_next: std::ptr::null(),
+                src_stage_mask: barrier.source_stage,
+                src_access_mask: barrier.source_access,
+                dst_stage_mask: barrier.destination_stage,
+                dst_access_mask: barrier.destination_access,
+                src_queue_family_index: barrier.source_queue_family,
+                dst_queue_family_index: barrier.destination_queue_family,
+                tensor: handle,
+            });
+        }
+        let tensor_dependency = lampas_model::vulkan::tensor::TensorDependencyInfoArm {
+            s_type: lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_DEPENDENCY_INFO_ARM,
+            p_next: std::ptr::null(),
+            tensor_memory_barrier_count: raw_tensors.len() as u32,
+            p_tensor_memory_barriers: if raw_tensors.is_empty() {
+                std::ptr::null()
+            } else {
+                raw_tensors.as_ptr()
+            },
+        };
         Ok(DependencyBarriers {
             memory: memories,
             buffers,
             images,
+            tensor_barriers: raw_tensors,
+            tensor_dependency,
         })
     }
 

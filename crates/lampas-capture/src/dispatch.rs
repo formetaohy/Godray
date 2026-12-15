@@ -618,6 +618,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateCuFunctionNVX" => entry(crate::object::create_cu_function_nvx as *const ()),
         b"vkDestroyCuFunctionNVX" => entry(crate::object::destroy_cu_function_nvx as *const ()),
         b"vkCmdCuLaunchKernelNVX" => entry(crate::command::cu_launch_kernel_nvx as *const ()),
+        b"vkCreateTensorARM" => entry(crate::object::create_tensor as *const ()),
+        b"vkDestroyTensorARM" => entry(crate::object::destroy_tensor as *const ()),
+        b"vkCreateTensorViewARM" => entry(crate::object::create_tensor_view as *const ()),
+        b"vkDestroyTensorViewARM" => entry(crate::object::destroy_tensor_view as *const ()),
+        b"vkBindTensorMemoryARM" => entry(crate::object::bind_tensor_memory as *const ()),
+        b"vkCmdCopyTensorARM" => entry(crate::command::copy_tensor as *const ()),
         b"vkCmdDispatchIndirect2KHR" => entry(crate::command::dispatch_indirect2 as *const ()),
         b"vkCmdDrawIndirect2KHR" => entry(crate::command::draw_indirect2 as *const ()),
         b"vkCmdDrawIndexedIndirect2KHR" => {

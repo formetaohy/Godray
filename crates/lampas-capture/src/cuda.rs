@@ -272,6 +272,143 @@ fn ptx_parameter_sizes(code: &[u8], function: &str) -> Option<Vec<usize>> {
     None
 }
 
+fn scan_addresses(bytes: &[u8], resources: &mut BTreeSet<ObjectId>) {
+    if bytes.len() < std::mem::size_of::<u64>() {
+        return;
+    }
+    for offset in 0..=bytes.len() - std::mem::size_of::<u64>() {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[offset..offset + 8]);
+        let address = u64::from_le_bytes(raw);
+        if let Some((id, _)) = state::buffer_at_address(address)
+            && !id.is_none()
+        {
+            resources.insert(id);
+        }
+    }
+}
+
+fn capture_extras(
+    subject: &str,
+    extra_count: usize,
+    p_extras: *const *const c_void,
+) -> Option<Option<lampas_model::vulkan::CudaExtras>> {
+    if extra_count == 0 && p_extras.is_null() {
+        return Some(None);
+    }
+    if extra_count == 0 {
+        state::blocker_now(format!(
+            "{subject} passed an extras table with zero extra count"
+        ));
+        return None;
+    }
+    if p_extras.is_null() {
+        state::blocker_now(format!(
+            "{subject} declared {extra_count} extra launch parameters with a null extras table"
+        ));
+        return None;
+    }
+    const MAX_EXTRAS: usize = 64;
+    let mut buffer_pointer: *const c_void = std::ptr::null();
+    let mut buffer_size: Option<usize> = None;
+    let mut terminated = false;
+    for pair in 0..MAX_EXTRAS {
+        let key = unsafe { *p_extras.add(pair * 2) } as usize;
+        if key == 0 {
+            terminated = true;
+            break;
+        }
+        let value = unsafe { *p_extras.add(pair * 2 + 1) };
+        match key {
+            1 => {
+                if value.is_null() {
+                    state::blocker_now(format!(
+                        "{subject} passed a null parameter buffer pointer in its extras table"
+                    ));
+                    return None;
+                }
+                buffer_pointer = value;
+            }
+            2 => {
+                if value.is_null() {
+                    state::blocker_now(format!(
+                        "{subject} passed a null parameter buffer size pointer in its extras table"
+                    ));
+                    return None;
+                }
+                buffer_size = Some(unsafe { value.cast::<usize>().read_unaligned() });
+            }
+            other => {
+                state::blocker_now(format!(
+                    "{subject} used CUDA extra launch parameter key {other}, which lampas does not model"
+                ));
+                return None;
+            }
+        }
+    }
+    if !terminated {
+        state::blocker_now(format!(
+            "{subject} passed an extras table without a terminator, which lampas cannot capture"
+        ));
+        return None;
+    }
+    let params = match (buffer_size, buffer_pointer.is_null()) {
+        (None, true) => Vec::new(),
+        (Some(0), _) => Vec::new(),
+        (Some(size), false) => {
+            if size > 1 << 30 {
+                state::blocker_now(format!(
+                    "{subject} passed a {size}-byte CUDA parameter buffer, which exceeds what lampas captures"
+                ));
+                return None;
+            }
+            unsafe { std::slice::from_raw_parts(buffer_pointer.cast::<u8>(), size).to_vec() }
+        }
+        (Some(_), true) => {
+            state::blocker_now(format!(
+                "{subject} passed a CUDA parameter buffer size without a buffer pointer"
+            ));
+            return None;
+        }
+        (None, false) => {
+            state::blocker_now(format!(
+                "{subject} passed a CUDA parameter buffer pointer without a size"
+            ));
+            return None;
+        }
+    };
+    Some(Some(lampas_model::vulkan::CudaExtras {
+        count: extra_count,
+        params,
+    }))
+}
+
+fn parameters_satisfied_by_extras(
+    sizes: &[usize],
+    param_count: usize,
+    extras: Option<&lampas_model::vulkan::CudaExtras>,
+) -> bool {
+    if sizes.len() == param_count {
+        return true;
+    }
+    if param_count != 0 {
+        return false;
+    }
+    let Some(extras) = extras else {
+        return false;
+    };
+    let total = sizes
+        .iter()
+        .fold(0usize, |total, size| total.saturating_add(*size));
+    !extras.params.is_empty() && extras.params.len() >= total
+}
+
+type CapturedLaunch = (
+    Vec<Vec<u8>>,
+    Option<lampas_model::vulkan::CudaExtras>,
+    Vec<ObjectId>,
+);
+
 pub fn capture_launch(
     function: ObjectId,
     function_kind: ObjectKind,
@@ -280,13 +417,8 @@ pub fn capture_launch(
     p_params: *const *const c_void,
     extra_count: usize,
     p_extras: *const *const c_void,
-) -> Option<(Vec<Vec<u8>>, Vec<ObjectId>)> {
-    if extra_count != 0 || !p_extras.is_null() {
-        state::blocker_now(format!(
-            "{subject} carried extra launch parameters, which lampas does not model"
-        ));
-        return None;
-    }
+) -> Option<CapturedLaunch> {
+    let extras = capture_extras(subject, extra_count, p_extras)?;
     let (module_id, name) = match state::object_clone_of(function) {
         Some(Object::CudaFunction(function)) if function_kind == ObjectKind::CudaFunction => {
             (function.module, function.name)
@@ -319,9 +451,9 @@ pub fn capture_launch(
         ));
         return None;
     };
-    if sizes.len() != param_count {
+    if !parameters_satisfied_by_extras(&sizes, param_count, extras.as_ref()) {
         state::blocker_now(format!(
-            "{subject} passed {param_count} parameters but function {name:?} declares {}, so the launch cannot be replayed",
+            "{subject} passed {param_count} parameters but function {name:?} declares {}, and no matching CUDA parameter buffer was supplied through extras, so the launch cannot be replayed",
             sizes.len()
         ));
         return None;
@@ -352,21 +484,12 @@ pub fn capture_launch(
     }
     let mut resources = BTreeSet::new();
     for param in &params {
-        if param.len() < std::mem::size_of::<u64>() {
-            continue;
-        }
-        for offset in 0..=param.len() - std::mem::size_of::<u64>() {
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&param[offset..offset + 8]);
-            let address = u64::from_le_bytes(raw);
-            if let Some((id, _)) = state::buffer_at_address(address)
-                && !id.is_none()
-            {
-                resources.insert(id);
-            }
-        }
+        scan_addresses(param, &mut resources);
     }
-    Some((params, resources.into_iter().collect()))
+    if let Some(extras) = &extras {
+        scan_addresses(&extras.params, &mut resources);
+    }
+    Some((params, extras, resources.into_iter().collect()))
 }
 
 #[cfg(test)]
@@ -455,5 +578,50 @@ mod tests {
             .entry bad(.param .odd value) { ret; }
         "#;
         assert_eq!(parameter_sizes(unknown, "bad"), None);
+    }
+
+    #[test]
+    fn cuda_extra_parameter_buffers_capture_size_and_raw_bytes() {
+        let params: [u8; 16] = [
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 7, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let size = params.len();
+        let config = [
+            std::ptr::without_provenance::<c_void>(1),
+            params.as_ptr().cast::<c_void>(),
+            std::ptr::without_provenance::<c_void>(2),
+            (&raw const size).cast::<c_void>(),
+            std::ptr::null(),
+        ];
+        let extras = capture_extras("test launch", 5, config.as_ptr())
+            .expect("known extras parse")
+            .expect("extras present");
+        assert_eq!(extras.count, 5);
+        assert_eq!(extras.params, params);
+        assert!(
+            capture_extras("test launch", 0, std::ptr::null())
+                .expect("absent extras parse")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn launch_parameters_may_live_in_the_cuda_extra_buffer() {
+        let extras = lampas_model::vulkan::CudaExtras {
+            count: 5,
+            params: vec![0; 12],
+        };
+        assert!(parameters_satisfied_by_extras(&[8, 4], 2, None));
+        assert!(parameters_satisfied_by_extras(&[8, 4], 0, Some(&extras)));
+        assert!(!parameters_satisfied_by_extras(&[8, 4], 0, None));
+        assert!(!parameters_satisfied_by_extras(
+            &[8, 4],
+            0,
+            Some(&lampas_model::vulkan::CudaExtras {
+                count: 5,
+                params: vec![0; 4],
+            })
+        ));
+        assert!(!parameters_satisfied_by_extras(&[8, 4], 1, Some(&extras)));
     }
 }
