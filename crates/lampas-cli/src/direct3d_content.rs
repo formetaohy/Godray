@@ -2,7 +2,7 @@ use std::path::Path;
 
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{self, Capture};
-use lampas_image::{ImageAspect, ImageView, Ycbcr, encode_exr, encode_png, recombine};
+use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png, recombine};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
@@ -41,11 +41,37 @@ impl Extension {
     }
 }
 
-pub(crate) fn export(
+pub(crate) struct ImageSummary {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub aspect: ImageAspect,
+}
+
+pub(crate) fn describe_data(
     capture: &Capture,
     resource: ObjectId,
-    stage: ContentStage,
-    frame: u32,
+    data: &[u8],
+    selection: Selection,
+) -> Result<Option<ImageSummary>, Error> {
+    let entry = capture.resource(resource)?;
+    if entry.resource.is_buffer() || selection.aspect == Some(AspectChoice::Recombined) {
+        return Ok(None);
+    }
+    let slices = texture_slices(&entry.resource, data)?;
+    let selected = select_slice(&slices, resource.raw(), selection)?;
+    Ok(Some(ImageSummary {
+        width: selected.extent[0],
+        height: selected.extent[1],
+        format: selected.format,
+        aspect: selected.aspect,
+    }))
+}
+
+pub(crate) fn export_data(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
     selection: Selection,
     out: &Path,
     force: bool,
@@ -64,16 +90,6 @@ pub(crate) fn export(
                 resource.raw()
             )));
         }
-        let data = capture.content(frame, resource, stage).ok_or_else(|| {
-            d3d_error(format!(
-                "resource {} has no {} content",
-                resource.raw(),
-                match stage {
-                    ContentStage::Start => "start",
-                    ContentStage::End => "end",
-                }
-            ))
-        })?;
         if !matches!(extension, Extension::Raw) {
             return Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
@@ -90,16 +106,6 @@ pub(crate) fn export(
             format: "buffer",
         });
     }
-    let data = capture.content(frame, resource, stage).ok_or_else(|| {
-        d3d_error(format!(
-            "resource {} has no {} content",
-            resource.raw(),
-            match stage {
-                ContentStage::Start => "start",
-                ContentStage::End => "end",
-            }
-        ))
-    })?;
     let slices = texture_slices(&entry.resource, data)?;
     if selection.aspect == Some(AspectChoice::Recombined) {
         return export_recombined(
@@ -114,6 +120,41 @@ pub(crate) fn export(
     }
     let selected = select_slice(&slices, resource.raw(), selection)?;
     write_slice(selected, extension, selection.depth_slice, out, force)
+}
+
+pub(crate) fn export(
+    capture: &Capture,
+    resource: ObjectId,
+    stage: ContentStage,
+    frame: u32,
+    selection: Selection,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    let entry = capture.resource(resource)?;
+    if entry.resource.is_buffer()
+        && (selection.mip_level != 0
+            || selection.array_layer != 0
+            || selection.sample != 0
+            || selection.depth_slice.is_some()
+            || selection.aspect.is_some())
+    {
+        return Err(d3d_error(format!(
+            "Direct3D 12 resource {} is a buffer and has no subresources",
+            resource.raw()
+        )));
+    }
+    let data = capture.content(frame, resource, stage).ok_or_else(|| {
+        d3d_error(format!(
+            "resource {} has no {} content",
+            resource.raw(),
+            match stage {
+                ContentStage::Start => "start",
+                ContentStage::End => "end",
+            }
+        ))
+    })?;
+    export_data(capture, resource, data, selection, out, force)
 }
 
 fn export_recombined(

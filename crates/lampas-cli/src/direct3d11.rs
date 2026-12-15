@@ -185,6 +185,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         Command::Replay {
             capture,
             out,
+            force,
             validate,
             skip_compare,
             event,
@@ -198,15 +199,53 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
-            if out.is_some() || event.is_some() || image.is_some() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 11 replay supports only --frame, --skip-compare and --validate"
-                        .to_owned(),
-                )));
-            }
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
+            let query = lampas_query_adapter::direct3d11::query_frame(&data, index);
+            let boundary = match event {
+                Some(event) => {
+                    if query.event(*event).is_none() {
+                        return Err(Error::MissingEvent {
+                            path: capture.clone(),
+                            event: *event,
+                        });
+                    }
+                    if !edit.is_empty() {
+                        return Err(Error::Direct3D(FileError::InvalidOverride(
+                            "content edits by event cannot be combined with a replay boundary"
+                                .to_owned(),
+                        )));
+                    }
+                    Some(*event)
+                }
+                None => None,
+            };
+            let target = match image {
+                Some(id) => {
+                    let resource = ObjectId::from_raw(*id);
+                    if !data.resources.contains_key(&resource) {
+                        return Err(Error::MissingResource {
+                            path: capture.clone(),
+                            resource: *id,
+                        });
+                    }
+                    Some(resource)
+                }
+                None => match boundary {
+                    Some(event) => query
+                        .written_image(event)
+                        .or_else(|| data.presented_image(index)),
+                    None if out.is_some() => data.presented_image(index),
+                    None => None,
+                },
+            };
+            if out.is_some() && target.is_none() {
+                return Err(match boundary {
+                    Some(event) => Error::MissingEventTarget { event },
+                    None => Error::NoPresentedImage(capture.clone()),
+                });
+            }
             let mut override_lines = Vec::new();
             for spec in shader {
                 let (id, path) = crate::parse_id_file("--shader", spec)
@@ -232,23 +271,62 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     id.raw()
                 ));
             }
-            let compare = !*skip_compare && override_lines.is_empty();
-            let comparison =
-                lampas_direct3d::windows::replay_d3d11(&data, index, compare, *validate)?;
+            let compare = boundary.is_none() && !*skip_compare && override_lines.is_empty();
+            let outcome = lampas_direct3d::windows::replay_d3d11(
+                &data,
+                index,
+                &lampas_direct3d::windows::ReplayOptions {
+                    compare,
+                    validate: *validate,
+                    boundary,
+                    readback: target.into_iter().collect(),
+                },
+            )?;
+            let comparison = &outcome.comparison;
             if compare && !comparison.identical {
                 return Err(Error::ReplayMismatch {
                     differing: comparison.differing,
                     total: comparison.bytes,
                 });
             }
+            let selection = Selection::flat();
+            let mut image_line = None;
+            if let Some(target) = target
+                && let Some(bytes) = outcome.readback.get(&target)
+            {
+                let entry = data.resource(target)?;
+                if let Some(summary) = describe_data(entry, target.raw(), bytes, selection)? {
+                    image_line = Some(format!(
+                        "image {} {}x{} {} {}\n",
+                        target.raw(),
+                        summary.width,
+                        summary.height,
+                        summary.format.name(),
+                        summary.aspect.name()
+                    ));
+                }
+                if let Some(path) = out.as_ref() {
+                    export_data(entry, target.raw(), bytes, selection, path, *force)?;
+                }
+            }
             let mut text = format!(
-                "replay {}\napi Direct3D 11\nframe {}\nresources {}\nbytes {}\n",
+                "replay {}\napi Direct3D 11\nframe {}\n",
                 capture.display(),
-                index,
-                comparison.resources,
-                comparison.bytes
+                index
             );
-            if *skip_compare {
+            if let Some(event) = boundary {
+                text.push_str(&format!("boundary {event}\n"));
+            }
+            if let Some(line) = image_line {
+                text.push_str(&line);
+            }
+            text.push_str(&format!(
+                "resources {}\nbytes {}\n",
+                comparison.resources, comparison.bytes
+            ));
+            if boundary.is_some() {
+                text.push_str("compare notApplicable boundary\n");
+            } else if *skip_compare {
                 text.push_str("compare skipped\n");
             } else if !override_lines.is_empty() {
                 text.push_str("compare skipped\n");
@@ -267,6 +345,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             for line in &override_lines {
                 text.push_str(line);
             }
+            if let Some(path) = out {
+                text.push_str(&format!("output {}\n", path.display()));
+            }
             if let Some(validation) = &comparison.validation {
                 text.push_str(&format!("validation errors {}\n", validation.errors));
                 for message in &validation.messages {
@@ -278,6 +359,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                         messages: validation.messages.join("\n"),
                     });
                 }
+            }
+            for warning in &comparison.warnings {
+                text.push_str(&format!("warning {warning}\n"));
             }
             Ok(Some(text))
         }
@@ -965,26 +1049,34 @@ fn write_view(
     }
 }
 
-fn export(
-    capture: &d3d11::Capture,
-    resource: ObjectId,
-    stage: ContentStage,
-    frame: u32,
+fn describe_data(
+    entry: &d3d11::Resource,
+    resource: u32,
+    data: &[u8],
+    selection: Selection,
+) -> Result<Option<crate::direct3d_content::ImageSummary>, Error> {
+    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_))
+        || selection.aspect == Some(AspectChoice::Recombined)
+    {
+        return Ok(None);
+    }
+    let (_, format, aspect, extent, _) = texture_view(entry, data, selection, resource)?;
+    Ok(Some(crate::direct3d_content::ImageSummary {
+        width: extent[0],
+        height: extent[1],
+        format,
+        aspect,
+    }))
+}
+
+fn export_data(
+    entry: &d3d11::Resource,
+    resource: u32,
+    data: &[u8],
     selection: Selection,
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
-    let entry = capture.resource(resource)?;
-    let data = capture.content(frame, resource, stage).ok_or_else(|| {
-        d3d_error(format!(
-            "resource {} has no {} content",
-            resource.raw(),
-            match stage {
-                ContentStage::Start => "start",
-                ContentStage::End => "end",
-            }
-        ))
-    })?;
     if let md::ResourceKind::Buffer(_) = &entry.resource.kind {
         if selection.mip_level != 0
             || selection.array_layer != 0
@@ -993,8 +1085,7 @@ fn export(
             || selection.aspect.is_some()
         {
             return Err(d3d_error(format!(
-                "Direct3D 11 resource {} is a buffer and has no subresources",
-                resource.raw()
+                "Direct3D 11 resource {resource} is a buffer and has no subresources"
             )));
         }
         let extension = Extension::parse(out)?;
@@ -1015,11 +1106,34 @@ fn export(
         });
     }
     if selection.aspect == Some(AspectChoice::Recombined) {
-        return export_recombined(entry, data, selection, out, force, resource.raw());
+        return export_recombined(entry, data, selection, out, force, resource);
     }
     let (slice, format, aspect, extent, row_pitch) =
-        texture_view(entry, data, selection, resource.raw())?;
+        texture_view(entry, data, selection, resource)?;
     write_view(format, aspect, extent, row_pitch, slice, out, force)
+}
+
+fn export(
+    capture: &d3d11::Capture,
+    resource: ObjectId,
+    stage: ContentStage,
+    frame: u32,
+    selection: Selection,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    let entry = capture.resource(resource)?;
+    let data = capture.content(frame, resource, stage).ok_or_else(|| {
+        d3d_error(format!(
+            "resource {} has no {} content",
+            resource.raw(),
+            match stage {
+                ContentStage::Start => "start",
+                ContentStage::End => "end",
+            }
+        ))
+    })?;
+    export_data(entry, resource.raw(), data, selection, out, force)
 }
 
 fn export_recombined(

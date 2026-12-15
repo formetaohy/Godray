@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
-use lampas_direct3d::d3d11::{self, Capture};
+use lampas_direct3d::d3d11::Capture;
 use lampas_direct3d::file::Error as FileError;
-use lampas_image::{ImageAspect, ImageView, PixelFormat};
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 use lampas_query::{
@@ -13,20 +13,11 @@ use lampas_query::{
 };
 
 use crate::Error;
+use crate::direct3d11::sampling::{pixel_readings, resource_format, sample_pixel};
 use crate::selection::Selection;
 
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(FileError::Windows(message.into()))
-}
-
-fn resource_format(kind: &md::ResourceKind) -> Option<PixelFormat> {
-    let code = match kind {
-        md::ResourceKind::Buffer(_) => return None,
-        md::ResourceKind::Texture1D(texture) => texture.format,
-        md::ResourceKind::Texture2D(texture) => texture.format,
-        md::ResourceKind::Texture3D(texture) => texture.format,
-    };
-    PixelFormat::from_dxgi_code(code)
 }
 
 fn mip_count(width: u32, height: u32, depth: u32) -> u32 {
@@ -112,8 +103,9 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
+    let mut state = D3d11DrawState::default();
     for (index, command) in entry.commands.iter().enumerate() {
-        let accesses = command_accesses(capture, command, 0);
+        let accesses = command_accesses(capture, command, &mut state, 0);
         let mut event = Event::new(
             index as u32 + 1,
             event_kind(command),
@@ -268,8 +260,40 @@ fn push_buffers(out: &mut Vec<ResourceAccess>, buffers: &[Option<ObjectId>], acc
     }
 }
 
-fn command_accesses(capture: &Capture, command: &md::Command, depth: u32) -> Vec<ResourceAccess> {
-    let mut out = Vec::new();
+fn command_accesses(
+    capture: &Capture,
+    command: &md::Command,
+    state: &mut D3d11DrawState,
+    depth: u32,
+) -> Vec<ResourceAccess> {
+    let mut out: Vec<ResourceAccess> = Vec::new();
+    if let md::Command::ExecuteCommandList {
+        list,
+        restore_state,
+    } = command
+    {
+        if depth < 8
+            && let Some(command_list) = capture.command_lists.get(list)
+        {
+            let mut inner = state.clone();
+            for inner_command in &command_list.commands {
+                for access in command_accesses(capture, inner_command, &mut inner, depth + 1) {
+                    if let Some(existing) = out
+                        .iter_mut()
+                        .find(|candidate| candidate.resource == access.resource)
+                    {
+                        existing.access = combine_access(existing.access, access.access);
+                    } else {
+                        out.push(access);
+                    }
+                }
+            }
+            if !*restore_state {
+                *state = inner;
+            }
+        }
+        return out;
+    }
     match command {
         md::Command::SetVertexBuffers { slots, .. } => {
             for slot in slots.iter().flatten() {
@@ -287,32 +311,26 @@ fn command_accesses(capture: &Capture, command: &md::Command, depth: u32) -> Vec
         md::Command::SetShaderResources { views, .. } => {
             push_views(capture, &mut out, views, Access::Read);
         }
-        md::Command::SetUnorderedAccessViews { views, .. } => {
-            push_views(capture, &mut out, views, Access::ReadWrite);
-        }
+        md::Command::SetUnorderedAccessViews { .. } => {}
         md::Command::SetRenderTargets {
             render_targets,
             depth_stencil,
         } => {
-            push_views(capture, &mut out, render_targets, Access::Write);
+            push_views(capture, &mut out, render_targets, Access::State);
             if let Some(depth) = depth_stencil {
-                push_view(capture, &mut out, *depth, Access::Write);
+                push_view(capture, &mut out, *depth, Access::State);
             }
         }
         md::Command::SetRenderTargetsAndUnorderedAccessViews {
             render_targets,
             depth_stencil,
-            uavs,
             ..
         } => {
             if let Some(render_targets) = render_targets {
-                push_views(capture, &mut out, render_targets, Access::Write);
+                push_views(capture, &mut out, render_targets, Access::State);
             }
             if let Some(depth) = depth_stencil {
-                push_view(capture, &mut out, *depth, Access::Write);
-            }
-            if let Some(uavs) = uavs {
-                push_views(capture, &mut out, uavs, Access::ReadWrite);
+                push_view(capture, &mut out, *depth, Access::State);
             }
         }
         md::Command::ClearRenderTargetView { view, .. }
@@ -417,27 +435,43 @@ fn command_accesses(capture: &Capture, command: &md::Command, depth: u32) -> Vec
         | md::Command::ReleaseKeyedMutex { resource, .. } => {
             push_access(&mut out, *resource, Access::State);
         }
-        md::Command::ExecuteCommandList { list, .. } => {
-            if depth < 8
-                && let Some(command_list) = capture.command_lists.get(list)
-            {
-                for inner in &command_list.commands {
-                    for access in command_accesses(capture, inner, depth + 1) {
-                        if let Some(existing) = out
-                            .iter_mut()
-                            .find(|candidate| candidate.resource == access.resource)
-                        {
-                            existing.access = combine_access(existing.access, access.access);
-                        } else {
-                            out.push(access);
-                        }
-                    }
-                }
-            }
-        }
         _ => {}
     }
+    if is_graphics_draw_command(command) {
+        push_views(capture, &mut out, &state.render_targets, Access::Write);
+        if let Some(depth) = state.depth_stencil {
+            push_view(capture, &mut out, depth, Access::Write);
+        }
+        for uav in state.om_uavs.values() {
+            push_view(capture, &mut out, *uav, Access::ReadWrite);
+        }
+    } else if is_dispatch_command(command) {
+        for uav in state.cs_uavs.values() {
+            push_view(capture, &mut out, *uav, Access::ReadWrite);
+        }
+    }
+    apply_state_command(capture, state, command, depth);
     out
+}
+
+fn is_graphics_draw_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::Draw { .. }
+            | md::Command::DrawIndexed { .. }
+            | md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DrawAuto
+            | md::Command::DrawInstancedIndirect { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
+    )
+}
+
+fn is_dispatch_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::Dispatch { .. } | md::Command::DispatchIndirect { .. }
+    )
 }
 
 fn combine_access(left: Access, right: Access) -> Access {
@@ -473,6 +507,8 @@ struct D3d11DrawState {
     shaders: [Option<ObjectId>; 6],
     render_targets: Vec<Option<ObjectId>>,
     depth_stencil: Option<ObjectId>,
+    cs_uavs: BTreeMap<u32, ObjectId>,
+    om_uavs: BTreeMap<u32, ObjectId>,
     viewport_count: usize,
     scissor_count: usize,
     stencil_ref: u32,
@@ -481,6 +517,28 @@ struct D3d11DrawState {
 
 fn stage_index(stage: md::ShaderStage) -> usize {
     stage.code() as usize
+}
+
+fn apply_uav_state(
+    slots: &mut BTreeMap<u32, ObjectId>,
+    start_slot: u32,
+    views: &[Option<ObjectId>],
+) {
+    if views.is_empty() {
+        slots.retain(|slot, _| *slot < start_slot);
+        return;
+    }
+    for (offset, view) in views.iter().enumerate() {
+        let slot = start_slot + offset as u32;
+        match view {
+            Some(id) => {
+                slots.insert(slot, *id);
+            }
+            None => {
+                slots.remove(&slot);
+            }
+        }
+    }
 }
 
 fn apply_state_command(
@@ -540,16 +598,38 @@ fn apply_state_command(
         md::Command::SetRenderTargetsAndUnorderedAccessViews {
             render_targets: Some(render_targets),
             depth_stencil,
+            uav_start_slot,
+            uavs,
             ..
         } => {
             state.render_targets = render_targets.clone();
             state.depth_stencil = *depth_stencil;
+            if let Some(uavs) = uavs {
+                apply_uav_state(&mut state.om_uavs, *uav_start_slot, uavs);
+            }
         }
         md::Command::SetRenderTargetsAndUnorderedAccessViews {
             depth_stencil: Some(depth),
+            uav_start_slot,
+            uavs,
             ..
         } => {
             state.depth_stencil = Some(*depth);
+            if let Some(uavs) = uavs {
+                apply_uav_state(&mut state.om_uavs, *uav_start_slot, uavs);
+            }
+        }
+        md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            uav_start_slot,
+            uavs: Some(uavs),
+            ..
+        } => {
+            apply_uav_state(&mut state.om_uavs, *uav_start_slot, uavs);
+        }
+        md::Command::SetUnorderedAccessViews {
+            start_slot, views, ..
+        } => {
+            apply_uav_state(&mut state.cs_uavs, *start_slot, views);
         }
         md::Command::SetBlendState { factor, .. } => state.blend_factor = Some(*factor),
         md::Command::SetDepthStencilState { stencil_ref, .. } => state.stencil_ref = *stencil_ref,
@@ -682,7 +762,8 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             stride: u64::from(binding.stride),
         });
     }
-    let accesses = command_accesses(capture, command, 0);
+    let mut access_state = state.clone();
+    let accesses = command_accesses(capture, command, &mut access_state, 0);
     let unique: BTreeSet<u32> = accesses
         .iter()
         .map(|access| access.resource.raw())
@@ -742,11 +823,54 @@ pub fn history_text(
         x,
         y,
     )?;
+    let initial_snapshot = capture
+        .content(frame, resource, ContentStage::Start)
+        .map(|data| {
+            pixel_readings(capture, resource, data, selection, x, y)
+                .map(crate::history::snapshot_from_readings)
+        })
+        .transpose()?;
     history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
-    let mut out = crate::query_report::history_text(&history, events_limit);
+    crate::history::populate_unprobed(&mut history, events_limit);
+    let probe = crate::history::probe(
+        &mut history,
+        initial_snapshot,
+        |event| {
+            let outcome = lampas_direct3d::windows::replay_d3d11(
+                capture,
+                frame,
+                &lampas_direct3d::windows::ReplayOptions {
+                    compare: false,
+                    validate: false,
+                    boundary: Some(event),
+                    readback: vec![resource],
+                },
+            )?;
+            Ok(outcome.readback.get(&resource).cloned())
+        },
+        |data| {
+            pixel_readings(capture, resource, data, selection, x, y)
+                .map(crate::history::snapshot_from_readings)
+        },
+    );
+    if let Err(error) = probe {
+        history
+            .notes
+            .push(format!("replay probe unavailable: {error}"));
+    }
+    let mut out = crate::query_report::history_text(&history);
     if validate {
-        let comparison = lampas_direct3d::windows::replay_d3d11(capture, frame, false, true)?;
-        if let Some(validation) = comparison.validation {
+        let outcome = lampas_direct3d::windows::replay_d3d11(
+            capture,
+            frame,
+            &lampas_direct3d::windows::ReplayOptions {
+                compare: false,
+                validate: true,
+                boundary: None,
+                readback: Vec::new(),
+            },
+        )?;
+        if let Some(validation) = outcome.comparison.validation {
             use std::fmt::Write as _;
             let _ = writeln!(out, "validation errors {}", validation.errors);
             for message in &validation.messages {
@@ -799,195 +923,6 @@ fn map_history_error(
             layer: 0,
             aspect: aspect.name(),
         },
-    }
-}
-
-pub fn sample_pixel(
-    capture: &Capture,
-    resource: ObjectId,
-    stage: ContentStage,
-    frame: u32,
-    selection: Selection,
-    x: u32,
-    y: u32,
-) -> Result<Option<[f32; 4]>, Error> {
-    let entry = capture.resource(resource)?;
-    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
-        return Err(d3d_error(format!(
-            "Direct3D 11 resource {} is a buffer and has no pixels",
-            resource.raw()
-        )));
-    }
-    let Some(data) = capture.content(frame, resource, stage) else {
-        return Ok(None);
-    };
-    let format = resource_format(&entry.resource.kind).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 texture format has no pixel decoder for resource {}",
-            resource.raw()
-        ))
-    })?;
-    let (bytes, aspect, extent, row_pitch) =
-        sampled_view(entry, data, selection, format, resource)?;
-    let view = ImageView::new(format, aspect, extent, row_pitch, bytes)
-        .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-    let value = view
-        .texel_rgba32f([x, y])
-        .map_err(|error| d3d_error(format!("Direct3D 11 pixel read failed: {error}")))?;
-    Ok(Some(value))
-}
-
-type SampledView<'a> = (&'a [u8], ImageAspect, [u32; 3], u32);
-
-fn sampled_view<'a>(
-    entry: &d3d11::Resource,
-    data: &'a [u8],
-    selection: Selection,
-    format: PixelFormat,
-    resource: ObjectId,
-) -> Result<SampledView<'a>, Error> {
-    if let md::ResourceKind::Texture2D(texture) = &entry.resource.kind
-        && texture.sample_count > 1
-    {
-        let layout = lampas_direct3d::layout::msaa_layout11(texture).map_err(d3d_error)?;
-        if selection.mip_level != 0
-            || selection.array_layer >= layout.layers
-            || selection.sample >= layout.sample_count
-        {
-            return Err(Error::MissingSubresource {
-                id: resource.raw(),
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-            });
-        }
-        let aspect = match selection.aspect {
-            Some(crate::selection::AspectChoice::Aspect(aspect)) => aspect,
-            Some(crate::selection::AspectChoice::Recombined) => {
-                return Err(d3d_error(
-                    "Direct3D 11 recombined plane export is not supported yet",
-                ));
-            }
-            None => default_aspect(format),
-        };
-        let slice = layout
-            .slices
-            .iter()
-            .find(|slice| {
-                slice.aspect == aspect
-                    && slice.layer == selection.array_layer
-                    && slice.sample == selection.sample
-            })
-            .ok_or_else(|| {
-                d3d_error(format!(
-                    "Direct3D 11 multisampled texture has no {} plane for sample {}",
-                    aspect.name(),
-                    selection.sample
-                ))
-            })?;
-        let start = usize::try_from(slice.offset)
-            .map_err(|_| d3d_error("Direct3D 11 multisample slice offset overflow"))?;
-        let len = usize::try_from(slice.len)
-            .map_err(|_| d3d_error("Direct3D 11 multisample slice size overflow"))?;
-        let bytes = data
-            .get(start..start + len)
-            .ok_or_else(|| d3d_error("Direct3D 11 multisampled texture content is truncated"))?;
-        return Ok((
-            bytes,
-            aspect,
-            [layout.width, layout.height, 1],
-            slice.row_bytes,
-        ));
-    }
-    if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
-        if selection.mip_level != 0
-            || selection.array_layer >= layout.layers
-            || selection.sample != 0
-        {
-            return Err(Error::MissingSubresource {
-                id: resource.raw(),
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-            });
-        }
-        let aspect = match selection.aspect {
-            Some(crate::selection::AspectChoice::Aspect(aspect)) => aspect,
-            Some(crate::selection::AspectChoice::Recombined) => {
-                return Err(d3d_error(
-                    "Direct3D 11 recombined plane export must select a plane image",
-                ));
-            }
-            None => default_aspect(format),
-        };
-        let slice = layout
-            .slices
-            .iter()
-            .find(|slice| slice.layer == selection.array_layer && slice.aspect == aspect)
-            .ok_or(Error::MissingSubresourceAspect {
-                id: resource.raw(),
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-                aspect: aspect.name(),
-            })?;
-        let start = usize::try_from(slice.offset)
-            .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
-        let len = usize::try_from(slice.len)
-            .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
-        let bytes = data
-            .get(start..start + len)
-            .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
-        return Ok((bytes, aspect, slice.extent, slice.row_bytes));
-    }
-    if selection.sample != 0 {
-        return Err(d3d_error(format!(
-            "Direct3D 11 resource {resource} has no captured sample {}",
-            selection.sample
-        )));
-    }
-    let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
-    let (slice, bytes) = slices
-        .iter()
-        .find(|(slice, _)| slice.mip == selection.mip_level && slice.layer == selection.array_layer)
-        .ok_or(Error::MissingSubresource {
-            id: resource.raw(),
-            mip: selection.mip_level,
-            layer: selection.array_layer,
-        })?;
-    let aspect = match selection.aspect {
-        Some(crate::selection::AspectChoice::Aspect(aspect)) => aspect,
-        Some(crate::selection::AspectChoice::Recombined) => {
-            return Err(d3d_error(
-                "Direct3D 11 recombined plane export is not supported yet",
-            ));
-        }
-        None => default_aspect(format),
-    };
-    let layout = format.aspect_layout(aspect).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 format {format} has no {} aspect",
-            aspect.name()
-        ))
-    })?;
-    if layout.element_bytes != format.block().bytes {
-        return Err(d3d_error(format!(
-            "Direct3D 11 format {format} cannot read {} independently from its packed storage",
-            aspect.name()
-        )));
-    }
-    Ok((
-        bytes,
-        aspect,
-        [slice.width, slice.height, slice.depth],
-        slice.row_bytes,
-    ))
-}
-
-fn default_aspect(format: PixelFormat) -> ImageAspect {
-    if format.is_multiplanar() {
-        ImageAspect::Plane0
-    } else if format.is_depth() {
-        ImageAspect::Depth
-    } else {
-        ImageAspect::Color
     }
 }
 
@@ -1088,14 +1023,17 @@ impl<'a> EventBuffers<'a> {
         if replayed.is_empty() {
             return Ok(());
         }
-        let loaded = lampas_direct3d::windows::read_buffers_at_event_d3d11(
+        let outcome = lampas_direct3d::windows::replay_d3d11(
             self.capture,
             self.frame,
-            self.event,
-            false,
-            &replayed,
+            &lampas_direct3d::windows::ReplayOptions {
+                compare: false,
+                validate: false,
+                boundary: Some(self.event.saturating_sub(1)),
+                readback: replayed.clone(),
+            },
         )?;
-        for (buffer, data) in loaded {
+        for (buffer, data) in outcome.readback {
             self.contents.insert(buffer, data);
         }
         for buffer in replayed {

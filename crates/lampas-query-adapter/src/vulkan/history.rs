@@ -3,15 +3,13 @@ use std::path::Path;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_frame::history::{Entry, History as FrameHistory, Reading, Resolution, Snapshot, Tests};
-use lampas_image::{ImageAspect, TexelWindow};
-use lampas_model::vulkan::names;
+use lampas_image::ImageAspect;
 use lampas_query::{
     History, HistoryEntry, HistoryOutcome, HistoryReading, HistoryResolution, HistorySampleChange,
     HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,
 };
 
 use crate::Error;
-use crate::format::{flag, quote, short};
 
 fn reading(value: &Reading) -> HistoryReading {
     HistoryReading::new(value.bytes(), value.value(), value.channels())
@@ -147,111 +145,6 @@ fn convert(history: &FrameHistory) -> History {
     }
 }
 
-fn history_value(reading: Option<&HistoryReading>, aspect: ImageAspect) -> String {
-    let Some(reading) = reading else {
-        return "unknown".to_owned();
-    };
-    let value = reading.value();
-    match aspect {
-        ImageAspect::Color => format!(
-            "({},{},{},{})",
-            short(value[0]),
-            short(value[1]),
-            short(value[2]),
-            short(value[3])
-        ),
-        ImageAspect::Depth => short(value[0]),
-        ImageAspect::Stencil => format!("{}", value[0].round() as u32),
-        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => {
-            let channels = usize::from(reading.channels()).max(1);
-            let parts: Vec<String> = value[..channels.min(4)]
-                .iter()
-                .map(|channel| short(*channel))
-                .collect();
-            format!("({})", parts.join(","))
-        }
-    }
-}
-
-fn snapshot_value(snapshot: &HistorySnapshot, aspect: ImageAspect) -> String {
-    history_value(snapshot.value.as_ref(), aspect)
-}
-
-fn history_mask(before: &[HistoryReading], after: &[HistoryReading]) -> Option<u64> {
-    if before.is_empty() || after.is_empty() {
-        return None;
-    }
-    let mut mask = 0u64;
-    for (index, (left, right)) in before.iter().zip(after.iter()).enumerate() {
-        if index >= 64 {
-            break;
-        }
-        if left.bytes() != right.bytes() {
-            mask |= 1u64 << index;
-        }
-    }
-    Some(mask)
-}
-
-fn samples(snapshot: &HistorySnapshot, aspect: ImageAspect) -> String {
-    snapshot
-        .samples
-        .iter()
-        .map(|sample| history_value(Some(sample), aspect))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn tests_text(tests: &HistoryTests) -> String {
-    let compare = names::compare_op(tests.depth_compare).unwrap_or("?");
-    let cull = names::cull_mode(tests.cull_mode);
-    let topology = names::primitive_topology(tests.topology).unwrap_or("?");
-    let mask = tests
-        .color_write_mask
-        .map(|mask| format!("{mask:#x}"))
-        .unwrap_or_else(|| "-".to_owned());
-    let write_enable = tests
-        .color_write_enable
-        .map(|enable| if enable { "on" } else { "off" })
-        .unwrap_or("-");
-    let logic = match tests.logic_op_enable {
-        true => names::logic_op(tests.logic_op).unwrap_or("?"),
-        false => "off",
-    };
-    let mut text = format!(
-        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} writeEnable={write_enable} blend={} logicOp={logic} channels={:#x} rasterizerDiscard={} sampleMask={:#x}/{:#x} depthReadOnly={} stencilReadOnly={} discardRectangles={} exclusiveScissors={}",
-        flag(tests.depth_test),
-        flag(tests.depth_write),
-        flag(tests.stencil_test),
-        flag(tests.blend),
-        tests.channels,
-        flag(tests.rasterizer_discard),
-        tests.sample_mask[0],
-        tests.sample_mask[1],
-        flag(tests.depth_read_only),
-        flag(tests.stencil_read_only),
-        match tests.discard_rectangles {
-            Some((mode, count)) => format!(
-                "{}:{count}",
-                match mode {
-                    0 => "inclusive",
-                    _ => "exclusive",
-                }
-            ),
-            None => "-".to_owned(),
-        },
-        tests.exclusive_scissors,
-    );
-    if !tests.viewport_known || !tests.scissor_known {
-        text.push_str(&format!(
-            " viewportKnown={} scissorKnown={}",
-            flag(tests.viewport_known),
-            flag(tests.scissor_known)
-        ));
-    }
-    text
-}
-
 pub fn history_text(
     capture: &mut Capture,
     path: &Path,
@@ -297,181 +190,7 @@ pub fn history_text(
         },
     )?;
     let history = convert(&source);
-    Ok(render_history(&history))
-}
-
-pub fn render_history(history: &History) -> String {
-    let aspect = history.aspect;
-    let mut out = format!(
-        "image {} {} {}x{} pixel {},{}\n",
-        history.image.raw(),
-        history.format,
-        history.extent[0],
-        history.extent[1],
-        history.x,
-        history.y
-    );
-    out.push_str(&format!(
-        "mip={} layer={} aspect={} samples={} writers={}",
-        history.mip_level,
-        history.array_layer,
-        aspect.name(),
-        history.samples,
-        history.writers.len()
-    ));
-    if let Some(window) = history.window.as_ref() {
-        window_text(&mut out, window);
-    }
-    out.push('\n');
-    if let Some(initial) = &history.initial_snapshot {
-        out.push_str(&format!("initial {}\n", snapshot_value(initial, aspect)));
-    } else {
-        out.push_str(&format!(
-            "initial {}\n",
-            history
-                .initial
-                .map(|value| color_text(value, aspect))
-                .unwrap_or_else(|| "unknown".to_owned())
-        ));
-    }
-    for entry in &history.entries {
-        out.push_str(&format!(
-            "event {} {} {}",
-            entry.writer.event,
-            entry.writer.kind,
-            quote(&entry.writer.command)
-        ));
-        if entry.carries_value {
-            if !entry.probed {
-                out.push_str(&format!(
-                    " {} changed=-",
-                    snapshot_value(&entry.after, aspect)
-                ));
-            } else if entry.changed {
-                out.push_str(&format!(
-                    " {}>{} changed=1",
-                    snapshot_value(&entry.before, aspect),
-                    snapshot_value(&entry.after, aspect)
-                ));
-            } else {
-                out.push_str(&format!(
-                    " {} changed=0",
-                    snapshot_value(&entry.after, aspect)
-                ));
-            }
-        } else {
-            out.push_str(&format!(" changed=- resolution={:?}", entry.resolution));
-        }
-        if history.samples > 1
-            && let Some(mask) = entry.change.written_mask()
-        {
-            out.push_str(&format!(
-                " sampleChangedMask={mask:#x} sampleChangeComplete={}",
-                flag(entry.change.complete)
-            ));
-        }
-        if !entry.after.samples.is_empty() {
-            out.push_str(&format!(" samples={}", samples(&entry.after, aspect)));
-        }
-        if let Some(mask) = history_mask(&entry.before.depth, &entry.after.depth) {
-            out.push_str(&format!(" depthChangedMask={mask:#x}"));
-        }
-        if let Some(mask) = history_mask(&entry.before.stencil, &entry.after.stencil) {
-            out.push_str(&format!(" stencilChangedMask={mask:#x}"));
-        }
-        if entry.carries_value {
-            out.push_str(&format!(" outcome={}", entry.outcome.name()));
-        }
-        if !entry.blockers.is_empty() {
-            out.push_str(&format!(" blockedBy={}", entry.blockers.join("+")));
-        }
-        if let Some(clear) = entry.clear
-            && entry.changed
-        {
-            out.push_str(&format!(" clear={}", clear.summary()));
-        }
-        if let Some(tests) = &entry.tests
-            && !entry.changed
-            && entry.probed
-        {
-            out.push_str(&format!(" tests=({})", tests_text(tests)));
-            if !entry.variants.is_empty() {
-                let tried: Vec<String> = entry
-                    .variants
-                    .iter()
-                    .map(|variant| {
-                        format!(
-                            "{}={}",
-                            variant.name,
-                            match variant.wrote {
-                                true => "wrote",
-                                false => "blocked",
-                            }
-                        )
-                    })
-                    .collect();
-                out.push_str(&format!(" variants=({})", tried.join(",")));
-                out.push_str(&format!(
-                    " blockedBy={}",
-                    match entry.blocked_by.is_empty() {
-                        true => "none".to_owned(),
-                        false => entry.blocked_by.join("+"),
-                    }
-                ));
-            }
-        }
-        out.push('\n');
-    }
-    match history.first_change {
-        Some(index) => out.push_str(&format!("firstChange {index}\n")),
-        None => out.push_str("firstChange -\n"),
-    }
-    if history.truncated {
-        out.push_str("truncated 1\n");
-    }
-    for note in &history.notes {
-        out.push_str(&format!("note {}\n", quote(note)));
-    }
-    out
-}
-
-fn color_text(value: [f32; 4], aspect: ImageAspect) -> String {
-    match aspect {
-        ImageAspect::Color => format!(
-            "({},{},{},{})",
-            short(f64::from(value[0])),
-            short(f64::from(value[1])),
-            short(f64::from(value[2])),
-            short(f64::from(value[3]))
-        ),
-        ImageAspect::Depth => short(f64::from(value[0])),
-        ImageAspect::Stencil => format!("{}", value[0].round() as u32),
-        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => {
-            format!(
-                "({},{})",
-                short(f64::from(value[0])),
-                short(f64::from(value[1]))
-            )
-        }
-    }
-}
-
-fn window_text(out: &mut String, window: &TexelWindow) {
-    if window.is_plane() {
-        out.push_str(&format!(
-            " element={},{} elementBytes={}",
-            window.element[0], window.element[1], window.element_bytes
-        ));
-    } else if window.is_block() {
-        out.push_str(&format!(
-            " block={},{} texel={},{} blockBytes={}",
-            window.offset[0],
-            window.offset[1],
-            window.local[0],
-            window.local[1],
-            window.element_bytes
-        ));
-    }
+    Ok(crate::query_report::history_text(&history))
 }
 
 #[cfg(test)]
@@ -483,7 +202,7 @@ mod tests {
         HistorySampleChange, HistorySnapshot, HistoryWriter,
     };
 
-    use super::render_history;
+    use crate::query_report::history_text as render_history;
 
     #[test]
     fn rich_history_renders_neutral_entries_and_masks() {

@@ -15,7 +15,7 @@ use lampas_query::{
 
 use crate::Error;
 use crate::direct3d::descriptor_resource;
-use crate::direct3d::sampling::sample_pixel;
+use crate::direct3d::sampling::{pixel_readings, sample_pixel};
 use crate::selection::Selection;
 
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
@@ -81,8 +81,9 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
+    let mut state = D3d12State::default();
     for (index, command) in entry.commands().enumerate() {
-        let accesses = command_accesses(capture, frame, command)
+        let accesses = command_accesses(capture, frame, command, &state)
             .into_iter()
             .map(|(resource, access)| ResourceAccess { resource, access })
             .collect();
@@ -96,6 +97,7 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             event.draw = Some(draw);
         }
         result.events.push(event);
+        state.apply(command);
     }
     result
 }
@@ -215,9 +217,15 @@ fn command_accesses(
     capture: &Capture,
     frame: u32,
     command: &md::Command,
+    state: &D3d12State,
 ) -> Vec<(ObjectId, Access)> {
     let mut out = Vec::new();
     match command {
+        md::Command::DrawInstanced { .. }
+        | md::Command::DrawIndexedInstanced { .. }
+        | md::Command::DispatchMesh { .. } => {
+            push_bound_target_writes(capture, frame, state, &mut out);
+        }
         md::Command::Barrier(barrier) => match barrier {
             md::ResourceBarrier::Transition { resource, .. } => {
                 out.push((*resource, Access::State))
@@ -279,10 +287,10 @@ fn command_accesses(
             depth_stencil,
         } => {
             for target in render_targets {
-                descriptor_resource_access(capture, frame, *target, Access::Write, &mut out);
+                descriptor_resource_access(capture, frame, *target, Access::State, &mut out);
             }
             if let Some(target) = depth_stencil {
-                descriptor_resource_access(capture, frame, *target, Access::Write, &mut out);
+                descriptor_resource_access(capture, frame, *target, Access::State, &mut out);
             }
         }
         md::Command::ClearDepthStencilView { view, .. }
@@ -319,6 +327,7 @@ fn command_accesses(
             out.push((*destination, Access::Write));
         }
         md::Command::ExecuteIndirect {
+            command_signature,
             argument_buffer,
             count_buffer,
             ..
@@ -326,6 +335,9 @@ fn command_accesses(
             out.push((*argument_buffer, Access::Read));
             if let Some(buffer) = count_buffer {
                 out.push((*buffer, Access::Read));
+            }
+            if signature_issues_graphics_draw(capture, *command_signature) {
+                push_bound_target_writes(capture, frame, state, &mut out);
             }
         }
         md::Command::SOSetTargets { targets, .. } => {
@@ -478,21 +490,19 @@ fn command_accesses(
             ..
         } => {
             for target in render_targets {
-                descriptor_resource_access(capture, frame, target.view, Access::Write, &mut out);
-                if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
-                    out.push((resolve.source, Access::Read));
-                    out.push((resolve.destination, Access::Write));
-                }
+                descriptor_resource_access(capture, frame, target.view, Access::State, &mut out);
             }
             if let Some(depth) = depth_stencil {
-                descriptor_resource_access(capture, frame, depth.view, Access::Write, &mut out);
-                for ending in [&depth.depth_ending, &depth.stencil_ending] {
-                    if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
-                        out.push((resolve.source, Access::Read));
-                        out.push((resolve.destination, Access::Write));
-                    }
-                }
+                descriptor_resource_access(capture, frame, depth.view, Access::State, &mut out);
             }
+        }
+        md::Command::EndRenderPass => {
+            out.extend(
+                state
+                    .render_pass_resolves
+                    .iter()
+                    .map(|resource| (*resource, Access::Write)),
+            );
         }
         md::Command::AtomicCopyBuffer {
             destination,
@@ -610,11 +620,49 @@ fn command_accesses(
                 }
             }
         }
-        md::Command::ClearBoundDepthStencilView { .. }
-        | md::Command::ClearBoundRenderTargetViews { .. } => {}
+        md::Command::ClearBoundDepthStencilView { .. } => {
+            if let Some(target) = state.depth_stencil {
+                descriptor_resource_access(capture, frame, target, Access::Write, &mut out);
+            }
+        }
+        md::Command::ClearBoundRenderTargetViews { targets } => {
+            for target in targets {
+                if let Some(reference) = state.render_targets.get(target.slot as usize) {
+                    descriptor_resource_access(capture, frame, *reference, Access::Write, &mut out);
+                }
+            }
+        }
         _ => {}
     }
     out
+}
+
+fn signature_issues_graphics_draw(capture: &Capture, signature: ObjectId) -> bool {
+    let Some(signature) = capture.command_signatures.get(&signature) else {
+        return false;
+    };
+    signature.arguments.iter().any(|argument| {
+        matches!(
+            argument,
+            md::IndirectArgument::Draw
+                | md::IndirectArgument::DrawIndexed
+                | md::IndirectArgument::DispatchMesh
+        )
+    })
+}
+
+fn push_bound_target_writes(
+    capture: &Capture,
+    frame: u32,
+    state: &D3d12State,
+    out: &mut Vec<(ObjectId, Access)>,
+) {
+    for target in &state.render_targets {
+        descriptor_resource_access(capture, frame, *target, Access::Write, out);
+    }
+    if let Some(target) = state.depth_stencil {
+        descriptor_resource_access(capture, frame, target, Access::Write, out);
+    }
 }
 
 fn frame_commands(capture: &Capture, frame: u32) -> Vec<&md::Command> {
@@ -743,14 +791,17 @@ impl<'a> EventBuffers<'a> {
         if replayed.is_empty() {
             return Ok(());
         }
-        let loaded = lampas_direct3d::windows::read_buffers_at_event(
+        let outcome = lampas_direct3d::windows::replay(
             self.capture,
             self.frame,
-            self.event,
-            false,
-            &replayed,
+            &lampas_direct3d::windows::ReplayOptions {
+                compare: false,
+                validate: false,
+                boundary: Some(self.event.saturating_sub(1)),
+                readback: replayed.clone(),
+            },
         )?;
-        for (buffer, data) in loaded {
+        for (buffer, data) in outcome.readback {
             self.contents.insert(buffer, data);
         }
         for buffer in replayed {
@@ -1200,6 +1251,7 @@ fn geometry_input(
     })
 }
 
+#[derive(Default)]
 struct D3d12State {
     pipeline: Option<ObjectId>,
     state_object: Option<ObjectId>,
@@ -1208,6 +1260,7 @@ struct D3d12State {
     heaps: Vec<ObjectId>,
     render_targets: Vec<md::DescriptorRef>,
     depth_stencil: Option<md::DescriptorRef>,
+    render_pass_resolves: Vec<ObjectId>,
     vertex_buffers: BTreeMap<u32, md::VertexBufferView>,
     index_buffer: Option<md::IndexBufferView>,
     topology: Option<u32>,
@@ -1215,6 +1268,82 @@ struct D3d12State {
     scissor_count: usize,
     stencil_ref: u32,
     blend_factor: Option<[f32; 4]>,
+}
+
+impl D3d12State {
+    fn apply(&mut self, command: &md::Command) {
+        match command {
+            md::Command::SetPipelineState { pipeline } => {
+                self.pipeline = *pipeline;
+                self.state_object = None;
+            }
+            md::Command::ClearState { pipeline } => {
+                self.pipeline = *pipeline;
+                self.state_object = None;
+            }
+            md::Command::SetStateObject { state_object } => {
+                self.state_object = *state_object;
+                self.pipeline = None;
+            }
+            md::Command::SetGraphicsRootSignature { root_signature } => {
+                self.graphics_root = *root_signature;
+            }
+            md::Command::SetComputeRootSignature { root_signature } => {
+                self.compute_root = *root_signature;
+            }
+            md::Command::SetDescriptorHeaps { heaps } => self.heaps = heaps.clone(),
+            md::Command::OMSetRenderTargets {
+                render_targets,
+                depth_stencil,
+            } => {
+                self.render_targets = render_targets.clone();
+                self.depth_stencil = *depth_stencil;
+            }
+            md::Command::BeginRenderPass {
+                render_targets,
+                depth_stencil,
+                ..
+            } => {
+                self.render_targets = render_targets.iter().map(|target| target.view).collect();
+                self.depth_stencil = depth_stencil.as_ref().map(|depth| depth.view);
+                self.render_pass_resolves.clear();
+                for target in render_targets {
+                    if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
+                        self.render_pass_resolves.push(resolve.destination);
+                    }
+                }
+                if let Some(depth) = depth_stencil {
+                    for ending in [&depth.depth_ending, &depth.stencil_ending] {
+                        if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
+                            self.render_pass_resolves.push(resolve.destination);
+                        }
+                    }
+                }
+            }
+            md::Command::EndRenderPass => {
+                self.render_targets.clear();
+                self.depth_stencil = None;
+                self.render_pass_resolves.clear();
+            }
+            md::Command::IASetVertexBuffers { start_slot, views } => {
+                if views.is_empty() {
+                    self.vertex_buffers.retain(|slot, _| *slot < *start_slot);
+                } else {
+                    for (offset, view) in views.iter().enumerate() {
+                        self.vertex_buffers
+                            .insert(*start_slot + offset as u32, *view);
+                    }
+                }
+            }
+            md::Command::IASetIndexBuffer { view } => self.index_buffer = Some(*view),
+            md::Command::IASetPrimitiveTopology { topology } => self.topology = Some(*topology),
+            md::Command::RSSetViewports { viewports } => self.viewport_count = viewports.len(),
+            md::Command::RSSetScissorRects { rects } => self.scissor_count = rects.len(),
+            md::Command::OMSetStencilRef { value } => self.stencil_ref = *value,
+            md::Command::OMSetBlendFactor { factor } => self.blend_factor = Some(*factor),
+            _ => {}
+        }
+    }
 }
 
 fn d3d12_state(capture: &Capture, frame: u32, event: u32) -> Result<D3d12State, Error> {
@@ -1225,73 +1354,9 @@ fn d3d12_state(capture: &Capture, frame: u32, event: u32) -> Result<D3d12State, 
             event,
         });
     }
-    let mut state = D3d12State {
-        pipeline: None,
-        state_object: None,
-        graphics_root: None,
-        compute_root: None,
-        heaps: Vec::new(),
-        render_targets: Vec::new(),
-        depth_stencil: None,
-        vertex_buffers: BTreeMap::new(),
-        index_buffer: None,
-        topology: None,
-        viewport_count: 0,
-        scissor_count: 0,
-        stencil_ref: 0,
-        blend_factor: None,
-    };
+    let mut state = D3d12State::default();
     for command in commands.iter().take(event as usize) {
-        match command {
-            md::Command::SetPipelineState { pipeline: value } => {
-                state.pipeline = *value;
-                state.state_object = None;
-            }
-            md::Command::ClearState { pipeline: value } => {
-                state.pipeline = *value;
-                state.state_object = None;
-            }
-            md::Command::SetStateObject {
-                state_object: value,
-            } => {
-                state.state_object = *value;
-                state.pipeline = None;
-            }
-            md::Command::SetGraphicsRootSignature { root_signature } => {
-                state.graphics_root = *root_signature;
-            }
-            md::Command::SetComputeRootSignature { root_signature } => {
-                state.compute_root = *root_signature;
-            }
-            md::Command::SetDescriptorHeaps { heaps: values } => state.heaps = values.clone(),
-            md::Command::OMSetRenderTargets {
-                render_targets: targets,
-                depth_stencil: depth,
-            } => {
-                state.render_targets = targets.clone();
-                state.depth_stencil = *depth;
-            }
-            md::Command::IASetVertexBuffers { start_slot, views } => {
-                if views.is_empty() {
-                    state.vertex_buffers.retain(|slot, _| *slot < *start_slot);
-                } else {
-                    for (offset, view) in views.iter().enumerate() {
-                        state
-                            .vertex_buffers
-                            .insert(*start_slot + offset as u32, *view);
-                    }
-                }
-            }
-            md::Command::IASetIndexBuffer { view } => state.index_buffer = Some(*view),
-            md::Command::IASetPrimitiveTopology { topology: value } => {
-                state.topology = Some(*value)
-            }
-            md::Command::RSSetViewports { viewports } => state.viewport_count = viewports.len(),
-            md::Command::RSSetScissorRects { rects } => state.scissor_count = rects.len(),
-            md::Command::OMSetStencilRef { value } => state.stencil_ref = *value,
-            md::Command::OMSetBlendFactor { factor } => state.blend_factor = Some(*factor),
-            _ => {}
-        }
+        state.apply(command);
     }
     Ok(state)
 }
@@ -1646,11 +1711,54 @@ pub fn history_text(
         x,
         y,
     )?;
+    let initial_snapshot = capture
+        .content(frame, resource, ContentStage::Start)
+        .map(|data| {
+            pixel_readings(capture, resource, data, selection, x, y)
+                .map(crate::history::snapshot_from_readings)
+        })
+        .transpose()?;
     history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
-    let mut out = crate::query_report::history_text(&history, events_limit);
+    crate::history::populate_unprobed(&mut history, events_limit);
+    let probe = crate::history::probe(
+        &mut history,
+        initial_snapshot,
+        |event| {
+            let outcome = lampas_direct3d::windows::replay(
+                capture,
+                frame,
+                &lampas_direct3d::windows::ReplayOptions {
+                    compare: false,
+                    validate: false,
+                    boundary: Some(event),
+                    readback: vec![resource],
+                },
+            )?;
+            Ok(outcome.readback.get(&resource).cloned())
+        },
+        |data| {
+            pixel_readings(capture, resource, data, selection, x, y)
+                .map(crate::history::snapshot_from_readings)
+        },
+    );
+    if let Err(error) = probe {
+        history
+            .notes
+            .push(format!("replay probe unavailable: {error}"));
+    }
+    let mut out = crate::query_report::history_text(&history);
     if validate {
-        let comparison = lampas_direct3d::windows::replay(capture, frame, false, true)?;
-        if let Some(validation) = comparison.validation {
+        let outcome = lampas_direct3d::windows::replay(
+            capture,
+            frame,
+            &lampas_direct3d::windows::ReplayOptions {
+                compare: false,
+                validate: true,
+                boundary: None,
+                readback: Vec::new(),
+            },
+        )?;
+        if let Some(validation) = outcome.comparison.validation {
             use std::fmt::Write as _;
             let _ = writeln!(out, "validation errors {}", validation.errors);
             for message in &validation.messages {

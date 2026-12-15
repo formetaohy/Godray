@@ -407,7 +407,7 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
 }
 
 #[test]
-fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
+fn direct3d_replay_validates_boundary_options_and_delegates_to_replay() {
     let dir = TempDir::new("replay");
     let capture = dir.path().join("capture.lcap");
     write_direct3d_capture(&capture, None);
@@ -415,17 +415,22 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
     write_direct3d_capture(&blocked, Some("gpu unsupported"));
     let quoted_capture = quoted(&capture);
     let out = dir.path().join("replay.png");
-    for option in [
-        format!("--out {}", quoted(&out)),
-        "--event 1".to_owned(),
-        "--image 1".to_owned(),
-    ] {
-        let reply = run_command(format!("replay {quoted_capture} {option}"));
-        assert_failure(
-            &reply,
-            "Direct3D 12 replay supports only --frame, --skip-compare and --validate",
-        );
-    }
+    let missing_event = run_command(format!("replay {quoted_capture} --event 9"));
+    assert_failure(&missing_event, "has no event 9");
+    let missing_image = run_command(format!("replay {quoted_capture} --image 99"));
+    assert_failure(&missing_image, "has no resource 99");
+    let no_presented = run_command(format!("replay {quoted_capture} --out {}", quoted(&out)));
+    assert_failure(&no_presented, "has no presented image");
+    let edit = dir.path().join("edit.raw");
+    std::fs::write(&edit, vec![4u8; 64]).unwrap();
+    let boundary_edit = run_command(format!(
+        "replay {quoted_capture} --event 1 --edit 1:1={}",
+        quoted(&edit)
+    ));
+    assert_failure(
+        &boundary_edit,
+        "content edits by event cannot be combined with a replay boundary",
+    );
     let reply = run_command(format!("replay {quoted_capture} --frame 9 --skip-compare"));
     assert_failure(&reply, "direct3d capture frame 9 is missing");
     let bad = dir.path().join("bad.raw");
@@ -452,8 +457,6 @@ fn direct3d_replay_rejects_unsupported_options_and_delegates_to_replay() {
         quoted(&shader)
     ));
     assert_failure(&reply, "Direct3D 12 pipeline 99 is missing");
-    let edit = dir.path().join("edit.raw");
-    std::fs::write(&edit, vec![4u8; 64]).unwrap();
     let short_edit = dir.path().join("short-edit.raw");
     std::fs::write(&short_edit, vec![4u8; 63]).unwrap();
     let reply = run_command(format!(
@@ -1012,8 +1015,12 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     assert_success(&draw, "state-object none");
     let usage = run_command(format!("usage {quoted_capture} 3"));
     assert_success(&usage, "resource 3 texture2d target");
-    assert_success(&usage, "5 write render-targets 30:0 depth none");
+    assert_success(&usage, "5 state render-targets 30:0 depth none");
     assert_success(&usage, "6 write clear-render-target 30:0");
+    assert_success(
+        &usage,
+        "7 write draw vertices 3 instances 1 first 0 first-instance 0",
+    );
     let shaders = run_command(format!("shaders {quoted_capture}"));
     assert_success(&shaders, "pipeline:10 cs 3 -");
     assert_success(&shaders, "shaders 1");

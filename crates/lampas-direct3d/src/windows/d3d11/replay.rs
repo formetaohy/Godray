@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_void};
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -17,7 +17,9 @@ use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 use super::{content, msaa, translate};
 use crate::d3d11::{Capture, planar_layout};
 use crate::file::Error;
-use crate::windows::{Comparison, Profile, ProfilePhase, ValidationReport};
+use crate::windows::{
+    Comparison, Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ValidationReport,
+};
 
 fn windows_error(message: impl Into<String>) -> Error {
     Error::Windows(message.into())
@@ -3061,45 +3063,6 @@ impl Scene {
         Ok(())
     }
 
-    fn compare(&self, capture: &Capture, frame: u32) -> Result<(usize, u64, u64, Vec<u32>), Error> {
-        let mut resources = 0usize;
-        let mut bytes = 0u64;
-        let mut differing = 0u64;
-        let mut differing_resources = Vec::new();
-        for (&(candidate, resource, stage), expected) in &capture.contents {
-            if candidate != frame || stage != lampas_model::ContentStage::End {
-                continue;
-            }
-            let desc = self.descriptor(resource)?;
-            if !content::content_readable(desc) {
-                continue;
-            }
-            let raw = self.resource_raw(resource)?;
-            let actual = unsafe { content::read_contents(&self.device, &self.context, raw, desc) }
-                .map_err(|message| {
-                    windows_error(format!(
-                        "Direct3D 11 replay could not read resource {} end content: {message}",
-                        resource.raw()
-                    ))
-                })?;
-            resources += 1;
-            bytes += expected.len() as u64;
-            let mut resource_differing = 0u64;
-            let common = expected.len().min(actual.len());
-            for index in 0..common {
-                if expected[index] != actual[index] {
-                    resource_differing += 1;
-                }
-            }
-            resource_differing += expected.len().abs_diff(actual.len()) as u64;
-            if resource_differing > 0 {
-                differing += resource_differing;
-                differing_resources.push(resource.raw());
-            }
-        }
-        Ok((resources, bytes, differing, differing_resources))
-    }
-
     fn validation(&self) -> Option<ValidationReport> {
         let queue = self.info_queue.as_ref()?;
         let count = unsafe { queue.GetNumStoredMessages() };
@@ -3479,34 +3442,22 @@ pub fn read_stream_output_vertices(
     Ok(vertices)
 }
 
-pub fn read_buffers_at_event(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-    validate: bool,
-    buffers: &[ObjectId],
+fn flush_context(context: &ID3D11DeviceContext) {
+    let raw = Interface::as_raw(context);
+    let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext_Vtbl) };
+    unsafe { (vtable.Flush)(raw) };
+}
+
+fn read_scene_contents(
+    scene: &Scene,
+    resources: &[ObjectId],
 ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let frame_entry = capture.check_replayable(frame)?;
-    let mut scene = Scene::new(capture, validate)?;
-    scene.apply_initial_tile_mappings(capture, frame)?;
-    scene.upload_start(capture, frame)?;
-    let context = scene.context.clone();
-    let limit = usize::try_from(event.saturating_sub(1))
-        .unwrap_or(usize::MAX)
-        .min(frame_entry.commands.len());
-    scene.execute_commands(capture, &context, &frame_entry.commands, None, Some(limit))?;
-    let context_raw = Interface::as_raw(&context);
-    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
-    unsafe { (vtable.Flush)(context_raw) };
     let mut result = BTreeMap::new();
-    for &resource in buffers {
-        let desc = scene.descriptor(resource)?.clone();
-        if !matches!(desc.kind, md::ResourceKind::Buffer(_)) {
-            return Err(windows_error(format!(
-                "Direct3D 11 resource {} is not a buffer",
-                resource.raw()
-            )));
+    for &resource in resources {
+        if result.contains_key(&resource) {
+            continue;
         }
+        let desc = scene.descriptor(resource)?.clone();
         if !content::content_readable(&desc) {
             return Err(windows_error(format!(
                 "Direct3D 11 resource {} has no readable content",
@@ -3514,10 +3465,10 @@ pub fn read_buffers_at_event(
             )));
         }
         let raw = scene.resource_raw(resource)?;
-        let data = unsafe { content::read_contents(&scene.device, &context, raw, &desc) }
+        let data = unsafe { content::read_contents(&scene.device, &scene.context, raw, &desc) }
             .map_err(|message| {
                 windows_error(format!(
-                    "Direct3D 11 replay could not read resource {} content before event {event}: {message}",
+                    "Direct3D 11 replay could not read resource {} content: {message}",
                     resource.raw()
                 ))
             })?;
@@ -3529,46 +3480,111 @@ pub fn read_buffers_at_event(
 pub fn replay(
     capture: &Capture,
     frame: u32,
-    compare: bool,
-    validate: bool,
-) -> Result<Comparison, Error> {
+    options: &ReplayOptions,
+) -> Result<ReplayOutcome, Error> {
+    if options.boundary.is_some()
+        && capture
+            .event_edits
+            .keys()
+            .any(|(edit_frame, _, _)| *edit_frame == frame)
+    {
+        return Err(windows_error(
+            "content edits by event cannot be combined with a replay boundary",
+        ));
+    }
     let frame_entry = capture.check_replayable(frame)?;
-    let started = Instant::now();
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new(capture, options.validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let mut edits: EventEditMap<'_> = BTreeMap::new();
-    for ((edit_frame, event, resource), data) in &capture.event_edits {
-        if *edit_frame == frame {
-            edits
-                .entry(*event)
-                .or_default()
-                .push((*resource, data.as_slice()));
+    if options.boundary.is_none() {
+        for ((edit_frame, event, resource), data) in &capture.event_edits {
+            if *edit_frame == frame {
+                edits
+                    .entry(*event)
+                    .or_default()
+                    .push((*resource, data.as_slice()));
+            }
         }
     }
     let context = scene.context.clone();
+    let limit = options.boundary.map(|boundary| {
+        usize::try_from(boundary)
+            .unwrap_or(usize::MAX)
+            .min(frame_entry.commands.len())
+    });
     scene.execute_commands(
         capture,
         &context,
         &frame_entry.commands,
         (!edits.is_empty()).then_some(&edits),
-        None,
+        limit,
     )?;
-    let (resources, bytes, differing, differing_resources) = if compare {
-        scene.compare(capture, frame)?
+    flush_context(&context);
+    let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
+    let requested_ids: Vec<ObjectId> = requested.iter().copied().collect();
+    let (mut comparison, readback) = if options.boundary.is_some() {
+        let actual = read_scene_contents(&scene, &requested_ids)?;
+        (
+            Comparison {
+                identical: true,
+                ..Default::default()
+            },
+            actual,
+        )
     } else {
-        (0, 0, 0, Vec::new())
+        let mut ids: BTreeSet<ObjectId> = requested.clone();
+        if options.compare {
+            ids.extend(
+                capture
+                    .contents
+                    .keys()
+                    .filter(|(candidate, _, stage)| {
+                        *candidate == frame && *stage == lampas_model::ContentStage::End
+                    })
+                    .map(|(_, resource, _)| *resource),
+            );
+        }
+        let ids: Vec<ObjectId> = ids.into_iter().collect();
+        let actual = read_scene_contents(&scene, &ids)?;
+        let mut comparison = Comparison {
+            identical: true,
+            ..Default::default()
+        };
+        if options.compare {
+            for id in ids {
+                let Some(captured) = capture.content(frame, id, lampas_model::ContentStage::End)
+                else {
+                    continue;
+                };
+                let Some(actual_data) = actual.get(&id) else {
+                    continue;
+                };
+                comparison.resources += 1;
+                comparison.bytes += actual_data.len() as u64;
+                if actual_data.as_slice() != captured {
+                    comparison.identical = false;
+                    let differing = actual_data
+                        .iter()
+                        .zip(captured.iter())
+                        .filter(|(left, right)| left != right)
+                        .count() as u64
+                        + actual_data.len().abs_diff(captured.len()) as u64;
+                    comparison.differing += differing;
+                    comparison.differing_resources.push(id.raw());
+                }
+            }
+        }
+        let readback = requested
+            .iter()
+            .filter_map(|id| actual.get(id).map(|data| (*id, data.clone())))
+            .collect();
+        (comparison, readback)
     };
-    let validation = scene.validation();
-    let _ = started.elapsed();
-    Ok(Comparison {
-        resources,
-        bytes,
-        differing,
-        differing_resources,
-        identical: differing == 0,
-        validation,
-        ..Default::default()
+    comparison.validation = scene.validation();
+    Ok(ReplayOutcome {
+        comparison,
+        readback,
     })
 }
 

@@ -217,6 +217,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         Command::Replay {
             capture,
             out,
+            force,
             validate,
             skip_compare,
             event,
@@ -230,15 +231,53 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            if out.is_some() || event.is_some() || image.is_some() {
-                return Err(Error::Direct3D(FileError::Windows(
-                    "Direct3D 12 replay supports only --frame, --skip-compare and --validate"
-                        .to_owned(),
-                )));
-            }
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
+            let query = lampas_query_adapter::direct3d::query_frame(&data, index);
+            let boundary = match event {
+                Some(event) => {
+                    if query.event(*event).is_none() {
+                        return Err(Error::MissingEvent {
+                            path: capture.clone(),
+                            event: *event,
+                        });
+                    }
+                    if !edit.is_empty() {
+                        return Err(Error::Direct3D(FileError::InvalidOverride(
+                            "content edits by event cannot be combined with a replay boundary"
+                                .to_owned(),
+                        )));
+                    }
+                    Some(*event)
+                }
+                None => None,
+            };
+            let target = match image {
+                Some(id) => {
+                    let resource = ObjectId::from_raw(*id);
+                    if !data.resources.contains_key(&resource) {
+                        return Err(Error::MissingResource {
+                            path: capture.clone(),
+                            resource: *id,
+                        });
+                    }
+                    Some(resource)
+                }
+                None => match boundary {
+                    Some(event) => query
+                        .written_image(event)
+                        .or_else(|| data.presented_image(index)),
+                    None if out.is_some() => data.presented_image(index),
+                    None => None,
+                },
+            };
+            if out.is_some() && target.is_none() {
+                return Err(match boundary {
+                    Some(event) => Error::MissingEventTarget { event },
+                    None => Error::NoPresentedImage(capture.clone()),
+                });
+            }
             let mut override_lines = Vec::new();
             for spec in shader {
                 let (target, path) = crate::parse_target_file("--shader", spec)
@@ -268,22 +307,65 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     id.raw()
                 ));
             }
-            let compare = !*skip_compare && override_lines.is_empty();
-            let comparison = lampas_direct3d::windows::replay(&data, index, compare, *validate)?;
+            let compare = boundary.is_none() && !*skip_compare && override_lines.is_empty();
+            let outcome = lampas_direct3d::windows::replay(
+                &data,
+                index,
+                &lampas_direct3d::windows::ReplayOptions {
+                    compare,
+                    validate: *validate,
+                    boundary,
+                    readback: target.into_iter().collect(),
+                },
+            )?;
+            let comparison = &outcome.comparison;
             if compare && !comparison.identical {
                 return Err(Error::ReplayMismatch {
                     differing: comparison.differing,
                     total: comparison.bytes,
                 });
             }
+            let selection = crate::content::Selection::flat();
+            let mut image_line = None;
+            if let Some(target) = target
+                && let Some(bytes) = outcome.readback.get(&target)
+                && let Some(summary) =
+                    crate::direct3d_content::describe_data(&data, target, bytes, selection)?
+            {
+                image_line = Some(format!(
+                    "image {} {}x{} {} {}\n",
+                    target.raw(),
+                    summary.width,
+                    summary.height,
+                    summary.format.name(),
+                    summary.aspect.name()
+                ));
+            }
+            if let (Some(path), Some(target)) = (out.as_ref(), target)
+                && let Some(bytes) = outcome.readback.get(&target)
+            {
+                crate::direct3d_content::export_data(
+                    &data, target, bytes, selection, path, *force,
+                )?;
+            }
             let mut text = format!(
-                "replay {}\napi Direct3D 12\nframe {}\nresources {}\nbytes {}\n",
+                "replay {}\napi Direct3D 12\nframe {}\n",
                 capture.display(),
-                index,
-                comparison.resources,
-                comparison.bytes
+                index
             );
-            if *skip_compare {
+            if let Some(event) = boundary {
+                text.push_str(&format!("boundary {event}\n"));
+            }
+            if let Some(line) = image_line {
+                text.push_str(&line);
+            }
+            text.push_str(&format!(
+                "resources {}\nbytes {}\n",
+                comparison.resources, comparison.bytes
+            ));
+            if boundary.is_some() {
+                text.push_str("compare notApplicable boundary\n");
+            } else if *skip_compare {
                 text.push_str("compare skipped\n");
             } else if !override_lines.is_empty() {
                 text.push_str("compare skipped\n");
@@ -301,6 +383,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             for line in &override_lines {
                 text.push_str(line);
+            }
+            if let Some(path) = out {
+                text.push_str(&format!("output {}\n", path.display()));
             }
             if let Some(validation) = &comparison.validation {
                 text.push_str(&format!("validation errors {}\n", validation.errors));

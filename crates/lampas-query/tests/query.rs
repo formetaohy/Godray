@@ -73,6 +73,10 @@ fn texture_frame() -> Frame {
 #[test]
 fn usage_and_history_follow_neutral_accesses() {
     let frame = texture_frame();
+    assert_eq!(frame.written_image(1), None);
+    assert_eq!(frame.written_image(2), Some(id(4)));
+    assert_eq!(frame.written_image(3), Some(id(4)));
+    assert_eq!(frame.written_image(4), None);
     let usage = lampas_query::usage(&frame, id(4)).unwrap();
     assert_eq!(usage.resource.kind, "texture2d");
     assert_eq!(usage.rows.len(), 4);

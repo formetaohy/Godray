@@ -743,7 +743,8 @@ pub fn history_text(
         y,
     )?;
     history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
-    let mut out = crate::query_report::history_text(&history, events_limit);
+    crate::history::populate_unprobed(&mut history, events_limit);
+    let mut out = crate::query_report::history_text(&history);
     if validate {
         let output = lampas_metal::replay(capture, frame, false, true, None)?;
         if let Some(validation) = output.comparison.validation {

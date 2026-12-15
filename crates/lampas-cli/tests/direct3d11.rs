@@ -880,6 +880,32 @@ fn direct3d11_replay_validates_content_override_shape() {
         "{}",
         reply.text
     );
+    let missing_event = run_command(format!("replay {quoted_capture} --event 99"));
+    assert_eq!(missing_event.code, 1, "{}", missing_event.text);
+    assert!(
+        missing_event.text.contains("has no event 99"),
+        "{}",
+        missing_event.text
+    );
+    let missing_image = run_command(format!("replay {quoted_capture} --image 99"));
+    assert_eq!(missing_image.code, 1, "{}", missing_image.text);
+    assert!(
+        missing_image.text.contains("has no resource 99"),
+        "{}",
+        missing_image.text
+    );
+    let boundary_edit = run_command(format!(
+        "replay {quoted_capture} --event 1 --edit 1:4={}",
+        quoted(&edit)
+    ));
+    assert_eq!(boundary_edit.code, 1, "{}", boundary_edit.text);
+    assert!(
+        boundary_edit
+            .text
+            .contains("content edits by event cannot be combined with a replay boundary"),
+        "{}",
+        boundary_edit.text
+    );
 }
 
 #[test]
@@ -1191,7 +1217,14 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         usage.text
     );
     assert!(
-        usage.text.contains("7 write render-targets 1 depth none"),
+        usage.text.contains("7 state render-targets 1 depth none"),
+        "{}",
+        usage.text
+    );
+    assert!(
+        usage
+            .text
+            .contains("9 write draw-indexed indices 3 first-index 0 base-vertex 0"),
         "{}",
         usage.text
     );
@@ -1227,7 +1260,7 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
     for expected in [
         "image 4 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 1,0",
         "mip=0 layer=0 aspect=color samples=1 writers=2",
-        "event 7 event \"render-targets 1 depth none\"",
+        "event 9 draw \"draw-indexed indices 3 first-index 0 base-vertex 0\"",
         "event 10 clear",
         "firstChange -",
     ] {

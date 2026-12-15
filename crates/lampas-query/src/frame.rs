@@ -238,6 +238,20 @@ impl Frame {
     pub fn event(&self, event: u32) -> Option<&Event> {
         self.events.iter().find(|candidate| candidate.id == event)
     }
+
+    pub fn written_image(&self, event: u32) -> Option<ObjectId> {
+        let event = self.event(event)?;
+        event
+            .accesses
+            .iter()
+            .filter(|access| access.access.is_write())
+            .find_map(|access| {
+                self.resources
+                    .get(&access.resource)
+                    .filter(|info| info.pixel.is_some())
+                    .map(|info| info.id)
+            })
+    }
 }
 
 #[derive(Clone, Debug)]

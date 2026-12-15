@@ -21,6 +21,7 @@ use crate::windows::multisample::{
 };
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
+use crate::windows::{ReplayOptions, ReplayOutcome};
 
 #[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
@@ -6111,12 +6112,11 @@ fn run_commands_until(
     capture: &Capture,
     frame: u32,
     frame_entry: &Frame,
-    stop_before: Option<u32>,
+    stop_after: Option<u32>,
 ) -> Result<(), Error> {
     let mut event = 0u32;
-    let mut stopped = false;
     for submission in &frame_entry.submissions {
-        if stopped {
+        if stop_after.is_some_and(|limit| event >= limit) {
             break;
         }
         match submission {
@@ -6146,8 +6146,8 @@ fn run_commands_until(
                 if commands.is_empty() {
                     continue;
                 }
-                let allowed = match stop_before {
-                    Some(limit) => usize::try_from(limit.saturating_sub(event + 1))
+                let allowed = match stop_after {
+                    Some(limit) => usize::try_from(limit - event)
                         .unwrap_or(usize::MAX)
                         .min(commands.len()),
                     None => commands.len(),
@@ -6183,9 +6183,6 @@ fn run_commands_until(
                 let raw = Interface::as_raw(&list);
                 unsafe { execute_lists(&queue_object, &[raw]) };
                 state.in_flight.push((allocator, list));
-                if allowed < commands.len() {
-                    stopped = true;
-                }
             }
             md::Submission::Signal {
                 queue,
@@ -6227,148 +6224,53 @@ fn run_commands_until(
     Ok(())
 }
 
-fn read_buffer_contents(
+enum PendingRead {
+    Buffer {
+        id: ObjectId,
+        readback: ID3D12Resource,
+        size: u64,
+    },
+    Texture {
+        id: ObjectId,
+        readback: ID3D12Resource,
+        layouts: Vec<crate::windows::texture::TextureLayout>,
+        total: u64,
+    },
+    Msaa {
+        id: ObjectId,
+        readback: ID3D12Resource,
+        output: ID3D12Resource,
+        temp: Option<ID3D12Resource>,
+        srvs: ExtractSrvSet,
+        plan: MsaaPlan,
+    },
+}
+
+fn read_contents(
     state: &mut ReplayState,
-    buffers: &[ObjectId],
+    ids: &[ObjectId],
 ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
     let mut direct = BTreeMap::new();
     let mut pending = Vec::new();
-    for &id in buffers {
-        if direct.contains_key(&id) || pending.iter().any(|(candidate, _, _)| *candidate == id) {
+    let mut seen = BTreeSet::new();
+    for &id in ids {
+        if !seen.insert(id) {
             continue;
         }
         let entry = state
             .resources
             .get(&id)
             .ok_or(Error::MissingResource { resource: id.raw() })?;
-        let Some(size) = entry.desc.buffer_size() else {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 resource {} is not a buffer",
-                id.raw()
-            )));
-        };
-        if entry.desc.heap != md::HeapType::Default {
-            let mut data = map_read(&entry.resource, size)?;
-            state.relocation.inverse(&mut data, 0);
-            direct.insert(id, data);
-            continue;
-        }
-        if size == 0 {
-            direct.insert(id, Vec::new());
-            continue;
-        }
-        let readback = create_buffer(
-            &state.device,
-            md::HeapType::Readback,
-            size,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )?;
-        pending.push((id, readback, size));
-    }
-    if !pending.is_empty() {
-        state.internal.begin()?;
-        let list = state.internal.list.clone();
-        for (id, readback, size) in &pending {
-            let entry = state
-                .resources
-                .get(id)
-                .ok_or(Error::MissingResource { resource: id.raw() })?;
-            let raw = Interface::as_raw(&entry.resource);
-            let current = entry
-                .states
-                .first()
-                .copied()
-                .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
-            let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
-            if current != copy_source {
-                let barrier = transition_barrier(raw, 0, current, copy_source, 0);
-                unsafe { list.ResourceBarrier(&[barrier]) };
-            }
-            unsafe { list.CopyBufferRegion(readback, 0, &entry.resource, 0, *size) };
-            if current != copy_source {
-                let barrier = transition_barrier(raw, 0, copy_source, current, 0);
-                unsafe { list.ResourceBarrier(&[barrier]) };
-            }
-        }
-        state.internal.close()?;
-        state.internal.finish()?;
-        for (id, readback, size) in pending {
-            let mut data = map_read(&readback, size)?;
-            state.relocation.inverse(&mut data, 0);
-            direct.insert(id, data);
-        }
-    }
-    Ok(direct)
-}
-
-pub fn read_buffers_at_event(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-    validate: bool,
-    buffers: &[ObjectId],
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let frame_ref = capture.check_replayable(frame)?;
-    let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
-    upload_start(&mut state, capture, frame)?;
-    run_commands_until(&mut state, capture, frame, frame_ref, Some(event))?;
-    read_buffer_contents(&mut state, buffers)
-}
-
-fn compare_end(
-    state: &mut ReplayState,
-    capture: &Capture,
-    frame: u32,
-    compare: bool,
-) -> Result<Comparison, Error> {
-    enum Pending {
-        Buffer {
-            id: ObjectId,
-            readback: ID3D12Resource,
-            size: u64,
-        },
-        Texture {
-            id: ObjectId,
-            readback: ID3D12Resource,
-            layouts: Vec<crate::windows::texture::TextureLayout>,
-            total: u64,
-        },
-        Msaa {
-            id: ObjectId,
-            readback: ID3D12Resource,
-            output: ID3D12Resource,
-            temp: Option<ID3D12Resource>,
-            srvs: ExtractSrvSet,
-            plan: MsaaPlan,
-        },
-    }
-    let ids: Vec<ObjectId> = capture
-        .contents
-        .keys()
-        .filter(|(candidate, _, stage)| *candidate == frame && *stage == ContentStage::End)
-        .map(|(_, resource, _)| *resource)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut direct = BTreeMap::new();
-    let mut pending = Vec::new();
-    for id in &ids {
-        let entry = state
-            .resources
-            .get(id)
-            .ok_or(Error::MissingResource { resource: id.raw() })?;
         if entry.desc.is_buffer() {
             let size = entry.desc.buffer_size().unwrap_or(0);
             if entry.desc.heap != md::HeapType::Default {
                 let mut data = map_read(&entry.resource, size)?;
                 state.relocation.inverse(&mut data, 0);
-                direct.insert(*id, data);
+                direct.insert(id, data);
                 continue;
             }
             if size == 0 {
-                direct.insert(*id, Vec::new());
+                direct.insert(id, Vec::new());
                 continue;
             }
             let readback = create_buffer(
@@ -6377,11 +6279,7 @@ fn compare_end(
                 size,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
-            pending.push(Pending::Buffer {
-                id: *id,
-                readback,
-                size,
-            });
+            pending.push(PendingRead::Buffer { id, readback, size });
         } else if entry.desc.sample_count() > 1 {
             let plan = multisample::plan(&entry.desc).map_err(Error::Windows)?;
             let total = plan.layout.total_bytes;
@@ -6401,8 +6299,8 @@ fn compare_end(
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
-            pending.push(Pending::Msaa {
-                id: *id,
+            pending.push(PendingRead::Msaa {
+                id,
                 readback,
                 output,
                 temp,
@@ -6418,8 +6316,8 @@ fn compare_end(
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
-            pending.push(Pending::Texture {
-                id: *id,
+            pending.push(PendingRead::Texture {
+                id,
                 readback,
                 layouts,
                 total,
@@ -6433,7 +6331,7 @@ fn compare_end(
         let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
         for item in &pending {
             match item {
-                Pending::Buffer { id, readback, size } => {
+                PendingRead::Buffer { id, readback, size } => {
                     let entry = state.resources.get(id).expect("replay resource exists");
                     let raw = Interface::as_raw(&entry.resource);
                     let current = entry.states.first().copied().unwrap_or(0);
@@ -6448,7 +6346,7 @@ fn compare_end(
                         unsafe { list.ResourceBarrier(&[barrier]) };
                     }
                 }
-                Pending::Texture {
+                PendingRead::Texture {
                     id,
                     readback,
                     layouts,
@@ -6537,7 +6435,7 @@ fn compare_end(
                         }
                     }
                 }
-                Pending::Msaa {
+                PendingRead::Msaa {
                     id,
                     readback,
                     output,
@@ -6661,7 +6559,7 @@ fn compare_end(
     let mut actual = direct;
     for item in pending {
         match item {
-            Pending::Buffer { id, readback, size } => {
+            PendingRead::Buffer { id, readback, size } => {
                 let mut data = map_read(&readback, size)?;
                 if state
                     .resources
@@ -6672,7 +6570,7 @@ fn compare_end(
                 }
                 actual.insert(id, data);
             }
-            Pending::Texture {
+            PendingRead::Texture {
                 id,
                 readback,
                 layouts,
@@ -6684,43 +6582,105 @@ fn compare_end(
                     pack_canonical(&mapped, &layouts).map_err(Error::Windows)?,
                 );
             }
-            Pending::Msaa {
+            PendingRead::Msaa {
                 id, readback, plan, ..
             } => {
                 actual.insert(id, map_read(&readback, plan.layout.total_bytes)?);
             }
         }
     }
-    let mut comparison = Comparison {
-        identical: true,
-        ..Default::default()
-    };
-    for id in ids {
-        let Some(captured) = capture.content(frame, id, ContentStage::End) else {
-            continue;
-        };
-        let Some(actual) = actual.get(&id) else {
-            continue;
-        };
-        comparison.resources += 1;
-        comparison.bytes += actual.len() as u64;
-        if actual.as_slice() != captured {
-            comparison.identical = false;
-            let differing = actual
-                .iter()
-                .zip(captured.iter())
-                .filter(|(left, right)| left != right)
-                .count() as u64
-                + actual.len().abs_diff(captured.len()) as u64;
-            comparison.differing += differing;
-            comparison.differing_resources.push(id.raw());
+    Ok(actual)
+}
+
+pub fn replay(
+    capture: &Capture,
+    frame: u32,
+    options: &ReplayOptions,
+) -> Result<ReplayOutcome, Error> {
+    if options.boundary.is_some()
+        && capture
+            .event_edits
+            .keys()
+            .any(|(edit_frame, _, _)| *edit_frame == frame)
+    {
+        return Err(Error::Windows(
+            "content edits by event cannot be combined with a replay boundary".to_owned(),
+        ));
+    }
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut state = ReplayState::create(capture, frame, options.validate)?;
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    upload_start(&mut state, capture, frame)?;
+    let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
+    let requested_ids: Vec<ObjectId> = requested.iter().copied().collect();
+    let (mut comparison, readback) = if let Some(boundary) = options.boundary {
+        run_commands_until(&mut state, capture, frame, frame_ref, Some(boundary))?;
+        let actual = read_contents(&mut state, &requested_ids)?;
+        (
+            Comparison {
+                identical: true,
+                ..Default::default()
+            },
+            actual,
+        )
+    } else {
+        run_commands(&mut state, capture, frame, frame_ref)?;
+        let mut ids: BTreeSet<ObjectId> = requested.clone();
+        if options.compare {
+            ids.extend(
+                capture
+                    .contents
+                    .keys()
+                    .filter(|(candidate, _, stage)| {
+                        *candidate == frame && *stage == ContentStage::End
+                    })
+                    .map(|(_, resource, _)| *resource),
+            );
         }
-    }
-    if !compare {
-        comparison.identical = true;
-    }
+        let ids: Vec<ObjectId> = ids.into_iter().collect();
+        let actual = read_contents(&mut state, &ids)?;
+        let mut comparison = Comparison {
+            identical: true,
+            ..Default::default()
+        };
+        if options.compare {
+            for id in ids {
+                let Some(captured) = capture.content(frame, id, ContentStage::End) else {
+                    continue;
+                };
+                let Some(actual_data) = actual.get(&id) else {
+                    continue;
+                };
+                comparison.resources += 1;
+                comparison.bytes += actual_data.len() as u64;
+                if actual_data.as_slice() != captured {
+                    comparison.identical = false;
+                    let differing = actual_data
+                        .iter()
+                        .zip(captured.iter())
+                        .filter(|(left, right)| left != right)
+                        .count() as u64
+                        + actual_data.len().abs_diff(captured.len()) as u64;
+                    comparison.differing += differing;
+                    comparison.differing_resources.push(id.raw());
+                }
+            }
+        }
+        let readback = requested
+            .iter()
+            .filter_map(|id| actual.get(id).map(|data| (*id, data.clone())))
+            .collect();
+        (comparison, readback)
+    };
     comparison.warnings = state.warnings.clone();
-    Ok(comparison)
+    if let Some(info) = &state.info_queue {
+        comparison.validation = Some(collect_validation(info)?);
+    }
+    Ok(ReplayOutcome {
+        comparison,
+        readback,
+    })
 }
 
 pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {
@@ -6770,23 +6730,4 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
         total_nanos,
         validation,
     })
-}
-
-pub fn replay(
-    capture: &Capture,
-    frame: u32,
-    compare: bool,
-    validate: bool,
-) -> Result<Comparison, Error> {
-    let frame_ref = capture.check_replayable(frame)?;
-    let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
-    upload_start(&mut state, capture, frame)?;
-    run_commands(&mut state, capture, frame, frame_ref)?;
-    let mut comparison = compare_end(&mut state, capture, frame, compare)?;
-    if let Some(info) = &state.info_queue {
-        comparison.validation = Some(collect_validation(info)?);
-    }
-    Ok(comparison)
 }

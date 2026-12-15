@@ -3,6 +3,7 @@ use lampas_direct3d::file::Capture;
 use lampas_image::{ImageAspect, ImageView, PixelFormat, mip_extent};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
+use lampas_query::HistoryReading;
 
 use crate::Error;
 use crate::io::d3d_error;
@@ -202,6 +203,80 @@ pub fn sample_pixel(
         .texel_rgba32f([x, y])
         .map_err(|error| d3d_error(format!("Direct3D 12 pixel read failed: {error}")))?;
     Ok(Some(value))
+}
+
+pub fn pixel_readings(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
+    selection: Selection,
+    x: u32,
+    y: u32,
+) -> Result<Vec<HistoryReading>, Error> {
+    let entry = capture.resource(resource)?;
+    let md::ResourceKind::Texture(texture) = &entry.resource.kind else {
+        return Err(d3d_error(format!(
+            "Direct3D 12 resource {} is a buffer and has no pixels",
+            resource.raw()
+        )));
+    };
+    let slices = texture_slices(&entry.resource, data)?;
+    let samples = texture.sample_count.max(1);
+    let mut readings = Vec::with_capacity(samples as usize);
+    for sample in 0..samples {
+        let selected = select_slice(
+            &slices,
+            resource.raw(),
+            Selection {
+                sample,
+                ..selection
+            },
+        )?;
+        let layout = selected
+            .format
+            .aspect_layout(selected.aspect)
+            .ok_or_else(|| {
+                d3d_error(format!(
+                    "Direct3D 12 format {} has no {} aspect",
+                    selected.format,
+                    selected.aspect.name()
+                ))
+            })?;
+        let window = layout
+            .texel_window(selected.aspect, selected.extent, x, y)
+            .ok_or_else(|| {
+                d3d_error(format!(
+                    "Direct3D 12 pixel {x},{y} lies outside {}x{}",
+                    selected.extent[0], selected.extent[1]
+                ))
+            })?;
+        let offset = window
+            .layer_offset(selected.row_pitch)
+            .ok_or_else(|| d3d_error("Direct3D 12 pixel offset overflow"))?;
+        let start = usize::try_from(offset)
+            .map_err(|_| d3d_error("Direct3D 12 pixel offset does not fit this host"))?;
+        let end = start
+            .checked_add(window.element_bytes as usize)
+            .ok_or_else(|| d3d_error("Direct3D 12 pixel offset overflow"))?;
+        let bytes = selected
+            .data
+            .get(start..end)
+            .ok_or_else(|| d3d_error("Direct3D 12 texture content is truncated for the pixel"))?;
+        let reading = lampas_frame::history::Reading::of(
+            resource,
+            bytes,
+            selected.format,
+            selected.aspect,
+            window,
+        )
+        .map_err(|error| d3d_error(format!("Direct3D 12 pixel history read failed: {error}")))?;
+        readings.push(HistoryReading::new(
+            reading.bytes(),
+            reading.value(),
+            reading.channels(),
+        ));
+    }
+    Ok(readings)
 }
 
 pub fn select_slice<'a, 'b>(
