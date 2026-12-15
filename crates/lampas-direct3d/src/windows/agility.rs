@@ -1,24 +1,48 @@
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Device14_Vtbl,
-    ID3D12GraphicsCommandList10_Vtbl, ID3D12ShaderCacheSession_Vtbl,
+    D3D12_BARRIER_GROUP, D3D12_BOX, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_SAMPLER_DESC2,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12Device14_Vtbl,
+    ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl, ID3D12RootSignature_Vtbl,
+    ID3D12ShaderCacheSession_Vtbl,
 };
 use windows::core::{GUID, HRESULT};
 
 pub const IID_DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 pub const IID_DEVICE16: GUID = GUID::from_u128(0xb34a50dd_e102_428f_82a0_82294a27bbe6);
 pub const IID_DEVICE17: GUID = GUID::from_u128(0x42f64b44_6264_4a04_b644_34ff8d280c1a);
+pub const IID_DEVICE_TOOLS2: GUID = GUID::from_u128(0x0edb4324_20a7_45ed_8016_c317a073be33);
+pub const IID_DEVICE_DUMP_FILE: GUID = GUID::from_u128(0xdb82bfed_784d_40ea_aebf_08bcd7f0a9e4);
+pub const IID_ROOT_SIGNATURE1: GUID = GUID::from_u128(0xc390bd7d_9142_4a95_b072_6d3439ade5c4);
+pub const IID_PIPELINE_STATE1: GUID = GUID::from_u128(0x5646804c_9638_48f7_9182_b3ee5a6b60fb);
+pub const IID_STATE_OBJECT_PROPERTIES2: GUID =
+    GUID::from_u128(0xd5e82917_f0f1_44cf_ae5e_ce222dd0b884);
 pub const IID_GRAPHICS_COMMAND_LIST11: GUID =
     GUID::from_u128(0x823aee5b_c932_4b15_b4c4_4a28e7c34dea);
 pub const IID_GRAPHICS_COMMAND_LIST12: GUID =
     GUID::from_u128(0x9524ea5e_c1b0_4fe5_a203_a75abc5d8e3a);
+pub const IID_GRAPHICS_COMMAND_LIST13: GUID =
+    GUID::from_u128(0x6d12206e_d404_44f7_9d86_5495f87c6f3f);
 pub const IID_SHADER_CACHE_SESSION1: GUID = GUID::from_u128(0x1c5789ff_9203_490f_b971_984acf1eb5fe);
 pub const IID_APPLICATION_IDENTITY: GUID = GUID::from_u128(0x82dc6c85_727b_4a8d_9169_db6ce3e975a0);
 pub const CLSID_APPLICATION_IDENTITY: GUID =
     GUID::from_u128(0x08d8e1e8_75a6_42a7_bf3a_d05fe529c47c);
+pub const CLSID_DEBUG: GUID = GUID::from_u128(0xf2352aeb_dd84_49fe_b97b_a9dcfdcc1b4f);
+pub const IID_DEBUG: GUID = GUID::from_u128(0x344488b7_6846_474b_b989_f027448245e0);
+pub const IID_DEBUG1: GUID = GUID::from_u128(0xaffaa4ca_63fe_4d8e_b8ad_159000af4304);
+pub const IID_DEBUG2: GUID = GUID::from_u128(0x93a665c4_a3b2_4e5d_b692_a26ae14e3374);
+pub const IID_DEBUG3: GUID = GUID::from_u128(0x5cf4e58f_f671_4ff1_a542_3686e3d153d1);
+pub const IID_DEBUG4: GUID = GUID::from_u128(0x014b816e_9ec5_4a2f_a845_ffbe441ce13a);
+pub const IID_DEBUG5: GUID = GUID::from_u128(0x548d6b12_09fa_40e0_9069_5dcd589a52c9);
+pub const IID_DEBUG6: GUID = GUID::from_u128(0x82a816d6_5d01_4157_97d0_4975463fd1ed);
+pub const IID_DEBUG7: GUID = GUID::from_u128(0x31d409f9_22b4_409d_9c44_f72da8a2ba61);
+pub const DEBUG_INTERFACES: [GUID; 8] = [
+    IID_DEBUG, IID_DEBUG1, IID_DEBUG2, IID_DEBUG3, IID_DEBUG4, IID_DEBUG5, IID_DEBUG6, IID_DEBUG7,
+];
 
 pub const DEVICE15_BASE: usize = size_of::<ID3D12Device14_Vtbl>() / 8;
 pub const DEVICE16_BASE: usize = DEVICE15_BASE + 11;
@@ -27,12 +51,29 @@ pub const DEVICE_SLOTS: usize = DEVICE17_BASE + 2;
 
 pub const COMMAND_LIST11_BASE: usize = size_of::<ID3D12GraphicsCommandList10_Vtbl>() / 8;
 pub const COMMAND_LIST12_BASE: usize = COMMAND_LIST11_BASE + 2;
-pub const COMMAND_LIST_SLOTS: usize = COMMAND_LIST12_BASE + 10;
+pub const COMMAND_LIST13_BASE: usize = COMMAND_LIST12_BASE + 10;
+pub const COMMAND_LIST_SLOTS: usize = COMMAND_LIST13_BASE + 1;
 
 pub const SHADER_CACHE_SESSION1_SLOTS: usize = size_of::<ID3D12ShaderCacheSession_Vtbl>() / 8 + 4;
+pub const ROOT_SIGNATURE_SLOTS: usize = size_of::<ID3D12RootSignature_Vtbl>() / 8;
+pub const ROOT_SIGNATURE1_SLOTS: usize = ROOT_SIGNATURE_SLOTS + 2;
+pub const PIPELINE_STATE_SLOTS: usize = size_of::<ID3D12PipelineState_Vtbl>() / 8;
+pub const PIPELINE_STATE1_SLOTS: usize = PIPELINE_STATE_SLOTS + 1;
+pub const STATE_OBJECT_PROPERTIES2_SLOTS: usize = 10;
+pub const DEVICE_TOOLS_SLOTS: usize = 8;
+pub const DEVICE_DUMP_FILE_SLOTS: usize = 8;
+pub const DEBUG7_SLOTS: usize = 11;
 
 pub const DEVICE15_REGISTER_TRIM_NOTIFICATION_CALLBACK: usize = 0;
 pub const DEVICE15_UNREGISTER_TRIM_NOTIFICATION_CALLBACK: usize = 1;
+pub const DEVICE15_TRY_CREATE_SHADER_RESOURCE_VIEW: usize = 2;
+pub const DEVICE15_TRY_CREATE_UNORDERED_ACCESS_VIEW: usize = 3;
+pub const DEVICE15_TRY_CREATE_CONSTANT_BUFFER_VIEW: usize = 4;
+pub const DEVICE15_TRY_CREATE_SAMPLER2: usize = 5;
+pub const DEVICE15_TRY_CREATE_RENDER_TARGET_VIEW: usize = 6;
+pub const DEVICE15_TRY_CREATE_DEPTH_STENCIL_VIEW: usize = 7;
+pub const DEVICE15_TRY_CREATE_SAMPLER_FEEDBACK_UNORDERED_ACCESS_VIEW: usize = 8;
+pub const DEVICE15_CREATE_QUERY_HEAP1: usize = 9;
 pub const DEVICE15_RESOLVE_QUERY_DATA: usize = 10;
 pub const DEVICE16_GET_TEXTURE_LAYOUT_COUNT: usize = 0;
 pub const DEVICE16_GET_TEXTURE_LAYOUTS: usize = 1;
@@ -57,6 +98,42 @@ pub const COMMAND_LIST12_CLEAR_BOUND_DEPTH_STENCIL_VIEW: usize = 6;
 pub const COMMAND_LIST12_CLEAR_BOUND_RENDER_TARGET_VIEWS: usize = 7;
 pub const COMMAND_LIST12_CLEAR_TEXTURE_SUBRESOURCES: usize = 8;
 pub const COMMAND_LIST12_FILL_BUFFERS: usize = 9;
+pub const COMMAND_LIST13_CONVERT_LINEAR_ALGEBRA_MATRIX: usize = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinearAlgebraMatrixConversionDestInfo {
+    pub dest_size: u32,
+    pub dest_layout: u32,
+    pub dest_stride: u32,
+    pub num_rows: u32,
+    pub num_columns: u32,
+    pub dest_data_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinearAlgebraMatrixConversionSrcInfo {
+    pub src_size: u32,
+    pub src_data_type: u32,
+    pub src_layout: u32,
+    pub src_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinearAlgebraMatrixConversionData {
+    pub dest_va: u64,
+    pub src_va: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinearAlgebraMatrixConversionInfo {
+    pub dest_info: LinearAlgebraMatrixConversionDestInfo,
+    pub src_info: LinearAlgebraMatrixConversionSrcInfo,
+    pub data: LinearAlgebraMatrixConversionData,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -302,6 +379,11 @@ const _: () = {
     assert!(size_of::<TextureCopyDesc>() == 72);
     assert!(size_of::<ClearTextureDesc>() == 40);
     assert!(size_of::<FillBufferDesc>() == 48);
+    assert!(size_of::<LinearAlgebraMatrixConversionDestInfo>() == 24);
+    assert!(size_of::<LinearAlgebraMatrixConversionSrcInfo>() == 16);
+    assert!(size_of::<LinearAlgebraMatrixConversionData>() == 16);
+    assert!(size_of::<LinearAlgebraMatrixConversionInfo>() == 56);
+    assert!(align_of::<LinearAlgebraMatrixConversionInfo>() == 8);
 };
 
 unsafe fn slot_vtable(raw: *mut c_void) -> *const usize {
@@ -662,6 +744,275 @@ pub unsafe fn fill_buffers(list: *mut c_void, count: u32, descs: *const FillBuff
         ))
     };
     unsafe { function(list, count, descs) };
+}
+
+pub unsafe fn device15_try_create_shader_resource_view(
+    device: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_SHADER_RESOURCE_VIEW,
+        ))
+    };
+    unsafe { function(device, resource, desc, dest) }
+}
+
+pub unsafe fn device15_try_create_unordered_access_view(
+    device: *mut c_void,
+    resource: *mut c_void,
+    counter: *mut c_void,
+    desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_UNORDERED_ACCESS_VIEW,
+        ))
+    };
+    unsafe { function(device, resource, counter, desc, dest) }
+}
+
+pub unsafe fn device15_try_create_constant_buffer_view(
+    device: *mut c_void,
+    desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_CONSTANT_BUFFER_VIEW,
+        ))
+    };
+    unsafe { function(device, desc, dest) }
+}
+
+pub unsafe fn device15_try_create_sampler2(
+    device: *mut c_void,
+    desc: *const D3D12_SAMPLER_DESC2,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_SAMPLER_DESC2,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_SAMPLER2,
+        ))
+    };
+    unsafe { function(device, desc, dest) }
+}
+
+pub unsafe fn device15_try_create_render_target_view(
+    device: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_RENDER_TARGET_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_RENDER_TARGET_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_RENDER_TARGET_VIEW,
+        ))
+    };
+    unsafe { function(device, resource, desc, dest) }
+}
+
+pub unsafe fn device15_try_create_depth_stencil_view(
+    device: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_DEPTH_STENCIL_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_DEPTH_STENCIL_VIEW,
+        ))
+    };
+    unsafe { function(device, resource, desc, dest) }
+}
+
+pub unsafe fn device15_try_create_sampler_feedback_unordered_access_view(
+    device: *mut c_void,
+    targeted: *mut c_void,
+    feedback: *mut c_void,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_TRY_CREATE_SAMPLER_FEEDBACK_UNORDERED_ACCESS_VIEW,
+        ))
+    };
+    unsafe { function(device, targeted, feedback, dest) }
+}
+
+pub unsafe fn device15_create_query_heap1(
+    device: *mut c_void,
+    desc: *const D3D12_QUERY_HEAP_DESC,
+    flags: i32,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_QUERY_HEAP_DESC,
+        i32,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_CREATE_QUERY_HEAP1,
+        ))
+    };
+    unsafe { function(device, desc, flags, riid, output) }
+}
+
+pub unsafe fn device15_resolve_query_data(
+    device: *mut c_void,
+    heap: *mut c_void,
+    query_type: D3D12_QUERY_TYPE,
+    start_index: u32,
+    query_count: u32,
+    data: *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        D3D12_QUERY_TYPE,
+        u32,
+        u32,
+        *mut c_void,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(slot_function(
+            device,
+            DEVICE15_BASE + DEVICE15_RESOLVE_QUERY_DATA,
+        ))
+    };
+    unsafe { function(device, heap, query_type, start_index, query_count, data) }
+}
+
+pub unsafe fn command_list13_convert_linear_algebra_matrix(
+    list: *mut c_void,
+    desc: *const LinearAlgebraMatrixConversionInfo,
+    count: u32,
+) {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const LinearAlgebraMatrixConversionInfo,
+        u32,
+    ) = unsafe {
+        std::mem::transmute(slot_function(
+            list,
+            COMMAND_LIST13_BASE + COMMAND_LIST13_CONVERT_LINEAR_ALGEBRA_MATRIX,
+        ))
+    };
+    unsafe { function(list, desc, count) };
+}
+
+pub unsafe fn device_tools2_set_user_defined_annotation_mode(
+    object: *mut c_void,
+    mode: i32,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT =
+        unsafe { std::mem::transmute(slot_function(object, 6)) };
+    unsafe { function(object, mode) }
+}
+
+pub unsafe fn device_dump_file_configure(object: *mut c_void, options: u32) -> HRESULT {
+    let function: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT =
+        unsafe { std::mem::transmute(slot_function(object, 3)) };
+    unsafe { function(object, options) }
+}
+
+pub unsafe fn device_dump_file_retain(object: *mut c_void, retain: i32) {
+    let function: unsafe extern "system" fn(*mut c_void, i32) =
+        unsafe { std::mem::transmute(slot_function(object, 6)) };
+    unsafe { function(object, retain) };
+}
+
+pub unsafe fn debug7_set_enable_driver_reported_messages(object: *mut c_void, enable: i32) {
+    let function: unsafe extern "system" fn(*mut c_void, i32) =
+        unsafe { std::mem::transmute(slot_function(object, 10)) };
+    unsafe { function(object, enable) };
+}
+
+pub unsafe fn pipeline_state1_get_root_signature(
+    object: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(slot_function(object, PIPELINE_STATE_SLOTS)) };
+    unsafe { function(object, riid, output) }
+}
+
+pub unsafe fn state_object_properties2_get_global_root_signature_for_program(
+    object: *mut c_void,
+    name: *const u16,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const u16,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(slot_function(object, 8)) };
+    unsafe { function(object, name, riid, output) }
+}
+
+pub unsafe fn state_object_properties2_get_global_root_signature_for_shader(
+    object: *mut c_void,
+    name: *const u16,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const u16,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(slot_function(object, 9)) };
+    unsafe { function(object, name, riid, output) }
 }
 
 fn guid_bytes(guid: GUID) -> [u8; 16] {

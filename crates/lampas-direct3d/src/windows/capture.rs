@@ -41,6 +41,7 @@ pub(super) static ORIGINAL_CREATE_FACTORY_1: AtomicUsize = AtomicUsize::new(0);
 pub(super) static ORIGINAL_CREATE_FACTORY_2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GET_INTERFACE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_GET_DEBUG_INTERFACE: AtomicUsize = AtomicUsize::new(0);
 type WrapperEntry = (usize, Kind, u32);
 static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
 
@@ -98,6 +99,9 @@ enum Kind {
     ProtectedSession,
     ShaderCacheSession,
     ApplicationIdentity,
+    DeviceTools,
+    DeviceDumpFile,
+    Debug,
 }
 
 impl Kind {
@@ -122,6 +126,9 @@ impl Kind {
             Self::ProtectedSession => "protected resource session",
             Self::ShaderCacheSession => "shader cache session",
             Self::ApplicationIdentity => "application identity",
+            Self::DeviceTools => "device tools",
+            Self::DeviceDumpFile => "device dump file",
+            Self::Debug => "debug",
         }
     }
 }
@@ -271,6 +278,7 @@ struct State {
     shader_cache_sessions: BTreeMap<u32, usize>,
     default_psdb: Option<md::PsdbBinding>,
     psdb_default_used: bool,
+    dump_file: md::DumpFileConfig,
     shared_handles: BTreeMap<usize, SharedHandleTarget>,
     shared_names: BTreeMap<Vec<u16>, SharedHandleTarget>,
     internal: Option<Internal>,
@@ -433,6 +441,10 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         shader_cache_sessions: BTreeMap::new(),
         default_psdb: None,
         psdb_default_used: false,
+        dump_file: md::DumpFileConfig {
+            options: None,
+            retain: None,
+        },
         shared_handles: BTreeMap::new(),
         shared_names: BTreeMap::new(),
         internal: None,
@@ -474,6 +486,12 @@ unsafe fn install_export_hooks() -> Result<(), String> {
             name: b"D3D12GetInterface",
             replacement: get_interface_hook as *const () as usize,
             original: &ORIGINAL_GET_INTERFACE,
+        },
+        ExportHook {
+            library: "d3d12.dll",
+            name: b"D3D12GetDebugInterface",
+            replacement: get_debug_interface_hook as *const () as usize,
+            original: &ORIGINAL_GET_DEBUG_INTERFACE,
         },
         ExportHook {
             library: "d3d11.dll",
@@ -694,6 +712,11 @@ unsafe fn ordinal_hook_target(
                 get_interface_hook as *const () as usize,
                 &ORIGINAL_GET_INTERFACE,
             ),
+            (
+                b"D3D12GetDebugInterface",
+                get_debug_interface_hook as *const () as usize,
+                &ORIGINAL_GET_DEBUG_INTERFACE,
+            ),
         ]
     } else {
         &[
@@ -733,6 +756,11 @@ fn import_hook_target(module: &[u8], name: &[u8]) -> Option<(usize, &'static Ato
         Some((
             get_interface_hook as *const () as usize,
             &ORIGINAL_GET_INTERFACE,
+        ))
+    } else if module == b"d3d12.dll" && name == b"D3D12GetDebugInterface" {
+        Some((
+            get_debug_interface_hook as *const () as usize,
+            &ORIGINAL_GET_DEBUG_INTERFACE,
         ))
     } else if module == b"d3d11.dll" && name == b"D3D11CreateDevice" {
         Some((
@@ -874,14 +902,44 @@ unsafe extern "system" fn get_interface_hook(
     }
     let clsid_value = unsafe { *clsid };
     let riid_value = unsafe { *riid };
-    if clsid_value != agility::CLSID_APPLICATION_IDENTITY
-        || riid_value != agility::IID_APPLICATION_IDENTITY
+    if clsid_value == agility::CLSID_APPLICATION_IDENTITY
+        && riid_value == agility::IID_APPLICATION_IDENTITY
     {
+        let table = application_identity_table();
+        let wrapped = unsafe { wrap_object(raw, Kind::ApplicationIdentity, 0, table) };
+        unsafe { *output = wrapped };
         return result;
     }
-    let table = application_identity_table();
-    let wrapped = unsafe { wrap_object(raw, Kind::ApplicationIdentity, 0, table) };
-    unsafe { *output = wrapped };
+    if clsid_value == agility::CLSID_DEBUG && agility::DEBUG_INTERFACES.contains(&riid_value) {
+        let wrapped = unsafe { wrap_debug(raw) };
+        unsafe { *output = wrapped };
+    }
+    result
+}
+
+unsafe extern "system" fn get_debug_interface_hook(
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let original = ORIGINAL_GET_DEBUG_INTERFACE.load(Ordering::Acquire);
+    if original == 0 {
+        abort_capture("D3D12GetDebugInterface was called without a captured entry point");
+    }
+    let original: unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(original) };
+    let result = unsafe { original(riid, output) };
+    if result.0 < 0 || riid.is_null() || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let iid = unsafe { *riid };
+    if agility::DEBUG_INTERFACES.contains(&iid) {
+        let wrapped = unsafe { wrap_debug(raw) };
+        unsafe { *output = wrapped };
+    }
     result
 }
 
@@ -957,7 +1015,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         std::mem::offset_of!(ID3D12Device12_Vtbl, GetResourceAllocationInfo3) / 8,
         agility::DEVICE15_BASE + agility::DEVICE15_REGISTER_TRIM_NOTIFICATION_CALLBACK,
         agility::DEVICE15_BASE + agility::DEVICE15_UNREGISTER_TRIM_NOTIFICATION_CALLBACK,
-        agility::DEVICE15_BASE + agility::DEVICE15_RESOLVE_QUERY_DATA,
         agility::DEVICE16_BASE + agility::DEVICE16_GET_TEXTURE_LAYOUT_COUNT,
         agility::DEVICE16_BASE + agility::DEVICE16_GET_TEXTURE_LAYOUTS,
         agility::DEVICE16_BASE + agility::DEVICE16_GET_RESOURCE_ALLOCATION_INFO4,
@@ -1023,6 +1080,25 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         device_create_reserved_resource2 as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device11_Vtbl, CreateSampler2) / 8] =
         device_create_sampler2 as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_TRY_CREATE_SHADER_RESOURCE_VIEW] =
+        device15_try_create_shader_resource_view as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_TRY_CREATE_UNORDERED_ACCESS_VIEW] =
+        device15_try_create_unordered_access_view as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_TRY_CREATE_CONSTANT_BUFFER_VIEW] =
+        device15_try_create_constant_buffer_view as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_TRY_CREATE_SAMPLER2] =
+        device15_try_create_sampler2 as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_TRY_CREATE_RENDER_TARGET_VIEW] =
+        device15_try_create_render_target_view as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_TRY_CREATE_DEPTH_STENCIL_VIEW] =
+        device15_try_create_depth_stencil_view as *const () as usize;
+    table[agility::DEVICE15_BASE
+        + agility::DEVICE15_TRY_CREATE_SAMPLER_FEEDBACK_UNORDERED_ACCESS_VIEW] =
+        device15_try_create_sampler_feedback_unordered_access_view as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_CREATE_QUERY_HEAP1] =
+        device15_create_query_heap1 as *const () as usize;
+    table[agility::DEVICE15_BASE + agility::DEVICE15_RESOLVE_QUERY_DATA] =
+        device15_resolve_query_data as *const () as usize;
     table[std::mem::offset_of!(
         ID3D12Device14_Vtbl,
         CreateRootSignatureFromSubobjectInLibrary
@@ -1234,6 +1310,7 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
                 ID3D12GraphicsCommandList10::IID,
                 agility::IID_GRAPHICS_COMMAND_LIST11,
                 agility::IID_GRAPHICS_COMMAND_LIST12,
+                agility::IID_GRAPHICS_COMMAND_LIST13,
             ]);
         }
         Kind::Queue => {
@@ -1250,10 +1327,12 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         }
         Kind::RootSignature => {
             candidates.push(ID3D12RootSignature::IID);
+            candidates.push(agility::IID_ROOT_SIGNATURE1);
         }
         Kind::PipelineState => {
             candidates.push(ID3D12Pageable::IID);
             candidates.push(ID3D12PipelineState::IID);
+            candidates.push(agility::IID_PIPELINE_STATE1);
         }
         Kind::Fence => {
             candidates.push(ID3D12Pageable::IID);
@@ -1287,6 +1366,7 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             candidates.truncate(1);
             candidates.push(ID3D12StateObjectProperties::IID);
             candidates.push(ID3D12StateObjectProperties1::IID);
+            candidates.push(agility::IID_STATE_OBJECT_PROPERTIES2);
         }
         Kind::MetaCommand => {
             candidates.push(ID3D12Pageable::IID);
@@ -1306,6 +1386,18 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::ApplicationIdentity => {
             candidates.truncate(1);
             candidates.push(agility::IID_APPLICATION_IDENTITY);
+        }
+        Kind::DeviceTools => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_DEVICE_TOOLS2);
+        }
+        Kind::DeviceDumpFile => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_DEVICE_DUMP_FILE);
+        }
+        Kind::Debug => {
+            candidates.truncate(1);
+            candidates.extend(agility::DEBUG_INTERFACES);
         }
     }
     candidates
@@ -1432,14 +1524,44 @@ unsafe extern "system" fn wrapper_query_interface(
     }
     let wrapper = unsafe { wrapper_from(this) };
     let iid = unsafe { &*riid };
+    if wrapper.kind == Kind::Device {
+        let proxy = if *iid == agility::IID_DEVICE_TOOLS2 || *iid == agility::IID_DEVICE_DUMP_FILE {
+            unsafe { raw_query_interface_object(wrapper.inner, iid) }.map(|raw| {
+                let (kind, table) = if *iid == agility::IID_DEVICE_TOOLS2 {
+                    (Kind::DeviceTools, device_tools_table())
+                } else {
+                    (Kind::DeviceDumpFile, device_dump_file_table())
+                };
+                unsafe { wrap_object(raw, kind, 0, table) }
+            })
+        } else {
+            None
+        };
+        if let Some(proxy) = proxy {
+            unsafe { *output = proxy };
+            return HRESULT(0);
+        }
+    }
     if wrapper.kind == Kind::StateObject {
-        if *iid == ID3D12StateObjectProperties::IID || *iid == ID3D12StateObjectProperties1::IID {
+        if *iid == ID3D12StateObjectProperties::IID
+            || *iid == ID3D12StateObjectProperties1::IID
+            || *iid == agility::IID_STATE_OBJECT_PROPERTIES2
+        {
             let Some(raw) = (unsafe { raw_query_interface_object(wrapper.inner, iid) }) else {
                 return HRESULT(-2147467262);
             };
-            let properties1 =
-                unsafe { raw_query_interface(wrapper.inner, &ID3D12StateObjectProperties1::IID) };
-            let table = state_object_properties_table(properties1);
+            let version = if unsafe {
+                raw_query_interface(wrapper.inner, &agility::IID_STATE_OBJECT_PROPERTIES2)
+            } {
+                2
+            } else if unsafe {
+                raw_query_interface(wrapper.inner, &ID3D12StateObjectProperties1::IID)
+            } {
+                1
+            } else {
+                0
+            };
+            let table = state_object_properties_table(version);
             let proxy =
                 unsafe { wrap_object(raw, Kind::StateObjectProperties, wrapper.object_id, table) };
             unsafe { *output = proxy };
@@ -1462,15 +1584,56 @@ unsafe extern "system" fn wrapper_query_interface(
     }
 }
 
-fn state_object_properties_table(properties1: bool) -> Vec<usize> {
-    let slots = if properties1 { 8 } else { 7 };
+fn state_object_properties_table(version: u8) -> Vec<usize> {
+    let slots = match version {
+        2 => agility::STATE_OBJECT_PROPERTIES2_SLOTS,
+        1 => 8,
+        _ => 7,
+    };
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     table[3] = property_get_shader_identifier as *const () as usize;
-    if properties1 {
+    if version >= 1 {
         table[7] = property_get_program_identifier as *const () as usize;
+    }
+    if version >= 2 {
+        table[8] = property_get_global_root_signature_for_program as *const () as usize;
+        table[9] = property_get_global_root_signature_for_shader as *const () as usize;
     }
     set_common(&mut table);
     table
+}
+
+fn device_tools_table() -> Vec<usize> {
+    let mut table = (0..agility::DEVICE_TOOLS_SLOTS)
+        .map(forwarder)
+        .collect::<Vec<_>>();
+    table[6] = device_tools_set_annotation_mode as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+fn device_dump_file_table() -> Vec<usize> {
+    let mut table = (0..agility::DEVICE_DUMP_FILE_SLOTS)
+        .map(forwarder)
+        .collect::<Vec<_>>();
+    table[3] = device_dump_file_configure as *const () as usize;
+    table[6] = device_dump_file_retain as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+fn debug_table() -> Vec<usize> {
+    let mut table = (0..agility::DEBUG7_SLOTS)
+        .map(forwarder)
+        .collect::<Vec<_>>();
+    table[10] = debug_set_enable_driver_reported_messages as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe fn wrap_debug(raw: *mut c_void) -> *mut c_void {
+    let table = debug_table();
+    unsafe { wrap_object(raw, Kind::Debug, 0, table) }
 }
 
 unsafe fn read_wide_name(pointer: windows::core::PCWSTR) -> String {
@@ -1568,6 +1731,128 @@ unsafe extern "system" fn property_get_program_identifier(
                 data,
             )
         };
+    }
+}
+
+unsafe fn wrap_returned_root_signature(raw: *mut c_void) -> *mut c_void {
+    if raw.is_null() {
+        return raw;
+    }
+    let existing = {
+        let registry = wrapper_registry();
+        registry
+            .iter()
+            .find(|(_, entry)| entry.0 == raw as usize && entry.1 == Kind::RootSignature)
+            .map(|(pointer, _)| *pointer as *mut c_void)
+    };
+    if let Some(existing) = existing {
+        unsafe { wrapper_add_ref(existing) };
+        unsafe { raw_release(raw) };
+        existing
+    } else {
+        raw
+    }
+}
+
+unsafe extern "system" fn property_get_global_root_signature_for_program(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result = unsafe {
+        agility::state_object_properties2_get_global_root_signature_for_program(
+            wrapper.inner,
+            name.0,
+            riid,
+            output,
+        )
+    };
+    if result.0 >= 0 && !output.is_null() {
+        let raw = unsafe { *output };
+        let wrapped = unsafe { wrap_returned_root_signature(raw) };
+        unsafe { *output = wrapped };
+    }
+    result
+}
+
+unsafe extern "system" fn property_get_global_root_signature_for_shader(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result = unsafe {
+        agility::state_object_properties2_get_global_root_signature_for_shader(
+            wrapper.inner,
+            name.0,
+            riid,
+            output,
+        )
+    };
+    if result.0 >= 0 && !output.is_null() {
+        let raw = unsafe { *output };
+        let wrapped = unsafe { wrap_returned_root_signature(raw) };
+        unsafe { *output = wrapped };
+    }
+    result
+}
+
+unsafe extern "system" fn device_tools_set_annotation_mode(
+    this: *mut c_void,
+    mode: i32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result =
+        unsafe { agility::device_tools2_set_user_defined_annotation_mode(wrapper.inner, mode) };
+    if result.0 >= 0 {
+        let mut guard = state();
+        if !guard.finished {
+            guard.records.push(md::Record::AnnotationMode(mode as u32));
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn device_dump_file_configure(this: *mut c_void, options: u32) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result = unsafe { agility::device_dump_file_configure(wrapper.inner, options) };
+    if result.0 >= 0 {
+        let mut guard = state();
+        if !guard.finished {
+            guard.dump_file = guard.dump_file.with_options(options);
+            let config = guard.dump_file;
+            guard.records.push(md::Record::DumpFile(config));
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn device_dump_file_retain(this: *mut c_void, retain: windows::core::BOOL) {
+    let wrapper = unsafe { wrapper_from(this) };
+    unsafe { agility::device_dump_file_retain(wrapper.inner, i32::from(retain.as_bool())) };
+    let mut guard = state();
+    if !guard.finished {
+        guard.dump_file = guard.dump_file.with_retain(retain.as_bool());
+        let config = guard.dump_file;
+        guard.records.push(md::Record::DumpFile(config));
+    }
+}
+
+unsafe extern "system" fn debug_set_enable_driver_reported_messages(
+    this: *mut c_void,
+    enable: windows::core::BOOL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let enabled = enable.as_bool();
+    unsafe { agility::debug7_set_enable_driver_reported_messages(wrapper.inner, enabled as i32) };
+    let mut guard = state();
+    if !guard.finished {
+        guard
+            .records
+            .push(md::Record::DriverReportedMessages(enabled));
     }
 }
 
@@ -2433,6 +2718,8 @@ fn command_list_table() -> Vec<usize> {
         command_list_clear_texture_subresources as *const () as usize;
     table[agility::COMMAND_LIST12_BASE + agility::COMMAND_LIST12_FILL_BUFFERS] =
         command_list_fill_buffers as *const () as usize;
+    table[agility::COMMAND_LIST13_BASE + agility::COMMAND_LIST13_CONVERT_LINEAR_ALGEBRA_MATRIX] =
+        command_list_convert_linear_algebra_matrix as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -2536,9 +2823,7 @@ unsafe extern "system" fn device_create_root_signature(
         let id = guard.next_id;
         guard.next_id += 1;
         guard.root_signatures.insert(id, raw as usize);
-        let slots = std::mem::size_of::<ID3D12RootSignature_Vtbl>() / 8;
-        let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
-        set_common(&mut table);
+        let table = root_signature_table();
         drop(guard);
         let wrapped = unsafe { wrap_object(raw, Kind::RootSignature, id, table) };
         unsafe { *output = wrapped };
@@ -2564,19 +2849,48 @@ unsafe extern "system" fn device_create_root_signature(
             library: None,
         },
     });
-    let slots = std::mem::size_of::<ID3D12RootSignature_Vtbl>() / 8;
-    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
-    set_common(&mut table);
+    let table = root_signature_table();
     drop(guard);
     let wrapped = unsafe { wrap_object(raw, Kind::RootSignature, id, table) };
     unsafe { *output = wrapped };
     result
 }
 
-unsafe fn wrap_pipeline_state(raw: *mut c_void, id: u32) -> *mut c_void {
-    let slots = std::mem::size_of::<ID3D12PipelineState_Vtbl>() / 8;
-    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+fn root_signature_table() -> Vec<usize> {
+    let mut table = (0..agility::ROOT_SIGNATURE1_SLOTS)
+        .map(forwarder)
+        .collect::<Vec<_>>();
     set_common(&mut table);
+    table
+}
+
+fn pipeline_state_table() -> Vec<usize> {
+    let mut table = (0..agility::PIPELINE_STATE1_SLOTS)
+        .map(forwarder)
+        .collect::<Vec<_>>();
+    table[agility::PIPELINE_STATE_SLOTS] = pipeline_state1_get_root_signature as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn pipeline_state1_get_root_signature(
+    this: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result =
+        unsafe { agility::pipeline_state1_get_root_signature(wrapper.inner, riid, output) };
+    if result.0 >= 0 && !output.is_null() {
+        let raw = unsafe { *output };
+        let wrapped = unsafe { wrap_returned_root_signature(raw) };
+        unsafe { *output = wrapped };
+    }
+    result
+}
+
+unsafe fn wrap_pipeline_state(raw: *mut c_void, id: u32) -> *mut c_void {
+    let table = pipeline_state_table();
     unsafe { wrap_object(raw, Kind::PipelineState, id, table) }
 }
 
@@ -2609,9 +2923,7 @@ unsafe fn wrap_shared_target(target: SharedHandleTarget, raw: *mut c_void) -> *m
             unsafe { wrap_object(raw, Kind::CommandSignature, target.object_id, table) }
         }
         Kind::RootSignature => {
-            let slots = std::mem::size_of::<ID3D12RootSignature_Vtbl>() / 8;
-            let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
-            set_common(&mut table);
+            let table = root_signature_table();
             unsafe { wrap_object(raw, Kind::RootSignature, target.object_id, table) }
         }
         Kind::StateObject => {
@@ -3350,6 +3662,410 @@ unsafe extern "system" fn device_create_sampler_feedback_unordered_access_view(
     }
 }
 
+unsafe extern "system" fn device15_try_create_shader_resource_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let resource_id = unsafe { resolve_optional_resource(resource) };
+    let inner = if resource.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(resource) }.1
+    };
+    let result = unsafe {
+        agility::device15_try_create_shader_resource_view(wrapper.inner, inner, desc, dest)
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = (|| -> Result<(), String> {
+        let view_desc = if desc.is_null() {
+            None
+        } else {
+            let desc_ref = unsafe { &*desc };
+            let acceleration_structure = if desc_ref.ViewDimension
+                == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+            {
+                let location =
+                    unsafe { desc_ref.Anonymous.RaytracingAccelerationStructure.Location };
+                if location == 0 {
+                    None
+                } else {
+                    let (resource, offset) = guard.resolve_gpu_address(location)?;
+                    Some(lampas_model::direct3d::BufferAddress { resource, offset })
+                }
+            } else {
+                None
+            };
+            Some(view::srv_from_windows(desc_ref, acceleration_structure)?)
+        };
+        store_descriptor(
+            &mut guard,
+            dest,
+            md::Descriptor::ShaderResourceView {
+                resource: resource_id,
+                desc: view_desc,
+            },
+        )
+    })();
+    if let Err(message) = parsed {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_try_create_unordered_access_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    counter: *mut c_void,
+    desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let resource_id = unsafe { resolve_optional_resource(resource) };
+    let counter_id = unsafe { resolve_optional_resource(counter) };
+    let inner = if resource.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(resource) }.1
+    };
+    let counter_inner = if counter.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(counter) }.1
+    };
+    let result = unsafe {
+        agility::device15_try_create_unordered_access_view(
+            wrapper.inner,
+            inner,
+            counter_inner,
+            desc,
+            dest,
+        )
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = (|| -> Result<(), String> {
+        let view_desc = if desc.is_null() {
+            None
+        } else {
+            Some(view::uav_from_windows(unsafe { &*desc })?)
+        };
+        store_descriptor(
+            &mut guard,
+            dest,
+            md::Descriptor::UnorderedAccessView {
+                resource: resource_id,
+                counter_resource: counter_id,
+                desc: view_desc,
+            },
+        )
+    })();
+    if let Err(message) = parsed {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_try_create_constant_buffer_view(
+    this: *mut c_void,
+    desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result =
+        unsafe { agility::device15_try_create_constant_buffer_view(wrapper.inner, desc, dest) };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = (|| -> Result<(), String> {
+        let descriptor = if desc.is_null() {
+            md::Descriptor::ConstantBufferView {
+                buffer: None,
+                offset: 0,
+                size: 0,
+            }
+        } else {
+            let desc = unsafe { &*desc };
+            let (buffer, offset) = guard.resolve_gpu_address(desc.BufferLocation)?;
+            md::Descriptor::ConstantBufferView {
+                buffer: Some(buffer),
+                offset,
+                size: desc.SizeInBytes,
+            }
+        };
+        store_descriptor(&mut guard, dest, descriptor)
+    })();
+    if let Err(message) = parsed {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_try_create_sampler2(
+    this: *mut c_void,
+    desc: *const D3D12_SAMPLER_DESC2,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result = unsafe { agility::device15_try_create_sampler2(wrapper.inner, desc, dest) };
+    if result.0 < 0 {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 12 TryCreateSampler2 succeeded with a null descriptor");
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let descriptor = md::Descriptor::Sampler(view::sampler_from_windows2(unsafe { &*desc }));
+    if let Err(message) = store_descriptor(&mut guard, dest, descriptor) {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_try_create_render_target_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_RENDER_TARGET_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let resource_id = unsafe { resolve_optional_resource(resource) };
+    let inner = if resource.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(resource) }.1
+    };
+    let result = unsafe {
+        agility::device15_try_create_render_target_view(wrapper.inner, inner, desc, dest)
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = (|| -> Result<(), String> {
+        let view_desc = if desc.is_null() {
+            None
+        } else {
+            Some(view::rtv_from_windows(unsafe { &*desc })?)
+        };
+        store_descriptor(
+            &mut guard,
+            dest,
+            md::Descriptor::RenderTargetView {
+                resource: resource_id,
+                desc: view_desc,
+            },
+        )
+    })();
+    if let Err(message) = parsed {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_try_create_depth_stencil_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let resource_id = unsafe { resolve_optional_resource(resource) };
+    let inner = if resource.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(resource) }.1
+    };
+    let result = unsafe {
+        agility::device15_try_create_depth_stencil_view(wrapper.inner, inner, desc, dest)
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let parsed = (|| -> Result<(), String> {
+        let view_desc = if desc.is_null() {
+            None
+        } else {
+            Some(view::dsv_from_windows(unsafe { &*desc })?)
+        };
+        store_descriptor(
+            &mut guard,
+            dest,
+            md::Descriptor::DepthStencilView {
+                resource: resource_id,
+                desc: view_desc,
+            },
+        )
+    })();
+    if let Err(message) = parsed {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_try_create_sampler_feedback_unordered_access_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    feedback: *mut c_void,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let resource_id = unsafe { resolve_optional_resource(resource) };
+    let feedback_id = unsafe { resolve_optional_resource(feedback) };
+    let inner = if resource.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(resource) }.1
+    };
+    let feedback_inner = if feedback.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { resolve_resource(feedback) }.1
+    };
+    let result = unsafe {
+        agility::device15_try_create_sampler_feedback_unordered_access_view(
+            wrapper.inner,
+            inner,
+            feedback_inner,
+            dest,
+        )
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let descriptor = md::Descriptor::SamplerFeedbackUnorderedAccessView {
+        resource: resource_id,
+        feedback: feedback_id,
+    };
+    if let Err(message) = store_descriptor(&mut guard, dest, descriptor) {
+        drop(guard);
+        abort_capture(&message);
+    }
+    result
+}
+
+unsafe extern "system" fn device15_create_query_heap1(
+    this: *mut c_void,
+    desc: *const D3D12_QUERY_HEAP_DESC,
+    flags: i32,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let result =
+        unsafe { agility::device15_create_query_heap1(wrapper.inner, desc, flags, riid, output) };
+    if result.0 < 0 || output.is_null() || desc.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        let wrapped = unsafe {
+            wrap_passthrough(
+                raw,
+                Kind::QueryHeap,
+                std::mem::size_of::<ID3D12QueryHeap_Vtbl>() / 8,
+            )
+        };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    let source = unsafe { &*desc };
+    let model_desc = md::QueryHeapDesc {
+        query_type: source.Type.0 as u32,
+        count: source.Count,
+        node_mask: source.NodeMask,
+        flags: flags as u32,
+    };
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::QueryHeap {
+        id: object,
+        heap: model_desc,
+    });
+    unsafe { raw_add_ref(raw) };
+    let owned = unsafe { ID3D12QueryHeap::from_raw(raw) };
+    guard.query_heaps.insert(
+        id,
+        LiveQueryHeap {
+            id: object,
+            desc: model_desc,
+            heap: owned,
+        },
+    );
+    let slots = std::mem::size_of::<ID3D12QueryHeap_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    drop(guard);
+    let wrapped = unsafe { wrap_object(raw, Kind::QueryHeap, id, table) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device15_resolve_query_data(
+    this: *mut c_void,
+    heap: *mut c_void,
+    query_type: D3D12_QUERY_TYPE,
+    start_index: u32,
+    query_count: u32,
+    data: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (_, heap_inner) = unsafe { resolve_query_heap(heap) };
+    unsafe {
+        agility::device15_resolve_query_data(
+            wrapper.inner,
+            heap_inner,
+            query_type,
+            start_index,
+            query_count,
+            data,
+        )
+    }
+}
+
 unsafe extern "system" fn device_create_meta_command(
     this: *mut c_void,
     command_id: *const GUID,
@@ -3495,9 +4211,7 @@ unsafe extern "system" fn device_create_root_signature_from_subobject_in_library
         });
     }
     guard.root_signatures.insert(id, raw as usize);
-    let slots = std::mem::size_of::<ID3D12RootSignature_Vtbl>() / 8;
-    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
-    set_common(&mut table);
+    let table = root_signature_table();
     drop(guard);
     let wrapped = unsafe { wrap_object(raw, Kind::RootSignature, id, table) };
     unsafe { *output = wrapped };
@@ -3532,13 +4246,7 @@ unsafe extern "system" fn device_create_graphics_pipeline_state(
     let mut guard = state();
     if guard.finished {
         drop(guard);
-        let wrapped = unsafe {
-            wrap_passthrough(
-                raw,
-                Kind::PipelineState,
-                std::mem::size_of::<ID3D12PipelineState_Vtbl>() / 8,
-            )
-        };
+        let wrapped = unsafe { wrap_pipeline_state(raw, 0) };
         unsafe { *output = wrapped };
         return result;
     }
@@ -3603,13 +4311,7 @@ unsafe extern "system" fn device_create_compute_pipeline_state(
     let mut guard = state();
     if guard.finished {
         drop(guard);
-        let wrapped = unsafe {
-            wrap_passthrough(
-                raw,
-                Kind::PipelineState,
-                std::mem::size_of::<ID3D12PipelineState_Vtbl>() / 8,
-            )
-        };
+        let wrapped = unsafe { wrap_pipeline_state(raw, 0) };
         unsafe { *output = wrapped };
         return result;
     }
@@ -3715,13 +4417,7 @@ unsafe extern "system" fn device_create_pipeline_state(
     let mut guard = state();
     if guard.finished {
         drop(guard);
-        let wrapped = unsafe {
-            wrap_passthrough(
-                raw,
-                Kind::PipelineState,
-                std::mem::size_of::<ID3D12PipelineState_Vtbl>() / 8,
-            )
-        };
+        let wrapped = unsafe { wrap_pipeline_state(raw, 0) };
         unsafe { *output = wrapped };
         return result;
     }
@@ -5040,6 +5736,7 @@ unsafe extern "system" fn device_create_query_heap(
         query_type: source.Type.0 as u32,
         count: source.Count,
         node_mask: source.NodeMask,
+        flags: 0,
     };
     let id = guard.next_id;
     guard.next_id += 1;
@@ -9157,6 +9854,51 @@ unsafe extern "system" fn command_list_clear_texture_subresources(
     };
     record_command(wrapper, |_| {
         Ok(md::Command::ClearTextureSubresources { clears })
+    });
+}
+
+unsafe extern "system" fn command_list_convert_linear_algebra_matrix(
+    this: *mut c_void,
+    desc: *const agility::LinearAlgebraMatrixConversionInfo,
+    count: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if count != 0 && desc.is_null() {
+        abort_capture("Direct3D 12 ConvertLinearAlgebraMatrix received a null descriptor array");
+    }
+    let source = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(desc, count as usize) }.to_vec()
+    };
+    unsafe { agility::command_list13_convert_linear_algebra_matrix(wrapper.inner, desc, count) };
+    record_command(wrapper, |guard| {
+        let mut conversions = Vec::with_capacity(source.len());
+        for item in &source {
+            let (dest_resource, dest_offset) = guard.resolve_gpu_address(item.data.dest_va)?;
+            let (source_resource, source_offset) = guard.resolve_gpu_address(item.data.src_va)?;
+            conversions.push(md::LinearAlgebraMatrixConversion {
+                dest_size: item.dest_info.dest_size,
+                dest_layout: item.dest_info.dest_layout,
+                dest_stride: item.dest_info.dest_stride,
+                num_rows: item.dest_info.num_rows,
+                num_columns: item.dest_info.num_columns,
+                dest_data_type: item.dest_info.dest_data_type,
+                destination: md::BufferAddress {
+                    resource: dest_resource,
+                    offset: dest_offset,
+                },
+                source: md::BufferAddress {
+                    resource: source_resource,
+                    offset: source_offset,
+                },
+                source_size: item.src_info.src_size,
+                source_data_type: item.src_info.src_data_type,
+                source_layout: item.src_info.src_layout,
+                source_stride: item.src_info.src_stride,
+            });
+        }
+        Ok(md::Command::LinearAlgebraMatrixConversion { conversions })
     });
 }
 

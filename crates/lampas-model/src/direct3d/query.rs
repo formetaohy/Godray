@@ -8,6 +8,7 @@ pub struct QueryHeapDesc {
     pub query_type: u32,
     pub count: u32,
     pub node_mask: u32,
+    pub flags: u32,
 }
 
 impl QueryHeapDesc {
@@ -15,6 +16,7 @@ impl QueryHeapDesc {
         writer.u32(self.query_type);
         writer.u32(self.count);
         writer.u32(self.node_mask);
+        writer.u32(self.flags);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -22,6 +24,7 @@ impl QueryHeapDesc {
             query_type: reader.u32()?,
             count: reader.u32()?,
             node_mask: reader.u32()?,
+            flags: reader.u32()?,
         })
     }
 }

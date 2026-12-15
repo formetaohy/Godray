@@ -414,6 +414,12 @@ fn command_accesses(
                 }
             }
         }
+        md::Command::LinearAlgebraMatrixConversion { conversions } => {
+            for conversion in conversions {
+                out.push((conversion.source.resource, Access::Read));
+                out.push((conversion.destination.resource, Access::Write));
+            }
+        }
         md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
@@ -461,6 +467,7 @@ fn writer_kind(command: &md::Command) -> &'static str {
         md::Command::CopyRaytracingAccelerationStructure { .. } => "copy-as",
         md::Command::SetProgram { .. } | md::Command::SetStateObject { .. } => "state",
         md::Command::FenceWaitBarrier { .. } | md::Command::FenceSignalBarrier { .. } => "barrier",
+        md::Command::LinearAlgebraMatrixConversion { .. } => "convert",
         _ => "event",
     }
 }

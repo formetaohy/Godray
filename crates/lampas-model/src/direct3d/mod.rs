@@ -7,6 +7,7 @@ pub mod address;
 pub mod agility;
 pub mod command;
 pub mod descriptor;
+pub mod diagnostics;
 pub mod meta_command;
 pub mod pipeline;
 pub mod query;
@@ -22,16 +23,18 @@ pub use agility::{ApplicationIdentity, PsdbBinding, ShaderCacheFileDesc, ShaderC
 pub use command::{
     AtomicCopyDependency, BarrierSubresourceRange, BoundRenderTargetClear, Box3D, BufferFillDesc,
     BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, DiscardRegion,
-    EnhancedBarrier, FenceWait, IndexBufferView, Rect, RenderPassBeginningAccess,
-    RenderPassDepthStencil, RenderPassEndingAccess, RenderPassRenderTarget, RenderPassResolve,
-    RenderPassResolveSubresource, ResourceBarrier, ResourceCopyPair, RootBufferViewKind,
-    SamplePosition, StreamOutputTarget, SubresourceFootprint, TextureCopyBatch, TextureCopyDesc,
-    TextureCopyLocation, TextureCopyRegion, VertexBufferView, Viewport,
+    EnhancedBarrier, FenceWait, IndexBufferView, LinearAlgebraMatrixConversion, Rect,
+    RenderPassBeginningAccess, RenderPassDepthStencil, RenderPassEndingAccess,
+    RenderPassRenderTarget, RenderPassResolve, RenderPassResolveSubresource, ResourceBarrier,
+    ResourceCopyPair, RootBufferViewKind, SamplePosition, StreamOutputTarget, SubresourceFootprint,
+    TextureCopyBatch, TextureCopyDesc, TextureCopyLocation, TextureCopyRegion, VertexBufferView,
+    Viewport,
 };
 pub use descriptor::{
     Descriptor, DescriptorHeapDesc, DescriptorRef, DsvDesc, DsvDimension, RtvDesc, RtvDimension,
     SamplerBorderColor, SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
+pub use diagnostics::DumpFileConfig;
 pub use meta_command::{
     MetaCommand, MetaCommandParameter, MetaCommandPayload, MetaCommandReference, MetaCommandStage,
 };
@@ -284,6 +287,9 @@ pub enum Record {
         binding: Option<PsdbBinding>,
     },
     ApplicationIdentity(ApplicationIdentity),
+    AnnotationMode(u32),
+    DriverReportedMessages(bool),
+    DumpFile(DumpFileConfig),
     Blocker(String),
     Warning(String),
 }
@@ -323,6 +329,9 @@ impl Record {
             Self::ShaderCacheSession { .. } => ids::D3D_SHADER_CACHE_SESSION,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
+            Self::AnnotationMode(_) => ids::D3D_ANNOTATION_MODE,
+            Self::DriverReportedMessages(_) => ids::D3D_DRIVER_MESSAGE,
+            Self::DumpFile(_) => ids::D3D_DUMP_FILE,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
         }
@@ -514,6 +523,9 @@ impl Record {
                 }
             }
             Self::ApplicationIdentity(identity) => identity.encode(&mut writer)?,
+            Self::AnnotationMode(mode) => writer.u32(*mode),
+            Self::DriverReportedMessages(enabled) => writer.bool(*enabled),
+            Self::DumpFile(config) => config.encode(&mut writer),
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
         }
         Ok(writer.finish())
@@ -707,6 +719,12 @@ impl Record {
             Self::PsdbBinding { object, binding }
         } else if id == ids::D3D_APPLICATION_IDENTITY {
             Self::ApplicationIdentity(ApplicationIdentity::decode(&mut reader)?)
+        } else if id == ids::D3D_ANNOTATION_MODE {
+            Self::AnnotationMode(reader.u32()?)
+        } else if id == ids::D3D_DRIVER_MESSAGE {
+            Self::DriverReportedMessages(reader.bool()?)
+        } else if id == ids::D3D_DUMP_FILE {
+            Self::DumpFile(DumpFileConfig::decode(&mut reader)?)
         } else if id == ids::D3D_BLOCKER {
             Self::Blocker(reader.string()?)
         } else if id == ids::D3D_WARNING {

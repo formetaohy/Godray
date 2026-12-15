@@ -801,6 +801,7 @@ fn direct3d_records_round_trip() {
             query_type: 1,
             count: 4,
             node_mask: 0,
+            flags: 0,
         },
     });
     round_trip(md::Record::CommandSignature {
@@ -1799,6 +1800,16 @@ fn direct3d_agility_records_and_commands_round_trip() {
         engine_version: 4,
         app_id: [9; 16],
     }));
+    round_trip(md::Record::AnnotationMode(1));
+    round_trip(md::Record::DriverReportedMessages(true));
+    round_trip(md::Record::DumpFile(md::DumpFileConfig {
+        options: Some(0x41),
+        retain: Some(true),
+    }));
+    round_trip(md::Record::DumpFile(md::DumpFileConfig {
+        options: None,
+        retain: None,
+    }));
     round_trip(md::Record::ShaderCacheSession {
         id: id(40),
         desc: md::ShaderCacheSessionDesc::File {
@@ -2033,6 +2044,28 @@ fn direct3d_agility_records_and_commands_round_trip() {
             barriers: Vec::new(),
             fence: id(12),
             value: 7,
+        },
+        md::Command::LinearAlgebraMatrixConversion {
+            conversions: vec![md::LinearAlgebraMatrixConversion {
+                dest_size: 256,
+                dest_layout: 2,
+                dest_stride: 32,
+                num_rows: 4,
+                num_columns: 8,
+                dest_data_type: 8,
+                destination: md::BufferAddress {
+                    resource: id(1),
+                    offset: 128,
+                },
+                source: md::BufferAddress {
+                    resource: id(2),
+                    offset: 64,
+                },
+                source_size: 128,
+                source_data_type: 8,
+                source_layout: 0,
+                source_stride: 32,
+            }],
         },
     ];
     round_trip(md::Record::Submission {

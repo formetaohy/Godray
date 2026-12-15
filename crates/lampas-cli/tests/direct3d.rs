@@ -599,6 +599,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
                 query_type: 1,
                 count: 2,
                 node_mask: 0,
+                flags: 0,
             },
         },
         md::Record::Fence {
@@ -1095,6 +1096,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
                 query_type: 1,
                 count: 1,
                 node_mask: 0,
+                flags: 0,
             },
         },
         md::Record::Fence {

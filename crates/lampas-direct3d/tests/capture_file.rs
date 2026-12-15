@@ -550,6 +550,7 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
                 query_type: 1,
                 count: 2,
                 node_mask: 0,
+                flags: 2,
             },
         },
         md::Record::Fence {
@@ -767,6 +768,7 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
     assert_eq!(capture.fences.len(), 1);
     assert_eq!(capture.heaps.len(), 1);
     assert_eq!(capture.query_heaps.len(), 1);
+    assert_eq!(capture.query_heaps[&query_heap].flags, 2);
     assert_eq!(capture.command_signatures.len(), 1);
     assert_eq!(capture.swapchains.len(), 1);
     assert_eq!(capture.tile_mappings.len(), 1);
@@ -1566,10 +1568,25 @@ fn capture_file_validates_agility_records_and_commands() {
             flags: 0,
         }),
     });
+    records.push(md::Record::AnnotationMode(1));
+    records.push(md::Record::DriverReportedMessages(true));
+    records.push(md::Record::DumpFile(md::DumpFileConfig {
+        options: Some(0x41),
+        retain: Some(true),
+    }));
     records.push(submission);
     let capture = load_records(&scratch.dir, "valid", &records).unwrap();
     assert_eq!(capture.application_identity.as_ref().unwrap().name, "Probe");
     assert_eq!(capture.shader_cache_sessions.len(), 1);
+    assert_eq!(capture.annotation_mode, Some(1));
+    assert_eq!(capture.driver_messages, Some(true));
+    assert_eq!(
+        capture.dump_file,
+        Some(md::DumpFileConfig {
+            options: Some(0x41),
+            retain: Some(true),
+        })
+    );
     assert_eq!(
         capture.psdb_bindings.get(&id(7)),
         Some(&Some(md::PsdbBinding {
@@ -1591,5 +1608,79 @@ fn capture_file_validates_agility_records_and_commands() {
             kind: "pipeline or state object",
             id: 7
         })
+    ));
+}
+
+#[test]
+fn direct3d_linear_algebra_conversion_validates_resource_addresses() {
+    let scratch = Scratch::new("linalg");
+    let queue = id(20);
+    let records = vec![
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer_resource("matrix-a", 256, md::HeapType::Default),
+            created: 1,
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: buffer_resource("matrix-b", 256, md::HeapType::Default),
+            created: 1,
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![md::Command::LinearAlgebraMatrixConversion {
+                    conversions: vec![md::LinearAlgebraMatrixConversion {
+                        dest_size: 256,
+                        dest_layout: 2,
+                        dest_stride: 32,
+                        num_rows: 4,
+                        num_columns: 8,
+                        dest_data_type: 8,
+                        destination: md::BufferAddress {
+                            resource: id(1),
+                            offset: 0,
+                        },
+                        source: md::BufferAddress {
+                            resource: id(2),
+                            offset: 0,
+                        },
+                        source_size: 256,
+                        source_data_type: 8,
+                        source_layout: 0,
+                        source_stride: 32,
+                    }],
+                }],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    let capture = load_records(&scratch.dir, "linalg", &records).unwrap();
+    assert_eq!(capture.frames[&1].commands().count(), 1);
+    let mut missing = records.clone();
+    missing.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Resource {
+                id: resource,
+                ..
+            } if *resource == id(2)
+        )
+    });
+    assert!(matches!(
+        load_records(&scratch.dir, "linalg-missing", &missing),
+        Err(Error::MissingResource { resource: 2 })
     ));
 }

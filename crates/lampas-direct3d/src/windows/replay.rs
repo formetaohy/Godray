@@ -423,7 +423,7 @@ fn create_root_signature(
         .map_err(windows_error("CreateRootSignature"))
 }
 
-fn enable_debug_layer() -> Result<(), Error> {
+fn enable_debug_layer(driver_messages: Option<bool>) -> Result<(), Error> {
     let mut debug: Option<ID3D12Debug> = None;
     unsafe { D3D12GetDebugInterface(&mut debug) }.map_err(|error| {
         Error::Windows(format!("Direct3D 12 debug layer is unavailable: {error}"))
@@ -432,6 +432,74 @@ fn enable_debug_layer() -> Result<(), Error> {
         Error::Windows("D3D12GetDebugInterface returned no debug layer".to_owned())
     })?;
     unsafe { debug.EnableDebugLayer() };
+    if driver_messages == Some(true) {
+        let raw = Interface::as_raw(&debug);
+        let Some(debug7) = (unsafe { agility::query_interface(raw, &agility::IID_DEBUG7) }) else {
+            return Err(Error::Windows(
+                "replay runtime does not expose ID3D12Debug7 for driver reported messages"
+                    .to_owned(),
+            ));
+        };
+        unsafe { agility::debug7_set_enable_driver_reported_messages(debug7, 1) };
+        unsafe { agility::release(debug7) };
+    }
+    Ok(())
+}
+
+fn apply_annotation_mode(device: &ID3D12Device, mode: Option<u32>) -> Result<(), Error> {
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    let raw = Interface::as_raw(device);
+    let Some(tools) = (unsafe { agility::query_interface(raw, &agility::IID_DEVICE_TOOLS2) })
+    else {
+        return Err(Error::Windows(
+            "replay device does not expose ID3D12DeviceTools2 for annotation mode".to_owned(),
+        ));
+    };
+    let result =
+        unsafe { agility::device_tools2_set_user_defined_annotation_mode(tools, mode as i32) };
+    unsafe { agility::release(tools) };
+    if result.0 < 0 {
+        return Err(Error::Windows(format!(
+            "SetUserDefinedAnnotationMode({mode}) failed: 0x{:08x}",
+            result.0
+        )));
+    }
+    Ok(())
+}
+
+fn apply_dump_file(
+    device: &ID3D12Device,
+    config: Option<&md::DumpFileConfig>,
+) -> Result<(), Error> {
+    let Some(config) = config else {
+        return Ok(());
+    };
+    if config.options.is_none() && config.retain.is_none() {
+        return Ok(());
+    }
+    let raw = Interface::as_raw(device);
+    let Some(dump) = (unsafe { agility::query_interface(raw, &agility::IID_DEVICE_DUMP_FILE) })
+    else {
+        return Err(Error::Windows(
+            "replay device does not expose ID3D12DeviceDumpFile".to_owned(),
+        ));
+    };
+    if let Some(options) = config.options {
+        let result = unsafe { agility::device_dump_file_configure(dump, options) };
+        if result.0 < 0 {
+            unsafe { agility::release(dump) };
+            return Err(Error::Windows(format!(
+                "ConfigureDumpFile({options:#x}) failed: 0x{:08x}",
+                result.0
+            )));
+        }
+    }
+    if let Some(retain) = config.retain {
+        unsafe { agility::device_dump_file_retain(dump, i32::from(retain)) };
+    }
+    unsafe { agility::release(dump) };
     Ok(())
 }
 
@@ -671,7 +739,7 @@ impl ReplayState {
 
     fn create(capture: &Capture, frame: u32, validate: bool) -> Result<Self, Error> {
         if validate {
-            enable_debug_layer()?;
+            enable_debug_layer(capture.driver_messages)?;
         }
         apply_application_identity(capture.application_identity.as_ref())?;
         let feature = capture
@@ -679,6 +747,8 @@ impl ReplayState {
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
         let device = create_replay_device(capture, feature)?;
+        apply_annotation_mode(&device, capture.annotation_mode)?;
+        apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {
             let queue: ID3D12InfoQueue = device
                 .cast()
@@ -1062,10 +1132,28 @@ impl ReplayState {
                 NodeMask: heap.node_mask,
             };
             let raw_device = Interface::as_raw(&state.device);
-            let vtable = device_vtable(&state.device);
             let mut raw: *mut c_void = std::ptr::null_mut();
-            let result = unsafe {
-                (vtable.CreateQueryHeap)(raw_device, &desc, &ID3D12QueryHeap::IID, &mut raw)
+            let result = if heap.flags == 0 {
+                let vtable = device_vtable(&state.device);
+                unsafe {
+                    (vtable.CreateQueryHeap)(raw_device, &desc, &ID3D12QueryHeap::IID, &mut raw)
+                }
+            } else {
+                if !unsafe { agility::supports_interface(raw_device, &agility::IID_DEVICE15) } {
+                    return Err(Error::Windows(format!(
+                        "replay device does not expose ID3D12Device15 for query heap {id} flags",
+                        id = id.raw()
+                    )));
+                }
+                unsafe {
+                    agility::device15_create_query_heap1(
+                        raw_device,
+                        &desc,
+                        heap.flags as i32,
+                        &ID3D12QueryHeap::IID,
+                        &mut raw,
+                    )
+                }
             };
             if result.0 < 0 || raw.is_null() {
                 return Err(Error::Windows(format!(
@@ -4828,6 +4916,48 @@ fn record_command(
                     D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
                 )?;
             }
+        }
+        md::Command::LinearAlgebraMatrixConversion { conversions } => {
+            let raw = list_raw_with_interface(
+                list,
+                &agility::IID_GRAPHICS_COMMAND_LIST13,
+                "ID3D12GraphicsCommandList13 for linear algebra matrix conversion",
+            )?;
+            let mut descs = Vec::with_capacity(conversions.len());
+            for conversion in conversions {
+                descs.push(agility::LinearAlgebraMatrixConversionInfo {
+                    dest_info: agility::LinearAlgebraMatrixConversionDestInfo {
+                        dest_size: conversion.dest_size,
+                        dest_layout: conversion.dest_layout,
+                        dest_stride: conversion.dest_stride,
+                        num_rows: conversion.num_rows,
+                        num_columns: conversion.num_columns,
+                        dest_data_type: conversion.dest_data_type,
+                    },
+                    src_info: agility::LinearAlgebraMatrixConversionSrcInfo {
+                        src_size: conversion.source_size,
+                        src_data_type: conversion.source_data_type,
+                        src_layout: conversion.source_layout,
+                        src_stride: conversion.source_stride,
+                    },
+                    data: agility::LinearAlgebraMatrixConversionData {
+                        dest_va: state.buffer_address(conversion.destination)?,
+                        src_va: state.buffer_address(conversion.source)?,
+                    },
+                });
+            }
+            let pointer = if descs.is_empty() {
+                std::ptr::null()
+            } else {
+                descs.as_ptr()
+            };
+            unsafe {
+                agility::command_list13_convert_linear_algebra_matrix(
+                    raw,
+                    pointer,
+                    descs.len() as u32,
+                )
+            };
         }
         md::Command::FillBuffers { fills } => {
             let raw = list_raw_with_interface(

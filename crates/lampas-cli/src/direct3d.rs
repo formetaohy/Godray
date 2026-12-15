@@ -801,6 +801,12 @@ pub(crate) fn command_resources(
                 }
             }
         }
+        md::Command::LinearAlgebraMatrixConversion { conversions } => {
+            for conversion in conversions {
+                out.push(conversion.source.resource);
+                out.push(conversion.destination.resource);
+            }
+        }
         md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
@@ -1533,6 +1539,22 @@ pub(crate) fn command_description(command: &md::Command) -> String {
             "fence-signal-barrier barriers {} fence {} value {value}",
             barriers.len(),
             fence.raw()
+        ),
+        md::Command::LinearAlgebraMatrixConversion { conversions } => format!(
+            "convert-linalg count {} first {} -> {}",
+            conversions.len(),
+            conversions.first().map_or_else(
+                || "none".to_owned(),
+                |item| format!("{}@{}", item.source.resource.raw(), item.source.offset)
+            ),
+            conversions.first().map_or_else(
+                || "none".to_owned(),
+                |item| format!(
+                    "{}@{}",
+                    item.destination.resource.raw(),
+                    item.destination.offset
+                )
+            )
         ),
     }
 }

@@ -143,6 +143,9 @@ pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
     pub application_identity: Option<md::ApplicationIdentity>,
+    pub annotation_mode: Option<u32>,
+    pub driver_messages: Option<bool>,
+    pub dump_file: Option<md::DumpFileConfig>,
     pub resources: BTreeMap<ObjectId, Resource>,
     pub root_signatures: BTreeMap<ObjectId, md::RootSignature>,
     pub pipelines: BTreeMap<ObjectId, md::PipelineDesc>,
@@ -185,6 +188,9 @@ impl Capture {
             info: None,
             device: None,
             application_identity: None,
+            annotation_mode: None,
+            driver_messages: None,
+            dump_file: None,
             resources: BTreeMap::new(),
             root_signatures: BTreeMap::new(),
             pipelines: BTreeMap::new(),
@@ -228,6 +234,11 @@ impl Capture {
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
                 }
+                md::Record::AnnotationMode(mode) => capture.annotation_mode = Some(mode),
+                md::Record::DriverReportedMessages(enabled) => {
+                    capture.driver_messages = Some(enabled);
+                }
+                md::Record::DumpFile(config) => capture.dump_file = Some(config),
                 md::Record::Resource {
                     id,
                     resource,
@@ -1171,6 +1182,12 @@ impl Capture {
                     }
                 }
                 self.require_fence(*fence)?;
+            }
+            md::Command::LinearAlgebraMatrixConversion { conversions } => {
+                for conversion in conversions {
+                    self.require_buffer_address(conversion.source)?;
+                    self.require_buffer_address(conversion.destination)?;
+                }
             }
         }
         Ok(())

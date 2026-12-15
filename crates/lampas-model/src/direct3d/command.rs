@@ -1,6 +1,7 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
+use super::BufferAddress;
 use super::descriptor::DescriptorRef;
 use super::meta_command::MetaCommandPayload;
 use super::queue::Marker;
@@ -1149,6 +1150,56 @@ impl FenceWait {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinearAlgebraMatrixConversion {
+    pub dest_size: u32,
+    pub dest_layout: u32,
+    pub dest_stride: u32,
+    pub num_rows: u32,
+    pub num_columns: u32,
+    pub dest_data_type: u32,
+    pub destination: BufferAddress,
+    pub source: BufferAddress,
+    pub source_size: u32,
+    pub source_data_type: u32,
+    pub source_layout: u32,
+    pub source_stride: u32,
+}
+
+impl LinearAlgebraMatrixConversion {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.dest_size);
+        writer.u32(self.dest_layout);
+        writer.u32(self.dest_stride);
+        writer.u32(self.num_rows);
+        writer.u32(self.num_columns);
+        writer.u32(self.dest_data_type);
+        self.destination.encode(writer);
+        self.source.encode(writer);
+        writer.u32(self.source_size);
+        writer.u32(self.source_data_type);
+        writer.u32(self.source_layout);
+        writer.u32(self.source_stride);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            dest_size: reader.u32()?,
+            dest_layout: reader.u32()?,
+            dest_stride: reader.u32()?,
+            num_rows: reader.u32()?,
+            num_columns: reader.u32()?,
+            dest_data_type: reader.u32()?,
+            destination: BufferAddress::decode(reader)?,
+            source: BufferAddress::decode(reader)?,
+            source_size: reader.u32()?,
+            source_data_type: reader.u32()?,
+            source_layout: reader.u32()?,
+            source_stride: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundRenderTargetClear {
     pub slot: u32,
@@ -1631,6 +1682,9 @@ pub enum Command {
         barriers: Vec<EnhancedBarrier>,
         fence: ObjectId,
         value: u64,
+    },
+    LinearAlgebraMatrixConversion {
+        conversions: Vec<LinearAlgebraMatrixConversion>,
     },
 }
 
@@ -2392,6 +2446,13 @@ impl Command {
                 writer.u32(fence.raw());
                 writer.u64(*value);
             }
+            Self::LinearAlgebraMatrixConversion { conversions } => {
+                writer.u8(78);
+                writer.count(conversions.len())?;
+                for conversion in conversions {
+                    conversion.encode(writer);
+                }
+            }
         }
         Ok(())
     }
@@ -2968,6 +3029,14 @@ impl Command {
                     fence: ObjectId::from_raw(reader.u32()?),
                     value: reader.u64()?,
                 })
+            }
+            78 => {
+                let count = reader.count()?;
+                let mut conversions = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    conversions.push(LinearAlgebraMatrixConversion::decode(reader)?);
+                }
+                Ok(Self::LinearAlgebraMatrixConversion { conversions })
             }
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",
