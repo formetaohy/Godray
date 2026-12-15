@@ -85,6 +85,7 @@ pub struct ImageRequest {
     pub device: Vec<LayoutRange>,
     pub host: Vec<LayoutRange>,
     pub memory: Option<HostMemory>,
+    pub android: Option<usize>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
     pub host_unreachable: bool,
 }
@@ -3558,6 +3559,10 @@ impl Snapshot {
             if group.host.is_empty() {
                 continue;
             }
+            if let Some(pointer) = group.request.android {
+                android_content(pointer, *id, *first, group, items, warnings);
+                continue;
+            }
             let Some(host) = group.request.memory else {
                 warnings.push(format!(
                     "image #{id} has no device layout yet and its memory is not host visible, so its content could not be captured"
@@ -3687,6 +3692,73 @@ impl Snapshot {
             Some((view.start, view.end)),
         );
         Some((view, owned))
+    }
+}
+
+fn android_content(
+    pointer: usize,
+    id: ObjectId,
+    first: usize,
+    group: &ImageGroup<'_>,
+    items: &mut [Option<Item>],
+    warnings: &mut Vec<String>,
+) {
+    let locked = match crate::android::lock_planes(pointer) {
+        Ok(locked) => locked,
+        Err(message) => {
+            warnings.push(format!("image #{id} {message}"));
+            if let Some(Some(item)) = items.get_mut(first) {
+                item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+            }
+            return;
+        }
+    };
+    for (index, placement) in group.placements.iter().enumerate() {
+        if placement.route != Route::Host {
+            continue;
+        }
+        let plane_index = placement.request.aspect.plane().unwrap_or(0) as usize;
+        let Some(plane) = locked.plane(plane_index) else {
+            warnings.push(format!(
+                "image #{id} {} aspect names hardware buffer plane {plane_index}, which the locked buffer does not provide",
+                placement.request.aspect.name()
+            ));
+            if let Some(Some(item)) = items.get_mut(first) {
+                item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+            }
+            continue;
+        };
+        let Some(data) =
+            crate::android::pack_plane(plane, placement.request.layout, placement.request.extent)
+        else {
+            warnings.push(format!(
+                "image #{id} {} aspect hardware buffer plane could not be packed to its tight layout",
+                placement.request.aspect.name()
+            ));
+            if let Some(Some(item)) = items.get_mut(first) {
+                item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+            }
+            continue;
+        };
+        let length = data.len() as u64;
+        if length != placement.size {
+            warnings.push(format!(
+                "image #{id} {} aspect hardware buffer plane packed {length} bytes instead of its {} byte footprint",
+                placement.request.aspect.name(),
+                placement.size
+            ));
+            if let Some(Some(item)) = items.get_mut(first) {
+                item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+            }
+            continue;
+        }
+        if let Some(Some(item)) = items.get_mut(first) {
+            crate::state::account_stitch(length);
+            let bytes = Arc::new(data);
+            if let Some(layer) = item.layers.get_mut(index) {
+                *layer = Some(PieceSet::bytes(length, bytes));
+            }
+        }
     }
 }
 

@@ -1584,7 +1584,7 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 image.extent[0],
                 image.extent[1],
                 image.extent[2],
-                names::format(image.format).unwrap_or("?"),
+                names::format(image.effective_format()).unwrap_or("?"),
                 image.mip_levels,
                 image.array_layers,
                 image.samples,

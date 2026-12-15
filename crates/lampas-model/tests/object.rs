@@ -7,7 +7,7 @@ use lampas_model::vulkan::{
     DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorCounts,
     DescriptorKind, DescriptorSetLayout, ExternalFormatProperties, ExternalHandle,
     ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, Object, OpticalFlowSession,
-    Tensor, TensorView,
+    SamplerYcbcrConversion, Tensor, TensorView,
 };
 
 fn round_trip_object(object: Object) -> Object {
@@ -96,6 +96,42 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     assert_eq!(decoded.memory.memory, Some(ObjectId::from_raw(9)));
     assert_eq!(decoded.memory.offset, 128);
     assert_eq!(decoded.memory.size, 4096);
+
+    let properties = ExternalFormatProperties {
+        format: 37,
+        format_features: 1,
+        ycbcr_model: 2,
+        ycbcr_range: 1,
+        x_chroma_offset: 0,
+        y_chroma_offset: 1,
+        components: [0, 1, 2, 3],
+    };
+    let Object::SamplerYcbcrConversion(conversion) =
+        round_trip_object(Object::SamplerYcbcrConversion(SamplerYcbcrConversion {
+            format: 0,
+            model: 2,
+            range: 1,
+            components: [0, 1, 2, 3],
+            x_chroma_offset: 0,
+            y_chroma_offset: 1,
+            chroma_filter: 1,
+            force_explicit_reconstruction: true,
+            external_format: Some(0xfeed_1234),
+            migration: Some(properties),
+        }))
+    else {
+        panic!("expected sampler YCbCr conversion");
+    };
+    assert_eq!(conversion.external_format, Some(0xfeed_1234));
+    assert_eq!(conversion.migration, Some(properties));
+    assert_eq!(ExternalHandleKind::AndroidHardwareBuffer.code(), 3);
+    assert_eq!(
+        ExternalHandleKind::from_code(3),
+        Some(ExternalHandleKind::AndroidHardwareBuffer)
+    );
+    let image = sample_image();
+    assert_eq!(image.effective_format(), 37);
+    assert!(image.migrated_external());
 
     let memory = Memory {
         allocation_size: 4096,

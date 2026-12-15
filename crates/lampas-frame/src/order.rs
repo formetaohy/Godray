@@ -1919,7 +1919,9 @@ pub(crate) fn space_of(capture: &Capture, resource: ObjectId) -> Space {
         Some(Object::Buffer(buffer)) => Space::Buffer { size: buffer.size },
         Some(Object::Image(image)) => {
             let mut aspects = 0u32;
-            if let Some(format) = lampas_image::PixelFormat::from_vulkan_raw(image.format) {
+            if let Some(format) =
+                lampas_image::PixelFormat::from_vulkan_raw(image.effective_format())
+            {
                 if format
                     .aspect_bytes(lampas_image::ImageAspect::Color)
                     .is_some()

@@ -1119,6 +1119,7 @@ impl Layer {
                     readable,
                     sampled,
                     mutable,
+                    android,
                     ..
                 }) => {
                     if sparse {
@@ -1147,7 +1148,17 @@ impl Layer {
                         ));
                         continue;
                     };
-                    if !readable {
+                    let android_route = android
+                        .filter(|import| import.readable)
+                        .map(|import| import.pointer)
+                        .filter(|_| {
+                            !swapchain
+                                && mip_levels == 1
+                                && array_layers == 1
+                                && samples == 1
+                                && extent[2] == 1
+                        });
+                    if !readable && android_route.is_none() {
                         warnings.push(format!(
                             "image #{id} has no transfer support on this device and was captured without content"
                         ));
@@ -1169,26 +1180,39 @@ impl Layer {
                         let mut device = Vec::new();
                         let mut host = Vec::new();
                         let mut host_unreachable = false;
-                        for range in layouts.runs(
-                            aspect_flag(aspect),
-                            0,
-                            REMAINING_MIP_LEVELS,
-                            0,
-                            REMAINING_ARRAY_LAYERS,
-                        ) {
-                            let initial = range.layout == UNDEFINED_LAYOUT
-                                || range.layout == vk::ImageLayout::PREINITIALIZED.as_raw() as u32;
-                            if !initial {
-                                device.push(range);
-                            } else if range.layout == UNDEFINED_LAYOUT {
-                                continue;
-                            } else if host_memory.is_some() {
+                        if android_route.is_some() {
+                            for range in layouts.runs(
+                                aspect_flag(aspect),
+                                0,
+                                REMAINING_MIP_LEVELS,
+                                0,
+                                REMAINING_ARRAY_LAYERS,
+                            ) {
                                 host.push(range);
-                            } else if !host_unreachable {
-                                host_unreachable = true;
-                                warnings.push(format!(
-                                    "image #{id} holds host written content that lampas can only read from host visible linear memory, so it was captured without content"
-                                ));
+                            }
+                        } else {
+                            for range in layouts.runs(
+                                aspect_flag(aspect),
+                                0,
+                                REMAINING_MIP_LEVELS,
+                                0,
+                                REMAINING_ARRAY_LAYERS,
+                            ) {
+                                let initial = range.layout == UNDEFINED_LAYOUT
+                                    || range.layout
+                                        == vk::ImageLayout::PREINITIALIZED.as_raw() as u32;
+                                if !initial {
+                                    device.push(range);
+                                } else if range.layout == UNDEFINED_LAYOUT {
+                                    continue;
+                                } else if host_memory.is_some() {
+                                    host.push(range);
+                                } else if !host_unreachable {
+                                    host_unreachable = true;
+                                    warnings.push(format!(
+                                        "image #{id} holds host written content that lampas can only read from host visible linear memory, so it was captured without content"
+                                    ));
+                                }
                             }
                         }
                         if device.is_empty() && host.is_empty() {
@@ -1219,6 +1243,7 @@ impl Layer {
                             device: ranges,
                             host,
                             memory: host_memory,
+                            android: android_route,
                             subresources: tables()
                                 .linear_memory
                                 .read()

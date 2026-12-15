@@ -425,6 +425,7 @@ pub enum ResourceEntry {
         sampled: bool,
         mutable: bool,
         owner: Ownership,
+        android: Option<crate::android::AndroidImport>,
     },
     View {
         image: ObjectId,
@@ -4071,6 +4072,27 @@ pub fn render_pass_attachments(handle: vk::RenderPass) -> Vec<(u32, u32)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub fn buffer_transfer_readable_shared(buffer: ObjectId) -> bool {
+    matches!(
+        tables().resources_read().get(&buffer),
+        Some(ResourceEntry::Buffer { readable: true, .. })
+    )
+}
+
+pub fn image_transfer_readable_shared(image: ObjectId) -> bool {
+    matches!(
+        tables().resources_read().get(&image),
+        Some(ResourceEntry::Image { readable: true, .. })
+    )
+}
+
+pub fn set_image_android_shared(image: ObjectId, android: Option<crate::android::AndroidImport>) {
+    let mut resources = tables().resources_write();
+    if let Some(ResourceEntry::Image { android: slot, .. }) = resources.get_mut(&image) {
+        *slot = android;
+    }
 }
 
 pub fn set_image_layouts_shared(image: ObjectId, range: &SubresourceRange, layout: u32) {

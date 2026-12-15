@@ -276,14 +276,26 @@ pub unsafe extern "system" fn create_image(
         return result;
     }
     let created = unsafe { *image };
-    if let Some(format) = translate::image_external_format(&used) {
+    let external_format = translate::image_external_format(&used);
+    let migration_format =
+        external_format.and_then(|external| {
+            match crate::android::migration_route(external, used.usage.as_raw()) {
+                crate::android::MigrationRoute::Copy { format }
+                | crate::android::MigrationRoute::Sampled { format } => Some(format),
+                crate::android::MigrationRoute::Unavailable => None,
+            }
+        });
+    if let Some(format) = external_format
+        && migration_format.is_none()
+    {
         state::blocker_now(crate::android::external_format_blocker(
             format,
             used.usage.as_raw(),
         ));
     }
     let readable = used.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-    let pixel_format = translate::pixel_format(used.format);
+    let effective_format = migration_format.unwrap_or(used.format.as_raw() as u32);
+    let pixel_format = translate::pixel_format(vk::Format::from_raw(effective_format as i32));
     let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
         lampas_model::vulkan::layout::aspect_mask(format)
     });
@@ -293,7 +305,7 @@ pub unsafe extern "system" fn create_image(
     let sparse = used.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING);
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
-        format: used.format.as_raw() as u32,
+        format: effective_format,
         pixel_format,
         extent: [used.extent.width, used.extent.height, used.extent.depth],
         mip_levels: used.mip_levels,
@@ -314,27 +326,11 @@ pub unsafe extern "system" fn create_image(
         sampled: used.usage.contains(vk::ImageUsageFlags::SAMPLED),
         mutable: used.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
         owner: crate::state::Ownership::of(used.sharing_mode),
+        android: None,
     };
     let mut image = translate::image(&used);
-    if let Some(external) = image.external_format {
-        if let Some(properties) = crate::android::resolve(external) {
-            image.external_properties = Some(lampas_model::vulkan::ExternalFormatProperties {
-                format: properties.format,
-                format_features: properties.format_features,
-                ycbcr_model: properties.ycbcr_model,
-                ycbcr_range: properties.ycbcr_range,
-                x_chroma_offset: properties.x_chroma_offset,
-                y_chroma_offset: properties.y_chroma_offset,
-                components: properties.components,
-            });
-        }
-        image.migration_format =
-            match crate::android::migration_route(external, used.usage.as_raw()) {
-                crate::android::MigrationRoute::Copy { format }
-                | crate::android::MigrationRoute::Sampled { format } => Some(format),
-                crate::android::MigrationRoute::Unavailable => None,
-            };
-    }
+    image.external_properties = external_format.and_then(crate::android::properties);
+    image.migration_format = migration_format;
     state::register_object_shared(
         device,
         ObjectKind::Image,
@@ -549,9 +545,14 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
     if !state::tables().capturing() {
         return result;
     }
-    let object = Object::SamplerYcbcrConversion(translate::sampler_ycbcr_conversion(unsafe {
+    let mut object = Object::SamplerYcbcrConversion(translate::sampler_ycbcr_conversion(unsafe {
         &*create_info
     }));
+    if let Object::SamplerYcbcrConversion(conversion) = &mut object
+        && let Some(external) = conversion.external_format
+    {
+        conversion.migration = crate::android::properties(external);
+    }
     let external_format = match &object {
         Object::SamplerYcbcrConversion(conversion) => conversion.external_format,
         _ => None,
@@ -567,7 +568,9 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
         ObjectKind::SamplerYcbcrConversion,
         handle_of(unsafe { *conversion }),
     );
-    if let Some(format) = external_format {
+    if let Some(format) = external_format
+        && crate::android::properties(format).is_none()
+    {
         state::blocker_now(crate::android::sampler_ycbcr_blocker(id, format));
     }
     result
@@ -3111,6 +3114,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             sampled: true,
             mutable: false,
             owner: crate::state::Ownership::Unused,
+            android: None,
         };
         let id = state::register_object_shared(device, ObjectKind::Image, handle, object, entry);
         state::register_swapchain_image_shared(swapchain, id);
@@ -3239,6 +3243,18 @@ pub unsafe extern "system" fn allocate_memory(
         .as_ref()
         .and_then(|external| external.import)
         .filter(|handle| handle.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer);
+    let android_pointer = external
+        .as_ref()
+        .and_then(|external| external.import)
+        .filter(|handle| {
+            handle.kind == lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer
+        })
+        .map(|handle| handle.value as usize);
+    if let Some(pointer) = android_pointer {
+        unsafe {
+            crate::android::probe(device, pointer as *mut std::ffi::c_void);
+        }
+    }
     let created = unsafe { *memory };
     let object = Object::Memory(Memory {
         allocation_size: info.allocation_size,
@@ -3254,6 +3270,9 @@ pub unsafe extern "system" fn allocate_memory(
         ResourceEntry::Other,
     );
     let id = state::object_id_of(ObjectKind::Memory, handle_of(created));
+    if let Some(pointer) = android_pointer {
+        crate::android::register_import(id, pointer);
+    }
     tables()
         .memory_objects
         .write()
@@ -3407,21 +3426,38 @@ fn external_memory_info(
         });
         return Ok(Some(external));
     }
-    for (structure, name) in [
-        (
+    if let Some(pointer) = unsafe {
+        crate::ffi::chain_find::<vk::ImportAndroidHardwareBufferInfoANDROID<'_>>(
+            p_next,
             vk::StructureType::IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID.as_raw(),
-            "VkImportAndroidHardwareBufferInfoANDROID",
-        ),
-        (
-            vk::StructureType::IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA.as_raw(),
-            "VkImportMemoryZirconHandleInfoFUCHSIA",
-        ),
-    ] {
-        if unsafe { crate::ffi::chain_find::<std::ffi::c_void>(p_next, structure) }.is_some() {
-            return Err(format!(
-                "the captured program imported device memory through {name}, whose lifetime and content live outside the capture, so replay cannot reconstruct it"
-            ));
+        )
+    } {
+        let buffer = unsafe { (*pointer).buffer };
+        if buffer.is_null() {
+            return Err(
+                "an imported external memory named a null Android hardware buffer, so its content cannot be captured"
+                    .to_owned(),
+            );
         }
+        external.import = Some(lampas_model::vulkan::ExternalHandle {
+            kind: lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer,
+            handle_type: lampas_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE,
+            value: buffer as usize as u64,
+        });
+        return Ok(Some(external));
+    }
+    if unsafe {
+        crate::ffi::chain_find::<std::ffi::c_void>(
+            p_next,
+            vk::StructureType::IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA.as_raw(),
+        )
+    }
+    .is_some()
+    {
+        return Err(
+            "the captured program imported device memory through VkImportMemoryZirconHandleInfoFUCHSIA, whose lifetime and content live outside the capture, so replay cannot reconstruct it"
+                .to_owned(),
+        );
     }
     if export_handle_types == 0 {
         Ok(None)
@@ -3563,6 +3599,7 @@ pub unsafe extern "system" fn free_memory(
     let sweep = if let Some(id) = memory_id {
         let sweep = crate::hostwrite::finish_memory(id);
         crate::hostpointer::unregister(id);
+        crate::android::unregister_import(id);
         sweep
     } else {
         crate::watch::Sweep::empty()
@@ -3614,6 +3651,7 @@ pub unsafe extern "system" fn bind_buffer_memory(
     }
     let size = buffer_memory_size(&next, device, buffer);
     state::bind_memory_shared(buffer_id, memory_id, offset, size);
+    audit_android_buffer(buffer_id, memory_id);
     state::probe_buffer_address_shared(device, bound);
     result
 }
@@ -3651,8 +3689,56 @@ pub unsafe extern "system" fn bind_image_memory(
     let image = state::object_id_of(ObjectKind::Image, handle_of(image));
     let memory = state::object_id_of(ObjectKind::Memory, handle_of(memory));
     state::bind_memory_shared(image, memory, offset, size);
+    let android = crate::android::import_of_memory(memory);
+    state::set_image_android_shared(image, android);
+    audit_android_image(image, android);
     state::probe_linear_image_shared(device, image);
     result
+}
+
+fn audit_android_buffer(buffer: ObjectId, memory: ObjectId) {
+    let Some(Object::Buffer(model)) = state::object_clone_of(buffer) else {
+        return;
+    };
+    if model.external_handle_types & lampas_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE == 0
+        || state::buffer_transfer_readable_shared(buffer)
+    {
+        return;
+    }
+    if crate::android::import_of_memory(memory).is_some_and(|import| import.readable) {
+        return;
+    }
+    state::blocker_now(format!(
+        "buffer #{buffer} is backed by an Android hardware buffer that has neither transfer source usage nor CPU read access, so lampas cannot capture its content for migration and the capture is marked unsupported"
+    ));
+}
+
+fn audit_android_image(image: ObjectId, android: Option<crate::android::AndroidImport>) {
+    let Some(Object::Image(model)) = state::object_clone_of(image) else {
+        return;
+    };
+    if let Some(external) = model.external_format
+        && model.migration_format.is_some()
+    {
+        match android {
+            Some(import) if import.readable => {}
+            Some(_) => state::blocker_now(format!(
+                "image #{image} uses VkExternalFormatANDROID format {external} on an Android hardware buffer without CPU read usage, so lampas has no route to capture its content for migration and the capture is marked unsupported"
+            )),
+            None => state::blocker_now(format!(
+                "image #{image} uses VkExternalFormatANDROID format {external} on memory that is not an imported Android hardware buffer, so lampas cannot migrate its content and the capture is marked unsupported"
+            )),
+        }
+    } else if model.external_handle_types
+        & lampas_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE
+        != 0
+        && !state::image_transfer_readable_shared(image)
+        && android.is_none_or(|import| !import.readable)
+    {
+        state::blocker_now(format!(
+            "image #{image} is backed by an Android hardware buffer that has neither transfer source usage nor CPU read access, so lampas cannot capture its content for migration and the capture is marked unsupported"
+        ));
+    }
 }
 
 pub unsafe extern "system" fn bind_buffer_memory2(
@@ -3681,6 +3767,7 @@ pub unsafe extern "system" fn bind_buffer_memory2(
         crate::capability::audit_bind_memory(bind.p_next);
         let size = buffer_memory_size(&next, device, bind.buffer);
         state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
+        audit_android_buffer(buffer, memory);
         state::probe_buffer_address_shared(device, bind.buffer);
     }
     result
@@ -3711,6 +3798,9 @@ pub unsafe extern "system" fn bind_image_memory2(
         let image = state::object_id_of(ObjectKind::Image, handle_of(bind.image));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
         state::bind_memory_shared(image, memory, bind.memory_offset, size);
+        let android = crate::android::import_of_memory(memory);
+        state::set_image_android_shared(image, android);
+        audit_android_image(image, android);
         state::probe_linear_image_shared(device, image);
     }
     result

@@ -444,6 +444,32 @@ pub struct ExternalFormatProperties {
     pub components: [u32; 4],
 }
 
+impl ExternalFormatProperties {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.format);
+        writer.u32(self.format_features);
+        writer.u32(self.ycbcr_model);
+        writer.u32(self.ycbcr_range);
+        writer.u32(self.x_chroma_offset);
+        writer.u32(self.y_chroma_offset);
+        for component in self.components {
+            writer.u32(component);
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            format: reader.u32()?,
+            format_features: reader.u32()?,
+            ycbcr_model: reader.u32()?,
+            ycbcr_range: reader.u32()?,
+            x_chroma_offset: reader.u32()?,
+            y_chroma_offset: reader.u32()?,
+            components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Image {
     pub extent: [u32; 3],
@@ -470,6 +496,15 @@ pub struct Image {
 }
 
 impl Image {
+    pub fn effective_format(&self) -> u32 {
+        self.migration_format.unwrap_or(self.format)
+    }
+
+    pub fn migrated_external(&self) -> bool {
+        self.external_handle_types & ANDROID_HARDWARE_BUFFER_HANDLE_TYPE != 0
+            || self.migration_format.is_some()
+    }
+
     pub fn sparse(&self) -> bool {
         self.flags & SPARSE_BINDING_FLAG != 0
     }
@@ -487,15 +522,7 @@ impl Image {
         match self.external_properties {
             Some(properties) => {
                 writer.u8(1);
-                writer.u32(properties.format);
-                writer.u32(properties.format_features);
-                writer.u32(properties.ycbcr_model);
-                writer.u32(properties.ycbcr_range);
-                writer.u32(properties.x_chroma_offset);
-                writer.u32(properties.y_chroma_offset);
-                for component in properties.components {
-                    writer.u32(component);
-                }
+                properties.encode(writer);
             }
             None => writer.u8(0),
         }
@@ -536,15 +563,7 @@ impl Image {
         let format = reader.u32()?;
         let external_format = get_option_u64(reader)?;
         let external_properties = if reader.u8()? != 0 {
-            Some(ExternalFormatProperties {
-                format: reader.u32()?,
-                format_features: reader.u32()?,
-                ycbcr_model: reader.u32()?,
-                ycbcr_range: reader.u32()?,
-                x_chroma_offset: reader.u32()?,
-                y_chroma_offset: reader.u32()?,
-                components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
-            })
+            Some(ExternalFormatProperties::decode(reader)?)
         } else {
             None
         };
@@ -721,6 +740,7 @@ pub struct SamplerYcbcrConversion {
     pub chroma_filter: u32,
     pub force_explicit_reconstruction: bool,
     pub external_format: Option<u64>,
+    pub migration: Option<ExternalFormatProperties>,
 }
 
 impl SamplerYcbcrConversion {
@@ -736,6 +756,13 @@ impl SamplerYcbcrConversion {
         writer.u32(self.chroma_filter);
         writer.bool(self.force_explicit_reconstruction);
         put_option_u64(writer, self.external_format);
+        match self.migration {
+            Some(properties) => {
+                writer.u8(1);
+                properties.encode(writer);
+            }
+            None => writer.u8(0),
+        }
         Ok(())
     }
 
@@ -750,6 +777,11 @@ impl SamplerYcbcrConversion {
             chroma_filter: reader.u32()?,
             force_explicit_reconstruction: reader.bool()?,
             external_format: get_option_u64(reader)?,
+            migration: if reader.u8()? != 0 {
+                Some(ExternalFormatProperties::decode(reader)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -3119,11 +3151,14 @@ impl DedicatedMemory {
     }
 }
 
+pub const ANDROID_HARDWARE_BUFFER_HANDLE_TYPE: u32 = 0x400;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalHandleKind {
     Win32,
     Fd,
     HostPointer,
+    AndroidHardwareBuffer,
 }
 
 impl ExternalHandleKind {
@@ -3132,6 +3167,7 @@ impl ExternalHandleKind {
             Self::Win32 => 0,
             Self::Fd => 1,
             Self::HostPointer => 2,
+            Self::AndroidHardwareBuffer => 3,
         }
     }
 
@@ -3140,6 +3176,7 @@ impl ExternalHandleKind {
             0 => Some(Self::Win32),
             1 => Some(Self::Fd),
             2 => Some(Self::HostPointer),
+            3 => Some(Self::AndroidHardwareBuffer),
             _ => None,
         }
     }

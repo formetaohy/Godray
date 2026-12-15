@@ -738,10 +738,11 @@ pub fn plan(
     else {
         return Err(Error::NotImage(request.image));
     };
-    let format = PixelFormat::from_vulkan_code(image.format).ok_or(Error::UnreadableFormat {
-        image: request.image,
-        format: image.format,
-    })?;
+    let format =
+        PixelFormat::from_vulkan_code(image.effective_format()).ok_or(Error::UnreadableFormat {
+            image: request.image,
+            format: image.effective_format(),
+        })?;
     if request.mip_level >= image.mip_levels {
         return Err(Error::PixelOutside {
             image: request.image,
@@ -1149,7 +1150,7 @@ fn aspect_probes(
     let Some(Object::Image(target)) = capture.objects.get(image).map(|entry| &entry.object) else {
         return Vec::new();
     };
-    let Some(format) = PixelFormat::from_vulkan_code(target.format) else {
+    let Some(format) = PixelFormat::from_vulkan_code(target.effective_format()) else {
         return Vec::new();
     };
     let layer = if array_layer < target.array_layers {

@@ -313,5 +313,5 @@ fn image_format(capture: &Capture, image: ObjectId) -> Option<PixelFormat> {
     let Object::Image(target) = &entry.object else {
         return None;
     };
-    PixelFormat::from_vulkan_code(target.format)
+    PixelFormat::from_vulkan_code(target.effective_format())
 }

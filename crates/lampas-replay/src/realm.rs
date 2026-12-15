@@ -722,6 +722,12 @@ impl Realm {
                             .to_owned(),
                     ));
                 }
+                lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer => {
+                    return Err(Error::UnsupportedCapture(
+                        "an Android hardware buffer memory cannot be imported through a Vulkan external memory handle"
+                            .to_owned(),
+                    ));
+                }
             },
             Some(crate::external::Allocation::Host {
                 handle_type,

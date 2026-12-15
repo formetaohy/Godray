@@ -634,6 +634,7 @@ pub fn sampler_ycbcr_conversion(
         chroma_filter: info.chroma_filter.as_raw() as u32,
         force_explicit_reconstruction: info.force_explicit_reconstruction != 0,
         external_format,
+        migration: None,
     }
 }
 fn unmodeled_chain(subject: &str, next: *const std::ffi::c_void, modeled: &[i32]) {

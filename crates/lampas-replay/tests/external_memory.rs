@@ -138,6 +138,28 @@ fn external_memory_plan_links_exports_imports_and_host_pointer_allocations() {
 
     let mut capture = Capture::blank(GraphicsApi::Vulkan);
     for raw in [4, 5] {
+        insert(
+            &mut capture,
+            raw,
+            memory(Some(external(
+                0,
+                Some(handle(
+                    ExternalHandleKind::AndroidHardwareBuffer,
+                    0x400,
+                    0xfeed_0000,
+                )),
+                None,
+                None,
+            ))),
+        );
+    }
+    let plan = plan_external_memory(&capture);
+    assert!(plan.required.is_empty());
+    assert!(plan.anchors.is_empty());
+    assert!(plan.host_imports.is_empty());
+
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    for raw in [4, 5] {
         let mut allocation = memory(Some(external(
             0,
             Some(handle(ExternalHandleKind::HostPointer, 0x80, 0xfeed_0000)),

@@ -259,7 +259,7 @@ fn resolve_covers(
     let lampas_model::vulkan::Object::Image(target) = &entry.object else {
         return false;
     };
-    let extent = PixelFormat::from_vulkan_raw(target.format).map_or_else(
+    let extent = PixelFormat::from_vulkan_raw(target.effective_format()).map_or_else(
         || lampas_image::mip_extent(target.extent, subresource.base_mip_level),
         |format| format.level_extent(target.extent, subresource.base_mip_level),
     );
@@ -2049,7 +2049,7 @@ fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
     match capture.objects.get(id).map(|entry| &entry.object) {
         Some(lampas_model::vulkan::Object::Buffer(buffer)) => buffer.size,
         Some(lampas_model::vulkan::Object::Image(image)) => {
-            PixelFormat::from_vulkan_raw(image.format).map_or(0, |format| {
+            PixelFormat::from_vulkan_raw(image.effective_format()).map_or(0, |format| {
                 let mut total: u64 = 0;
                 for aspect in ImageAspect::ALL {
                     if let Some(layout) = format.aspect_layout(aspect) {

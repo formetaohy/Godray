@@ -1270,7 +1270,7 @@ pub(crate) fn buffer_span(
 
 fn copy_aspects(capture: &Capture, image: ObjectId, mask: u32) -> Vec<u32> {
     let format = match capture.objects.get(image).map(|entry| &entry.object) {
-        Some(Object::Image(record)) => PixelFormat::from_vulkan_raw(record.format),
+        Some(Object::Image(record)) => PixelFormat::from_vulkan_raw(record.effective_format()),
         _ => None,
     };
     let Some(format) = format else {
@@ -1308,7 +1308,7 @@ fn copy_buffer_region_span(
     region: &lampas_model::vulkan::BufferImageCopy,
 ) -> Result<ResourceSpan, crate::Error> {
     let Some(format) = (match capture.objects.get(image).map(|entry| &entry.object) {
-        Some(Object::Image(record)) => PixelFormat::from_vulkan_raw(record.format),
+        Some(Object::Image(record)) => PixelFormat::from_vulkan_raw(record.effective_format()),
         _ => None,
     }) else {
         return Ok(ResourceSpan::Whole);
@@ -6090,7 +6090,9 @@ impl<'a> Walker<'a> {
     fn attachment_format(&self, view: ObjectId) -> Option<lampas_image::PixelFormat> {
         let image = self.capture.image_of_view(view)?;
         match self.capture.objects.get(image).map(|entry| &entry.object) {
-            Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
+            Some(Object::Image(image)) => {
+                lampas_image::PixelFormat::from_vulkan_raw(image.effective_format())
+            }
             _ => None,
         }
     }
@@ -7358,7 +7360,9 @@ fn rendering_attachment(
         .image_of_view(attachment.view)
         .unwrap_or(ObjectId::NONE);
     let format = match capture.objects.get(image).map(|entry| &entry.object) {
-        Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
+        Some(Object::Image(image)) => {
+            lampas_image::PixelFormat::from_vulkan_raw(image.effective_format())
+        }
         _ => None,
     };
     let resolve = attachment
@@ -7405,7 +7409,9 @@ fn rate_attachment(
 ) -> EventAttachment {
     let image = capture.image_of_view(view).unwrap_or(ObjectId::NONE);
     let format = match capture.objects.get(image).map(|entry| &entry.object) {
-        Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
+        Some(Object::Image(image)) => {
+            lampas_image::PixelFormat::from_vulkan_raw(image.effective_format())
+        }
         _ => None,
     };
     EventAttachment {

@@ -63,6 +63,7 @@ pub struct ExternalPlan {
     pub required: BTreeSet<ObjectId>,
     pub anchors: BTreeMap<(u8, u64), ObjectId>,
     pub host_imports: BTreeMap<(u8, u64), u64>,
+    pub fallback: BTreeSet<(u8, u64)>,
 }
 
 pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
@@ -78,12 +79,16 @@ pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
         let Some(external) = &memory.external else {
             continue;
         };
-        if let Some(export) = external.export {
+        if let Some(export) = external.export
+            && export.kind != lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer
+        {
             let key = (export.kind.code(), export.value);
             exporters.entry(key).or_insert(entry.id);
             members.entry(key).or_default().insert(entry.id);
         }
-        if let Some(import) = external.import {
+        if let Some(import) = external.import
+            && import.kind != lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer
+        {
             let key = (import.kind.code(), import.value);
             if import.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer {
                 host_keys.insert(key);
@@ -466,6 +471,8 @@ pub struct Scene {
     external_plan: ExternalPlan,
     external_fallback_warned: bool,
     external_reconstructed_warned: bool,
+    android_migration_warned: bool,
+    migrated_formats: HashMap<ObjectId, u32>,
     owners: HashMap<ObjectId, usize>,
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
@@ -614,6 +621,8 @@ impl Scene {
             external_plan,
             external_fallback_warned: false,
             external_reconstructed_warned: false,
+            android_migration_warned: false,
+            migrated_formats: HashMap::new(),
             owners: HashMap::new(),
             capture_devices,
             shader_object_destroys: federation
@@ -738,6 +747,7 @@ impl Scene {
             let owner = crate::federation::validated_owner(entry.id, entry.device, realm_count)?;
             scene.owners.insert(entry.id, owner);
         }
+        scene.revalidate_external_plan(capture);
         for (index, realm) in federation.realms.iter().enumerate() {
             scene.create_dummies(realm, index)?;
         }
@@ -976,6 +986,49 @@ impl Scene {
         }
 
         Ok(scene)
+    }
+
+    fn revalidate_external_plan(&mut self, capture: &Capture) {
+        let mut fallback = std::collections::BTreeSet::new();
+        for (&key, &anchor) in &self.external_plan.anchors {
+            let Some(kind) = lampas_model::vulkan::ExternalHandleKind::from_code(key.0) else {
+                fallback.insert(key);
+                continue;
+            };
+            let export_ok = self
+                .owners
+                .get(&anchor)
+                .and_then(|realm| self.external_apis.get(*realm))
+                .is_some_and(|api| api.supports(kind));
+            let imports_ok = capture.objects.iter().all(|entry| {
+                let lampas_model::vulkan::Object::Memory(memory) = &entry.object else {
+                    return true;
+                };
+                let Some(import) = memory
+                    .external
+                    .as_ref()
+                    .and_then(|external| external.import)
+                else {
+                    return true;
+                };
+                if (import.kind.code(), import.value) != key {
+                    return true;
+                }
+                self.owners
+                    .get(&entry.id)
+                    .and_then(|realm| self.external_apis.get(*realm))
+                    .is_some_and(|api| api.supports(import.kind))
+            });
+            if !export_ok || !imports_ok {
+                fallback.insert(key);
+            }
+        }
+        for key in &fallback {
+            if let Some(anchor) = self.external_plan.anchors.get(key) {
+                self.external_plan.required.remove(anchor);
+            }
+        }
+        self.external_plan.fallback = fallback;
     }
 
     fn collect_requirements(
@@ -2274,7 +2327,10 @@ impl Scene {
         let external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(
             vk::ExternalMemoryHandleTypeFlags::from_raw(buffer.external_handle_types),
         );
-        if buffer.external_handle_types != 0 {
+        let migrate = buffer.external_handle_types
+            & lampas_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE
+            != 0;
+        if buffer.external_handle_types != 0 && !migrate {
             if wide {
                 usage2.p_next = (&external as *const vk::ExternalMemoryBufferCreateInfo<'_>)
                     .cast::<std::ffi::c_void>();
@@ -2340,8 +2396,25 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         let external = memory.external.as_ref();
-        let export_handle = external.and_then(|external| external.export);
         let import_handle = external.and_then(|external| external.import);
+        let android_import = import_handle.is_some_and(|handle| {
+            handle.kind == lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer
+        });
+        if android_import && !self.android_migration_warned {
+            self.android_migration_warned = true;
+            warnings.push(
+                "external memory imported an Android hardware buffer; replay migrated the captured content into internal memory because the hardware buffer cannot be shared across processes"
+                    .to_owned(),
+            );
+        }
+        let export_handle = if android_import {
+            None
+        } else {
+            external.and_then(|external| external.export)
+        };
+        let import_handle = import_handle.filter(|handle| {
+            handle.kind != lampas_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer
+        });
         let host_pointer = import_handle
             .filter(|handle| handle.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer);
         let host_key = host_pointer.map(|handle| (handle.kind.code(), handle.value));
@@ -2349,7 +2422,19 @@ impl Scene {
         let key = export_handle
             .map(|handle| (handle.kind.code(), handle.value))
             .or_else(|| import_handle.map(|handle| (handle.kind.code(), handle.value)));
-        let anchor = key.and_then(|key| self.external_plan.anchors.get(&key).copied());
+        let shared_fallback = key.is_some_and(|key| self.external_plan.fallback.contains(&key));
+        if shared_fallback && !self.external_fallback_warned {
+            self.external_fallback_warned = true;
+            warnings.push(
+                "an external memory sharing group cannot be recreated with shared handles on this replay device, so replay migrated the captured content into independent internal memory per device; cross-device writes during the frame cannot be reproduced"
+                    .to_owned(),
+            );
+        }
+        let anchor = if shared_fallback {
+            None
+        } else {
+            key.and_then(|key| self.external_plan.anchors.get(&key).copied())
+        };
         let export_required = anchor == Some(id) && host_shared.is_none();
         let allocation = if host_shared.is_some() {
             None
@@ -2377,7 +2462,9 @@ impl Scene {
                 handle_types: handle_type,
             })
         } else if let Some(import) = import_handle {
-            if import.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer {
+            if import.kind == lampas_model::vulkan::ExternalHandleKind::HostPointer
+                || shared_fallback
+            {
                 None
             } else {
                 let found = key.and_then(|key| self.exported_memory.get(&key));
@@ -2414,7 +2501,7 @@ impl Scene {
                 }
             }
         } else {
-            if export_handle.is_some() && !self.external_fallback_warned {
+            if export_handle.is_some() && !shared_fallback && !self.external_fallback_warned {
                 self.external_fallback_warned = true;
                 warnings.push(format!(
                     "memory #{id} was exported outside the capture; replay allocated internal memory, so an external consumer cannot observe the replayed frame"
@@ -2987,10 +3074,21 @@ impl Scene {
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
         let flags = vk::ImageCreateFlags::from_raw(image.flags);
-        let usage = vk::ImageUsageFlags::from_raw(image.usage);
-        let migrated = image
-            .migration_format
-            .map(|format| vk::Format::from_raw(format as i32));
+        let android_import = image.external_handle_types
+            & lampas_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE
+            != 0;
+        let migrated = image.migration_format.or_else(|| {
+            (android_import && image.format != vk::Format::UNDEFINED.as_raw() as u32)
+                .then_some(image.format)
+        });
+        let migrated = migrated.map(|format| vk::Format::from_raw(format as i32));
+        let usage = if migrated.is_some() {
+            vk::ImageUsageFlags::from_raw(image.usage)
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+        } else {
+            vk::ImageUsageFlags::from_raw(image.usage)
+        };
         let format = migrated.unwrap_or_else(|| vk::Format::from_raw(image.format as i32));
         let mut create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
@@ -3019,8 +3117,7 @@ impl Scene {
         let mut external_memory = vk::ExternalMemoryImageCreateInfo::default().handle_types(
             vk::ExternalMemoryHandleTypeFlags::from_raw(image.external_handle_types),
         );
-        let mut external = image
-            .migration_format
+        let mut external = migrated
             .is_none()
             .then_some(image.external_format)
             .flatten()
@@ -3033,7 +3130,7 @@ impl Scene {
                 stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage));
             create = create.push_next(&mut stencil_usage);
         }
-        if image.external_handle_types != 0 && image.migration_format.is_none() {
+        if image.external_handle_types != 0 && migrated.is_none() {
             create = create.push_next(&mut external_memory);
         }
         if let Some(external) = external.as_mut() {
@@ -3062,15 +3159,18 @@ impl Scene {
         })?;
 
         self.images.insert(id, handle);
+        if let Some(format) = migrated {
+            self.migrated_formats.insert(id, format.as_raw() as u32);
+        }
         self.image_samples
             .insert(id, vk::SampleCountFlags::from_raw(image.samples));
         if sharing == vk::SharingMode::CONCURRENT {
             self.concurrent_resources.insert(id);
         }
-        let aspects = lampas_image::PixelFormat::from_vulkan_raw(image.format)
+        let aspects = lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
             .map_or(ALL_ASPECTS, aspect_mask);
         let joint = !context.separate_depth_stencil_layouts
-            && lampas_image::PixelFormat::from_vulkan_raw(image.format)
+            && lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
                 .is_some_and(lampas_image::PixelFormat::combines_depth_stencil);
         self.layouts.insert(
             id,
@@ -3095,7 +3195,15 @@ impl Scene {
             .images
             .get(&view.image)
             .ok_or(Error::MissingObject(view.image.raw()))?;
-        let format = vk::Format::from_raw(view.format as i32);
+        let format = if view.format == vk::Format::UNDEFINED.as_raw() as u32 {
+            self.migrated_formats
+                .get(&view.image)
+                .copied()
+                .map(|format| vk::Format::from_raw(format as i32))
+                .unwrap_or(vk::Format::UNDEFINED)
+        } else {
+            vk::Format::from_raw(view.format as i32)
+        };
         let aspects = vk::ImageAspectFlags::from_raw(if view.aspects == 0 {
             lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
                 .map_or(vk::ImageAspectFlags::COLOR.as_raw(), aspect_mask)
@@ -3211,28 +3319,33 @@ impl Scene {
         id: ObjectId,
         conversion: &lampas_model::vulkan::SamplerYcbcrConversion,
     ) -> Result<(), Error> {
+        let migrated = conversion.migration;
+        let format = migrated.map_or(conversion.format, |properties| properties.format);
+        let model = migrated.map_or(conversion.model, |properties| properties.ycbcr_model);
+        let range = migrated.map_or(conversion.range, |properties| properties.ycbcr_range);
+        let components = migrated.map_or(conversion.components, |properties| properties.components);
+        let (x_chroma_offset, y_chroma_offset) = migrated.map_or(
+            (conversion.x_chroma_offset, conversion.y_chroma_offset),
+            |properties| (properties.x_chroma_offset, properties.y_chroma_offset),
+        );
         let mut info = vk::SamplerYcbcrConversionCreateInfo::default()
-            .format(vk::Format::from_raw(conversion.format as i32))
-            .ycbcr_model(vk::SamplerYcbcrModelConversion::from_raw(
-                conversion.model as i32,
-            ))
-            .ycbcr_range(vk::SamplerYcbcrRange::from_raw(conversion.range as i32))
+            .format(vk::Format::from_raw(format as i32))
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::from_raw(model as i32))
+            .ycbcr_range(vk::SamplerYcbcrRange::from_raw(range as i32))
             .components(vk::ComponentMapping {
-                r: vk::ComponentSwizzle::from_raw(conversion.components[0] as i32),
-                g: vk::ComponentSwizzle::from_raw(conversion.components[1] as i32),
-                b: vk::ComponentSwizzle::from_raw(conversion.components[2] as i32),
-                a: vk::ComponentSwizzle::from_raw(conversion.components[3] as i32),
+                r: vk::ComponentSwizzle::from_raw(components[0] as i32),
+                g: vk::ComponentSwizzle::from_raw(components[1] as i32),
+                b: vk::ComponentSwizzle::from_raw(components[2] as i32),
+                a: vk::ComponentSwizzle::from_raw(components[3] as i32),
             })
-            .x_chroma_offset(vk::ChromaLocation::from_raw(
-                conversion.x_chroma_offset as i32,
-            ))
-            .y_chroma_offset(vk::ChromaLocation::from_raw(
-                conversion.y_chroma_offset as i32,
-            ))
+            .x_chroma_offset(vk::ChromaLocation::from_raw(x_chroma_offset as i32))
+            .y_chroma_offset(vk::ChromaLocation::from_raw(y_chroma_offset as i32))
             .chroma_filter(vk::Filter::from_raw(conversion.chroma_filter as i32))
             .force_explicit_reconstruction(conversion.force_explicit_reconstruction);
-        let mut external = conversion
-            .external_format
+        let mut external = migrated
+            .is_none()
+            .then_some(conversion.external_format)
+            .flatten()
             .map(|format| vk::ExternalFormatANDROID::default().external_format(format));
         if let Some(external) = external.as_mut() {
             info = info.push_next(external);

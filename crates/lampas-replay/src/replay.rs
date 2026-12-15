@@ -8776,7 +8776,7 @@ impl Replayer {
             else {
                 return Err(Error::UnreadablePixel(probe.image));
             };
-            let format = PixelFormat::from_vulkan_code(image.format)
+            let format = PixelFormat::from_vulkan_code(image.effective_format())
                 .ok_or(Error::UnreadablePixel(probe.image))?;
             let layout = format
                 .aspect_layout(probe.aspect)
@@ -8923,7 +8923,7 @@ impl Replayer {
             return Err(Error::UnreadablePixel(probe.image));
         };
         let view_format =
-            lampas_multisample::sample_view_format(format, probe.aspect, image.format)
+            lampas_multisample::sample_view_format(format, probe.aspect, image.effective_format())
                 .ok_or_else(unreadable)?;
         let samples = image.samples.max(1);
         let stride = packing.padded_plane_bytes(1, 1).max(4);

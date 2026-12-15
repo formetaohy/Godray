@@ -16,6 +16,15 @@ impl Api {
             fd: load(instance, device, c"vkGetMemoryFdKHR"),
         }
     }
+
+    pub fn supports(&self, kind: ExternalHandleKind) -> bool {
+        match kind {
+            ExternalHandleKind::Win32 => self.win32.is_some(),
+            ExternalHandleKind::Fd => self.fd.is_some(),
+            ExternalHandleKind::HostPointer => true,
+            ExternalHandleKind::AndroidHardwareBuffer => false,
+        }
+    }
 }
 
 fn load<T>(instance: &ash::Instance, device: &ash::Device, name: &std::ffi::CStr) -> Option<T> {
@@ -117,6 +126,9 @@ pub fn export(
         }
         ExternalHandleKind::HostPointer => Err(Error::UnsupportedCapture(format!(
             "memory {memory:?} names a host pointer import, which has no exported handle to recreate"
+        ))),
+        ExternalHandleKind::AndroidHardwareBuffer => Err(Error::UnsupportedCapture(format!(
+            "memory {memory:?} names an Android hardware buffer import, which cannot be exported as a shared handle"
         ))),
     }
 }
