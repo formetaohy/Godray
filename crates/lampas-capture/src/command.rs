@@ -7069,3 +7069,49 @@ pub unsafe extern "system" fn bind_tile_memory_qcom(
         || {},
     );
 }
+
+pub unsafe extern "system" fn build_cluster_acceleration_structure_indirect_nv(
+    command_buffer: vk::CommandBuffer,
+    info: *const crate::address::ClusterAccelerationStructureCommandsInfoNv,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(build) = state::next_function(
+                next.cmd_build_cluster_acceleration_structure_indirect_nv,
+                "vkCmdBuildClusterAccelerationStructureIndirectNV",
+            ) else {
+                return;
+            };
+            unsafe { build(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            crate::emit::acceleration::build_cluster_acceleration_structure(entry, info);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn build_partitioned_acceleration_structures_nv(
+    command_buffer: vk::CommandBuffer,
+    info: *const crate::address::BuildPartitionedAccelerationStructureInfoNv,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(build) = state::next_function(
+                next.cmd_build_partitioned_acceleration_structures_nv,
+                "vkCmdBuildPartitionedAccelerationStructuresNV",
+            ) else {
+                return;
+            };
+            unsafe { build(command_buffer, info) };
+            let Some(info) = (unsafe { info.as_ref() }) else {
+                return;
+            };
+            crate::emit::acceleration::build_partitioned_acceleration_structures(entry, info);
+        },
+        || {},
+    );
+}

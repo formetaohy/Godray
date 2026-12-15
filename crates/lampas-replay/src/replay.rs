@@ -3839,6 +3839,12 @@ impl Replayer {
                     self.build_acceleration_structure(buffer, capture, build)?;
                 }
             }
+            Command::BuildClusterAccelerationStructure { build } => {
+                self.build_cluster_acceleration_structure(buffer, build)?;
+            }
+            Command::BuildPartitionedAccelerationStructures { build } => {
+                self.build_partitioned_acceleration_structures(buffer, build)?;
+            }
             Command::SetRayTracingPipelineStackSize { size } => {
                 let Some(set) = self.realm().optional.set_ray_tracing_pipeline_stack_size else {
                     return Err(Error::UnsupportedCommand("ray tracing pipeline stack size"));
@@ -5071,6 +5077,195 @@ impl Replayer {
             ),
             _ => Err(Error::MissingObject(id.raw())),
         }
+    }
+
+    fn optional_slice_address(
+        &self,
+        slice: lampas_model::vulkan::BufferSlice,
+    ) -> Result<u64, Error> {
+        if slice.buffer.is_none() {
+            Ok(0)
+        } else {
+            self.scene.slice_address(&slice)
+        }
+    }
+
+    fn optional_region_address(
+        &self,
+        region: &lampas_model::vulkan::SbtRegion,
+    ) -> Result<crate::address::StridedDeviceAddressRegion, Error> {
+        let device_address = if region.buffer.is_none() {
+            0
+        } else {
+            self.scene
+                .slice_address(&lampas_model::vulkan::BufferSlice {
+                    buffer: region.buffer,
+                    offset: region.offset,
+                })?
+        };
+        Ok(crate::address::StridedDeviceAddressRegion {
+            device_address,
+            stride: region.stride,
+            size: region.size,
+        })
+    }
+
+    fn build_cluster_acceleration_structure(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        build: &lampas_model::vulkan::ClusterBuild,
+    ) -> Result<(), Error> {
+        let call = self
+            .realm()
+            .optional
+            .cmd_build_cluster_acceleration_structure_indirect_nv
+            .ok_or(Error::MissingExtension(
+                "VK_NV_cluster_acceleration_structure",
+            ))?;
+        enum RawInput {
+            Bottom(crate::address::ClusterAccelerationStructureClustersBottomLevelInputNv),
+            Triangle(crate::address::ClusterAccelerationStructureTriangleClusterInputNv),
+            Move(crate::address::ClusterAccelerationStructureMoveObjectsInputNv),
+        }
+        let raw_input = match &build.input {
+            lampas_model::vulkan::ClusterInput::ClustersBottomLevel {
+                max_total_cluster_count,
+                max_cluster_count_per_acceleration_structure,
+            } => RawInput::Bottom(
+                crate::address::ClusterAccelerationStructureClustersBottomLevelInputNv {
+                    s_type: crate::address::STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV,
+                    p_next: std::ptr::null(),
+                    max_total_cluster_count: *max_total_cluster_count,
+                    max_cluster_count_per_acceleration_structure: *max_cluster_count_per_acceleration_structure,
+                },
+            ),
+            lampas_model::vulkan::ClusterInput::TriangleCluster {
+                vertex_format,
+                max_geometry_index_value,
+                max_cluster_unique_geometry_count,
+                max_cluster_triangle_count,
+                max_cluster_vertex_count,
+                max_total_triangle_count,
+                max_total_vertex_count,
+                min_position_truncate_bit_count,
+            } => RawInput::Triangle(
+                crate::address::ClusterAccelerationStructureTriangleClusterInputNv {
+                    s_type: crate::address::STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_TRIANGLE_CLUSTER_INPUT_NV,
+                    p_next: std::ptr::null(),
+                    vertex_format: *vertex_format as i32,
+                    max_geometry_index_value: *max_geometry_index_value,
+                    max_cluster_unique_geometry_count: *max_cluster_unique_geometry_count,
+                    max_cluster_triangle_count: *max_cluster_triangle_count,
+                    max_cluster_vertex_count: *max_cluster_vertex_count,
+                    max_total_triangle_count: *max_total_triangle_count,
+                    max_total_vertex_count: *max_total_vertex_count,
+                    min_position_truncate_bit_count: *min_position_truncate_bit_count,
+                },
+            ),
+            lampas_model::vulkan::ClusterInput::MoveObjects {
+                kind,
+                no_move_overlap,
+                max_moved_bytes,
+            } => RawInput::Move(
+                crate::address::ClusterAccelerationStructureMoveObjectsInputNv {
+                    s_type: crate::address::STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_MOVE_OBJECTS_INPUT_NV,
+                    p_next: std::ptr::null(),
+                    ty: *kind as i32,
+                    no_move_overlap: u32::from(*no_move_overlap),
+                    max_moved_bytes: *max_moved_bytes,
+                },
+            ),
+        };
+        let op_input = match &raw_input {
+            RawInput::Bottom(value) => crate::address::ClusterAccelerationStructureOpInputNv {
+                p_clusters_bottom_level: value as *const _,
+            },
+            RawInput::Triangle(value) => crate::address::ClusterAccelerationStructureOpInputNv {
+                p_triangle_clusters: value as *const _,
+            },
+            RawInput::Move(value) => crate::address::ClusterAccelerationStructureOpInputNv {
+                p_move_objects: value as *const _,
+            },
+        };
+        let info = crate::address::ClusterAccelerationStructureCommandsInfoNv {
+            s_type: crate::address::STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV,
+            p_next: std::ptr::null(),
+            input: crate::address::ClusterAccelerationStructureInputInfoNv {
+                s_type: crate::address::STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
+                p_next: std::ptr::null(),
+                max_acceleration_structure_count: build.max_acceleration_structure_count,
+                flags: build.flags,
+                op_type: build.op_type as i32,
+                op_mode: build.op_mode as i32,
+                op_input,
+            },
+            dst_implicit_data: build
+                .dst_implicit
+                .map(|slice| self.optional_slice_address(slice))
+                .transpose()?
+                .unwrap_or(0),
+            scratch_data: self.optional_slice_address(build.scratch)?,
+            dst_addresses_array: self.optional_region_address(&build.dst_addresses)?,
+            dst_sizes_array: self.optional_region_address(&build.dst_sizes)?,
+            src_infos_array: self.optional_region_address(&build.src_infos)?,
+            src_infos_count: build
+                .src_infos_count
+                .map(|slice| self.optional_slice_address(slice))
+                .transpose()?
+                .unwrap_or(0),
+            address_resolution_flags: build.address_resolution_flags,
+        };
+        unsafe { call(buffer, &info) };
+        Ok(())
+    }
+
+    fn build_partitioned_acceleration_structures(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        build: &lampas_model::vulkan::PartitionedBuild,
+    ) -> Result<(), Error> {
+        let call = self
+            .realm()
+            .optional
+            .cmd_build_partitioned_acceleration_structures_nv
+            .ok_or(Error::MissingExtension(
+                "VK_NV_partitioned_acceleration_structure",
+            ))?;
+        let flags = crate::address::PartitionedAccelerationStructureFlagsNv {
+            s_type: crate::address::STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_FLAGS_NV,
+            p_next: std::ptr::null(),
+            enable_partition_translation: u32::from(build.enable_partition_translation),
+        };
+        let input = crate::address::PartitionedAccelerationStructureInstancesInputNv {
+            s_type:
+                crate::address::STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCES_INPUT_NV,
+            p_next: if build.enable_partition_translation {
+                (&flags as *const crate::address::PartitionedAccelerationStructureFlagsNv).cast()
+            } else {
+                std::ptr::null()
+            },
+            flags: build.flags,
+            instance_count: build.instance_count,
+            max_instance_per_partition_count: build.max_instance_per_partition_count,
+            partition_count: build.partition_count,
+            max_instance_in_global_partition_count: build.max_instance_in_global_partition_count,
+        };
+        let info = crate::address::BuildPartitionedAccelerationStructureInfoNv {
+            s_type: crate::address::STRUCTURE_TYPE_BUILD_PARTITIONED_ACCELERATION_STRUCTURE_INFO_NV,
+            p_next: std::ptr::null(),
+            input,
+            src_acceleration_structure_data: build
+                .source
+                .map(|slice| self.optional_slice_address(slice))
+                .transpose()?
+                .unwrap_or(0),
+            dst_acceleration_structure_data: self.optional_slice_address(build.destination)?,
+            scratch_data: self.optional_slice_address(build.scratch)?,
+            src_infos: self.optional_slice_address(build.src_infos)?,
+            src_infos_count: self.optional_slice_address(build.src_infos_count)?,
+        };
+        unsafe { call(buffer, &info) };
+        Ok(())
     }
 
     fn build_acceleration_structure(
@@ -9648,8 +9843,11 @@ fn verify_acceleration_structures(
             )?;
             for reference in references {
                 let Some(id) = addresses.get(&reference).copied() else {
+                    if crate::scan::capture_buffer_at_address(capture, reference).is_some() {
+                        continue;
+                    }
                     return Err(Error::UnsupportedCapture(format!(
-                        "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
+                        "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure, nor inside a buffer",
                         build.destination
                     )));
                 };

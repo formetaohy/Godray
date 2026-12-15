@@ -1626,6 +1626,10 @@ pub struct DeviceNext {
     pub cmd_end_per_tile_execution_qcom: Option<crate::address::FnCmdPerTileEndQcom>,
     pub cmd_dispatch_tile_qcom: Option<crate::address::FnCmdDispatchTileQcom>,
     pub cmd_bind_tile_memory_qcom: Option<crate::address::FnCmdBindTileMemoryQcom>,
+    pub cmd_build_cluster_acceleration_structure_indirect_nv:
+        Option<crate::address::FnCmdBuildClusterAccelerationStructureIndirectNv>,
+    pub cmd_build_partitioned_acceleration_structures_nv:
+        Option<crate::address::FnCmdBuildPartitionedAccelerationStructuresNv>,
     pub cmd_copy_query_pool_results_to_memory:
         Option<crate::address::FnCmdCopyQueryPoolResultsToMemory>,
     pub cmd_dispatch_indirect2: Option<crate::address::FnCmdDispatchIndirect2>,
@@ -2088,6 +2092,12 @@ impl DeviceNext {
                 cmd_end_per_tile_execution_qcom: load_optional!(c"vkCmdEndPerTileExecutionQCOM"),
                 cmd_dispatch_tile_qcom: load_optional!(c"vkCmdDispatchTileQCOM"),
                 cmd_bind_tile_memory_qcom: load_optional!(c"vkCmdBindTileMemoryQCOM"),
+                cmd_build_cluster_acceleration_structure_indirect_nv: load_optional!(
+                    c"vkCmdBuildClusterAccelerationStructureIndirectNV"
+                ),
+                cmd_build_partitioned_acceleration_structures_nv: load_optional!(
+                    c"vkCmdBuildPartitionedAccelerationStructuresNV"
+                ),
                 cmd_copy_query_pool_results_to_memory: load_optional!(
                     c"vkCmdCopyQueryPoolResultsToMemoryKHR"
                 ),

@@ -8,11 +8,12 @@ use lampas_format::{ChunkSpool, LiveWriter, SectionKind, SpoolTarget};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, CustomBorderColorEvent, DescriptorBindingContent,
-    DescriptorContent, DescriptorCounts, DescriptorKind, DeviceInfo, HostDescriptorWrite,
-    LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo,
-    QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo,
-    RecordingBegin, SubresourceLayouts, SubresourceMemory, SubresourceRange,
+    AccelerationStructureBuild, Acquire, ClusterBuild, CustomBorderColorEvent,
+    DescriptorBindingContent, DescriptorContent, DescriptorCounts, DescriptorKind, DeviceInfo,
+    HostDescriptorWrite, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object,
+    PartitionedBuild, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
+    QueueFamilyInfo, QueueInfo, RecordingBegin, SubresourceLayouts, SubresourceMemory,
+    SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -682,6 +683,7 @@ pub struct RecordingScan {
     pub instance_pointers: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
     pub dgc_tokens: JournalSnapshot<DgcTokenRange>,
     pub memory_indirect: JournalSnapshot<MemoryIndirectRequest>,
+    pub structured_indirect: JournalSnapshot<StructuredIndirectRequest>,
     pub transfer_writes: JournalSnapshot<WriteNote>,
     pub shader_writes: bool,
 }
@@ -702,6 +704,30 @@ pub const MEMORY_INDIRECT_COPY_MEMORY: u8 = 0;
 pub const MEMORY_INDIRECT_COPY_IMAGE: u8 = 1;
 pub const MEMORY_INDIRECT_DECOMPRESS_NV: u8 = 2;
 pub const MEMORY_INDIRECT_DECOMPRESS_EXT: u8 = 3;
+
+#[derive(Clone, Debug)]
+pub enum StructuredIndirectRequest {
+    Cluster {
+        ordinal: u32,
+        build: ClusterBuild,
+    },
+    Partitioned {
+        ordinal: u32,
+        build: PartitionedBuild,
+    },
+}
+
+impl StructuredIndirectRequest {
+    pub const fn ordinal(&self) -> u32 {
+        match self {
+            Self::Cluster { ordinal, .. } | Self::Partitioned { ordinal, .. } => *ordinal,
+        }
+    }
+
+    pub const fn is_cluster(&self) -> bool {
+        matches!(self, Self::Cluster { .. })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum WriteNote {
@@ -764,6 +790,7 @@ pub struct RecordingState {
     pub instance_pointers: JournalVec<(lampas_core::ObjectId, u64, u64)>,
     pub dgc_tokens: JournalVec<DgcTokenRange>,
     pub memory_indirect: JournalVec<MemoryIndirectRequest>,
+    pub structured_indirect: JournalVec<StructuredIndirectRequest>,
     pub transfer_writes: JournalVec<WriteNote>,
     pub shader_writes: bool,
     pub commands: u32,
@@ -786,6 +813,7 @@ impl RecordingState {
             instance_pointers: JournalVec::new(),
             dgc_tokens: JournalVec::new(),
             memory_indirect: JournalVec::new(),
+            structured_indirect: JournalVec::new(),
             transfer_writes: JournalVec::new(),
             shader_writes: false,
             commands: 0,
@@ -856,6 +884,7 @@ impl RecordingBuffer {
             instance_pointers: self.state.instance_pointers.seal(),
             dgc_tokens: self.state.dgc_tokens.seal(),
             memory_indirect: self.state.memory_indirect.seal(),
+            structured_indirect: self.state.structured_indirect.seal(),
             transfer_writes: self.state.transfer_writes.seal(),
             shader_writes: self.state.shader_writes,
         });
@@ -2620,6 +2649,13 @@ pub fn buffer_span_at_address(address: u64, size: u64) -> Option<(ObjectId, u64)
     Some((id, offset))
 }
 
+pub fn buffer_size(buffer: ObjectId) -> Option<u64> {
+    match tables().resources_read().get(&buffer) {
+        Some(ResourceEntry::Buffer { size, .. }) => Some(*size),
+        _ => None,
+    }
+}
+
 pub fn buffer_of_view(view: ObjectId) -> Option<ObjectId> {
     match tables()
         .pending_read()
@@ -3240,6 +3276,7 @@ pub struct Layer {
     pub gate: Arc<crate::gate::Gate>,
     pub sparse_seed_done: bool,
     pub indirect2_declared: BTreeSet<(u32, u32)>,
+    pub acceleration_declared: BTreeSet<(u32, u32)>,
     pub indirect_blocked: BTreeSet<u32>,
     pub host_written: BTreeSet<ObjectId>,
 }
@@ -3282,6 +3319,7 @@ impl Layer {
             gate: Arc::new(crate::gate::Gate::default()),
             sparse_seed_done: false,
             indirect2_declared: BTreeSet::new(),
+            acceleration_declared: BTreeSet::new(),
             host_written: BTreeSet::new(),
             indirect_blocked: BTreeSet::new(),
         }

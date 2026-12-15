@@ -5,6 +5,7 @@ use lampas_model::vulkan::{Object, SubresourceRange};
 
 use crate::state::{self, RecordingState, RecordingUpdate, tables};
 
+pub mod acceleration;
 pub mod cooperative;
 pub mod descriptor;
 pub mod draw;
@@ -166,6 +167,9 @@ pub fn note_binding_resources(
             } => {
                 state.use_resource(*acceleration_structure);
             }
+            lampas_model::vulkan::DescriptorContent::DeviceAddress { buffer, .. } => {
+                state.use_resource(*buffer);
+            }
             lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
             | lampas_model::vulkan::DescriptorContent::Unused => {}
         }
@@ -294,6 +298,9 @@ pub fn collect_binding_resources(
                 acceleration_structure,
             } => {
                 used.push(*acceleration_structure);
+            }
+            lampas_model::vulkan::DescriptorContent::DeviceAddress { buffer, .. } => {
+                used.push(*buffer);
             }
             lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
             | lampas_model::vulkan::DescriptorContent::Unused => {}

@@ -28,24 +28,6 @@ forwarded_command!(
     ]
 );
 forwarded_command!(
-    cmd_build_cluster_acceleration_structure_indirect_nv,
-    "vkCmdBuildClusterAccelerationStructureIndirectNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_command_infos: *const c_void
-    ]
-);
-forwarded_command!(
-    cmd_build_partitioned_acceleration_structures_nv,
-    "vkCmdBuildPartitionedAccelerationStructuresNV",
-    (),
-    [
-        command_buffer: vk::CommandBuffer,
-        p_build_info: *const c_void
-    ]
-);
-forwarded_command!(
     cmd_control_video_coding_khr,
     "vkCmdControlVideoCodingKHR",
     (),
@@ -175,12 +157,6 @@ forwarded_command!(
 fn typed(name: &str) -> vk::PFN_vkVoidFunction {
     match name {
         "vkCmdBeginVideoCodingKHR" => entry(cmd_begin_video_coding_khr as *const ()),
-        "vkCmdBuildClusterAccelerationStructureIndirectNV" => {
-            entry(cmd_build_cluster_acceleration_structure_indirect_nv as *const ())
-        }
-        "vkCmdBuildPartitionedAccelerationStructuresNV" => {
-            entry(cmd_build_partitioned_acceleration_structures_nv as *const ())
-        }
         "vkCmdControlVideoCodingKHR" => entry(cmd_control_video_coding_khr as *const ()),
         "vkCmdCopyTensorARM" => entry(cmd_copy_tensor_arm as *const ()),
         "vkCmdCuLaunchKernelNVX" => entry(cmd_cu_launch_kernel_nvx as *const ()),

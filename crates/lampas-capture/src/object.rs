@@ -1967,7 +1967,7 @@ pub(crate) fn template_bindings(
     let mut bindings = Vec::new();
     for entry in &template.entries {
         let element_size = match entry.descriptor_type {
-            4 | 5 => 8,
+            4 | 5 | 1_000_570_000 => 8,
             _ => 24,
         };
         let stride = if entry.stride == 0 {
@@ -1978,7 +1978,7 @@ pub(crate) fn template_bindings(
         for index in 0..entry.count {
             let pointer = unsafe { base.add((entry.offset + stride * u64::from(index)) as usize) };
             let array_index = entry.array_element + index;
-            let Some(kind) = DescriptorKind::from_raw(entry.descriptor_type) else {
+            let Some(kind) = DescriptorKind::from_vulkan(entry.descriptor_type) else {
                 state::warning_now(format!(
                     "descriptor update template descriptor type {} is not captured",
                     entry.descriptor_type
@@ -2035,6 +2035,25 @@ pub(crate) fn template_bindings(
                         content: DescriptorContent::TexelBuffer {
                             view: state::object_id_of(ObjectKind::BufferView, view as usize),
                         },
+                    });
+                }
+                1_000_570_000 => {
+                    let address = unsafe { std::ptr::read_unaligned(pointer.cast::<u64>()) };
+                    let (buffer, offset) = if address == 0 {
+                        (lampas_core::ObjectId::NONE, 0)
+                    } else if let Some((buffer, offset)) = state::buffer_at_address(address) {
+                        (buffer, offset)
+                    } else {
+                        state::blocker_now(format!(
+                            "a partitioned acceleration structure descriptor update names device address {address:#x}, which belongs to no captured buffer, so replay cannot relocate it"
+                        ));
+                        (lampas_core::ObjectId::NONE, 0)
+                    };
+                    bindings.push(DescriptorBindingContent {
+                        binding: entry.binding,
+                        array_index,
+                        descriptor_type: kind,
+                        content: DescriptorContent::DeviceAddress { buffer, offset },
                     });
                 }
                 descriptor_type => state::warning_now(format!(
@@ -2309,6 +2328,49 @@ fn descriptor_contents(
         state::warning_now(format!("descriptor type {descriptor_type} is not captured"));
         return Vec::new();
     };
+    if descriptor_type == 1_000_570_000 {
+        let Some(pointer) = (unsafe {
+            crate::ffi::chain_find::<crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv>(
+                write.p_next,
+                crate::address::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV,
+            )
+        }) else {
+            state::blocker_now(
+                "a partitioned acceleration structure descriptor write carried no VkWriteDescriptorSetPartitionedAccelerationStructureNV, so its target address cannot be replayed"
+                    .to_owned(),
+            );
+            return Vec::new();
+        };
+        let info = unsafe { &*pointer };
+        if info.p_acceleration_structures.is_null() {
+            return Vec::new();
+        }
+        let addresses = unsafe {
+            std::slice::from_raw_parts(
+                info.p_acceleration_structures,
+                info.acceleration_structure_count as usize,
+            )
+        };
+        return addresses
+            .iter()
+            .map(|&address| {
+                let (buffer, offset) = if address == 0 {
+                    (lampas_core::ObjectId::NONE, 0)
+                } else if let Some((buffer, offset)) = state::buffer_at_address(address) {
+                    (buffer, offset)
+                } else {
+                    state::blocker_now(format!(
+                        "a partitioned acceleration structure descriptor names device address {address:#x}, which belongs to no captured buffer, so replay cannot relocate it"
+                    ));
+                    (lampas_core::ObjectId::NONE, 0)
+                };
+                (
+                    kind,
+                    DescriptorContent::DeviceAddress { buffer, offset },
+                )
+            })
+            .collect();
+    }
     match write.descriptor_type {
         vk::DescriptorType::SAMPLER
         | vk::DescriptorType::COMBINED_IMAGE_SAMPLER

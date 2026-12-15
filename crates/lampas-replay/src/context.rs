@@ -159,6 +159,10 @@ pub struct OptionalCommands {
     pub cmd_end_per_tile_execution_qcom: Option<crate::address::FnCmdPerTileEndQcom>,
     pub cmd_dispatch_tile_qcom: Option<crate::address::FnCmdDispatchTileQcom>,
     pub cmd_bind_tile_memory_qcom: Option<crate::address::FnCmdBindTileMemoryQcom>,
+    pub cmd_build_cluster_acceleration_structure_indirect_nv:
+        Option<crate::address::FnCmdBuildClusterAccelerationStructureIndirectNv>,
+    pub cmd_build_partitioned_acceleration_structures_nv:
+        Option<crate::address::FnCmdBuildPartitionedAccelerationStructuresNv>,
 }
 
 #[repr(C)]

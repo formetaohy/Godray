@@ -88,6 +88,7 @@ pub mod ids {
     pub const HOST_WRITE: ChunkId = chunk_id(b"HWRM");
     pub const HOST_BORDER_COLOR: ChunkId = chunk_id(b"HBCL");
     pub const INDIRECT2_LAYOUT: ChunkId = chunk_id(b"TRI2");
+    pub const INDIRECT_ACCELERATION_LAYOUT: ChunkId = chunk_id(b"IACC");
     pub const EVENT_STATES: ChunkId = chunk_id(b"EVST");
     pub const DEDUP_BLOCK: ChunkId = chunk_id(b"DEDB");
     pub const DEDUP_INDEX: ChunkId = chunk_id(b"DEDI");

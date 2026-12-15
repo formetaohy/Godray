@@ -2000,6 +2000,7 @@ pub struct RayTracingPipeline {
     pub max_recursion_depth: u32,
     pub dynamic_states: Vec<u32>,
     pub libraries: Vec<ObjectId>,
+    pub allow_cluster_acceleration_structure: bool,
 }
 
 impl RayTracingPipeline {
@@ -2021,6 +2022,7 @@ impl RayTracingPipeline {
             writer.u32(library.raw());
             Ok(())
         })?;
+        writer.bool(self.allow_cluster_acceleration_structure);
         Ok(())
     }
 
@@ -2034,6 +2036,7 @@ impl RayTracingPipeline {
             max_recursion_depth: reader.u32()?,
             dynamic_states: get_vec(reader, |reader| Ok(reader.u32()?))?,
             libraries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            allow_cluster_acceleration_structure: reader.bool()?,
         })
     }
 }
@@ -2618,6 +2621,10 @@ pub enum DescriptorContent {
     AccelerationStructure {
         acceleration_structure: ObjectId,
     },
+    DeviceAddress {
+        buffer: ObjectId,
+        offset: u64,
+    },
     InlineUniform {
         bytes: Vec<u8>,
     },
@@ -2638,6 +2645,7 @@ pub enum DescriptorKind {
     InputAttachment,
     InlineUniformBlock,
     AccelerationStructure,
+    PartitionedAccelerationStructure,
     Mutable,
 }
 
@@ -2657,6 +2665,7 @@ impl DescriptorKind {
             Self::InputAttachment => 10,
             Self::InlineUniformBlock => 11,
             Self::AccelerationStructure => 12,
+            Self::PartitionedAccelerationStructure => 14,
             Self::Mutable => 13,
         }
     }
@@ -2676,6 +2685,7 @@ impl DescriptorKind {
             10 => Some(Self::InputAttachment),
             11 => Some(Self::InlineUniformBlock),
             12 => Some(Self::AccelerationStructure),
+            14 => Some(Self::PartitionedAccelerationStructure),
             13 => Some(Self::Mutable),
             _ => None,
         }
@@ -2696,6 +2706,7 @@ impl DescriptorKind {
             10 => Some(Self::InputAttachment),
             1_000_138_000 => Some(Self::InlineUniformBlock),
             1_000_150_000 => Some(Self::AccelerationStructure),
+            1_000_570_000 => Some(Self::PartitionedAccelerationStructure),
             1_000_351_000 => Some(Self::Mutable),
             _ => None,
         }
@@ -2776,6 +2787,11 @@ impl DescriptorBindingContent {
                 writer.u8(4);
                 writer.u32(acceleration_structure.raw());
             }
+            DescriptorContent::DeviceAddress { buffer, offset } => {
+                writer.u8(7);
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+            }
             DescriptorContent::InlineUniform { bytes } => {
                 writer.u8(5);
                 crate::codec::put_bytes(writer, bytes)?;
@@ -2815,6 +2831,10 @@ impl DescriptorBindingContent {
             },
             4 => DescriptorContent::AccelerationStructure {
                 acceleration_structure: ObjectId::from_raw(reader.u32()?),
+            },
+            7 => DescriptorContent::DeviceAddress {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
             },
             5 => DescriptorContent::InlineUniform {
                 bytes: get_bytes(reader)?,

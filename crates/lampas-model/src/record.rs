@@ -321,6 +321,11 @@ pub enum Record {
         command: u32,
         dispatch: crate::vulkan::Indirect2Dispatch,
     },
+    IndirectAccelerationLayout {
+        recording: u32,
+        command: u32,
+        layout: crate::vulkan::ExecutionLayout,
+    },
     ReplayBlocker(String),
     CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
@@ -373,6 +378,7 @@ impl Record {
             Self::HostBorderColor(_) => ids::HOST_BORDER_COLOR,
             Self::HostWrite(_) => ids::HOST_WRITE,
             Self::Indirect2Layout { .. } => ids::INDIRECT2_LAYOUT,
+            Self::IndirectAccelerationLayout { .. } => ids::INDIRECT_ACCELERATION_LAYOUT,
             Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
@@ -553,6 +559,15 @@ impl Record {
                 writer.u32(*command);
                 crate::vulkan::command::put_indirect2(&mut writer, dispatch);
             }
+            Self::IndirectAccelerationLayout {
+                recording,
+                command,
+                layout,
+            } => {
+                writer.u32(*recording);
+                writer.u32(*command);
+                crate::vulkan::acceleration::put_indirect_acceleration_layout(&mut writer, layout)?;
+            }
             Self::ReplayBlocker(reason) => writer.string(reason)?,
             Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
             Self::Warning(message) => writer.string(message)?,
@@ -721,6 +736,12 @@ impl Record {
                 recording: reader.u32()?,
                 command: reader.u32()?,
                 dispatch: crate::vulkan::command::get_indirect2(&mut reader)?,
+            }
+        } else if id == ids::INDIRECT_ACCELERATION_LAYOUT {
+            Self::IndirectAccelerationLayout {
+                recording: reader.u32()?,
+                command: reader.u32()?,
+                layout: crate::vulkan::acceleration::get_indirect_acceleration_layout(&mut reader)?,
             }
         } else if id == ids::REPLAY_BLOCKER {
             Self::ReplayBlocker(reader.string()?)

@@ -54,6 +54,10 @@ pub enum Error {
     #[error("recording {recording} has no command index entry")]
     MissingRun { recording: u32 },
     #[error(
+        "recording {recording} command {command} has no resolved acceleration command layout in the capture"
+    )]
+    MissingAccelerationLayout { recording: u32, command: u32 },
+    #[error(
         "buffer {buffer} span at offset {offset} plus {size} bytes exceeds its {capacity} captured bytes"
     )]
     BufferSpanOutOfRange {
@@ -365,6 +369,7 @@ pub struct Capture {
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
     pub border_color_events: Vec<CustomBorderColorEvent>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
+    pub indirect_acceleration_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::ExecutionLayout>,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
     dynamic_layouts: DynamicLayoutCache,
@@ -714,6 +719,7 @@ impl Capture {
             host_descriptor_writes: Vec::new(),
             border_color_events: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
+            indirect_acceleration_layouts: BTreeMap::new(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
             dynamic_layouts: DynamicLayoutCache::default(),
@@ -1160,6 +1166,15 @@ impl Capture {
                     capture
                         .indirect2_layouts
                         .insert((recording, command), dispatch);
+                }
+                Record::IndirectAccelerationLayout {
+                    recording,
+                    command,
+                    layout,
+                } => {
+                    capture
+                        .indirect_acceleration_layouts
+                        .insert((recording, command), layout);
                 }
                 Record::ReplayBlocker(reason) => {
                     capture.warnings.push(reason.clone());
@@ -1755,6 +1770,9 @@ impl Capture {
             DescriptorContent::AccelerationStructure {
                 acceleration_structure,
             } => self.object_label(*acceleration_structure),
+            DescriptorContent::DeviceAddress { buffer, offset } => {
+                format!("{} +{offset}", self.object_label(*buffer))
+            }
             DescriptorContent::InlineUniform { bytes } => format!("{} B inline", bytes.len()),
         }
     }

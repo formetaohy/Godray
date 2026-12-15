@@ -1926,6 +1926,16 @@ fn compile_ray_tracing(
         chain = (&library_chain as *const vk::PipelineLibraryCreateInfoKHR<'_>).cast();
     }
     info.p_next = chain;
+    let cluster = crate::address::RayTracingPipelineClusterAccelerationStructureCreateInfoNv {
+        s_type: crate::address::STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
+        p_next: info.p_next,
+        allow_cluster_acceleration_structure: 1,
+    };
+    if pipeline.allow_cluster_acceleration_structure {
+        info.p_next = (&cluster
+            as *const crate::address::RayTracingPipelineClusterAccelerationStructureCreateInfoNv)
+            .cast();
+    }
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
     if pipeline.flags2 != 0 {
@@ -2122,6 +2132,7 @@ mod tests {
             max_recursion_depth: 1,
             dynamic_states: Vec::new(),
             libraries,
+            allow_cluster_acceleration_structure: false,
         }
     }
 

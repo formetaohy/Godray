@@ -12,7 +12,10 @@ use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
-const SUPPORTED: [vk::DescriptorType; 14] = [
+const PARTITIONED_ACCELERATION_STRUCTURE_TYPE: vk::DescriptorType =
+    vk::DescriptorType::from_raw(1_000_570_000);
+
+const SUPPORTED: [vk::DescriptorType; 15] = [
     vk::DescriptorType::SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::SAMPLED_IMAGE,
@@ -25,6 +28,7 @@ const SUPPORTED: [vk::DescriptorType; 14] = [
     vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
     vk::DescriptorType::INPUT_ATTACHMENT,
     vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+    PARTITIONED_ACCELERATION_STRUCTURE_TYPE,
     vk::DescriptorType::INLINE_UNIFORM_BLOCK,
     vk::DescriptorType::MUTABLE_EXT,
 ];
@@ -508,6 +512,11 @@ pub enum ExtensionWrite {
         array_index: u32,
         structure: vk::AccelerationStructureKHR,
     },
+    PartitionedAccelerationStructure {
+        binding: u32,
+        array_index: u32,
+        address: u64,
+    },
     InlineUniform {
         binding: u32,
         offset: u32,
@@ -557,6 +566,25 @@ impl Writes {
                     writes.produced.push((binding.binding, binding.array_index));
                     continue;
                 }
+                DescriptorContent::DeviceAddress { buffer, offset } => {
+                    let address = if buffer.is_none() {
+                        0
+                    } else {
+                        scene.slice_address(&lampas_model::vulkan::BufferSlice {
+                            buffer: *buffer,
+                            offset: *offset,
+                        })?
+                    };
+                    writes
+                        .extension
+                        .push(ExtensionWrite::PartitionedAccelerationStructure {
+                            binding: binding.binding,
+                            array_index: binding.array_index,
+                            address,
+                        });
+                    writes.produced.push((binding.binding, binding.array_index));
+                    continue;
+                }
                 DescriptorContent::InlineUniform { bytes } => {
                     writes.extension.push(ExtensionWrite::InlineUniform {
                         binding: binding.binding,
@@ -584,6 +612,7 @@ impl Writes {
             let (kind, first) = match &binding.content {
                 DescriptorContent::Unused
                 | DescriptorContent::AccelerationStructure { .. }
+                | DescriptorContent::DeviceAddress { .. }
                 | DescriptorContent::InlineUniform { .. } => continue,
                 DescriptorContent::Buffer {
                     buffer,
@@ -741,6 +770,31 @@ fn write_extension_descriptors(
                     .push_next(&mut info);
                 unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
             }
+            ExtensionWrite::PartitionedAccelerationStructure {
+                binding,
+                array_index,
+                address,
+            } => {
+                let addresses = [*address];
+                let mut info =
+                    crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv {
+                        s_type: crate::address::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV,
+                        p_next: std::ptr::null(),
+                        acceleration_structure_count: 1,
+                        p_acceleration_structures: addresses.as_ptr(),
+                    };
+                let mut descriptor = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .dst_array_element(*array_index)
+                    .descriptor_type(PARTITIONED_ACCELERATION_STRUCTURE_TYPE)
+                    .descriptor_count(1);
+                descriptor.p_next = (&info
+                    as *const crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv)
+                    .cast();
+                unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
+                let _ = &mut info;
+            }
             ExtensionWrite::InlineUniform {
                 binding,
                 offset,
@@ -826,6 +880,30 @@ fn fill_unwritten(
             }
             continue;
         }
+        if resolved_type == PARTITIONED_ACCELERATION_STRUCTURE_TYPE {
+            let addresses = [0u64];
+            let info = crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv {
+                s_type: crate::address::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV,
+                p_next: std::ptr::null(),
+                acceleration_structure_count: 1,
+                p_acceleration_structures: addresses.as_ptr(),
+            };
+            for element in
+                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
+            {
+                let mut write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(descriptor.binding)
+                    .dst_array_element(element)
+                    .descriptor_type(resolved_type)
+                    .descriptor_count(1);
+                write.p_next = (&info
+                    as *const crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv)
+                    .cast();
+                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
+            }
+            continue;
+        }
         let missing: Vec<u32> = (0..count)
             .filter(|index| !produced.contains(&(descriptor.binding, *index)))
             .collect();
@@ -903,6 +981,7 @@ fn descriptor_kind_type(kind: DescriptorKind) -> Option<vk::DescriptorType> {
         DescriptorKind::InputAttachment => vk::DescriptorType::INPUT_ATTACHMENT,
         DescriptorKind::InlineUniformBlock => vk::DescriptorType::INLINE_UNIFORM_BLOCK,
         DescriptorKind::AccelerationStructure => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+        DescriptorKind::PartitionedAccelerationStructure => PARTITIONED_ACCELERATION_STRUCTURE_TYPE,
         DescriptorKind::Mutable => return None,
     })
 }

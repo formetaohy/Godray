@@ -960,6 +960,8 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_end_per_tile_execution_qcom: None,
         cmd_dispatch_tile_qcom: None,
         cmd_bind_tile_memory_qcom: None,
+        cmd_build_cluster_acceleration_structure_indirect_nv: None,
+        cmd_build_partitioned_acceleration_structures_nv: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1280,5 +1282,13 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     );
     extended!(cmd_dispatch_tile_qcom, c"vkCmdDispatchTileQCOM");
     extended!(cmd_bind_tile_memory_qcom, c"vkCmdBindTileMemoryQCOM");
+    extended!(
+        cmd_build_cluster_acceleration_structure_indirect_nv,
+        c"vkCmdBuildClusterAccelerationStructureIndirectNV"
+    );
+    extended!(
+        cmd_build_partitioned_acceleration_structures_nv,
+        c"vkCmdBuildPartitionedAccelerationStructuresNV"
+    );
     optional
 }

@@ -8,6 +8,7 @@ use crate::codec::{
 };
 use crate::error::{Error, Result};
 use crate::vulkan::RenderPassTileShading;
+use crate::vulkan::acceleration::{ClusterBuild, PartitionedBuild};
 use crate::vulkan::indirect::GeneratedCommandsInfo;
 use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
@@ -279,9 +280,11 @@ pub mod tag {
     pub const END_PER_TILE_EXECUTION: u8 = 105;
     pub const DISPATCH_TILE: u8 = 106;
     pub const BIND_TILE_MEMORY: u8 = 107;
+    pub const BUILD_CLUSTER_ACCELERATION_STRUCTURE: u8 = 108;
+    pub const BUILD_PARTITIONED_ACCELERATION_STRUCTURES: u8 = 109;
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SbtRegion {
     pub buffer: ObjectId,
     pub offset: u64,
@@ -1097,6 +1100,12 @@ pub enum Command {
     BindTileMemory {
         memory: Option<ObjectId>,
     },
+    BuildClusterAccelerationStructure {
+        build: ClusterBuild,
+    },
+    BuildPartitionedAccelerationStructures {
+        build: PartitionedBuild,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1679,7 +1688,7 @@ pub fn put_sbt_region(writer: &mut Writer, region: &SbtRegion) {
     writer.u64(region.size);
 }
 
-fn get_sbt_region(reader: &mut Reader<'_>) -> Result<SbtRegion> {
+pub(crate) fn get_sbt_region(reader: &mut Reader<'_>) -> Result<SbtRegion> {
     Ok(SbtRegion {
         buffer: get_object(reader)?,
         offset: reader.u64()?,
@@ -1793,7 +1802,7 @@ pub fn put_buffer_slice(writer: &mut Writer, slice: &BufferSlice) {
     writer.u64(slice.offset);
 }
 
-fn get_buffer_slice(reader: &mut Reader<'_>) -> Result<BufferSlice> {
+pub(crate) fn get_buffer_slice(reader: &mut Reader<'_>) -> Result<BufferSlice> {
     Ok(BufferSlice {
         buffer: get_object(reader)?,
         offset: reader.u64()?,
@@ -1810,7 +1819,7 @@ pub fn put_optional_slice(writer: &mut Writer, slice: &Option<BufferSlice>) {
     }
 }
 
-fn get_optional_slice(reader: &mut Reader<'_>) -> Result<Option<BufferSlice>> {
+pub(crate) fn get_optional_slice(reader: &mut Reader<'_>) -> Result<Option<BufferSlice>> {
     if reader.bool()? {
         Ok(Some(get_buffer_slice(reader)?))
     } else {
@@ -2374,6 +2383,8 @@ impl Command {
             | Self::EndPerTileExecution
             | Self::DispatchTile
             | Self::BindTileMemory { .. }
+            | Self::BuildClusterAccelerationStructure { .. }
+            | Self::BuildPartitionedAccelerationStructures { .. }
             | Self::NextSubpass { .. }
             | Self::EndRenderPass
             | Self::EndRendering
@@ -2489,6 +2500,8 @@ impl Command {
                 | Self::CopyMemoryToImageIndirect { .. }
                 | Self::DecompressMemory { .. }
                 | Self::DecompressMemoryIndirect { .. }
+                | Self::BuildClusterAccelerationStructure { .. }
+                | Self::BuildPartitionedAccelerationStructures { .. }
         )
     }
 
@@ -3119,6 +3132,14 @@ impl Command {
             tag::BIND_TILE_MEMORY => Self::BindTileMemory {
                 memory: get_option_u32(reader)?.map(ObjectId::from_raw),
             },
+            tag::BUILD_CLUSTER_ACCELERATION_STRUCTURE => Self::BuildClusterAccelerationStructure {
+                build: crate::vulkan::acceleration::get_cluster_build(reader)?,
+            },
+            tag::BUILD_PARTITIONED_ACCELERATION_STRUCTURES => {
+                Self::BuildPartitionedAccelerationStructures {
+                    build: crate::vulkan::acceleration::get_partitioned_build(reader)?,
+                }
+            }
             value => {
                 return Err(Error::UnknownTag {
                     kind: "command",
@@ -3966,6 +3987,21 @@ impl std::fmt::Display for Command {
                 memory
                     .map(|memory| format!("#{memory}"))
                     .unwrap_or_else(|| "unbind".to_owned())
+            ),
+            Self::BuildClusterAccelerationStructure { build } => write!(
+                formatter,
+                "BuildClusterAccelerationStructure({}, {}, count {}, {} ranges)",
+                crate::vulkan::acceleration::cluster_op_type_name(build.op_type),
+                crate::vulkan::acceleration::cluster_op_mode_name(build.op_mode),
+                build.max_acceleration_structure_count,
+                build.src_infos.size
+            ),
+            Self::BuildPartitionedAccelerationStructures { build } => write!(
+                formatter,
+                "BuildPartitionedAccelerationStructures({} instances, {} partitions, {} global)",
+                build.instance_count,
+                build.partition_count,
+                build.max_instance_in_global_partition_count
             ),
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(

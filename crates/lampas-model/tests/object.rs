@@ -356,3 +356,36 @@ fn tile_shading_render_pass_and_subpass_shading_pipeline_round_trip() {
         })
     );
 }
+
+#[test]
+fn partitioned_acceleration_structure_descriptor_round_trips_device_address() {
+    use lampas_model::vulkan::{DescriptorBindingContent, DescriptorContent, DescriptorKind};
+    let binding = DescriptorBindingContent {
+        binding: 2,
+        array_index: 1,
+        descriptor_type: DescriptorKind::PartitionedAccelerationStructure,
+        content: DescriptorContent::DeviceAddress {
+            buffer: ObjectId::from_raw(9),
+            offset: 256,
+        },
+    };
+    let mut writer = Writer::new();
+    binding.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let decoded = DescriptorBindingContent::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(
+        decoded.descriptor_type,
+        DescriptorKind::PartitionedAccelerationStructure
+    );
+    assert_eq!(
+        DescriptorKind::from_vulkan(1_000_570_000),
+        Some(decoded.descriptor_type)
+    );
+    assert!(matches!(
+        decoded.content,
+        DescriptorContent::DeviceAddress { buffer, offset }
+            if buffer == ObjectId::from_raw(9) && offset == 256
+    ));
+}

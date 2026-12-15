@@ -292,3 +292,152 @@ const _: () = {
     assert!(std::mem::size_of::<DecompressMemoryRegionNv>() == 40);
     assert!(std::mem::size_of::<DecompressMemoryInfoExt>() == 40);
 };
+
+pub const STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV: i32 =
+    1_000_569_002;
+pub const STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_TRIANGLE_CLUSTER_INPUT_NV: i32 =
+    1_000_569_003;
+pub const STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_MOVE_OBJECTS_INPUT_NV: i32 = 1_000_569_004;
+pub const STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV: i32 = 1_000_569_005;
+pub const STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV: i32 = 1_000_569_006;
+pub const STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV: i32 =
+    1_000_569_007;
+pub const STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV: i32 =
+    1_000_570_002;
+pub const STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCES_INPUT_NV: i32 = 1_000_570_003;
+pub const STRUCTURE_TYPE_BUILD_PARTITIONED_ACCELERATION_STRUCTURE_INFO_NV: i32 = 1_000_570_004;
+pub const STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_FLAGS_NV: i32 = 1_000_570_005;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StridedDeviceAddressRegion {
+    pub device_address: u64,
+    pub stride: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClusterAccelerationStructureClustersBottomLevelInputNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub max_total_cluster_count: u32,
+    pub max_cluster_count_per_acceleration_structure: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClusterAccelerationStructureTriangleClusterInputNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub vertex_format: i32,
+    pub max_geometry_index_value: u32,
+    pub max_cluster_unique_geometry_count: u32,
+    pub max_cluster_triangle_count: u32,
+    pub max_cluster_vertex_count: u32,
+    pub max_total_triangle_count: u32,
+    pub max_total_vertex_count: u32,
+    pub min_position_truncate_bit_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClusterAccelerationStructureMoveObjectsInputNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub ty: i32,
+    pub no_move_overlap: u32,
+    pub max_moved_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union ClusterAccelerationStructureOpInputNv {
+    pub p_clusters_bottom_level: *const ClusterAccelerationStructureClustersBottomLevelInputNv,
+    pub p_triangle_clusters: *const ClusterAccelerationStructureTriangleClusterInputNv,
+    pub p_move_objects: *const ClusterAccelerationStructureMoveObjectsInputNv,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClusterAccelerationStructureInputInfoNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub max_acceleration_structure_count: u32,
+    pub flags: u32,
+    pub op_type: i32,
+    pub op_mode: i32,
+    pub op_input: ClusterAccelerationStructureOpInputNv,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClusterAccelerationStructureCommandsInfoNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub input: ClusterAccelerationStructureInputInfoNv,
+    pub dst_implicit_data: u64,
+    pub scratch_data: u64,
+    pub dst_addresses_array: StridedDeviceAddressRegion,
+    pub dst_sizes_array: StridedDeviceAddressRegion,
+    pub src_infos_array: StridedDeviceAddressRegion,
+    pub src_infos_count: u64,
+    pub address_resolution_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WriteDescriptorSetPartitionedAccelerationStructureNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub acceleration_structure_count: u32,
+    pub p_acceleration_structures: *const u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PartitionedAccelerationStructureFlagsNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub enable_partition_translation: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PartitionedAccelerationStructureInstancesInputNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub instance_count: u32,
+    pub max_instance_per_partition_count: u32,
+    pub partition_count: u32,
+    pub max_instance_in_global_partition_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildPartitionedAccelerationStructureInfoNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub input: PartitionedAccelerationStructureInstancesInputNv,
+    pub src_acceleration_structure_data: u64,
+    pub dst_acceleration_structure_data: u64,
+    pub scratch_data: u64,
+    pub src_infos: u64,
+    pub src_infos_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RayTracingPipelineClusterAccelerationStructureCreateInfoNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub allow_cluster_acceleration_structure: u32,
+}
+
+pub type FnCmdBuildClusterAccelerationStructureIndirectNv =
+    unsafe extern "system" fn(vk::CommandBuffer, *const ClusterAccelerationStructureCommandsInfoNv);
+pub type FnCmdBuildPartitionedAccelerationStructuresNv = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const BuildPartitionedAccelerationStructureInfoNv,
+);

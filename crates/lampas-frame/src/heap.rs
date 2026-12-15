@@ -1297,7 +1297,10 @@ fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAcc
             ResourceAccess::ReadWrite,
             access::storage_readwrite_detail(stages),
         ),
-        Some(DescriptorKind::AccelerationStructure) => (
+        Some(
+            DescriptorKind::AccelerationStructure
+            | DescriptorKind::PartitionedAccelerationStructure,
+        ) => (
             ResourceAccess::Read,
             AccessDetail::of(
                 stages,
@@ -1342,9 +1345,11 @@ fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool 
             descriptor,
             DescriptorKind::Sampler | DescriptorKind::CombinedImageSampler
         ),
-        BindingKind::AccelerationStructure => {
-            matches!(descriptor, DescriptorKind::AccelerationStructure)
-        }
+        BindingKind::AccelerationStructure => matches!(
+            descriptor,
+            DescriptorKind::AccelerationStructure
+                | DescriptorKind::PartitionedAccelerationStructure
+        ),
     }
 }
 

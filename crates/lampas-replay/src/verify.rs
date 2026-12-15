@@ -1801,6 +1801,21 @@ pub fn run(
             });
         }
     }
+    for layout in capture.indirect_acceleration_layouts.values() {
+        for range in &layout.ranges {
+            if !range.write || range.resource.is_none() {
+                continue;
+            }
+            opaque.entry(range.resource).or_default().push(Span {
+                offset: range.offset,
+                width: if range.size == 0 {
+                    u64::MAX
+                } else {
+                    range.size
+                },
+            });
+        }
+    }
     let nondeterministic = &opaque;
     let coverages = write_coverage(model, capture);
     let residency = lampas_frame::residency(capture, frame);

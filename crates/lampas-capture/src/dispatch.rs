@@ -816,6 +816,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         }
         b"vkCmdDispatchTileQCOM" => entry(crate::command::dispatch_tile_qcom as *const ()),
         b"vkCmdBindTileMemoryQCOM" => entry(crate::command::bind_tile_memory_qcom as *const ()),
+        b"vkCmdBuildClusterAccelerationStructureIndirectNV" => {
+            entry(crate::command::build_cluster_acceleration_structure_indirect_nv as *const ())
+        }
+        b"vkCmdBuildPartitionedAccelerationStructuresNV" => {
+            entry(crate::command::build_partitioned_acceleration_structures_nv as *const ())
+        }
         _ => crate::coverage::trap(name.to_bytes()),
     }
 }

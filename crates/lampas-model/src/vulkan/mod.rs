@@ -1,3 +1,4 @@
+pub mod acceleration;
 pub mod command;
 pub mod content;
 pub mod host;
@@ -14,6 +15,9 @@ pub mod state;
 pub mod stats;
 pub mod submit;
 
+pub use acceleration::{
+    AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,
+};
 pub use command::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
     BufferSlice, BuildGeometry, BuildRange, BuildRanges, ClearAttachment, ClearRect, Command,

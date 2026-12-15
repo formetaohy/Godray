@@ -2762,8 +2762,22 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
             vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
             vk::StructureType::PIPELINE_DYNAMIC_STATE_CREATE_INFO.as_raw(),
             vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+            crate::address::STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
         ],
     );
+    #[repr(C)]
+    struct ClusterPipelineCreateInfo {
+        s_type: i32,
+        p_next: *const std::ffi::c_void,
+        allow_cluster_acceleration_structure: u32,
+    }
+    let allow_cluster_acceleration_structure = unsafe {
+        crate::ffi::chain_find::<ClusterPipelineCreateInfo>(
+            info.p_next,
+            crate::address::STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
+        )
+    }
+    .is_some_and(|pointer| unsafe { (*pointer).allow_cluster_acceleration_structure != 0 });
     let dynamic_states = unsafe {
         crate::ffi::chain_find::<vk::PipelineDynamicStateCreateInfo<'_>>(
             info.p_next,
@@ -2812,6 +2826,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
         max_recursion_depth: info.max_pipeline_ray_recursion_depth,
         dynamic_states,
         libraries,
+        allow_cluster_acceleration_structure,
     }
 }
 

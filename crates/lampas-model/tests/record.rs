@@ -689,3 +689,27 @@ fn recording_inheritance_round_trips_tile_shading() {
     let decoded = round_trip(&record);
     assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
 }
+
+#[test]
+fn indirect_acceleration_layout_record_round_trips_and_reports_identity() {
+    use lampas_model::vulkan::{AddressPatch, ExecutionLayout, ResourceRange};
+    let record = Record::IndirectAccelerationLayout {
+        recording: 3,
+        command: 7,
+        layout: ExecutionLayout {
+            ranges: vec![
+                ResourceRange::read(ObjectId::from_raw(10), 0, 64),
+                ResourceRange::write(ObjectId::from_raw(11), 128, 512),
+            ],
+            patches: vec![AddressPatch {
+                buffer: ObjectId::from_raw(10),
+                offset: 16,
+            }],
+        },
+    };
+    assert_eq!(record.chunk_id(), ids::INDIRECT_ACCELERATION_LAYOUT);
+    assert_eq!(record.category(), Category::Metadata);
+    let decoded = round_trip(&record);
+    assert_eq!(decoded.chunk_id(), record.chunk_id());
+    assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
+}

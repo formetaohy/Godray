@@ -517,20 +517,30 @@ impl Patcher {
             PatchKind::Reference => {
                 let reference =
                     u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
-                match self.references.get(&reference) {
-                    Some(replacement) => Some(replacement.to_le_bytes().to_vec()),
-                    None if reference == 0
-                        || self.references.values().any(|value| *value == reference) =>
-                    {
-                        None
-                    }
-                    None => {
-                        return Err(Error::UnsupportedCapture(format!(
-                            "buffer #{} holds an acceleration structure reference {reference:#x} at memory offset {}, which no captured acceleration structure owns, so replay cannot relocate it",
-                            buffer.raw(),
-                            position.offset
-                        )));
-                    }
+                if reference == 0 || self.references.values().any(|value| *value == reference) {
+                    None
+                } else if let Some(replacement) = self.references.get(&reference) {
+                    Some(replacement.to_le_bytes().to_vec())
+                } else if let Some((target, offset)) = self
+                    .addresses
+                    .device_of(buffer)
+                    .and_then(|device| self.addresses.locate(reference, device))
+                {
+                    Some(
+                        self.addresses
+                            .replay_address(target)?
+                            .saturating_add(offset)
+                            .to_le_bytes()
+                            .to_vec(),
+                    )
+                } else if self.addresses.is_replay_address(reference) {
+                    None
+                } else {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "buffer #{} holds an acceleration structure reference {reference:#x} at memory offset {}, which no captured acceleration structure or cluster acceleration storage owns, so replay cannot relocate it",
+                        buffer.raw(),
+                        position.offset
+                    )));
                 }
             }
             PatchKind::Address => {
@@ -821,6 +831,26 @@ fn declare_positions(
                     capture, scan, position, memory, addresses, build, positions,
                 )?;
                 indirect_instance_positions(scan, position, memory, addresses, build, positions)?;
+            }
+        }
+        Command::BuildClusterAccelerationStructure { .. }
+        | Command::BuildPartitionedAccelerationStructures { .. } => {
+            let Some(layout) = capture
+                .indirect_acceleration_layouts
+                .get(&(recording, ordinal))
+            else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "recording {recording} command {ordinal} builds an acceleration structure without a captured address layout, so its device addresses cannot be relocated"
+                )));
+            };
+            for patch in &layout.patches {
+                positions
+                    .entry(patch.buffer)
+                    .or_default()
+                    .push(PatchPosition {
+                        offset: patch.offset,
+                        kind: PatchKind::Address,
+                    });
             }
         }
         Command::TraceRaysIndirect2 { dispatch } => {
@@ -1722,16 +1752,28 @@ fn apply(
         }
         PatchKind::Reference => {
             let reference = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
-            let Some(replacement) = references.get(&reference) else {
-                if reference == 0 || references.values().any(|value| *value == reference) {
-                    return Ok(());
-                }
-                return Err(Error::UnsupportedCapture(format!(
-                    "buffer #{object} holds an acceleration structure reference {reference:#x} at offset {}, which no captured acceleration structure owns, so replay cannot relocate it",
-                    position.offset
-                )));
-            };
-            slice.copy_from_slice(&replacement.to_le_bytes());
+            if reference == 0 || references.values().any(|value| *value == reference) {
+                return Ok(());
+            }
+            if let Some(replacement) = references.get(&reference) {
+                slice.copy_from_slice(&replacement.to_le_bytes());
+                return Ok(());
+            }
+            if let Some((target, offset)) = addresses
+                .device_of(object)
+                .and_then(|device| addresses.locate(reference, device))
+            {
+                let address = addresses.replay_address(target)?.saturating_add(offset);
+                slice.copy_from_slice(&address.to_le_bytes());
+                return Ok(());
+            }
+            if addresses.is_replay_address(reference) {
+                return Ok(());
+            }
+            return Err(Error::UnsupportedCapture(format!(
+                "buffer #{object} holds an acceleration structure reference {reference:#x} at offset {}, which no captured acceleration structure or cluster acceleration storage owns, so replay cannot relocate it",
+                position.offset
+            )));
         }
         PatchKind::Address => {
             let captured = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
@@ -2796,5 +2838,54 @@ mod tests {
             u64::from_le_bytes(patched[24..32].try_into().unwrap()),
             12345
         );
+    }
+
+    #[test]
+    fn reference_patch_relocates_cluster_storage_addresses_and_rejects_unknown_ones() {
+        let storage = ObjectId::from_raw(7);
+        let spaces = AddressSpace {
+            captured: BTreeMap::from([(
+                0,
+                vec![CapturedRange {
+                    base: 0x1000,
+                    end: 0x2000,
+                    buffer: storage,
+                }],
+            )]),
+            replay: BTreeMap::from([(storage, 0x9000u64)]),
+            replay_ranges: vec![(0x9000, 0xa000)],
+            devices: BTreeMap::from([(storage, 0)]),
+        };
+        let mut cluster = 0x1100u64.to_le_bytes().to_vec();
+        apply(
+            PatchPosition {
+                offset: 0,
+                kind: PatchKind::Reference,
+            },
+            8,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &spaces,
+            0,
+            &mut cluster,
+            storage,
+        )
+        .unwrap();
+        assert_eq!(cluster, 0x9100u64.to_le_bytes().to_vec());
+        let mut alien = 0x3000u64.to_le_bytes().to_vec();
+        let result = apply(
+            PatchPosition {
+                offset: 0,
+                kind: PatchKind::Reference,
+            },
+            8,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &spaces,
+            0,
+            &mut alien,
+            storage,
+        );
+        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
 }

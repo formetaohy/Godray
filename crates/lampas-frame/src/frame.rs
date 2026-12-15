@@ -581,6 +581,13 @@ impl DrawState {
                         None,
                         None,
                     ),
+                    DescriptorContent::DeviceAddress { buffer, offset } => (
+                        (!buffer.is_none()).then_some(*buffer),
+                        None,
+                        *offset,
+                        None,
+                        None,
+                    ),
                     DescriptorContent::InlineUniform { .. } => (None, None, 0, None, None),
                 };
                 resolved.push(ResolvedBinding {
@@ -1157,6 +1164,38 @@ fn validate_event_bindings(capture: &Capture, events: &[Event]) -> Result<(), cr
         state.bindings(state.slots_at(event.bind_point), capture, sequence)?;
     }
     Ok(())
+}
+
+fn layout_edge(
+    capture: &Capture,
+    range: &lampas_model::vulkan::ResourceRange,
+) -> Result<ResourceEdge, crate::Error> {
+    let detail = if range.write {
+        crate::access::AS_BUILD_WRITE_DETAIL
+    } else {
+        crate::access::AS_BUILD_READ_DETAIL
+    };
+    let is_buffer = matches!(
+        capture
+            .objects
+            .get(range.resource)
+            .map(|entry| &entry.object),
+        Some(Object::Buffer(_))
+    );
+    let edge = if is_buffer {
+        let size = (range.size != 0).then_some(range.size);
+        let span = buffer_span(capture, range.resource, range.offset, size)?;
+        if range.write {
+            ResourceEdge::write_span(range.resource, span)
+        } else {
+            ResourceEdge::read_span(range.resource, span)
+        }
+    } else if range.write {
+        ResourceEdge::write(range.resource)
+    } else {
+        ResourceEdge::read(range.resource)
+    };
+    Ok(edge.detailed(detail))
 }
 
 pub(crate) fn buffer_span(
@@ -2679,6 +2718,21 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    fn command_layout(&self) -> Result<&lampas_model::vulkan::ExecutionLayout, crate::Error> {
+        let Some(key) = self.command_key else {
+            return Err(crate::Error::MissingAccelerationLayout {
+                recording: self.recording,
+                command: self.ordinal_count,
+            });
+        };
+        self.capture.indirect_acceleration_layouts.get(&key).ok_or(
+            crate::Error::MissingAccelerationLayout {
+                recording: key.0,
+                command: key.1,
+            },
+        )
+    }
+
     fn walk_command(&mut self, command: &Command) -> Result<(), crate::Error> {
         self.command_ordinal = Some(self.ordinal_count);
         self.command_key = Some((self.recording, self.recording_index));
@@ -3800,6 +3854,37 @@ impl<'a> Walker<'a> {
                 }
                 let index = self.push_leaf_at(EventKind::Dispatch, label, RAY_TRACING_BIND_POINT);
                 self.events[index].edges = merge_edges(edges);
+            }
+            Command::BuildClusterAccelerationStructure { build } => {
+                let layout = self.command_layout()?;
+                let mut edges = Vec::with_capacity(layout.ranges.len());
+                for range in &layout.ranges {
+                    edges.push(layout_edge(self.capture, range)?);
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!(
+                        "BuildClusterAccelerationStructure({}, {})",
+                        lampas_model::vulkan::acceleration::cluster_op_type_name(build.op_type),
+                        lampas_model::vulkan::acceleration::cluster_op_mode_name(build.op_mode)
+                    ),
+                    merge_edges(edges),
+                );
+            }
+            Command::BuildPartitionedAccelerationStructures { build } => {
+                let layout = self.command_layout()?;
+                let mut edges = Vec::with_capacity(layout.ranges.len());
+                for range in &layout.ranges {
+                    edges.push(layout_edge(self.capture, range)?);
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!(
+                        "BuildPartitionedAccelerationStructures({} instances, {} partitions)",
+                        build.instance_count, build.partition_count
+                    ),
+                    merge_edges(edges),
+                );
             }
             Command::BuildAccelerationStructures { builds } => {
                 let mut edges = Vec::new();
@@ -6616,7 +6701,8 @@ impl<'a> Walker<'a> {
             lampas_model::vulkan::DescriptorKind::InputAttachment => {
                 crate::access::INPUT_ATTACHMENT_READ_DETAIL
             }
-            lampas_model::vulkan::DescriptorKind::AccelerationStructure => {
+            lampas_model::vulkan::DescriptorKind::AccelerationStructure
+            | lampas_model::vulkan::DescriptorKind::PartitionedAccelerationStructure => {
                 crate::access::AccessDetail::of(
                     stages,
                     crate::access::bits::ACCELERATION_STRUCTURE_READ,
@@ -6668,6 +6754,9 @@ impl<'a> Walker<'a> {
             DescriptorContent::AccelerationStructure {
                 acceleration_structure,
             } => (*acceleration_structure, ResourceSpan::Whole),
+            DescriptorContent::DeviceAddress { buffer, offset } => {
+                (*buffer, buffer_span(self.capture, *buffer, *offset, None)?)
+            }
             DescriptorContent::InlineUniform { .. } | DescriptorContent::Unused => {
                 (ObjectId::NONE, ResourceSpan::Whole)
             }

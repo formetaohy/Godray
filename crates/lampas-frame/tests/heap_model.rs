@@ -411,6 +411,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
             max_recursion_depth: 1,
             dynamic_states: Vec::new(),
             libraries: Vec::new(),
+            allow_cluster_acceleration_structure: false,
         }),
     );
     capture.objects.insert(

@@ -30,6 +30,7 @@ mod hostimage;
 mod hostpointer;
 mod hostwrite;
 mod indirect;
+mod indirect_acceleration;
 mod instance;
 mod io;
 mod memory;

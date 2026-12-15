@@ -1086,3 +1086,174 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             .any(|event| event.label == "EndPerTileExecutionQCOM")
     );
 }
+
+#[test]
+fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
+    use lampas_model::vulkan::{
+        AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,
+        SbtRegion,
+    };
+    let mut capture = base_capture();
+    let scratch = id(80);
+    let destination = id(81);
+    for (object, name) in [(scratch, "scratch"), (destination, "destination")] {
+        capture.objects.insert(
+            object,
+            Some(0),
+            name.to_owned(),
+            Object::Buffer(Buffer {
+                size: 4096,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                memory: MemoryBinding::default(),
+            }),
+        );
+    }
+    capture.indirect_acceleration_layouts.insert(
+        (1, 0),
+        ExecutionLayout {
+            ranges: vec![
+                ResourceRange::read(buffer(), 16, 64),
+                ResourceRange::write(scratch, 0, 4096),
+                ResourceRange::write(destination, 256, 1024),
+            ],
+            patches: vec![AddressPatch {
+                buffer: buffer(),
+                offset: 32,
+            }],
+        },
+    );
+    capture.indirect_acceleration_layouts.insert(
+        (1, 1),
+        ExecutionLayout {
+            ranges: vec![
+                ResourceRange::read(buffer(), 0, 128),
+                ResourceRange::write(destination, 0, 2048),
+                ResourceRange::write(scratch, 0, 4096),
+            ],
+            patches: Vec::new(),
+        },
+    );
+    let empty = SbtRegion::default();
+    submit(
+        &mut capture,
+        vec![
+            Command::BuildClusterAccelerationStructure {
+                build: ClusterBuild {
+                    max_acceleration_structure_count: 1,
+                    flags: 0,
+                    op_type: 0,
+                    op_mode: 0,
+                    input: ClusterInput::MoveObjects {
+                        kind: 1,
+                        no_move_overlap: true,
+                        max_moved_bytes: 1024,
+                    },
+                    dst_implicit: None,
+                    scratch: BufferSlice {
+                        buffer: scratch,
+                        offset: 0,
+                    },
+                    dst_addresses: empty,
+                    dst_sizes: empty,
+                    src_infos: empty,
+                    src_infos_count: None,
+                    address_resolution_flags: 0,
+                },
+            },
+            Command::BuildPartitionedAccelerationStructures {
+                build: PartitionedBuild {
+                    flags: 0,
+                    instance_count: 2,
+                    max_instance_per_partition_count: 1,
+                    partition_count: 1,
+                    max_instance_in_global_partition_count: 0,
+                    enable_partition_translation: false,
+                    source: None,
+                    destination: BufferSlice {
+                        buffer: destination,
+                        offset: 0,
+                    },
+                    scratch: BufferSlice {
+                        buffer: scratch,
+                        offset: 0,
+                    },
+                    src_infos: BufferSlice {
+                        buffer: buffer(),
+                        offset: 0,
+                    },
+                    src_infos_count: BufferSlice {
+                        buffer: buffer(),
+                        offset: 0,
+                    },
+                },
+            },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let cluster = frame
+        .events
+        .iter()
+        .find(|event| {
+            event.label == "BuildClusterAccelerationStructure(move objects, implicit destinations)"
+        })
+        .expect("cluster acceleration build event");
+    assert_eq!(cluster.kind, EventKind::Copy);
+    let read = cluster
+        .edges
+        .iter()
+        .find(|edge| edge.resource == buffer())
+        .expect("cluster input read edge");
+    assert_eq!(read.access, ResourceAccess::Read);
+    assert_eq!(
+        read.span,
+        ResourceSpan::Bytes {
+            offset: 16,
+            size: 64
+        }
+    );
+    assert_eq!(
+        read.detail.stage,
+        lampas_frame::access::stage::ACCELERATION_STRUCTURE_BUILD
+    );
+    let write = cluster
+        .edges
+        .iter()
+        .find(|edge| edge.resource == destination)
+        .expect("cluster destination write edge");
+    assert_eq!(write.access, ResourceAccess::Write);
+    assert_eq!(
+        write.span,
+        ResourceSpan::Bytes {
+            offset: 256,
+            size: 1024
+        }
+    );
+    let partition = frame
+        .events
+        .iter()
+        .find(|event| {
+            event.label == "BuildPartitionedAccelerationStructures(2 instances, 1 partitions)"
+        })
+        .expect("partitioned acceleration build event");
+    assert_eq!(partition.kind, EventKind::Copy);
+    assert!(partition.edges.iter().any(|edge| {
+        edge.resource == destination
+            && edge.access == ResourceAccess::Write
+            && edge.span
+                == ResourceSpan::Bytes {
+                    offset: 0,
+                    size: 2048,
+                }
+    }));
+    assert!(
+        partition
+            .edges
+            .iter()
+            .any(|edge| { edge.resource == buffer() && edge.access == ResourceAccess::Read })
+    );
+}

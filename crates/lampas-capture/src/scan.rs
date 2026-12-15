@@ -78,6 +78,7 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
         if scan.indirect2.is_empty()
             && scan.range_arrays.is_empty()
             && scan.memory_indirect.is_empty()
+            && scan.structured_indirect.is_empty()
         {
             continue;
         }
@@ -93,14 +94,23 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
             scan.indirect2.iter().copied().collect();
         let memory: Vec<crate::state::MemoryIndirectRequest> =
             scan.memory_indirect.iter().copied().collect();
-        if !dispatches.is_empty() || !range_arrays.is_empty() || !memory.is_empty() {
+        let structured: Vec<crate::state::StructuredIndirectRequest> =
+            scan.structured_indirect.iter().cloned().collect();
+        if !dispatches.is_empty()
+            || !range_arrays.is_empty()
+            || !memory.is_empty()
+            || !structured.is_empty()
+        {
             indirect.push(crate::indirect::IndirectScan {
                 recording: *recording,
                 dispatches,
                 range_arrays,
                 memory,
+                structured,
                 reads: BTreeMap::new(),
                 memory_reads: BTreeMap::new(),
+                structured_layouts: BTreeMap::new(),
+                structured_blockers: Vec::new(),
             });
         }
     }
@@ -292,6 +302,7 @@ pub struct ResolvedIndirect {
     pub dispatches: Vec<(u32, lampas_model::vulkan::BufferSlice)>,
     pub range_arrays: Vec<(ObjectId, u64, u64)>,
     pub memory: Vec<crate::state::MemoryIndirectRequest>,
+    pub layouts: Vec<(u32, lampas_model::vulkan::ExecutionLayout)>,
     pub memory_resources: BTreeSet<ObjectId>,
     pub memory_writes: Vec<(ObjectId, u64, u64)>,
     pub blockers: Vec<String>,
@@ -304,14 +315,36 @@ pub fn resolve_indirect(scans: Vec<crate::indirect::IndirectScan>) -> Vec<Resolv
         let declarations = crate::indirect::resolve_scan(&scan, &mut blockers);
         let memory = crate::indirect::resolve_memory_indirect(&scan);
         blockers.extend(memory.blockers);
+        blockers.extend(scan.structured_blockers);
+        let mut resources = memory.resources;
+        let mut writes = memory.writes;
+        let mut layouts = Vec::with_capacity(scan.structured_layouts.len());
+        for (command, layout) in scan.structured_layouts {
+            for range in &layout.ranges {
+                if range.resource.is_none() {
+                    continue;
+                }
+                resources.insert(range.resource);
+                if range.write {
+                    let end = if range.size == 0 {
+                        u64::MAX
+                    } else {
+                        range.offset.saturating_add(range.size)
+                    };
+                    writes.push((range.resource, range.offset, end));
+                }
+            }
+            layouts.push((command, layout));
+        }
         resolved_scans.push(ResolvedIndirect {
             recording: scan.recording,
             declarations,
             dispatches: scan.dispatches,
             range_arrays: scan.range_arrays,
             memory: scan.memory,
-            memory_resources: memory.resources,
-            memory_writes: memory.writes,
+            layouts,
+            memory_resources: resources,
+            memory_writes: writes,
             blockers,
         });
     }

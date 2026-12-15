@@ -1291,3 +1291,123 @@ fn begin_rendering_round_trips_tile_shading() {
         }
     ));
 }
+
+#[test]
+fn cluster_and_partitioned_acceleration_commands_round_trip_and_report_layouts() {
+    use lampas_model::vulkan::acceleration::{
+        AddressPatch, CLUSTER_OP_BUILD_TRIANGLE_CLUSTER_TEMPLATE,
+        CLUSTER_OP_MODE_EXPLICIT_DESTINATIONS, ClusterBuild, ExecutionLayout, PartitionedBuild,
+        ResourceRange,
+    };
+    let decode = |bytes: Vec<u8>| {
+        let mut reader = Reader::new(&bytes);
+        let command = Command::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        command
+    };
+    let build = ClusterBuild {
+        max_acceleration_structure_count: 4,
+        flags: 0x20,
+        op_type: CLUSTER_OP_BUILD_TRIANGLE_CLUSTER_TEMPLATE,
+        op_mode: CLUSTER_OP_MODE_EXPLICIT_DESTINATIONS,
+        input: lampas_model::vulkan::ClusterInput::TriangleCluster {
+            vertex_format: 37,
+            max_geometry_index_value: 8,
+            max_cluster_unique_geometry_count: 4,
+            max_cluster_triangle_count: 64,
+            max_cluster_vertex_count: 64,
+            max_total_triangle_count: 256,
+            max_total_vertex_count: 256,
+            min_position_truncate_bit_count: 0,
+        },
+        dst_implicit: None,
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(8),
+            offset: 0,
+        },
+        dst_addresses: region(9),
+        dst_sizes: region(10),
+        src_infos: region(11),
+        src_infos_count: Some(BufferSlice {
+            buffer: ObjectId::from_raw(12),
+            offset: 4,
+        }),
+        address_resolution_flags: 0,
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BUILD_CLUSTER_ACCELERATION_STRUCTURE);
+    build.encode(&mut writer).unwrap();
+    let command = decode(writer.finish());
+    let Command::BuildClusterAccelerationStructure { build: decoded } = &command else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(decoded.clone(), build);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "BuildClusterAccelerationStructure(build triangle cluster template, explicit destinations, count 4, 128 ranges)"
+    );
+
+    let partition = PartitionedBuild {
+        flags: 0,
+        instance_count: 12,
+        max_instance_per_partition_count: 4,
+        partition_count: 3,
+        max_instance_in_global_partition_count: 2,
+        enable_partition_translation: true,
+        source: None,
+        destination: BufferSlice {
+            buffer: ObjectId::from_raw(13),
+            offset: 256,
+        },
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(14),
+            offset: 0,
+        },
+        src_infos: BufferSlice {
+            buffer: ObjectId::from_raw(15),
+            offset: 0,
+        },
+        src_infos_count: BufferSlice {
+            buffer: ObjectId::from_raw(16),
+            offset: 0,
+        },
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BUILD_PARTITIONED_ACCELERATION_STRUCTURES);
+    partition.encode(&mut writer).unwrap();
+    let command = decode(writer.finish());
+    let Command::BuildPartitionedAccelerationStructures { build: decoded } = &command else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(decoded.clone(), partition);
+    assert!(command.is_action());
+    assert_eq!(
+        command.to_string(),
+        "BuildPartitionedAccelerationStructures(12 instances, 3 partitions, 2 global)"
+    );
+
+    let layout = ExecutionLayout {
+        ranges: vec![
+            ResourceRange::read(ObjectId::from_raw(11), 8, 64),
+            ResourceRange::write(ObjectId::from_raw(13), 256, 512),
+        ],
+        patches: vec![
+            AddressPatch {
+                buffer: ObjectId::from_raw(11),
+                offset: 16,
+            },
+            AddressPatch {
+                buffer: ObjectId::from_raw(15),
+                offset: 8,
+            },
+        ],
+    };
+    let mut writer = Writer::new();
+    lampas_model::vulkan::acceleration::put_execution_layout(&mut writer, &layout).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let decoded = lampas_model::vulkan::acceleration::get_execution_layout(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded, layout);
+}

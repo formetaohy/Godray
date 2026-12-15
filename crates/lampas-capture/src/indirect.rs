@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{
-    BufferSlice, DescriptorBindingContent, DescriptorContent, Indirect2Dispatch, SbtRegion,
+    BufferSlice, DescriptorBindingContent, DescriptorContent, ExecutionLayout, Indirect2Dispatch,
+    SbtRegion,
 };
 
 use crate::state::tables;
@@ -17,8 +18,11 @@ pub struct IndirectScan {
     pub dispatches: Vec<(u32, BufferSlice)>,
     pub range_arrays: Vec<(lampas_core::ObjectId, u64, u64)>,
     pub memory: Vec<crate::state::MemoryIndirectRequest>,
+    pub structured: Vec<crate::state::StructuredIndirectRequest>,
     pub reads: BTreeMap<u32, Vec<u8>>,
     pub memory_reads: BTreeMap<u32, MemoryIndirectReads>,
+    pub structured_layouts: BTreeMap<u32, ExecutionLayout>,
+    pub structured_blockers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -203,6 +207,7 @@ pub fn read_structs(mut scans: Vec<IndirectScan>, trigger: vk::Queue) -> Vec<Ind
                 .insert(request.ordinal, MemoryIndirectReads { commands, count });
         }
     }
+    crate::indirect_acceleration::read_structured(&mut scans, trigger);
     scans
 }
 
@@ -386,7 +391,7 @@ pub fn queues_of_device(device: usize) -> Vec<vk::Queue> {
         .collect()
 }
 
-fn harness(device: usize, trigger: vk::Queue) -> Option<crate::readback::Snapshot> {
+pub(crate) fn harness(device: usize, trigger: vk::Queue) -> Option<crate::readback::Snapshot> {
     let registry = tables().registry_read();
     let data = registry.devices.get(&device)?;
     let (queue, family) = {

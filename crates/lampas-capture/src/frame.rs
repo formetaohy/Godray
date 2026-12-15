@@ -579,8 +579,11 @@ impl Layer {
                 dispatches: scan.dispatches.clone(),
                 range_arrays: scan.range_arrays.clone(),
                 memory: scan.memory.clone(),
+                structured: Vec::new(),
                 reads: Default::default(),
                 memory_reads: Default::default(),
+                structured_layouts: Default::default(),
+                structured_blockers: Vec::new(),
             };
             let mut regions = Vec::new();
             for declaration in &scan.declarations {
@@ -626,6 +629,21 @@ impl Layer {
                     recording: scan.recording,
                     command: declaration.command,
                     dispatch: declaration.dispatch,
+                });
+            }
+            for (command, layout) in scan.layouts {
+                if !self.acceleration_declared.insert((scan.recording, command)) {
+                    continue;
+                }
+                for range in &layout.ranges {
+                    if !range.resource.is_none() && self.frame.insert(range.resource) {
+                        targets.insert(range.resource);
+                    }
+                }
+                self.extend_frame_stream(Record::IndirectAccelerationLayout {
+                    recording: scan.recording,
+                    command,
+                    layout,
                 });
             }
         }
@@ -1961,6 +1979,7 @@ impl Layer {
         crate::state::clear_dirty_queues();
         *tables().memory_maps_write() = crate::state::MemoryMapTable::default();
         self.indirect2_declared.clear();
+        self.acceleration_declared.clear();
         self.indirect_blocked.clear();
         crate::hostpointer::clear();
         crate::state::reset_external_semaphores();

@@ -287,6 +287,35 @@ fn copy_frames(
                     spool.push(ids::INDIRECT2_LAYOUT, Category::Metadata, &payload)?;
                 }
             }
+            Some(Record::IndirectAccelerationLayout {
+                recording,
+                command,
+                layout,
+            }) => {
+                if !recordings_kept.contains(&recording) {
+                    continue;
+                }
+                let total = action_ordinals(plan, recording);
+                let kept: BTreeSet<u32> = total
+                    .iter()
+                    .copied()
+                    .filter(|ordinal| selection.actions.contains(&(recording, *ordinal)))
+                    .collect();
+                if let Some(remapped) = ordinal_remap(&total, &kept, command) {
+                    let payload = Record::IndirectAccelerationLayout {
+                        recording,
+                        command: remapped,
+                        layout,
+                    }
+                    .encode()
+                    .expect("lampas minimize record encoding must succeed");
+                    spool.push(
+                        ids::INDIRECT_ACCELERATION_LAYOUT,
+                        Category::Metadata,
+                        &payload,
+                    )?;
+                }
+            }
             _ => copy_chunk(source, spool, &chunk)?,
         }
     }

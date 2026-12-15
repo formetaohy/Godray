@@ -225,6 +225,23 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
             .iter()
             .map(|conversion| conversion.destination.buffer)
             .collect(),
+        Command::BuildClusterAccelerationStructure { build } => build
+            .dst_implicit
+            .map(|slice| slice.buffer)
+            .into_iter()
+            .chain([
+                build.scratch.buffer,
+                build.dst_addresses.buffer,
+                build.dst_sizes.buffer,
+            ])
+            .filter(|buffer| !buffer.is_none())
+            .collect(),
+        Command::BuildPartitionedAccelerationStructures { build } => {
+            [build.destination.buffer, build.scratch.buffer]
+                .into_iter()
+                .filter(|buffer| !buffer.is_none())
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -558,7 +575,10 @@ fn pointer_instance_references(
     Ok(references)
 }
 
-fn capture_buffer_at_address(capture: &Capture, address: u64) -> Option<(ObjectId, u64)> {
+pub(crate) fn capture_buffer_at_address(
+    capture: &Capture,
+    address: u64,
+) -> Option<(ObjectId, u64)> {
     for (buffer, base) in &capture.buffer_addresses {
         let Some(entry) = capture.objects.get(*buffer) else {
             continue;
@@ -621,6 +641,7 @@ fn prestate_instance_stage(
 }
 
 fn collect_references(
+    capture: &Capture,
     needed: &mut BTreeSet<ObjectId>,
     structure: ObjectId,
     references: &[u64],
@@ -628,8 +649,11 @@ fn collect_references(
 ) -> Result<(), Error> {
     for reference in references {
         let Some(id) = addresses.get(reference).copied() else {
+            if capture_buffer_at_address(capture, *reference).is_some() {
+                continue;
+            }
             return Err(Error::UnsupportedCapture(format!(
-                "an instance in acceleration structure #{structure} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure"
+                "an instance in acceleration structure #{structure} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure, nor inside a buffer"
             )));
         };
         if id != structure {
@@ -677,7 +701,7 @@ pub fn acceleration_dependencies(
                     "before the captured frame",
                     &stage_for,
                 )?;
-                collect_references(needed, *structure, &references, &addresses)?;
+                collect_references(capture, needed, *structure, &references, &addresses)?;
             }
         }
     }
@@ -709,7 +733,7 @@ pub fn acceleration_dependencies(
                 "in the captured frame",
                 &stage_for,
             )?;
-            collect_references(needed, build.destination, &references, &addresses)?;
+            collect_references(capture, needed, build.destination, &references, &addresses)?;
         }
     }
     Ok(dependencies)
