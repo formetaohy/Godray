@@ -1547,6 +1547,235 @@ fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
 }
 
 #[test]
+fn direct3d11_reports_video_processor_and_decoder_events() {
+    let dir = TempDir::new("video");
+    let capture = dir.path().join("video.lcap");
+    let quoted_capture = quoted(&capture);
+    let texture = md::Texture2DDesc {
+        width: 8,
+        height: 8,
+        mip_levels: 1,
+        array_size: 1,
+        format: 103,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 0,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    };
+    let records = vec![
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(texture),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(texture),
+                initial: None,
+            },
+        },
+        md::Record::Video {
+            id: id(10),
+            object: md::VideoObject::ProcessorEnumerator(md::VideoProcessorContentDesc {
+                input_frame_format: 0,
+                input_frame_rate: md::Rational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                input_width: 8,
+                input_height: 8,
+                output_frame_rate: md::Rational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                output_width: 8,
+                output_height: 8,
+                usage: 0,
+            }),
+        },
+        md::Record::Video {
+            id: id(11),
+            object: md::VideoObject::Processor {
+                enumerator: id(10),
+                rate_conversion_index: 0,
+            },
+        },
+        md::Record::Video {
+            id: id(12),
+            object: md::VideoObject::ProcessorInputView {
+                resource: id(1),
+                enumerator: id(10),
+                desc: md::VideoProcessorInputViewDesc {
+                    fourcc: 0,
+                    view_dimension: 1,
+                    mip_slice: 0,
+                    array_slice: 0,
+                },
+            },
+        },
+        md::Record::Video {
+            id: id(13),
+            object: md::VideoObject::ProcessorOutputView {
+                resource: id(2),
+                enumerator: id(10),
+                desc: md::VideoProcessorOutputViewDesc {
+                    view_dimension: 1,
+                    mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 0,
+                },
+            },
+        },
+        md::Record::Video {
+            id: id(14),
+            object: md::VideoObject::DecoderOutputView {
+                resource: id(2),
+                desc: md::VideoDecoderOutputViewDesc {
+                    decode_profile: [2; 16],
+                    view_dimension: 1,
+                    array_slice: 0,
+                },
+            },
+        },
+        md::Record::Video {
+            id: id(15),
+            object: md::VideoObject::Decoder {
+                desc: md::VideoDecoderDesc {
+                    guid: [2; 16],
+                    sample_width: 8,
+                    sample_height: 8,
+                    output_format: 103,
+                },
+                config: md::VideoDecoderConfig {
+                    bitstream_encryption: [0; 16],
+                    mb_control_encryption: [0; 16],
+                    residual_difference_encryption: [0; 16],
+                    bitstream_raw: 1,
+                    mb_control_raster_order: 0,
+                    residual_difference_host: 0,
+                    spatial_residual8: 0,
+                    residual8_subtraction: 0,
+                    spatial_host8_or9_clipping: 0,
+                    spatial_residual_interleaved: 0,
+                    intra_residual_unsigned: 0,
+                    residual_difference_accelerator: 0,
+                    host_inverse_scan: 0,
+                    specific_idct: 0,
+                    grouped_coefficients: 0,
+                    min_render_target_buff_count: 1,
+                    decoder_specific: 0,
+                },
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::VideoProcessorSetOutputTargetRect {
+                    processor: id(11),
+                    enable: true,
+                    rect: None,
+                },
+                md::Command::VideoProcessorBlt {
+                    processor: id(11),
+                    output_view: id(13),
+                    output_frame: 0,
+                    streams: vec![md::VideoProcessorStream {
+                        enable: true,
+                        output_index: 0,
+                        input_frame_or_field: 0,
+                        past_frames: Vec::new(),
+                        input_surface: Some(id(12)),
+                        future_frames: Vec::new(),
+                        past_frames_right: Vec::new(),
+                        input_surface_right: None,
+                        future_frames_right: Vec::new(),
+                    }],
+                },
+                md::Command::VideoDecoderBeginFrame {
+                    decoder: id(15),
+                    output_view: id(14),
+                    content_key: vec![1, 2],
+                },
+                md::Command::VideoDecoderGetBuffer {
+                    decoder: id(15),
+                    buffer_type: 0,
+                },
+                md::Command::VideoDecoderSubmitBuffers {
+                    decoder: id(15),
+                    buffers: vec![md::VideoDecoderBuffer {
+                        desc: md::VideoDecoderBufferDesc {
+                            buffer_type: 0,
+                            buffer_index: 0,
+                            data_offset: 0,
+                            data_size: 1,
+                            first_mb_address: 0,
+                            mbs_in_buffer: 0,
+                            width: 0,
+                            height: 0,
+                            stride: 0,
+                            reserved_bits: 0,
+                            iv: Vec::new(),
+                            partial_encryption: false,
+                            encrypted_block_info: md::EncryptedBlockInfo {
+                                encrypted_bytes_at_beginning: 0,
+                                bytes_in_skip_pattern: 0,
+                                bytes_in_encrypt_pattern: 0,
+                            },
+                        },
+                        contents: vec![3],
+                    }],
+                },
+                md::Command::VideoDecoderReleaseBuffer {
+                    decoder: id(15),
+                    buffer_type: 0,
+                },
+                md::Command::VideoDecoderEndFrame { decoder: id(15) },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(summary.text.contains("video 6"), "{}", summary.text);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    for expected in [
+        "event 1 video-processor-output-target-rect 11 enable true",
+        "event 2 video-processor-blt 11 view 13 frame 0 streams 1",
+        "event 3 video-decoder-begin-frame 15 view 14 key-bytes 2",
+        "event 4 video-decoder-get-buffer 15 type 0",
+        "event 5 video-decoder-submit-buffers 15 count 1 bytes 1",
+        "event 6 video-decoder-release-buffer 15 type 0",
+        "event 7 video-decoder-end-frame 15",
+    ] {
+        assert!(
+            events.text.contains(expected),
+            "missing {expected:?} in {}",
+            events.text
+        );
+    }
+    let usage = run_command(format!("usage {quoted_capture} 2"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(
+        usage.text.contains("2 write video-processor-blt")
+            || usage.text.contains("2 read video-processor-blt"),
+        "{}",
+        usage.text
+    );
+    let used = run_command(format!("resources {quoted_capture} --used-by 2"));
+    assert_eq!(used.code, 0, "{}", used.text);
+    assert!(used.text.contains("resource 1"), "{}", used.text);
+    assert!(used.text.contains("resource 2"), "{}", used.text);
+}
+
+#[test]
 fn shader_trace_rejects_unsupported_direct3d11_stage() {
     let dir = TempDir::new("trace-stage");
     let capture = dir.path().join("capture.lmp");

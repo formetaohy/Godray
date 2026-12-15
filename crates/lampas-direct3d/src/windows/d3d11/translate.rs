@@ -1366,3 +1366,280 @@ pub(super) fn stream_output_from_windows(
         rasterized_stream,
     }
 }
+
+fn guid_to_model(guid: windows::core::GUID) -> [u8; 16] {
+    crate::windows::agility::guid_to_model(guid)
+}
+
+fn guid_from_model(bytes: [u8; 16]) -> windows::core::GUID {
+    crate::windows::agility::guid_from_model(bytes)
+}
+
+fn rational_from_windows(
+    value: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL,
+) -> md::Rational {
+    md::Rational {
+        numerator: value.Numerator,
+        denominator: value.Denominator,
+    }
+}
+
+fn rational_to_windows(
+    value: md::Rational,
+) -> windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+    windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+        Numerator: value.numerator,
+        Denominator: value.denominator,
+    }
+}
+
+pub(super) fn rect_from_windows(
+    rect: windows::Win32::Foundation::RECT,
+) -> lampas_model::direct3d::Rect {
+    lampas_model::direct3d::Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+pub(super) fn rect_to_windows(
+    rect: lampas_model::direct3d::Rect,
+) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+pub(super) fn video_decoder_desc_from_windows(
+    desc: &D3D11_VIDEO_DECODER_DESC,
+) -> md::VideoDecoderDesc {
+    md::VideoDecoderDesc {
+        guid: guid_to_model(desc.Guid),
+        sample_width: desc.SampleWidth,
+        sample_height: desc.SampleHeight,
+        output_format: desc.OutputFormat.0 as u32,
+    }
+}
+
+pub(super) fn video_decoder_desc_to_windows(
+    desc: &md::VideoDecoderDesc,
+) -> D3D11_VIDEO_DECODER_DESC {
+    D3D11_VIDEO_DECODER_DESC {
+        Guid: guid_from_model(desc.guid),
+        SampleWidth: desc.sample_width,
+        SampleHeight: desc.sample_height,
+        OutputFormat: DXGI_FORMAT(desc.output_format as i32),
+    }
+}
+
+pub(super) fn video_decoder_config_from_windows(
+    config: &D3D11_VIDEO_DECODER_CONFIG,
+) -> md::VideoDecoderConfig {
+    md::VideoDecoderConfig {
+        bitstream_encryption: guid_to_model(config.guidConfigBitstreamEncryption),
+        mb_control_encryption: guid_to_model(config.guidConfigMBcontrolEncryption),
+        residual_difference_encryption: guid_to_model(config.guidConfigResidDiffEncryption),
+        bitstream_raw: config.ConfigBitstreamRaw,
+        mb_control_raster_order: config.ConfigMBcontrolRasterOrder,
+        residual_difference_host: config.ConfigResidDiffHost,
+        spatial_residual8: config.ConfigSpatialResid8,
+        residual8_subtraction: config.ConfigResid8Subtraction,
+        spatial_host8_or9_clipping: config.ConfigSpatialHost8or9Clipping,
+        spatial_residual_interleaved: config.ConfigSpatialResidInterleaved,
+        intra_residual_unsigned: config.ConfigIntraResidUnsigned,
+        residual_difference_accelerator: config.ConfigResidDiffAccelerator,
+        host_inverse_scan: config.ConfigHostInverseScan,
+        specific_idct: config.ConfigSpecificIDCT,
+        grouped_coefficients: config.Config4GroupedCoefs,
+        min_render_target_buff_count: config.ConfigMinRenderTargetBuffCount,
+        decoder_specific: config.ConfigDecoderSpecific,
+    }
+}
+
+pub(super) fn video_decoder_config_to_windows(
+    config: &md::VideoDecoderConfig,
+) -> D3D11_VIDEO_DECODER_CONFIG {
+    D3D11_VIDEO_DECODER_CONFIG {
+        guidConfigBitstreamEncryption: guid_from_model(config.bitstream_encryption),
+        guidConfigMBcontrolEncryption: guid_from_model(config.mb_control_encryption),
+        guidConfigResidDiffEncryption: guid_from_model(config.residual_difference_encryption),
+        ConfigBitstreamRaw: config.bitstream_raw,
+        ConfigMBcontrolRasterOrder: config.mb_control_raster_order,
+        ConfigResidDiffHost: config.residual_difference_host,
+        ConfigSpatialResid8: config.spatial_residual8,
+        ConfigResid8Subtraction: config.residual8_subtraction,
+        ConfigSpatialHost8or9Clipping: config.spatial_host8_or9_clipping,
+        ConfigSpatialResidInterleaved: config.spatial_residual_interleaved,
+        ConfigIntraResidUnsigned: config.intra_residual_unsigned,
+        ConfigResidDiffAccelerator: config.residual_difference_accelerator,
+        ConfigHostInverseScan: config.host_inverse_scan,
+        ConfigSpecificIDCT: config.specific_idct,
+        Config4GroupedCoefs: config.grouped_coefficients,
+        ConfigMinRenderTargetBuffCount: config.min_render_target_buff_count,
+        ConfigDecoderSpecific: config.decoder_specific,
+    }
+}
+
+pub(super) fn video_processor_content_desc_from_windows(
+    desc: &D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+) -> md::VideoProcessorContentDesc {
+    md::VideoProcessorContentDesc {
+        input_frame_format: desc.InputFrameFormat.0,
+        input_frame_rate: rational_from_windows(desc.InputFrameRate),
+        input_width: desc.InputWidth,
+        input_height: desc.InputHeight,
+        output_frame_rate: rational_from_windows(desc.OutputFrameRate),
+        output_width: desc.OutputWidth,
+        output_height: desc.OutputHeight,
+        usage: desc.Usage.0,
+    }
+}
+
+pub(super) fn video_processor_content_desc_to_windows(
+    desc: &md::VideoProcessorContentDesc,
+) -> D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT(desc.input_frame_format),
+        InputFrameRate: rational_to_windows(desc.input_frame_rate),
+        InputWidth: desc.input_width,
+        InputHeight: desc.input_height,
+        OutputFrameRate: rational_to_windows(desc.output_frame_rate),
+        OutputWidth: desc.output_width,
+        OutputHeight: desc.output_height,
+        Usage: D3D11_VIDEO_USAGE(desc.usage),
+    }
+}
+
+pub(super) fn video_decoder_output_view_from_windows(
+    desc: &D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC,
+) -> md::VideoDecoderOutputViewDesc {
+    let array_slice = unsafe { desc.Anonymous.Texture2D.ArraySlice };
+    md::VideoDecoderOutputViewDesc {
+        decode_profile: guid_to_model(desc.DecodeProfile),
+        view_dimension: desc.ViewDimension.0,
+        array_slice,
+    }
+}
+
+pub(super) fn video_decoder_output_view_to_windows(
+    desc: &md::VideoDecoderOutputViewDesc,
+) -> D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+    let mut result = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+        DecodeProfile: guid_from_model(desc.decode_profile),
+        ViewDimension: D3D11_VDOV_DIMENSION(desc.view_dimension),
+        ..Default::default()
+    };
+    result.Anonymous.Texture2D = D3D11_TEX2D_VDOV {
+        ArraySlice: desc.array_slice,
+    };
+    result
+}
+
+pub(super) fn video_processor_input_view_from_windows(
+    desc: &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+) -> md::VideoProcessorInputViewDesc {
+    let texture = unsafe { desc.Anonymous.Texture2D };
+    md::VideoProcessorInputViewDesc {
+        fourcc: desc.FourCC,
+        view_dimension: desc.ViewDimension.0,
+        mip_slice: texture.MipSlice,
+        array_slice: texture.ArraySlice,
+    }
+}
+
+pub(super) fn video_processor_input_view_to_windows(
+    desc: &md::VideoProcessorInputViewDesc,
+) -> D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+    let mut result = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: desc.fourcc,
+        ViewDimension: D3D11_VPIV_DIMENSION(desc.view_dimension),
+        ..Default::default()
+    };
+    result.Anonymous.Texture2D = D3D11_TEX2D_VPIV {
+        MipSlice: desc.mip_slice,
+        ArraySlice: desc.array_slice,
+    };
+    result
+}
+
+pub(super) fn video_processor_output_view_from_windows(
+    desc: &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+) -> md::VideoProcessorOutputViewDesc {
+    match desc.ViewDimension {
+        D3D11_VPOV_DIMENSION_TEXTURE2DARRAY => {
+            let texture = unsafe { desc.Anonymous.Texture2DArray };
+            md::VideoProcessorOutputViewDesc {
+                view_dimension: desc.ViewDimension.0,
+                mip_slice: texture.MipSlice,
+                first_array_slice: texture.FirstArraySlice,
+                array_size: texture.ArraySize,
+            }
+        }
+        _ => {
+            let texture = unsafe { desc.Anonymous.Texture2D };
+            md::VideoProcessorOutputViewDesc {
+                view_dimension: desc.ViewDimension.0,
+                mip_slice: texture.MipSlice,
+                first_array_slice: 0,
+                array_size: 0,
+            }
+        }
+    }
+}
+
+pub(super) fn video_processor_output_view_to_windows(
+    desc: &md::VideoProcessorOutputViewDesc,
+) -> D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+    let mut result = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION(desc.view_dimension),
+        ..Default::default()
+    };
+    if desc.view_dimension == D3D11_VPOV_DIMENSION_TEXTURE2DARRAY.0 {
+        result.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_VPOV {
+            MipSlice: desc.mip_slice,
+            FirstArraySlice: desc.first_array_slice,
+            ArraySize: desc.array_size,
+        };
+    } else {
+        result.Anonymous.Texture2D = D3D11_TEX2D_VPOV {
+            MipSlice: desc.mip_slice,
+        };
+    }
+    result
+}
+
+pub(super) fn video_color_from_windows(color: &D3D11_VIDEO_COLOR, ycbcr: bool) -> md::VideoColor {
+    let components = if ycbcr {
+        let value = unsafe { color.Anonymous.YCbCr };
+        [value.Y, value.Cb, value.Cr, value.A]
+    } else {
+        let value = unsafe { color.Anonymous.RGBA };
+        [value.R, value.G, value.B, value.A]
+    };
+    md::VideoColor { components }
+}
+
+pub(super) fn video_color_to_windows(color: md::VideoColor, ycbcr: bool) -> D3D11_VIDEO_COLOR {
+    let mut result = D3D11_VIDEO_COLOR::default();
+    if ycbcr {
+        result.Anonymous.YCbCr = D3D11_VIDEO_COLOR_YCbCrA {
+            Y: color.components[0],
+            Cb: color.components[1],
+            Cr: color.components[2],
+            A: color.components[3],
+        };
+    } else {
+        result.Anonymous.RGBA = D3D11_VIDEO_COLOR_RGBA {
+            R: color.components[0],
+            G: color.components[1],
+            B: color.components[2],
+            A: color.components[3],
+        };
+    }
+    result
+}

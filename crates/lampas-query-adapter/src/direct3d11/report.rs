@@ -214,6 +214,35 @@ fn event_kind(command: &md::Command) -> EventKind {
         md::Command::SetMarker { .. } | md::Command::BeginEvent { .. } | md::Command::EndEvent => {
             EventKind::Marker
         }
+        md::Command::VideoDecoderBeginFrame { .. }
+        | md::Command::VideoDecoderSubmitBuffers { .. }
+        | md::Command::VideoDecoderEndFrame { .. }
+        | md::Command::VideoProcessorBlt { .. } => EventKind::Copy,
+        md::Command::VideoDecoderGetBuffer { .. }
+        | md::Command::VideoDecoderReleaseBuffer { .. }
+        | md::Command::VideoProcessorSetOutputTargetRect { .. }
+        | md::Command::VideoProcessorSetOutputBackgroundColor { .. }
+        | md::Command::VideoProcessorSetOutputColorSpace { .. }
+        | md::Command::VideoProcessorSetOutputAlphaFillMode { .. }
+        | md::Command::VideoProcessorSetOutputConstriction { .. }
+        | md::Command::VideoProcessorSetOutputStereoMode { .. }
+        | md::Command::VideoProcessorSetStreamFrameFormat { .. }
+        | md::Command::VideoProcessorSetStreamColorSpace { .. }
+        | md::Command::VideoProcessorSetStreamOutputRate { .. }
+        | md::Command::VideoProcessorSetStreamSourceRect { .. }
+        | md::Command::VideoProcessorSetStreamDestRect { .. }
+        | md::Command::VideoProcessorSetStreamAlpha { .. }
+        | md::Command::VideoProcessorSetStreamPalette { .. }
+        | md::Command::VideoProcessorSetStreamPixelAspectRatio { .. }
+        | md::Command::VideoProcessorSetStreamLumaKey { .. }
+        | md::Command::VideoProcessorSetStreamStereoFormat { .. }
+        | md::Command::VideoProcessorSetStreamAutoProcessingMode { .. }
+        | md::Command::VideoProcessorSetStreamFilter { .. }
+        | md::Command::VideoProcessorSetStreamRotation { .. }
+        | md::Command::VideoProcessorSetOutputColorSpace1 { .. }
+        | md::Command::VideoProcessorSetOutputShaderUsage { .. }
+        | md::Command::VideoProcessorSetStreamColorSpace1 { .. }
+        | md::Command::VideoProcessorSetStreamMirror { .. } => EventKind::State,
         md::Command::UpdateTileMappings { .. }
         | md::Command::CopyTileMappings { .. }
         | md::Command::ResizeTilePool { .. } => EventKind::State,
@@ -432,6 +461,33 @@ fn command_accesses(
         md::Command::AcquireKeyedMutex { resource, .. }
         | md::Command::ReleaseKeyedMutex { resource, .. } => {
             push_access(&mut out, *resource, Access::State);
+        }
+        md::Command::VideoDecoderBeginFrame { output_view, .. } => {
+            if let Some(md::VideoObject::DecoderOutputView { resource, .. }) =
+                capture.video_objects.get(output_view)
+            {
+                push_access(&mut out, *resource, Access::Write);
+            }
+        }
+        md::Command::VideoProcessorBlt {
+            output_view,
+            streams,
+            ..
+        } => {
+            if let Some(md::VideoObject::ProcessorOutputView { resource, .. }) =
+                capture.video_objects.get(output_view)
+            {
+                push_access(&mut out, *resource, Access::Write);
+            }
+            for stream in streams {
+                for view in stream.view_ids() {
+                    if let Some(md::VideoObject::ProcessorInputView { resource, .. }) =
+                        capture.video_objects.get(&view)
+                    {
+                        push_access(&mut out, *resource, Access::Read);
+                    }
+                }
+            }
         }
         _ => {}
     }

@@ -559,6 +559,162 @@ pub enum Command {
         resource: ObjectId,
         key: u64,
     },
+    VideoDecoderBeginFrame {
+        decoder: ObjectId,
+        output_view: ObjectId,
+        content_key: Vec<u8>,
+    },
+    VideoDecoderGetBuffer {
+        decoder: ObjectId,
+        buffer_type: i32,
+    },
+    VideoDecoderSubmitBuffers {
+        decoder: ObjectId,
+        buffers: Vec<crate::direct3d11::VideoDecoderBuffer>,
+    },
+    VideoDecoderReleaseBuffer {
+        decoder: ObjectId,
+        buffer_type: i32,
+    },
+    VideoDecoderEndFrame {
+        decoder: ObjectId,
+    },
+    VideoProcessorSetOutputTargetRect {
+        processor: ObjectId,
+        enable: bool,
+        rect: Option<Rect>,
+    },
+    VideoProcessorSetOutputBackgroundColor {
+        processor: ObjectId,
+        ycbcr: bool,
+        color: crate::direct3d11::VideoColor,
+    },
+    VideoProcessorSetOutputColorSpace {
+        processor: ObjectId,
+        color_space: u32,
+    },
+    VideoProcessorSetOutputAlphaFillMode {
+        processor: ObjectId,
+        mode: i32,
+        stream_index: u32,
+    },
+    VideoProcessorSetOutputConstriction {
+        processor: ObjectId,
+        enable: bool,
+        size: crate::direct3d11::VideoSize,
+    },
+    VideoProcessorSetOutputStereoMode {
+        processor: ObjectId,
+        enable: bool,
+    },
+    VideoProcessorSetStreamFrameFormat {
+        processor: ObjectId,
+        stream: u32,
+        format: i32,
+    },
+    VideoProcessorSetStreamColorSpace {
+        processor: ObjectId,
+        stream: u32,
+        color_space: u32,
+    },
+    VideoProcessorSetStreamOutputRate {
+        processor: ObjectId,
+        stream: u32,
+        output_rate: i32,
+        repeat_frame: bool,
+        custom_rate: Option<crate::direct3d11::Rational>,
+    },
+    VideoProcessorSetStreamSourceRect {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        rect: Option<Rect>,
+    },
+    VideoProcessorSetStreamDestRect {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        rect: Option<Rect>,
+    },
+    VideoProcessorSetStreamAlpha {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        alpha: f32,
+    },
+    VideoProcessorSetStreamPalette {
+        processor: ObjectId,
+        stream: u32,
+        entries: Vec<u32>,
+    },
+    VideoProcessorSetStreamPixelAspectRatio {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        source_rate: Option<crate::direct3d11::Rational>,
+        destination_rate: Option<crate::direct3d11::Rational>,
+    },
+    VideoProcessorSetStreamLumaKey {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        lower: f32,
+        upper: f32,
+    },
+    VideoProcessorSetStreamStereoFormat {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        format: i32,
+        left_view_frame0: bool,
+        base_view_frame0: bool,
+        flip_mode: i32,
+        mono_offset: i32,
+    },
+    VideoProcessorSetStreamAutoProcessingMode {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+    },
+    VideoProcessorSetStreamFilter {
+        processor: ObjectId,
+        stream: u32,
+        filter: i32,
+        enable: bool,
+        level: i32,
+    },
+    VideoProcessorSetStreamRotation {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        rotation: i32,
+    },
+    VideoProcessorSetOutputColorSpace1 {
+        processor: ObjectId,
+        color_space: i32,
+    },
+    VideoProcessorSetOutputShaderUsage {
+        processor: ObjectId,
+        shader_usage: bool,
+    },
+    VideoProcessorSetStreamColorSpace1 {
+        processor: ObjectId,
+        stream: u32,
+        color_space: i32,
+    },
+    VideoProcessorSetStreamMirror {
+        processor: ObjectId,
+        stream: u32,
+        enable: bool,
+        flip_horizontal: bool,
+        flip_vertical: bool,
+    },
+    VideoProcessorBlt {
+        processor: ObjectId,
+        output_view: ObjectId,
+        output_frame: u32,
+        streams: Vec<crate::direct3d11::VideoProcessorStream>,
+    },
 }
 
 fn put_box(writer: &mut Writer, value: Option<Box3D>) {
@@ -1180,6 +1336,316 @@ impl Command {
                 writer.u32(resource.raw());
                 writer.u64(*key);
             }
+            Self::VideoDecoderBeginFrame {
+                decoder,
+                output_view,
+                content_key,
+            } => {
+                writer.u8(67);
+                writer.u32(decoder.raw());
+                writer.u32(output_view.raw());
+                writer.count(content_key.len())?;
+                writer.bytes(content_key);
+            }
+            Self::VideoDecoderGetBuffer {
+                decoder,
+                buffer_type,
+            } => {
+                writer.u8(68);
+                writer.u32(decoder.raw());
+                writer.i32(*buffer_type);
+            }
+            Self::VideoDecoderSubmitBuffers { decoder, buffers } => {
+                writer.u8(69);
+                writer.u32(decoder.raw());
+                crate::codec::put_vec(writer, buffers, |writer, buffer| {
+                    super::video::encode_buffer(writer, buffer)
+                })?;
+            }
+            Self::VideoDecoderReleaseBuffer {
+                decoder,
+                buffer_type,
+            } => {
+                writer.u8(70);
+                writer.u32(decoder.raw());
+                writer.i32(*buffer_type);
+            }
+            Self::VideoDecoderEndFrame { decoder } => {
+                writer.u8(71);
+                writer.u32(decoder.raw());
+            }
+            Self::VideoProcessorSetOutputTargetRect {
+                processor,
+                enable,
+                rect,
+            } => {
+                writer.u8(72);
+                writer.u32(processor.raw());
+                writer.bool(*enable);
+                super::video::encode_rect(writer, *rect);
+            }
+            Self::VideoProcessorSetOutputBackgroundColor {
+                processor,
+                ycbcr,
+                color,
+            } => {
+                writer.u8(73);
+                writer.u32(processor.raw());
+                writer.bool(*ycbcr);
+                super::video::encode_color(writer, *color);
+            }
+            Self::VideoProcessorSetOutputColorSpace {
+                processor,
+                color_space,
+            } => {
+                writer.u8(74);
+                writer.u32(processor.raw());
+                writer.u32(*color_space);
+            }
+            Self::VideoProcessorSetOutputAlphaFillMode {
+                processor,
+                mode,
+                stream_index,
+            } => {
+                writer.u8(75);
+                writer.u32(processor.raw());
+                writer.i32(*mode);
+                writer.u32(*stream_index);
+            }
+            Self::VideoProcessorSetOutputConstriction {
+                processor,
+                enable,
+                size,
+            } => {
+                writer.u8(76);
+                writer.u32(processor.raw());
+                writer.bool(*enable);
+                super::video::encode_size(writer, *size);
+            }
+            Self::VideoProcessorSetOutputStereoMode { processor, enable } => {
+                writer.u8(77);
+                writer.u32(processor.raw());
+                writer.bool(*enable);
+            }
+            Self::VideoProcessorSetStreamFrameFormat {
+                processor,
+                stream,
+                format,
+            } => {
+                writer.u8(78);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.i32(*format);
+            }
+            Self::VideoProcessorSetStreamColorSpace {
+                processor,
+                stream,
+                color_space,
+            } => {
+                writer.u8(79);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.u32(*color_space);
+            }
+            Self::VideoProcessorSetStreamOutputRate {
+                processor,
+                stream,
+                output_rate,
+                repeat_frame,
+                custom_rate,
+            } => {
+                writer.u8(80);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.i32(*output_rate);
+                writer.bool(*repeat_frame);
+                super::video::encode_optional_rational(writer, *custom_rate);
+            }
+            Self::VideoProcessorSetStreamSourceRect {
+                processor,
+                stream,
+                enable,
+                rect,
+            } => {
+                writer.u8(81);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                super::video::encode_rect(writer, *rect);
+            }
+            Self::VideoProcessorSetStreamDestRect {
+                processor,
+                stream,
+                enable,
+                rect,
+            } => {
+                writer.u8(82);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                super::video::encode_rect(writer, *rect);
+            }
+            Self::VideoProcessorSetStreamAlpha {
+                processor,
+                stream,
+                enable,
+                alpha,
+            } => {
+                writer.u8(83);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                writer.f32(*alpha);
+            }
+            Self::VideoProcessorSetStreamPalette {
+                processor,
+                stream,
+                entries,
+            } => {
+                writer.u8(84);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                put_u32_vec(writer, entries);
+            }
+            Self::VideoProcessorSetStreamPixelAspectRatio {
+                processor,
+                stream,
+                enable,
+                source_rate,
+                destination_rate,
+            } => {
+                writer.u8(85);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                super::video::encode_optional_rational(writer, *source_rate);
+                super::video::encode_optional_rational(writer, *destination_rate);
+            }
+            Self::VideoProcessorSetStreamLumaKey {
+                processor,
+                stream,
+                enable,
+                lower,
+                upper,
+            } => {
+                writer.u8(86);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                writer.f32(*lower);
+                writer.f32(*upper);
+            }
+            Self::VideoProcessorSetStreamStereoFormat {
+                processor,
+                stream,
+                enable,
+                format,
+                left_view_frame0,
+                base_view_frame0,
+                flip_mode,
+                mono_offset,
+            } => {
+                writer.u8(87);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                writer.i32(*format);
+                writer.bool(*left_view_frame0);
+                writer.bool(*base_view_frame0);
+                writer.i32(*flip_mode);
+                writer.i32(*mono_offset);
+            }
+            Self::VideoProcessorSetStreamAutoProcessingMode {
+                processor,
+                stream,
+                enable,
+            } => {
+                writer.u8(88);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+            }
+            Self::VideoProcessorSetStreamFilter {
+                processor,
+                stream,
+                filter,
+                enable,
+                level,
+            } => {
+                writer.u8(89);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.i32(*filter);
+                writer.bool(*enable);
+                writer.i32(*level);
+            }
+            Self::VideoProcessorSetStreamRotation {
+                processor,
+                stream,
+                enable,
+                rotation,
+            } => {
+                writer.u8(90);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                writer.i32(*rotation);
+            }
+            Self::VideoProcessorSetOutputColorSpace1 {
+                processor,
+                color_space,
+            } => {
+                writer.u8(91);
+                writer.u32(processor.raw());
+                writer.i32(*color_space);
+            }
+            Self::VideoProcessorSetOutputShaderUsage {
+                processor,
+                shader_usage,
+            } => {
+                writer.u8(92);
+                writer.u32(processor.raw());
+                writer.bool(*shader_usage);
+            }
+            Self::VideoProcessorSetStreamColorSpace1 {
+                processor,
+                stream,
+                color_space,
+            } => {
+                writer.u8(93);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.i32(*color_space);
+            }
+            Self::VideoProcessorSetStreamMirror {
+                processor,
+                stream,
+                enable,
+                flip_horizontal,
+                flip_vertical,
+            } => {
+                writer.u8(94);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bool(*enable);
+                writer.bool(*flip_horizontal);
+                writer.bool(*flip_vertical);
+            }
+            Self::VideoProcessorBlt {
+                processor,
+                output_view,
+                output_frame,
+                streams,
+            } => {
+                writer.u8(95);
+                writer.u32(processor.raw());
+                writer.u32(output_view.raw());
+                writer.u32(*output_frame);
+                crate::codec::put_vec(writer, streams, |writer, stream| {
+                    super::video::encode_stream(writer, stream);
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -1497,6 +1963,162 @@ impl Command {
             66 => Ok(Self::ReleaseKeyedMutex {
                 resource: ObjectId::from_raw(reader.u32()?),
                 key: reader.u64()?,
+            }),
+            67 => Ok(Self::VideoDecoderBeginFrame {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                output_view: ObjectId::from_raw(reader.u32()?),
+                content_key: reader.bytes()?,
+            }),
+            68 => Ok(Self::VideoDecoderGetBuffer {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                buffer_type: reader.i32()?,
+            }),
+            69 => Ok(Self::VideoDecoderSubmitBuffers {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                buffers: crate::codec::get_vec(reader, super::video::decode_buffer)?,
+            }),
+            70 => Ok(Self::VideoDecoderReleaseBuffer {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                buffer_type: reader.i32()?,
+            }),
+            71 => Ok(Self::VideoDecoderEndFrame {
+                decoder: ObjectId::from_raw(reader.u32()?),
+            }),
+            72 => Ok(Self::VideoProcessorSetOutputTargetRect {
+                processor: ObjectId::from_raw(reader.u32()?),
+                enable: reader.bool()?,
+                rect: super::video::decode_rect(reader)?,
+            }),
+            73 => Ok(Self::VideoProcessorSetOutputBackgroundColor {
+                processor: ObjectId::from_raw(reader.u32()?),
+                ycbcr: reader.bool()?,
+                color: super::video::decode_color(reader)?,
+            }),
+            74 => Ok(Self::VideoProcessorSetOutputColorSpace {
+                processor: ObjectId::from_raw(reader.u32()?),
+                color_space: reader.u32()?,
+            }),
+            75 => Ok(Self::VideoProcessorSetOutputAlphaFillMode {
+                processor: ObjectId::from_raw(reader.u32()?),
+                mode: reader.i32()?,
+                stream_index: reader.u32()?,
+            }),
+            76 => Ok(Self::VideoProcessorSetOutputConstriction {
+                processor: ObjectId::from_raw(reader.u32()?),
+                enable: reader.bool()?,
+                size: super::video::decode_size(reader)?,
+            }),
+            77 => Ok(Self::VideoProcessorSetOutputStereoMode {
+                processor: ObjectId::from_raw(reader.u32()?),
+                enable: reader.bool()?,
+            }),
+            78 => Ok(Self::VideoProcessorSetStreamFrameFormat {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                format: reader.i32()?,
+            }),
+            79 => Ok(Self::VideoProcessorSetStreamColorSpace {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                color_space: reader.u32()?,
+            }),
+            80 => Ok(Self::VideoProcessorSetStreamOutputRate {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                output_rate: reader.i32()?,
+                repeat_frame: reader.bool()?,
+                custom_rate: super::video::decode_optional_rational(reader)?,
+            }),
+            81 => Ok(Self::VideoProcessorSetStreamSourceRect {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                rect: super::video::decode_rect(reader)?,
+            }),
+            82 => Ok(Self::VideoProcessorSetStreamDestRect {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                rect: super::video::decode_rect(reader)?,
+            }),
+            83 => Ok(Self::VideoProcessorSetStreamAlpha {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                alpha: reader.f32()?,
+            }),
+            84 => Ok(Self::VideoProcessorSetStreamPalette {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                entries: get_u32_vec(reader)?,
+            }),
+            85 => Ok(Self::VideoProcessorSetStreamPixelAspectRatio {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                source_rate: super::video::decode_optional_rational(reader)?,
+                destination_rate: super::video::decode_optional_rational(reader)?,
+            }),
+            86 => Ok(Self::VideoProcessorSetStreamLumaKey {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                lower: reader.f32()?,
+                upper: reader.f32()?,
+            }),
+            87 => Ok(Self::VideoProcessorSetStreamStereoFormat {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                format: reader.i32()?,
+                left_view_frame0: reader.bool()?,
+                base_view_frame0: reader.bool()?,
+                flip_mode: reader.i32()?,
+                mono_offset: reader.i32()?,
+            }),
+            88 => Ok(Self::VideoProcessorSetStreamAutoProcessingMode {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+            }),
+            89 => Ok(Self::VideoProcessorSetStreamFilter {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                filter: reader.i32()?,
+                enable: reader.bool()?,
+                level: reader.i32()?,
+            }),
+            90 => Ok(Self::VideoProcessorSetStreamRotation {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                rotation: reader.i32()?,
+            }),
+            91 => Ok(Self::VideoProcessorSetOutputColorSpace1 {
+                processor: ObjectId::from_raw(reader.u32()?),
+                color_space: reader.i32()?,
+            }),
+            92 => Ok(Self::VideoProcessorSetOutputShaderUsage {
+                processor: ObjectId::from_raw(reader.u32()?),
+                shader_usage: reader.bool()?,
+            }),
+            93 => Ok(Self::VideoProcessorSetStreamColorSpace1 {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                color_space: reader.i32()?,
+            }),
+            94 => Ok(Self::VideoProcessorSetStreamMirror {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                enable: reader.bool()?,
+                flip_horizontal: reader.bool()?,
+                flip_vertical: reader.bool()?,
+            }),
+            95 => Ok(Self::VideoProcessorBlt {
+                processor: ObjectId::from_raw(reader.u32()?),
+                output_view: ObjectId::from_raw(reader.u32()?),
+                output_frame: reader.u32()?,
+                streams: crate::codec::get_vec(reader, super::video::decode_stream)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d11 command",

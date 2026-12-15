@@ -436,6 +436,212 @@ fn sample_commands() -> Vec<md::Command> {
             resource: id(2),
             key: 12,
         },
+        md::Command::VideoDecoderBeginFrame {
+            decoder: id(60),
+            output_view: id(61),
+            content_key: vec![1, 2, 3, 4],
+        },
+        md::Command::VideoDecoderGetBuffer {
+            decoder: id(60),
+            buffer_type: 0,
+        },
+        md::Command::VideoDecoderSubmitBuffers {
+            decoder: id(60),
+            buffers: vec![md::VideoDecoderBuffer {
+                desc: md::VideoDecoderBufferDesc {
+                    buffer_type: 0,
+                    buffer_index: 1,
+                    data_offset: 2,
+                    data_size: 3,
+                    first_mb_address: 4,
+                    mbs_in_buffer: 5,
+                    width: 8,
+                    height: 8,
+                    stride: 8,
+                    reserved_bits: 6,
+                    iv: vec![7, 8],
+                    partial_encryption: true,
+                    encrypted_block_info: md::EncryptedBlockInfo {
+                        encrypted_bytes_at_beginning: 1,
+                        bytes_in_skip_pattern: 2,
+                        bytes_in_encrypt_pattern: 3,
+                    },
+                },
+                contents: vec![9, 10, 11],
+            }],
+        },
+        md::Command::VideoDecoderReleaseBuffer {
+            decoder: id(60),
+            buffer_type: 0,
+        },
+        md::Command::VideoDecoderEndFrame { decoder: id(60) },
+        md::Command::VideoProcessorSetOutputTargetRect {
+            processor: id(62),
+            enable: true,
+            rect: Some(Rect {
+                left: 1,
+                top: 2,
+                right: 3,
+                bottom: 4,
+            }),
+        },
+        md::Command::VideoProcessorSetOutputBackgroundColor {
+            processor: id(62),
+            ycbcr: true,
+            color: md::VideoColor {
+                components: [0.1, 0.2, 0.3, 0.4],
+            },
+        },
+        md::Command::VideoProcessorSetOutputColorSpace {
+            processor: id(62),
+            color_space: 0x1234_5678,
+        },
+        md::Command::VideoProcessorSetOutputAlphaFillMode {
+            processor: id(62),
+            mode: 2,
+            stream_index: 1,
+        },
+        md::Command::VideoProcessorSetOutputConstriction {
+            processor: id(62),
+            enable: true,
+            size: md::VideoSize {
+                width: 16,
+                height: 8,
+            },
+        },
+        md::Command::VideoProcessorSetOutputStereoMode {
+            processor: id(62),
+            enable: false,
+        },
+        md::Command::VideoProcessorSetStreamFrameFormat {
+            processor: id(62),
+            stream: 0,
+            format: 1,
+        },
+        md::Command::VideoProcessorSetStreamColorSpace {
+            processor: id(62),
+            stream: 0,
+            color_space: 0xabcd_ef01,
+        },
+        md::Command::VideoProcessorSetStreamOutputRate {
+            processor: id(62),
+            stream: 0,
+            output_rate: 2,
+            repeat_frame: true,
+            custom_rate: Some(md::Rational {
+                numerator: 24,
+                denominator: 1,
+            }),
+        },
+        md::Command::VideoProcessorSetStreamSourceRect {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            rect: None,
+        },
+        md::Command::VideoProcessorSetStreamDestRect {
+            processor: id(62),
+            stream: 0,
+            enable: false,
+            rect: Some(Rect {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 8,
+            }),
+        },
+        md::Command::VideoProcessorSetStreamAlpha {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            alpha: 0.5,
+        },
+        md::Command::VideoProcessorSetStreamPalette {
+            processor: id(62),
+            stream: 0,
+            entries: vec![1, 2, 3],
+        },
+        md::Command::VideoProcessorSetStreamPixelAspectRatio {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            source_rate: Some(md::Rational {
+                numerator: 1,
+                denominator: 1,
+            }),
+            destination_rate: None,
+        },
+        md::Command::VideoProcessorSetStreamLumaKey {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            lower: 0.1,
+            upper: 0.9,
+        },
+        md::Command::VideoProcessorSetStreamStereoFormat {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            format: 1,
+            left_view_frame0: true,
+            base_view_frame0: false,
+            flip_mode: 2,
+            mono_offset: -3,
+        },
+        md::Command::VideoProcessorSetStreamAutoProcessingMode {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+        },
+        md::Command::VideoProcessorSetStreamFilter {
+            processor: id(62),
+            stream: 0,
+            filter: 4,
+            enable: true,
+            level: 7,
+        },
+        md::Command::VideoProcessorSetStreamRotation {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            rotation: 1,
+        },
+        md::Command::VideoProcessorSetOutputColorSpace1 {
+            processor: id(62),
+            color_space: 12,
+        },
+        md::Command::VideoProcessorSetOutputShaderUsage {
+            processor: id(62),
+            shader_usage: true,
+        },
+        md::Command::VideoProcessorSetStreamColorSpace1 {
+            processor: id(62),
+            stream: 0,
+            color_space: 12,
+        },
+        md::Command::VideoProcessorSetStreamMirror {
+            processor: id(62),
+            stream: 0,
+            enable: true,
+            flip_horizontal: true,
+            flip_vertical: false,
+        },
+        md::Command::VideoProcessorBlt {
+            processor: id(62),
+            output_view: id(63),
+            output_frame: 5,
+            streams: vec![md::VideoProcessorStream {
+                enable: true,
+                output_index: 0,
+                input_frame_or_field: 1,
+                past_frames: vec![id(64)],
+                input_surface: Some(id(65)),
+                future_frames: vec![id(66)],
+                past_frames_right: vec![id(67)],
+                input_surface_right: Some(id(68)),
+                future_frames_right: vec![id(69)],
+            }],
+        },
     ]
 }
 
@@ -876,4 +1082,87 @@ fn direct3d11_records_round_trip_every_variant() {
     });
     round_trip(md::Record::Blocker("blocked".to_owned()));
     round_trip(md::Record::Warning("warning".to_owned()));
+    let guid = [7u8; 16];
+    let decoder_desc = md::VideoDecoderDesc {
+        guid,
+        sample_width: 16,
+        sample_height: 8,
+        output_format: 103,
+    };
+    let decoder_config = md::VideoDecoderConfig {
+        bitstream_encryption: guid,
+        mb_control_encryption: [8u8; 16],
+        residual_difference_encryption: [9u8; 16],
+        bitstream_raw: 1,
+        mb_control_raster_order: 2,
+        residual_difference_host: 3,
+        spatial_residual8: 4,
+        residual8_subtraction: 5,
+        spatial_host8_or9_clipping: 6,
+        spatial_residual_interleaved: 7,
+        intra_residual_unsigned: 8,
+        residual_difference_accelerator: 9,
+        host_inverse_scan: 10,
+        specific_idct: 11,
+        grouped_coefficients: 12,
+        min_render_target_buff_count: 2,
+        decoder_specific: 3,
+    };
+    let enumerator_desc = md::VideoProcessorContentDesc {
+        input_frame_format: 0,
+        input_frame_rate: md::Rational {
+            numerator: 30,
+            denominator: 1,
+        },
+        input_width: 16,
+        input_height: 8,
+        output_frame_rate: md::Rational {
+            numerator: 60,
+            denominator: 1,
+        },
+        output_width: 32,
+        output_height: 16,
+        usage: 2,
+    };
+    for object in [
+        md::VideoObject::Decoder {
+            desc: decoder_desc,
+            config: decoder_config,
+        },
+        md::VideoObject::ProcessorEnumerator(enumerator_desc),
+        md::VideoObject::Processor {
+            enumerator: id(70),
+            rate_conversion_index: 1,
+        },
+        md::VideoObject::DecoderOutputView {
+            resource: id(2),
+            desc: md::VideoDecoderOutputViewDesc {
+                decode_profile: guid,
+                view_dimension: 1,
+                array_slice: 2,
+            },
+        },
+        md::VideoObject::ProcessorInputView {
+            resource: id(2),
+            enumerator: id(70),
+            desc: md::VideoProcessorInputViewDesc {
+                fourcc: 0,
+                view_dimension: 1,
+                mip_slice: 2,
+                array_slice: 3,
+            },
+        },
+        md::VideoObject::ProcessorOutputView {
+            resource: id(2),
+            enumerator: id(70),
+            desc: md::VideoProcessorOutputViewDesc {
+                view_dimension: 2,
+                mip_slice: 0,
+                first_array_slice: 1,
+                array_size: 2,
+            },
+        },
+    ] {
+        round_trip(md::Record::Video { id: id(70), object });
+    }
 }

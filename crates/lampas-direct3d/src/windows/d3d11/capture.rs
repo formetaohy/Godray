@@ -143,6 +143,14 @@ enum Kind {
     DxgiKeyedMutex,
     ClassLinkage,
     ClassInstance,
+    VideoDevice,
+    VideoContext,
+    VideoDecoder,
+    VideoProcessor,
+    VideoProcessorEnumerator,
+    VideoDecoderOutputView,
+    VideoProcessorInputView,
+    VideoProcessorOutputView,
 }
 
 impl Kind {
@@ -181,6 +189,14 @@ impl Kind {
             Self::DxgiKeyedMutex => "DXGI keyed mutex",
             Self::ClassLinkage => "class linkage",
             Self::ClassInstance => "class instance",
+            Self::VideoDevice => "video device",
+            Self::VideoContext => "video context",
+            Self::VideoDecoder => "video decoder",
+            Self::VideoProcessor => "video processor",
+            Self::VideoProcessorEnumerator => "video processor enumerator",
+            Self::VideoDecoderOutputView => "video decoder output view",
+            Self::VideoProcessorInputView => "video processor input view",
+            Self::VideoProcessorOutputView => "video processor output view",
         }
     }
 }
@@ -258,6 +274,7 @@ struct State {
     shared_handles: BTreeMap<(u8, usize), SharedTarget>,
     shared_names: BTreeMap<(u8, Vec<u16>), SharedTarget>,
     keyed_mutex_keys: BTreeMap<u32, u64>,
+    decoder_buffers: BTreeMap<(u32, i32), (usize, u32)>,
 }
 
 impl State {
@@ -340,6 +357,7 @@ pub(crate) fn attach() -> Result<(), String> {
         shared_handles: BTreeMap::new(),
         shared_names: BTreeMap::new(),
         keyed_mutex_keys: BTreeMap::new(),
+        decoder_buffers: BTreeMap::new(),
     };
     STATE
         .set(Mutex::new(initial))
@@ -778,6 +796,46 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         ],
         Kind::ClassLinkage => vec![unknown, ID3D11DeviceChild::IID, ID3D11ClassLinkage::IID],
         Kind::ClassInstance => vec![unknown, ID3D11DeviceChild::IID, ID3D11ClassInstance::IID],
+        Kind::VideoDevice => vec![
+            unknown,
+            ID3D11VideoDevice::IID,
+            ID3D11VideoDevice1::IID,
+            ID3D11VideoDevice2::IID,
+        ],
+        Kind::VideoContext => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11VideoContext::IID,
+            ID3D11VideoContext1::IID,
+            ID3D11VideoContext2::IID,
+            ID3D11VideoContext3::IID,
+        ],
+        Kind::VideoDecoder => vec![unknown, ID3D11DeviceChild::IID, ID3D11VideoDecoder::IID],
+        Kind::VideoProcessor => vec![unknown, ID3D11DeviceChild::IID, ID3D11VideoProcessor::IID],
+        Kind::VideoProcessorEnumerator => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11VideoProcessorEnumerator::IID,
+            ID3D11VideoProcessorEnumerator1::IID,
+        ],
+        Kind::VideoDecoderOutputView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11VideoDecoderOutputView::IID,
+        ],
+        Kind::VideoProcessorInputView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11VideoProcessorInputView::IID,
+        ],
+        Kind::VideoProcessorOutputView => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11View::IID,
+            ID3D11VideoProcessorOutputView::IID,
+        ],
         Kind::Swapchain => vec![
             unknown,
             windows::Win32::Graphics::Dxgi::IDXGIObject::IID,
@@ -889,6 +947,35 @@ unsafe extern "system" fn wrapper_query_interface(
             unsafe { *output = wrapped };
             return HRESULT(0);
         }
+    }
+    if wrapper.kind == Kind::Device
+        && (*iid == ID3D11VideoDevice::IID
+            || *iid == ID3D11VideoDevice1::IID
+            || *iid == ID3D11VideoDevice2::IID)
+    {
+        let raw = unsafe { raw_query_interface_iid(wrapper.inner, iid) };
+        if raw.is_null() {
+            return HRESULT(-2147467262);
+        }
+        let wrapped =
+            unsafe { wrap_object(raw, Kind::VideoDevice, 0, table_for(Kind::VideoDevice)) };
+        unsafe { *output = wrapped };
+        return HRESULT(0);
+    }
+    if wrapper.kind == Kind::Context
+        && (*iid == ID3D11VideoContext::IID
+            || *iid == ID3D11VideoContext1::IID
+            || *iid == ID3D11VideoContext2::IID
+            || *iid == ID3D11VideoContext3::IID)
+    {
+        let raw = unsafe { raw_query_interface_iid(wrapper.inner, iid) };
+        if raw.is_null() {
+            return HRESULT(-2147467262);
+        }
+        let wrapped =
+            unsafe { wrap_object(raw, Kind::VideoContext, 0, table_for(Kind::VideoContext)) };
+        unsafe { *output = wrapped };
+        return HRESULT(0);
     }
     let raw = unsafe { raw_query_interface_iid(wrapper.inner, iid) };
     if raw.is_null() {
@@ -1750,6 +1837,1860 @@ fn context_table() -> Vec<usize> {
     table
 }
 
+fn register_video_object(guard: &mut State, object: md::VideoObject) -> u32 {
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.records.push(md::Record::Video {
+        id: ObjectId::from_raw(id),
+        object,
+    });
+    id
+}
+
+fn video_device_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D11VideoDevice2_Vtbl>() / 8;
+    let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
+    for slot in [
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoDecoder) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessor) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoDecoderOutputView) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorInputView) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorOutputView) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorEnumerator) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, GetVideoDecoderProfileCount) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, GetVideoDecoderProfile) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CheckVideoDecoderFormat) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, GetVideoDecoderConfigCount) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, GetVideoDecoderConfig) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, GetContentProtectionCaps) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CheckCryptoKeyExchange) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, SetPrivateData) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice_Vtbl, SetPrivateDataInterface) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice1_Vtbl, GetCryptoSessionPrivateDataSize) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice1_Vtbl, GetVideoDecoderCaps) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice1_Vtbl, CheckVideoDecoderDownsampling) / 8,
+        std::mem::offset_of!(
+            ID3D11VideoDevice1_Vtbl,
+            RecommendVideoDecoderDownsampleParameters
+        ) / 8,
+        std::mem::offset_of!(ID3D11VideoDevice2_Vtbl, CheckFeatureSupport) / 8,
+    ] {
+        table[slot] = forwarder(slot);
+    }
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoDecoder) / 8] =
+        video_create_decoder as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessor) / 8] =
+        video_create_processor as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoDecoderOutputView) / 8] =
+        video_create_decoder_output_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorInputView) / 8] =
+        video_create_processor_input_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorOutputView) / 8] =
+        video_create_processor_output_view as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorEnumerator) / 8] =
+        video_create_processor_enumerator as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn video_create_decoder(
+    this: *mut c_void,
+    desc: *const D3D11_VIDEO_DECODER_DESC,
+    config: *const D3D11_VIDEO_DECODER_CONFIG,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let result = unsafe { (vtable.CreateVideoDecoder)(wrapper.inner, desc, config, output) };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    if desc.is_null() || config.is_null() {
+        abort_capture("Direct3D 11 CreateVideoDecoder received a null descriptor");
+    }
+    let object = md::VideoObject::Decoder {
+        desc: translate::video_decoder_desc_from_windows(unsafe { &*desc }),
+        config: translate::video_decoder_config_from_windows(unsafe { &*config }),
+    };
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(&mut guard, object)
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoDecoder,
+            id,
+            table_for(Kind::VideoDecoder),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_processor(
+    this: *mut c_void,
+    enumerator: *mut c_void,
+    rate_conversion_index: u32,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let (inner_enumerator, enumerator_id) =
+        match resolve_object(enumerator, "video processor enumerator") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let result = unsafe {
+        (vtable.CreateVideoProcessor)(
+            wrapper.inner,
+            inner_enumerator as *mut c_void,
+            rate_conversion_index,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(
+            &mut guard,
+            md::VideoObject::Processor {
+                enumerator: ObjectId::from_raw(enumerator_id),
+                rate_conversion_index,
+            },
+        )
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoProcessor,
+            id,
+            table_for(Kind::VideoProcessor),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_processor_enumerator(
+    this: *mut c_void,
+    desc: *const D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let result = unsafe { (vtable.CreateVideoProcessorEnumerator)(wrapper.inner, desc, output) };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 11 CreateVideoProcessorEnumerator received a null descriptor");
+    }
+    let object = md::VideoObject::ProcessorEnumerator(
+        translate::video_processor_content_desc_from_windows(unsafe { &*desc }),
+    );
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(&mut guard, object)
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoProcessorEnumerator,
+            id,
+            table_for(Kind::VideoProcessorEnumerator),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_decoder_output_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let (inner_resource, resource_id) =
+        match resolve_object(resource, "video decoder output resource") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let result = unsafe {
+        (vtable.CreateVideoDecoderOutputView)(
+            wrapper.inner,
+            inner_resource as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 11 CreateVideoDecoderOutputView received a null descriptor");
+    }
+    let object = md::VideoObject::DecoderOutputView {
+        resource: ObjectId::from_raw(resource_id),
+        desc: translate::video_decoder_output_view_from_windows(unsafe { &*desc }),
+    };
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(&mut guard, object)
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoDecoderOutputView,
+            id,
+            table_for(Kind::VideoDecoderOutputView),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_processor_input_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    enumerator: *mut c_void,
+    desc: *const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let (inner_resource, resource_id) =
+        match resolve_object(resource, "video processor input resource") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let (inner_enumerator, enumerator_id) =
+        match resolve_object(enumerator, "video processor enumerator") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let result = unsafe {
+        (vtable.CreateVideoProcessorInputView)(
+            wrapper.inner,
+            inner_resource as *mut c_void,
+            inner_enumerator as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 11 CreateVideoProcessorInputView received a null descriptor");
+    }
+    let object = md::VideoObject::ProcessorInputView {
+        resource: ObjectId::from_raw(resource_id),
+        enumerator: ObjectId::from_raw(enumerator_id),
+        desc: translate::video_processor_input_view_from_windows(unsafe { &*desc }),
+    };
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(&mut guard, object)
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoProcessorInputView,
+            id,
+            table_for(Kind::VideoProcessorInputView),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_processor_output_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    enumerator: *mut c_void,
+    desc: *const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let (inner_resource, resource_id) =
+        match resolve_object(resource, "video processor output resource") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let (inner_enumerator, enumerator_id) =
+        match resolve_object(enumerator, "video processor enumerator") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let result = unsafe {
+        (vtable.CreateVideoProcessorOutputView)(
+            wrapper.inner,
+            inner_resource as *mut c_void,
+            inner_enumerator as *mut c_void,
+            desc,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 11 CreateVideoProcessorOutputView received a null descriptor");
+    }
+    let object = md::VideoObject::ProcessorOutputView {
+        resource: ObjectId::from_raw(resource_id),
+        enumerator: ObjectId::from_raw(enumerator_id),
+        desc: translate::video_processor_output_view_from_windows(unsafe { &*desc }),
+    };
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(&mut guard, object)
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoProcessorOutputView,
+            id,
+            table_for(Kind::VideoProcessorOutputView),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+fn video_context_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D11VideoContext3_Vtbl>() / 8;
+    let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
+    for slot in [
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetOutputTargetRect) / 8,
+        std::mem::offset_of!(
+            ID3D11VideoContext_Vtbl,
+            VideoProcessorGetOutputBackgroundColor
+        ) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetOutputColorSpace) / 8,
+        std::mem::offset_of!(
+            ID3D11VideoContext_Vtbl,
+            VideoProcessorGetOutputAlphaFillMode
+        ) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetOutputConstriction) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetOutputStereoMode) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetOutputExtension) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamFrameFormat) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamColorSpace) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamOutputRate) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamSourceRect) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamDestRect) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamAlpha) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamPalette) / 8,
+        std::mem::offset_of!(
+            ID3D11VideoContext_Vtbl,
+            VideoProcessorGetStreamPixelAspectRatio
+        ) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamLumaKey) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamStereoFormat) / 8,
+        std::mem::offset_of!(
+            ID3D11VideoContext_Vtbl,
+            VideoProcessorGetStreamAutoProcessingMode
+        ) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamFilter) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamExtension) / 8,
+        std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorGetStreamRotation) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, GetDataForNewHardwareKey) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, CheckCryptoSessionStatus) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorGetOutputColorSpace1) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorGetOutputShaderUsage) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorGetStreamColorSpace1) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorGetStreamMirror) / 8,
+        std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorGetBehaviorHints) / 8,
+        std::mem::offset_of!(ID3D11VideoContext2_Vtbl, VideoProcessorGetOutputHDRMetaData) / 8,
+        std::mem::offset_of!(ID3D11VideoContext2_Vtbl, VideoProcessorGetStreamHDRMetaData) / 8,
+    ] {
+        table[slot] = forwarder(slot);
+    }
+    for (field, handler) in [
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, GetDecoderBuffer) / 8,
+            video_get_decoder_buffer as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, ReleaseDecoderBuffer) / 8,
+            video_release_decoder_buffer as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, DecoderBeginFrame) / 8,
+            video_decoder_begin_frame as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, DecoderEndFrame) / 8,
+            video_decoder_end_frame as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, SubmitDecoderBuffers) / 8,
+            video_submit_decoder_buffers as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetOutputTargetRect) / 8,
+            video_set_output_target_rect as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(
+                ID3D11VideoContext_Vtbl,
+                VideoProcessorSetOutputBackgroundColor
+            ) / 8,
+            video_set_output_background_color as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetOutputColorSpace) / 8,
+            video_set_output_color_space as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(
+                ID3D11VideoContext_Vtbl,
+                VideoProcessorSetOutputAlphaFillMode
+            ) / 8,
+            video_set_output_alpha_fill_mode as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetOutputConstriction) / 8,
+            video_set_output_constriction as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetOutputStereoMode) / 8,
+            video_set_output_stereo_mode as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamFrameFormat) / 8,
+            video_set_stream_frame_format as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamColorSpace) / 8,
+            video_set_stream_color_space as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamOutputRate) / 8,
+            video_set_stream_output_rate as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamSourceRect) / 8,
+            video_set_stream_source_rect as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamDestRect) / 8,
+            video_set_stream_dest_rect as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamAlpha) / 8,
+            video_set_stream_alpha as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamPalette) / 8,
+            video_set_stream_palette as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(
+                ID3D11VideoContext_Vtbl,
+                VideoProcessorSetStreamPixelAspectRatio
+            ) / 8,
+            video_set_stream_pixel_aspect_ratio as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamLumaKey) / 8,
+            video_set_stream_luma_key as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamStereoFormat) / 8,
+            video_set_stream_stereo_format as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(
+                ID3D11VideoContext_Vtbl,
+                VideoProcessorSetStreamAutoProcessingMode
+            ) / 8,
+            video_set_stream_auto_processing_mode as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamFilter) / 8,
+            video_set_stream_filter as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorBlt) / 8,
+            video_processor_blt as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorSetOutputColorSpace1) / 8,
+            video_set_output_color_space1 as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorSetOutputShaderUsage) / 8,
+            video_set_output_shader_usage as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorSetStreamColorSpace1) / 8,
+            video_set_stream_color_space1 as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, VideoProcessorSetStreamMirror) / 8,
+            video_set_stream_mirror as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamRotation) / 8,
+            video_set_stream_rotation as *const () as usize,
+        ),
+    ] {
+        table[field] = handler;
+    }
+    set_common(&mut table);
+    table
+}
+
+fn video_context_result(_this: *mut c_void) -> bool {
+    !state().finished
+}
+
+unsafe fn record_video_decoder_buffer(
+    decoder: ObjectId,
+    buffer_type: i32,
+    pointer: usize,
+    size: u32,
+) {
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    guard
+        .decoder_buffers
+        .insert((decoder.raw(), buffer_type), (pointer, size));
+}
+
+unsafe extern "system" fn video_get_decoder_buffer(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    buffer_type: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+    buffer_size: *mut u32,
+    buffer_pointer: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let decoder = inner_decoder as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.GetDecoderBuffer)(
+            wrapper.inner,
+            decoder,
+            buffer_type,
+            buffer_size,
+            buffer_pointer,
+        )
+    };
+    if result.0 < 0 || state().finished {
+        return result;
+    }
+    if buffer_size.is_null() || buffer_pointer.is_null() {
+        abort_capture("Direct3D 11 GetDecoderBuffer returned null output pointers");
+    }
+    let size = unsafe { *buffer_size };
+    let pointer = unsafe { *buffer_pointer } as usize;
+    let decoder_id = ObjectId::from_raw(decoder_id);
+    unsafe { record_video_decoder_buffer(decoder_id, buffer_type.0, pointer, size) };
+    append_context_command(
+        wrapper,
+        md::Command::VideoDecoderGetBuffer {
+            decoder: decoder_id,
+            buffer_type: buffer_type.0,
+        },
+    );
+    result
+}
+
+unsafe extern "system" fn video_release_decoder_buffer(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    buffer_type: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let decoder = inner_decoder as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe { (vtable.ReleaseDecoderBuffer)(wrapper.inner, decoder, buffer_type) };
+    if result.0 < 0 || state().finished {
+        return result;
+    }
+    {
+        let mut guard = state();
+        if !guard.finished {
+            guard.decoder_buffers.remove(&(decoder_id, buffer_type.0));
+        }
+    }
+    append_context_command(
+        wrapper,
+        md::Command::VideoDecoderReleaseBuffer {
+            decoder: ObjectId::from_raw(decoder_id),
+            buffer_type: buffer_type.0,
+        },
+    );
+    result
+}
+
+unsafe extern "system" fn video_decoder_begin_frame(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    view: *mut c_void,
+    content_key_size: u32,
+    content_key: *const c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_view, view_id) = match resolve_object(view, "video decoder output view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let decoder = inner_decoder as *mut c_void;
+    let view = inner_view as *mut c_void;
+    let mut key = Vec::new();
+    if content_key_size > 0 {
+        if content_key.is_null() {
+            abort_capture("Direct3D 11 DecoderBeginFrame received a null content key");
+        }
+        key = unsafe {
+            std::slice::from_raw_parts(content_key.cast::<u8>(), content_key_size as usize)
+        }
+        .to_vec();
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.DecoderBeginFrame)(wrapper.inner, decoder, view, content_key_size, content_key)
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderBeginFrame {
+                decoder: ObjectId::from_raw(decoder_id),
+                output_view: ObjectId::from_raw(view_id),
+                content_key: key,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_decoder_end_frame(
+    this: *mut c_void,
+    decoder: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let decoder = inner_decoder as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe { (vtable.DecoderEndFrame)(wrapper.inner, decoder) };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderEndFrame {
+                decoder: ObjectId::from_raw(decoder_id),
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_submit_decoder_buffers(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    count: u32,
+    descriptors: *const D3D11_VIDEO_DECODER_BUFFER_DESC,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let decoder = inner_decoder as *mut c_void;
+    if count > 0 && descriptors.is_null() {
+        abort_capture("Direct3D 11 SubmitDecoderBuffers received a null descriptor array");
+    }
+    let mut buffers = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let descriptor = unsafe { &*descriptors.add(index) };
+        let iv = if descriptor.IVSize > 0 {
+            if descriptor.pIV.is_null() {
+                abort_capture("Direct3D 11 SubmitDecoderBuffers received a null IV pointer");
+            }
+            unsafe {
+                std::slice::from_raw_parts(descriptor.pIV.cast::<u8>(), descriptor.IVSize as usize)
+            }
+            .to_vec()
+        } else {
+            Vec::new()
+        };
+        let contents = {
+            let guard = state();
+            let Some((pointer, size)) = guard
+                .decoder_buffers
+                .get(&(decoder_id, descriptor.BufferType.0))
+                .copied()
+            else {
+                abort_capture(
+                    "Direct3D 11 SubmitDecoderBuffers used a decoder buffer that was not acquired",
+                );
+            };
+            if pointer == 0 {
+                abort_capture("Direct3D 11 decoder buffer pointer is null");
+            }
+            unsafe { std::slice::from_raw_parts(pointer as *const u8, size as usize) }.to_vec()
+        };
+        buffers.push(md::VideoDecoderBuffer {
+            desc: md::VideoDecoderBufferDesc {
+                buffer_type: descriptor.BufferType.0,
+                buffer_index: descriptor.BufferIndex,
+                data_offset: descriptor.DataOffset,
+                data_size: descriptor.DataSize,
+                first_mb_address: descriptor.FirstMBaddress,
+                mbs_in_buffer: descriptor.NumMBsInBuffer,
+                width: descriptor.Width,
+                height: descriptor.Height,
+                stride: descriptor.Stride,
+                reserved_bits: descriptor.ReservedBits,
+                iv,
+                partial_encryption: descriptor.PartialEncryption.as_bool(),
+                encrypted_block_info: md::EncryptedBlockInfo {
+                    encrypted_bytes_at_beginning: descriptor
+                        .EncryptedBlockInfo
+                        .NumEncryptedBytesAtBeginning,
+                    bytes_in_skip_pattern: descriptor.EncryptedBlockInfo.NumBytesInSkipPattern,
+                    bytes_in_encrypt_pattern: descriptor
+                        .EncryptedBlockInfo
+                        .NumBytesInEncryptPattern,
+                },
+            },
+            contents,
+        });
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result =
+        unsafe { (vtable.SubmitDecoderBuffers)(wrapper.inner, decoder, count, descriptors) };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderSubmitBuffers {
+                decoder: ObjectId::from_raw(decoder_id),
+                buffers,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_set_output_target_rect(
+    this: *mut c_void,
+    processor: *mut c_void,
+    enable: BOOL,
+    rect: *const windows::Win32::Foundation::RECT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_rect = if enable.as_bool() && !rect.is_null() {
+        Some(translate::rect_from_windows(unsafe { *rect }))
+    } else {
+        None
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.VideoProcessorSetOutputTargetRect)(wrapper.inner, processor, enable, rect) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputTargetRect {
+                processor: ObjectId::from_raw(processor_id),
+                enable: enable.as_bool(),
+                rect: model_rect,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_background_color(
+    this: *mut c_void,
+    processor: *mut c_void,
+    ycbcr: BOOL,
+    color: *const D3D11_VIDEO_COLOR,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if color.is_null() {
+        abort_capture("Direct3D 11 VideoProcessorSetOutputBackgroundColor received a null color");
+    }
+    let model_color = translate::video_color_from_windows(unsafe { &*color }, ycbcr.as_bool());
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetOutputBackgroundColor)(wrapper.inner, processor, ycbcr, color)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputBackgroundColor {
+                processor: ObjectId::from_raw(processor_id),
+                ycbcr: ycbcr.as_bool(),
+                color: model_color,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_color_space(
+    this: *mut c_void,
+    processor: *mut c_void,
+    color_space: *const D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if color_space.is_null() {
+        abort_capture("Direct3D 11 VideoProcessorSetOutputColorSpace received a null color space");
+    }
+    let bits = unsafe { (*color_space)._bitfield };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.VideoProcessorSetOutputColorSpace)(wrapper.inner, processor, color_space) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputColorSpace {
+                processor: ObjectId::from_raw(processor_id),
+                color_space: bits,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_alpha_fill_mode(
+    this: *mut c_void,
+    processor: *mut c_void,
+    mode: D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE,
+    stream_index: u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetOutputAlphaFillMode)(wrapper.inner, processor, mode, stream_index)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputAlphaFillMode {
+                processor: ObjectId::from_raw(processor_id),
+                mode: mode.0,
+                stream_index,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_constriction(
+    this: *mut c_void,
+    processor: *mut c_void,
+    enable: BOOL,
+    size: windows::Win32::Foundation::SIZE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_size = md::VideoSize {
+        width: size.cx,
+        height: size.cy,
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.VideoProcessorSetOutputConstriction)(wrapper.inner, processor, enable, size) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputConstriction {
+                processor: ObjectId::from_raw(processor_id),
+                enable: enable.as_bool(),
+                size: model_size,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_stereo_mode(
+    this: *mut c_void,
+    processor: *mut c_void,
+    enable: BOOL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.VideoProcessorSetOutputStereoMode)(wrapper.inner, processor, enable) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputStereoMode {
+                processor: ObjectId::from_raw(processor_id),
+                enable: enable.as_bool(),
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_frame_format(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    format: D3D11_VIDEO_FRAME_FORMAT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamFrameFormat)(wrapper.inner, processor, stream, format)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamFrameFormat {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                format: format.0,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_color_space(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    color_space: *const D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if color_space.is_null() {
+        abort_capture("Direct3D 11 VideoProcessorSetStreamColorSpace received a null color space");
+    }
+    let bits = unsafe { (*color_space)._bitfield };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamColorSpace)(wrapper.inner, processor, stream, color_space)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamColorSpace {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                color_space: bits,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_output_rate(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    output_rate: D3D11_VIDEO_PROCESSOR_OUTPUT_RATE,
+    repeat_frame: BOOL,
+    custom_rate: *const windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_rate = if !custom_rate.is_null() {
+        Some(md::Rational {
+            numerator: unsafe { (*custom_rate).Numerator },
+            denominator: unsafe { (*custom_rate).Denominator },
+        })
+    } else {
+        None
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamOutputRate)(
+            wrapper.inner,
+            processor,
+            stream,
+            output_rate,
+            repeat_frame,
+            custom_rate,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamOutputRate {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                output_rate: output_rate.0,
+                repeat_frame: repeat_frame.as_bool(),
+                custom_rate: model_rate,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_source_rect(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    rect: *const windows::Win32::Foundation::RECT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_rect = if !rect.is_null() {
+        Some(translate::rect_from_windows(unsafe { *rect }))
+    } else {
+        None
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamSourceRect)(wrapper.inner, processor, stream, enable, rect)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamSourceRect {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                rect: model_rect,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_dest_rect(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    rect: *const windows::Win32::Foundation::RECT,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_rect = if !rect.is_null() {
+        Some(translate::rect_from_windows(unsafe { *rect }))
+    } else {
+        None
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamDestRect)(wrapper.inner, processor, stream, enable, rect)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamDestRect {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                rect: model_rect,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_alpha(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    alpha: f32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamAlpha)(wrapper.inner, processor, stream, enable, alpha)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamAlpha {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                alpha,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_palette(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    count: u32,
+    entries: *const u32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_entries = if count > 0 && !entries.is_null() {
+        unsafe { std::slice::from_raw_parts(entries, count as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamPalette)(wrapper.inner, processor, stream, count, entries)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamPalette {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                entries: model_entries,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_pixel_aspect_ratio(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    source_rate: *const windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL,
+    destination_rate: *const windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let source = if source_rate.is_null() {
+        None
+    } else {
+        Some(md::Rational {
+            numerator: unsafe { (*source_rate).Numerator },
+            denominator: unsafe { (*source_rate).Denominator },
+        })
+    };
+    let destination = if destination_rate.is_null() {
+        None
+    } else {
+        Some(md::Rational {
+            numerator: unsafe { (*destination_rate).Numerator },
+            denominator: unsafe { (*destination_rate).Denominator },
+        })
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamPixelAspectRatio)(
+            wrapper.inner,
+            processor,
+            stream,
+            enable,
+            source_rate,
+            destination_rate,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamPixelAspectRatio {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                source_rate: source,
+                destination_rate: destination,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_luma_key(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    lower: f32,
+    upper: f32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamLumaKey)(
+            wrapper.inner,
+            processor,
+            stream,
+            enable,
+            lower,
+            upper,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamLumaKey {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                lower,
+                upper,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_stereo_format(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    format: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT,
+    left_view_frame0: BOOL,
+    base_view_frame0: BOOL,
+    flip_mode: D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE,
+    mono_offset: i32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamStereoFormat)(
+            wrapper.inner,
+            processor,
+            stream,
+            enable,
+            format,
+            left_view_frame0,
+            base_view_frame0,
+            flip_mode,
+            mono_offset,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamStereoFormat {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                format: format.0,
+                left_view_frame0: left_view_frame0.as_bool(),
+                base_view_frame0: base_view_frame0.as_bool(),
+                flip_mode: flip_mode.0,
+                mono_offset,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_auto_processing_mode(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamAutoProcessingMode)(wrapper.inner, processor, stream, enable)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamAutoProcessingMode {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_filter(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    filter: D3D11_VIDEO_PROCESSOR_FILTER,
+    enable: BOOL,
+    level: i32,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamFilter)(
+            wrapper.inner,
+            processor,
+            stream,
+            filter,
+            enable,
+            level,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamFilter {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                filter: filter.0,
+                enable: enable.as_bool(),
+                level,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_rotation(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    rotation: D3D11_VIDEO_PROCESSOR_ROTATION,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamRotation)(wrapper.inner, processor, stream, enable, rotation)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamRotation {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                rotation: rotation.0,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_color_space1(
+    this: *mut c_void,
+    processor: *mut c_void,
+    color_space: windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.VideoProcessorSetOutputColorSpace1)(wrapper.inner, processor, color_space) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputColorSpace1 {
+                processor: ObjectId::from_raw(processor_id),
+                color_space: color_space.0,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_output_shader_usage(
+    this: *mut c_void,
+    processor: *mut c_void,
+    shader_usage: BOOL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.VideoProcessorSetOutputShaderUsage)(wrapper.inner, processor, shader_usage) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputShaderUsage {
+                processor: ObjectId::from_raw(processor_id),
+                shader_usage: shader_usage.as_bool(),
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_color_space1(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    color_space: windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamColorSpace1)(wrapper.inner, processor, stream, color_space)
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamColorSpace1 {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                color_space: color_space.0,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_mirror(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    enable: BOOL,
+    flip_horizontal: BOOL,
+    flip_vertical: BOOL,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let processor = inner_processor as *mut c_void;
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamMirror)(
+            wrapper.inner,
+            processor,
+            stream,
+            enable,
+            flip_horizontal,
+            flip_vertical,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamMirror {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                enable: enable.as_bool(),
+                flip_horizontal: flip_horizontal.as_bool(),
+                flip_vertical: flip_vertical.as_bool(),
+            },
+        );
+    }
+}
+
+struct BltStreamViews {
+    past: Vec<Option<ID3D11VideoProcessorInputView>>,
+    future: Vec<Option<ID3D11VideoProcessorInputView>>,
+    past_right: Vec<Option<ID3D11VideoProcessorInputView>>,
+    future_right: Vec<Option<ID3D11VideoProcessorInputView>>,
+}
+
+fn unwrap_video_input_view(
+    pointer: *mut c_void,
+    what: &str,
+) -> (Option<ObjectId>, Option<ID3D11VideoProcessorInputView>) {
+    if pointer.is_null() {
+        return (None, None);
+    }
+    let (inner, id) = match resolve_object(pointer, what) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if inner == 0 {
+        abort_capture(&format!("Direct3D 11 {what} has a null inner pointer"));
+    }
+    unsafe { raw_add_ref(inner as *mut c_void) };
+    let view = unsafe { ID3D11VideoProcessorInputView::from_raw(inner as *mut c_void) };
+    (Some(ObjectId::from_raw(id)), Some(view))
+}
+
+fn unwrap_video_input_views(
+    pointer: *const *mut c_void,
+    count: u32,
+    what: &str,
+) -> (Vec<ObjectId>, Vec<Option<ID3D11VideoProcessorInputView>>) {
+    if count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if pointer.is_null() {
+        abort_capture(&format!("Direct3D 11 {what} array is null"));
+    }
+    let mut ids = Vec::with_capacity(count as usize);
+    let mut views: Vec<Option<ID3D11VideoProcessorInputView>> = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let raw = unsafe { *pointer.add(index) };
+        let (id, view) = unwrap_video_input_view(raw, what);
+        let Some(id) = id else {
+            abort_capture(&format!("Direct3D 11 {what} array contains a null view"));
+        };
+        ids.push(id);
+        views.push(view);
+    }
+    (ids, views)
+}
+
+unsafe extern "system" fn video_processor_blt(
+    this: *mut c_void,
+    processor: *mut c_void,
+    output_view: *mut c_void,
+    output_frame: u32,
+    stream_count: u32,
+    streams: *const D3D11_VIDEO_PROCESSOR_STREAM,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_output_view, output_view_id) =
+        match resolve_object(output_view, "video processor output view") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    if stream_count > 0 && streams.is_null() {
+        abort_capture("Direct3D 11 VideoProcessorBlt received a null stream array");
+    }
+    let mut model_streams = Vec::with_capacity(stream_count as usize);
+    let mut storage: Vec<Box<BltStreamViews>> = Vec::with_capacity(stream_count as usize);
+    let mut shadow_streams = Vec::with_capacity(stream_count as usize);
+    for index in 0..stream_count as usize {
+        let stream = unsafe { &*streams.add(index) };
+        let input_pointer = unsafe {
+            let field = std::ptr::addr_of!(stream.pInputSurface);
+            let raw = field as *const *mut c_void;
+            *raw
+        };
+        let input_right_pointer = unsafe {
+            let field = std::ptr::addr_of!(stream.pInputSurfaceRight);
+            let raw = field as *const *mut c_void;
+            *raw
+        };
+        let (input_surface, input_view) =
+            unwrap_video_input_view(input_pointer, "video processor input view");
+        let (input_surface_right, input_view_right) =
+            unwrap_video_input_view(input_right_pointer, "video processor input view");
+        let (past_frames, past_views) = unwrap_video_input_views(
+            stream.ppPastSurfaces as *const *mut c_void,
+            stream.PastFrames,
+            "video processor input view",
+        );
+        let (future_frames, future_views) = unwrap_video_input_views(
+            stream.ppFutureSurfaces as *const *mut c_void,
+            stream.FutureFrames,
+            "video processor input view",
+        );
+        let (past_frames_right, past_right_views) = unwrap_video_input_views(
+            stream.ppPastSurfacesRight as *const *mut c_void,
+            stream.PastFrames,
+            "video processor input view",
+        );
+        let (future_frames_right, future_right_views) = unwrap_video_input_views(
+            stream.ppFutureSurfacesRight as *const *mut c_void,
+            stream.FutureFrames,
+            "video processor input view",
+        );
+        model_streams.push(md::VideoProcessorStream {
+            enable: stream.Enable.as_bool(),
+            output_index: stream.OutputIndex,
+            input_frame_or_field: stream.InputFrameOrField,
+            past_frames,
+            input_surface,
+            future_frames,
+            past_frames_right,
+            input_surface_right,
+            future_frames_right,
+        });
+        let views = Box::new(BltStreamViews {
+            past: past_views,
+            future: future_views,
+            past_right: past_right_views,
+            future_right: future_right_views,
+        });
+        let views_pointer = &*views as *const BltStreamViews;
+        storage.push(views);
+        shadow_streams.push(D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: stream.Enable,
+            OutputIndex: stream.OutputIndex,
+            InputFrameOrField: stream.InputFrameOrField,
+            PastFrames: stream.PastFrames,
+            FutureFrames: stream.FutureFrames,
+            ppPastSurfaces: if unsafe { (*views_pointer).past.is_empty() } {
+                std::ptr::null_mut()
+            } else {
+                unsafe { (*views_pointer).past.as_ptr().cast_mut() }
+            },
+            pInputSurface: ManuallyDrop::new(input_view),
+            ppFutureSurfaces: if unsafe { (*views_pointer).future.is_empty() } {
+                std::ptr::null_mut()
+            } else {
+                unsafe { (*views_pointer).future.as_ptr().cast_mut() }
+            },
+            ppPastSurfacesRight: if unsafe { (*views_pointer).past_right.is_empty() } {
+                std::ptr::null_mut()
+            } else {
+                unsafe { (*views_pointer).past_right.as_ptr().cast_mut() }
+            },
+            pInputSurfaceRight: ManuallyDrop::new(input_view_right),
+            ppFutureSurfacesRight: if unsafe { (*views_pointer).future_right.is_empty() } {
+                std::ptr::null_mut()
+            } else {
+                unsafe { (*views_pointer).future_right.as_ptr().cast_mut() }
+            },
+        });
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.VideoProcessorBlt)(
+            wrapper.inner,
+            inner_processor as *mut c_void,
+            inner_output_view as *mut c_void,
+            output_frame,
+            stream_count,
+            if shadow_streams.is_empty() {
+                std::ptr::null()
+            } else {
+                shadow_streams.as_ptr()
+            },
+        )
+    };
+    for stream in &mut shadow_streams {
+        unsafe {
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+        }
+    }
+    drop(storage);
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorBlt {
+                processor: ObjectId::from_raw(processor_id),
+                output_view: ObjectId::from_raw(output_view_id),
+                output_frame,
+                streams: model_streams,
+            },
+        );
+    }
+    result
+}
+
 fn forward_all_table(slots: usize) -> Vec<usize> {
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
@@ -1779,6 +3720,24 @@ fn table_for(kind: Kind) -> Vec<usize> {
         Kind::ClassLinkage => class_linkage_table(),
         Kind::ClassInstance => {
             forward_all_table(std::mem::size_of::<ID3D11ClassInstance_Vtbl>() / 8)
+        }
+        Kind::VideoDevice => video_device_table(),
+        Kind::VideoContext => video_context_table(),
+        Kind::VideoDecoder => forward_all_table(std::mem::size_of::<ID3D11VideoDecoder_Vtbl>() / 8),
+        Kind::VideoProcessor => {
+            forward_all_table(std::mem::size_of::<ID3D11VideoProcessor_Vtbl>() / 8)
+        }
+        Kind::VideoProcessorEnumerator => {
+            forward_all_table(std::mem::size_of::<ID3D11VideoProcessorEnumerator1_Vtbl>() / 8)
+        }
+        Kind::VideoDecoderOutputView => {
+            forward_all_table(std::mem::size_of::<ID3D11VideoDecoderOutputView_Vtbl>() / 8)
+        }
+        Kind::VideoProcessorInputView => {
+            forward_all_table(std::mem::size_of::<ID3D11VideoProcessorInputView_Vtbl>() / 8)
+        }
+        Kind::VideoProcessorOutputView => {
+            forward_all_table(std::mem::size_of::<ID3D11VideoProcessorOutputView_Vtbl>() / 8)
         }
         Kind::VertexShader => forward_all_table(std::mem::size_of::<ID3D11VertexShader_Vtbl>() / 8),
         Kind::GeometryShader => {
@@ -2105,6 +4064,7 @@ fn finish_frame(
     guard.shared_handles.clear();
     guard.shared_names.clear();
     guard.keyed_mutex_keys.clear();
+    guard.decoder_buffers.clear();
     Ok(Some((path, records)))
 }
 

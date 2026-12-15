@@ -158,6 +158,7 @@ pub mod ids {
     pub const D3D11_CLASS_LINKAGE: ChunkId = chunk_id(b"D1LK");
     pub const D3D11_CLASS_INSTANCE: ChunkId = chunk_id(b"D1IN");
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
+    pub const D3D11_VIDEO: ChunkId = chunk_id(b"D1VD");
     pub const METAL_CAPTURE_INFO: ChunkId = chunk_id(b"MTCI");
     pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
     pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
@@ -176,7 +177,7 @@ pub mod ids {
     pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
     pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
 
-    pub const KNOWN: [ChunkId; 133] = [
+    pub const KNOWN: [ChunkId; 134] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -293,6 +294,7 @@ pub mod ids {
         D3D11_CLASS_LINKAGE,
         D3D11_CLASS_INSTANCE,
         D3D11_SWAPCHAIN_RESIZE,
+        D3D11_VIDEO,
         METAL_CAPTURE_INFO,
         METAL_DEVICE,
         METAL_RESOURCE,

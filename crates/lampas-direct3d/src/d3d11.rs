@@ -41,6 +41,7 @@ pub struct Capture {
     pub counters: BTreeMap<ObjectId, md::CounterDesc>,
     pub context_states: BTreeMap<ObjectId, md::ContextStateDesc>,
     pub fences: BTreeMap<ObjectId, md::FenceDesc>,
+    pub video_objects: BTreeMap<ObjectId, md::VideoObject>,
     pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
     pub command_lists: BTreeMap<ObjectId, md::CommandList>,
     pub swapchains: BTreeMap<ObjectId, SwapchainDesc>,
@@ -81,6 +82,7 @@ impl Capture {
             counters: BTreeMap::new(),
             context_states: BTreeMap::new(),
             fences: BTreeMap::new(),
+            video_objects: BTreeMap::new(),
             tile_mappings: Vec::new(),
             command_lists: BTreeMap::new(),
             swapchains: BTreeMap::new(),
@@ -206,6 +208,14 @@ impl Capture {
                         });
                     }
                 }
+                md::Record::Video { id, object } => {
+                    if capture.video_objects.insert(id, object).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "video object",
+                            id: id.raw(),
+                        });
+                    }
+                }
                 md::Record::TileMapping { frame, operation } => {
                     capture.tile_mappings.push((frame, operation));
                 }
@@ -323,7 +333,39 @@ impl Capture {
         for (_, operation) in &capture.tile_mappings {
             capture.validate_tile_mapping(operation)?;
         }
+        capture.validate_video()?;
         Ok(capture)
+    }
+
+    fn validate_video(&self) -> Result<(), Error> {
+        for object in self.video_objects.values() {
+            match object {
+                md::VideoObject::Processor { enumerator, .. }
+                | md::VideoObject::ProcessorInputView { enumerator, .. }
+                | md::VideoObject::ProcessorOutputView { enumerator, .. } => {
+                    if !matches!(
+                        self.video_objects.get(enumerator),
+                        Some(md::VideoObject::ProcessorEnumerator(_))
+                    ) {
+                        return Err(Error::MissingObject {
+                            kind: "video processor enumerator",
+                            id: enumerator.raw(),
+                        });
+                    }
+                }
+                md::VideoObject::Decoder { .. } | md::VideoObject::ProcessorEnumerator(_) => {}
+                md::VideoObject::DecoderOutputView { .. } => {}
+            }
+            match object {
+                md::VideoObject::DecoderOutputView { resource, .. }
+                | md::VideoObject::ProcessorInputView { resource, .. }
+                | md::VideoObject::ProcessorOutputView { resource, .. } => {
+                    self.require_resource(*resource)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn validate_tile_mapping(&self, operation: &md::TileMappingOperation) -> Result<(), Error> {
@@ -597,6 +639,7 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "counters {}\n", capture.counters.len());
     let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
     let _ = writeln!(out, "fences {}\n", capture.fences.len());
+    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
@@ -647,6 +690,7 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "counters {}\n", capture.counters.len());
     let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
     let _ = writeln!(out, "fences {}\n", capture.fences.len());
+    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());

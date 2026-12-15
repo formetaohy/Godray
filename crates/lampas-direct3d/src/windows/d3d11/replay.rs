@@ -374,6 +374,14 @@ pub(super) struct Scene {
     fences: BTreeMap<ObjectId, ID3D11Fence>,
     command_lists: BTreeMap<ObjectId, ID3D11CommandList>,
     deferred_contexts: BTreeMap<u32, ID3D11DeviceContext>,
+    video_device: Option<ID3D11VideoDevice>,
+    video_decoders: BTreeMap<ObjectId, ID3D11VideoDecoder>,
+    video_enumerators: BTreeMap<ObjectId, ID3D11VideoProcessorEnumerator>,
+    video_processors: BTreeMap<ObjectId, ID3D11VideoProcessor>,
+    video_decoder_views: BTreeMap<ObjectId, ID3D11VideoDecoderOutputView>,
+    video_input_views: BTreeMap<ObjectId, ID3D11VideoProcessorInputView>,
+    video_output_views: BTreeMap<ObjectId, ID3D11VideoProcessorOutputView>,
+    decoder_buffers: BTreeMap<(u32, i32), (*mut c_void, u32)>,
     info_queue: Option<ID3D11InfoQueue>,
     bound: BoundState,
     variant_states: Vec<StateHandle>,
@@ -423,6 +431,7 @@ impl Scene {
         } else {
             None
         };
+        let video_device = device.cast::<ID3D11VideoDevice>().ok();
         let mut scene = Self {
             device,
             context,
@@ -439,6 +448,14 @@ impl Scene {
             fences: BTreeMap::new(),
             command_lists: BTreeMap::new(),
             deferred_contexts: BTreeMap::new(),
+            video_device,
+            video_decoders: BTreeMap::new(),
+            video_enumerators: BTreeMap::new(),
+            video_processors: BTreeMap::new(),
+            video_decoder_views: BTreeMap::new(),
+            video_input_views: BTreeMap::new(),
+            video_output_views: BTreeMap::new(),
+            decoder_buffers: BTreeMap::new(),
             info_queue,
             bound: BoundState::default(),
             variant_states: Vec::new(),
@@ -454,6 +471,7 @@ impl Scene {
         scene.create_counters(capture)?;
         scene.create_context_states(capture)?;
         scene.create_fences(capture)?;
+        scene.create_video(capture)?;
         Ok(scene)
     }
 
@@ -1682,6 +1700,845 @@ impl Scene {
                 }
             };
             self.views.insert(id, handle);
+        }
+        Ok(())
+    }
+
+    fn create_video(&mut self, capture: &Capture) -> Result<(), Error> {
+        if capture.video_objects.is_empty() {
+            return Ok(());
+        }
+        let device = self.video_device.clone().ok_or_else(|| {
+            windows_error("Direct3D 11 video replay requires ID3D11VideoDevice support")
+        })?;
+        for (&id, object) in &capture.video_objects {
+            match object {
+                md::VideoObject::ProcessorEnumerator(desc) => {
+                    let windows_desc = translate::video_processor_content_desc_to_windows(desc);
+                    let created = unsafe { device.CreateVideoProcessorEnumerator(&windows_desc) }
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 CreateVideoProcessorEnumerator for video object {} failed: {error}",
+                                id.raw()
+                            ))
+                        })?;
+                    self.video_enumerators.insert(id, created);
+                }
+                md::VideoObject::Decoder { desc, config } => {
+                    let windows_desc = translate::video_decoder_desc_to_windows(desc);
+                    let windows_config = translate::video_decoder_config_to_windows(config);
+                    let created = unsafe {
+                        device.CreateVideoDecoder(&windows_desc, &windows_config)
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateVideoDecoder for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_decoders.insert(id, created);
+                }
+                md::VideoObject::Processor { .. }
+                | md::VideoObject::DecoderOutputView { .. }
+                | md::VideoObject::ProcessorInputView { .. }
+                | md::VideoObject::ProcessorOutputView { .. } => {}
+            }
+        }
+        for (&id, object) in &capture.video_objects {
+            match object {
+                md::VideoObject::Processor {
+                    enumerator,
+                    rate_conversion_index,
+                } => {
+                    let enumerator = self.video_enumerator(*enumerator)?;
+                    let created = unsafe {
+                        device.CreateVideoProcessor(enumerator, *rate_conversion_index)
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateVideoProcessor for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_processors.insert(id, created);
+                }
+                md::VideoObject::DecoderOutputView { resource, desc } => {
+                    let raw = self.resource_raw(*resource)?;
+                    let resource = ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(raw) });
+                    let windows_desc = translate::video_decoder_output_view_to_windows(desc);
+                    let mut out: Option<ID3D11VideoDecoderOutputView> = None;
+                    unsafe {
+                        device.CreateVideoDecoderOutputView(
+                            &*resource,
+                            &windows_desc,
+                            Some(&mut out),
+                        )
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateVideoDecoderOutputView for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    let view = out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no video decoder output view {}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_decoder_views.insert(id, view);
+                }
+                md::VideoObject::ProcessorInputView {
+                    resource,
+                    enumerator,
+                    desc,
+                } => {
+                    let raw = self.resource_raw(*resource)?;
+                    let resource = ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(raw) });
+                    let enumerator = self.video_enumerator(*enumerator)?;
+                    let windows_desc = translate::video_processor_input_view_to_windows(desc);
+                    let mut out: Option<ID3D11VideoProcessorInputView> = None;
+                    unsafe {
+                        device.CreateVideoProcessorInputView(
+                            &*resource,
+                            enumerator,
+                            &windows_desc,
+                            Some(&mut out),
+                        )
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateVideoProcessorInputView for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    let view = out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no video processor input view {}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_input_views.insert(id, view);
+                }
+                md::VideoObject::ProcessorOutputView {
+                    resource,
+                    enumerator,
+                    desc,
+                } => {
+                    let raw = self.resource_raw(*resource)?;
+                    let resource = ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(raw) });
+                    let enumerator = self.video_enumerator(*enumerator)?;
+                    let windows_desc = translate::video_processor_output_view_to_windows(desc);
+                    let mut out: Option<ID3D11VideoProcessorOutputView> = None;
+                    unsafe {
+                        device.CreateVideoProcessorOutputView(
+                            &*resource,
+                            enumerator,
+                            &windows_desc,
+                            Some(&mut out),
+                        )
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateVideoProcessorOutputView for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    let view = out.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 11 created no video processor output view {}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_output_views.insert(id, view);
+                }
+                md::VideoObject::ProcessorEnumerator(_) | md::VideoObject::Decoder { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn video_enumerator(&self, id: ObjectId) -> Result<&ID3D11VideoProcessorEnumerator, Error> {
+        self.video_enumerators.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video processor enumerator {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn video_decoder(&self, id: ObjectId) -> Result<&ID3D11VideoDecoder, Error> {
+        self.video_decoders.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video decoder {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn video_processor(&self, id: ObjectId) -> Result<&ID3D11VideoProcessor, Error> {
+        self.video_processors.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video processor {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn video_decoder_view(&self, id: ObjectId) -> Result<&ID3D11VideoDecoderOutputView, Error> {
+        self.video_decoder_views.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video decoder output view {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn video_input_view(&self, id: ObjectId) -> Result<&ID3D11VideoProcessorInputView, Error> {
+        self.video_input_views.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video processor input view {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn video_output_view(&self, id: ObjectId) -> Result<&ID3D11VideoProcessorOutputView, Error> {
+        self.video_output_views.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video processor output view {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn apply_video_command(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        command: &md::Command,
+    ) -> Result<(), Error> {
+        let video = context.cast::<ID3D11VideoContext>().map_err(|error| {
+            windows_error(format!(
+                "Direct3D 11 video command requires ID3D11VideoContext: {error}"
+            ))
+        })?;
+        match command {
+            md::Command::VideoDecoderBeginFrame {
+                decoder,
+                output_view,
+                content_key,
+            } => {
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let view = self.video_decoder_view(*output_view)?.clone();
+                let key_pointer = if content_key.is_empty() {
+                    None
+                } else {
+                    Some(content_key.as_ptr().cast::<c_void>())
+                };
+                unsafe {
+                    video
+                        .DecoderBeginFrame(&decoder, &view, content_key.len() as u32, key_pointer)
+                        .map_err(|error| {
+                            windows_error(format!("Direct3D 11 DecoderBeginFrame failed: {error}"))
+                        })?;
+                }
+            }
+            md::Command::VideoDecoderGetBuffer {
+                decoder,
+                buffer_type,
+            } => {
+                let decoder_id = decoder.raw();
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let mut size = 0u32;
+                let mut pointer = std::ptr::null_mut();
+                unsafe {
+                    video
+                        .GetDecoderBuffer(
+                            &decoder,
+                            D3D11_VIDEO_DECODER_BUFFER_TYPE(*buffer_type),
+                            &mut size,
+                            &mut pointer,
+                        )
+                        .map_err(|error| {
+                            windows_error(format!("Direct3D 11 GetDecoderBuffer failed: {error}"))
+                        })?;
+                }
+                self.decoder_buffers
+                    .insert((decoder_id, *buffer_type), (pointer, size));
+            }
+            md::Command::VideoDecoderReleaseBuffer {
+                decoder,
+                buffer_type,
+            } => {
+                let decoder_id = decoder.raw();
+                let decoder = self.video_decoder(*decoder)?.clone();
+                unsafe {
+                    video
+                        .ReleaseDecoderBuffer(
+                            &decoder,
+                            D3D11_VIDEO_DECODER_BUFFER_TYPE(*buffer_type),
+                        )
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 ReleaseDecoderBuffer failed: {error}"
+                            ))
+                        })?;
+                }
+                self.decoder_buffers.remove(&(decoder_id, *buffer_type));
+            }
+            md::Command::VideoDecoderSubmitBuffers { decoder, buffers } => {
+                let decoder_id = decoder.raw();
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let mut ivs: Vec<Vec<u8>> = buffers
+                    .iter()
+                    .map(|buffer| buffer.desc.iv.clone())
+                    .collect();
+                let mut descriptors = Vec::with_capacity(buffers.len());
+                for (buffer, iv) in buffers.iter().zip(ivs.iter_mut()) {
+                    let Some((pointer, size)) = self
+                        .decoder_buffers
+                        .get(&(decoder_id, buffer.desc.buffer_type))
+                        .copied()
+                    else {
+                        return Err(windows_error(
+                            "Direct3D 11 SubmitDecoderBuffers used a buffer that replay has not acquired",
+                        ));
+                    };
+                    if buffer.contents.len() > size as usize {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 decoder buffer carries {} bytes, but hardware buffer holds {size}",
+                            buffer.contents.len()
+                        )));
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buffer.contents.as_ptr(),
+                            pointer.cast::<u8>(),
+                            buffer.contents.len(),
+                        );
+                    }
+                    descriptors.push(D3D11_VIDEO_DECODER_BUFFER_DESC {
+                        BufferType: D3D11_VIDEO_DECODER_BUFFER_TYPE(buffer.desc.buffer_type),
+                        BufferIndex: buffer.desc.buffer_index,
+                        DataOffset: buffer.desc.data_offset,
+                        DataSize: buffer.desc.data_size,
+                        FirstMBaddress: buffer.desc.first_mb_address,
+                        NumMBsInBuffer: buffer.desc.mbs_in_buffer,
+                        Width: buffer.desc.width,
+                        Height: buffer.desc.height,
+                        Stride: buffer.desc.stride,
+                        ReservedBits: buffer.desc.reserved_bits,
+                        pIV: if iv.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            iv.as_mut_ptr().cast::<c_void>()
+                        },
+                        IVSize: iv.len() as u32,
+                        PartialEncryption: BOOL::from(buffer.desc.partial_encryption),
+                        EncryptedBlockInfo: D3D11_ENCRYPTED_BLOCK_INFO {
+                            NumEncryptedBytesAtBeginning: buffer
+                                .desc
+                                .encrypted_block_info
+                                .encrypted_bytes_at_beginning,
+                            NumBytesInSkipPattern: buffer
+                                .desc
+                                .encrypted_block_info
+                                .bytes_in_skip_pattern,
+                            NumBytesInEncryptPattern: buffer
+                                .desc
+                                .encrypted_block_info
+                                .bytes_in_encrypt_pattern,
+                        },
+                    });
+                }
+                unsafe {
+                    video
+                        .SubmitDecoderBuffers(&decoder, &descriptors)
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 SubmitDecoderBuffers failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoDecoderEndFrame { decoder } => {
+                let decoder = self.video_decoder(*decoder)?.clone();
+                unsafe {
+                    video.DecoderEndFrame(&decoder).map_err(|error| {
+                        windows_error(format!("Direct3D 11 DecoderEndFrame failed: {error}"))
+                    })?;
+                }
+            }
+            md::Command::VideoProcessorSetOutputTargetRect {
+                processor,
+                enable,
+                rect,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let windows_rect = rect.map(translate::rect_to_windows);
+                unsafe {
+                    video.VideoProcessorSetOutputTargetRect(
+                        &processor,
+                        *enable,
+                        windows_rect.as_ref().map(|value| value as *const _),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetOutputBackgroundColor {
+                processor,
+                ycbcr,
+                color,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let color = translate::video_color_to_windows(*color, *ycbcr);
+                unsafe {
+                    video.VideoProcessorSetOutputBackgroundColor(&processor, *ycbcr, &color);
+                }
+            }
+            md::Command::VideoProcessorSetOutputColorSpace {
+                processor,
+                color_space,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: *color_space,
+                };
+                unsafe { video.VideoProcessorSetOutputColorSpace(&processor, &space) };
+            }
+            md::Command::VideoProcessorSetOutputAlphaFillMode {
+                processor,
+                mode,
+                stream_index,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetOutputAlphaFillMode(
+                        &processor,
+                        D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE(*mode),
+                        *stream_index,
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetOutputConstriction {
+                processor,
+                enable,
+                size,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetOutputConstriction(
+                        &processor,
+                        *enable,
+                        windows::Win32::Foundation::SIZE {
+                            cx: size.width,
+                            cy: size.height,
+                        },
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetOutputStereoMode { processor, enable } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetOutputStereoMode(&processor, *enable);
+                }
+            }
+            md::Command::VideoProcessorSetStreamFrameFormat {
+                processor,
+                stream,
+                format,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetStreamFrameFormat(
+                        &processor,
+                        *stream,
+                        D3D11_VIDEO_FRAME_FORMAT(*format),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamColorSpace {
+                processor,
+                stream,
+                color_space,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: *color_space,
+                };
+                unsafe {
+                    video.VideoProcessorSetStreamColorSpace(&processor, *stream, &space);
+                }
+            }
+            md::Command::VideoProcessorSetStreamOutputRate {
+                processor,
+                stream,
+                output_rate,
+                repeat_frame,
+                custom_rate,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let rate = custom_rate.map(|value| {
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                        Numerator: value.numerator,
+                        Denominator: value.denominator,
+                    }
+                });
+                unsafe {
+                    video.VideoProcessorSetStreamOutputRate(
+                        &processor,
+                        *stream,
+                        D3D11_VIDEO_PROCESSOR_OUTPUT_RATE(*output_rate),
+                        *repeat_frame,
+                        rate.as_ref().map(|value| value as *const _),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamSourceRect {
+                processor,
+                stream,
+                enable,
+                rect,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let windows_rect = rect.map(translate::rect_to_windows);
+                unsafe {
+                    video.VideoProcessorSetStreamSourceRect(
+                        &processor,
+                        *stream,
+                        *enable,
+                        windows_rect.as_ref().map(|value| value as *const _),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamDestRect {
+                processor,
+                stream,
+                enable,
+                rect,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let windows_rect = rect.map(translate::rect_to_windows);
+                unsafe {
+                    video.VideoProcessorSetStreamDestRect(
+                        &processor,
+                        *stream,
+                        *enable,
+                        windows_rect.as_ref().map(|value| value as *const _),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamAlpha {
+                processor,
+                stream,
+                enable,
+                alpha,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetStreamAlpha(&processor, *stream, *enable, *alpha);
+                }
+            }
+            md::Command::VideoProcessorSetStreamPalette {
+                processor,
+                stream,
+                entries,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let entries = if entries.is_empty() {
+                    None
+                } else {
+                    Some(entries.as_slice())
+                };
+                unsafe {
+                    video.VideoProcessorSetStreamPalette(&processor, *stream, entries);
+                }
+            }
+            md::Command::VideoProcessorSetStreamPixelAspectRatio {
+                processor,
+                stream,
+                enable,
+                source_rate,
+                destination_rate,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let source = source_rate.map(|value| {
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                        Numerator: value.numerator,
+                        Denominator: value.denominator,
+                    }
+                });
+                let destination = destination_rate.map(|value| {
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                        Numerator: value.numerator,
+                        Denominator: value.denominator,
+                    }
+                });
+                unsafe {
+                    video.VideoProcessorSetStreamPixelAspectRatio(
+                        &processor,
+                        *stream,
+                        *enable,
+                        source.as_ref().map(|value| value as *const _),
+                        destination.as_ref().map(|value| value as *const _),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamLumaKey {
+                processor,
+                stream,
+                enable,
+                lower,
+                upper,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetStreamLumaKey(
+                        &processor, *stream, *enable, *lower, *upper,
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamStereoFormat {
+                processor,
+                stream,
+                enable,
+                format,
+                left_view_frame0,
+                base_view_frame0,
+                flip_mode,
+                mono_offset,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetStreamStereoFormat(
+                        &processor,
+                        *stream,
+                        *enable,
+                        D3D11_VIDEO_PROCESSOR_STEREO_FORMAT(*format),
+                        *left_view_frame0,
+                        *base_view_frame0,
+                        D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE(*flip_mode),
+                        *mono_offset,
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamAutoProcessingMode {
+                processor,
+                stream,
+                enable,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetStreamAutoProcessingMode(&processor, *stream, *enable);
+                }
+            }
+            md::Command::VideoProcessorSetStreamFilter {
+                processor,
+                stream,
+                filter,
+                enable,
+                level,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                unsafe {
+                    video.VideoProcessorSetStreamFilter(
+                        &processor,
+                        *stream,
+                        D3D11_VIDEO_PROCESSOR_FILTER(*filter),
+                        *enable,
+                        *level,
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetOutputColorSpace1 {
+                processor,
+                color_space,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetOutputColorSpace1 requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video1.VideoProcessorSetOutputColorSpace1(
+                        &processor,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE(*color_space),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetOutputShaderUsage {
+                processor,
+                shader_usage,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetOutputShaderUsage requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video1.VideoProcessorSetOutputShaderUsage(&processor, *shader_usage);
+                }
+            }
+            md::Command::VideoProcessorSetStreamColorSpace1 {
+                processor,
+                stream,
+                color_space,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetStreamColorSpace1 requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video1.VideoProcessorSetStreamColorSpace1(
+                        &processor,
+                        *stream,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE(*color_space),
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamMirror {
+                processor,
+                stream,
+                enable,
+                flip_horizontal,
+                flip_vertical,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetStreamMirror requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video1.VideoProcessorSetStreamMirror(
+                        &processor,
+                        *stream,
+                        *enable,
+                        *flip_horizontal,
+                        *flip_vertical,
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamRotation {
+                processor,
+                stream,
+                enable,
+                rotation,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetStreamRotation requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video1.VideoProcessorSetStreamRotation(
+                        &processor,
+                        *stream,
+                        *enable,
+                        D3D11_VIDEO_PROCESSOR_ROTATION(*rotation),
+                    );
+                }
+            }
+            md::Command::VideoProcessorBlt {
+                processor,
+                output_view,
+                output_frame,
+                streams,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let output_view = self.video_output_view(*output_view)?.clone();
+                struct VideoStreamStorage {
+                    past: Vec<Option<ID3D11VideoProcessorInputView>>,
+                    future: Vec<Option<ID3D11VideoProcessorInputView>>,
+                    past_right: Vec<Option<ID3D11VideoProcessorInputView>>,
+                    future_right: Vec<Option<ID3D11VideoProcessorInputView>>,
+                }
+                fn collect_views(
+                    ids: &[ObjectId],
+                    lookup: &impl Fn(ObjectId) -> Result<ID3D11VideoProcessorInputView, Error>,
+                ) -> Result<Vec<Option<ID3D11VideoProcessorInputView>>, Error> {
+                    ids.iter()
+                        .map(|id| lookup(*id).map(Some))
+                        .collect::<Result<Vec<_>, _>>()
+                }
+                let mut storage = Vec::with_capacity(streams.len());
+                for stream in streams {
+                    let lookup = |id: ObjectId| self.video_input_view(id).cloned();
+                    storage.push(Box::new(VideoStreamStorage {
+                        past: collect_views(&stream.past_frames, &lookup)?,
+                        future: collect_views(&stream.future_frames, &lookup)?,
+                        past_right: collect_views(&stream.past_frames_right, &lookup)?,
+                        future_right: collect_views(&stream.future_frames_right, &lookup)?,
+                    }));
+                }
+                let mut windows_streams = Vec::with_capacity(streams.len());
+                for (stream, storage) in streams.iter().zip(storage.iter()) {
+                    let input_surface = match stream.input_surface {
+                        Some(id) => Some(self.video_input_view(id)?.clone()),
+                        None => None,
+                    };
+                    let input_surface_right = match stream.input_surface_right {
+                        Some(id) => Some(self.video_input_view(id)?.clone()),
+                        None => None,
+                    };
+                    let windows_stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                        Enable: BOOL::from(stream.enable),
+                        OutputIndex: stream.output_index,
+                        InputFrameOrField: stream.input_frame_or_field,
+                        PastFrames: stream.past_frames.len() as u32,
+                        FutureFrames: stream.future_frames.len() as u32,
+                        ppPastSurfaces: if storage.past.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            storage.past.as_ptr().cast_mut()
+                        },
+                        pInputSurface: ManuallyDrop::new(input_surface),
+                        ppFutureSurfaces: if storage.future.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            storage.future.as_ptr().cast_mut()
+                        },
+                        ppPastSurfacesRight: if storage.past_right.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            storage.past_right.as_ptr().cast_mut()
+                        },
+                        pInputSurfaceRight: ManuallyDrop::new(input_surface_right),
+                        ppFutureSurfacesRight: if storage.future_right.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            storage.future_right.as_ptr().cast_mut()
+                        },
+                    };
+                    windows_streams.push(windows_stream);
+                }
+                let result = unsafe {
+                    video.VideoProcessorBlt(
+                        &processor,
+                        &output_view,
+                        *output_frame,
+                        &windows_streams,
+                    )
+                };
+                for stream in &mut windows_streams {
+                    unsafe {
+                        ManuallyDrop::drop(&mut stream.pInputSurface);
+                        ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+                    }
+                }
+                result.map_err(|error| {
+                    windows_error(format!("Direct3D 11 VideoProcessorBlt failed: {error}"))
+                })?;
+            }
+            _ => {
+                return Err(windows_error(
+                    "Direct3D 11 replay routed a non-video command to the video path",
+                ));
+            }
         }
         Ok(())
     }
@@ -3315,6 +4172,37 @@ impl Scene {
                     }
                 }
                 md::Command::AcquireKeyedMutex { .. } | md::Command::ReleaseKeyedMutex { .. } => {}
+                command @ (md::Command::VideoDecoderBeginFrame { .. }
+                | md::Command::VideoDecoderGetBuffer { .. }
+                | md::Command::VideoDecoderSubmitBuffers { .. }
+                | md::Command::VideoDecoderReleaseBuffer { .. }
+                | md::Command::VideoDecoderEndFrame { .. }
+                | md::Command::VideoProcessorSetOutputTargetRect { .. }
+                | md::Command::VideoProcessorSetOutputBackgroundColor { .. }
+                | md::Command::VideoProcessorSetOutputColorSpace { .. }
+                | md::Command::VideoProcessorSetOutputAlphaFillMode { .. }
+                | md::Command::VideoProcessorSetOutputConstriction { .. }
+                | md::Command::VideoProcessorSetOutputStereoMode { .. }
+                | md::Command::VideoProcessorSetStreamFrameFormat { .. }
+                | md::Command::VideoProcessorSetStreamColorSpace { .. }
+                | md::Command::VideoProcessorSetStreamOutputRate { .. }
+                | md::Command::VideoProcessorSetStreamSourceRect { .. }
+                | md::Command::VideoProcessorSetStreamDestRect { .. }
+                | md::Command::VideoProcessorSetStreamAlpha { .. }
+                | md::Command::VideoProcessorSetStreamPalette { .. }
+                | md::Command::VideoProcessorSetStreamPixelAspectRatio { .. }
+                | md::Command::VideoProcessorSetStreamLumaKey { .. }
+                | md::Command::VideoProcessorSetStreamStereoFormat { .. }
+                | md::Command::VideoProcessorSetStreamAutoProcessingMode { .. }
+                | md::Command::VideoProcessorSetStreamFilter { .. }
+                | md::Command::VideoProcessorSetStreamRotation { .. }
+                | md::Command::VideoProcessorSetOutputColorSpace1 { .. }
+                | md::Command::VideoProcessorSetOutputShaderUsage { .. }
+                | md::Command::VideoProcessorSetStreamColorSpace1 { .. }
+                | md::Command::VideoProcessorSetStreamMirror { .. }
+                | md::Command::VideoProcessorBlt { .. }) => {
+                    self.apply_video_command(context, command)?;
+                }
             }
             if let Some(applied) = applied {
                 Self::restore_variant(context, applied)?;

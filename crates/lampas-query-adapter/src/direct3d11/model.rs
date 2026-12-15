@@ -428,5 +428,243 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::ReleaseKeyedMutex { resource, key } => {
             format!("release-keyed-mutex {} key {key}", resource.raw())
         }
+        md::Command::VideoDecoderBeginFrame {
+            decoder,
+            output_view,
+            content_key,
+        } => format!(
+            "video-decoder-begin-frame {} view {} key-bytes {}",
+            decoder.raw(),
+            output_view.raw(),
+            content_key.len()
+        ),
+        md::Command::VideoDecoderGetBuffer {
+            decoder,
+            buffer_type,
+        } => format!(
+            "video-decoder-get-buffer {} type {buffer_type}",
+            decoder.raw()
+        ),
+        md::Command::VideoDecoderSubmitBuffers { decoder, buffers } => format!(
+            "video-decoder-submit-buffers {} count {} bytes {}",
+            decoder.raw(),
+            buffers.len(),
+            buffers
+                .iter()
+                .map(|buffer| buffer.contents.len())
+                .sum::<usize>()
+        ),
+        md::Command::VideoDecoderReleaseBuffer {
+            decoder,
+            buffer_type,
+        } => format!(
+            "video-decoder-release-buffer {} type {buffer_type}",
+            decoder.raw()
+        ),
+        md::Command::VideoDecoderEndFrame { decoder } => {
+            format!("video-decoder-end-frame {}", decoder.raw())
+        }
+        md::Command::VideoProcessorSetOutputTargetRect {
+            processor, enable, ..
+        } => format!(
+            "video-processor-output-target-rect {} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetOutputBackgroundColor {
+            processor, ycbcr, ..
+        } => format!(
+            "video-processor-output-background-color {} ycbcr {ycbcr}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetOutputColorSpace {
+            processor,
+            color_space,
+        } => format!(
+            "video-processor-output-color-space {} {color_space:#x}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetOutputAlphaFillMode {
+            processor,
+            mode,
+            stream_index,
+        } => format!(
+            "video-processor-output-alpha-fill-mode {} mode {mode} stream {stream_index}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetOutputConstriction {
+            processor,
+            enable,
+            size,
+        } => format!(
+            "video-processor-output-constriction {} enable {enable} size {}x{}",
+            processor.raw(),
+            size.width,
+            size.height
+        ),
+        md::Command::VideoProcessorSetOutputStereoMode { processor, enable } => format!(
+            "video-processor-output-stereo-mode {} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamFrameFormat {
+            processor,
+            stream,
+            format,
+        } => format!(
+            "video-processor-stream-frame-format {} stream {stream} format {format}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamColorSpace {
+            processor,
+            stream,
+            color_space,
+        } => format!(
+            "video-processor-stream-color-space {} stream {stream} {color_space:#x}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamOutputRate {
+            processor,
+            stream,
+            output_rate,
+            repeat_frame,
+            ..
+        } => format!(
+            "video-processor-stream-output-rate {} stream {stream} rate {output_rate} repeat {repeat_frame}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamSourceRect {
+            processor,
+            stream,
+            enable,
+            ..
+        } => format!(
+            "video-processor-stream-source-rect {} stream {stream} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamDestRect {
+            processor,
+            stream,
+            enable,
+            ..
+        } => format!(
+            "video-processor-stream-dest-rect {} stream {stream} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamAlpha {
+            processor,
+            stream,
+            enable,
+            alpha,
+        } => format!(
+            "video-processor-stream-alpha {} stream {stream} enable {enable} alpha {}",
+            processor.raw(),
+            format_f32(*alpha)
+        ),
+        md::Command::VideoProcessorSetStreamPalette {
+            processor,
+            stream,
+            entries,
+        } => format!(
+            "video-processor-stream-palette {} stream {stream} entries {}",
+            processor.raw(),
+            entries.len()
+        ),
+        md::Command::VideoProcessorSetStreamPixelAspectRatio {
+            processor,
+            stream,
+            enable,
+            ..
+        } => format!(
+            "video-processor-stream-pixel-aspect-ratio {} stream {stream} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamLumaKey {
+            processor,
+            stream,
+            enable,
+            ..
+        } => format!(
+            "video-processor-stream-luma-key {} stream {stream} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamStereoFormat {
+            processor,
+            stream,
+            enable,
+            format,
+            ..
+        } => format!(
+            "video-processor-stream-stereo-format {} stream {stream} enable {enable} format {format}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamAutoProcessingMode {
+            processor,
+            stream,
+            enable,
+        } => format!(
+            "video-processor-stream-auto-processing {} stream {stream} enable {enable}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamFilter {
+            processor,
+            stream,
+            filter,
+            enable,
+            level,
+        } => format!(
+            "video-processor-stream-filter {} stream {stream} filter {filter} enable {enable} level {level}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamRotation {
+            processor,
+            stream,
+            enable,
+            rotation,
+        } => format!(
+            "video-processor-stream-rotation {} stream {stream} enable {enable} rotation {rotation}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetOutputColorSpace1 {
+            processor,
+            color_space,
+        } => format!(
+            "video-processor-output-color-space1 {} {color_space}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetOutputShaderUsage {
+            processor,
+            shader_usage,
+        } => format!(
+            "video-processor-output-shader-usage {} {shader_usage}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamColorSpace1 {
+            processor,
+            stream,
+            color_space,
+        } => format!(
+            "video-processor-stream-color-space1 {} stream {stream} {color_space}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorSetStreamMirror {
+            processor,
+            stream,
+            enable,
+            flip_horizontal,
+            flip_vertical,
+        } => format!(
+            "video-processor-stream-mirror {} stream {stream} enable {enable} horizontal {flip_horizontal} vertical {flip_vertical}",
+            processor.raw()
+        ),
+        md::Command::VideoProcessorBlt {
+            processor,
+            output_view,
+            output_frame,
+            streams,
+        } => format!(
+            "video-processor-blt {} view {} frame {output_frame} streams {}",
+            processor.raw(),
+            output_view.raw(),
+            streams.len()
+        ),
     }
 }

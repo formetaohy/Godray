@@ -11,6 +11,7 @@ use crate::stage::ContentStage;
 pub mod command;
 pub mod pipeline;
 pub mod resource;
+pub mod video;
 pub mod view;
 
 pub use command::{
@@ -24,6 +25,12 @@ pub use pipeline::{
 };
 pub use resource::{
     BufferDesc, ResourceDesc, ResourceKind, Texture1DDesc, Texture2DDesc, Texture3DDesc,
+};
+pub use video::{
+    EncryptedBlockInfo, Rational, VideoColor, VideoDecoderBuffer, VideoDecoderBufferDesc,
+    VideoDecoderConfig, VideoDecoderDesc, VideoDecoderOutputViewDesc, VideoObject,
+    VideoProcessorContentDesc, VideoProcessorInputViewDesc, VideoProcessorOutputViewDesc,
+    VideoProcessorStream, VideoSize,
 };
 pub use view::{View, ViewDesc, ViewKind};
 
@@ -275,6 +282,10 @@ pub enum Record {
         id: ObjectId,
         desc: FenceDesc,
     },
+    Video {
+        id: ObjectId,
+        object: VideoObject,
+    },
     TileMapping {
         frame: u32,
         operation: TileMappingOperation,
@@ -327,6 +338,7 @@ impl Record {
             Self::Counter { .. } => ids::D3D11_COUNTER,
             Self::ContextState { .. } => ids::D3D11_CONTEXT_STATE,
             Self::Fence { .. } => ids::D3D11_FENCE,
+            Self::Video { .. } => ids::D3D11_VIDEO,
             Self::TileMapping { .. } => ids::D3D11_TILE_MAPPING,
             Self::CommandList { .. } => ids::D3D11_COMMAND_LIST,
             Self::Swapchain { .. } => ids::D3D11_SWAPCHAIN,
@@ -406,6 +418,10 @@ impl Record {
             Self::Fence { id, desc } => {
                 writer.u32(id.raw());
                 desc.encode(&mut writer);
+            }
+            Self::Video { id, object } => {
+                writer.u32(id.raw());
+                video::encode_object(&mut writer, object);
             }
             Self::TileMapping { frame, operation } => {
                 writer.u32(*frame);
@@ -508,6 +524,11 @@ impl Record {
             Self::Fence {
                 id: ObjectId::from_raw(reader.u32()?),
                 desc: FenceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D11_VIDEO {
+            Self::Video {
+                id: ObjectId::from_raw(reader.u32()?),
+                object: video::decode_object(&mut reader)?,
             }
         } else if id == ids::D3D11_TILE_MAPPING {
             Self::TileMapping {

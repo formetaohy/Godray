@@ -217,6 +217,131 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
 }
 
 #[test]
+fn direct3d11_capture_file_round_trips_video_objects_and_commands() {
+    let scratch = Scratch::new("video");
+    let path = scratch.file("capture");
+    let mut records = records();
+    records.extend([
+        md::Record::Video {
+            id: id(60),
+            object: md::VideoObject::Decoder {
+                desc: md::VideoDecoderDesc {
+                    guid: [1; 16],
+                    sample_width: 16,
+                    sample_height: 8,
+                    output_format: 103,
+                },
+                config: md::VideoDecoderConfig {
+                    bitstream_encryption: [0; 16],
+                    mb_control_encryption: [0; 16],
+                    residual_difference_encryption: [0; 16],
+                    bitstream_raw: 1,
+                    mb_control_raster_order: 0,
+                    residual_difference_host: 0,
+                    spatial_residual8: 0,
+                    residual8_subtraction: 0,
+                    spatial_host8_or9_clipping: 0,
+                    spatial_residual_interleaved: 0,
+                    intra_residual_unsigned: 0,
+                    residual_difference_accelerator: 0,
+                    host_inverse_scan: 0,
+                    specific_idct: 0,
+                    grouped_coefficients: 0,
+                    min_render_target_buff_count: 0,
+                    decoder_specific: 0,
+                },
+            },
+        },
+        md::Record::Video {
+            id: id(61),
+            object: md::VideoObject::ProcessorEnumerator(md::VideoProcessorContentDesc {
+                input_frame_format: 0,
+                input_frame_rate: md::Rational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                input_width: 16,
+                input_height: 8,
+                output_frame_rate: md::Rational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                output_width: 32,
+                output_height: 16,
+                usage: 0,
+            }),
+        },
+        md::Record::Video {
+            id: id(62),
+            object: md::VideoObject::Processor {
+                enumerator: id(61),
+                rate_conversion_index: 0,
+            },
+        },
+        md::Record::Video {
+            id: id(63),
+            object: md::VideoObject::DecoderOutputView {
+                resource: id(2),
+                desc: md::VideoDecoderOutputViewDesc {
+                    decode_profile: [1; 16],
+                    view_dimension: 1,
+                    array_slice: 0,
+                },
+            },
+        },
+        md::Record::Video {
+            id: id(64),
+            object: md::VideoObject::ProcessorInputView {
+                resource: id(2),
+                enumerator: id(61),
+                desc: md::VideoProcessorInputViewDesc {
+                    fourcc: 0,
+                    view_dimension: 1,
+                    mip_slice: 0,
+                    array_slice: 0,
+                },
+            },
+        },
+        md::Record::Video {
+            id: id(65),
+            object: md::VideoObject::ProcessorOutputView {
+                resource: id(2),
+                enumerator: id(61),
+                desc: md::VideoProcessorOutputViewDesc {
+                    view_dimension: 1,
+                    mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 0,
+                },
+            },
+        },
+        md::Record::Blocker("video blocker".to_owned()),
+    ]);
+    d3d11::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.video_objects.len(), 6);
+    assert!(d3d11::summary(&capture).contains("video 6"));
+    assert!(d3d11::validate_text(&capture).contains("video 6"));
+}
+
+#[test]
+fn direct3d11_capture_file_rejects_dangling_video_references() {
+    let scratch = Scratch::new("video-dangling");
+    let path = scratch.file("capture");
+    let mut records = records();
+    records.push(md::Record::Video {
+        id: id(70),
+        object: md::VideoObject::Processor {
+            enumerator: id(99),
+            rate_conversion_index: 0,
+        },
+    });
+    d3d11::write(&path, &records).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("video processor enumerator 99"));
+}
+
+#[test]
 fn direct3d11_capture_overrides_start_content_and_checks_shape() {
     let scratch = Scratch::new("override");
     let path = scratch.file("override");
