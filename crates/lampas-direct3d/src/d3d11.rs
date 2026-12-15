@@ -36,6 +36,10 @@ pub struct Capture {
     pub views: BTreeMap<ObjectId, md::View>,
     pub states: BTreeMap<ObjectId, md::StateObject>,
     pub queries: BTreeMap<ObjectId, (md::QueryDesc, bool)>,
+    pub counters: BTreeMap<ObjectId, md::CounterDesc>,
+    pub context_states: BTreeMap<ObjectId, md::ContextStateDesc>,
+    pub fences: BTreeMap<ObjectId, md::FenceDesc>,
+    pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
     pub command_lists: BTreeMap<ObjectId, md::CommandList>,
     pub swapchains: BTreeMap<ObjectId, SwapchainDesc>,
     pub frames: BTreeMap<u32, Frame>,
@@ -68,6 +72,10 @@ impl Capture {
             views: BTreeMap::new(),
             states: BTreeMap::new(),
             queries: BTreeMap::new(),
+            counters: BTreeMap::new(),
+            context_states: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            tile_mappings: Vec::new(),
             command_lists: BTreeMap::new(),
             swapchains: BTreeMap::new(),
             frames: BTreeMap::new(),
@@ -145,6 +153,33 @@ impl Capture {
                             id: id.raw(),
                         });
                     }
+                }
+                md::Record::Counter { id, desc } => {
+                    if capture.counters.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "counter",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::ContextState { id, desc } => {
+                    if capture.context_states.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "context state",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::Fence { id, desc } => {
+                    if capture.fences.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "fence",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::TileMapping { frame, operation } => {
+                    capture.tile_mappings.push((frame, operation));
                 }
                 md::Record::CommandList { id, list } => {
                     if capture.command_lists.insert(id, list).is_some() {
@@ -248,7 +283,37 @@ impl Capture {
                 });
             }
         }
+        for (_, operation) in &capture.tile_mappings {
+            capture.validate_tile_mapping(operation)?;
+        }
         Ok(capture)
+    }
+
+    fn validate_tile_mapping(&self, operation: &md::TileMappingOperation) -> Result<(), Error> {
+        match operation {
+            md::TileMappingOperation::Update(update) => {
+                self.require_resource(update.resource)?;
+                if let Some(tile_pool) = update.tile_pool {
+                    self.require_resource(tile_pool)?;
+                }
+            }
+            md::TileMappingOperation::Copy(copy) => {
+                self.require_resource(copy.destination)?;
+                self.require_resource(copy.source)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_resource(&self, resource: ObjectId) -> Result<(), Error> {
+        if self.resources.contains_key(&resource) {
+            Ok(())
+        } else {
+            Err(Error::MissingObject {
+                kind: "resource",
+                id: resource.raw(),
+            })
+        }
     }
 
     pub fn frame_indices(&self) -> Vec<u32> {
@@ -361,6 +426,10 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "views {}\n", capture.views.len());
     let _ = writeln!(out, "states {}\n", capture.states.len());
     let _ = writeln!(out, "queries {}\n", capture.queries.len());
+    let _ = writeln!(out, "counters {}\n", capture.counters.len());
+    let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
+    let _ = writeln!(out, "fences {}\n", capture.fences.len());
+    let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
@@ -407,6 +476,10 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "views {}\n", capture.views.len());
     let _ = writeln!(out, "states {}\n", capture.states.len());
     let _ = writeln!(out, "queries {}\n", capture.queries.len());
+    let _ = writeln!(out, "counters {}\n", capture.counters.len());
+    let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
+    let _ = writeln!(out, "fences {}\n", capture.fences.len());
+    let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());

@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
-use windows::core::{BOOL, Interface, PCSTR};
+use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 
 use super::{content, msaa, translate};
 use crate::d3d11::Capture;
@@ -21,6 +21,49 @@ use crate::windows::{Comparison, Profile, ProfilePhase, ValidationReport};
 
 fn windows_error(message: impl Into<String>) -> Error {
     Error::Windows(message.into())
+}
+
+const SHARED_RESOURCE_FLAGS: u32 = 0x2 | 0x100 | 0x800 | 0x100000 | 0x200000;
+
+fn replay_resource_desc(desc: &md::ResourceDesc) -> md::ResourceDesc {
+    let mut desc = desc.clone();
+    match &mut desc.kind {
+        md::ResourceKind::Buffer(buffer) => buffer.misc_flags &= !SHARED_RESOURCE_FLAGS,
+        md::ResourceKind::Texture1D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
+        md::ResourceKind::Texture2D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
+        md::ResourceKind::Texture3D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
+    }
+    desc
+}
+
+unsafe fn release_interface(pointer: *mut c_void) {
+    let vtable = unsafe { *(pointer as *const *const usize) };
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*vtable.add(2)) };
+    unsafe { release(pointer) };
+}
+
+fn tile_coordinate_to_windows(value: &md::TileCoordinate) -> D3D11_TILED_RESOURCE_COORDINATE {
+    D3D11_TILED_RESOURCE_COORDINATE {
+        X: value.x,
+        Y: value.y,
+        Z: value.z,
+        Subresource: value.subresource,
+    }
+}
+
+fn tile_region_to_windows(value: &md::TileRegionSize) -> D3D11_TILE_REGION_SIZE {
+    D3D11_TILE_REGION_SIZE {
+        NumTiles: value.num_tiles,
+        bUseBox: BOOL::from(value.use_box),
+        Width: value.width,
+        Height: value.height,
+        Depth: value.depth,
+    }
+}
+
+fn wide_string(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 enum ResourceHandle {
@@ -100,6 +143,9 @@ struct Scene {
     views: BTreeMap<ObjectId, ViewHandle>,
     states: BTreeMap<ObjectId, StateHandle>,
     queries: BTreeMap<ObjectId, QueryHandle>,
+    counters: BTreeMap<ObjectId, ID3D11Counter>,
+    context_states: BTreeMap<ObjectId, ID3DDeviceContextState>,
+    fences: BTreeMap<ObjectId, ID3D11Fence>,
     command_lists: BTreeMap<ObjectId, ID3D11CommandList>,
     deferred_contexts: BTreeMap<u32, ID3D11DeviceContext>,
     info_queue: Option<ID3D11InfoQueue>,
@@ -157,6 +203,9 @@ impl Scene {
             views: BTreeMap::new(),
             states: BTreeMap::new(),
             queries: BTreeMap::new(),
+            counters: BTreeMap::new(),
+            context_states: BTreeMap::new(),
+            fences: BTreeMap::new(),
             command_lists: BTreeMap::new(),
             deferred_contexts: BTreeMap::new(),
             info_queue,
@@ -167,12 +216,16 @@ impl Scene {
         scene.create_states(capture)?;
         scene.create_views(capture)?;
         scene.create_queries(capture)?;
+        scene.create_counters(capture)?;
+        scene.create_context_states(capture)?;
+        scene.create_fences(capture)?;
         Ok(scene)
     }
 
     fn create_resources(&mut self, capture: &Capture) -> Result<(), Error> {
         for (&id, entry) in &capture.resources {
-            let reserve = match &entry.resource.kind {
+            let replay_desc = replay_resource_desc(&entry.resource);
+            let reserve = match &replay_desc.kind {
                 md::ResourceKind::Buffer(desc) => {
                     let windows_desc = translate::buffer_desc_to_windows(desc);
                     let initial_data =
@@ -847,6 +900,107 @@ impl Scene {
         Ok(())
     }
 
+    fn create_counters(&mut self, capture: &Capture) -> Result<(), Error> {
+        let device_raw = Interface::as_raw(&self.device);
+        let vtable = unsafe { &**(device_raw as *const *const ID3D11Device_Vtbl) };
+        for (&id, desc) in &capture.counters {
+            let raw_desc = D3D11_COUNTER_DESC {
+                Counter: D3D11_COUNTER(desc.counter as i32),
+                MiscFlags: desc.misc_flags,
+            };
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let result = unsafe { (vtable.CreateCounter)(device_raw, &raw_desc, &mut raw) };
+            if result.0 < 0 || raw.is_null() {
+                return Err(windows_error(format!(
+                    "Direct3D 11 CreateCounter for counter {} failed with 0x{:08x}",
+                    id.raw(),
+                    result.0
+                )));
+            }
+            self.counters
+                .insert(id, unsafe { ID3D11Counter::from_raw(raw) });
+        }
+        Ok(())
+    }
+
+    fn create_context_states(&mut self, capture: &Capture) -> Result<(), Error> {
+        let device_raw = Interface::as_raw(&self.device);
+        let vtable = unsafe { &**(device_raw as *const *const ID3D11Device1_Vtbl) };
+        for (&id, desc) in &capture.context_states {
+            let levels: Vec<D3D_FEATURE_LEVEL> = desc
+                .feature_levels
+                .iter()
+                .map(|level| D3D_FEATURE_LEVEL(*level as i32))
+                .collect();
+            if levels.is_empty() {
+                return Err(windows_error(format!(
+                    "Direct3D 11 context state {} has no feature levels",
+                    id.raw()
+                )));
+            }
+            let emulated = desc.emulated_interface.map(|bytes| {
+                let guid: GUID = unsafe { std::mem::transmute::<[u8; 16], GUID>(bytes) };
+                guid
+            });
+            let mut chosen = D3D_FEATURE_LEVEL(0);
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let result = unsafe {
+                (vtable.CreateDeviceContextState)(
+                    device_raw,
+                    desc.flags,
+                    levels.as_ptr(),
+                    levels.len() as u32,
+                    desc.sdk_version,
+                    emulated
+                        .as_ref()
+                        .map_or(std::ptr::null(), |guid| guid as *const GUID),
+                    &mut chosen,
+                    &mut raw,
+                )
+            };
+            if result.0 < 0 || raw.is_null() {
+                return Err(windows_error(format!(
+                    "Direct3D 11 CreateDeviceContextState for state {} failed with 0x{:08x}",
+                    id.raw(),
+                    result.0
+                )));
+            }
+            self.context_states
+                .insert(id, unsafe { ID3DDeviceContextState::from_raw(raw) });
+        }
+        Ok(())
+    }
+
+    fn create_fences(&mut self, capture: &Capture) -> Result<(), Error> {
+        let device_raw = Interface::as_raw(&self.device);
+        let vtable = unsafe { &**(device_raw as *const *const ID3D11Device5_Vtbl) };
+        for (&id, desc) in &capture.fences {
+            let flags = desc.flags
+                & !(D3D11_FENCE_FLAG_SHARED.0 as u32
+                    | D3D11_FENCE_FLAG_SHARED_CROSS_ADAPTER.0 as u32);
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let result = unsafe {
+                (vtable.CreateFence)(
+                    device_raw,
+                    desc.initial_value,
+                    D3D11_FENCE_FLAG(flags as i32),
+                    &ID3D11Fence::IID,
+                    &mut raw,
+                )
+            };
+            if result.0 < 0 || raw.is_null() {
+                return Err(windows_error(format!(
+                    "Direct3D 11 CreateFence for fence {} failed with 0x{:08x}",
+                    id.raw(),
+                    result.0
+                )));
+            }
+            self.fences
+                .insert(id, unsafe { ID3D11Fence::from_raw(raw) });
+        }
+        Ok(())
+    }
+
     fn resource_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
         self.resources
             .get(&id)
@@ -955,12 +1109,186 @@ impl Scene {
     }
 
     fn query_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
-        self.queries.get(&id).map(QueryHandle::raw).ok_or_else(|| {
+        if let Some(query) = self.queries.get(&id) {
+            return Ok(query.raw());
+        }
+        if let Some(counter) = self.counters.get(&id) {
+            return Ok(Interface::as_raw(counter));
+        }
+        Err(windows_error(format!(
+            "Direct3D 11 query {} is missing in replay",
+            id.raw()
+        )))
+    }
+
+    fn predicate_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        match self.queries.get(&id) {
+            Some(QueryHandle::Predicate(predicate)) => Ok(Interface::as_raw(predicate)),
+            _ => Err(windows_error(format!(
+                "Direct3D 11 predicate {} is missing in replay",
+                id.raw()
+            ))),
+        }
+    }
+
+    fn fence_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        self.fences.get(&id).map(Interface::as_raw).ok_or_else(|| {
             windows_error(format!(
-                "Direct3D 11 query {} is missing in replay",
+                "Direct3D 11 fence {} is missing in replay",
                 id.raw()
             ))
         })
+    }
+
+    fn context_state_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        self.context_states
+            .get(&id)
+            .map(Interface::as_raw)
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 context state {} is missing in replay",
+                    id.raw()
+                ))
+            })
+    }
+
+    fn child_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+        if self.resources.contains_key(&id) {
+            return self.resource_raw(id);
+        }
+        if self.views.contains_key(&id) {
+            return self.view_raw(id);
+        }
+        Err(windows_error(format!(
+            "Direct3D 11 object {} is missing in replay",
+            id.raw()
+        )))
+    }
+
+    fn apply_tile_update(&self, update: &md::TileMappingUpdate) -> Result<(), Error> {
+        let context2 = self
+            .context
+            .cast::<ID3D11DeviceContext2>()
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 tile mappings require ID3D11DeviceContext2: {error}"
+                ))
+            })?;
+        let raw = Interface::as_raw(&context2);
+        let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext2_Vtbl) };
+        let resource = self.resource_raw(update.resource)?;
+        let tile_pool = match update.tile_pool {
+            Some(id) => self.resource_raw(id)?,
+            None => std::ptr::null_mut(),
+        };
+        let regions: Vec<D3D11_TILED_RESOURCE_COORDINATE> = update
+            .regions
+            .iter()
+            .map(|region| tile_coordinate_to_windows(&region.start))
+            .collect();
+        let sizes: Vec<D3D11_TILE_REGION_SIZE> = update
+            .regions
+            .iter()
+            .map(|region| tile_region_to_windows(&region.size))
+            .collect();
+        let flags: Vec<u32> = update.ranges.iter().map(|range| range.flags).collect();
+        let offsets: Vec<u32> = update
+            .ranges
+            .iter()
+            .map(|range| range.tile_pool_start_offset)
+            .collect();
+        let counts: Vec<u32> = update.ranges.iter().map(|range| range.tile_count).collect();
+        let result = unsafe {
+            (vtable.UpdateTileMappings)(
+                raw,
+                resource,
+                update.regions.len() as u32,
+                if regions.is_empty() {
+                    std::ptr::null()
+                } else {
+                    regions.as_ptr()
+                },
+                if sizes.is_empty() {
+                    std::ptr::null()
+                } else {
+                    sizes.as_ptr()
+                },
+                tile_pool,
+                update.ranges.len() as u32,
+                if flags.is_empty() {
+                    std::ptr::null()
+                } else {
+                    flags.as_ptr()
+                },
+                if offsets.is_empty() {
+                    std::ptr::null()
+                } else {
+                    offsets.as_ptr()
+                },
+                if counts.is_empty() {
+                    std::ptr::null()
+                } else {
+                    counts.as_ptr()
+                },
+                update.flags,
+            )
+        };
+        if result.0 < 0 {
+            return Err(windows_error(format!(
+                "Direct3D 11 UpdateTileMappings failed with 0x{:08x}",
+                result.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn apply_tile_copy(&self, copy: &md::TileMappingCopy) -> Result<(), Error> {
+        let context2 = self
+            .context
+            .cast::<ID3D11DeviceContext2>()
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 tile mappings require ID3D11DeviceContext2: {error}"
+                ))
+            })?;
+        let raw = Interface::as_raw(&context2);
+        let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext2_Vtbl) };
+        let destination = self.resource_raw(copy.destination)?;
+        let source = self.resource_raw(copy.source)?;
+        let destination_coordinate = tile_coordinate_to_windows(&copy.destination_coordinate);
+        let source_coordinate = tile_coordinate_to_windows(&copy.source_coordinate);
+        let region = tile_region_to_windows(&copy.region_size);
+        let result = unsafe {
+            (vtable.CopyTileMappings)(
+                raw,
+                destination,
+                &destination_coordinate,
+                source,
+                &source_coordinate,
+                &region,
+                copy.flags,
+            )
+        };
+        if result.0 < 0 {
+            return Err(windows_error(format!(
+                "Direct3D 11 CopyTileMappings failed with 0x{:08x}",
+                result.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn apply_initial_tile_mappings(&self, capture: &Capture, frame: u32) -> Result<(), Error> {
+        for (record_frame, operation) in &capture.tile_mappings {
+            if *record_frame >= frame {
+                continue;
+            }
+            match operation {
+                md::TileMappingOperation::Update(update) => self.apply_tile_update(update)?,
+                md::TileMappingOperation::Copy(copy) => self.apply_tile_copy(copy)?,
+            }
+        }
+        Ok(())
     }
 
     fn blend_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
@@ -1109,6 +1437,9 @@ impl Scene {
                 continue;
             }
             let desc = self.descriptor(resource)?;
+            if !content::content_readable(desc) {
+                continue;
+            }
             let raw = self.resource_raw(resource)?;
             unsafe { content::write_contents(&self.device, &self.context, raw, desc, data) }
                 .map_err(|message| {
@@ -1974,7 +2305,7 @@ impl Scene {
                 }
                 md::Command::SetPredication { predicate, value } => {
                     let raw = match predicate {
-                        Some(id) => self.query_raw(*id)?,
+                        Some(id) => self.predicate_raw(*id)?,
                         None => std::ptr::null_mut(),
                     };
                     unsafe { (vtable.SetPredication)(context_raw, raw, BOOL::from(*value)) };
@@ -2139,6 +2470,315 @@ impl Scene {
                 }
                 md::Command::ClearState => unsafe { (vtable.ClearState)(context_raw) },
                 md::Command::Flush => unsafe { (vtable.Flush)(context_raw) },
+                md::Command::SwapDeviceContextState { state } => {
+                    let state_raw = self.context_state_raw(*state)?;
+                    let context1 = context.cast::<ID3D11DeviceContext1>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 SwapDeviceContextState requires ID3D11DeviceContext1: {error}"
+                        ))
+                    })?;
+                    let raw1 = Interface::as_raw(&context1);
+                    let vtable1 = unsafe { &**(raw1 as *const *const ID3D11DeviceContext1_Vtbl) };
+                    let mut previous: *mut c_void = std::ptr::null_mut();
+                    unsafe {
+                        (vtable1.SwapDeviceContextState)(raw1, state_raw, &mut previous);
+                    }
+                    if !previous.is_null() {
+                        unsafe { release_interface(previous) };
+                    }
+                }
+                md::Command::SignalFence { fence, value } => {
+                    let fence_raw = self.fence_raw(*fence)?;
+                    let context4 = context.cast::<ID3D11DeviceContext4>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 fence signal requires ID3D11DeviceContext4: {error}"
+                        ))
+                    })?;
+                    let raw4 = Interface::as_raw(&context4);
+                    let vtable4 = unsafe { &**(raw4 as *const *const ID3D11DeviceContext4_Vtbl) };
+                    let result = unsafe { (vtable4.Signal)(raw4, fence_raw, *value) };
+                    if result.0 < 0 {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 fence signal failed with 0x{:08x}",
+                            result.0
+                        )));
+                    }
+                }
+                md::Command::WaitFence { fence, value } => {
+                    let fence_raw = self.fence_raw(*fence)?;
+                    let context4 = context.cast::<ID3D11DeviceContext4>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 fence wait requires ID3D11DeviceContext4: {error}"
+                        ))
+                    })?;
+                    let raw4 = Interface::as_raw(&context4);
+                    let vtable4 = unsafe { &**(raw4 as *const *const ID3D11DeviceContext4_Vtbl) };
+                    let result = unsafe { (vtable4.Wait)(raw4, fence_raw, *value) };
+                    if result.0 < 0 {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 fence wait failed with 0x{:08x}",
+                            result.0
+                        )));
+                    }
+                }
+                md::Command::Flush1 { context_type } => {
+                    let context3 = context.cast::<ID3D11DeviceContext3>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 Flush1 requires ID3D11DeviceContext3: {error}"
+                        ))
+                    })?;
+                    let raw3 = Interface::as_raw(&context3);
+                    let vtable3 = unsafe { &**(raw3 as *const *const ID3D11DeviceContext3_Vtbl) };
+                    unsafe {
+                        (vtable3.Flush1)(
+                            raw3,
+                            D3D11_CONTEXT_TYPE(*context_type as i32),
+                            HANDLE::default(),
+                        );
+                    }
+                }
+                md::Command::SetHardwareProtectionState { enabled } => {
+                    let context3 = context.cast::<ID3D11DeviceContext3>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 SetHardwareProtectionState requires ID3D11DeviceContext3: {error}"
+                        ))
+                    })?;
+                    let raw3 = Interface::as_raw(&context3);
+                    let vtable3 = unsafe { &**(raw3 as *const *const ID3D11DeviceContext3_Vtbl) };
+                    unsafe {
+                        (vtable3.SetHardwareProtectionState)(raw3, BOOL::from(*enabled));
+                    }
+                }
+                md::Command::UpdateTileMappings { update } => {
+                    self.apply_tile_update(update)?;
+                }
+                md::Command::CopyTileMappings { copy } => {
+                    self.apply_tile_copy(copy)?;
+                }
+                md::Command::CopyTiles {
+                    tiled_resource,
+                    tile_region_start,
+                    tile_region_size,
+                    buffer,
+                    buffer_start_offset,
+                    flags,
+                } => {
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CopyTiles requires ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    let resource = self.resource_raw(*tiled_resource)?;
+                    let buffer = self.resource_raw(*buffer)?;
+                    let start = tile_coordinate_to_windows(tile_region_start);
+                    let size = tile_region_to_windows(tile_region_size);
+                    unsafe {
+                        (vtable2.CopyTiles)(
+                            raw2,
+                            resource,
+                            &start,
+                            &size,
+                            buffer,
+                            *buffer_start_offset,
+                            *flags,
+                        );
+                    }
+                }
+                md::Command::UpdateTiles {
+                    destination,
+                    tile_region_start,
+                    tile_region_size,
+                    data,
+                    flags,
+                } => {
+                    let expected = (tile_region_size.num_tiles as usize)
+                        .checked_mul(65536)
+                        .ok_or_else(|| {
+                            windows_error("Direct3D 11 UpdateTiles data size overflow")
+                        })?;
+                    if data.len() != expected {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 UpdateTiles carries {} bytes, expected {expected}",
+                            data.len()
+                        )));
+                    }
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 UpdateTiles requires ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    let resource = self.resource_raw(*destination)?;
+                    let start = tile_coordinate_to_windows(tile_region_start);
+                    let size = tile_region_to_windows(tile_region_size);
+                    unsafe {
+                        (vtable2.UpdateTiles)(
+                            raw2,
+                            resource,
+                            &start,
+                            &size,
+                            data.as_ptr().cast::<c_void>(),
+                            *flags,
+                        );
+                    }
+                }
+                md::Command::ResizeTilePool {
+                    tile_pool,
+                    new_size,
+                } => {
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 ResizeTilePool requires ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    let pool = self.resource_raw(*tile_pool)?;
+                    let result = unsafe { (vtable2.ResizeTilePool)(raw2, pool, *new_size) };
+                    if result.0 < 0 {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 ResizeTilePool failed with 0x{:08x}",
+                            result.0
+                        )));
+                    }
+                }
+                md::Command::TiledResourceBarrier { before, after } => {
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 TiledResourceBarrier requires ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    let before_raw = match before {
+                        Some(id) => self.child_raw(*id)?,
+                        None => std::ptr::null_mut(),
+                    };
+                    let after_raw = match after {
+                        Some(id) => self.child_raw(*id)?,
+                        None => std::ptr::null_mut(),
+                    };
+                    unsafe { (vtable2.TiledResourceBarrier)(raw2, before_raw, after_raw) };
+                }
+                md::Command::SetMarker { label, data } => {
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 marker requires ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    let label = wide_string(label);
+                    unsafe {
+                        (vtable2.SetMarkerInt)(raw2, PCWSTR(label.as_ptr()), *data);
+                    }
+                }
+                md::Command::BeginEvent { label, data } => {
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 event begins require ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    let label = wide_string(label);
+                    unsafe {
+                        (vtable2.BeginEventInt)(raw2, PCWSTR(label.as_ptr()), *data);
+                    }
+                }
+                md::Command::EndEvent => {
+                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 event ends require ID3D11DeviceContext2: {error}"
+                        ))
+                    })?;
+                    let raw2 = Interface::as_raw(&context2);
+                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
+                    unsafe { (vtable2.EndEvent)(raw2) };
+                }
+                md::Command::WriteSubresource {
+                    resource,
+                    subresource,
+                    destination_box,
+                    data,
+                } => {
+                    let desc = self.descriptor(*resource)?;
+                    let resource = self.resource_raw(*resource)?;
+                    let device3 = self.device.cast::<ID3D11Device3>().map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 WriteToSubresource requires ID3D11Device3: {error}"
+                        ))
+                    })?;
+                    let raw3 = Interface::as_raw(&device3);
+                    let vtable3 = unsafe { &**(raw3 as *const *const ID3D11Device3_Vtbl) };
+                    match &desc.kind {
+                        md::ResourceKind::Buffer(buffer) => {
+                            if destination_box.is_some() {
+                                return Err(windows_error(
+                                    "Direct3D 11 buffer WriteToSubresource cannot carry a box",
+                                ));
+                            }
+                            if data.len() != buffer.byte_width as usize {
+                                return Err(windows_error(format!(
+                                    "Direct3D 11 WriteToSubresource carries {} bytes, expected {}",
+                                    data.len(),
+                                    buffer.byte_width
+                                )));
+                            }
+                            unsafe {
+                                (vtable3.WriteToSubresource)(
+                                    raw3,
+                                    resource,
+                                    *subresource,
+                                    std::ptr::null(),
+                                    data.as_ptr().cast::<c_void>(),
+                                    0,
+                                    0,
+                                );
+                            }
+                        }
+                        kind => {
+                            let (rect, extent, row_bytes) = content::box_for_subresource(
+                                desc,
+                                *subresource,
+                                destination_box.as_ref(),
+                            )
+                            .map_err(windows_error)?;
+                            let format = content::format_of(kind).ok_or_else(|| {
+                                windows_error(
+                                    "Direct3D 11 WriteToSubresource texture has no format",
+                                )
+                            })?;
+                            let rows =
+                                content::format_rows(format, extent[1]).map_err(windows_error)?;
+                            let expected = row_bytes as usize * rows as usize * extent[2] as usize;
+                            if data.len() != expected {
+                                return Err(windows_error(format!(
+                                    "Direct3D 11 WriteToSubresource carries {} bytes, expected {expected}",
+                                    data.len()
+                                )));
+                            }
+                            let depth_pitch = row_bytes.checked_mul(rows).ok_or_else(|| {
+                                windows_error("Direct3D 11 WriteToSubresource depth pitch overflow")
+                            })?;
+                            unsafe {
+                                (vtable3.WriteToSubresource)(
+                                    raw3,
+                                    resource,
+                                    *subresource,
+                                    &rect,
+                                    data.as_ptr().cast::<c_void>(),
+                                    row_bytes,
+                                    depth_pitch,
+                                );
+                            }
+                        }
+                    }
+                }
+                md::Command::AcquireKeyedMutex { .. } | md::Command::ReleaseKeyedMutex { .. } => {}
             }
         }
         Ok(())
@@ -2154,6 +2794,9 @@ impl Scene {
                 continue;
             }
             let desc = self.descriptor(resource)?;
+            if !content::content_readable(desc) {
+                continue;
+            }
             let raw = self.resource_raw(resource)?;
             let actual = unsafe { content::read_contents(&self.device, &self.context, raw, desc) }
                 .map_err(|message| {
@@ -2236,6 +2879,7 @@ pub fn replay(
     let frame_entry = capture.check_replayable(frame)?;
     let started = Instant::now();
     let mut scene = Scene::new(capture, validate)?;
+    scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let context = scene.context.clone();
     scene.execute_commands(capture, &context, &frame_entry.commands)?;
@@ -2263,6 +2907,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let mut scene = Scene::new(capture, validate)?;
     let create_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();
+    scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
     let phase_started = Instant::now();

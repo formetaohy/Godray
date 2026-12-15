@@ -666,6 +666,84 @@ pub(crate) fn command_description(command: &md::Command) -> String {
         ),
         md::Command::ClearState => "clear-state".to_owned(),
         md::Command::Flush => "flush".to_owned(),
+        md::Command::SwapDeviceContextState { state } => {
+            format!("swap-context-state {}", state.raw())
+        }
+        md::Command::SignalFence { fence, value } => {
+            format!("signal-fence {} {value}", fence.raw())
+        }
+        md::Command::WaitFence { fence, value } => format!("wait-fence {} {value}", fence.raw()),
+        md::Command::Flush1 { context_type } => format!("flush1 {context_type}"),
+        md::Command::SetHardwareProtectionState { enabled } => {
+            format!("hardware-protection {enabled}")
+        }
+        md::Command::UpdateTileMappings { update } => format!(
+            "tile-mappings resource {} regions {} ranges {}",
+            update.resource.raw(),
+            update.regions.len(),
+            update.ranges.len()
+        ),
+        md::Command::CopyTileMappings { copy } => format!(
+            "copy-tile-mappings {} -> {}",
+            copy.source.raw(),
+            copy.destination.raw()
+        ),
+        md::Command::CopyTiles {
+            tiled_resource,
+            buffer,
+            flags,
+            ..
+        } => format!(
+            "copy-tiles {} <- {} flags {flags:#x}",
+            tiled_resource.raw(),
+            buffer.raw()
+        ),
+        md::Command::UpdateTiles {
+            destination,
+            tile_region_size,
+            data,
+            flags,
+            ..
+        } => format!(
+            "update-tiles {} tiles {} bytes {} flags {flags:#x}",
+            destination.raw(),
+            tile_region_size.num_tiles,
+            data.len()
+        ),
+        md::Command::ResizeTilePool {
+            tile_pool,
+            new_size,
+        } => format!("resize-tile-pool {} {new_size}", tile_pool.raw()),
+        md::Command::TiledResourceBarrier { before, after } => format!(
+            "tiled-resource-barrier {} -> {}",
+            before.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            after.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+        ),
+        md::Command::SetMarker { label, data } => format!("marker \"{label}\" {data}"),
+        md::Command::BeginEvent { label, data } => format!("begin-event \"{label}\" {data}"),
+        md::Command::EndEvent => "end-event".to_owned(),
+        md::Command::WriteSubresource {
+            resource,
+            subresource,
+            data,
+            ..
+        } => format!(
+            "write-subresource {}#{} bytes {}",
+            resource.raw(),
+            subresource,
+            data.len()
+        ),
+        md::Command::AcquireKeyedMutex {
+            resource,
+            key,
+            milliseconds,
+        } => format!(
+            "acquire-keyed-mutex {} key {key} timeout {milliseconds}",
+            resource.raw()
+        ),
+        md::Command::ReleaseKeyedMutex { resource, key } => {
+            format!("release-keyed-mutex {} key {key}", resource.raw())
+        }
     }
 }
 
@@ -797,6 +875,44 @@ pub(crate) fn command_resources(command: &md::Command) -> Vec<ObjectId> {
             out.push(*view);
         }
         md::Command::ExecuteCommandList { list, .. } => out.push(*list),
+        md::Command::SwapDeviceContextState { state } => out.push(*state),
+        md::Command::SignalFence { fence, .. } | md::Command::WaitFence { fence, .. } => {
+            out.push(*fence);
+        }
+        md::Command::UpdateTileMappings { update } => {
+            out.push(update.resource);
+            push_option(&mut out, update.tile_pool);
+        }
+        md::Command::CopyTileMappings { copy } => {
+            out.push(copy.destination);
+            out.push(copy.source);
+        }
+        md::Command::CopyTiles {
+            tiled_resource,
+            buffer,
+            ..
+        } => {
+            out.push(*tiled_resource);
+            out.push(*buffer);
+        }
+        md::Command::UpdateTiles { destination, .. }
+        | md::Command::WriteSubresource {
+            resource: destination,
+            ..
+        }
+        | md::Command::AcquireKeyedMutex {
+            resource: destination,
+            ..
+        }
+        | md::Command::ReleaseKeyedMutex {
+            resource: destination,
+            ..
+        } => out.push(*destination),
+        md::Command::ResizeTilePool { tile_pool, .. } => out.push(*tile_pool),
+        md::Command::TiledResourceBarrier { before, after } => {
+            push_option(&mut out, *before);
+            push_option(&mut out, *after);
+        }
         _ => {}
     }
     out

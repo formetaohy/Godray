@@ -216,6 +216,126 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
 }
 
 #[test]
+fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_mappings() {
+    let scratch = Scratch::new("extended");
+    let path = scratch.file("capture");
+    let mut records = records();
+    records.extend([
+        md::Record::Counter {
+            id: id(40),
+            desc: md::CounterDesc {
+                counter: 0x4000_0000,
+                misc_flags: 0,
+            },
+        },
+        md::Record::ContextState {
+            id: id(41),
+            desc: md::ContextStateDesc {
+                flags: 0,
+                feature_levels: vec![0xb000],
+                sdk_version: 7,
+                emulated_interface: Some([1; 16]),
+                chosen_feature_level: 0xb000,
+            },
+        },
+        md::Record::Fence {
+            id: id(42),
+            desc: md::FenceDesc {
+                initial_value: 3,
+                flags: 0,
+                shared: false,
+            },
+        },
+        md::Record::TileMapping {
+            frame: 0,
+            operation: md::TileMappingOperation::Update(md::TileMappingUpdate {
+                resource: id(2),
+                regions: vec![md::TileMappingRegion {
+                    start: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    size: md::TileRegionSize {
+                        num_tiles: 1,
+                        use_box: false,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                }],
+                tile_pool: Some(id(1)),
+                ranges: vec![md::TileMappingRange {
+                    flags: 0,
+                    tile_pool_start_offset: 0,
+                    tile_count: 1,
+                }],
+                flags: 0,
+            }),
+        },
+    ]);
+    d3d11::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.counters.len(), 1);
+    assert_eq!(capture.context_states.len(), 1);
+    assert_eq!(capture.fences.len(), 1);
+    assert_eq!(capture.tile_mappings.len(), 1);
+    let summary = d3d11::summary(&capture);
+    assert!(summary.contains("counters 1"), "{summary}");
+    assert!(summary.contains("contextStates 1"), "{summary}");
+    assert!(summary.contains("fences 1"), "{summary}");
+    assert!(summary.contains("tileMappings 1"), "{summary}");
+    let valid = d3d11::validate_text(&capture);
+    assert!(valid.contains("counters 1"), "{valid}");
+    assert!(valid.contains("contextStates 1"), "{valid}");
+    assert!(valid.contains("fences 1"), "{valid}");
+    assert!(valid.contains("tileMappings 1"), "{valid}");
+}
+
+#[test]
+fn direct3d11_capture_file_rejects_tile_mappings_with_missing_resources() {
+    let scratch = Scratch::new("missingmapping");
+    let path = scratch.file("capture");
+    let mut records = records();
+    records.push(md::Record::TileMapping {
+        frame: 0,
+        operation: md::TileMappingOperation::Copy(md::TileMappingCopy {
+            destination: id(2),
+            destination_coordinate: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            source: id(99),
+            source_coordinate: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            region_size: md::TileRegionSize {
+                num_tiles: 1,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+            flags: 0,
+        }),
+    });
+    d3d11::write(&path, &records).unwrap();
+    assert!(matches!(
+        Capture::load(&path, Verification::Complete),
+        Err(Error::MissingObject {
+            kind: "resource",
+            id: 99
+        })
+    ));
+}
+
+#[test]
 fn direct3d11_capture_file_rejects_other_api() {
     let scratch = Scratch::new("wrongapi");
     let path = scratch.file("d3d12");

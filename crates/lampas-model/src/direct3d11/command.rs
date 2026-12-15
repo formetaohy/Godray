@@ -78,6 +78,205 @@ impl StreamOutputTarget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileCoordinate {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub subresource: u32,
+}
+
+impl TileCoordinate {
+    pub(crate) fn encode(self, writer: &mut Writer) {
+        writer.u32(self.x);
+        writer.u32(self.y);
+        writer.u32(self.z);
+        writer.u32(self.subresource);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            x: reader.u32()?,
+            y: reader.u32()?,
+            z: reader.u32()?,
+            subresource: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRegionSize {
+    pub num_tiles: u32,
+    pub use_box: bool,
+    pub width: u32,
+    pub height: u16,
+    pub depth: u16,
+}
+
+impl TileRegionSize {
+    pub(crate) fn encode(self, writer: &mut Writer) {
+        writer.u32(self.num_tiles);
+        writer.bool(self.use_box);
+        writer.u32(self.width);
+        writer.u16(self.height);
+        writer.u16(self.depth);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            num_tiles: reader.u32()?,
+            use_box: reader.bool()?,
+            width: reader.u32()?,
+            height: reader.u16()?,
+            depth: reader.u16()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileMappingRegion {
+    pub start: TileCoordinate,
+    pub size: TileRegionSize,
+}
+
+impl TileMappingRegion {
+    fn encode(self, writer: &mut Writer) {
+        self.start.encode(writer);
+        self.size.encode(writer);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            start: TileCoordinate::decode(reader)?,
+            size: TileRegionSize::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileMappingRange {
+    pub flags: u32,
+    pub tile_pool_start_offset: u32,
+    pub tile_count: u32,
+}
+
+impl TileMappingRange {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.flags);
+        writer.u32(self.tile_pool_start_offset);
+        writer.u32(self.tile_count);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            tile_pool_start_offset: reader.u32()?,
+            tile_count: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileMappingUpdate {
+    pub resource: ObjectId,
+    pub regions: Vec<TileMappingRegion>,
+    pub tile_pool: Option<ObjectId>,
+    pub ranges: Vec<TileMappingRange>,
+    pub flags: u32,
+}
+
+impl TileMappingUpdate {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.resource.raw());
+        crate::codec::put_vec(writer, &self.regions, |writer, region| {
+            region.encode(writer);
+            Ok(())
+        })?;
+        put_option_object(writer, self.tile_pool);
+        crate::codec::put_vec(writer, &self.ranges, |writer, range| {
+            range.encode(writer);
+            Ok(())
+        })?;
+        writer.u32(self.flags);
+        Ok(())
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource: ObjectId::from_raw(reader.u32()?),
+            regions: crate::codec::get_vec(reader, TileMappingRegion::decode)?,
+            tile_pool: get_option_object(reader)?,
+            ranges: crate::codec::get_vec(reader, TileMappingRange::decode)?,
+            flags: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileMappingCopy {
+    pub destination: ObjectId,
+    pub destination_coordinate: TileCoordinate,
+    pub source: ObjectId,
+    pub source_coordinate: TileCoordinate,
+    pub region_size: TileRegionSize,
+    pub flags: u32,
+}
+
+impl TileMappingCopy {
+    pub(crate) fn encode(self, writer: &mut Writer) {
+        writer.u32(self.destination.raw());
+        self.destination_coordinate.encode(writer);
+        writer.u32(self.source.raw());
+        self.source_coordinate.encode(writer);
+        self.region_size.encode(writer);
+        writer.u32(self.flags);
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            destination: ObjectId::from_raw(reader.u32()?),
+            destination_coordinate: TileCoordinate::decode(reader)?,
+            source: ObjectId::from_raw(reader.u32()?),
+            source_coordinate: TileCoordinate::decode(reader)?,
+            region_size: TileRegionSize::decode(reader)?,
+            flags: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TileMappingOperation {
+    Update(TileMappingUpdate),
+    Copy(TileMappingCopy),
+}
+
+impl TileMappingOperation {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Update(update) => {
+                writer.u8(0);
+                update.encode(writer)?;
+            }
+            Self::Copy(copy) => {
+                writer.u8(1);
+                copy.encode(writer);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Update(TileMappingUpdate::decode(reader)?)),
+            1 => Ok(Self::Copy(TileMappingCopy::decode(reader)?)),
+            value => Err(Error::UnknownTag {
+                kind: "direct3d11 tile mapping operation",
+                value: u32::from(value),
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     SetInputLayout(Option<ObjectId>),
@@ -289,6 +488,76 @@ pub enum Command {
     },
     ClearState,
     Flush,
+    SwapDeviceContextState {
+        state: ObjectId,
+    },
+    SignalFence {
+        fence: ObjectId,
+        value: u64,
+    },
+    WaitFence {
+        fence: ObjectId,
+        value: u64,
+    },
+    Flush1 {
+        context_type: u32,
+    },
+    SetHardwareProtectionState {
+        enabled: bool,
+    },
+    UpdateTileMappings {
+        update: TileMappingUpdate,
+    },
+    CopyTileMappings {
+        copy: TileMappingCopy,
+    },
+    CopyTiles {
+        tiled_resource: ObjectId,
+        tile_region_start: TileCoordinate,
+        tile_region_size: TileRegionSize,
+        buffer: ObjectId,
+        buffer_start_offset: u64,
+        flags: u32,
+    },
+    UpdateTiles {
+        destination: ObjectId,
+        tile_region_start: TileCoordinate,
+        tile_region_size: TileRegionSize,
+        data: Vec<u8>,
+        flags: u32,
+    },
+    ResizeTilePool {
+        tile_pool: ObjectId,
+        new_size: u64,
+    },
+    TiledResourceBarrier {
+        before: Option<ObjectId>,
+        after: Option<ObjectId>,
+    },
+    SetMarker {
+        label: String,
+        data: i32,
+    },
+    BeginEvent {
+        label: String,
+        data: i32,
+    },
+    EndEvent,
+    WriteSubresource {
+        resource: ObjectId,
+        subresource: u32,
+        destination_box: Option<Box3D>,
+        data: Vec<u8>,
+    },
+    AcquireKeyedMutex {
+        resource: ObjectId,
+        key: u64,
+        milliseconds: u32,
+    },
+    ReleaseKeyedMutex {
+        resource: ObjectId,
+        key: u64,
+    },
 }
 
 fn put_box(writer: &mut Writer, value: Option<Box3D>) {
@@ -792,6 +1061,119 @@ impl Command {
             }
             Self::ClearState => writer.u8(48),
             Self::Flush => writer.u8(49),
+            Self::SwapDeviceContextState { state } => {
+                writer.u8(50);
+                writer.u32(state.raw());
+            }
+            Self::SignalFence { fence, value } => {
+                writer.u8(51);
+                writer.u32(fence.raw());
+                writer.u64(*value);
+            }
+            Self::WaitFence { fence, value } => {
+                writer.u8(52);
+                writer.u32(fence.raw());
+                writer.u64(*value);
+            }
+            Self::Flush1 { context_type } => {
+                writer.u8(53);
+                writer.u32(*context_type);
+            }
+            Self::SetHardwareProtectionState { enabled } => {
+                writer.u8(54);
+                writer.bool(*enabled);
+            }
+            Self::UpdateTileMappings { update } => {
+                writer.u8(55);
+                update.encode(writer)?;
+            }
+            Self::CopyTileMappings { copy } => {
+                writer.u8(56);
+                copy.encode(writer);
+            }
+            Self::CopyTiles {
+                tiled_resource,
+                tile_region_start,
+                tile_region_size,
+                buffer,
+                buffer_start_offset,
+                flags,
+            } => {
+                writer.u8(57);
+                writer.u32(tiled_resource.raw());
+                tile_region_start.encode(writer);
+                tile_region_size.encode(writer);
+                writer.u32(buffer.raw());
+                writer.u64(*buffer_start_offset);
+                writer.u32(*flags);
+            }
+            Self::UpdateTiles {
+                destination,
+                tile_region_start,
+                tile_region_size,
+                data,
+                flags,
+            } => {
+                writer.u8(58);
+                writer.u32(destination.raw());
+                tile_region_start.encode(writer);
+                tile_region_size.encode(writer);
+                writer.count(data.len())?;
+                writer.bytes(data);
+                writer.u32(*flags);
+            }
+            Self::ResizeTilePool {
+                tile_pool,
+                new_size,
+            } => {
+                writer.u8(59);
+                writer.u32(tile_pool.raw());
+                writer.u64(*new_size);
+            }
+            Self::TiledResourceBarrier { before, after } => {
+                writer.u8(60);
+                put_option_object(writer, *before);
+                put_option_object(writer, *after);
+            }
+            Self::SetMarker { label, data } => {
+                writer.u8(61);
+                writer.string(label)?;
+                writer.i32(*data);
+            }
+            Self::BeginEvent { label, data } => {
+                writer.u8(62);
+                writer.string(label)?;
+                writer.i32(*data);
+            }
+            Self::EndEvent => writer.u8(63),
+            Self::WriteSubresource {
+                resource,
+                subresource,
+                destination_box,
+                data,
+            } => {
+                writer.u8(64);
+                writer.u32(resource.raw());
+                writer.u32(*subresource);
+                put_box(writer, *destination_box);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::AcquireKeyedMutex {
+                resource,
+                key,
+                milliseconds,
+            } => {
+                writer.u8(65);
+                writer.u32(resource.raw());
+                writer.u64(*key);
+                writer.u32(*milliseconds);
+            }
+            Self::ReleaseKeyedMutex { resource, key } => {
+                writer.u8(66);
+                writer.u32(resource.raw());
+                writer.u64(*key);
+            }
         }
         Ok(())
     }
@@ -1039,6 +1421,76 @@ impl Command {
             }),
             48 => Ok(Self::ClearState),
             49 => Ok(Self::Flush),
+            50 => Ok(Self::SwapDeviceContextState {
+                state: ObjectId::from_raw(reader.u32()?),
+            }),
+            51 => Ok(Self::SignalFence {
+                fence: ObjectId::from_raw(reader.u32()?),
+                value: reader.u64()?,
+            }),
+            52 => Ok(Self::WaitFence {
+                fence: ObjectId::from_raw(reader.u32()?),
+                value: reader.u64()?,
+            }),
+            53 => Ok(Self::Flush1 {
+                context_type: reader.u32()?,
+            }),
+            54 => Ok(Self::SetHardwareProtectionState {
+                enabled: reader.bool()?,
+            }),
+            55 => Ok(Self::UpdateTileMappings {
+                update: TileMappingUpdate::decode(reader)?,
+            }),
+            56 => Ok(Self::CopyTileMappings {
+                copy: TileMappingCopy::decode(reader)?,
+            }),
+            57 => Ok(Self::CopyTiles {
+                tiled_resource: ObjectId::from_raw(reader.u32()?),
+                tile_region_start: TileCoordinate::decode(reader)?,
+                tile_region_size: TileRegionSize::decode(reader)?,
+                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer_start_offset: reader.u64()?,
+                flags: reader.u32()?,
+            }),
+            58 => Ok(Self::UpdateTiles {
+                destination: ObjectId::from_raw(reader.u32()?),
+                tile_region_start: TileCoordinate::decode(reader)?,
+                tile_region_size: TileRegionSize::decode(reader)?,
+                data: reader.bytes()?,
+                flags: reader.u32()?,
+            }),
+            59 => Ok(Self::ResizeTilePool {
+                tile_pool: ObjectId::from_raw(reader.u32()?),
+                new_size: reader.u64()?,
+            }),
+            60 => Ok(Self::TiledResourceBarrier {
+                before: get_option_object(reader)?,
+                after: get_option_object(reader)?,
+            }),
+            61 => Ok(Self::SetMarker {
+                label: reader.string()?,
+                data: reader.i32()?,
+            }),
+            62 => Ok(Self::BeginEvent {
+                label: reader.string()?,
+                data: reader.i32()?,
+            }),
+            63 => Ok(Self::EndEvent),
+            64 => Ok(Self::WriteSubresource {
+                resource: ObjectId::from_raw(reader.u32()?),
+                subresource: reader.u32()?,
+                destination_box: get_box(reader)?,
+                data: reader.bytes()?,
+            }),
+            65 => Ok(Self::AcquireKeyedMutex {
+                resource: ObjectId::from_raw(reader.u32()?),
+                key: reader.u64()?,
+                milliseconds: reader.u32()?,
+            }),
+            66 => Ok(Self::ReleaseKeyedMutex {
+                resource: ObjectId::from_raw(reader.u32()?),
+                key: reader.u64()?,
+            }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d11 command",
                 value: u32::from(value),

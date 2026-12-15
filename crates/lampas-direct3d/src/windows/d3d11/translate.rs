@@ -381,6 +381,182 @@ pub(super) fn unordered_access_view_from_windows(
     })
 }
 
+pub(super) fn render_target_view1_to_windows(
+    desc: &D3D11_RENDER_TARGET_VIEW_DESC1,
+) -> Result<D3D11_RENDER_TARGET_VIEW_DESC, String> {
+    let mut result = D3D11_RENDER_TARGET_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: desc.ViewDimension,
+        ..Default::default()
+    };
+    match desc.ViewDimension {
+        D3D11_RTV_DIMENSION_BUFFER => unsafe {
+            result.Anonymous.Buffer = desc.Anonymous.Buffer;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE1D => unsafe {
+            result.Anonymous.Texture1D = desc.Anonymous.Texture1D;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE1DARRAY => unsafe {
+            result.Anonymous.Texture1DArray = desc.Anonymous.Texture1DArray;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE2D => unsafe {
+            let value = desc.Anonymous.Texture2D;
+            if value.PlaneSlice != 0 {
+                return Err(format!(
+                    "Direct3D 11 render target view plane slice {} is not supported yet",
+                    value.PlaneSlice
+                ));
+            }
+            result.Anonymous.Texture2D.MipSlice = value.MipSlice;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE2DARRAY => unsafe {
+            let value = desc.Anonymous.Texture2DArray;
+            if value.PlaneSlice != 0 {
+                return Err(format!(
+                    "Direct3D 11 render target view plane slice {} is not supported yet",
+                    value.PlaneSlice
+                ));
+            }
+            result.Anonymous.Texture2DArray.MipSlice = value.MipSlice;
+            result.Anonymous.Texture2DArray.FirstArraySlice = value.FirstArraySlice;
+            result.Anonymous.Texture2DArray.ArraySize = value.ArraySize;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE2DMS => {}
+        D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY => unsafe {
+            result.Anonymous.Texture2DMSArray = desc.Anonymous.Texture2DMSArray;
+        },
+        D3D11_RTV_DIMENSION_TEXTURE3D => unsafe {
+            result.Anonymous.Texture3D = desc.Anonymous.Texture3D;
+        },
+        other => {
+            return Err(format!(
+                "Direct3D 11 render target view dimension {} is not supported yet",
+                other.0
+            ));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn shader_resource_view1_to_windows(
+    desc: &D3D11_SHADER_RESOURCE_VIEW_DESC1,
+) -> Result<D3D11_SHADER_RESOURCE_VIEW_DESC, String> {
+    let mut result = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: desc.ViewDimension,
+        ..Default::default()
+    };
+    match desc.ViewDimension {
+        D3D_SRV_DIMENSION_BUFFER | D3D_SRV_DIMENSION_BUFFEREX => unsafe {
+            result.Anonymous.Buffer = desc.Anonymous.Buffer;
+        },
+        D3D_SRV_DIMENSION_TEXTURE1D => unsafe {
+            result.Anonymous.Texture1D = desc.Anonymous.Texture1D;
+        },
+        D3D_SRV_DIMENSION_TEXTURE1DARRAY => unsafe {
+            result.Anonymous.Texture1DArray = desc.Anonymous.Texture1DArray;
+        },
+        D3D_SRV_DIMENSION_TEXTURE2D => unsafe {
+            let value = desc.Anonymous.Texture2D;
+            if value.PlaneSlice != 0 {
+                return Err(format!(
+                    "Direct3D 11 shader resource view plane slice {} is not supported yet",
+                    value.PlaneSlice
+                ));
+            }
+            result.Anonymous.Texture2D.MostDetailedMip = value.MostDetailedMip;
+            result.Anonymous.Texture2D.MipLevels = value.MipLevels;
+        },
+        D3D_SRV_DIMENSION_TEXTURE2DARRAY => unsafe {
+            let value = desc.Anonymous.Texture2DArray;
+            if value.PlaneSlice != 0 {
+                return Err(format!(
+                    "Direct3D 11 shader resource view plane slice {} is not supported yet",
+                    value.PlaneSlice
+                ));
+            }
+            result.Anonymous.Texture2DArray.MostDetailedMip = value.MostDetailedMip;
+            result.Anonymous.Texture2DArray.MipLevels = value.MipLevels;
+            result.Anonymous.Texture2DArray.FirstArraySlice = value.FirstArraySlice;
+            result.Anonymous.Texture2DArray.ArraySize = value.ArraySize;
+        },
+        D3D_SRV_DIMENSION_TEXTURE2DMS => {}
+        D3D_SRV_DIMENSION_TEXTURE2DMSARRAY => unsafe {
+            result.Anonymous.Texture2DMSArray = desc.Anonymous.Texture2DMSArray;
+        },
+        D3D_SRV_DIMENSION_TEXTURE3D => unsafe {
+            result.Anonymous.Texture3D = desc.Anonymous.Texture3D;
+        },
+        D3D_SRV_DIMENSION_TEXTURECUBE => unsafe {
+            result.Anonymous.TextureCube = desc.Anonymous.TextureCube;
+        },
+        D3D_SRV_DIMENSION_TEXTURECUBEARRAY => unsafe {
+            result.Anonymous.TextureCubeArray = desc.Anonymous.TextureCubeArray;
+        },
+        D3D_SRV_DIMENSION_UNKNOWN => {}
+        other => {
+            return Err(format!(
+                "Direct3D 11 shader resource view dimension {} is not supported yet",
+                other.0
+            ));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn unordered_access_view1_to_windows(
+    desc: &D3D11_UNORDERED_ACCESS_VIEW_DESC1,
+) -> Result<D3D11_UNORDERED_ACCESS_VIEW_DESC, String> {
+    let mut result = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: desc.ViewDimension,
+        ..Default::default()
+    };
+    match desc.ViewDimension {
+        D3D11_UAV_DIMENSION_BUFFER => unsafe {
+            result.Anonymous.Buffer = desc.Anonymous.Buffer;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE1D => unsafe {
+            result.Anonymous.Texture1D = desc.Anonymous.Texture1D;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE1DARRAY => unsafe {
+            result.Anonymous.Texture1DArray = desc.Anonymous.Texture1DArray;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE2D => unsafe {
+            let value = desc.Anonymous.Texture2D;
+            if value.PlaneSlice != 0 {
+                return Err(format!(
+                    "Direct3D 11 unordered access view plane slice {} is not supported yet",
+                    value.PlaneSlice
+                ));
+            }
+            result.Anonymous.Texture2D.MipSlice = value.MipSlice;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE2DARRAY => unsafe {
+            let value = desc.Anonymous.Texture2DArray;
+            if value.PlaneSlice != 0 {
+                return Err(format!(
+                    "Direct3D 11 unordered access view plane slice {} is not supported yet",
+                    value.PlaneSlice
+                ));
+            }
+            result.Anonymous.Texture2DArray.MipSlice = value.MipSlice;
+            result.Anonymous.Texture2DArray.FirstArraySlice = value.FirstArraySlice;
+            result.Anonymous.Texture2DArray.ArraySize = value.ArraySize;
+        },
+        D3D11_UAV_DIMENSION_TEXTURE3D => unsafe {
+            result.Anonymous.Texture3D = desc.Anonymous.Texture3D;
+        },
+        other => {
+            return Err(format!(
+                "Direct3D 11 unordered access view dimension {} is not supported yet",
+                other.0
+            ));
+        }
+    }
+    Ok(result)
+}
+
 pub(super) enum WindowsViewDesc {
     RenderTarget(D3D11_RENDER_TARGET_VIEW_DESC),
     DepthStencil(D3D11_DEPTH_STENCIL_VIEW_DESC),

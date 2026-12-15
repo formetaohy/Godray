@@ -295,6 +295,146 @@ fn sample_commands() -> Vec<md::Command> {
         md::Command::GenerateMips(id(7)),
         md::Command::ClearState,
         md::Command::Flush,
+        md::Command::SwapDeviceContextState { state: id(41) },
+        md::Command::SignalFence {
+            fence: id(42),
+            value: 7,
+        },
+        md::Command::WaitFence {
+            fence: id(42),
+            value: 6,
+        },
+        md::Command::Flush1 { context_type: 2 },
+        md::Command::SetHardwareProtectionState { enabled: true },
+        md::Command::UpdateTileMappings {
+            update: md::TileMappingUpdate {
+                resource: id(2),
+                regions: vec![md::TileMappingRegion {
+                    start: md::TileCoordinate {
+                        x: 1,
+                        y: 2,
+                        z: 3,
+                        subresource: 4,
+                    },
+                    size: md::TileRegionSize {
+                        num_tiles: 5,
+                        use_box: true,
+                        width: 6,
+                        height: 7,
+                        depth: 8,
+                    },
+                }],
+                tile_pool: Some(id(9)),
+                ranges: vec![md::TileMappingRange {
+                    flags: 1,
+                    tile_pool_start_offset: 2,
+                    tile_count: 3,
+                }],
+                flags: 4,
+            },
+        },
+        md::Command::CopyTileMappings {
+            copy: md::TileMappingCopy {
+                destination: id(2),
+                destination_coordinate: md::TileCoordinate {
+                    x: 3,
+                    y: 4,
+                    z: 5,
+                    subresource: 6,
+                },
+                source: id(3),
+                source_coordinate: md::TileCoordinate {
+                    x: 7,
+                    y: 8,
+                    z: 9,
+                    subresource: 10,
+                },
+                region_size: md::TileRegionSize {
+                    num_tiles: 11,
+                    use_box: false,
+                    width: 12,
+                    height: 13,
+                    depth: 14,
+                },
+                flags: 15,
+            },
+        },
+        md::Command::CopyTiles {
+            tiled_resource: id(2),
+            tile_region_start: md::TileCoordinate {
+                x: 0,
+                y: 1,
+                z: 2,
+                subresource: 3,
+            },
+            tile_region_size: md::TileRegionSize {
+                num_tiles: 4,
+                use_box: true,
+                width: 1,
+                height: 2,
+                depth: 3,
+            },
+            buffer: id(3),
+            buffer_start_offset: 65536,
+            flags: 2,
+        },
+        md::Command::UpdateTiles {
+            destination: id(2),
+            tile_region_start: md::TileCoordinate {
+                x: 1,
+                y: 1,
+                z: 0,
+                subresource: 0,
+            },
+            tile_region_size: md::TileRegionSize {
+                num_tiles: 1,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+            data: vec![1, 2, 3, 4],
+            flags: 1,
+        },
+        md::Command::ResizeTilePool {
+            tile_pool: id(9),
+            new_size: 131072,
+        },
+        md::Command::TiledResourceBarrier {
+            before: Some(id(2)),
+            after: Some(id(7)),
+        },
+        md::Command::SetMarker {
+            label: "mark".to_owned(),
+            data: 5,
+        },
+        md::Command::BeginEvent {
+            label: "pass".to_owned(),
+            data: 6,
+        },
+        md::Command::EndEvent,
+        md::Command::WriteSubresource {
+            resource: id(2),
+            subresource: 1,
+            destination_box: Some(Box3D {
+                left: 0,
+                top: 1,
+                front: 0,
+                right: 2,
+                bottom: 3,
+                back: 1,
+            }),
+            data: vec![8, 9],
+        },
+        md::Command::AcquireKeyedMutex {
+            resource: id(2),
+            key: 11,
+            milliseconds: 100,
+        },
+        md::Command::ReleaseKeyedMutex {
+            resource: id(2),
+            key: 12,
+        },
     ]
 }
 
@@ -535,6 +675,86 @@ fn direct3d11_records_round_trip_every_variant() {
             context_type: 0,
         },
         predicate: true,
+    });
+    round_trip(md::Record::Counter {
+        id: id(33),
+        desc: md::CounterDesc {
+            counter: 0x4000_0000,
+            misc_flags: 1,
+        },
+    });
+    round_trip(md::Record::ContextState {
+        id: id(34),
+        desc: md::ContextStateDesc {
+            flags: 1,
+            feature_levels: vec![0xb000, 0xb100],
+            sdk_version: 7,
+            emulated_interface: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+            chosen_feature_level: 0xb100,
+        },
+    });
+    round_trip(md::Record::Fence {
+        id: id(35),
+        desc: md::FenceDesc {
+            initial_value: 9,
+            flags: 2,
+            shared: true,
+        },
+    });
+    round_trip(md::Record::TileMapping {
+        frame: 0,
+        operation: md::TileMappingOperation::Update(md::TileMappingUpdate {
+            resource: id(2),
+            regions: vec![md::TileMappingRegion {
+                start: md::TileCoordinate {
+                    x: 1,
+                    y: 2,
+                    z: 3,
+                    subresource: 4,
+                },
+                size: md::TileRegionSize {
+                    num_tiles: 1,
+                    use_box: false,
+                    width: 0,
+                    height: 0,
+                    depth: 0,
+                },
+            }],
+            tile_pool: Some(id(9)),
+            ranges: vec![md::TileMappingRange {
+                flags: 0,
+                tile_pool_start_offset: 0,
+                tile_count: 1,
+            }],
+            flags: 0,
+        }),
+    });
+    round_trip(md::Record::TileMapping {
+        frame: 1,
+        operation: md::TileMappingOperation::Copy(md::TileMappingCopy {
+            destination: id(2),
+            destination_coordinate: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            source: id(3),
+            source_coordinate: md::TileCoordinate {
+                x: 1,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            region_size: md::TileRegionSize {
+                num_tiles: 1,
+                use_box: true,
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            flags: 1,
+        }),
     });
     round_trip(md::Record::CommandList {
         id: id(40),

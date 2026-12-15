@@ -13,7 +13,10 @@ pub mod pipeline;
 pub mod resource;
 pub mod view;
 
-pub use command::{Command, StreamOutputTarget, VertexBufferSlot};
+pub use command::{
+    Command, StreamOutputTarget, TileCoordinate, TileMappingCopy, TileMappingOperation,
+    TileMappingRange, TileMappingRegion, TileMappingUpdate, TileRegionSize, VertexBufferSlot,
+};
 pub use pipeline::{
     BlendDesc, DepthStencilDesc, InputElement, InputLayout, RasterizerDesc, RenderTargetBlendDesc,
     SamplerDesc, Shader, ShaderStage, StateObject, StencilOpDesc, StreamOutputDeclaration,
@@ -126,6 +129,103 @@ impl DeviceInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterDesc {
+    pub counter: u32,
+    pub misc_flags: u32,
+}
+
+impl CounterDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.counter);
+        writer.u32(self.misc_flags);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            counter: reader.u32()?,
+            misc_flags: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextStateDesc {
+    pub flags: u32,
+    pub feature_levels: Vec<u32>,
+    pub sdk_version: u32,
+    pub emulated_interface: Option<[u8; 16]>,
+    pub chosen_feature_level: u32,
+}
+
+impl ContextStateDesc {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
+        crate::codec::put_vec(writer, &self.feature_levels, |writer, level| {
+            writer.u32(*level);
+            Ok(())
+        })?;
+        writer.u32(self.sdk_version);
+        match self.emulated_interface {
+            Some(bytes) => {
+                writer.bool(true);
+                for byte in bytes {
+                    writer.u8(byte);
+                }
+            }
+            None => writer.bool(false),
+        }
+        writer.u32(self.chosen_feature_level);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let flags = reader.u32()?;
+        let feature_levels = crate::codec::get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let sdk_version = reader.u32()?;
+        let emulated_interface = if reader.bool()? {
+            let mut bytes = [0u8; 16];
+            for byte in &mut bytes {
+                *byte = reader.u8()?;
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let chosen_feature_level = reader.u32()?;
+        Ok(Self {
+            flags,
+            feature_levels,
+            sdk_version,
+            emulated_interface,
+            chosen_feature_level,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FenceDesc {
+    pub initial_value: u64,
+    pub flags: u32,
+    pub shared: bool,
+}
+
+impl FenceDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.initial_value);
+        writer.u32(self.flags);
+        writer.bool(self.shared);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            initial_value: reader.u64()?,
+            flags: reader.u32()?,
+            shared: reader.bool()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -154,6 +254,22 @@ pub enum Record {
         id: ObjectId,
         desc: QueryDesc,
         predicate: bool,
+    },
+    Counter {
+        id: ObjectId,
+        desc: CounterDesc,
+    },
+    ContextState {
+        id: ObjectId,
+        desc: ContextStateDesc,
+    },
+    Fence {
+        id: ObjectId,
+        desc: FenceDesc,
+    },
+    TileMapping {
+        frame: u32,
+        operation: TileMappingOperation,
     },
     CommandList {
         id: ObjectId,
@@ -194,6 +310,10 @@ impl Record {
             Self::View { .. } => ids::D3D11_VIEW,
             Self::State { .. } => ids::D3D11_STATE,
             Self::Query { .. } => ids::D3D11_QUERY,
+            Self::Counter { .. } => ids::D3D11_COUNTER,
+            Self::ContextState { .. } => ids::D3D11_CONTEXT_STATE,
+            Self::Fence { .. } => ids::D3D11_FENCE,
+            Self::TileMapping { .. } => ids::D3D11_TILE_MAPPING,
             Self::CommandList { .. } => ids::D3D11_COMMAND_LIST,
             Self::Swapchain { .. } => ids::D3D11_SWAPCHAIN,
             Self::FrameBegin(_) => ids::D3D11_FRAME_BEGIN,
@@ -253,6 +373,22 @@ impl Record {
                 writer.u32(id.raw());
                 desc.encode(&mut writer);
                 writer.bool(*predicate);
+            }
+            Self::Counter { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::ContextState { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer)?;
+            }
+            Self::Fence { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::TileMapping { frame, operation } => {
+                writer.u32(*frame);
+                operation.encode(&mut writer)?;
             }
             Self::CommandList { id, list } => {
                 writer.u32(id.raw());
@@ -326,6 +462,26 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 desc: QueryDesc::decode(&mut reader)?,
                 predicate: reader.bool()?,
+            }
+        } else if id == ids::D3D11_COUNTER {
+            Self::Counter {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: CounterDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D11_CONTEXT_STATE {
+            Self::ContextState {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: ContextStateDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D11_FENCE {
+            Self::Fence {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: FenceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D11_TILE_MAPPING {
+            Self::TileMapping {
+                frame: reader.u32()?,
+                operation: TileMappingOperation::decode(&mut reader)?,
             }
         } else if id == ids::D3D11_COMMAND_LIST {
             Self::CommandList {

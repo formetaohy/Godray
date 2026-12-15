@@ -5,7 +5,8 @@ use lampas_image::PixelFormat;
 use lampas_model::direct3d::Box3D;
 use lampas_model::direct3d11 as md;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIKeyedMutex_Vtbl};
+use windows::core::{GUID, HRESULT, Interface};
 
 use super::translate::{
     buffer_desc_to_windows, texture1d_desc_to_windows, texture2d_desc_to_windows,
@@ -149,6 +150,73 @@ unsafe fn create_staging(
             Ok(ID3D11Resource::from(resource))
         }
     }
+}
+
+pub(super) fn content_readable(desc: &md::ResourceDesc) -> bool {
+    !matches!(
+        &desc.kind,
+        md::ResourceKind::Buffer(buffer)
+            if buffer.misc_flags & D3D11_RESOURCE_MISC_TILE_POOL.0 as u32 != 0
+    )
+}
+
+fn resource_misc_flags(desc: &md::ResourceDesc) -> u32 {
+    match &desc.kind {
+        md::ResourceKind::Buffer(value) => value.misc_flags,
+        md::ResourceKind::Texture1D(value) => value.misc_flags,
+        md::ResourceKind::Texture2D(value) => value.misc_flags,
+        md::ResourceKind::Texture3D(value) => value.misc_flags,
+    }
+}
+
+fn query_keyed_mutex(inner: *mut c_void) -> Option<IDXGIKeyedMutex> {
+    let original = unsafe { *(inner as *const *const usize) };
+    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(*original) };
+    let mut output: *mut c_void = std::ptr::null_mut();
+    let result = unsafe { query(inner, &IDXGIKeyedMutex::IID, &mut output) };
+    if result.0 < 0 || output.is_null() {
+        None
+    } else {
+        Some(unsafe { IDXGIKeyedMutex::from_raw(output) })
+    }
+}
+
+pub(super) unsafe fn read_contents_keyed(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    resource: *mut c_void,
+    desc: &md::ResourceDesc,
+    key: u64,
+) -> Result<Vec<u8>, String> {
+    let has_keyed_mutex =
+        resource_misc_flags(desc) & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32 != 0;
+    let mutex = if has_keyed_mutex {
+        query_keyed_mutex(resource)
+    } else {
+        None
+    };
+    let Some(mutex) = mutex else {
+        return unsafe { read_contents(device, context, resource, desc) };
+    };
+    let raw = Interface::as_raw(&mutex);
+    let vtable = unsafe { &**(raw as *const *const IDXGIKeyedMutex_Vtbl) };
+    let acquired = unsafe { (vtable.AcquireSync)(raw, key, 0) };
+    if acquired.0 < 0 {
+        return Err(format!(
+            "Direct3D 11 could not acquire keyed mutex key {key} to read content: 0x{:08x}",
+            acquired.0
+        ));
+    }
+    let outcome = unsafe { read_contents(device, context, resource, desc) };
+    let released = unsafe { (vtable.ReleaseSync)(raw, key) };
+    if released.0 < 0 && outcome.is_ok() {
+        return Err(format!(
+            "Direct3D 11 could not release keyed mutex key {key} after reading content: 0x{:08x}",
+            released.0
+        ));
+    }
+    outcome
 }
 
 pub(super) unsafe fn read_contents(

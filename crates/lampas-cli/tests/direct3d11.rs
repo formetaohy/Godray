@@ -461,3 +461,278 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
             .is_file()
     );
 }
+
+#[test]
+fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
+    let dir = TempDir::new("extended");
+    let capture = dir.path().join("capture.lcap");
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xb000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 65536,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0x20000,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 8,
+                    cpu_access_flags: 0,
+                    misc_flags: 0x40000,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Counter {
+            id: id(3),
+            desc: md::CounterDesc {
+                counter: 0x40000000,
+                misc_flags: 0,
+            },
+        },
+        md::Record::ContextState {
+            id: id(4),
+            desc: md::ContextStateDesc {
+                flags: 0,
+                feature_levels: vec![0xb000],
+                sdk_version: 7,
+                emulated_interface: Some([1; 16]),
+                chosen_feature_level: 0xb000,
+            },
+        },
+        md::Record::Fence {
+            id: id(5),
+            desc: md::FenceDesc {
+                initial_value: 0,
+                flags: 0,
+                shared: false,
+            },
+        },
+        md::Record::TileMapping {
+            frame: 0,
+            operation: md::TileMappingOperation::Update(md::TileMappingUpdate {
+                resource: id(2),
+                regions: vec![md::TileMappingRegion {
+                    start: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    size: md::TileRegionSize {
+                        num_tiles: 1,
+                        use_box: false,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                }],
+                tile_pool: Some(id(1)),
+                ranges: vec![md::TileMappingRange {
+                    flags: 0,
+                    tile_pool_start_offset: 0,
+                    tile_count: 1,
+                }],
+                flags: 0,
+            }),
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SwapDeviceContextState { state: id(4) },
+                md::Command::SignalFence {
+                    fence: id(5),
+                    value: 2,
+                },
+                md::Command::WaitFence {
+                    fence: id(5),
+                    value: 1,
+                },
+                md::Command::Flush1 { context_type: 2 },
+                md::Command::SetHardwareProtectionState { enabled: false },
+                md::Command::UpdateTileMappings {
+                    update: md::TileMappingUpdate {
+                        resource: id(2),
+                        regions: Vec::new(),
+                        tile_pool: Some(id(1)),
+                        ranges: Vec::new(),
+                        flags: 0,
+                    },
+                },
+                md::Command::CopyTileMappings {
+                    copy: md::TileMappingCopy {
+                        destination: id(2),
+                        destination_coordinate: md::TileCoordinate {
+                            x: 0,
+                            y: 0,
+                            z: 0,
+                            subresource: 0,
+                        },
+                        source: id(2),
+                        source_coordinate: md::TileCoordinate {
+                            x: 0,
+                            y: 0,
+                            z: 0,
+                            subresource: 0,
+                        },
+                        region_size: md::TileRegionSize {
+                            num_tiles: 1,
+                            use_box: false,
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                        },
+                        flags: 0,
+                    },
+                },
+                md::Command::CopyTiles {
+                    tiled_resource: id(2),
+                    tile_region_start: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    tile_region_size: md::TileRegionSize {
+                        num_tiles: 1,
+                        use_box: false,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                    buffer: id(1),
+                    buffer_start_offset: 0,
+                    flags: 2,
+                },
+                md::Command::UpdateTiles {
+                    destination: id(2),
+                    tile_region_start: md::TileCoordinate {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        subresource: 0,
+                    },
+                    tile_region_size: md::TileRegionSize {
+                        num_tiles: 1,
+                        use_box: false,
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                    data: vec![1; 8],
+                    flags: 1,
+                },
+                md::Command::ResizeTilePool {
+                    tile_pool: id(1),
+                    new_size: 131072,
+                },
+                md::Command::TiledResourceBarrier {
+                    before: Some(id(2)),
+                    after: None,
+                },
+                md::Command::BeginEvent {
+                    label: "pass".to_owned(),
+                    data: 1,
+                },
+                md::Command::SetMarker {
+                    label: "point".to_owned(),
+                    data: 2,
+                },
+                md::Command::EndEvent,
+                md::Command::WriteSubresource {
+                    resource: id(2),
+                    subresource: 0,
+                    destination_box: None,
+                    data: vec![3; 8],
+                },
+                md::Command::AcquireKeyedMutex {
+                    resource: id(2),
+                    key: 4,
+                    milliseconds: 10,
+                },
+                md::Command::ReleaseKeyedMutex {
+                    resource: id(2),
+                    key: 5,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    for expected in [
+        "counters 1",
+        "contextStates 1",
+        "fences 1",
+        "tileMappings 1",
+    ] {
+        assert!(summary.text.contains(expected), "{}", summary.text);
+    }
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    for expected in [
+        "swap-context-state 4",
+        "signal-fence 5 2",
+        "wait-fence 5 1",
+        "flush1 2",
+        "hardware-protection false",
+        "tile-mappings resource 2 regions 0 ranges 0",
+        "copy-tile-mappings 2 -> 2",
+        "copy-tiles 2 <- 1 flags 0x2",
+        "update-tiles 2 tiles 1 bytes 8 flags 0x1",
+        "resize-tile-pool 1 131072",
+        "tiled-resource-barrier 2 -> none",
+        "begin-event \"pass\" 1",
+        "marker \"point\" 2",
+        "end-event",
+        "write-subresource 2#0 bytes 8",
+        "acquire-keyed-mutex 2 key 4 timeout 10",
+        "release-keyed-mutex 2 key 5",
+        "events 17",
+    ] {
+        assert!(
+            events.text.contains(expected),
+            "missing {expected:?} in {}",
+            events.text
+        );
+    }
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(
+        validate.text.contains("tileMappings 1"),
+        "{}",
+        validate.text
+    );
+}
