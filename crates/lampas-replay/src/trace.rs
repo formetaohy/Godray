@@ -1,7 +1,8 @@
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, EventKind, Frame};
 use lampas_model::vulkan::Object;
-use lampas_shader::trace::{self, Invocation, TraceConfig, TracePoint, TraceRecord, TraceStage};
+pub use lampas_shader::trace::Trace;
+use lampas_shader::trace::{self, Invocation, TraceConfig, TraceStage};
 
 use crate::error::Error;
 use crate::instrument::InstrumentedModule;
@@ -17,17 +18,6 @@ pub struct TraceInstrumentation {
     pub end: u32,
     pub command: (u32, u32),
     pub instrumentation: crate::instrument::Instrumentation,
-}
-
-pub struct Trace {
-    pub pipeline: ObjectId,
-    pub shader: ObjectId,
-    pub stage: TraceStage,
-    pub invocation: Invocation,
-    pub points: Vec<TracePoint>,
-    pub records: Vec<TraceRecord>,
-    pub capacity: u32,
-    pub truncated: bool,
 }
 
 pub fn trace(

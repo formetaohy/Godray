@@ -1,3 +1,8 @@
+pub mod trace;
+
+mod checksum;
+mod mnemonics;
+
 const OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY: u32 = 92;
 const OPCODE_CUSTOM_DATA: u32 = 53;
 

@@ -1545,3 +1545,22 @@ fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
         );
     }
 }
+
+#[test]
+fn shader_trace_rejects_unsupported_direct3d11_stage() {
+    let dir = TempDir::new("trace-stage");
+    let capture = dir.path().join("capture.lmp");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!(
+        "shader-trace {quoted_capture} 1 --stage vertex --vertex 0"
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("Direct3D 11 shader trace supports only fragment and compute stages"),
+        "{}",
+        reply.text
+    );
+}

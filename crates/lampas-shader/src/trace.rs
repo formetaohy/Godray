@@ -1,3 +1,4 @@
+use lampas_core::ObjectId;
 use rspirv::binary::Disassemble;
 use rspirv::dr::{Block, Instruction, Operand};
 use rspirv::spirv::{
@@ -252,6 +253,17 @@ pub struct Instrumented {
     pub points: Vec<TracePoint>,
     pub spec_id: u32,
     pub capacity: u32,
+}
+
+pub struct Trace {
+    pub pipeline: ObjectId,
+    pub shader: ObjectId,
+    pub stage: TraceStage,
+    pub invocation: Invocation,
+    pub points: Vec<TracePoint>,
+    pub records: Vec<TraceRecord>,
+    pub capacity: u32,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

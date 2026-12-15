@@ -28,7 +28,7 @@ fn windows_error(message: impl Into<String>) -> Error {
 
 const SHARED_RESOURCE_FLAGS: u32 = 0x2 | 0x100 | 0x800 | 0x100000 | 0x200000;
 
-type EventEditMap<'a> = BTreeMap<u32, Vec<(ObjectId, &'a [u8])>>;
+pub(super) type EventEditMap<'a> = BTreeMap<u32, Vec<(ObjectId, &'a [u8])>>;
 
 fn replay_resource_desc(desc: &md::ResourceDesc) -> md::ResourceDesc {
     let mut desc = desc.clone();
@@ -349,9 +349,18 @@ enum AppliedVariant {
     },
 }
 
-struct Scene {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+pub(super) struct SceneTrace {
+    pub(super) stage: md::ShaderStage,
+    pub(super) shader: ObjectId,
+    pub(super) alternate: *mut c_void,
+    pub(super) uav: ID3D11UnorderedAccessView,
+    pub(super) slot: u32,
+    pub(super) event: usize,
+}
+
+pub(super) struct Scene {
+    pub(super) device: ID3D11Device,
+    pub(super) context: ID3D11DeviceContext,
     resources: BTreeMap<ObjectId, (md::ResourceDesc, ResourceHandle)>,
     class_linkages: BTreeMap<ObjectId, ID3D11ClassLinkage>,
     class_instances: BTreeMap<ObjectId, ID3D11ClassInstance>,
@@ -368,10 +377,11 @@ struct Scene {
     info_queue: Option<ID3D11InfoQueue>,
     bound: BoundState,
     variant_states: Vec<StateHandle>,
+    pub(super) trace: Option<SceneTrace>,
 }
 
 impl Scene {
-    fn new(capture: &Capture, validate: bool) -> Result<Self, Error> {
+    pub(super) fn new(capture: &Capture, validate: bool) -> Result<Self, Error> {
         let feature_level = capture
             .device
             .as_ref()
@@ -432,6 +442,7 @@ impl Scene {
             info_queue,
             bound: BoundState::default(),
             variant_states: Vec::new(),
+            trace: None,
         };
         scene.create_resources(capture)?;
         scene.create_class_linkages(capture)?;
@@ -1425,7 +1436,11 @@ impl Scene {
         Ok(())
     }
 
-    fn apply_initial_tile_mappings(&self, capture: &Capture, frame: u32) -> Result<(), Error> {
+    pub(super) fn apply_initial_tile_mappings(
+        &self,
+        capture: &Capture,
+        frame: u32,
+    ) -> Result<(), Error> {
         for (record_frame, operation) in &capture.tile_mappings {
             if *record_frame >= frame {
                 continue;
@@ -1671,7 +1686,7 @@ impl Scene {
         Ok(())
     }
 
-    fn upload_start(&self, capture: &Capture, frame: u32) -> Result<(), Error> {
+    pub(super) fn upload_start(&self, capture: &Capture, frame: u32) -> Result<(), Error> {
         for (&(candidate, resource, stage), data) in &capture.contents {
             if candidate != frame || stage != lampas_model::ContentStage::Start {
                 continue;
@@ -1911,7 +1926,7 @@ impl Scene {
         Ok(())
     }
 
-    fn execute_commands(
+    pub(super) fn execute_commands(
         &mut self,
         capture: &Capture,
         context: &ID3D11DeviceContext,
@@ -1941,6 +1956,36 @@ impl Scene {
             }
             let event = index as u32 + 1;
             let is_main_context = context_raw == Interface::as_raw(&self.context);
+            if is_main_context
+                && let Some(trace) = self.trace.as_ref()
+                && index + 1 == trace.event
+            {
+                let uav_raw = Interface::as_raw(&trace.uav);
+                match trace.stage {
+                    md::ShaderStage::Pixel => unsafe {
+                        (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                            context_raw,
+                            D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            trace.slot,
+                            1,
+                            &uav_raw,
+                            std::ptr::null(),
+                        );
+                    },
+                    md::ShaderStage::Compute => unsafe {
+                        (vtable.CSSetUnorderedAccessViews)(
+                            context_raw,
+                            trace.slot,
+                            1,
+                            &uav_raw,
+                            std::ptr::null(),
+                        );
+                    },
+                    _ => {}
+                }
+            }
             let active_variant = variant.filter(|target| target.event == event);
             let applied = match active_variant {
                 Some(target) if is_main_context && is_draw_command(command) => {
@@ -2027,7 +2072,21 @@ impl Scene {
                     class_instances,
                 } => {
                     let raw = match shader {
-                        Some(id) => self.shader_raw(*id, *stage)?,
+                        Some(id) => {
+                            if let Some(trace) = self.trace.as_ref()
+                                && *stage == trace.stage
+                                && *id == trace.shader
+                            {
+                                if !class_instances.is_empty() {
+                                    return Err(windows_error(
+                                        "Direct3D 11 shader trace cannot substitute a class-linked shader",
+                                    ));
+                                }
+                                trace.alternate
+                            } else {
+                                self.shader_raw(*id, *stage)?
+                            }
+                        }
                         None => std::ptr::null_mut(),
                     };
                     let mut instance_pointers = Vec::with_capacity(class_instances.len());
@@ -3264,7 +3323,7 @@ impl Scene {
         Ok(())
     }
 
-    fn validation(&self) -> Option<ValidationReport> {
+    pub(super) fn validation(&self) -> Option<ValidationReport> {
         let queue = self.info_queue.as_ref()?;
         let count = unsafe { queue.GetNumStoredMessages() };
         let mut report = ValidationReport::default();
@@ -3371,7 +3430,7 @@ fn update_bound_state(
     Ok(())
 }
 
-fn is_draw_command(command: &md::Command) -> bool {
+pub(super) fn is_draw_command(command: &md::Command) -> bool {
     matches!(
         command,
         md::Command::Draw { .. }
@@ -3397,7 +3456,7 @@ fn stream_output_vertices_per_primitive(
     if shader.stream_output.is_none() {
         return Ok(None);
     }
-    let vertices = crate::dxbc::geometry_output_vertices_per_primitive(&shader.bytecode)
+    let vertices = lampas_shader::dxbc::geometry_output_vertices_per_primitive(&shader.bytecode)
         .ok_or_else(|| {
             windows_error(format!(
                 "Direct3D 11 geometry shader {} stream output topology cannot be decoded",

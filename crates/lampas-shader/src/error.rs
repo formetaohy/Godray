@@ -64,6 +64,10 @@ pub enum Error {
     TraceEntry { function: u32 },
     #[error("shader input variable %{variable} has no typed pointer pointee")]
     TraceInput { variable: u32 },
+    #[error("dxbc bytecode is malformed: {0}")]
+    DxbcMalformed(&'static str),
+    #[error("dxbc instrumentation cannot handle {0}")]
+    DxbcUnsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

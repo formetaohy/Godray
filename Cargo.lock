@@ -652,6 +652,7 @@ dependencies = [
  "lampas-format",
  "lampas-image",
  "lampas-model",
+ "lampas-shader",
  "thiserror",
  "windows",
 ]
@@ -780,6 +781,7 @@ dependencies = [
 name = "lampas-shader"
 version = "0.1.0"
 dependencies = [
+ "lampas-core",
  "rspirv",
  "thiserror",
 ]

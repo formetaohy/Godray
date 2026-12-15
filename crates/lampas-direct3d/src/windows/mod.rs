@@ -29,7 +29,7 @@ pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use d3d11::{
     profile as profile_d3d11, read_stream_output_vertices as read_stream_output_vertices_d3d11,
-    replay as replay_d3d11,
+    replay as replay_d3d11, shader_trace as shader_trace_d3d11,
 };
 #[cfg(windows)]
 pub use inject::spawn_captured;
@@ -198,5 +198,20 @@ pub fn replay_d3d11(
 ) -> Result<ReplayOutcome, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 11 replay is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn shader_trace_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: lampas_model::direct3d11::ShaderStage,
+    _invocation: lampas_shader::trace::Invocation,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 shader trace is only available on Windows".to_owned(),
     ))
 }

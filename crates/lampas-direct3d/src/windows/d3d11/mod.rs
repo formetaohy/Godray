@@ -2,6 +2,7 @@ mod capture;
 mod content;
 mod msaa;
 mod replay;
+mod trace;
 mod translate;
 
 pub(crate) use capture::{
@@ -9,6 +10,7 @@ pub(crate) use capture::{
     create_device_and_swap_chain_hook, create_device_hook,
 };
 pub use replay::{profile, read_stream_output_vertices, replay};
+pub use trace::shader_trace;
 
 pub(crate) fn device_active() -> bool {
     capture::device_active()

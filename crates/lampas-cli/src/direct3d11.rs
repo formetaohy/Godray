@@ -519,7 +519,61 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             Ok(Some(lampas_query_adapter::direct3d11::timing_text()))
         }
         Command::Minimize { capture, .. } => unsupported_if_direct3d11(capture, "minimize"),
-        Command::ShaderTrace { capture, .. } => unsupported_if_direct3d11(capture, "shader-trace"),
+        Command::ShaderTrace {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
+            records,
+            validate,
+            frame,
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let shader_stage = match stage {
+                crate::ShaderTraceArg::Fragment => md::ShaderStage::Pixel,
+                crate::ShaderTraceArg::Compute => md::ShaderStage::Compute,
+                _ => {
+                    return Err(d3d_error(
+                        "Direct3D 11 shader trace supports only fragment and compute stages",
+                    ));
+                }
+            };
+            if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
+                return Err(Error::ShaderTraceRecords {
+                    max: lampas_shader::trace::MAX_CAPACITY,
+                });
+            }
+            let invocation = crate::trace_invocation(
+                *stage,
+                pixel.as_deref(),
+                *vertex,
+                *instance,
+                invocation.as_deref(),
+                *primitive,
+                *invocation_index,
+                tess_coord.as_deref(),
+            )?;
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            let trace = lampas_direct3d::windows::shader_trace_d3d11(
+                &data,
+                index,
+                *event,
+                shader_stage,
+                invocation,
+                *validate,
+                *records,
+            )?;
+            Ok(Some(crate::report::shader_trace(&trace)))
+        }
         Command::Diff { .. } => Ok(None),
         Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
             Ok(None)
