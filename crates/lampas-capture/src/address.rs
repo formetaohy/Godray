@@ -3,6 +3,8 @@ use std::ffi::c_void;
 use ash::vk;
 
 pub const STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO: i32 = 1_000_318_004;
+pub const STRUCTURE_TYPE_BEGIN_CUSTOM_RESOLVE_INFO_EXT: i32 = 1_000_628_001;
+pub const STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT: i32 = 1_000_628_002;
 pub const STRUCTURE_TYPE_RENDER_PASS_TILE_SHADING_CREATE_INFO_QCOM: i32 = 1_000_309_002;
 pub const STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI: i32 = 1_000_369_000;
 pub const STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT: i32 = 1_000_318_013;
@@ -254,6 +256,26 @@ pub type FnCreateAccelerationStructure2 = unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnCmdSetDepthClampRange =
     unsafe extern "system" fn(vk::CommandBuffer, DepthClampMode, *const DepthClampRange);
+
+#[repr(C)]
+pub struct BeginCustomResolveInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+}
+
+#[repr(C)]
+pub struct CustomResolveCreateInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub custom_resolve: vk::Bool32,
+    pub color_attachment_count: u32,
+    pub p_color_attachment_formats: *const vk::Format,
+    pub depth_attachment_format: vk::Format,
+    pub stencil_attachment_format: vk::Format,
+}
+
+pub type FnCmdBeginCustomResolve =
+    unsafe extern "system" fn(vk::CommandBuffer, *const BeginCustomResolveInfoExt);
 
 #[repr(C)]
 pub struct ConvertCooperativeVectorMatrixInfo {

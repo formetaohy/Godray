@@ -337,6 +337,43 @@ pub unsafe extern "system" fn end_rendering2(
     );
 }
 
+pub unsafe extern "system" fn begin_custom_resolve(
+    command_buffer: vk::CommandBuffer,
+    info: *const crate::address::BeginCustomResolveInfoExt,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_begin_custom_resolve_ext,
+                "vkCmdBeginCustomResolveEXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() || !state::tables().capturing() {
+                return;
+            }
+            let info = unsafe { &*info };
+            if info.s_type != crate::address::STRUCTURE_TYPE_BEGIN_CUSTOM_RESOLVE_INFO_EXT {
+                state::warning_now(format!(
+                    "vkCmdBeginCustomResolveEXT carried structure type {} instead of VkBeginCustomResolveInfoEXT",
+                    info.s_type
+                ));
+                return;
+            }
+            if !info.p_next.is_null() {
+                state::warning_now(
+                    "vkCmdBeginCustomResolveEXT carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            crate::emit::render::begin_custom_resolve(entry);
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn bind_pipeline(
     command_buffer: vk::CommandBuffer,
     bind_point: vk::PipelineBindPoint,

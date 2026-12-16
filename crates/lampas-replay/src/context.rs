@@ -291,6 +291,7 @@ pub struct OptionalCommands {
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
+    pub cmd_begin_custom_resolve_ext: Option<crate::address::FnCmdBeginCustomResolve>,
     pub write_resource_descriptors: Option<FnWriteResourceDescriptors>,
     pub write_sampler_descriptors: Option<FnWriteSamplerDescriptors>,
     pub register_custom_border_color: Option<FnRegisterCustomBorderColor>,

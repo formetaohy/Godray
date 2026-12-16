@@ -1070,6 +1070,24 @@ fn pipeline_static_lines(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> V
     if let Some(enable) = pipeline.representative_fragment_test {
         lines.push(format!("representativeTest on={}", flag(enable)));
     }
+    if let Some(resolve) = &pipeline.custom_resolve {
+        lines.push(format!(
+            "customResolve on={} color={} depth={} stencil={}",
+            flag(resolve.enabled),
+            if resolve.color_formats.is_empty() {
+                "-".to_owned()
+            } else {
+                resolve
+                    .color_formats
+                    .iter()
+                    .map(|format| format!("{format:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+            resolve.depth_format,
+            resolve.stencil_format
+        ));
+    }
     lines
 }
 

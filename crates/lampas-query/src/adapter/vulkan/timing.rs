@@ -1,7 +1,146 @@
 use crate::{TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan};
-use lampas_frame::{Capture, Frame};
+use lampas_frame::{Capture, Frame, FrameOp};
+use lampas_model::vulkan::PresentTimingRequest;
+use lampas_model::vulkan::present_timing::PresentTimingEvent;
 
 use crate::adapter::format::{decimal, quote, short};
+
+fn present_timing_request_text(
+    out: &mut String,
+    sequence: u64,
+    swapchain: lampas_core::ObjectId,
+    present_id: u64,
+    timing: &PresentTimingRequest,
+) {
+    out.push_str(&format!(
+        "present-request seq={sequence} swapchain=#{} present-id={present_id} flags=0x{:x} target={} domain-id={} stages=0x{:x} target-stage=0x{:x}\n",
+        swapchain.raw(),
+        timing.flags,
+        timing.target_time,
+        timing.time_domain_id,
+        timing.present_stage_queries,
+        timing.target_time_domain_present_stage
+    ));
+}
+
+fn present_timing_text(capture: &Capture, frame: &Frame) -> String {
+    let mut out = String::new();
+    let mut count = capture.present_timing.len();
+    let mut requests = String::new();
+    for operation in capture.frame_ops_for(frame.frame) {
+        if let FrameOp::Present(present) = operation {
+            for entry in &present.swapchains {
+                if let Some(timing) = &entry.timing {
+                    present_timing_request_text(
+                        &mut requests,
+                        present.sequence,
+                        entry.swapchain,
+                        present.present_id,
+                        timing,
+                    );
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return out;
+    }
+    out.push_str(&requests);
+    out.push_str(&format!(
+        "present-timings {}\n",
+        capture.present_timing.len()
+    ));
+    for event in &capture.present_timing {
+        match event {
+            PresentTimingEvent::QueueSize {
+                swapchain,
+                result,
+                size,
+            } => {
+                out.push_str(&format!(
+                    "present-queue swapchain=#{} result={} size={size}\n",
+                    swapchain.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result)
+                ));
+            }
+            PresentTimingEvent::TimingProperties {
+                swapchain,
+                result,
+                counter,
+                refresh_duration,
+                refresh_interval,
+            } => {
+                out.push_str(&format!(
+                    "present-properties swapchain=#{} result={} counter={} refresh-duration={} refresh-interval={}\n",
+                    swapchain.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result),
+                    counter.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
+                    refresh_duration
+                        .map(|value| format!("{value}ns"))
+                        .unwrap_or_else(|| "-".to_owned()),
+                    refresh_interval
+                        .map(|value| format!("{value}ns"))
+                        .unwrap_or_else(|| "-".to_owned())
+                ));
+            }
+            PresentTimingEvent::TimeDomains {
+                swapchain,
+                result,
+                counter,
+                domains,
+            } => {
+                let domains = domains
+                    .iter()
+                    .map(|entry| format!("{}:{}", entry.time_domain, entry.time_domain_id))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out.push_str(&format!(
+                    "present-domains swapchain=#{} result={} counter={} domains={}\n",
+                    swapchain.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result),
+                    counter
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    if domains.is_empty() { "-" } else { &domains }
+                ));
+            }
+            PresentTimingEvent::PastTimings {
+                swapchain,
+                result,
+                timing_properties_counter,
+                time_domains_counter,
+                timings,
+            } => {
+                out.push_str(&format!(
+                    "present-results swapchain=#{} result={} timing-counter={timing_properties_counter} domains-counter={time_domains_counter} timings={}\n",
+                    swapchain.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result),
+                    timings.len()
+                ));
+                for timing in timings {
+                    let stages = timing
+                        .stages
+                        .iter()
+                        .map(|stage| format!("0x{:x}:{}", stage.stage, stage.time))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    out.push_str(&format!(
+                        "present-result swapchain=#{} present-id={} target={} complete={} domain={} domain-id={} stages={}\n",
+                        swapchain.raw(),
+                        timing.present_id,
+                        timing.target_time,
+                        timing.report_complete,
+                        timing.time_domain,
+                        timing.time_domain_id,
+                        if stages.is_empty() { "-" } else { &stages }
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
 
 pub fn timing(capture: &Capture, frame: &Frame) -> Option<TimingInfo> {
     let source = lampas_frame::Timing::measure(capture, frame)?;
@@ -79,8 +218,12 @@ pub fn timing(capture: &Capture, frame: &Frame) -> Option<TimingInfo> {
 }
 
 pub fn timing_text(capture: &Capture, frame: &Frame) -> String {
+    let present = present_timing_text(capture, frame);
     let Some(timing) = timing(capture, frame) else {
-        return "timing 0\n".to_owned();
+        if present.is_empty() {
+            return "timing 0\n".to_owned();
+        }
+        return format!("timing 0\n{present}");
     };
     let mut out = String::new();
     out.push_str(&format!(
@@ -181,5 +324,123 @@ pub fn timing_text(capture: &Capture, frame: &Frame) -> String {
             entry.query
         ));
     }
+    out.push_str(&present);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_frame::Capture;
+    use lampas_model::vulkan::present_timing::{
+        PastPresentationTiming, PresentStageTime, TimeDomainEntry,
+    };
+    use lampas_model::vulkan::{
+        Object, Present, PresentSwapchain, PresentTimingRequest, Swapchain,
+    };
+
+    #[test]
+    fn timing_text_includes_present_requests_and_queries() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let swapchain = ObjectId::from_raw(3);
+        capture.objects.insert(
+            swapchain,
+            None,
+            "swap".to_owned(),
+            Object::Swapchain(Swapchain {
+                format: 44,
+                extent: [64, 64],
+                image_count: 2,
+                present_mode: 2,
+                present_timing: true,
+            }),
+        );
+        capture.frame_ops.push(FrameOp::Present(Present {
+            sequence: 7,
+            queue: 0,
+            frame_index: 1,
+            present_id: 4,
+            swapchains: vec![PresentSwapchain {
+                swapchain,
+                image: ObjectId::NONE,
+                image_index: 0,
+                timing: Some(PresentTimingRequest {
+                    flags: 1,
+                    target_time: 100,
+                    time_domain_id: 2,
+                    present_stage_queries: 0x3,
+                    target_time_domain_present_stage: 0x1,
+                }),
+            }],
+            waits: Vec::new(),
+        }));
+        capture.frames.push(1);
+        capture.present_timing.push(PresentTimingEvent::QueueSize {
+            swapchain,
+            result: 0,
+            size: 4,
+        });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::TimingProperties {
+                swapchain,
+                result: 0,
+                counter: Some(1),
+                refresh_duration: Some(16_666_666),
+                refresh_interval: Some(16_666_666),
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::TimeDomains {
+                swapchain,
+                result: 0,
+                counter: Some(2),
+                domains: vec![TimeDomainEntry {
+                    time_domain: 1_000_208_000,
+                    time_domain_id: 1,
+                }],
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::PastTimings {
+                swapchain,
+                result: 0,
+                timing_properties_counter: 1,
+                time_domains_counter: 2,
+                timings: vec![PastPresentationTiming {
+                    present_id: 4,
+                    target_time: 100,
+                    stages: vec![PresentStageTime {
+                        stage: 1,
+                        time: 500,
+                    }],
+                    time_domain: 1_000_208_000,
+                    time_domain_id: 1,
+                    report_complete: true,
+                }],
+            });
+        let frame = Frame::build(&capture, 1).unwrap();
+        let text = timing_text(&capture, &frame);
+        assert!(text.contains(
+            "present-request seq=7 swapchain=#3 present-id=4 flags=0x1 target=100 domain-id=2 stages=0x3 target-stage=0x1"
+        ));
+        assert!(text.contains("present-queue swapchain=#3 result=success size=4"));
+        assert!(text.contains(
+            "present-properties swapchain=#3 result=success counter=1 refresh-duration=16666666ns refresh-interval=16666666ns"
+        ));
+        assert!(text.contains(
+            "present-domains swapchain=#3 result=success counter=2 domains=1000208000:1"
+        ));
+        assert!(text.contains(
+            "present-results swapchain=#3 result=success timing-counter=1 domains-counter=2 timings=1"
+        ));
+        assert!(text.contains(
+            "present-result swapchain=#3 present-id=4 target=100 complete=true domain=1000208000 domain-id=1 stages=0x1:500"
+        ));
+        let mut empty = Capture::blank(GraphicsApi::Vulkan);
+        empty.frames.push(1);
+        let empty_frame = Frame::build(&empty, 1).unwrap();
+        assert_eq!(timing_text(&empty, &empty_frame), "timing 0\n");
+    }
 }

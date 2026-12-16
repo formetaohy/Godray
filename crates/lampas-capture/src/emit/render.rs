@@ -259,6 +259,15 @@ pub fn end_rendering(entry: &crate::state::RecordingEntry) {
     });
 }
 
+pub fn begin_custom_resolve(entry: &crate::state::RecordingEntry) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |_state, writer| {
+        writer.u8(tag::BEGIN_CUSTOM_RESOLVE);
+    });
+}
+
 fn sample_location_chain(
     next: *const std::ffi::c_void,
 ) -> Vec<(u32, u32, [u32; 2], Vec<SampleLocation>)> {

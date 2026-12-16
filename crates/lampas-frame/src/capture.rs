@@ -7,10 +7,10 @@ use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, CombinedImageSamplerIndex, Content,
     ContentSnapshot, ContentStage, CustomBorderColorEvent, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DescriptorSetContent, DeviceInfo, DriverState,
-    HostDescriptorWrite, HostEvent, ImageViewAddress, ImageViewHandleKey, InstanceInfo,
-    LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording,
-    RecordingBegin, Submission,
+    DescriptorBindingContent, DescriptorContent, DescriptorSetContent, DeviceFaultEvent,
+    DeviceInfo, DriverState, HostDescriptorWrite, HostEvent, ImageViewAddress, ImageViewHandleKey,
+    InstanceInfo, LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present,
+    PresentTimingEvent, QueueInfo, Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -371,6 +371,8 @@ pub struct Capture {
     pub image_view_addresses: BTreeMap<ObjectId, ImageViewAddress>,
     pub combined_image_sampler_indices: BTreeMap<(u32, u64, u64), u64>,
     pub internal_handles: BTreeMap<lampas_model::vulkan::InternalHandleTarget, u64>,
+    pub device_faults: Vec<DeviceFaultEvent>,
+    pub present_timing: Vec<PresentTimingEvent>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
     pub border_color_events: Vec<CustomBorderColorEvent>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
@@ -728,6 +730,8 @@ impl Capture {
             image_view_addresses: BTreeMap::new(),
             combined_image_sampler_indices: BTreeMap::new(),
             internal_handles: BTreeMap::new(),
+            device_faults: Vec::new(),
+            present_timing: Vec::new(),
             host_descriptor_writes: Vec::new(),
             border_color_events: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
@@ -1194,6 +1198,8 @@ impl Capture {
                         .internal_handles
                         .insert(handle.target, handle.handle);
                 }
+                Record::DeviceFault(fault) => capture.device_faults.push(fault),
+                Record::PresentTiming(timing) => capture.present_timing.push(timing),
                 Record::Indirect2Layout {
                     recording,
                     command,

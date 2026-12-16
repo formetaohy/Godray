@@ -3,6 +3,8 @@ use std::ffi::c_void;
 use ash::vk;
 
 pub const STRUCTURE_TYPE_DEVICE_MEMORY_COPY: i32 = 1_000_318_000;
+pub const STRUCTURE_TYPE_BEGIN_CUSTOM_RESOLVE_INFO_EXT: i32 = 1_000_628_001;
+pub const STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT: i32 = 1_000_628_002;
 pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO: i32 = 1_000_318_001;
 pub const STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY: i32 = 1_000_318_002;
 pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO: i32 = 1_000_318_003;
@@ -99,6 +101,26 @@ pub type FnCmdWriteMarkerToMemoryAmd =
     unsafe extern "system" fn(vk::CommandBuffer, *const MemoryMarkerInfoAmd);
 pub type FnCmdSetDepthClampRange =
     unsafe extern "system" fn(vk::CommandBuffer, i32, *const DepthClampRange);
+
+#[repr(C)]
+pub struct BeginCustomResolveInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+}
+
+#[repr(C)]
+pub struct CustomResolveCreateInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub custom_resolve: vk::Bool32,
+    pub color_attachment_count: u32,
+    pub p_color_attachment_formats: *const vk::Format,
+    pub depth_attachment_format: vk::Format,
+    pub stencil_attachment_format: vk::Format,
+}
+
+pub type FnCmdBeginCustomResolve =
+    unsafe extern "system" fn(vk::CommandBuffer, *const BeginCustomResolveInfoExt);
 
 #[repr(C)]
 pub struct ConvertCooperativeVectorMatrixInfo {

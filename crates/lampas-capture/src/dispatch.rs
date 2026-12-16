@@ -376,6 +376,25 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetCommandBufferInternalHandleNV" => {
             entry(crate::internal_handle::get_command_buffer_internal_handle_nv as *const ())
         }
+        b"vkGetDeviceFaultInfoEXT" => entry(crate::fault::get_device_fault_info_ext as *const ()),
+        b"vkGetDeviceFaultReportsKHR" => {
+            entry(crate::fault::get_device_fault_reports_khr as *const ())
+        }
+        b"vkGetDeviceFaultDebugInfoKHR" => {
+            entry(crate::fault::get_device_fault_debug_info_khr as *const ())
+        }
+        b"vkSetSwapchainPresentTimingQueueSizeEXT" => {
+            entry(crate::present_timing::set_swapchain_present_timing_queue_size as *const ())
+        }
+        b"vkGetSwapchainTimingPropertiesEXT" => {
+            entry(crate::present_timing::get_swapchain_timing_properties as *const ())
+        }
+        b"vkGetSwapchainTimeDomainPropertiesEXT" => {
+            entry(crate::present_timing::get_swapchain_time_domain_properties as *const ())
+        }
+        b"vkGetPastPresentationTimingEXT" => {
+            entry(crate::present_timing::get_past_presentation_timing as *const ())
+        }
         b"vkBuildAccelerationStructuresKHR" => {
             entry(crate::object::build_acceleration_structures as *const ())
         }
@@ -827,6 +846,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdBindResourceHeapEXT" => entry(crate::command::bind_resource_heap as *const ()),
         b"vkCmdBindSamplerHeapEXT" => entry(crate::command::bind_sampler_heap as *const ()),
         b"vkCmdPushDataEXT" => entry(crate::command::push_data as *const ()),
+        b"vkCmdBeginCustomResolveEXT" => entry(crate::command::begin_custom_resolve as *const ()),
         b"vkCmdBindTransformFeedbackBuffersEXT" => {
             entry(crate::command::bind_transform_feedback_buffers as *const ())
         }

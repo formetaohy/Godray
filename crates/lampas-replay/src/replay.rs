@@ -2491,6 +2491,9 @@ impl Replayer {
         }
         let begin = capture.recording_begin(recording);
         let recorded = begin.as_ref().and_then(|begin| begin.inheritance.clone());
+        let recorded_custom_resolve = recorded
+            .as_ref()
+            .and_then(|recorded| recorded.custom_resolve.clone());
         let usage = begin.as_ref().map(|begin| begin.usage).unwrap_or(0);
         let key = recorded
             .as_ref()
@@ -2644,6 +2647,31 @@ impl Replayer {
                     None => {}
                 }
             }
+        }
+        let custom_resolve_formats: Vec<vk::Format> = recorded_custom_resolve
+            .as_ref()
+            .map(|resolve| {
+                resolve
+                    .color_formats
+                    .iter()
+                    .map(|format| vk::Format::from_raw(*format as i32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut custom_resolve_info =
+            recorded_custom_resolve.map(|resolve| crate::address::CustomResolveCreateInfoExt {
+                s_type: crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
+                p_next: inheritance.p_next,
+                custom_resolve: u32::from(resolve.enabled),
+                color_attachment_count: resolve.color_formats.len() as u32,
+                p_color_attachment_formats: custom_resolve_formats.as_ptr(),
+                depth_attachment_format: vk::Format::from_raw(resolve.depth_format as i32),
+                stencil_attachment_format: vk::Format::from_raw(resolve.stencil_format as i32),
+            });
+        if let Some(resolve) = custom_resolve_info.as_mut() {
+            resolve.p_next = inheritance.p_next;
+            inheritance.p_next =
+                (resolve as *const crate::address::CustomResolveCreateInfoExt).cast();
         }
         let mut tile_info =
             tile_shading.map(|tile| crate::address::RenderPassTileShadingCreateInfoQcom {
@@ -2923,6 +2951,16 @@ impl Replayer {
                 }
                 self.in_rendering = false;
                 self.active_attachments.clear();
+            }
+            Command::BeginCustomResolve => {
+                let Some(call) = self.realm().optional.cmd_begin_custom_resolve_ext else {
+                    return Err(Error::MissingExtension("VK_EXT_custom_resolve"));
+                };
+                let info = crate::address::BeginCustomResolveInfoExt {
+                    s_type: crate::address::STRUCTURE_TYPE_BEGIN_CUSTOM_RESOLVE_INFO_EXT,
+                    p_next: std::ptr::null(),
+                };
+                unsafe { call(buffer, &info) };
             }
             Command::BindPipelineShaderGroup {
                 bind_point,

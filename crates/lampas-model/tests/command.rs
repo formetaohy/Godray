@@ -1832,3 +1832,13 @@ fn execution_graph_commands_round_trip_all_variants() {
         "DispatchGraphIndirectCount(#8+32, size 2048, count info #10+48)"
     );
 }
+
+#[test]
+fn begin_custom_resolve_decodes_and_labels() {
+    let bytes = vec![tag::BEGIN_CUSTOM_RESOLVE];
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert!(matches!(command, Command::BeginCustomResolve));
+    assert_eq!(command.to_string(), "BeginCustomResolve");
+}

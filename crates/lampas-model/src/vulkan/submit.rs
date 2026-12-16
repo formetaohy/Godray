@@ -5,6 +5,7 @@ use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::Result;
 use crate::vulkan::RenderPassTileShading;
 use crate::vulkan::gpa::{GpaClockModeInfo, GpaDeviceClockInfo, MAX_GPA_RESULT_BYTES};
+use crate::vulkan::object::CustomResolve;
 use crate::vulkan::video::VideoSessionParametersUpdate;
 
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
@@ -60,6 +61,7 @@ pub struct RecordingInheritance {
     pub pipeline_statistics: u32,
     pub rendering: Option<RenderingInheritance>,
     pub tile_shading: Option<RenderPassTileShading>,
+    pub custom_resolve: Option<CustomResolve>,
 }
 
 impl RecordingInheritance {
@@ -86,6 +88,13 @@ impl RecordingInheritance {
             }
             None => writer.bool(false),
         }
+        match &self.custom_resolve {
+            Some(custom) => {
+                writer.bool(true);
+                custom.encode_embedded(writer)?;
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -107,6 +116,11 @@ impl RecordingInheritance {
                     flags: reader.u32()?,
                     apron: [reader.u32()?, reader.u32()?],
                 })
+            } else {
+                None
+            },
+            custom_resolve: if reader.bool()? {
+                Some(CustomResolve::decode_embedded(reader)?)
             } else {
                 None
             },
@@ -425,11 +439,41 @@ impl Submission {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentTimingRequest {
+    pub flags: u32,
+    pub target_time: u64,
+    pub time_domain_id: u64,
+    pub present_stage_queries: u32,
+    pub target_time_domain_present_stage: u32,
+}
+
+impl PresentTimingRequest {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.flags);
+        writer.u64(self.target_time);
+        writer.u64(self.time_domain_id);
+        writer.u32(self.present_stage_queries);
+        writer.u32(self.target_time_domain_present_stage);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            target_time: reader.u64()?,
+            time_domain_id: reader.u64()?,
+            present_stage_queries: reader.u32()?,
+            target_time_domain_present_stage: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PresentSwapchain {
     pub swapchain: ObjectId,
     pub image: ObjectId,
     pub image_index: u32,
+    pub timing: Option<PresentTimingRequest>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -495,6 +539,13 @@ impl Present {
             writer.u32(entry.swapchain.raw());
             writer.u32(entry.image.raw());
             writer.u32(entry.image_index);
+            match entry.timing {
+                Some(timing) => {
+                    writer.bool(true);
+                    timing.encode(writer);
+                }
+                None => writer.bool(false),
+            }
             Ok(())
         })?;
         put_vec(writer, &self.waits, |writer, wait| {
@@ -514,6 +565,10 @@ impl Present {
                     swapchain: ObjectId::from_raw(reader.u32()?),
                     image: ObjectId::from_raw(reader.u32()?),
                     image_index: reader.u32()?,
+                    timing: match reader.bool()? {
+                        true => Some(PresentTimingRequest::decode(reader)?),
+                        false => None,
+                    },
                 })
             })?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,

@@ -854,19 +854,7 @@ fn semaphore_submits(
 }
 
 fn present_id(info: &vk::PresentInfoKHR<'_>) -> u64 {
-    let Some(pointer) = (unsafe {
-        crate::ffi::chain_find::<vk::PresentIdKHR<'_>>(
-            info.p_next,
-            vk::StructureType::PRESENT_ID_KHR.as_raw(),
-        )
-    }) else {
-        return 0;
-    };
-    let present = unsafe { &*pointer };
-    if present.p_present_ids.is_null() || present.swapchain_count == 0 {
-        return 0;
-    }
-    unsafe { *present.p_present_ids }
+    crate::present_timing::present_id(info)
 }
 
 struct PresentScan {
@@ -886,9 +874,11 @@ fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
         unsafe { std::slice::from_raw_parts(info.p_image_indices, info.swapchain_count as usize) }
             .to_vec()
     };
+    let timings = crate::present_timing::present_timings(info);
     let mut swapchains = Vec::with_capacity(swapchain_handles.len());
     let mut images = Vec::new();
-    for (swapchain, image_index) in swapchain_handles.iter().zip(image_indices) {
+    for (index, (swapchain, image_index)) in swapchain_handles.iter().zip(image_indices).enumerate()
+    {
         let swapchain_id =
             state::object_id_or_none(ObjectKind::Swapchain, swapchain.as_raw() as usize);
         let image = match state::swapchain_image_of(*swapchain, image_index) {
@@ -906,6 +896,7 @@ fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
             swapchain: swapchain_id,
             image,
             image_index,
+            timing: timings.get(index).copied().flatten(),
         });
     }
     let waits = binary_signals(info.wait_semaphore_count, info.p_wait_semaphores, &[], &[]);

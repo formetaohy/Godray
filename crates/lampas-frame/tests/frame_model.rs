@@ -5,12 +5,12 @@ use lampas_frame::{
 };
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
-    AttachmentReference, Buffer, BufferSlice, Command, Completeness, Content, ContentSnapshot,
-    ContentStage, DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorCounts,
-    DescriptorKind, DescriptorSet, DescriptorSetLayout, Framebuffer, HostEvent, HostEventKind,
-    Image, ImageView, MemoryBinding, Object, OpticalFlowSession, QueueInfo, Recording, Rect,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, SemaphoreSignal, Submission,
-    SubmissionKind,
+    Attachment, AttachmentReference, Buffer, BufferSlice, Command, Completeness, Content,
+    ContentSnapshot, ContentStage, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
+    DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetLayout, Framebuffer, HostEvent,
+    HostEventKind, Image, ImageView, MemoryBinding, Object, OpticalFlowSession, QueueInfo,
+    Recording, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass, SemaphoreSignal,
+    Submission, SubmissionKind,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -2219,5 +2219,163 @@ fn gpa_session_commands_and_host_events_become_query_events() {
         labels
             .iter()
             .any(|label| label.starts_with("CopyGpaSessionResults("))
+    );
+}
+
+#[test]
+fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    capture.queues.insert(
+        0,
+        QueueInfo {
+            id: 0,
+            device: 0,
+            family: 0,
+            index: 0,
+        },
+    );
+    let mut add_image = |id_raw: u32, samples: u32| {
+        let image = id(id_raw);
+        let view = id(id_raw + 1);
+        capture.objects.insert(
+            image,
+            Some(0),
+            format!("image{id_raw}"),
+            Object::Image(Image {
+                extent: [16, 16, 1],
+                format: 37,
+                external_format: None,
+                external_properties: None,
+                migration_format: None,
+                migration_sampled: false,
+                mip_levels: 1,
+                array_layers: 1,
+                samples,
+                usage: 0,
+                flags: 0,
+                tiling: 0,
+                image_type: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                view_formats: Vec::new(),
+                stencil_usage: None,
+                external_handle_types: 0,
+                downsample_factors: None,
+                optical_flow_usage: None,
+                tiling_control: None,
+                initial_layout: 1,
+                memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
+            }),
+        );
+        capture.objects.insert(
+            view,
+            Some(0),
+            format!("view{id_raw}"),
+            Object::ImageView(ImageView {
+                image,
+                format: 37,
+                view_type: 0,
+                aspects: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+                components: [0; 4],
+                flags: 0,
+                usage: None,
+                min_lod: None,
+                slice: None,
+                ycbcr_conversion: None,
+            }),
+        );
+        (image, view)
+    };
+    let (color_image, color_view) = add_image(30, 4);
+    let (resolve_image, resolve_view) = add_image(32, 1);
+    let attachment = |view| Attachment {
+        view,
+        resolve_view: Some(resolve_view),
+        resolve_mode: 0x20,
+        resolve_layout: 2,
+        layout: 2,
+        flags: 0,
+        load_op: 0,
+        store_op: 0,
+        clear: ClearValue::ZERO,
+    };
+    submit(
+        &mut capture,
+        vec![
+            Command::BeginRendering {
+                flags: 0x80,
+                layer_count: 1,
+                area: Rect {
+                    offset: [0, 0],
+                    extent: [16, 16],
+                },
+                view_mask: 0,
+                colors: vec![attachment(color_view)],
+                depth: None,
+                stencil: None,
+                shading_rate: None,
+                density_map: None,
+                tile_shading: None,
+            },
+            Command::Draw {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            Command::BeginCustomResolve,
+            Command::Draw {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            Command::EndRendering,
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let draws: Vec<_> = frame
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::Draw)
+        .collect();
+    assert_eq!(draws.len(), 2);
+    assert!(draws[0].edges.iter().any(|edge| {
+        edge.resource == color_image
+            && matches!(
+                edge.access,
+                ResourceAccess::Write | ResourceAccess::ReadWrite
+            )
+    }));
+    assert!(
+        draws[0]
+            .edges
+            .iter()
+            .all(|edge| edge.resource != resolve_image)
+    );
+    assert!(draws[1].edges.iter().any(|edge| {
+        edge.resource == resolve_image
+            && matches!(
+                edge.access,
+                ResourceAccess::Write | ResourceAccess::ReadWrite
+            )
+    }));
+    assert!(draws[1].edges.iter().all(|edge| {
+        !(edge.resource == color_image
+            && matches!(
+                edge.access,
+                ResourceAccess::Write | ResourceAccess::ReadWrite
+            ))
+    }));
+    assert!(
+        frame
+            .events
+            .iter()
+            .any(|event| event.label == "BeginCustomResolve")
     );
 }

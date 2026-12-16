@@ -2051,6 +2051,7 @@ struct Walker<'a> {
     render_area: [u32; 4],
     view_mask: u32,
     layer_count: u32,
+    custom_resolve: bool,
     next_event: u32,
     visiting: Vec<u32>,
     queue: u32,
@@ -2097,6 +2098,7 @@ impl<'a> Walker<'a> {
             render_area: [0; 4],
             view_mask: 0,
             layer_count: 0,
+            custom_resolve: false,
             next_event: 0,
             visiting: Vec::new(),
             queue: 0,
@@ -2868,6 +2870,7 @@ impl<'a> Walker<'a> {
                 ];
                 self.current_framebuffer = Some(*framebuffer);
                 self.current_subpass = 0;
+                self.custom_resolve = false;
                 self.pass_clear_values = clear_values.clone();
                 self.current_render_pass = Some(*render_pass);
                 self.view_mask = self.subpass_view_mask(*render_pass, 0);
@@ -2896,6 +2899,7 @@ impl<'a> Walker<'a> {
                 self.extend_open_subpass_edges(stores);
                 self.close_if_open(EventKind::Subpass);
                 self.current_subpass += 1;
+                self.custom_resolve = false;
                 if let (Some(framebuffer), Some(render_pass)) =
                     (self.current_framebuffer, self.current_render_pass)
                 {
@@ -2943,6 +2947,7 @@ impl<'a> Walker<'a> {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;
                 self.current_subpass = 0;
+                self.custom_resolve = false;
                 self.pass_clear_values.clear();
                 self.attachments = Vec::new();
                 for (index, color) in colors.iter().enumerate() {
@@ -3017,6 +3022,10 @@ impl<'a> Walker<'a> {
             Command::EndRendering => {
                 self.close(EventKind::Pass);
                 self.clear_pass();
+            }
+            Command::BeginCustomResolve => {
+                self.custom_resolve = true;
+                self.push_leaf(EventKind::Marker, "BeginCustomResolve".to_owned());
             }
             Command::BindPipelineShaderGroup {
                 bind_point,
@@ -7136,6 +7145,36 @@ impl<'a> Walker<'a> {
     fn draw_edges(&self, indexed: bool) -> Result<Vec<ResourceEdge>, crate::Error> {
         let mut edges: Vec<ResourceEdge> = Vec::new();
         for attachment in &self.attachments {
+            if self.custom_resolve
+                && let Some(resolve) = attachment.resolve
+                && !resolve.is_none()
+                && (attachment.usage.contains(AttachmentUsage::COLOR)
+                    || attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL))
+            {
+                let (reads, writes) = self.attachment_access(attachment);
+                let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
+                let read_detail = match depth {
+                    true => crate::access::DEPTH_STENCIL_READ_DETAIL,
+                    false => crate::access::COLOR_ATTACHMENT_READ_DETAIL,
+                };
+                let write_detail = match depth {
+                    true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
+                    false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
+                };
+                if reads {
+                    edges.push(
+                        ResourceEdge::read_span(attachment.image, self.attachment_span(attachment))
+                            .detailed(read_detail),
+                    );
+                }
+                if writes {
+                    edges.push(
+                        ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
+                            .detailed(write_detail),
+                    );
+                }
+                continue;
+            }
             self.attachment_access_edge(attachment, &mut edges);
         }
         for vertex in &self.state.vertex_buffers {
@@ -7420,6 +7459,7 @@ impl<'a> Walker<'a> {
         self.render_area = [0, 0, 0, 0];
         self.view_mask = 0;
         self.layer_count = 0;
+        self.custom_resolve = false;
     }
 
     fn render_pass_attachments(
@@ -7451,6 +7491,7 @@ impl<'a> Walker<'a> {
             .get(subpass_index)
             .cloned()
             .unwrap_or_default();
+        self.custom_resolve = subpass.flags & 0x8 != 0;
         let views: &[ObjectId] = if attachments.is_empty() {
             &framebuffer_attachments
         } else {

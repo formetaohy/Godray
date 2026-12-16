@@ -302,6 +302,7 @@ pub mod tag {
     pub const BEGIN_GPA_SAMPLE: u8 = 125;
     pub const END_GPA_SAMPLE: u8 = 126;
     pub const COPY_GPA_SESSION_RESULTS: u8 = 127;
+    pub const BEGIN_CUSTOM_RESOLVE: u8 = 128;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,6 +635,7 @@ pub enum Command {
         tile_shading: Option<RenderPassTileShading>,
     },
     EndRendering,
+    BeginCustomResolve,
     BindPipeline {
         bind_point: u32,
         pipeline: ObjectId,
@@ -2664,6 +2666,7 @@ impl Command {
             | Self::NextSubpass { .. }
             | Self::EndRenderPass
             | Self::EndRendering
+            | Self::BeginCustomResolve
             | Self::BindPipeline { .. }
             | Self::BindIndexBuffer { .. }
             | Self::Draw { .. }
@@ -2850,6 +2853,7 @@ impl Command {
                 tile_shading: get_optional_tile_shading(reader)?,
             },
             tag::END_RENDERING => Self::EndRendering,
+            tag::BEGIN_CUSTOM_RESOLVE => Self::BeginCustomResolve,
             tag::BIND_PIPELINE => Self::BindPipeline {
                 bind_point: reader.u32()?,
                 pipeline: get_object(reader)?,
@@ -3582,6 +3586,7 @@ impl std::fmt::Display for Command {
                 stencil.is_some()
             ),
             Self::EndRendering => formatter.write_str("EndRendering"),
+            Self::BeginCustomResolve => formatter.write_str("BeginCustomResolve"),
             Self::BindPipeline {
                 bind_point,
                 pipeline,

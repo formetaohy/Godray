@@ -3827,6 +3827,32 @@ impl Scene {
         if let Some(mapping) = mapping.as_ref() {
             info.p_next = mapping.as_ptr();
         }
+        let resolve_formats: Vec<vk::Format> = shader
+            .custom_resolve
+            .as_ref()
+            .map(|resolve| {
+                resolve
+                    .color_formats
+                    .iter()
+                    .map(|format| vk::Format::from_raw(*format as i32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut custom_resolve = shader.custom_resolve.as_ref().map(|resolve| {
+            crate::address::CustomResolveCreateInfoExt {
+                s_type: crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
+                p_next: info.p_next,
+                custom_resolve: u32::from(resolve.enabled),
+                color_attachment_count: resolve.color_formats.len() as u32,
+                p_color_attachment_formats: resolve_formats.as_ptr(),
+                depth_attachment_format: vk::Format::from_raw(resolve.depth_format as i32),
+                stencil_attachment_format: vk::Format::from_raw(resolve.stencil_format as i32),
+            }
+        });
+        if let Some(resolve) = custom_resolve.as_mut() {
+            resolve.p_next = info.p_next;
+            info.p_next = (resolve as *const crate::address::CustomResolveCreateInfoExt).cast();
+        }
         let mut created = vk::ShaderEXT::null();
         let result = unsafe {
             create(
@@ -3900,6 +3926,7 @@ impl Scene {
             })
             .collect();
         struct Build {
+            flags: u32,
             view_mask: u32,
             input: Vec<vk::AttachmentReference2<'static>>,
             colors: Vec<vk::AttachmentReference2<'static>>,
@@ -3914,6 +3941,7 @@ impl Scene {
             .subpasses
             .iter()
             .map(|subpass| Build {
+                flags: subpass.flags,
                 view_mask: subpass.view_mask,
                 input: subpass
                     .input
@@ -4001,6 +4029,7 @@ impl Scene {
         let mut descriptions: Vec<vk::SubpassDescription2<'_>> = builds
             .iter()
             .map(|build| vk::SubpassDescription2 {
+                flags: vk::SubpassDescriptionFlags::from_raw(build.flags),
                 pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
                 view_mask: build.view_mask,
                 input_attachment_count: build.input.len() as u32,
@@ -4129,6 +4158,12 @@ impl Scene {
             }
         }
         for subpass in &render_pass.subpasses {
+            if subpass.flags != 0 {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass sets subpass description flags, which needs a Vulkan 1.2 device"
+                        .to_owned(),
+                ));
+            }
             if subpass.depth_stencil_resolve.is_some() {
                 return Err(Error::UnsupportedCapture(
                     "the captured render pass resolves depth or stencil, which needs a Vulkan 1.2 device"

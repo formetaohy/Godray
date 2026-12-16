@@ -1036,6 +1036,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_resource_heap: None,
         cmd_bind_sampler_heap: None,
         cmd_push_data: None,
+        cmd_begin_custom_resolve_ext: None,
         write_resource_descriptors: None,
         write_sampler_descriptors: None,
         register_custom_border_color: None,
@@ -1296,6 +1297,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_bind_resource_heap, c"vkCmdBindResourceHeapEXT");
     extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
     extended!(cmd_push_data, c"vkCmdPushDataEXT");
+    extended!(cmd_begin_custom_resolve_ext, c"vkCmdBeginCustomResolveEXT");
     extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");
     extended!(write_sampler_descriptors, c"vkWriteSamplerDescriptorsEXT");
     extended!(

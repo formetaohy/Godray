@@ -10,9 +10,9 @@ use crate::vulkan::Command;
 use crate::vulkan::content::{ContentSamples, ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
-    Acquire, CaptureInfo, DescriptorBindingContent, DescriptorSetContent, DeviceInfo, DriverState,
-    HostEvent, InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo,
-    RecordingBegin, Submission,
+    Acquire, CaptureInfo, DescriptorBindingContent, DescriptorSetContent, DeviceFaultEvent,
+    DeviceInfo, DriverState, HostEvent, InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo,
+    Present, PresentTimingEvent, QueueInfo, RecordingBegin, Submission,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -243,6 +243,8 @@ pub enum Record {
     ImageViewAddress(crate::vulkan::ImageViewAddress),
     CombinedImageSamplerIndex(crate::vulkan::CombinedImageSamplerIndex),
     InternalHandle(crate::vulkan::InternalHandle),
+    DeviceFault(DeviceFaultEvent),
+    PresentTiming(PresentTimingEvent),
     DescriptorSetSnapshot {
         set: ObjectId,
         sequence: u64,
@@ -366,6 +368,8 @@ impl Record {
             Self::ImageViewAddress(_) => ids::IMAGE_VIEW_ADDRESS,
             Self::CombinedImageSamplerIndex(_) => ids::COMBINED_IMAGE_SAMPLER_INDEX,
             Self::InternalHandle(_) => ids::INTERNAL_HANDLE,
+            Self::DeviceFault(_) => ids::DEVICE_FAULT,
+            Self::PresentTiming(_) => ids::PRESENT_TIMING,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::DescriptorBufferSet { .. } => ids::DESCRIPTOR_BUFFER_SET,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
@@ -454,6 +458,8 @@ impl Record {
             Self::ImageViewAddress(address) => address.encode(&mut writer),
             Self::CombinedImageSamplerIndex(index) => index.encode(&mut writer),
             Self::InternalHandle(handle) => handle.encode(&mut writer)?,
+            Self::DeviceFault(fault) => fault.encode(&mut writer)?,
+            Self::PresentTiming(timing) => timing.encode(&mut writer)?,
             Self::DescriptorSetSnapshot {
                 set,
                 sequence,
@@ -668,6 +674,10 @@ impl Record {
             )?)
         } else if id == ids::INTERNAL_HANDLE {
             Self::InternalHandle(crate::vulkan::InternalHandle::decode(&mut reader)?)
+        } else if id == ids::DEVICE_FAULT {
+            Self::DeviceFault(DeviceFaultEvent::decode(&mut reader)?)
+        } else if id == ids::PRESENT_TIMING {
+            Self::PresentTiming(PresentTimingEvent::decode(&mut reader)?)
         } else if id == ids::DESCRIPTOR_WRITE {
             Self::DescriptorSetSnapshot {
                 set: ObjectId::from_raw(reader.u32()?),

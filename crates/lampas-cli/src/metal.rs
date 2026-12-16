@@ -783,6 +783,13 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 &data, index,
             )))
         }
+        Command::Fault { capture } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let _ = Capture::load(capture, Verification::Complete)?;
+            Ok(Some("faults 0\n".to_owned()))
+        }
         Command::Timing { capture, frame } => {
             if !is_metal(capture)? {
                 return Ok(None);

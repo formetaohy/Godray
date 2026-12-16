@@ -809,6 +809,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             .iter()
             .enumerate()
             .map(|(index, subpass)| RenderPassSubpass {
+                flags: 0,
                 view_mask: view_masks.get(index).copied().unwrap_or(0),
                 input: {
                     let mut references = attachment_references(
@@ -894,6 +895,7 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
         unsafe { std::slice::from_raw_parts(info.p_subpasses, info.subpass_count as usize) }
             .iter()
             .map(|subpass| RenderPassSubpass {
+                flags: subpass.flags.as_raw(),
                 view_mask: subpass.view_mask,
                 input: attachment_references2(
                     subpass.p_input_attachments,
@@ -1345,6 +1347,38 @@ fn immutable_samplers(binding: &vk::DescriptorSetLayoutBinding<'_>) -> Vec<Objec
     .collect()
 }
 
+pub fn custom_resolve(
+    chain: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::CustomResolve> {
+    let info = unsafe {
+        crate::ffi::chain_find::<crate::address::CustomResolveCreateInfoExt>(
+            chain,
+            crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
+        )
+    }?;
+    let info = unsafe { &*info };
+    let color_formats =
+        if info.p_color_attachment_formats.is_null() || info.color_attachment_count == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_color_attachment_formats,
+                    info.color_attachment_count as usize,
+                )
+            }
+            .iter()
+            .map(|format| format.as_raw() as u32)
+            .collect()
+        };
+    Some(lampas_model::vulkan::CustomResolve {
+        enabled: info.custom_resolve != 0,
+        color_formats,
+        depth_format: info.depth_attachment_format.as_raw() as u32,
+        stencil_format: info.stencil_attachment_format.as_raw() as u32,
+    })
+}
+
 pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>) -> ShaderObject {
     let set_layouts = if info.p_set_layouts.is_null() {
         Vec::new()
@@ -1393,6 +1427,7 @@ pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>) -> ShaderObject {
         specialization: specialization(info.p_specialization_info),
         required_subgroup_size: required_subgroup_size(info.p_next),
         mappings: shader_mappings(info.p_next),
+        custom_resolve: custom_resolve(info.p_next),
     }
 }
 
@@ -1838,6 +1873,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::PIPELINE_REPRESENTATIVE_FRAGMENT_TEST_STATE_CREATE_INFO_NV.as_raw(),
             vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
             vk::StructureType::GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV.as_raw(),
+            crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -2251,6 +2287,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         )
     }
     .map(|pointer| unsafe { &*pointer }.representative_fragment_test_enable != 0);
+    let custom_resolve = custom_resolve(info.p_next);
     let (shader_groups, referenced_pipelines) = pipeline_shader_groups(info.p_next);
     GraphicsPipeline {
         layout: crate::state::object_id_of(
@@ -2325,6 +2362,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         shading_rate_image,
         fragment_shading_rate_enum,
         representative_fragment_test,
+        custom_resolve,
     }
 }
 
@@ -3055,6 +3093,9 @@ pub fn swapchain(info: &vk::SwapchainCreateInfoKHR<'_>) -> Swapchain {
         extent: [info.image_extent.width, info.image_extent.height],
         image_count: info.min_image_count,
         present_mode: info.present_mode.as_raw() as u32,
+        present_timing: lampas_model::vulkan::present_timing::present_timing_swapchain_flag(
+            info.flags.as_raw(),
+        ),
     }
 }
 

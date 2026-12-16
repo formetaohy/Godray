@@ -713,6 +713,12 @@ fn recording_inheritance_round_trips_tile_shading() {
                     flags: 3,
                     apron: [16, 8],
                 }),
+                custom_resolve: Some(lampas_model::vulkan::CustomResolve {
+                    enabled: true,
+                    color_formats: vec![37],
+                    depth_format: 126,
+                    stencil_format: 127,
+                }),
             }),
         },
     };

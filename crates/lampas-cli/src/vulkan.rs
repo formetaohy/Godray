@@ -175,6 +175,14 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 *validate,
             )?))
         }
+        Command::Fault { capture } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let data = entry.borrow();
+            Ok(Some(lampas_query::adapter::vulkan::fault_text(&data)))
+        }
         Command::Timing { capture, frame } => {
             if !is_vulkan(capture)? {
                 return Ok(None);

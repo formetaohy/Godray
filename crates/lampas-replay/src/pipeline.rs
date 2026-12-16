@@ -1971,6 +1971,32 @@ pub(crate) fn compile_graphics(
         .layout(layout)
         .render_pass(render_pass)
         .subpass(pipeline.subpass);
+    let custom_resolve_formats: Vec<vk::Format> = pipeline
+        .custom_resolve
+        .as_ref()
+        .map(|resolve| {
+            resolve
+                .color_formats
+                .iter()
+                .map(|format| vk::Format::from_raw(*format as i32))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut custom_resolve = pipeline.custom_resolve.as_ref().map(|resolve| {
+        crate::address::CustomResolveCreateInfoExt {
+            s_type: crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
+            p_next: info.p_next,
+            custom_resolve: u32::from(resolve.enabled),
+            color_attachment_count: resolve.color_formats.len() as u32,
+            p_color_attachment_formats: custom_resolve_formats.as_ptr(),
+            depth_attachment_format: vk::Format::from_raw(resolve.depth_format as i32),
+            stencil_attachment_format: vk::Format::from_raw(resolve.stencil_format as i32),
+        }
+    });
+    if let Some(resolve) = custom_resolve.as_mut() {
+        resolve.p_next = info.p_next;
+        info.p_next = (resolve as *const crate::address::CustomResolveCreateInfoExt).cast();
+    }
     if !stages.is_empty() {
         info = info.stages(&stages);
     }

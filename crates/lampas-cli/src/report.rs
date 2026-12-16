@@ -1072,12 +1072,17 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             }
         }
         Object::Swapchain(swapchain) => format!(
-            "size={}x{} format={} images={} present={}",
+            "size={}x{} format={} images={} present={}{}",
             swapchain.extent[0],
             swapchain.extent[1],
             names::format(swapchain.format).unwrap_or("?"),
             swapchain.image_count,
-            names::present_mode(swapchain.present_mode).unwrap_or("?")
+            names::present_mode(swapchain.present_mode).unwrap_or("?"),
+            if swapchain.present_timing {
+                " presentTiming"
+            } else {
+                ""
+            }
         ),
         Object::CommandBuffer(command_buffer) => format!("level={}", command_buffer.level),
         Object::CommandPool(command_pool) => format!(

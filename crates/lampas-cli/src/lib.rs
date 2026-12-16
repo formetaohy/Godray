@@ -366,6 +366,8 @@ enum Command {
         )]
         frame: Option<u32>,
     },
+    #[command(about = "Show captured GPU device fault reports and shader abort messages")]
+    Fault { capture: PathBuf },
     #[command(about = "Show the call stack recorded for an event or resource")]
     Stack {
         capture: PathBuf,
@@ -1251,6 +1253,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         }
         Command::Draw { .. }
         | Command::Usage { .. }
+        | Command::Fault { .. }
         | Command::Stack { .. }
         | Command::Geometry { .. }
         | Command::Acceleration { .. }

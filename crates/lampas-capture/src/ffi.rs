@@ -2125,6 +2125,7 @@ pub struct DeviceNext {
     pub cmd_set_representative_fragment_test_enable: Option<FnCmdSetBool>,
     pub cmd_set_attachment_feedback_loop_enable: Option<FnCmdSetUint>,
     pub cmd_set_depth_clamp_range: Option<FnCmdSetDepthClampRange>,
+    pub cmd_begin_custom_resolve_ext: Option<crate::address::FnCmdBeginCustomResolve>,
     pub cmd_preprocess_generated_commands_ext: Option<crate::dgc::FnCmdPreprocess>,
     pub cmd_execute_generated_commands_ext: Option<crate::dgc::FnCmdExecute>,
     pub cmd_preprocess_generated_commands_nv: Option<crate::dgc::FnCmdPreprocessNv>,
@@ -2139,6 +2140,17 @@ pub struct DeviceNext {
     pub update_indirect_execution_set_pipeline_ext:
         Option<crate::dgc::FnUpdateExecutionSetPipeline>,
     pub update_indirect_execution_set_shader_ext: Option<crate::dgc::FnUpdateExecutionSetShader>,
+    pub get_device_fault_info_ext: Option<crate::fault::FnGetDeviceFaultInfoExt>,
+    pub get_device_fault_reports_khr: Option<crate::fault::FnGetDeviceFaultReportsKhr>,
+    pub get_device_fault_debug_info_khr: Option<crate::fault::FnGetDeviceFaultDebugInfoKhr>,
+    pub set_swapchain_present_timing_queue_size_ext:
+        Option<crate::present_timing::FnSetSwapchainPresentTimingQueueSize>,
+    pub get_swapchain_timing_properties_ext:
+        Option<crate::present_timing::FnGetSwapchainTimingProperties>,
+    pub get_swapchain_time_domain_properties_ext:
+        Option<crate::present_timing::FnGetSwapchainTimeDomainProperties>,
+    pub get_past_presentation_timing_ext:
+        Option<crate::present_timing::FnGetPastPresentationTiming>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -2888,6 +2900,7 @@ impl DeviceNext {
                     c"vkCmdSetAttachmentFeedbackLoopEnableEXT"
                 ),
                 cmd_set_depth_clamp_range: load_optional!(c"vkCmdSetDepthClampRangeEXT"),
+                cmd_begin_custom_resolve_ext: load_optional!(c"vkCmdBeginCustomResolveEXT"),
                 cmd_preprocess_generated_commands_ext: load_optional!(
                     c"vkCmdPreprocessGeneratedCommandsEXT"
                 ),
@@ -2981,6 +2994,19 @@ impl DeviceNext {
                     c"vkCopyMemoryToImageEXT"
                 ),
                 copy_image_to_image: load_alias!(c"vkCopyImageToImage", c"vkCopyImageToImageEXT"),
+                get_device_fault_info_ext: load_optional!(c"vkGetDeviceFaultInfoEXT"),
+                get_device_fault_reports_khr: load_optional!(c"vkGetDeviceFaultReportsKHR"),
+                get_device_fault_debug_info_khr: load_optional!(c"vkGetDeviceFaultDebugInfoKHR"),
+                set_swapchain_present_timing_queue_size_ext: load_optional!(
+                    c"vkSetSwapchainPresentTimingQueueSizeEXT"
+                ),
+                get_swapchain_timing_properties_ext: load_optional!(
+                    c"vkGetSwapchainTimingPropertiesEXT"
+                ),
+                get_swapchain_time_domain_properties_ext: load_optional!(
+                    c"vkGetSwapchainTimeDomainPropertiesEXT"
+                ),
+                get_past_presentation_timing_ext: load_optional!(c"vkGetPastPresentationTimingEXT"),
                 get_device_proc_addr,
             }
         }

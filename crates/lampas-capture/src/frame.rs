@@ -2143,6 +2143,7 @@ pub fn begin_recording_shared(
                 pipeline_statistics: inheritance.pipeline_statistics.as_raw(),
                 rendering: rendering_inheritance(inheritance.p_next),
                 tile_shading: crate::translate::tile_shading(inheritance.p_next),
+                custom_resolve: crate::translate::custom_resolve(inheritance.p_next),
             }
         }),
     });

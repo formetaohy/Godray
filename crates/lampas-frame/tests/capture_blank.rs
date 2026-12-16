@@ -322,3 +322,49 @@ fn capture_table_tracks_content_objects_and_lossy_summary() {
     };
     assert!(!kept.lossy());
 }
+
+#[test]
+fn capture_loads_device_fault_records() {
+    use lampas_model::vulkan::fault::{DeviceFaultEvent, FaultAddress, QUERY_EXT_INFO};
+    let directory =
+        std::env::temp_dir().join(format!("lampas-frame-device-fault-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let fault = DeviceFaultEvent {
+        query: QUERY_EXT_INFO,
+        result: 0,
+        timeout: 0,
+        description: "gpu fault".to_owned(),
+        address_infos: vec![FaultAddress {
+            address_type: 1,
+            reported_address: 0x1000,
+            address_precision: 0x100,
+        }],
+        vendor_infos: Vec::new(),
+        reports: Vec::new(),
+        vendor_binary: vec![7, 8],
+        abort_message: Vec::new(),
+    };
+    let record = Record::DeviceFault(fault.clone());
+    objects
+        .push(
+            record.chunk_id(),
+            Category::Metadata,
+            &record.encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    let capture = Capture::load_metadata(&path).unwrap();
+    assert_eq!(capture.device_faults, vec![fault]);
+    let _ = std::fs::remove_dir_all(&directory);
+}

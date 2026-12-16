@@ -3,6 +3,7 @@ pub mod command;
 pub mod content;
 pub mod data_graph;
 pub mod execution_graph;
+pub mod fault;
 pub mod gpa;
 pub mod host;
 pub mod indirect;
@@ -12,6 +13,7 @@ pub mod mapping;
 pub mod metadata;
 pub mod names;
 pub mod object;
+pub mod present_timing;
 pub mod query;
 pub mod sparse;
 pub mod state;
@@ -44,6 +46,7 @@ pub use execution_graph::{
     ExecutionGraphPipelineScratchSizeAmdx, GraphDispatchInfo,
     PipelineShaderStageNodeCreateInfoAmdx, PipelineStageNode,
 };
+pub use fault::{DeviceFaultEvent, FaultAddress, FaultReport, FaultVendorInfo};
 pub use gpa::{
     GpaClockModeInfo, GpaDeviceClockInfo, GpaPerfCounter, GpaSampleBeginInfo, GpaSession,
 };
@@ -70,26 +73,30 @@ pub use metadata::{
 pub use object::{
     ANDROID_HARDWARE_BUFFER_HANDLE_TYPE, AccelerationStructure, AttachmentReference, Buffer,
     BufferView, CombinedImageSamplerIndex, CommandBuffer, CommandPool, ComputePipeline,
-    ConservativeRasterization, CuFunction, CuModule, CudaFunction, CudaModule, DataGraphConstant,
-    DataGraphEngine, DataGraphNodeConnection, DataGraphOpticalFlow, DataGraphOpticalFlowDispatch,
-    DataGraphPipeline, DataGraphPipelineSession, DataGraphPipelineSource, DataGraphResource,
-    DataGraphSessionBinding, DataGraphShader, DataGraphSingleNode, DataGraphSparsity,
-    DataGraphTensorDescription, DedicatedMemory, DepthStencilResolve, DescriptorBinding,
-    DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorCount,
-    DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetContent, DescriptorSetLayout,
-    ExternalFormatProperties, ExternalHandle, ExternalHandleKind, ExternalMemory,
-    FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
-    GraphicsShaderGroup, Image, ImageView, ImageViewAddress, ImageViewHandle, ImageViewHandleKey,
-    InternalHandle, InternalHandleTarget, Memory, MemoryBinding, Micromap, Object,
-    OpticalFlowSession, PipelineCoarseSampleOrder, PipelineCoverage, PipelineCoverageToColor,
-    PipelineDepthClampControl, PipelineDiscardRectangles, PipelineFragmentShadingRateEnum,
-    PipelineIndirectBuffer, PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage,
-    PipelineStage, PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange,
-    RayTracingPipeline, RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading,
-    Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal,
-    Shader, ShaderGroup, ShaderObject, ShadingRateReference, Specialization,
-    SpecializationConstant, SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor,
-    TensorView, VertexAttribute, VertexBinding, pipeline_state,
+    ConservativeRasterization, CuFunction, CuModule, CudaFunction, CudaModule, CustomResolve,
+    DataGraphConstant, DataGraphEngine, DataGraphNodeConnection, DataGraphOpticalFlow,
+    DataGraphOpticalFlowDispatch, DataGraphPipeline, DataGraphPipelineSession,
+    DataGraphPipelineSource, DataGraphResource, DataGraphSessionBinding, DataGraphShader,
+    DataGraphSingleNode, DataGraphSparsity, DataGraphTensorDescription, DedicatedMemory,
+    DepthStencilResolve, DescriptorBinding, DescriptorBindingContent, DescriptorBufferLayout,
+    DescriptorContent, DescriptorCount, DescriptorCounts, DescriptorKind, DescriptorSet,
+    DescriptorSetContent, DescriptorSetLayout, ExternalFormatProperties, ExternalHandle,
+    ExternalHandleKind, ExternalMemory, FragmentShadingRate, Framebuffer,
+    FramebufferAttachmentImage, GraphicsPipeline, GraphicsShaderGroup, Image, ImageView,
+    ImageViewAddress, ImageViewHandle, ImageViewHandleKey, InternalHandle, InternalHandleTarget,
+    Memory, MemoryBinding, Micromap, Object, OpticalFlowSession, PipelineCoarseSampleOrder,
+    PipelineCoverage, PipelineCoverageToColor, PipelineDepthClampControl,
+    PipelineDiscardRectangles, PipelineFragmentShadingRateEnum, PipelineIndirectBuffer,
+    PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage, PipelineStage,
+    PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading, Sampler,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal, Shader,
+    ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
+    SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor, TensorView, VertexAttribute,
+    VertexBinding, pipeline_state,
+};
+pub use present_timing::{
+    PastPresentationTiming, PresentStageTime, PresentTimingEvent, TimeDomainEntry,
 };
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
@@ -103,10 +110,10 @@ pub use state::{
 };
 pub use stats::CaptureOverhead;
 pub use submit::{
-    Acquire, EventStates, HostEvent, HostEventKind, Present, PresentSwapchain, QueryPoolReset,
-    Recording, RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal,
-    SparseBind, SparseBindBatch, SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission,
-    SubmissionKind,
+    Acquire, EventStates, HostEvent, HostEventKind, Present, PresentSwapchain,
+    PresentTimingRequest, QueryPoolReset, Recording, RecordingBegin, RecordingInheritance,
+    RenderingInheritance, SemaphoreSignal, SparseBind, SparseBindBatch, SparseImageBatch,
+    SparseImageBind, SparseMemoryBind, Submission, SubmissionKind,
 };
 pub use video::{
     StdBlob, StdPointer, VideoBeginCoding, VideoCodecProfile, VideoCodingControl, VideoDecode,

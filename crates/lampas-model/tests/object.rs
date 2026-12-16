@@ -966,3 +966,57 @@ fn execution_graph_and_data_graph_raw_structures_match_the_vulkan_abi() {
         24
     );
 }
+
+#[test]
+fn custom_resolve_render_pass_and_shader_object_round_trip() {
+    use lampas_model::vulkan::{CustomResolve, RenderPassSubpass, ShaderObject};
+    let pass = lampas_model::vulkan::RenderPass {
+        flags: 0,
+        attachments: Vec::new(),
+        subpasses: vec![RenderPassSubpass {
+            flags: 0x0c,
+            view_mask: 0,
+            ..Default::default()
+        }],
+        dependencies: Vec::new(),
+        correlation_masks: Vec::new(),
+        density_map: None,
+        tile_shading: None,
+    };
+    let Object::RenderPass(decoded) = round_trip_object(Object::RenderPass(pass)) else {
+        panic!("expected render pass object");
+    };
+    assert_eq!(decoded.subpasses[0].flags, 0x0c);
+
+    let shader = ShaderObject {
+        flags: 0,
+        stage: 0x10,
+        next_stage: 0,
+        code_type: 0,
+        code: vec![1, 2, 3],
+        entry_point: "main".to_owned(),
+        set_layouts: Vec::new(),
+        push_constants: Vec::new(),
+        specialization: Default::default(),
+        required_subgroup_size: None,
+        mappings: Vec::new(),
+        custom_resolve: Some(CustomResolve {
+            enabled: true,
+            color_formats: vec![37, 44],
+            depth_format: 126,
+            stencil_format: 127,
+        }),
+    };
+    let Object::ShaderObject(decoded) = round_trip_object(Object::ShaderObject(shader)) else {
+        panic!("expected shader object");
+    };
+    assert_eq!(
+        decoded.custom_resolve,
+        Some(CustomResolve {
+            enabled: true,
+            color_formats: vec![37, 44],
+            depth_format: 126,
+            stencil_format: 127,
+        })
+    );
+}

@@ -334,6 +334,7 @@ mod tests {
             entry_point: "main".to_owned(),
             set_layouts: Vec::new(),
             push_constants: Vec::new(),
+            custom_resolve: None,
             specialization: lampas_model::vulkan::Specialization {
                 constants: Vec::new(),
                 data: Vec::new(),

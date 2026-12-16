@@ -1336,6 +1336,65 @@ pub struct PipelineFragmentShadingRateEnum {
     pub combiner_ops: [u32; 2],
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomResolve {
+    pub enabled: bool,
+    pub color_formats: Vec<u32>,
+    pub depth_format: u32,
+    pub stencil_format: u32,
+}
+
+impl CustomResolve {
+    pub fn encode_embedded(&self, writer: &mut Writer) -> Result<()> {
+        self.encode(writer)
+    }
+
+    pub fn decode_embedded(reader: &mut Reader<'_>) -> Result<Self> {
+        Self::decode(reader)
+    }
+
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.bool(self.enabled);
+        put_vec(writer, &self.color_formats, |writer, format| {
+            writer.u32(*format);
+            Ok(())
+        })?;
+        writer.u32(self.depth_format);
+        writer.u32(self.stencil_format);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            enabled: reader.bool()?,
+            color_formats: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            depth_format: reader.u32()?,
+            stencil_format: reader.u32()?,
+        })
+    }
+}
+
+fn put_custom_resolve(writer: &mut Writer, value: Option<&CustomResolve>) -> Result<()> {
+    match value {
+        Some(value) => {
+            writer.bool(true);
+            value.encode(writer)
+        }
+        None => {
+            writer.bool(false);
+            Ok(())
+        }
+    }
+}
+
+fn get_custom_resolve(reader: &mut Reader<'_>) -> Result<Option<CustomResolve>> {
+    if reader.bool()? {
+        Ok(Some(CustomResolve::decode(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubpassShadingPipeline {
     pub render_pass: ObjectId,
@@ -1487,6 +1546,7 @@ pub struct GraphicsPipeline {
     pub shading_rate_image: Option<PipelineShadingRateImage>,
     pub fragment_shading_rate_enum: Option<PipelineFragmentShadingRateEnum>,
     pub representative_fragment_test: Option<bool>,
+    pub custom_resolve: Option<CustomResolve>,
 }
 
 pub mod pipeline_state {
@@ -1797,7 +1857,7 @@ impl GraphicsPipeline {
             }
             None => writer.bool(false),
         }
-        Ok(())
+        put_custom_resolve(writer, self.custom_resolve.as_ref())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2048,6 +2108,7 @@ impl GraphicsPipeline {
             true => Some(reader.bool()?),
             false => None,
         };
+        let custom_resolve = get_custom_resolve(reader)?;
         Ok(Self {
             layout,
             stages,
@@ -2118,6 +2179,7 @@ impl GraphicsPipeline {
             shading_rate_image,
             fragment_shading_rate_enum,
             representative_fragment_test,
+            custom_resolve,
         })
     }
 }
@@ -2371,6 +2433,7 @@ pub struct DepthStencilResolve {
 
 #[derive(Clone, Debug, Default)]
 pub struct RenderPassSubpass {
+    pub flags: u32,
     pub view_mask: u32,
     pub input: Vec<AttachmentReference>,
     pub colors: Vec<AttachmentReference>,
@@ -2434,6 +2497,7 @@ impl RenderPass {
             Ok(())
         })?;
         put_vec(writer, &self.subpasses, |writer, subpass| {
+            writer.u32(subpass.flags);
             writer.u32(subpass.view_mask);
             put_references(writer, &subpass.input)?;
             put_references(writer, &subpass.colors)?;
@@ -2503,6 +2567,7 @@ impl RenderPass {
             })?,
             subpasses: get_vec(reader, |reader| {
                 Ok(RenderPassSubpass {
+                    flags: reader.u32()?,
                     view_mask: reader.u32()?,
                     input: get_references(reader)?,
                     colors: get_references(reader)?,
@@ -2803,6 +2868,7 @@ pub struct ShaderObject {
     pub specialization: Specialization,
     pub required_subgroup_size: Option<u32>,
     pub mappings: Vec<ShaderMapping>,
+    pub custom_resolve: Option<CustomResolve>,
 }
 
 pub const SHADER_LINK_STAGE_FLAG: u32 = 0x0000_0001;
@@ -2844,7 +2910,8 @@ impl ShaderObject {
         )?;
         put_bytes(writer, &self.specialization.data)?;
         put_option_u32(writer, self.required_subgroup_size);
-        encode_mappings(writer, &self.mappings)
+        encode_mappings(writer, &self.mappings)?;
+        put_custom_resolve(writer, self.custom_resolve.as_ref())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2869,6 +2936,7 @@ impl ShaderObject {
             },
             required_subgroup_size: get_option_u32(reader)?,
             mappings: decode_mappings(reader)?,
+            custom_resolve: get_custom_resolve(reader)?,
         })
     }
 }
@@ -4376,6 +4444,7 @@ pub struct Swapchain {
     pub extent: [u32; 2],
     pub image_count: u32,
     pub present_mode: u32,
+    pub present_timing: bool,
 }
 
 impl Swapchain {
@@ -4385,6 +4454,7 @@ impl Swapchain {
         writer.u32(self.extent[1]);
         writer.u32(self.image_count);
         writer.u32(self.present_mode);
+        writer.bool(self.present_timing);
         Ok(())
     }
 
@@ -4394,6 +4464,7 @@ impl Swapchain {
             extent: [reader.u32()?, reader.u32()?],
             image_count: reader.u32()?,
             present_mode: reader.u32()?,
+            present_timing: reader.bool()?,
         })
     }
 }
