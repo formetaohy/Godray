@@ -5,6 +5,7 @@ pub mod dxbc;
 pub mod dxil;
 pub mod error;
 pub mod interface;
+pub mod layout;
 pub mod meshout;
 pub mod message;
 pub mod msl;
@@ -20,8 +21,9 @@ pub use interface::{
     MeshBuiltIn, MeshInterface, OutputVariable, PayloadShape, ScalarKind, ScalarType, SpecOverride,
     StructMember, Topology, TypeShape,
 };
+pub use layout::{LayoutEntry, LayoutMember, LayoutType, LayoutValue};
 pub use meshout::{
     InstrumentConfig, Instrumented, LeafKind, MeshOutput, OutputLeaf, OutputSlot, TaskOutput,
     instrument,
 };
-pub use reflect::{Disassembly, EntryPoint, Reflection, ShaderStage};
+pub use reflect::{Disassembly, EntryPoint, PushConstantBlock, Reflection, ShaderStage};

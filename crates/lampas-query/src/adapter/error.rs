@@ -29,6 +29,8 @@ pub enum Error {
     #[error("{0}")]
     Replay(#[from] lampas_replay::Error),
     #[error("{0}")]
+    UnsupportedQuery(String),
+    #[error("{0}")]
     Direct3D(#[from] lampas_direct3d::file::Error),
     #[error("{0}")]
     Metal(#[from] lampas_metal::file::Error),

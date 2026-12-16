@@ -321,6 +321,35 @@ fn accepts_each_command_with_key_option_combinations() {
             "asm_dir",
             "--force",
         ],
+        &[
+            "lampas",
+            "shaders",
+            "capture.lcap",
+            "--find",
+            "color",
+            "--stage",
+            "fragment",
+            "--limit",
+            "10",
+        ],
+        &["lampas", "reflection", "capture.lcap"],
+        &[
+            "lampas",
+            "reflection",
+            "capture.lcap",
+            "--shader",
+            "shader:1",
+        ],
+        &[
+            "lampas",
+            "constants",
+            "capture.lcap",
+            "3",
+            "--frame",
+            "1",
+            "--stage",
+            "fragment",
+        ],
         &["lampas", "pipelines", "capture.lcap"],
         &["lampas", "submissions", "capture.lcap", "--frame", "1"],
         &["lampas", "validate", "capture.lcap"],
@@ -464,6 +493,10 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
         &["lampas", "--frame", "2", "summary", "capture.lcap"],
         &["lampas", "layer", "--frame", "2"],
         &["lampas", "summary"],
+        &["lampas", "shaders", "capture.lcap", "--stage", "vertex"],
+        &["lampas", "shaders", "capture.lcap", "--limit", "5"],
+        &["lampas", "reflection", "capture.lcap", "extra"],
+        &["lampas", "constants", "capture.lcap"],
         &["lampas", "draw", "capture.lcap"],
         &["lampas", "usage", "capture.lcap"],
         &["lampas", "geometry", "capture.lcap"],
@@ -546,6 +579,14 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
             "middle",
         ],
         &["lampas", "trace", "capture.lcap", "1", "--stage", "middle"],
+        &[
+            "lampas",
+            "constants",
+            "capture.lcap",
+            "1",
+            "--stage",
+            "middle",
+        ],
     ];
     for case in invalid_enum {
         assert_eq!(rejected(case).kind(), ErrorKind::InvalidValue, "{case:?}");
@@ -588,6 +629,15 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
             "1",
         ],
         &["lampas", "events", "capture.lcap", "--draws", "--calls"],
+        &[
+            "lampas",
+            "shaders",
+            "capture.lcap",
+            "--find",
+            "color",
+            "--dump",
+            "spirv_dir",
+        ],
     ];
     for case in conflicts {
         assert_eq!(

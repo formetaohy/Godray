@@ -1,0 +1,488 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use lampas_core::ObjectId;
+use lampas_metal::file::Capture;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+use lampas_shader::msl;
+use lampas_shader::reflect::ShaderStage;
+
+use crate::adapter::Error;
+use crate::constants::{ConstantBinding, ConstantKind, Constants};
+
+#[derive(Clone, Default)]
+struct MetalConstantState {
+    render_pipeline: Option<ObjectId>,
+    compute_pipeline: Option<ObjectId>,
+    vertex_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    fragment_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    compute_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    object_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    mesh_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    tile_buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    vertex_bytes: BTreeMap<u32, Vec<u8>>,
+    fragment_bytes: BTreeMap<u32, Vec<u8>>,
+    compute_bytes: BTreeMap<u32, Vec<u8>>,
+    object_bytes: BTreeMap<u32, Vec<u8>>,
+    mesh_bytes: BTreeMap<u32, Vec<u8>>,
+    tile_bytes: BTreeMap<u32, Vec<u8>>,
+    argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
+    render_arguments: [Option<ObjectId>; 5],
+    compute_argument: Option<ObjectId>,
+}
+
+impl MetalConstantState {
+    fn apply(&mut self, command: &md::Command) {
+        match command {
+            md::Command::BeginRenderPass(_) => {
+                self.render_pipeline = None;
+                self.vertex_buffers.clear();
+                self.fragment_buffers.clear();
+                self.object_buffers.clear();
+                self.mesh_buffers.clear();
+                self.tile_buffers.clear();
+                self.vertex_bytes.clear();
+                self.fragment_bytes.clear();
+                self.object_bytes.clear();
+                self.mesh_bytes.clear();
+                self.tile_bytes.clear();
+                self.render_arguments = [None; 5];
+            }
+            md::Command::BeginCompute => {
+                self.compute_pipeline = None;
+                self.compute_buffers.clear();
+                self.compute_bytes.clear();
+                self.compute_argument = None;
+            }
+            md::Command::BeginBlit => {
+                self.compute_argument = None;
+            }
+            md::Command::SetRenderPipelineState(pipeline) => self.render_pipeline = *pipeline,
+            md::Command::SetComputePipelineState(pipeline) => self.compute_pipeline = *pipeline,
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                for (bit, slot) in self.render_arguments.iter_mut().enumerate() {
+                    if stages & (1 << bit) != 0 {
+                        *slot = Some(*table);
+                    }
+                }
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                self.compute_argument = *table;
+            }
+            md::Command::SetArgumentTableState { table, state } => {
+                self.argument_states.insert(*table, state.clone());
+            }
+            md::Command::SetVertexBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.vertex_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetFragmentBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.fragment_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetComputeBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.compute_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetObjectBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.object_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetMeshBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.mesh_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetTileBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.tile_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetVertexBytes { index, data } => {
+                self.vertex_bytes.insert(*index, data.clone());
+            }
+            md::Command::SetFragmentBytes { index, data } => {
+                self.fragment_bytes.insert(*index, data.clone());
+            }
+            md::Command::SetComputeBytes { index, data } => {
+                self.compute_bytes.insert(*index, data.clone());
+            }
+            md::Command::SetObjectBytes { index, data } => {
+                self.object_bytes.insert(*index, data.clone());
+            }
+            md::Command::SetMeshBytes { index, data } => {
+                self.mesh_bytes.insert(*index, data.clone());
+            }
+            md::Command::SetTileBytes { index, data } => {
+                self.tile_bytes.insert(*index, data.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_draw_or_dispatch(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::DrawPrimitives(_)
+            | md::Command::DrawIndexedPrimitives(_)
+            | md::Command::DrawPrimitivesIndirect { .. }
+            | md::Command::DrawIndexedPrimitivesIndirect { .. }
+            | md::Command::DrawMeshThreadgroups { .. }
+            | md::Command::DrawMeshThreads { .. }
+            | md::Command::DrawMeshThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreads { .. }
+            | md::Command::DispatchThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadsIndirect { .. }
+            | md::Command::DispatchThreadsPerTile { .. }
+            | md::Command::ExecuteIndirect { .. }
+    )
+}
+
+fn buffer_length(capture: &Capture, resource: ObjectId) -> Option<u64> {
+    match &capture.resources.get(&resource)?.resource.kind {
+        md::ResourceKind::Buffer(desc) => Some(desc.length),
+        _ => None,
+    }
+}
+
+fn written_before(capture: &Capture, frame: u32, event: u32) -> BTreeSet<ObjectId> {
+    let query = super::query_frame(capture, frame);
+    let mut written = BTreeSet::new();
+    for candidate in &query.events {
+        if candidate.id >= event {
+            continue;
+        }
+        for access in &candidate.accesses {
+            if access.access.is_write() {
+                written.insert(access.resource);
+            }
+        }
+    }
+    written
+}
+
+struct StageBuffers<'a> {
+    stage: ShaderStage,
+    function: Option<ObjectId>,
+    buffers: BTreeMap<u32, (Option<ObjectId>, u64)>,
+    bytes: &'a BTreeMap<u32, Vec<u8>>,
+}
+
+pub fn constants_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+) -> Result<String, Error> {
+    let entry = capture.frames.get(&frame).ok_or(Error::Metal(
+        lampas_metal::file::Error::MissingFrame { frame },
+    ))?;
+    let command = entry
+        .commands
+        .get(event.saturating_sub(1) as usize)
+        .filter(|_| event != 0)
+        .ok_or_else(|| Error::MissingEvent {
+            path: capture.path.clone(),
+            event,
+        })?;
+    if !is_draw_or_dispatch(command) {
+        return Err(Error::UnsupportedQuery(format!(
+            "event {event} is not a draw or dispatch"
+        )));
+    }
+    let mut state = MetalConstantState::default();
+    for command in entry.commands.iter().take(event as usize - 1) {
+        state.apply(command);
+    }
+    let compute = matches!(
+        command,
+        md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreads { .. }
+            | md::Command::DispatchThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadsIndirect { .. }
+            | md::Command::DispatchThreadsPerTile { .. }
+    ) && state.compute_pipeline.is_some()
+        && state.render_pipeline.is_none();
+    let written = written_before(capture, frame, event);
+    let effective_buffers = |direct: &BTreeMap<u32, (Option<ObjectId>, u64)>,
+                             table: Option<ObjectId>| {
+        let mut buffers = direct.clone();
+        if let Some(state) = table.and_then(|table| state.argument_states.get(&table)) {
+            for (index, binding) in &state.buffers {
+                let entry = match binding {
+                    md::ArgumentBufferBinding::Cleared => (None, 0),
+                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
+                        (Some(*buffer), *offset)
+                    }
+                };
+                buffers.insert(*index, entry);
+            }
+        }
+        buffers
+    };
+    let mut bindings = Vec::new();
+    let mut stages: Vec<StageBuffers<'_>> = Vec::new();
+    if compute {
+        if let Some(pipeline) = state.compute_pipeline
+            && let Some(desc) = capture.compute_pipelines.get(&pipeline)
+        {
+            stages.push(StageBuffers {
+                stage: ShaderStage::Compute,
+                function: Some(desc.function),
+                buffers: effective_buffers(&state.compute_buffers, state.compute_argument),
+                bytes: &state.compute_bytes,
+            });
+        }
+    } else if let Some(pipeline) = state.render_pipeline
+        && let Some(desc) = capture.render_pipelines.get(&pipeline)
+    {
+        match desc {
+            md::RenderPipelineDesc::Vertex(desc) => {
+                stages.push(StageBuffers {
+                    stage: ShaderStage::Vertex,
+                    function: Some(desc.vertex_function),
+                    buffers: effective_buffers(&state.vertex_buffers, state.render_arguments[0]),
+                    bytes: &state.vertex_bytes,
+                });
+                stages.push(StageBuffers {
+                    stage: ShaderStage::Fragment,
+                    function: desc.fragment_function,
+                    buffers: effective_buffers(&state.fragment_buffers, state.render_arguments[1]),
+                    bytes: &state.fragment_bytes,
+                });
+            }
+            md::RenderPipelineDesc::Mesh(desc) => {
+                stages.push(StageBuffers {
+                    stage: ShaderStage::Object,
+                    function: desc.object_function,
+                    buffers: effective_buffers(&state.object_buffers, state.render_arguments[3]),
+                    bytes: &state.object_bytes,
+                });
+                stages.push(StageBuffers {
+                    stage: ShaderStage::Mesh,
+                    function: desc.mesh_function,
+                    buffers: effective_buffers(&state.mesh_buffers, state.render_arguments[4]),
+                    bytes: &state.mesh_bytes,
+                });
+                stages.push(StageBuffers {
+                    stage: ShaderStage::Fragment,
+                    function: desc.fragment_function,
+                    buffers: effective_buffers(&state.fragment_buffers, state.render_arguments[1]),
+                    bytes: &state.fragment_bytes,
+                });
+            }
+            md::RenderPipelineDesc::Tile(desc) => {
+                stages.push(StageBuffers {
+                    stage: ShaderStage::Tile,
+                    function: Some(desc.tile_function),
+                    buffers: effective_buffers(&state.tile_buffers, state.render_arguments[2]),
+                    bytes: &state.tile_bytes,
+                });
+            }
+        }
+    }
+    let mut resolved = Vec::new();
+    for StageBuffers {
+        stage,
+        function,
+        buffers,
+        bytes,
+    } in stages
+    {
+        if stage_filter.is_some_and(|requested| requested != stage) {
+            continue;
+        }
+        let Some(function_id) = function else {
+            continue;
+        };
+        let Some(function) = capture.functions.get(&function_id) else {
+            continue;
+        };
+        let Some(library) = capture.libraries.get(&function.library) else {
+            continue;
+        };
+        if !library.source {
+            bindings.push(ConstantBinding {
+                stage: stage.name().to_owned(),
+                kind: ConstantKind::ConstantBuffer,
+                set: None,
+                binding: None,
+                bank: None,
+                name: String::new(),
+                resource: None,
+                offset: 0,
+                size: 0,
+                layout: None,
+                bytes: None,
+                issue: Some(
+                    "Metal metallib reflection is not available offline; capture source libraries"
+                        .to_owned(),
+                ),
+            });
+            continue;
+        }
+        let Ok(source) = std::str::from_utf8(&library.data) else {
+            continue;
+        };
+        let reflection = match msl::reflection(source, &function.name) {
+            Ok(Some(reflection)) => reflection,
+            Ok(None) => {
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: None,
+                    binding: None,
+                    bank: None,
+                    name: String::new(),
+                    resource: None,
+                    offset: 0,
+                    size: 0,
+                    layout: None,
+                    bytes: None,
+                    issue: Some(format!(
+                        "Metal shader source has no entry function {}",
+                        function.name
+                    )),
+                });
+                continue;
+            }
+            Err(error) => {
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: None,
+                    binding: None,
+                    bank: None,
+                    name: String::new(),
+                    resource: None,
+                    offset: 0,
+                    size: 0,
+                    layout: None,
+                    bytes: None,
+                    issue: Some(error.to_string()),
+                });
+                continue;
+            }
+        };
+        for buffer in &reflection.constant_buffers {
+            let layout = buffer.layout.clone();
+            let index = buffer.register;
+            if let Some((Some(resource), offset)) = buffers.get(&index).copied() {
+                let requested = u64::from(layout.size());
+                let limit = buffer_length(capture, resource).unwrap_or(0);
+                let effective = if offset >= limit {
+                    0
+                } else {
+                    offset.saturating_add(requested).min(limit) - offset
+                };
+                if !written.contains(&resource) && effective > 0 {
+                    resolved.push((bindings.len(), resource, offset, effective));
+                }
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: None,
+                    binding: Some(index),
+                    bank: None,
+                    name: buffer.name.clone(),
+                    resource: Some(resource),
+                    offset,
+                    size: requested,
+                    layout: Some(layout),
+                    bytes: None,
+                    issue: written
+                        .contains(&resource)
+                        .then(|| {
+                            "buffer was written earlier in the frame; event content is not captured"
+                                .to_owned()
+                        })
+                        .or_else(|| {
+                            (effective < requested).then(|| {
+                        format!(
+                            "buffer {} holds {limit} bytes, shorter than the constant buffer",
+                            resource.raw()
+                        )
+                    })
+                        }),
+                });
+            } else if let Some(data) = bytes.get(&index) {
+                let requested = layout.size() as usize;
+                let mut raw = data.clone();
+                let issue = (raw.len() < requested).then(|| {
+                    format!(
+                        "inline constant bytes hold {} bytes, smaller than the {requested} byte layout",
+                        raw.len()
+                    )
+                });
+                raw.truncate(requested);
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::Inline,
+                    set: None,
+                    binding: Some(index),
+                    bank: None,
+                    name: buffer.name.clone(),
+                    resource: None,
+                    offset: 0,
+                    size: u64::from(layout.size()),
+                    layout: Some(layout),
+                    bytes: Some(raw),
+                    issue,
+                });
+            } else {
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: None,
+                    binding: Some(index),
+                    bank: None,
+                    name: buffer.name.clone(),
+                    resource: None,
+                    offset: 0,
+                    size: u64::from(layout.size()),
+                    layout: Some(layout),
+                    bytes: None,
+                    issue: Some("buffer slot is not bound".to_owned()),
+                });
+            }
+        }
+    }
+    for (binding_index, resource, offset, effective) in resolved {
+        let Some(data) = capture.content(frame, resource, ContentStage::Start) else {
+            if bindings[binding_index].issue.is_none() {
+                bindings[binding_index].issue =
+                    Some("buffer content is unavailable in the capture".to_owned());
+            }
+            continue;
+        };
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = start.saturating_add(usize::try_from(effective).unwrap_or(usize::MAX));
+        if let Some(bytes) = data.get(start..end) {
+            bindings[binding_index].bytes = Some(bytes.to_vec());
+        }
+    }
+    Ok(crate::constants::constants_text(&Constants {
+        frame,
+        event,
+        bindings,
+    }))
+}

@@ -445,16 +445,56 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             dump,
             disassemble,
             force,
+            find,
+            stage,
+            limit,
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            if let Some(pattern) = find {
+                let shaders = shader_disassembly(&data)?;
+                return Ok(Some(crate::search::text(
+                    pattern,
+                    *limit,
+                    stage.map(crate::search::trace_stage),
+                    &shaders,
+                )));
+            }
             Ok(Some(shaders_text(
                 &data,
                 dump.as_deref(),
                 disassemble.as_deref(),
                 *force,
+            )?))
+        }
+        Command::Reflection { capture, shader } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            Ok(Some(lampas_query::adapter::direct3d11::reflection_text(
+                &data,
+                shader.as_deref(),
+            )))
+        }
+        Command::Constants {
+            capture,
+            event,
+            stage,
+            ..
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::direct3d11::constants_text(
+                &data,
+                index,
+                *event,
+                stage.map(crate::search::trace_stage),
             )?))
         }
         Command::Draw { capture, event, .. } => {
@@ -654,6 +694,36 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         | Command::Session { .. }
         | Command::Update => Ok(None),
     }
+}
+
+fn shader_disassembly(
+    capture: &d3d11::Capture,
+) -> Result<Vec<lampas_query::adapter::ShaderText>, Error> {
+    let mut shaders = Vec::with_capacity(capture.shaders.len());
+    for (id, shader) in &capture.shaders {
+        let stage = match shader.stage {
+            md::ShaderStage::Vertex => ("vs", lampas_shader::ShaderStage::Vertex),
+            md::ShaderStage::Pixel => ("ps", lampas_shader::ShaderStage::Fragment),
+            md::ShaderStage::Compute => ("cs", lampas_shader::ShaderStage::Compute),
+            md::ShaderStage::Geometry => ("gs", lampas_shader::ShaderStage::Geometry),
+            md::ShaderStage::Hull => ("hs", lampas_shader::ShaderStage::TessellationControl),
+            md::ShaderStage::Domain => ("ds", lampas_shader::ShaderStage::TessellationEvaluation),
+        };
+        let text =
+            lampas_direct3d::windows::disassemble_dxil(&shader.bytecode).map_err(|message| {
+                Error::Direct3D(FileError::Windows(format!(
+                    "shader {} disassembly failed: {message}",
+                    id.raw()
+                )))
+            })?;
+        shaders.push(lampas_query::adapter::ShaderText {
+            label: format!("shader:{}", id.raw()),
+            stage: stage.0.to_owned(),
+            stages: vec![stage.1],
+            text,
+        });
+    }
+    Ok(shaders)
 }
 
 fn shaders_text(

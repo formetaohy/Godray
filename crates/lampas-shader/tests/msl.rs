@@ -647,3 +647,100 @@ fragment float4 tile_frag(device float* values [[buffer(0)]], uint2 position [[p
         Err(Error::MslUnsupported(message)) if message.contains("mesh shader, not object")
     ));
 }
+
+#[test]
+fn msl_reflection_decodes_buffer_layouts_and_resources() {
+    use lampas_shader::binding::BindingKind;
+    use lampas_shader::reflect::ShaderStage;
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Params {
+    float factor;
+    float3 color;
+    float values[3];
+    bool enabled;
+};
+struct Outer {
+    Params params;
+    float2 offsets[2];
+};
+vertex float4 vs(uint vid [[vertex_id]],
+                 constant Outer &outer [[buffer(2)]],
+                 device float4 *output [[buffer(3)]],
+                 texture2d<float> image [[texture(1)]],
+                 sampler filter [[sampler(4)]]) {
+    float x = outer.params.factor;
+    output[vid] = float4(x);
+    return image.sample(filter, float2(0.0));
+}
+"#;
+    let reflection = lampas_shader::msl::reflection(source, "vs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reflection.stage, ShaderStage::Vertex);
+    assert_eq!(reflection.constant_buffers.len(), 1);
+    let buffer = &reflection.constant_buffers[0];
+    assert_eq!(buffer.name, "outer");
+    assert_eq!(buffer.register, 2);
+    assert_eq!(buffer.layout.type_name(), "Outer");
+    assert_eq!(buffer.layout.size(), 64);
+    let members = buffer.layout.members();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].name, "params");
+    assert_eq!(members[0].offset, 0);
+    assert_eq!(members[0].ty.size(), 48);
+    let params = buffer.layout.members()[0].ty.members();
+    assert_eq!(params.len(), 4);
+    assert_eq!((params[0].name.as_str(), params[0].offset), ("factor", 0));
+    assert_eq!((params[1].name.as_str(), params[1].offset), ("color", 16));
+    assert_eq!((params[2].name.as_str(), params[2].offset), ("values", 32));
+    assert_eq!((params[3].name.as_str(), params[3].offset), ("enabled", 44));
+    assert_eq!(params[1].ty.size(), 16);
+    assert_eq!(
+        params[2].ty,
+        lampas_shader::LayoutType::Array {
+            element: Box::new(lampas_shader::LayoutType::Scalar(
+                lampas_shader::ScalarType {
+                    kind: lampas_shader::ScalarKind::Float,
+                    width: 32,
+                }
+            )),
+            length: Some(3),
+            stride: 4,
+        }
+    );
+    assert_eq!(members[1].name, "offsets");
+    assert_eq!(members[1].offset, 48);
+    assert_eq!(members[1].ty.size(), 16);
+    assert_eq!(reflection.bindings.len(), 4);
+    assert_eq!(reflection.bindings[0].name, "outer");
+    assert_eq!(reflection.bindings[0].kind, BindingKind::UniformBuffer);
+    assert_eq!(reflection.bindings[0].register, 2);
+    assert_eq!(reflection.bindings[1].name, "output");
+    assert_eq!(
+        reflection.bindings[1].kind,
+        BindingKind::StorageBuffer { read_only: false }
+    );
+    assert_eq!(reflection.bindings[1].register, 3);
+    assert_eq!(
+        reflection.bindings[2].kind,
+        BindingKind::SampledImage {
+            depth: false,
+            arrayed: false,
+            multisampled: false,
+            combined: false,
+        }
+    );
+    assert_eq!(reflection.bindings[2].register, 1);
+    assert_eq!(
+        reflection.bindings[3].kind,
+        BindingKind::Sampler { comparison: false }
+    );
+    assert_eq!(reflection.bindings[3].register, 4);
+    assert!(
+        lampas_shader::msl::reflection(source, "missing")
+            .unwrap()
+            .is_none()
+    );
+}

@@ -4,7 +4,7 @@ use std::path::Path;
 use lampas_frame::{Capture, EventKind, Frame, FrameOp, ObjectEntry};
 use lampas_model::vulkan::names;
 use lampas_model::vulkan::{MemoryBinding, Object};
-use lampas_shader::Reflection;
+use lampas_shader::{Disassembly, Reflection};
 
 use crate::format::{bytes, decimal, duration, flag, quote, short};
 use lampas_query::adapter::vulkan::report::stage_summary;
@@ -1308,6 +1308,72 @@ pub fn shaders(capture: &Capture) -> String {
         out.push_str("shaders 0\n");
     }
     out
+}
+
+pub fn vulkan_shader_disassembly(
+    capture: &Capture,
+) -> Result<Vec<lampas_query::adapter::ShaderText>, crate::Error> {
+    let mut shaders = Vec::new();
+    for entry in capture.objects.iter() {
+        match &entry.object {
+            Object::Shader(shader) => {
+                let reflection = Reflection::parse(&shader.code).ok();
+                let stages: Vec<lampas_shader::ShaderStage> = reflection
+                    .as_ref()
+                    .map(|reflection| {
+                        reflection
+                            .entry_points
+                            .iter()
+                            .map(|entry| entry.stage)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let stage = reflection
+                    .as_ref()
+                    .map(|reflection| {
+                        reflection
+                            .entry_points
+                            .iter()
+                            .map(|entry| entry.stage.name().replace(' ', "_"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|stage| !stage.is_empty())
+                    .unwrap_or_else(|| "-".to_owned());
+                let disassembly =
+                    Disassembly::parse(&shader.code).map_err(|source| crate::Error::Shader {
+                        id: entry.id.raw(),
+                        source,
+                    })?;
+                shaders.push(lampas_query::adapter::ShaderText {
+                    label: format!("shader:{}", entry.id.raw()),
+                    stage,
+                    stages,
+                    text: disassembly.text(),
+                });
+            }
+            Object::ShaderObject(object) => {
+                if let Some(words) = lampas_query::adapter::vulkan::shader_object_words(object) {
+                    let stage = lampas_shader::ShaderStage::from_vulkan_flag(object.stage);
+                    let disassembly =
+                        Disassembly::parse(&words).map_err(|source| crate::Error::Shader {
+                            id: entry.id.raw(),
+                            source,
+                        })?;
+                    shaders.push(lampas_query::adapter::ShaderText {
+                        label: format!("shaderObject:{}", entry.id.raw()),
+                        stage: stage
+                            .map(|stage| stage.name().replace(' ', "_"))
+                            .unwrap_or_else(|| "-".to_owned()),
+                        stages: stage.into_iter().collect(),
+                        text: disassembly.text(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(shaders)
 }
 
 pub fn dump_shaders(

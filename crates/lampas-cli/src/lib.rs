@@ -18,6 +18,7 @@ mod direct3d_content;
 pub mod format;
 mod metal;
 pub mod report;
+mod search;
 pub mod session;
 pub mod shader;
 pub mod stack;
@@ -751,6 +752,43 @@ enum Command {
         disassemble: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
+        #[arg(
+            long,
+            value_name = "TEXT",
+            conflicts_with_all = ["dump", "disassemble"],
+            help = "Search shader disassembly for a case-insensitive substring"
+        )]
+        find: Option<String>,
+        #[arg(
+            long,
+            value_enum,
+            requires = "find",
+            help = "Only search shaders of this stage"
+        )]
+        stage: Option<ShaderTraceArg>,
+        #[arg(
+            long,
+            default_value_t = 100,
+            requires = "find",
+            help = "Keep at most this many matching lines"
+        )]
+        limit: usize,
+    },
+    #[command(about = "Show shader reflection layouts and resource bindings")]
+    Reflection {
+        capture: PathBuf,
+        #[arg(long, help = "Only show the shader with this id or label")]
+        shader: Option<String>,
+    },
+    #[command(about = "Show constant buffer and push constant variable values at one event")]
+    Constants {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(help = "Event id of the draw or dispatch from the events listing")]
+        event: u32,
+        #[arg(long, value_enum, help = "Only show constants for this shader stage")]
+        stage: Option<ShaderTraceArg>,
     },
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
@@ -851,6 +889,7 @@ impl Command {
             | Self::History { frame, .. }
             | Self::Trace { frame, .. }
             | Self::Messages { frame, .. }
+            | Self::Constants { frame, .. }
             | Self::Submissions { frame, .. }
             | Self::Timing { frame, .. }
             | Self::Minimize { frame, .. }
@@ -1343,6 +1382,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::History { .. }
         | Command::Pipelines { .. }
         | Command::Instrumentation { .. }
+        | Command::Constants { .. }
         | Command::Submissions { .. }
         | Command::Timing { .. } => {
             unreachable!("query commands dispatch through their API adapter")
@@ -1396,19 +1436,32 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             dump,
             disassemble,
             force,
+            find,
+            stage,
+            limit,
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
-            let text = report::shaders(&data);
-            if let Some(directory) = dump {
-                let written = report::dump_shaders(&data, &directory, force)?;
-                eprintln!("spirv {} files={written}", directory.display());
+            if let Some(pattern) = find {
+                let shaders = report::vulkan_shader_disassembly(&data)?;
+                search::text(&pattern, limit, stage.map(search::trace_stage), &shaders)
+            } else {
+                let text = report::shaders(&data);
+                if let Some(directory) = dump {
+                    let written = report::dump_shaders(&data, &directory, force)?;
+                    eprintln!("spirv {} files={written}", directory.display());
+                }
+                if let Some(directory) = disassemble {
+                    let written = shader::disassemble_all(&data, &directory, force)?;
+                    eprintln!("spvasm {} files={written}", directory.display());
+                }
+                text
             }
-            if let Some(directory) = disassemble {
-                let written = shader::disassemble_all(&data, &directory, force)?;
-                eprintln!("spvasm {} files={written}", directory.display());
-            }
-            text
+        }
+        Command::Reflection { capture, shader } => {
+            let entry = session.load(&capture)?;
+            let data = entry.borrow();
+            lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
         }
         Command::Validate { capture } => {
             let data = Capture::load_verified(&capture)?;

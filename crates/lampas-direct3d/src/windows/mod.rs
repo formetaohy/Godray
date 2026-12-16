@@ -16,8 +16,9 @@ mod export;
 #[cfg(windows)]
 mod multisample;
 #[cfg(windows)]
+mod reflection;
 mod replay;
-mod root_signature;
+pub mod root_signature;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
@@ -44,6 +45,7 @@ pub use d3d11::{
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
+pub use reflection::reflect_shader as reflect_d3d12_shader;
 pub use replay::{
     Comparison, Profile, ProfilePhase, ValidationReport, profile, replay, shader_trace,
 };
@@ -243,4 +245,12 @@ pub fn shader_trace(
     Err(crate::file::Error::Windows(
         "Direct3D 12 shader trace is only available on Windows".to_owned(),
     ))
+}
+
+#[cfg(not(windows))]
+pub fn reflect_d3d12_shader(
+    _bytecode: &[u8],
+    _stage: lampas_shader::reflect::ShaderStage,
+) -> Result<Option<lampas_shader::dxbc::reflect::Reflection>, String> {
+    Err("Direct3D 12 DXIL reflection is only available on Windows".to_owned())
 }

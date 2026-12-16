@@ -1,0 +1,216 @@
+use lampas_shader::dxbc::reflect::{parse_rdef, reflection};
+use lampas_shader::reflect::ShaderStage;
+use lampas_shader::{BindingKind, LayoutType, ScalarKind, ScalarType};
+
+struct Rdef {
+    data: Vec<u8>,
+}
+
+impl Rdef {
+    fn new() -> Self {
+        Self {
+            data: vec![0u8; 60],
+        }
+    }
+
+    fn put_u32(&mut self, offset: usize, value: u32) {
+        if self.data.len() < offset + 4 {
+            self.data.resize(offset + 4, 0);
+        }
+        self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(&mut self, value: u32) -> usize {
+        let offset = self.data.len();
+        self.put_u32(offset, value);
+        offset
+    }
+
+    fn align4(&mut self) {
+        while !self.data.len().is_multiple_of(4) {
+            self.data.push(0);
+        }
+    }
+
+    fn string(&mut self, text: &str) -> u32 {
+        let offset = self.data.len();
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        self.data.extend_from_slice(&bytes);
+        offset as u32
+    }
+
+    fn type_record(
+        &mut self,
+        class: u16,
+        var_type: u16,
+        rows: u16,
+        columns: u16,
+        elements: u16,
+        name_offset: u32,
+    ) -> u32 {
+        let offset = self.data.len();
+        self.push_u32(u32::from(class) | (u32::from(var_type) << 16));
+        self.push_u32(u32::from(rows) | (u32::from(columns) << 16));
+        self.push_u32(u32::from(elements));
+        self.push_u32(0);
+        for _ in 0..4 {
+            self.push_u32(0);
+        }
+        self.push_u32(name_offset);
+        offset as u32
+    }
+}
+
+fn build_rdef() -> Vec<u8> {
+    let mut rdef = Rdef::new();
+    rdef.put_u32(0, 1);
+    rdef.put_u32(8, 2);
+    rdef.put_u32(16, 0xfffe_0500);
+    rdef.data[28..32].copy_from_slice(b"RD11");
+    rdef.put_u32(36, 24);
+    rdef.put_u32(40, 32);
+    rdef.put_u32(44, 40);
+    rdef.put_u32(48, 36);
+    rdef.put_u32(52, 12);
+    let factor = rdef.string("factor");
+    let color = rdef.string("color");
+    let values = rdef.string("values");
+    let float_name = rdef.string("float");
+    let float3_name = rdef.string("float3");
+    let params_name = rdef.string("Params");
+    let tex_name = rdef.string("tex");
+    rdef.align4();
+
+    let bind_offset = rdef.data.len();
+    rdef.put_u32(12, bind_offset as u32);
+    let bindings = [(params_name, 0u32, 0u32), (tex_name, 2u32, 2u32)];
+    for (name, input_type, register) in bindings {
+        rdef.push_u32(name);
+        rdef.push_u32(input_type);
+        rdef.push_u32(0);
+        rdef.push_u32(0);
+        rdef.push_u32(0);
+        rdef.push_u32(register);
+        rdef.push_u32(1);
+        rdef.push_u32(0);
+    }
+
+    let cb_offset = rdef.data.len();
+    rdef.put_u32(4, cb_offset as u32);
+    let variables_offset = cb_offset + 24;
+    rdef.push_u32(params_name);
+    rdef.push_u32(3);
+    rdef.push_u32(variables_offset as u32);
+    rdef.push_u32(80);
+    rdef.push_u32(0);
+    rdef.push_u32(0);
+
+    let mut type_slots = Vec::new();
+    for (name, start) in [(factor, 0u32), (color, 16u32), (values, 32u32)] {
+        rdef.push_u32(name);
+        rdef.push_u32(start);
+        rdef.push_u32(0);
+        rdef.push_u32(2);
+        let slot = rdef.data.len();
+        rdef.push_u32(0);
+        type_slots.push(slot);
+        for _ in 0..5 {
+            rdef.push_u32(0);
+        }
+    }
+
+    let scalar_float = rdef.type_record(0, 3, 1, 1, 0, float_name);
+    let vector_float3 = rdef.type_record(1, 3, 1, 3, 0, float3_name);
+    let array_float3 = rdef.type_record(0, 3, 1, 1, 3, float_name);
+    for (slot, type_offset) in
+        type_slots
+            .into_iter()
+            .zip([scalar_float, vector_float3, array_float3])
+    {
+        rdef.put_u32(slot, type_offset);
+    }
+    rdef.align4();
+    rdef.data
+}
+
+fn dxbc_with_rdef(rdef: &[u8]) -> Vec<u8> {
+    let chunk_offset = 32 + 4;
+    let mut code = vec![0u8; chunk_offset + 8 + rdef.len()];
+    code[..4].copy_from_slice(b"DXBC");
+    code[28..32].copy_from_slice(&1u32.to_le_bytes());
+    code[32..36].copy_from_slice(&(chunk_offset as u32).to_le_bytes());
+    code[chunk_offset..chunk_offset + 4].copy_from_slice(b"RDEF");
+    code[chunk_offset + 4..chunk_offset + 8].copy_from_slice(&(rdef.len() as u32).to_le_bytes());
+    code[chunk_offset + 8..].copy_from_slice(rdef);
+    code
+}
+
+#[test]
+fn synthetic_rdef_is_parsed_with_layouts_and_bindings() {
+    let rdef = build_rdef();
+    let parsed = parse_rdef(&rdef).unwrap();
+    assert_eq!(parsed.stage, ShaderStage::Vertex);
+    assert_eq!(parsed.bindings.len(), 2);
+    assert_eq!(parsed.bindings[0].name, "Params");
+    assert_eq!(parsed.bindings[0].kind, BindingKind::UniformBuffer);
+    assert_eq!(parsed.bindings[0].register, 0);
+    assert_eq!(parsed.bindings[0].space, 0);
+    assert_eq!(parsed.bindings[1].name, "tex");
+    assert_eq!(
+        parsed.bindings[1].kind,
+        BindingKind::SampledImage {
+            depth: false,
+            arrayed: false,
+            multisampled: false,
+            combined: false,
+        }
+    );
+    assert_eq!(parsed.bindings[1].register, 2);
+
+    assert_eq!(parsed.constant_buffers.len(), 1);
+    let buffer = &parsed.constant_buffers[0];
+    assert_eq!(buffer.name, "Params");
+    assert_eq!(buffer.register, 0);
+    assert_eq!(buffer.layout.size(), 80);
+    let members = buffer.layout.members();
+    assert_eq!(members.len(), 3);
+    assert_eq!(members[0].name, "factor");
+    assert_eq!(members[0].offset, 0);
+    assert_eq!(
+        members[0].ty,
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::Float,
+            width: 32,
+        })
+    );
+    assert_eq!(members[1].name, "color");
+    assert_eq!(members[1].offset, 16);
+    assert_eq!(
+        members[1].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            count: 3,
+        }
+    );
+    assert_eq!(members[2].name, "values");
+    assert_eq!(members[2].offset, 32);
+    assert_eq!(
+        members[2].ty,
+        LayoutType::Array {
+            element: Box::new(LayoutType::Scalar(ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            })),
+            length: Some(3),
+            stride: 16,
+        }
+    );
+
+    let container = dxbc_with_rdef(&rdef);
+    let from_container = reflection(&container).unwrap().unwrap();
+    assert_eq!(from_container, parsed);
+}

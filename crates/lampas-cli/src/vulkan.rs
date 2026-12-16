@@ -173,6 +173,28 @@ pub(crate) fn dispatch(
                 *validate,
             )?))
         }
+        Command::Constants {
+            capture,
+            event,
+            stage,
+            ..
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            Ok(Some(lampas_query::adapter::vulkan::constants_text(
+                &mut data,
+                capture,
+                &model,
+                index,
+                *event,
+                stage.map(crate::search::trace_stage),
+            )?))
+        }
         Command::Messages {
             capture,
             event,

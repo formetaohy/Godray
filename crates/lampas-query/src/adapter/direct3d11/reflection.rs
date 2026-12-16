@@ -1,0 +1,117 @@
+use lampas_direct3d::d3d11::Capture;
+use lampas_model::direct3d11 as md;
+use lampas_shader::dxbc::reflect;
+use lampas_shader::{BindingKind, ShaderStage};
+
+use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
+
+pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
+    let shaders: Vec<_> = reflection(capture)
+        .into_iter()
+        .filter(|shader| match filter {
+            Some(filter) => crate::reflection::matches_filter(&shader.label, filter),
+            None => true,
+        })
+        .collect();
+    crate::reflection::reflection_text(&shaders)
+}
+
+fn stage(stage: md::ShaderStage) -> ShaderStage {
+    match stage {
+        md::ShaderStage::Vertex => ShaderStage::Vertex,
+        md::ShaderStage::Pixel => ShaderStage::Fragment,
+        md::ShaderStage::Compute => ShaderStage::Compute,
+        md::ShaderStage::Geometry => ShaderStage::Geometry,
+        md::ShaderStage::Hull => ShaderStage::TessellationControl,
+        md::ShaderStage::Domain => ShaderStage::TessellationEvaluation,
+    }
+}
+
+pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
+    let mut shaders = Vec::new();
+    for (id, shader) in &capture.shaders {
+        let label = format!("shader:{}", id.raw());
+        let stage = stage(shader.stage).name().to_owned();
+        match reflect::reflection(&shader.bytecode) {
+            Ok(Some(reflection)) => {
+                let mut bindings = Vec::new();
+                let mut used_buffers = std::collections::BTreeSet::new();
+                for binding in &reflection.bindings {
+                    let buffer = if binding.kind == BindingKind::UniformBuffer {
+                        reflection.constant_buffers.iter().find(|buffer| {
+                            buffer.space == binding.space && buffer.register == binding.register
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(buffer) = buffer {
+                        used_buffers.insert((buffer.space, buffer.register));
+                    }
+                    bindings.push(BindingReflection {
+                        kind: binding.kind.name().to_owned(),
+                        set: binding.space,
+                        binding: binding.register,
+                        array: if binding.count <= 1 {
+                            "scalar".to_owned()
+                        } else {
+                            binding.count.to_string()
+                        },
+                        name: binding.name.clone(),
+                        size: buffer.map(|buffer| buffer.layout.size()),
+                        layout: buffer.map(|buffer| buffer.layout.clone()),
+                    });
+                }
+                for buffer in &reflection.constant_buffers {
+                    if used_buffers.contains(&(buffer.space, buffer.register)) {
+                        continue;
+                    }
+                    bindings.push(BindingReflection {
+                        kind: "uniform buffer".to_owned(),
+                        set: buffer.space,
+                        binding: buffer.register,
+                        array: "scalar".to_owned(),
+                        name: buffer.name.clone(),
+                        size: Some(buffer.layout.size()),
+                        layout: Some(buffer.layout.clone()),
+                    });
+                }
+                bindings.sort_by(|left, right| {
+                    (left.set, left.binding, &left.name).cmp(&(
+                        right.set,
+                        right.binding,
+                        &right.name,
+                    ))
+                });
+                shaders.push(ShaderReflection {
+                    label,
+                    stage: Some(stage.clone()),
+                    entries: vec![EntryReflection {
+                        stage: stage.clone(),
+                        name: "-".to_owned(),
+                        workgroup: None,
+                    }],
+                    bindings,
+                    push_constants: Vec::new(),
+                    issue: None,
+                });
+            }
+            Ok(None) => shaders.push(ShaderReflection {
+                label,
+                stage: Some(stage),
+                entries: Vec::new(),
+                bindings: Vec::new(),
+                push_constants: Vec::new(),
+                issue: Some("Direct3D 11 shader has no RDEF reflection chunk".to_owned()),
+            }),
+            Err(error) => shaders.push(ShaderReflection {
+                label,
+                stage: Some(stage),
+                entries: Vec::new(),
+                bindings: Vec::new(),
+                push_constants: Vec::new(),
+                issue: Some(error.to_string()),
+            }),
+        }
+    }
+    shaders
+}

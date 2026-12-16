@@ -8,7 +8,9 @@ pub mod io;
 pub mod metal;
 pub mod query_report;
 pub mod selection;
+pub mod shader_text;
 pub mod vulkan;
 
 pub use error::Error;
 pub use selection::{AspectChoice, Selection};
+pub use shader_text::ShaderText;

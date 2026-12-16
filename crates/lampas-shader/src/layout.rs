@@ -1,0 +1,463 @@
+use crate::interface::{ScalarKind, ScalarType};
+
+const MAX_LAYOUT_DEPTH: u32 = 32;
+const MAX_DECODE_ARRAY: u32 = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutMember {
+    pub name: String,
+    pub offset: u32,
+    pub ty: LayoutType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutType {
+    Scalar(ScalarType),
+    Vector {
+        scalar: ScalarType,
+        count: u32,
+    },
+    Matrix {
+        scalar: ScalarType,
+        rows: u32,
+        columns: u32,
+        stride: u32,
+        row_major: bool,
+    },
+    Array {
+        element: Box<LayoutType>,
+        length: Option<u32>,
+        stride: u32,
+    },
+    Struct {
+        name: String,
+        members: Vec<LayoutMember>,
+        size: u32,
+    },
+    Opaque {
+        name: String,
+        size: u32,
+    },
+    Padded {
+        inner: Box<LayoutType>,
+        size: u32,
+        align: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutEntry {
+    pub path: String,
+    pub offset: u32,
+    pub size: u32,
+    pub type_name: String,
+    pub stride: Option<u32>,
+    pub row_major: Option<bool>,
+}
+
+impl ScalarType {
+    pub fn name(self) -> &'static str {
+        match (self.kind, self.width) {
+            (ScalarKind::Bool, _) => "bool",
+            (ScalarKind::Float, 16) => "half",
+            (ScalarKind::Float, 32) => "float",
+            (ScalarKind::Float, 64) => "double",
+            (ScalarKind::Float, _) => "float",
+            (ScalarKind::SignedInt, 8) => "int8",
+            (ScalarKind::SignedInt, 16) => "int16",
+            (ScalarKind::SignedInt, 32) => "int",
+            (ScalarKind::SignedInt, 64) => "int64",
+            (ScalarKind::SignedInt, _) => "int",
+            (ScalarKind::UnsignedInt, 8) => "uint8",
+            (ScalarKind::UnsignedInt, 16) => "uint16",
+            (ScalarKind::UnsignedInt, 32) => "uint",
+            (ScalarKind::UnsignedInt, 64) => "uint64",
+            (ScalarKind::UnsignedInt, _) => "uint",
+        }
+    }
+}
+
+impl LayoutType {
+    pub fn size(&self) -> u32 {
+        match self {
+            Self::Scalar(scalar) => scalar.size(),
+            Self::Vector { scalar, count } => scalar.size().saturating_mul(*count),
+            Self::Matrix {
+                rows,
+                columns,
+                stride,
+                row_major,
+                ..
+            } => {
+                let count = if *row_major { *rows } else { *columns };
+                stride.saturating_mul(count)
+            }
+            Self::Array {
+                element,
+                length,
+                stride,
+            } => match length {
+                Some(length) => stride.saturating_mul(*length),
+                None => element.size(),
+            },
+            Self::Struct { size, .. } => *size,
+            Self::Opaque { size, .. } => *size,
+            Self::Padded { size, .. } => *size,
+        }
+    }
+
+    pub fn align(&self) -> u32 {
+        match self {
+            Self::Scalar(scalar) => scalar.size().max(1),
+            Self::Vector { scalar, count } => {
+                scalar.size().saturating_mul(count.next_power_of_two())
+            }
+            Self::Matrix {
+                scalar,
+                rows,
+                columns,
+                row_major,
+                ..
+            } => {
+                let count = if *row_major { *columns } else { *rows };
+                scalar.size().saturating_mul(count.next_power_of_two())
+            }
+            Self::Array { element, .. } => element.align(),
+            Self::Struct { members, .. } => members
+                .iter()
+                .map(|member| member.ty.align())
+                .max()
+                .unwrap_or(1),
+            Self::Opaque { .. } => 1,
+            Self::Padded { align, .. } => *align,
+        }
+    }
+
+    pub fn type_name(&self) -> String {
+        match self {
+            Self::Scalar(scalar) => scalar.name().to_owned(),
+            Self::Vector { scalar, count } => format!("{}x{count}", scalar.name()),
+            Self::Matrix {
+                scalar,
+                rows,
+                columns,
+                ..
+            } => format!("{}x{}x{columns}", scalar.name(), rows),
+            Self::Array {
+                element, length, ..
+            } => match length {
+                Some(length) => format!("{}[{length}]", element.type_name()),
+                None => format!("{}[]", element.type_name()),
+            },
+            Self::Struct { name, .. } | Self::Opaque { name, .. } => name.clone(),
+            Self::Padded { inner, .. } => inner.type_name(),
+        }
+    }
+
+    pub fn entries(&self, path: &str, base: u32) -> Vec<LayoutEntry> {
+        let mut entries = Vec::new();
+        self.collect_entries(path, base, &mut entries);
+        entries
+    }
+
+    fn collect_entries(&self, path: &str, base: u32, out: &mut Vec<LayoutEntry>) {
+        let mut push = |stride, row_major| {
+            out.push(LayoutEntry {
+                path: path.to_owned(),
+                offset: base,
+                size: self.size(),
+                type_name: self.type_name(),
+                stride,
+                row_major,
+            });
+        };
+        match self {
+            Self::Struct { members, .. } => {
+                push(None, None);
+                for member in members {
+                    let child = if path.is_empty() {
+                        member.name.clone()
+                    } else {
+                        format!("{path}.{}", member.name)
+                    };
+                    member
+                        .ty
+                        .collect_entries(&child, base.saturating_add(member.offset), out);
+                }
+            }
+            Self::Opaque { name: _, size: _ } => push(None, None),
+            Self::Padded { .. } => push(None, None),
+            Self::Array { stride, .. } => push(Some(*stride), None),
+            Self::Matrix {
+                stride, row_major, ..
+            } => push(Some(*stride), Some(*row_major)),
+            _ => push(None, None),
+        }
+    }
+
+    pub fn decode(&self, bytes: &[u8]) -> LayoutValue {
+        self.decode_rec(bytes, 0, 0)
+    }
+
+    pub fn decode_at(&self, bytes: &[u8], offset: u32) -> LayoutValue {
+        self.decode_rec(bytes, offset, 0)
+    }
+
+    pub fn members(&self) -> &[LayoutMember] {
+        match self {
+            Self::Struct { members, .. } => members,
+            _ => &[],
+        }
+    }
+
+    fn decode_rec(&self, bytes: &[u8], offset: u32, depth: u32) -> LayoutValue {
+        if depth > MAX_LAYOUT_DEPTH {
+            return LayoutValue::Unavailable;
+        }
+        match self {
+            Self::Scalar(scalar) => decode_scalar(*scalar, bytes, offset),
+            Self::Vector { scalar, count } => LayoutValue::Vector(
+                (0..*count)
+                    .map(|index| {
+                        decode_scalar(
+                            *scalar,
+                            bytes,
+                            offset.saturating_add(index.saturating_mul(scalar.size())),
+                        )
+                    })
+                    .collect(),
+            ),
+            Self::Matrix {
+                scalar,
+                rows,
+                columns,
+                stride,
+                row_major,
+            } => {
+                let mut values = Vec::new();
+                for row in 0..*rows {
+                    let mut columns_values = Vec::new();
+                    for column in 0..*columns {
+                        let element_offset = if *row_major {
+                            offset
+                                .saturating_add(row.saturating_mul(*stride))
+                                .saturating_add(column.saturating_mul(scalar.size()))
+                        } else {
+                            offset
+                                .saturating_add(column.saturating_mul(*stride))
+                                .saturating_add(row.saturating_mul(scalar.size()))
+                        };
+                        columns_values.push(decode_scalar(*scalar, bytes, element_offset));
+                    }
+                    values.push(LayoutValue::Vector(columns_values));
+                }
+                LayoutValue::Matrix(values)
+            }
+            Self::Array {
+                element,
+                length,
+                stride,
+            } => {
+                let Some(length) = length else {
+                    return LayoutValue::Unavailable;
+                };
+                let shown = (*length).min(MAX_DECODE_ARRAY);
+                let values = (0..shown)
+                    .map(|index| {
+                        element.decode_rec(
+                            bytes,
+                            offset.saturating_add(index.saturating_mul(*stride)),
+                            depth + 1,
+                        )
+                    })
+                    .collect();
+                LayoutValue::Array {
+                    values,
+                    total: *length,
+                }
+            }
+            Self::Opaque { .. } => LayoutValue::Unavailable,
+            Self::Padded { inner, .. } => inner.decode_rec(bytes, offset, depth + 1),
+            Self::Struct {
+                name: _,
+                members,
+                size: _,
+            } => LayoutValue::Struct(
+                members
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.name.clone(),
+                            member.ty.decode_rec(
+                                bytes,
+                                offset.saturating_add(member.offset),
+                                depth + 1,
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayoutValue {
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    Vector(Vec<LayoutValue>),
+    Matrix(Vec<LayoutValue>),
+    Array {
+        values: Vec<LayoutValue>,
+        total: u32,
+    },
+    Struct(Vec<(String, LayoutValue)>),
+    Unavailable,
+}
+
+fn read_bytes<const N: usize>(bytes: &[u8], offset: u32) -> Option<[u8; N]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(N)?;
+    bytes.get(start..end)?.try_into().ok()
+}
+
+fn decode_scalar(scalar: ScalarType, bytes: &[u8], offset: u32) -> LayoutValue {
+    match scalar.kind {
+        ScalarKind::Bool => match scalar.width {
+            8 => match read_bytes::<1>(bytes, offset) {
+                Some([value]) => LayoutValue::Bool(value != 0),
+                None => LayoutValue::Unavailable,
+            },
+            16 => match read_bytes::<2>(bytes, offset) {
+                Some(value) => LayoutValue::Bool(u16::from_le_bytes(value) != 0),
+                None => LayoutValue::Unavailable,
+            },
+            32 => match read_bytes::<4>(bytes, offset) {
+                Some(bytes) => LayoutValue::Bool(u32::from_le_bytes(bytes) != 0),
+                None => LayoutValue::Unavailable,
+            },
+            64 => match read_bytes::<8>(bytes, offset) {
+                Some(bytes) => LayoutValue::Bool(u64::from_le_bytes(bytes) != 0),
+                None => LayoutValue::Unavailable,
+            },
+            _ => LayoutValue::Unavailable,
+        },
+        ScalarKind::SignedInt => match scalar.width {
+            8 => match read_bytes::<1>(bytes, offset) {
+                Some([value]) => LayoutValue::Signed(i64::from(value as i8)),
+                None => LayoutValue::Unavailable,
+            },
+            16 => match read_bytes::<2>(bytes, offset) {
+                Some(bytes) => LayoutValue::Signed(i64::from(i16::from_le_bytes(bytes))),
+                None => LayoutValue::Unavailable,
+            },
+            32 => match read_bytes::<4>(bytes, offset) {
+                Some(bytes) => LayoutValue::Signed(i64::from(i32::from_le_bytes(bytes))),
+                None => LayoutValue::Unavailable,
+            },
+            64 => match read_bytes::<8>(bytes, offset) {
+                Some(bytes) => LayoutValue::Signed(i64::from_le_bytes(bytes)),
+                None => LayoutValue::Unavailable,
+            },
+            _ => LayoutValue::Unavailable,
+        },
+        ScalarKind::UnsignedInt => match scalar.width {
+            8 => match read_bytes::<1>(bytes, offset) {
+                Some([value]) => LayoutValue::Unsigned(u64::from(value)),
+                None => LayoutValue::Unavailable,
+            },
+            16 => match read_bytes::<2>(bytes, offset) {
+                Some(bytes) => LayoutValue::Unsigned(u64::from(u16::from_le_bytes(bytes))),
+                None => LayoutValue::Unavailable,
+            },
+            32 => match read_bytes::<4>(bytes, offset) {
+                Some(bytes) => LayoutValue::Unsigned(u64::from(u32::from_le_bytes(bytes))),
+                None => LayoutValue::Unavailable,
+            },
+            64 => match read_bytes::<8>(bytes, offset) {
+                Some(bytes) => LayoutValue::Unsigned(u64::from_le_bytes(bytes)),
+                None => LayoutValue::Unavailable,
+            },
+            _ => LayoutValue::Unavailable,
+        },
+        ScalarKind::Float => match scalar.width {
+            16 => match read_bytes::<2>(bytes, offset) {
+                Some(bytes) => LayoutValue::Float(f64::from(crate::printf::half_to_float(
+                    u16::from_le_bytes(bytes),
+                ))),
+                None => LayoutValue::Unavailable,
+            },
+            32 => match read_bytes::<4>(bytes, offset) {
+                Some(bytes) => LayoutValue::Float(f64::from(f32::from_le_bytes(bytes))),
+                None => LayoutValue::Unavailable,
+            },
+            64 => match read_bytes::<8>(bytes, offset) {
+                Some(bytes) => LayoutValue::Float(f64::from_le_bytes(bytes)),
+                None => LayoutValue::Unavailable,
+            },
+            _ => LayoutValue::Unavailable,
+        },
+    }
+}
+
+fn format_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0".to_owned()
+        } else {
+            "0".to_owned()
+        };
+    }
+    let text = format!("{value}");
+    if text.contains(['.', 'e', 'E']) {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+impl LayoutValue {
+    pub fn render(&self) -> String {
+        match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Signed(value) => value.to_string(),
+            Self::Unsigned(value) => value.to_string(),
+            Self::Float(value) => format_float(*value),
+            Self::Vector(values) => {
+                let parts: Vec<String> = values.iter().map(Self::render).collect();
+                format!("({})", parts.join(","))
+            }
+            Self::Matrix(rows) => {
+                let parts: Vec<String> = rows.iter().map(Self::render).collect();
+                format!("[{}]", parts.join(","))
+            }
+            Self::Array { values, total } => {
+                let mut parts: Vec<String> = values.iter().map(Self::render).collect();
+                if values.len() < *total as usize {
+                    parts.push(format!("...{}", total));
+                }
+                format!("[{}]", parts.join(","))
+            }
+            Self::Struct(members) => {
+                let parts: Vec<String> = members
+                    .iter()
+                    .map(|(name, value)| format!("{name}={}", value.render()))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+            Self::Unavailable => "?".to_owned(),
+        }
+    }
+}

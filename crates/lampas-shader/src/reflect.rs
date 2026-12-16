@@ -6,6 +6,8 @@ use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass}
 
 use crate::binding::{ArrayShape, Binding, BindingKind};
 use crate::error::{Error, Result};
+use crate::interface::{ScalarKind, ScalarType};
+use crate::layout::{LayoutMember, LayoutType};
 use crate::rewrite::{
     ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_compatible_module,
 };
@@ -124,11 +126,19 @@ pub struct EntryPoint {
     pub interface: Vec<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushConstantBlock {
+    pub variable: u32,
+    pub name: String,
+    pub layout: Option<LayoutType>,
+}
+
 #[derive(Debug)]
 pub struct Reflection {
     pub entry_points: Vec<EntryPoint>,
     pub bindings: Vec<Binding>,
     pub push_constant_bytes: u32,
+    pub push_constant_blocks: Vec<PushConstantBlock>,
 }
 
 impl Reflection {
@@ -144,18 +154,28 @@ impl Reflection {
             return Err(Error::NoEntryPoint);
         }
         let types = TypeIndex::collect(&module);
-        let names = collect_names(&module);
+        let (names, member_names) = collect_names(&module);
         let constants = ConstantIndex::collect(&module, &DecorationIndex::collect(&module));
         let decorations = DecorationIndex::collect(&module);
         let local_sizes = collect_local_sizes(&module, &constants);
         let entry_points = collect_entry_points(&module, &local_sizes);
-        let bindings = collect_bindings(&module, &types, &names, &decorations, &constants)?;
+        let bindings = collect_bindings(
+            &module,
+            &types,
+            &names,
+            &member_names,
+            &decorations,
+            &constants,
+        )?;
         let push_constant_bytes =
             collect_push_constant_bytes(&module, &types, &decorations, &constants)?;
+        let push_constant_blocks =
+            collect_push_constant_blocks(&types, &names, &member_names, &decorations, &constants);
         Ok(Reflection {
             entry_points,
             bindings,
             push_constant_bytes,
+            push_constant_blocks,
         })
     }
 
@@ -185,22 +205,36 @@ impl Disassembly {
     }
 }
 
-fn collect_names(module: &Module) -> HashMap<u32, String> {
+fn collect_names(module: &Module) -> (HashMap<u32, String>, HashMap<(u32, u32), String>) {
     let mut names = HashMap::new();
+    let mut members = HashMap::new();
     for instruction in &module.debug_names {
-        if instruction.class.opcode != Op::Name {
-            continue;
+        match instruction.class.opcode {
+            Op::Name => {
+                let [
+                    rspirv::dr::Operand::IdRef(target),
+                    rspirv::dr::Operand::LiteralString(name),
+                ] = instruction.operands.as_slice()
+                else {
+                    continue;
+                };
+                names.insert(*target, name.clone());
+            }
+            Op::MemberName => {
+                let [
+                    rspirv::dr::Operand::IdRef(target),
+                    rspirv::dr::Operand::LiteralBit32(member),
+                    rspirv::dr::Operand::LiteralString(name),
+                ] = instruction.operands.as_slice()
+                else {
+                    continue;
+                };
+                members.insert((*target, *member), name.clone());
+            }
+            _ => {}
         }
-        let [
-            rspirv::dr::Operand::IdRef(target),
-            rspirv::dr::Operand::LiteralString(name),
-        ] = instruction.operands.as_slice()
-        else {
-            continue;
-        };
-        names.insert(*target, name.clone());
     }
-    names
+    (names, members)
 }
 
 fn collect_local_sizes(module: &Module, constants: &ConstantIndex) -> HashMap<u32, [u32; 3]> {
@@ -268,18 +302,20 @@ fn collect_bindings(
     module: &Module,
     types: &TypeIndex,
     names: &HashMap<u32, String>,
+    member_names: &HashMap<(u32, u32), String>,
     decorations: &DecorationIndex,
     constants: &ConstantIndex,
 ) -> Result<Vec<Binding>> {
     let comparison_samplers = collect_comparison_samplers(module, types);
     let mut solver = LayoutSolver::new(types, decorations, constants);
+    let mut layout = LayoutBuilder::new(types, names, member_names, decorations, constants);
     let mut bindings = Vec::new();
     let mut seen = HashSet::new();
     for (variable, (pointer_type, storage)) in sorted_variables(types) {
         if !seen.insert(variable) {
             continue;
         }
-        if let Some(binding) = variable_binding(
+        if let Some(mut binding) = variable_binding(
             variable,
             pointer_type,
             storage,
@@ -290,6 +326,11 @@ fn collect_bindings(
             constants,
             &mut solver,
         )? {
+            if binding.kind.buffered()
+                && let Some(pointee) = types.pointee(pointer_type)
+            {
+                binding.layout = layout.binding_layout(pointee, &binding.name);
+            }
             bindings.push(binding);
         }
     }
@@ -421,6 +462,7 @@ fn variable_binding(
         variable,
         name: names.get(&variable).cloned().unwrap_or_default(),
         buffer_size,
+        layout: None,
     }))
 }
 
@@ -678,6 +720,247 @@ impl<'a> LayoutSolver<'a> {
         match self.types.node(type_id)? {
             TypeNode::Int { width, .. } if matches!(*width, 8 | 16 | 32 | 64) => Some(width / 8),
             TypeNode::Float { width } if matches!(*width, 16 | 32 | 64) => Some(width / 8),
+            _ => None,
+        }
+    }
+}
+
+fn collect_push_constant_blocks(
+    types: &TypeIndex,
+    names: &HashMap<u32, String>,
+    member_names: &HashMap<(u32, u32), String>,
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
+) -> Vec<PushConstantBlock> {
+    let mut builder = LayoutBuilder::new(types, names, member_names, decorations, constants);
+    let mut blocks = Vec::new();
+    for (variable, (pointer_type, storage)) in sorted_variables(types) {
+        if storage != StorageClass::PushConstant {
+            continue;
+        }
+        let name = names.get(&variable).cloned().unwrap_or_default();
+        let layout = types.pointee(pointer_type).and_then(|pointee| {
+            let mut layout = builder.build(pointee, MatrixDecor::default())?;
+            if let LayoutType::Struct {
+                name: struct_name, ..
+            } = &mut layout
+                && struct_name.is_empty()
+            {
+                *struct_name = name.clone();
+            }
+            Some(layout)
+        });
+        blocks.push(PushConstantBlock {
+            variable,
+            name,
+            layout,
+        });
+    }
+    blocks
+}
+
+#[derive(Clone, Copy, Default)]
+struct MatrixDecor {
+    stride: Option<u32>,
+    row_major: Option<bool>,
+}
+
+struct LayoutBuilder<'a> {
+    types: &'a TypeIndex,
+    names: &'a HashMap<u32, String>,
+    member_names: &'a HashMap<(u32, u32), String>,
+    decorations: &'a DecorationIndex,
+    constants: &'a ConstantIndex,
+    visiting: HashSet<u32>,
+    depth: u32,
+}
+
+impl<'a> LayoutBuilder<'a> {
+    fn new(
+        types: &'a TypeIndex,
+        names: &'a HashMap<u32, String>,
+        member_names: &'a HashMap<(u32, u32), String>,
+        decorations: &'a DecorationIndex,
+        constants: &'a ConstantIndex,
+    ) -> Self {
+        Self {
+            types,
+            names,
+            member_names,
+            decorations,
+            constants,
+            visiting: HashSet::new(),
+            depth: 0,
+        }
+    }
+
+    fn binding_layout(&mut self, pointee: u32, fallback_name: &str) -> Option<LayoutType> {
+        let block_type = peel_array(self.types, pointee)?;
+        let mut layout = self.build(block_type, MatrixDecor::default())?;
+        if let LayoutType::Struct {
+            name: struct_name, ..
+        } = &mut layout
+            && struct_name.is_empty()
+        {
+            *struct_name = fallback_name.to_owned();
+        }
+        Some(layout)
+    }
+
+    fn scalar(&self, type_id: u32) -> Option<ScalarType> {
+        match self.types.node(type_id)? {
+            TypeNode::Bool => Some(ScalarType {
+                kind: ScalarKind::Bool,
+                width: 32,
+            }),
+            TypeNode::Int { width, signed } if matches!(*width, 8 | 16 | 32 | 64) => {
+                Some(ScalarType {
+                    kind: if *signed {
+                        ScalarKind::SignedInt
+                    } else {
+                        ScalarKind::UnsignedInt
+                    },
+                    width: *width,
+                })
+            }
+            TypeNode::Float { width } if matches!(*width, 16 | 32 | 64) => Some(ScalarType {
+                kind: ScalarKind::Float,
+                width: *width,
+            }),
+            _ => None,
+        }
+    }
+
+    fn build(&mut self, type_id: u32, matrix: MatrixDecor) -> Option<LayoutType> {
+        if self.depth >= MAX_TYPE_DEPTH || !self.visiting.insert(type_id) {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.build_inner(type_id, matrix);
+        self.depth -= 1;
+        self.visiting.remove(&type_id);
+        result
+    }
+
+    fn build_inner(&mut self, type_id: u32, matrix: MatrixDecor) -> Option<LayoutType> {
+        if let Some(scalar) = self.scalar(type_id) {
+            return Some(LayoutType::Scalar(scalar));
+        }
+        match self.types.node(type_id)?.clone() {
+            TypeNode::Vector { component, count } if (2..=4).contains(&count) => {
+                Some(LayoutType::Vector {
+                    scalar: self.scalar(component)?,
+                    count,
+                })
+            }
+            TypeNode::Matrix { column, count } if (2..=4).contains(&count) => {
+                let TypeNode::Vector {
+                    component,
+                    count: rows,
+                } = self.types.node(column)?.clone()
+                else {
+                    return None;
+                };
+                if !(2..=4).contains(&rows) {
+                    return None;
+                }
+                let scalar = self.scalar(component)?;
+                let row_major = matrix.row_major.unwrap_or(false);
+                let vector_count = if row_major { count } else { rows };
+                let stride = matrix
+                    .stride
+                    .unwrap_or(scalar.size().checked_mul(vector_count)?);
+                Some(LayoutType::Matrix {
+                    scalar,
+                    rows,
+                    columns: count,
+                    stride,
+                    row_major,
+                })
+            }
+            TypeNode::Array { element, length } => {
+                let element_layout = self.build(element, matrix)?;
+                let stride = self
+                    .decorations
+                    .lit(type_id, Decoration::ArrayStride)
+                    .or_else(|| round_up(element_layout.size(), element_layout.align()))?;
+                let length = self.constants.u32(length);
+                Some(LayoutType::Array {
+                    element: Box::new(element_layout),
+                    length,
+                    stride,
+                })
+            }
+            TypeNode::RuntimeArray { element } => {
+                let element_layout = self.build(element, matrix)?;
+                let stride = self
+                    .decorations
+                    .lit(type_id, Decoration::ArrayStride)
+                    .or_else(|| round_up(element_layout.size(), element_layout.align()))?;
+                Some(LayoutType::Array {
+                    element: Box::new(element_layout),
+                    length: None,
+                    stride,
+                })
+            }
+            TypeNode::Struct { members } => {
+                let mut layout_members = Vec::with_capacity(members.len());
+                let mut cursor = 0u32;
+                let mut alignment = 1u32;
+                for (index, member_type) in members.iter().enumerate() {
+                    let member_index = index as u32;
+                    let member_matrix = MatrixDecor {
+                        stride: self.decorations.member_lit(
+                            type_id,
+                            member_index,
+                            Decoration::MatrixStride,
+                        ),
+                        row_major: if self.decorations.member_has(
+                            type_id,
+                            member_index,
+                            Decoration::RowMajor,
+                        ) {
+                            Some(true)
+                        } else if self.decorations.member_has(
+                            type_id,
+                            member_index,
+                            Decoration::ColMajor,
+                        ) {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                    };
+                    let ty = self.build(*member_type, member_matrix)?;
+                    let offset =
+                        match self
+                            .decorations
+                            .member_lit(type_id, member_index, Decoration::Offset)
+                        {
+                            Some(offset) => offset,
+                            None => round_up(cursor, ty.align())?,
+                        };
+                    cursor = cursor.max(offset.checked_add(ty.size())?);
+                    alignment = alignment.max(ty.align());
+                    let name = self
+                        .member_names
+                        .get(&(type_id, member_index))
+                        .cloned()
+                        .unwrap_or_else(|| format!("member{member_index}"));
+                    layout_members.push(LayoutMember { name, offset, ty });
+                }
+                let size = if layout_members.is_empty() {
+                    0
+                } else {
+                    round_up(cursor, alignment)?
+                };
+                let name = self.names.get(&type_id).cloned().unwrap_or_default();
+                Some(LayoutType::Struct {
+                    name,
+                    members: layout_members,
+                    size,
+                })
+            }
             _ => None,
         }
     }

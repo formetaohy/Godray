@@ -519,3 +519,171 @@ fn reflection_and_disassembly_accept_early_and_late_fragment_tests() {
     assert!(text.contains("OpEntryPoint"));
     assert!(text.contains("Fragment"));
 }
+
+fn member_name_instruction(target: u32, member: u32, name: &str) -> Vec<u32> {
+    let mut operands = vec![target, member];
+    operands.extend(pack_name(name));
+    inst(Op::MemberName, &operands)
+}
+
+#[test]
+fn reflection_decodes_buffer_and_push_constant_layouts_and_values() {
+    use lampas_shader::{LayoutType, LayoutValue, ScalarKind, ScalarType};
+    let mut words = entry_module(4, "main", &[17, 42]);
+    words.extend(name_instruction(15, "Params"));
+    words.extend(name_instruction(40, "Push"));
+    words.extend(member_name_instruction(15, 0, "world"));
+    words.extend(member_name_instruction(15, 1, "tint"));
+    words.extend(member_name_instruction(15, 2, "values"));
+    words.extend(member_name_instruction(40, 0, "near"));
+    words.extend(member_name_instruction(40, 1, "far"));
+    words.extend(inst(Op::TypeFloat, &[10, 32]));
+    words.extend(inst(Op::TypeInt, &[20, 32, 0]));
+    words.extend(inst(Op::Constant, &[20, 21, 3]));
+    words.extend(inst(Op::TypeVector, &[12, 10, 4]));
+    words.extend(inst(Op::TypeMatrix, &[13, 12, 4]));
+    words.extend(inst(Op::TypeArray, &[14, 10, 21]));
+    words.extend(inst(Op::TypeStruct, &[15, 13, 12, 14]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[16, StorageClass::Uniform as u32, 15],
+    ));
+    words.extend(inst(Op::Variable, &[16, 17, StorageClass::Uniform as u32]));
+    words.extend(inst(
+        Op::Decorate,
+        &[17, Decoration::DescriptorSet as u32, 0],
+    ));
+    words.extend(inst(Op::Decorate, &[17, Decoration::Binding as u32, 0]));
+    words.extend(inst(Op::Decorate, &[14, Decoration::ArrayStride as u32, 4]));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[15, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[15, 0, Decoration::MatrixStride as u32, 16],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[15, 0, Decoration::ColMajor as u32],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[15, 1, Decoration::Offset as u32, 64],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[15, 2, Decoration::Offset as u32, 80],
+    ));
+    words.extend(inst(Op::TypeStruct, &[40, 12, 12]));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[40, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[40, 1, Decoration::Offset as u32, 16],
+    ));
+    words.extend(inst(
+        Op::TypePointer,
+        &[41, StorageClass::PushConstant as u32, 40],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[41, 42, StorageClass::PushConstant as u32],
+    ));
+    let reflection = Reflection::parse(&words).unwrap();
+    let binding = &reflection.bindings[0];
+    let layout = binding.layout.as_ref().unwrap();
+    assert_eq!(layout.size(), 96);
+    let members = layout.members();
+    assert_eq!(members.len(), 3);
+    assert_eq!(members[0].name, "world");
+    assert_eq!(members[0].offset, 0);
+    assert_eq!(
+        members[0].ty,
+        LayoutType::Matrix {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32
+            },
+            rows: 4,
+            columns: 4,
+            stride: 16,
+            row_major: false,
+        }
+    );
+    assert_eq!(members[1].name, "tint");
+    assert_eq!(members[1].offset, 64);
+    assert_eq!(
+        members[1].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32
+            },
+            count: 4,
+        }
+    );
+    assert_eq!(members[2].name, "values");
+    assert_eq!(members[2].offset, 80);
+    assert_eq!(
+        members[2].ty,
+        LayoutType::Array {
+            element: Box::new(LayoutType::Scalar(ScalarType {
+                kind: ScalarKind::Float,
+                width: 32
+            })),
+            length: Some(3),
+            stride: 4,
+        }
+    );
+    let mut bytes = vec![0u8; 96];
+    for index in 0..24u32 {
+        let offset = index as usize * 4;
+        bytes[offset..offset + 4].copy_from_slice(&((index + 1) as f32).to_le_bytes());
+    }
+    let LayoutValue::Struct(values) = layout.decode(&bytes) else {
+        panic!("expected struct");
+    };
+    let LayoutValue::Matrix(rows) = &values[0].1 else {
+        panic!("expected matrix");
+    };
+    assert_eq!(
+        rows[0],
+        LayoutValue::Vector(vec![
+            LayoutValue::Float(1.0),
+            LayoutValue::Float(5.0),
+            LayoutValue::Float(9.0),
+            LayoutValue::Float(13.0),
+        ])
+    );
+    assert_eq!(
+        values[1].1,
+        LayoutValue::Vector(vec![
+            LayoutValue::Float(17.0),
+            LayoutValue::Float(18.0),
+            LayoutValue::Float(19.0),
+            LayoutValue::Float(20.0),
+        ])
+    );
+    assert_eq!(
+        values[2].1,
+        LayoutValue::Array {
+            values: vec![
+                LayoutValue::Float(21.0),
+                LayoutValue::Float(22.0),
+                LayoutValue::Float(23.0),
+            ],
+            total: 3,
+        }
+    );
+    assert_eq!(reflection.push_constant_blocks.len(), 1);
+    let push = &reflection.push_constant_blocks[0];
+    assert_eq!(push.name, "");
+    let push_layout = push.layout.as_ref().unwrap();
+    assert_eq!(push_layout.members().len(), 2);
+    assert_eq!(push_layout.members()[0].name, "near");
+    assert_eq!(push_layout.members()[1].name, "far");
+    assert_eq!(push_layout.members()[1].offset, 16);
+}

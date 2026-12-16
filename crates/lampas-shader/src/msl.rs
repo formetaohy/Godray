@@ -1866,3 +1866,422 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
         capacity: config.capacity,
     })
 }
+
+struct ReflectionField {
+    name: String,
+    type_tokens: Vec<String>,
+    array: Option<u32>,
+    valid: bool,
+}
+
+fn collect_reflection_structs(
+    source: &str,
+    tokens: &[Token],
+) -> Result<BTreeMap<String, Vec<ReflectionField>>> {
+    let mut structs = BTreeMap::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if tokens[index].kind == TokenKind::Ident && tokens[index].text(source) == "struct" {
+            let next = index + 1;
+            if next < tokens.len()
+                && tokens[next].kind == TokenKind::Ident
+                && tokens.get(next + 1).is_some_and(|t| t.text(source) == "{")
+            {
+                let name = tokens[next].text(source).to_owned();
+                let body_open = next + 1;
+                let body_close = find_matching(source, tokens, body_open, "{", "}")
+                    .ok_or(Error::MslMalformed("unterminated struct body"))?;
+                let fields = parse_reflection_fields(source, tokens, body_open + 1, body_close)?;
+                structs.insert(name, fields);
+                index = body_close + 1;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    Ok(structs)
+}
+
+fn parse_reflection_fields(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<Vec<ReflectionField>> {
+    let mut fields = Vec::new();
+    let mut field_start = start;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    for index in start..end {
+        match tokens[index].text(source) {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => bracket += 1,
+            "]" => bracket -= 1,
+            "{" => brace += 1,
+            "}" => brace -= 1,
+            ";" if paren == 0 && bracket == 0 && brace == 0 => {
+                if let Some(field) = reflection_field(source, tokens, field_start, index)? {
+                    fields.push(field);
+                }
+                field_start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(field) = reflection_field(source, tokens, field_start, end)? {
+        fields.push(field);
+    }
+    Ok(fields)
+}
+
+fn reflection_field(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<Option<ReflectionField>> {
+    if start >= end {
+        return Ok(None);
+    }
+    let indices: Vec<usize> = (start..end).collect();
+    let (_, remaining) = split_attributes(source, tokens, &indices)?;
+    if remaining.is_empty() {
+        return Ok(None);
+    }
+    let name_index = remaining.iter().rev().copied().find(|index| {
+        let token = tokens[*index];
+        token.kind == TokenKind::Ident && !is_qualifier(token.text(source))
+    });
+    let Some(name_index) = name_index else {
+        return Ok(None);
+    };
+    let name = tokens[name_index].text(source).to_owned();
+    let type_tokens = remaining
+        .iter()
+        .filter(|index| **index < name_index)
+        .map(|index| tokens[*index].text(source).to_owned())
+        .collect::<Vec<_>>();
+    if type_tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut valid = !type_tokens.iter().any(|token| token == ",");
+    let mut array = None;
+    let after: Vec<&Token> = remaining
+        .iter()
+        .filter(|index| **index > name_index)
+        .map(|index| &tokens[*index])
+        .collect();
+    if !after.is_empty() {
+        if after.len() == 3 && after[0].text(source) == "[" && after[2].text(source) == "]" {
+            match after[1].text(source).parse::<u32>() {
+                Ok(length) => array = Some(length),
+                Err(_) => valid = false,
+            }
+        } else {
+            valid = false;
+        }
+    }
+    Ok(Some(ReflectionField {
+        name,
+        type_tokens,
+        array,
+        valid,
+    }))
+}
+
+fn align_up(value: u32, alignment: u32) -> u32 {
+    if alignment == 0 {
+        return value;
+    }
+    value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+fn msl_scalar(name: &str) -> Option<(crate::interface::ScalarKind, u32)> {
+    use crate::interface::ScalarKind;
+    Some(match name {
+        "bool" => (ScalarKind::Bool, 8),
+        "char" | "int8_t" => (ScalarKind::SignedInt, 8),
+        "uchar" | "uint8_t" => (ScalarKind::UnsignedInt, 8),
+        "short" | "int16_t" => (ScalarKind::SignedInt, 16),
+        "ushort" | "uint16_t" => (ScalarKind::UnsignedInt, 16),
+        "int" | "int32_t" => (ScalarKind::SignedInt, 32),
+        "uint" | "uint32_t" => (ScalarKind::UnsignedInt, 32),
+        "long" | "int64_t" => (ScalarKind::SignedInt, 64),
+        "ulong" | "uint64_t" => (ScalarKind::UnsignedInt, 64),
+        "half" => (ScalarKind::Float, 16),
+        "float" => (ScalarKind::Float, 32),
+        "double" => (ScalarKind::Float, 64),
+        _ => return None,
+    })
+}
+
+fn msl_basic_layout(name: &str) -> Option<crate::layout::LayoutType> {
+    use crate::interface::ScalarType;
+    use crate::layout::LayoutType;
+    let (packed, raw) = match name.strip_prefix("packed_") {
+        Some(raw) => (true, raw),
+        None => (false, name),
+    };
+    let scalars = [
+        "float", "double", "half", "short", "ushort", "int", "uint", "long", "ulong", "char",
+        "uchar", "bool",
+    ];
+    let base = scalars
+        .iter()
+        .find(|candidate| raw.starts_with(**candidate))?;
+    let (kind, width) = msl_scalar(base)?;
+    let scalar = ScalarType { kind, width };
+    let rest = &raw[base.len()..];
+    if rest.is_empty() {
+        if scalar.kind == crate::interface::ScalarKind::Bool {
+            return Some(LayoutType::Padded {
+                inner: Box::new(LayoutType::Scalar(scalar)),
+                size: 1,
+                align: 1,
+            });
+        }
+        return Some(LayoutType::Scalar(scalar));
+    }
+    if let Some((columns, rows)) = rest.split_once('x') {
+        let columns = columns.parse::<u32>().ok()?;
+        let rows = rows.parse::<u32>().ok()?;
+        if !(2..=4).contains(&columns) || !(2..=4).contains(&rows) {
+            return None;
+        }
+        let stride = scalar.size().checked_mul(rows.next_power_of_two())?;
+        return Some(LayoutType::Matrix {
+            scalar,
+            rows,
+            columns,
+            stride,
+            row_major: false,
+        });
+    }
+    let count = rest.parse::<u32>().ok()?;
+    if !(2..=4).contains(&count) {
+        return None;
+    }
+    let size = scalar.size().checked_mul(count)?;
+    if packed {
+        return Some(LayoutType::Padded {
+            inner: Box::new(LayoutType::Vector { scalar, count }),
+            size,
+            align: scalar.size(),
+        });
+    }
+    if count == 3 {
+        let aligned = scalar.size().checked_mul(4)?;
+        return Some(LayoutType::Padded {
+            inner: Box::new(LayoutType::Vector { scalar, count }),
+            size: aligned,
+            align: aligned,
+        });
+    }
+    Some(LayoutType::Vector { scalar, count })
+}
+
+fn msl_struct_layout(
+    name: &str,
+    structs: &BTreeMap<String, Vec<ReflectionField>>,
+    visiting: &mut BTreeSet<String>,
+    depth: u32,
+) -> Option<crate::layout::LayoutType> {
+    use crate::layout::{LayoutMember, LayoutType};
+    if depth > 32 || !visiting.insert(name.to_owned()) {
+        return None;
+    }
+    let fields = structs.get(name)?;
+    let mut members = Vec::new();
+    let mut cursor = 0u32;
+    let mut alignment = 1u32;
+    for field in fields {
+        if !field.valid {
+            return None;
+        }
+        let ty = msl_type_layout(&field.type_tokens, structs, visiting, depth + 1)?;
+        let ty = if let Some(length) = field.array {
+            let stride = align_up(ty.size(), ty.align());
+            LayoutType::Array {
+                element: Box::new(ty),
+                length: Some(length),
+                stride,
+            }
+        } else {
+            ty
+        };
+        let offset = align_up(cursor, ty.align());
+        cursor = offset.saturating_add(ty.size());
+        alignment = alignment.max(ty.align());
+        members.push(LayoutMember {
+            name: field.name.clone(),
+            offset,
+            ty,
+        });
+    }
+    visiting.remove(name);
+    let size = align_up(cursor, alignment);
+    Some(LayoutType::Struct {
+        name: name.to_owned(),
+        members,
+        size,
+    })
+}
+
+fn msl_type_layout(
+    tokens: &[String],
+    structs: &BTreeMap<String, Vec<ReflectionField>>,
+    visiting: &mut BTreeSet<String>,
+    depth: u32,
+) -> Option<crate::layout::LayoutType> {
+    if depth > 32 {
+        return None;
+    }
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if matches!(
+            token,
+            "const"
+                | "constant"
+                | "device"
+                | "threadgroup"
+                | "thread"
+                | "volatile"
+                | "restrict"
+                | "struct"
+                | "*"
+                | "&"
+                | "::"
+                | "metal"
+        ) {
+            index += 1;
+            continue;
+        }
+        if token == "unsigned" {
+            let base = tokens.get(index + 1).map(String::as_str).unwrap_or("int");
+            let name = match base {
+                "long" => "ulong",
+                "short" => "ushort",
+                "char" => "uchar",
+                _ => "uint",
+            };
+            let layout = msl_basic_layout(name)?;
+            return Some(layout);
+        }
+        if token == "signed" {
+            index += 1;
+            continue;
+        }
+        if let Some(layout) = msl_basic_layout(token) {
+            return Some(layout);
+        }
+        if let Some(layout) = msl_struct_layout(token, structs, visiting, depth + 1) {
+            return Some(layout);
+        }
+        index += 1;
+    }
+    None
+}
+
+pub fn reflection(
+    source: &str,
+    function: &str,
+) -> Result<Option<crate::dxbc::reflect::Reflection>> {
+    use crate::binding::BindingKind;
+    use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
+    let tokens = lex(source)?;
+    let mut found = None;
+    for stage in [
+        TraceStage::Vertex,
+        TraceStage::Fragment,
+        TraceStage::Compute,
+        TraceStage::Object,
+        TraceStage::Mesh,
+    ] {
+        match find_function(source, &tokens, function, stage) {
+            Ok(value) => {
+                found = Some(value);
+                break;
+            }
+            Err(Error::MslMalformed(message)) => return Err(Error::MslMalformed(message)),
+            Err(Error::MslUnsupported(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let structs = collect_reflection_structs(source, &tokens)?;
+    let mut bindings = Vec::new();
+    let mut constant_buffers = Vec::new();
+    for param in &found.params {
+        if let Some(attribute) = param_has(param, "buffer") {
+            let index = attribute.numbers.first().copied().unwrap_or(0);
+            let type_texts: Vec<String> = param
+                .type_indices
+                .iter()
+                .map(|token_index| tokens[*token_index].text(source).to_owned())
+                .collect();
+            let kind = if type_texts.iter().any(|text| text == "constant") {
+                BindingKind::UniformBuffer
+            } else if type_texts.iter().any(|text| text == "device") {
+                BindingKind::StorageBuffer {
+                    read_only: type_texts.iter().any(|text| text == "const"),
+                }
+            } else {
+                BindingKind::UniformBuffer
+            };
+            let layout = {
+                let mut visiting = BTreeSet::new();
+                msl_type_layout(&type_texts, &structs, &mut visiting, 0)
+            };
+            bindings.push(ResourceBinding {
+                name: param.name.clone(),
+                kind,
+                register: index,
+                space: 0,
+                count: 1,
+            });
+            if kind == BindingKind::UniformBuffer
+                && let Some(layout) = layout
+            {
+                constant_buffers.push(ConstantBuffer {
+                    name: param.name.clone(),
+                    register: index,
+                    space: 0,
+                    layout,
+                });
+            }
+        } else if let Some(attribute) = param_has(param, "texture") {
+            let index = attribute.numbers.first().copied().unwrap_or(0);
+            bindings.push(ResourceBinding {
+                name: param.name.clone(),
+                kind: BindingKind::SampledImage {
+                    depth: false,
+                    arrayed: false,
+                    multisampled: false,
+                    combined: false,
+                },
+                register: index,
+                space: 0,
+                count: 1,
+            });
+        } else if let Some(attribute) = param_has(param, "sampler") {
+            let index = attribute.numbers.first().copied().unwrap_or(0);
+            bindings.push(ResourceBinding {
+                name: param.name.clone(),
+                kind: BindingKind::Sampler { comparison: false },
+                register: index,
+                space: 0,
+                count: 1,
+            });
+        }
+    }
+    Ok(Some(Reflection {
+        stage: found.qualifier.shader_stage(),
+        constant_buffers,
+        bindings,
+    }))
+}

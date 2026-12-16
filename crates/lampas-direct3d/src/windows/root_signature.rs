@@ -123,6 +123,161 @@ pub fn embedded_root_signature_blob(bytecode: &[u8]) -> Option<Vec<u8>> {
     contains_root_signature(bytecode).then(|| bytecode.to_vec())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootDescriptorKind {
+    Cbv,
+    Srv,
+    Uav,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescriptorRangeDesc {
+    pub range_type: u32,
+    pub count: u32,
+    pub base_register: u32,
+    pub space: u32,
+    pub offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootParameterBody {
+    DescriptorTable {
+        ranges: Vec<DescriptorRangeDesc>,
+    },
+    Constants {
+        register: u32,
+        space: u32,
+        count: u32,
+    },
+    Descriptor {
+        kind: RootDescriptorKind,
+        register: u32,
+        space: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootParameterDesc {
+    pub visibility: u32,
+    pub body: RootParameterBody,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootSignatureDesc {
+    pub version: u32,
+    pub flags: u32,
+    pub parameters: Vec<RootParameterDesc>,
+}
+
+impl RootParameterDesc {
+    pub fn visible_to(&self, visibility: u32) -> bool {
+        self.visibility == 0 || self.visibility == visibility
+    }
+}
+
+pub fn parse_root_signature(blob: &[u8]) -> Result<RootSignatureDesc, String> {
+    let data = if blob.starts_with(b"DXBC") {
+        root_signature_part(blob).ok_or("root signature container has no RTS0 part")?
+    } else {
+        blob
+    };
+    let word = |offset: usize| -> Result<u32, String> {
+        let bytes = data
+            .get(
+                offset
+                    ..offset
+                        .checked_add(4)
+                        .ok_or("root signature offset overflow")?,
+            )
+            .ok_or("root signature is truncated")?;
+        Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+    };
+    let version = word(0)?;
+    if !(1..=3).contains(&version) {
+        return Err(format!("unsupported root signature version {version}"));
+    }
+    let wide = version >= 2;
+    let parameter_count = word(4)? as usize;
+    let parameter_offset = word(8)? as usize;
+    let flags = word(20)?;
+    let mut parameters = Vec::with_capacity(parameter_count.min(4096));
+    for index in 0..parameter_count {
+        let entry = parameter_offset
+            .checked_add(
+                index
+                    .checked_mul(12)
+                    .ok_or("root parameter offset overflow")?,
+            )
+            .ok_or("root parameter offset overflow")?;
+        let parameter_type = word(entry)?;
+        let visibility = word(entry + 4)?;
+        let payload = word(entry + 8)? as usize;
+        let body = match parameter_type {
+            0 => {
+                let count = word(payload)? as usize;
+                let ranges_offset = word(payload + 4)? as usize;
+                let stride = if wide { 6 } else { 5 };
+                let mut ranges = Vec::with_capacity(count.min(4096));
+                let mut next_offset = 0u32;
+                for range_index in 0..count {
+                    let entry = ranges_offset
+                        .checked_add(
+                            range_index
+                                .checked_mul(stride * 4)
+                                .ok_or("root signature range offset overflow")?,
+                        )
+                        .ok_or("root signature range offset overflow")?;
+                    let descriptor_count = word(entry + 4)?;
+                    let raw_offset = word(entry + (stride - 1) * 4)?;
+                    let offset = if raw_offset == u32::MAX {
+                        next_offset
+                    } else {
+                        raw_offset
+                    };
+                    next_offset = offset.saturating_add(descriptor_count);
+                    ranges.push(DescriptorRangeDesc {
+                        range_type: word(entry)?,
+                        count: descriptor_count,
+                        base_register: word(entry + 8)?,
+                        space: word(entry + 12)?,
+                        offset,
+                    });
+                }
+                RootParameterBody::DescriptorTable { ranges }
+            }
+            1 => {
+                let register = word(payload)?;
+                let space = word(payload + 4)?;
+                let count = word(payload + 8)?;
+                if count > 64 {
+                    return Err("root constants exceed 64 32-bit values".to_owned());
+                }
+                RootParameterBody::Constants {
+                    register,
+                    space,
+                    count,
+                }
+            }
+            2..=4 => RootParameterBody::Descriptor {
+                kind: match parameter_type {
+                    2 => RootDescriptorKind::Cbv,
+                    3 => RootDescriptorKind::Srv,
+                    _ => RootDescriptorKind::Uav,
+                },
+                register: word(payload)?,
+                space: word(payload + 4)?,
+            },
+            other => return Err(format!("unknown root parameter type {other}")),
+        };
+        parameters.push(RootParameterDesc { visibility, body });
+    }
+    Ok(RootSignatureDesc {
+        version,
+        flags,
+        parameters,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +311,91 @@ mod tests {
         let parts = container_parts(&stripped).expect("parts parse");
         let order: Vec<&[u8; 4]> = parts.iter().map(|part| &part.fourcc).collect();
         assert_eq!(order, vec![b"SFI0", b"STAT", b"DXIL"]);
+    }
+
+    #[test]
+    fn parses_serialized_root_signature_parameters_and_ranges() {
+        let words: &[u32] = &[
+            2, 3, 24, 0, 0x8c, 1, // header
+            2, 1, 0x3c, // param 0: CBV b0 vertex
+            1, 5, 0x48, // param 1: root constants b1 pixel 4
+            0, 0, 0x54, // param 2: table all
+            0, 0, 0, // payload 0: cbv register, space, flags
+            1, 0, 4, // payload 1: constants register, space, count
+            2, 0x5c, // payload 2: table count, ranges offset
+            2, 2, 0, 0, 0, 0, // range 0: CBV b0 count 2
+            2, 1, 1, 0, 0, 2, // range 1: CBV b1 count 1 offset 2
+        ];
+        let mut rts0 = Vec::new();
+        for value in words {
+            rts0.extend_from_slice(&value.to_le_bytes());
+        }
+        let parsed = parse_root_signature(&rts0).unwrap();
+        assert_eq!(parsed.parameters.len(), 3);
+        assert_eq!(
+            parsed.parameters[0].body,
+            RootParameterBody::Descriptor {
+                kind: RootDescriptorKind::Cbv,
+                register: 0,
+                space: 0
+            }
+        );
+        assert_eq!(
+            parsed.parameters[1].body,
+            RootParameterBody::Constants {
+                register: 1,
+                space: 0,
+                count: 4
+            }
+        );
+        let RootParameterBody::DescriptorTable { ranges } = &parsed.parameters[2].body else {
+            panic!("expected descriptor table");
+        };
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].range_type, 2);
+        assert_eq!(ranges[0].count, 2);
+        assert_eq!(ranges[1].base_register, 1);
+        assert_eq!(ranges[1].offset, 2);
+    }
+
+    #[test]
+    fn resolves_v10_appended_descriptor_range_offsets() {
+        let words: &[u32] = &[
+            1,
+            1,
+            24,
+            0,
+            0,
+            0,
+            0,
+            0,
+            36,
+            2,
+            44,
+            2,
+            1,
+            0,
+            0,
+            u32::MAX,
+            2,
+            4,
+            1,
+            0,
+            u32::MAX,
+        ];
+        let mut rts0 = Vec::new();
+        for value in words {
+            rts0.extend_from_slice(&value.to_le_bytes());
+        }
+        let parsed = parse_root_signature(&rts0).unwrap();
+        let RootParameterBody::DescriptorTable { ranges } = &parsed.parameters[0].body else {
+            panic!("expected descriptor table");
+        };
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].offset, 0);
+        assert_eq!(ranges[1].offset, 1);
+        assert_eq!(ranges[1].space, 0);
+        assert_eq!(ranges[1].base_register, 1);
     }
 
     #[test]

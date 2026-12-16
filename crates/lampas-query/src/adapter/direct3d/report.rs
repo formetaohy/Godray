@@ -2034,6 +2034,42 @@ fn shader_entries(capture: &Capture) -> Vec<ShaderEntry<'_>> {
     entries
 }
 
+pub fn shader_disassembly(capture: &Capture) -> Result<Vec<crate::adapter::ShaderText>, Error> {
+    let entries = shader_entries(capture);
+    let mut shaders = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let stages: Vec<lampas_shader::ShaderStage> = match entry.stage {
+            "vs" => vec![lampas_shader::ShaderStage::Vertex],
+            "hs" => vec![lampas_shader::ShaderStage::TessellationControl],
+            "ds" => vec![lampas_shader::ShaderStage::TessellationEvaluation],
+            "gs" => vec![lampas_shader::ShaderStage::Geometry],
+            "ps" => vec![lampas_shader::ShaderStage::Fragment],
+            "cs" => vec![lampas_shader::ShaderStage::Compute],
+            "as" => vec![lampas_shader::ShaderStage::Task],
+            "ms" => vec![lampas_shader::ShaderStage::Mesh],
+            _ => Vec::new(),
+        };
+        let text = lampas_direct3d::windows::disassemble_dxil(entry.bytes).map_err(|message| {
+            Error::Direct3D(FileError::Windows(format!(
+                "{} shader disassembly failed: {message}",
+                entry.file_stem
+            )))
+        })?;
+        let label = if entry.stage == "library" {
+            entry.file_stem.replace('-', ":")
+        } else {
+            format!("{}:{}", entry.owner, entry.stage)
+        };
+        shaders.push(crate::adapter::ShaderText {
+            label,
+            stage: entry.stage.to_owned(),
+            stages,
+            text,
+        });
+    }
+    Ok(shaders)
+}
+
 pub fn shaders_text(
     capture: &Capture,
     dump: Option<&Path>,

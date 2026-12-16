@@ -1,16 +1,21 @@
 pub mod acceleration;
+pub mod constants;
 pub mod fault;
 pub mod geometry;
 pub mod history;
 pub mod model;
+pub mod reflection;
 pub mod report;
 pub mod timing;
 
 pub use acceleration::acceleration_text;
+pub use constants::constants_text;
 pub use fault::fault_text;
 pub use geometry::geometry_text;
 pub use history::history_text;
 pub use model::query_frame;
+pub use reflection::reflection_text as vulkan_reflection_text;
+pub use reflection::words_of_object as shader_object_words;
 pub use report::{
     draw_text, instrumentation, instrumentation_text, pipelines_text, submissions_text, usage_text,
 };

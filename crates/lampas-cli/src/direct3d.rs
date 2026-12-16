@@ -703,16 +703,56 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             dump,
             disassemble,
             force,
+            find,
+            stage,
+            limit,
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
+            if let Some(pattern) = find {
+                let shaders = lampas_query::adapter::direct3d::shader_disassembly(&data)?;
+                return Ok(Some(crate::search::text(
+                    pattern,
+                    *limit,
+                    stage.map(crate::search::trace_stage),
+                    &shaders,
+                )));
+            }
             Ok(Some(lampas_query::adapter::direct3d::shaders_text(
                 &data,
                 dump.as_deref(),
                 disassemble.as_deref(),
                 *force,
+            )?))
+        }
+        Command::Reflection { capture, shader } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            Ok(Some(lampas_query::adapter::direct3d::reflection_text(
+                &data,
+                shader.as_deref(),
+            )))
+        }
+        Command::Constants {
+            capture,
+            event,
+            stage,
+            ..
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::direct3d::constants_text(
+                &data,
+                index,
+                *event,
+                stage.map(crate::search::trace_stage),
             )?))
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),

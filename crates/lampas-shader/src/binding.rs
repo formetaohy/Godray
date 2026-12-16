@@ -60,4 +60,5 @@ pub struct Binding {
     pub array: ArrayShape,
     pub name: String,
     pub buffer_size: Option<BufferSize>,
+    pub layout: Option<crate::layout::LayoutType>,
 }

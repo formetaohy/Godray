@@ -2,8 +2,9 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use windows::Win32::Graphics::Direct3D12::ID3D12ShaderReflection;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
+use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 const CLSID_DXC_COMPILER: GUID = GUID::from_values(
     0x73e2_2d93,
@@ -284,6 +285,37 @@ pub fn disassemble_ir(bytecode: &[u8]) -> Result<String, String> {
         .map_err(|detail| format!("Direct3D 12 DXIL disassembly failed: {detail}"))?;
     String::from_utf8(bytes)
         .map_err(|_| "Direct3D 12 DXIL disassembly returned invalid UTF-8".to_owned())
+}
+
+pub fn create_shader_reflection_interface(
+    bytecode: &[u8],
+) -> Result<ID3D12ShaderReflection, String> {
+    if bytecode.is_empty() {
+        return Err("shader bytecode is empty".to_owned());
+    }
+    let utils = create_instance(CLSID_DXC_UTILS, IID_DXC_UTILS)?;
+    let create_reflection = unsafe {
+        slot::<
+            unsafe extern "system" fn(
+                *mut c_void,
+                *const DxcBuffer,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT,
+        >(utils.raw(), 13)
+    };
+    let buffer = DxcBuffer {
+        ptr: bytecode.as_ptr().cast(),
+        size: bytecode.len(),
+        encoding: 0,
+    };
+    let iid = ID3D12ShaderReflection::IID;
+    let mut pointer: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { create_reflection(utils.raw(), &buffer, &iid, &mut pointer) };
+    if hr.0 < 0 || pointer.is_null() {
+        return Err(format!("DXC reflection failed: 0x{:08x}", hr.0 as u32));
+    }
+    Ok(unsafe { ID3D12ShaderReflection::from_raw(pointer) })
 }
 
 pub fn assemble_container(ir: &str) -> Result<Vec<u8>, String> {

@@ -1,0 +1,446 @@
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use lampas_core::ObjectId;
+use lampas_frame::{Capture, Event, EventKind, Frame, FrameOp, ResolvedBinding};
+use lampas_model::vulkan::{Object, PipelineStage};
+use lampas_shader::{Binding, BindingKind, ShaderStage};
+
+use crate::adapter::Error;
+use crate::constants::{ConstantBinding, ConstantKind, Constants};
+
+use super::reflection::{entry_bindings, module_reflection};
+
+struct ActiveStage {
+    flags: u32,
+    stage: ShaderStage,
+    entry_point: String,
+    module: ObjectId,
+}
+
+fn collect_graphics_stages(
+    capture: &Capture,
+    pipeline: &lampas_model::vulkan::GraphicsPipeline,
+    out: &mut Vec<ActiveStage>,
+    visiting: &mut BTreeSet<ObjectId>,
+) {
+    for stage in &pipeline.stages {
+        push_stage(stage, out);
+    }
+    for library in &pipeline.libraries {
+        if !visiting.insert(*library) {
+            continue;
+        }
+        if let Some(entry) = capture.objects.get(*library)
+            && let Object::GraphicsPipeline(library_pipeline) = &entry.object
+        {
+            collect_graphics_stages(capture, library_pipeline, out, visiting);
+        }
+    }
+}
+
+fn collect_ray_stages(
+    capture: &Capture,
+    pipeline: &lampas_model::vulkan::RayTracingPipeline,
+    out: &mut Vec<ActiveStage>,
+    visiting: &mut BTreeSet<ObjectId>,
+) {
+    for stage in &pipeline.stages {
+        push_stage(stage, out);
+    }
+    for library in &pipeline.libraries {
+        if !visiting.insert(*library) {
+            continue;
+        }
+        if let Some(entry) = capture.objects.get(*library)
+            && let Object::RayTracingPipeline(library_pipeline) = &entry.object
+        {
+            collect_ray_stages(capture, library_pipeline, out, visiting);
+        }
+    }
+}
+
+fn push_stage(stage: &PipelineStage, out: &mut Vec<ActiveStage>) {
+    let Some(shader_stage) = ShaderStage::from_vulkan_flag(stage.stage) else {
+        return;
+    };
+    out.push(ActiveStage {
+        flags: stage.stage,
+        stage: shader_stage,
+        entry_point: stage.entry_point.clone(),
+        module: stage.module,
+    });
+}
+
+fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage> {
+    let mut stages = Vec::new();
+    let Some(state) = event.state.as_ref() else {
+        return stages;
+    };
+    let pipeline = event
+        .pipeline
+        .or_else(|| state.pipeline_at(event.bind_point));
+    if let Some(pipeline) = pipeline
+        && let Some(entry) = capture.objects.get(pipeline)
+    {
+        match &entry.object {
+            Object::GraphicsPipeline(pipeline) => {
+                collect_graphics_stages(capture, pipeline, &mut stages, &mut BTreeSet::new());
+            }
+            Object::ComputePipeline(pipeline) => push_stage(&pipeline.stage, &mut stages),
+            Object::RayTracingPipeline(pipeline) => {
+                collect_ray_stages(capture, pipeline, &mut stages, &mut BTreeSet::new());
+            }
+            _ => {}
+        }
+    }
+    for (flags, id) in &state.shader_objects {
+        if let Some(entry) = capture.objects.get(*id)
+            && let Object::ShaderObject(object) = &entry.object
+        {
+            let flag = if flags.count_ones() == 1 {
+                *flags
+            } else {
+                (0..32)
+                    .map(|bit| 1u32 << bit)
+                    .find(|bit| flags & bit != 0 && ShaderStage::from_vulkan_flag(*bit).is_some())
+                    .unwrap_or(0)
+            };
+            if let Some(stage) = ShaderStage::from_vulkan_flag(flag) {
+                stages.push(ActiveStage {
+                    flags: flag,
+                    stage,
+                    entry_point: object.entry_point.clone(),
+                    module: *id,
+                });
+            }
+        }
+    }
+    stages
+}
+
+fn descriptor_matches(descriptor: &ResolvedBinding, binding: &Binding) -> bool {
+    descriptor.slot == binding.group && descriptor.binding == binding.binding
+}
+
+fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
+    match &capture.objects.get(resource)?.object {
+        Object::Buffer(buffer) => Some(buffer.size),
+        _ => None,
+    }
+}
+
+fn effective_size(offset: u64, requested: u64, limit: u64) -> u64 {
+    if offset >= limit || requested == 0 {
+        return 0;
+    }
+    offset
+        .saturating_add(requested)
+        .min(limit)
+        .saturating_sub(offset)
+}
+
+fn push_constant_bytes(event: &Event, flags: u32, size: u32) -> Option<Vec<u8>> {
+    let size = usize::try_from(size).ok()?;
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let state = event.state.as_ref()?;
+    let mut bytes = vec![0u8; size];
+    let mut covered = vec![false; size];
+    for range in &state.push_constants {
+        if range.bank != 0 || range.stages & flags == 0 {
+            continue;
+        }
+        let start = range.offset as usize;
+        let end = start.checked_add(range.data.len())?;
+        if start >= size {
+            continue;
+        }
+        let end = end.min(size);
+        let len = end - start;
+        bytes[start..end].copy_from_slice(&range.data[..len]);
+        covered[start..end].fill(true);
+    }
+    covered.iter().all(|value| *value).then_some(bytes)
+}
+
+fn written_before(model: &Frame, event_id: u32, buffer: ObjectId) -> bool {
+    model.events.iter().any(|candidate| {
+        candidate.id.raw() < event_id
+            && candidate
+                .edges
+                .iter()
+                .any(|edge| edge.resource == buffer && edge.access.writes())
+    })
+}
+
+pub fn constants_text(
+    capture: &mut Capture,
+    path: &Path,
+    model: &Frame,
+    frame_index: u32,
+    event_id: u32,
+    stage_filter: Option<ShaderStage>,
+) -> Result<String, Error> {
+    let event = model
+        .events
+        .iter()
+        .find(|candidate| candidate.id.raw() == event_id)
+        .ok_or_else(|| Error::MissingEvent {
+            path: path.to_path_buf(),
+            event: event_id,
+        })?;
+    if event.kind != EventKind::Draw && event.kind != EventKind::Dispatch {
+        return Err(Error::UnsupportedQuery(format!(
+            "event {event_id} is a {}, not a draw or dispatch",
+            event.kind.name()
+        )));
+    }
+    let descriptors = event.descriptors(capture);
+    let stages = active_stages(capture, event);
+    let mut bindings = Vec::new();
+    let mut ranges: BTreeMap<(ObjectId, u64, u64), Option<Vec<u8>>> = BTreeMap::new();
+    let host_writes = capture
+        .frame_ops_for(frame_index)
+        .any(|operation| matches!(operation, FrameOp::HostWrite(_)));
+    let mut replay_ranges = Vec::new();
+    for stage in &stages {
+        if stage_filter.is_some_and(|requested| requested != stage.stage) {
+            continue;
+        }
+        let Some(shader) = module_reflection(capture, stage.module) else {
+            bindings.push(ConstantBinding {
+                stage: stage.stage.name().to_owned(),
+                kind: ConstantKind::ConstantBuffer,
+                set: None,
+                binding: None,
+                bank: None,
+                name: String::new(),
+                resource: None,
+                offset: 0,
+                size: 0,
+                layout: None,
+                bytes: None,
+                issue: Some(format!(
+                    "shader module {} has no SPIR-V reflection",
+                    stage.module.raw()
+                )),
+            });
+            continue;
+        };
+        for binding in entry_bindings(&shader, &stage.entry_point) {
+            if binding.kind != BindingKind::UniformBuffer {
+                continue;
+            }
+            let layout = binding.layout.clone();
+            let layout_size = layout.as_ref().map(|layout| u64::from(layout.size()));
+            let matched: Vec<&ResolvedBinding> = descriptors
+                .iter()
+                .filter(|descriptor| descriptor_matches(descriptor, binding))
+                .collect();
+            if matched.is_empty() {
+                bindings.push(ConstantBinding {
+                    stage: stage.stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: Some(binding.group),
+                    binding: Some(binding.binding),
+                    bank: None,
+                    name: binding.name.clone(),
+                    resource: None,
+                    offset: 0,
+                    size: layout_size
+                        .or_else(|| binding.buffer_size.map(u64::from))
+                        .unwrap_or(0),
+                    layout,
+                    bytes: None,
+                    issue: Some("descriptor is not bound".to_owned()),
+                });
+                continue;
+            }
+            for descriptor in matched {
+                let name = match binding.array {
+                    lampas_shader::ArrayShape::Scalar => binding.name.clone(),
+                    _ => format!("{}[{}]", binding.name, descriptor.array_index),
+                };
+                let Some(resource) = descriptor.resource else {
+                    bindings.push(ConstantBinding {
+                        stage: stage.stage.name().to_owned(),
+                        kind: ConstantKind::ConstantBuffer,
+                        set: Some(binding.group),
+                        binding: Some(binding.binding),
+                        bank: None,
+                        name,
+                        resource: None,
+                        offset: descriptor.offset,
+                        size: layout_size.unwrap_or(0),
+                        layout: layout.clone(),
+                        bytes: None,
+                        issue: Some("descriptor has no buffer".to_owned()),
+                    });
+                    continue;
+                };
+                let requested = layout_size
+                    .or(descriptor.size)
+                    .or_else(|| binding.buffer_size.map(u64::from))
+                    .unwrap_or(0);
+                let limit = buffer_size(capture, resource).unwrap_or(0);
+                let effective_size = effective_size(descriptor.offset, requested, limit);
+                let key = (resource, descriptor.offset, effective_size);
+                if effective_size > 0 {
+                    let replay = host_writes || written_before(model, event_id, resource);
+                    if let Entry::Vacant(slot) = ranges.entry(key) {
+                        slot.insert(None);
+                        if replay {
+                            replay_ranges.push(lampas_replay::BufferRange {
+                                buffer: resource,
+                                offset: descriptor.offset,
+                                size: effective_size,
+                            });
+                        }
+                    }
+                }
+                bindings.push(ConstantBinding {
+                    stage: stage.stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: Some(binding.group),
+                    binding: Some(binding.binding),
+                    bank: None,
+                    name,
+                    resource: Some(resource),
+                    offset: descriptor.offset,
+                    size: requested,
+                    layout: layout.clone(),
+                    bytes: None,
+                    issue: (effective_size < requested).then(|| {
+                        format!(
+                            "buffer {resource} holds {limit} bytes, shorter than the {requested} byte constant block"
+                        )
+                    }),
+                });
+            }
+        }
+        for block in &shader.push_constant_blocks {
+            let name = if block.name.is_empty() {
+                "pushConstant".to_owned()
+            } else {
+                block.name.clone()
+            };
+            let Some(layout) = block.layout.as_ref() else {
+                bindings.push(ConstantBinding {
+                    stage: stage.stage.name().to_owned(),
+                    kind: ConstantKind::PushConstant,
+                    set: None,
+                    binding: None,
+                    bank: Some(0),
+                    name,
+                    resource: None,
+                    offset: 0,
+                    size: 0,
+                    layout: None,
+                    bytes: None,
+                    issue: Some("push constant layout is unavailable".to_owned()),
+                });
+                continue;
+            };
+            let size = layout.size();
+            let bytes = push_constant_bytes(event, stage.flags, size);
+            let issue = bytes
+                .is_none()
+                .then(|| "push constants are not bound for this stage".to_owned());
+            bindings.push(ConstantBinding {
+                stage: stage.stage.name().to_owned(),
+                kind: ConstantKind::PushConstant,
+                set: None,
+                binding: None,
+                bank: Some(0),
+                name,
+                resource: None,
+                offset: 0,
+                size: u64::from(size),
+                layout: Some(layout.clone()),
+                bytes,
+                issue,
+            });
+        }
+    }
+    let needed: BTreeSet<(ObjectId, u64, u64)> = ranges.keys().copied().collect();
+    capture.attach_content(path, |frame_id, resource, stage| {
+        frame_id == frame_index
+            && stage == lampas_model::ContentStage::Start
+            && needed.iter().any(|(id, _, _)| *id == resource)
+    })?;
+    if !replay_ranges.is_empty() {
+        let reads = lampas_replay::read_buffers(
+            capture,
+            &lampas_replay::Options {
+                compare: false,
+                validate: false,
+                profile: false,
+                boundary: Some(lampas_replay::Boundary {
+                    event: event_id,
+                    depth: event.depth,
+                    resource: None,
+                    probe: None,
+                }),
+                target: None,
+                frame: Some(frame_index),
+                variant: None,
+                overrides: Default::default(),
+            },
+            &replay_ranges,
+        )?;
+        for read in reads {
+            let key = (read.buffer, read.offset, read.data.len() as u64);
+            if let Some(slot) = ranges.get_mut(&key) {
+                *slot = Some(read.data);
+            }
+        }
+    }
+    for (key, slot) in ranges.iter_mut() {
+        if slot.is_some() {
+            continue;
+        }
+        let (resource, offset, size) = *key;
+        let data = capture
+            .resource_content(frame_index, resource)
+            .and_then(|content| content.at(lampas_model::ContentStage::Start))
+            .and_then(|snapshot| match &snapshot.content {
+                lampas_model::vulkan::Content::Buffer { data, .. } => {
+                    let start = usize::try_from(offset).ok()?;
+                    let end = start.checked_add(usize::try_from(size).ok()?)?;
+                    data.get(start..end).map(|bytes| bytes.to_vec())
+                }
+                _ => None,
+            });
+        *slot = data;
+    }
+    for binding in &mut bindings {
+        let (Some(resource), true) = (binding.resource, binding.bytes.is_none()) else {
+            continue;
+        };
+        let offset = binding.offset;
+        let size = binding
+            .layout
+            .as_ref()
+            .map(|layout| u64::from(layout.size()))
+            .unwrap_or(binding.size);
+        let limit = buffer_size(capture, resource).unwrap_or(0);
+        let effective = effective_size(offset, size, limit);
+        if let Some(bytes) = ranges
+            .get(&(resource, offset, effective))
+            .and_then(Option::as_ref)
+        {
+            binding.bytes = Some(bytes.clone());
+        } else if binding.issue.is_none() {
+            binding.issue = Some("buffer content is unavailable in the capture".to_owned());
+        }
+    }
+    let constants = Constants {
+        frame: frame_index,
+        event: event_id,
+        bindings,
+    };
+    Ok(crate::constants::constants_text(&constants))
+}

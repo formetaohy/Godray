@@ -683,6 +683,9 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             dump,
             disassemble,
             force,
+            find,
+            stage,
+            limit,
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
@@ -693,7 +696,44 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 ));
             }
             let data = Capture::load(capture, Verification::Complete)?;
+            if let Some(pattern) = find {
+                let shaders = shader_disassembly(&data)?;
+                return Ok(Some(crate::search::text(
+                    pattern,
+                    *limit,
+                    stage.map(crate::search::trace_stage),
+                    &shaders,
+                )));
+            }
             Ok(Some(shaders_text(&data, dump.as_deref(), *force)?))
+        }
+        Command::Reflection { capture, shader } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            Ok(Some(lampas_query::adapter::metal::reflection_text(
+                &data,
+                shader.as_deref(),
+            )))
+        }
+        Command::Constants {
+            capture,
+            event,
+            stage,
+            ..
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::metal::constants_text(
+                &data,
+                index,
+                *event,
+                stage.map(crate::search::trace_stage),
+            )?))
         }
         Command::Draw { capture, event, .. } => {
             if !is_metal(capture)? {
@@ -971,6 +1011,48 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
         eprintln!("metal {} files={written}", directory.display());
     }
     Ok(out)
+}
+
+fn shader_disassembly(capture: &Capture) -> Result<Vec<lampas_query::adapter::ShaderText>, Error> {
+    let mut shaders = Vec::new();
+    for (id, library) in &capture.libraries {
+        if !library.source {
+            return Err(metal_error(
+                "Metal metallib libraries cannot be searched; only source libraries are supported",
+            ));
+        }
+        let text = std::str::from_utf8(&library.data)
+            .map_err(|_| metal_error("Metal shader source is not UTF-8"))?
+            .to_owned();
+        let mut stages = Vec::new();
+        for function in capture
+            .functions
+            .values()
+            .filter(|function| function.library == *id)
+        {
+            if let Ok(Some(reflection)) = lampas_shader::msl::reflection(&text, &function.name)
+                && !stages.contains(&reflection.stage)
+            {
+                stages.push(reflection.stage);
+            }
+        }
+        let stage = if stages.is_empty() {
+            "-".to_owned()
+        } else {
+            stages
+                .iter()
+                .map(|stage| stage.name().replace(' ', "_"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        shaders.push(lampas_query::adapter::ShaderText {
+            label: format!("library:{}", id.raw()),
+            stage,
+            stages,
+            text,
+        });
+    }
+    Ok(shaders)
 }
 
 fn statistics(

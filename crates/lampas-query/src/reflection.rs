@@ -1,0 +1,134 @@
+use std::fmt::Write as _;
+
+use lampas_shader::LayoutType;
+
+use crate::adapter::format::quote;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryReflection {
+    pub stage: String,
+    pub name: String,
+    pub workgroup: Option<[u32; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindingReflection {
+    pub kind: String,
+    pub set: u32,
+    pub binding: u32,
+    pub array: String,
+    pub name: String,
+    pub size: Option<u32>,
+    pub layout: Option<LayoutType>,
+}
+
+impl Eq for BindingReflection {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushConstantReflection {
+    pub variable: u32,
+    pub name: String,
+    pub size: u32,
+    pub layout: Option<LayoutType>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderReflection {
+    pub label: String,
+    pub stage: Option<String>,
+    pub entries: Vec<EntryReflection>,
+    pub bindings: Vec<BindingReflection>,
+    pub push_constants: Vec<PushConstantReflection>,
+    pub issue: Option<String>,
+}
+
+fn append_layout(out: &mut String, label: &str, selector: &str, layout: &LayoutType) {
+    for entry in layout.entries("", 0) {
+        let _ = write!(
+            out,
+            "layout {label} {selector} path={} offset={} size={} type={}",
+            quote(&entry.path),
+            entry.offset,
+            entry.size,
+            quote(&entry.type_name)
+        );
+        if let Some(stride) = entry.stride {
+            let _ = write!(out, " stride={stride}");
+        }
+        if let Some(row_major) = entry.row_major {
+            let _ = write!(out, " rowMajor={}", u8::from(row_major));
+        }
+        out.push('\n');
+    }
+}
+
+pub fn matches_filter(label: &str, filter: &str) -> bool {
+    label == filter || label.split(':').any(|part| part == filter)
+}
+
+pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
+    let mut out = format!("shaders {}\n", shaders.len());
+    for shader in shaders {
+        let _ = write!(out, "shader {}", shader.label);
+        if let Some(stage) = &shader.stage {
+            let _ = write!(out, " stage={}", quote(stage));
+        }
+        out.push('\n');
+        if let Some(issue) = &shader.issue {
+            let _ = writeln!(out, "issue {} {}", shader.label, quote(issue));
+            continue;
+        }
+        for entry in &shader.entries {
+            let _ = write!(
+                out,
+                "entry {} stage={} name={}",
+                shader.label,
+                quote(&entry.stage),
+                quote(&entry.name)
+            );
+            if let Some(workgroup) = entry.workgroup {
+                let _ = write!(
+                    out,
+                    " workgroup={}x{}x{}",
+                    workgroup[0], workgroup[1], workgroup[2]
+                );
+            }
+            out.push('\n');
+        }
+        for binding in &shader.bindings {
+            let _ = write!(
+                out,
+                "binding {} kind={} set={} binding={} array={} name={}",
+                shader.label,
+                quote(&binding.kind),
+                binding.set,
+                binding.binding,
+                quote(&binding.array),
+                quote(&binding.name)
+            );
+            if let Some(size) = binding.size {
+                let _ = write!(out, " size={size}");
+            }
+            out.push('\n');
+            if let Some(layout) = &binding.layout {
+                let selector = format!("binding={}:{}", binding.set, binding.binding);
+                append_layout(&mut out, &shader.label, &selector, layout);
+            }
+        }
+        for block in &shader.push_constants {
+            let _ = writeln!(
+                out,
+                "pushConstant {} variable={} name={} size={}",
+                shader.label,
+                block.variable,
+                quote(&block.name),
+                block.size
+            );
+            if let Some(layout) = &block.layout {
+                let selector = format!("pushConstant={}", block.variable);
+                append_layout(&mut out, &shader.label, &selector, layout);
+            }
+        }
+    }
+    out
+}
