@@ -23,6 +23,7 @@ pub mod object;
 pub mod overrides;
 pub mod patch;
 pub mod pipeline;
+pub mod postgs;
 pub mod posttes;
 pub mod postvs;
 pub mod profile;

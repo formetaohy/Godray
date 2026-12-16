@@ -373,10 +373,7 @@ fn generate_triangle(
             } else {
                 [u, v]
             };
-            row.push(table.emit([
-                point[0].clamp(0.0, 1.0),
-                point[1].clamp(0.0, 1.0),
-            ]));
+            row.push(table.emit([point[0].clamp(0.0, 1.0), point[1].clamp(0.0, 1.0)]));
         }
         grid.push(row);
     }

@@ -4,6 +4,7 @@ pub mod binding;
 pub mod dxbc;
 pub mod dxil;
 pub mod error;
+pub mod gsout;
 pub mod interface;
 pub mod layout;
 pub mod meshout;

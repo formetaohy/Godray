@@ -987,6 +987,9 @@ fn export_obj_text(
             }),
             _ => false,
         });
+    let geometry_pipeline = entry
+        .pipeline
+        .is_some_and(|pipeline| lampas_replay::postgs::pipeline_has_geometry(capture, pipeline));
     let (export, note) = if cage {
         let extraction =
             lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
@@ -1046,6 +1049,22 @@ fn export_obj_text(
         (
             export,
             format!("meshlets={} sub={chosen}", extraction.meshlets),
+        )
+    } else if geometry_pipeline {
+        let extraction =
+            lampas_replay::postgs::extract_geometry(capture, event, depth, frame_index, validate)?;
+        let (export, stream) = lampas_frame::gsgeom::decode_export_geometry(
+            &extraction.output,
+            &extraction.bytes,
+            instance,
+        )
+        .map_err(|error| Error::UnsupportedQuery(format!("geometry export: {error}")))?;
+        (
+            export,
+            format!(
+                "invocations={} emits={} instance={instance}",
+                extraction.invocations, stream.records
+            ),
         )
     } else if tessellation_pipeline {
         let extraction = lampas_replay::posttes::extract_tessellation(

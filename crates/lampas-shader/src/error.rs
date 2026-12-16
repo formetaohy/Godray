@@ -18,6 +18,20 @@ pub enum Error {
     NestingLimit { type_id: u32, limit: u32 },
     #[error("spir-v module has no {stage} entry point")]
     NoStageEntry { stage: &'static str },
+    #[error("geometry shader output streams cannot be exported to a single stream")]
+    GeometryStream,
+    #[error("geometry shader never emits a vertex")]
+    GeometryNoEmit,
+    #[error("geometry shader instance input cannot be resolved at location {location}")]
+    GeometryInstanceMissing { location: u32 },
+    #[error(
+        "the producer shader outputs occupy every interface location; instance forwarding has no free slot"
+    )]
+    GeometryNoForwardLocation,
+    #[error(
+        "geometry shader emits vertices inside function %{function} that no geometry entry point reaches"
+    )]
+    GeometryEmitOutsideEntry { function: u32 },
     #[error("mesh entry point misses execution mode {mode}")]
     NoExecutionMode { mode: &'static str },
     #[error("output variable %{variable} pointee type %{type_id} is not a fixed-size array")]
