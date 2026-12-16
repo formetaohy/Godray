@@ -20,21 +20,26 @@ use objc2_metal::{
     MTLAccelerationStructureUsage, MTLAttributeFormat, MTLBlendFactor, MTLBlendOperation,
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLCullMode,
-    MTLDataType, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
-    MTLFunction, MTLIndexType, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
-    MTLIndirectCommandType, MTLIndirectComputeCommand, MTLIndirectRenderCommand,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterErrorValue,
+    MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint,
+    MTLCounterSet, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType,
+    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
+    MTLIndirectComputeCommand, MTLIndirectRenderCommand,
     MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLLoadAction, MTLMatrixLayout,
     MTLMotionBorderMode, MTLOrigin, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
     MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
     MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode, MTLSamplerState,
-    MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLTriangleFillMode,
-    MTLVertexAttributeDescriptor, MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor,
-    MTLVertexFormat, MTLVertexStepFunction, MTLViewport, MTLVisibilityResultMode, MTLWinding,
+    MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLTriangleFillMode, MTLVertexAttributeDescriptor, MTLVertexBufferLayoutDescriptor,
+    MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
+    MTLVisibilityResultMode, MTLWinding,
 };
+
+use lampas_model::profile::{ProfileCommand, ProfileSample};
 
 use crate::file;
 use crate::layout;
@@ -429,6 +434,306 @@ impl ReplayEncoder {
             Self::Acceleration(encoder) => encoder.endEncoding(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct MetalProfileWrite {
+    before: Option<u32>,
+    after: Option<u32>,
+}
+
+struct MetalProfileSlot {
+    event: u32,
+    start: u32,
+    end: u32,
+}
+
+struct MetalProfiler {
+    buffer: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
+    writes: BTreeMap<u32, MetalProfileWrite>,
+    slots: Vec<MetalProfileSlot>,
+    sample_count: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileEncoder {
+    None,
+    Render,
+    Compute,
+    Blit,
+    Acceleration,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProfileBoundaryUse {
+    draw: bool,
+    dispatch: bool,
+    blit: bool,
+    tile: bool,
+}
+
+impl ProfileBoundaryUse {
+    fn supported(self, device: &ProtocolObject<dyn MTLDevice>) -> bool {
+        (!self.draw || device.supportsCounterSampling(MTLCounterSamplingPoint::AtDrawBoundary))
+            && (!self.dispatch
+                || device.supportsCounterSampling(MTLCounterSamplingPoint::AtDispatchBoundary))
+            && (!self.blit
+                || device.supportsCounterSampling(MTLCounterSamplingPoint::AtBlitBoundary))
+            && (!self.tile
+                || device.supportsCounterSampling(MTLCounterSamplingPoint::AtTileDispatchBoundary))
+    }
+}
+
+fn timestamp_counter_set(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Option<Retained<ProtocolObject<dyn objc2_metal::MTLCounterSet>>> {
+    let sets = device.counterSets()?;
+    for index in 0..sets.count() {
+        let set = sets.objectAtIndex(index);
+        if unsafe {
+            set.name()
+                .isEqualToString(objc2_metal::MTLCommonCounterSetTimestamp)
+        } {
+            return Some(set);
+        }
+    }
+    None
+}
+
+fn plan_profiler(
+    device: &ProtocolObject<dyn MTLDevice>,
+    commands: &[md::Command],
+) -> Result<Option<MetalProfiler>, file::Error> {
+    let mut writes = BTreeMap::new();
+    let mut slots = Vec::new();
+    let mut next = 0u32;
+    let mut active = ProfileEncoder::None;
+    let mut pass_start: Option<(u32, u32)> = None;
+    let mut boundaries = ProfileBoundaryUse::default();
+    for (index, command) in commands.iter().enumerate() {
+        let event =
+            u32::try_from(index + 1).map_err(|_| metal("Metal profile event count exceeds u32"))?;
+        match command {
+            md::Command::BeginRenderPass(_) => {
+                active = ProfileEncoder::Render;
+                let start = next;
+                next = next
+                    .checked_add(2)
+                    .ok_or_else(|| metal("Metal profile sample count exceeds u32"))?;
+                writes.insert(
+                    event,
+                    MetalProfileWrite {
+                        before: Some(start),
+                        after: None,
+                    },
+                );
+                pass_start = Some((event, start));
+                boundaries.draw = true;
+            }
+            md::Command::BeginCompute => active = ProfileEncoder::Compute,
+            md::Command::BeginBlit => active = ProfileEncoder::Blit,
+            md::Command::BeginAccelerationStructure => active = ProfileEncoder::Acceleration,
+            md::Command::EndEncoding => {
+                if let Some((begin, start)) = pass_start.take() {
+                    writes.insert(
+                        event,
+                        MetalProfileWrite {
+                            before: None,
+                            after: Some(start + 1),
+                        },
+                    );
+                    slots.push(MetalProfileSlot {
+                        event: begin,
+                        start,
+                        end: start + 1,
+                    });
+                }
+                active = ProfileEncoder::None;
+            }
+            _ => {
+                if !matches!(
+                    lampas_model::profile::metal_command(command),
+                    Some(ProfileCommand::Action(_))
+                ) {
+                    continue;
+                }
+                if matches!(command, md::Command::DispatchThreadsPerTile { .. }) {
+                    if active == ProfileEncoder::Render {
+                        boundaries.tile = true;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    match active {
+                        ProfileEncoder::Render => boundaries.draw = true,
+                        ProfileEncoder::Compute => boundaries.dispatch = true,
+                        ProfileEncoder::Blit => boundaries.blit = true,
+                        ProfileEncoder::Acceleration | ProfileEncoder::None => continue,
+                    }
+                }
+                let start = next;
+                next = next
+                    .checked_add(2)
+                    .ok_or_else(|| metal("Metal profile sample count exceeds u32"))?;
+                writes.insert(
+                    event,
+                    MetalProfileWrite {
+                        before: Some(start),
+                        after: Some(start + 1),
+                    },
+                );
+                slots.push(MetalProfileSlot {
+                    event,
+                    start,
+                    end: start + 1,
+                });
+            }
+        }
+    }
+    if slots.is_empty() || !boundaries.supported(device) {
+        return Ok(None);
+    }
+    let Some(counter_set) = timestamp_counter_set(device) else {
+        return Ok(None);
+    };
+    let descriptor = MTLCounterSampleBufferDescriptor::new();
+    descriptor.setCounterSet(Some(&counter_set));
+    descriptor.setLabel(&NSString::from_str("lampas-profile"));
+    descriptor.setStorageMode(MTLStorageMode::Shared);
+    unsafe {
+        descriptor.setSampleCount(
+            usize::try_from(next)
+                .map_err(|_| metal("Metal profile sample count exceeds addressable memory"))?,
+        );
+    }
+    let buffer = device
+        .newCounterSampleBufferWithDescriptor_error(&descriptor)
+        .map_err(|error| {
+            metal(format!(
+                "Metal profile could not create a counter sample buffer: {}",
+                ns_error(&error)
+            ))
+        })?;
+    Ok(Some(MetalProfiler {
+        buffer,
+        writes,
+        slots,
+        sample_count: next,
+    }))
+}
+
+fn calibrate_gpu_clock(device: &ProtocolObject<dyn MTLDevice>) -> Result<f64, file::Error> {
+    for _ in 0..8 {
+        let mut cpu_start: u64 = 0;
+        let mut gpu_start: u64 = 0;
+        let mut cpu_end: u64 = 0;
+        let mut gpu_end: u64 = 0;
+        let wall_start = Instant::now();
+        unsafe {
+            device.sampleTimestamps_gpuTimestamp(
+                NonNull::from(&mut cpu_start),
+                NonNull::from(&mut gpu_start),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        unsafe {
+            device.sampleTimestamps_gpuTimestamp(
+                NonNull::from(&mut cpu_end),
+                NonNull::from(&mut gpu_end),
+            );
+        }
+        let wall = wall_start.elapsed();
+        if gpu_end > gpu_start && wall.as_nanos() > 0 {
+            return Ok(wall.as_nanos() as f64 / (gpu_end - gpu_start) as f64);
+        }
+    }
+    Err(metal(
+        "Metal profile could not calibrate the GPU timestamp clock",
+    ))
+}
+
+fn finish_profiler(
+    profiler: &MetalProfiler,
+    nanos_per_tick: f64,
+) -> Result<Vec<ProfileSample>, file::Error> {
+    let range = NSRange {
+        location: 0,
+        length: profiler.sample_count as usize,
+    };
+    let data = unsafe { profiler.buffer.resolveCounterRange(range) }
+        .ok_or_else(|| metal("Metal profile could not resolve counter samples"))?;
+    let expected = (profiler.sample_count as usize)
+        .checked_mul(std::mem::size_of::<u64>())
+        .ok_or_else(|| metal("Metal profile sample data size overflow"))?;
+    if data.length() != expected {
+        return Err(metal(format!(
+            "Metal profile resolved {} bytes for {expected} expected bytes",
+            data.length()
+        )));
+    }
+    let mut bytes = vec![0u8; expected];
+    let pointer = NonNull::new(bytes.as_mut_ptr().cast::<c_void>())
+        .ok_or_else(|| metal("Metal profile resolved sample buffer pointer is null"))?;
+    unsafe { data.getBytes_length(pointer, expected) };
+    let read = |index: u32| -> Option<u64> {
+        let offset = index as usize * std::mem::size_of::<u64>();
+        let slice = bytes.get(offset..offset + std::mem::size_of::<u64>())?;
+        Some(u64::from_ne_bytes(slice.try_into().ok()?))
+    };
+    let mut samples = Vec::with_capacity(profiler.slots.len());
+    for slot in &profiler.slots {
+        let nanos = match (read(slot.start), read(slot.end)) {
+            (Some(start), Some(end))
+                if start != MTLCounterErrorValue && end != MTLCounterErrorValue && end >= start =>
+            {
+                Some((end - start) as f64 * nanos_per_tick)
+            }
+            _ => None,
+        };
+        samples.push(ProfileSample {
+            event: slot.event,
+            nanos,
+        });
+    }
+    Ok(samples)
+}
+
+fn sample_encoder(
+    encoder: &ReplayEncoder,
+    profiler: &MetalProfiler,
+    index: u32,
+) -> Result<(), file::Error> {
+    unsafe {
+        match encoder {
+            ReplayEncoder::Render(encoder) => {
+                encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                    &profiler.buffer,
+                    index as usize,
+                    true,
+                );
+            }
+            ReplayEncoder::Compute(encoder) => {
+                encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                    &profiler.buffer,
+                    index as usize,
+                    true,
+                );
+            }
+            ReplayEncoder::Blit(encoder) => {
+                encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                    &profiler.buffer,
+                    index as usize,
+                    true,
+                );
+            }
+            ReplayEncoder::Acceleration(_) => {
+                return Err(metal(
+                    "Metal profile cannot sample counters on an acceleration structure encoder",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 enum EncoderKind {
@@ -997,7 +1302,7 @@ impl Replay {
                     .render_pipeline
                     .as_ref()
                     .ok_or_else(|| metal("Metal shader trace vertex pipeline is missing"))?;
-                encoder.setRenderPipelineState(&**pipeline);
+                encoder.setRenderPipelineState(pipeline);
                 unsafe {
                     encoder.setVertexBuffer_offset_atIndex(
                         Some(&*trace.buffer),
@@ -1011,7 +1316,7 @@ impl Replay {
                     .render_pipeline
                     .as_ref()
                     .ok_or_else(|| metal("Metal shader trace fragment pipeline is missing"))?;
-                encoder.setRenderPipelineState(&**pipeline);
+                encoder.setRenderPipelineState(pipeline);
                 unsafe {
                     encoder.setFragmentBuffer_offset_atIndex(
                         Some(&*trace.buffer),
@@ -1025,7 +1330,7 @@ impl Replay {
                     .compute_pipeline
                     .as_ref()
                     .ok_or_else(|| metal("Metal shader trace compute pipeline is missing"))?;
-                encoder.setComputePipelineState(&**pipeline);
+                encoder.setComputePipelineState(pipeline);
                 unsafe {
                     encoder.setBuffer_offset_atIndex(Some(&*trace.buffer), 0, trace.buffer_index);
                 }
@@ -2822,6 +3127,17 @@ impl Replay {
         commands: &[md::Command],
         boundary: Option<u32>,
     ) -> Result<(), file::Error> {
+        self.execute_with_profiler(capture, frame, commands, boundary, None)
+    }
+
+    fn execute_with_profiler(
+        &self,
+        capture: &file::Capture,
+        frame: u32,
+        commands: &[md::Command],
+        boundary: Option<u32>,
+        profiler: Option<&MetalProfiler>,
+    ) -> Result<(), file::Error> {
         let limit = match boundary {
             Some(event) => {
                 if event == 0 || event as usize > commands.len() {
@@ -2954,7 +3270,14 @@ impl Replay {
                     let encoder = command_buffer
                         .renderCommandEncoderWithDescriptor(&descriptor)
                         .ok_or_else(|| metal("Metal replay could not create a render encoder"))?;
-                    current = Some(ReplayEncoder::Render(encoder));
+                    let replay_encoder = ReplayEncoder::Render(encoder);
+                    if let Some(profiler) = profiler
+                        && let Some(write) = profiler.writes.get(&event)
+                        && let Some(before) = write.before
+                    {
+                        sample_encoder(&replay_encoder, profiler, before)?;
+                    }
+                    current = Some(replay_encoder);
                     context = Some((
                         EncoderKind::Render(Box::new(pass.clone())),
                         Vec::new(),
@@ -3008,6 +3331,12 @@ impl Replay {
                     let encoder = current
                         .take()
                         .ok_or_else(|| metal("Metal replay saw end-encoding without an encoder"))?;
+                    if let Some(profiler) = profiler
+                        && let Some(write) = profiler.writes.get(&event)
+                        && let Some(after) = write.after
+                    {
+                        sample_encoder(&encoder, profiler, after)?;
+                    }
                     encoder.end();
                     context = None;
                     dirty = true;
@@ -3047,7 +3376,18 @@ impl Replay {
             let Some(encoder) = current.as_ref() else {
                 return Err(metal("Metal replay saw a command outside an encoder"));
             };
-            self.apply_command(encoder, command, Some(event))?;
+            let profile_write = profiler.and_then(|profiler| profiler.writes.get(&event).copied());
+            if let (Some(profiler), Some(write)) = (profiler, profile_write) {
+                if let Some(before) = write.before {
+                    sample_encoder(encoder, profiler, before)?;
+                }
+                self.apply_command(encoder, command, Some(event))?;
+                if let Some(after) = write.after {
+                    sample_encoder(encoder, profiler, after)?;
+                }
+            } else {
+                self.apply_command(encoder, command, Some(event))?;
+            }
             dirty = true;
             if is_encoder_setup(command)
                 && let Some((_, history, _)) = context.as_mut()
@@ -3267,8 +3607,23 @@ pub fn profile(
     let phase = Instant::now();
     replay.apply_indirect_commands(capture, frame)?;
     let indirect_nanos = phase.elapsed().as_nanos() as u64;
+    let profiler = plan_profiler(&replay.device, &frame_data.commands)?;
+    let calibration = profiler
+        .as_ref()
+        .map(|_| calibrate_gpu_clock(&replay.device))
+        .transpose()?;
     let phase = Instant::now();
-    replay.execute(capture, frame, &frame_data.commands, None)?;
+    replay.execute_with_profiler(
+        capture,
+        frame,
+        &frame_data.commands,
+        None,
+        profiler.as_ref(),
+    )?;
+    let samples = match (&profiler, calibration) {
+        (Some(profiler), Some(nanos_per_tick)) => Some(finish_profiler(profiler, nanos_per_tick)?),
+        _ => None,
+    };
     let replay_nanos = phase.elapsed().as_nanos() as u64;
     let total_nanos = total.elapsed().as_nanos() as u64;
     let validation = validate.then(|| ValidationReport {
@@ -3300,5 +3655,6 @@ pub fn profile(
         submissions: 1,
         total_nanos,
         validation,
+        samples,
     })
 }

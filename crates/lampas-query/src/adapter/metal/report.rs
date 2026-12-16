@@ -11,6 +11,7 @@ use lampas_metal::file::{Capture, Error as FileError};
 use lampas_metal::layout;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
+use lampas_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSample, ProfileSpan};
 
 use crate::adapter::Error;
 use crate::adapter::selection::Selection;
@@ -1799,7 +1800,51 @@ pub fn timing_text() -> String {
     crate::adapter::query_report::timing_text(None)
 }
 
-pub fn profile_text(profile: &lampas_metal::Profile) -> String {
+fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuProfile {
+    let samples: BTreeMap<u32, Option<f64>> = samples
+        .iter()
+        .map(|sample| (sample.event, sample.nanos))
+        .collect();
+    let mut spans = Vec::new();
+    let mut passes = Vec::new();
+    if let Some(entry) = capture.frames.get(&frame) {
+        for (index, command) in entry.commands.iter().enumerate() {
+            let event = index as u32 + 1;
+            match lampas_model::profile::metal_command(command) {
+                Some(ProfileCommand::Action(kind)) => spans.push(ProfileSpan {
+                    event,
+                    kind,
+                    depth: passes.len() as u32,
+                    pass: passes.last().copied(),
+                    label: crate::adapter::metal::command_description(command),
+                    nanos: samples.get(&event).copied().flatten(),
+                }),
+                Some(ProfileCommand::PassBegin) => {
+                    spans.push(ProfileSpan {
+                        event,
+                        kind: ProfileKind::Pass,
+                        depth: passes.len() as u32,
+                        pass: passes.last().copied(),
+                        label: crate::adapter::metal::command_description(command),
+                        nanos: samples.get(&event).copied().flatten(),
+                    });
+                    passes.push(event);
+                }
+                Some(ProfileCommand::PassEnd) => {
+                    passes.pop();
+                }
+                None => {}
+            }
+        }
+    }
+    GpuProfile::new(spans)
+}
+
+pub fn profile_text(capture: &Capture, frame: u32, profile: &lampas_metal::Profile) -> String {
+    let gpu = profile
+        .samples
+        .as_ref()
+        .map(|samples| profile_gpu(capture, frame, samples));
     crate::adapter::query_report::replay_profile_text(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
@@ -1811,6 +1856,6 @@ pub fn profile_text(profile: &lampas_metal::Profile) -> String {
             .validation
             .as_ref()
             .map(|report| (report.errors, report.messages.as_slice())),
-        None,
+        gpu.as_ref(),
     )
 }

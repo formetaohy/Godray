@@ -1,5 +1,6 @@
 use crate::direct3d;
 use crate::direct3d11;
+use crate::metal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileKind {
@@ -102,6 +103,29 @@ pub fn direct3d11_command(command: &direct3d11::Command) -> Option<ProfileKind> 
     Some(kind)
 }
 
+pub fn metal_command(command: &metal::Command) -> Option<ProfileCommand> {
+    let kind = match command {
+        metal::Command::DrawPrimitives(_)
+        | metal::Command::DrawIndexedPrimitives(_)
+        | metal::Command::DrawPrimitivesIndirect { .. }
+        | metal::Command::DrawIndexedPrimitivesIndirect { .. }
+        | metal::Command::DrawMeshThreadgroups { .. }
+        | metal::Command::DrawMeshThreads { .. }
+        | metal::Command::DrawMeshThreadgroupsIndirect { .. } => ProfileKind::Draw,
+        metal::Command::DispatchThreadgroups { .. }
+        | metal::Command::DispatchThreads { .. }
+        | metal::Command::DispatchThreadgroupsIndirect { .. }
+        | metal::Command::DispatchThreadsIndirect { .. }
+        | metal::Command::DispatchThreadsPerTile { .. } => ProfileKind::Dispatch,
+        metal::Command::CopyBufferToBuffer { .. } => ProfileKind::Copy,
+        metal::Command::FillBuffer { .. } => ProfileKind::Clear,
+        metal::Command::BeginRenderPass(_) => return Some(ProfileCommand::PassBegin),
+        metal::Command::EndEncoding => return Some(ProfileCommand::PassEnd),
+        _ => return None,
+    };
+    Some(ProfileCommand::Action(kind))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileSpan {
     pub event: u32,
@@ -194,6 +218,70 @@ mod tests {
             Some(ProfileKind::Copy)
         );
         assert_eq!(direct3d11_command(&direct3d11::Command::ClearState), None);
+    }
+
+    #[test]
+    fn metal_classifies_draws_dispatches_copies_and_render_passes() {
+        assert_eq!(
+            metal_command(&metal::Command::BeginRenderPass(metal::RenderPassDesc {
+                color_attachments: Vec::new(),
+                depth_attachment: None,
+                stencil_attachment: None,
+                render_target_width: 0,
+                render_target_height: 0,
+                render_target_array_length: 0,
+                default_raster_sample_count: 0,
+            })),
+            Some(ProfileCommand::PassBegin)
+        );
+        assert_eq!(
+            metal_command(&metal::Command::EndEncoding),
+            Some(ProfileCommand::PassEnd)
+        );
+        assert_eq!(
+            metal_command(&metal::Command::DrawMeshThreadgroups {
+                threadgroups: [1, 1, 1],
+                threads_per_object: [1, 1, 1],
+                threads_per_mesh: [1, 1, 1],
+            }),
+            Some(ProfileCommand::Action(ProfileKind::Draw))
+        );
+        assert_eq!(
+            metal_command(&metal::Command::DispatchThreadsPerTile {
+                threads_per_tile: [1, 1, 1],
+            }),
+            Some(ProfileCommand::Action(ProfileKind::Dispatch))
+        );
+        assert_eq!(
+            metal_command(&metal::Command::CopyBufferToBuffer {
+                source: ObjectId::from_raw(1),
+                source_offset: 0,
+                destination: ObjectId::from_raw(2),
+                destination_offset: 0,
+                size: 16,
+            }),
+            Some(ProfileCommand::Action(ProfileKind::Copy))
+        );
+        assert_eq!(
+            metal_command(&metal::Command::FillBuffer {
+                buffer: ObjectId::from_raw(1),
+                location: 0,
+                length: 16,
+                value: 0,
+            }),
+            Some(ProfileCommand::Action(ProfileKind::Clear))
+        );
+        assert_eq!(
+            metal_command(&metal::Command::SetViewport(metal::Viewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                znear: 0.0,
+                zfar: 1.0,
+            })),
+            None
+        );
     }
 
     #[test]

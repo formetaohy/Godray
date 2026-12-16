@@ -127,6 +127,7 @@ pub struct Profile {
     pub submissions: usize,
     pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
+    pub samples: Option<Vec<lampas_model::profile::ProfileSample>>,
 }
 
 #[cfg(target_os = "macos")]

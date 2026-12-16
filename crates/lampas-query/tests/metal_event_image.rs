@@ -109,7 +109,73 @@ fn metal_event_image_tracks_the_active_render_pass_target() {
 }
 
 #[test]
-fn metal_profile_report_uses_the_shared_fields() {
+fn metal_profile_report_renders_gpu_timestamps_by_event() {
+    let directory = std::env::temp_dir().join(format!(
+        "lampas-query-metal-profile-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let records = vec![
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "source".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "destination".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::FrameBegin(2),
+        md::Record::Commands {
+            frame: 2,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: Vec::new(),
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 0,
+                    render_target_height: 0,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
+                }),
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+                md::Command::BeginBlit,
+                md::Command::CopyBufferToBuffer {
+                    source: id(1),
+                    source_offset: 0,
+                    destination: id(2),
+                    destination_offset: 0,
+                    size: 64,
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(2),
+    ];
+    file::write(&path, &records).unwrap();
+    let capture = file::Capture::load(&path, Verification::Complete).unwrap();
     let profile = lampas_metal::Profile {
         frame: 2,
         phases: vec![lampas_metal::ProfilePhase {
@@ -124,8 +190,26 @@ fn metal_profile_report_uses_the_shared_fields() {
             messages: Vec::new(),
             errors: 0,
         }),
+        samples: Some(vec![
+            lampas_model::profile::ProfileSample {
+                event: 1,
+                nanos: Some(100.0),
+            },
+            lampas_model::profile::ProfileSample {
+                event: 2,
+                nanos: Some(60.0),
+            },
+            lampas_model::profile::ProfileSample {
+                event: 5,
+                nanos: Some(30.0),
+            },
+            lampas_model::profile::ProfileSample {
+                event: 6,
+                nanos: None,
+            },
+        ]),
     };
-    let text = lampas_query::adapter::metal::profile_text(&profile);
+    let text = lampas_query::adapter::metal::profile_text(&capture, 2, &profile);
     assert!(text.contains("profile frame 2"), "{text}");
     assert!(text.contains("phase create 2ms"), "{text}");
     assert!(text.contains("total 3ms"), "{text}");
@@ -133,4 +217,23 @@ fn metal_profile_report_uses_the_shared_fields() {
     assert!(text.contains("resources 1"), "{text}");
     assert!(text.contains("submissions 1"), "{text}");
     assert!(text.contains("validation errors 0"), "{text}");
+    assert!(
+        text.contains("gpu total=130ns measured=3 spans=3"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "1 pass 100ns 76.9% - \"begin-render-pass colors 0 depth none stencil none\""
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 draw 60ns 46.2% 1 \"draw primitives 3 vertex 0..3 instances 1 base 0\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("5 copy 30ns 23.1% - \"copy-buffer 1@0 -> 2@0 size 64\""),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(directory);
 }
