@@ -10,6 +10,7 @@ use lampas_direct3d::file::Error as FileError;
 use lampas_image::PixelFormat;
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
+use lampas_model::profile::{GpuProfile, ProfileSample, ProfileSpan};
 
 use crate::adapter::Error;
 use crate::adapter::direct3d11::sampling::resource_format;
@@ -1491,4 +1492,53 @@ pub fn submissions_text(capture: &Capture, frame: u32) -> String {
 
 pub fn timing_text() -> String {
     crate::adapter::query_report::timing_text(None)
+}
+
+fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuProfile {
+    let samples: BTreeMap<u32, Option<f64>> = samples
+        .iter()
+        .map(|sample| (sample.event, sample.nanos))
+        .collect();
+    let mut spans = Vec::new();
+    if let Some(entry) = capture.frames.get(&frame) {
+        for (index, command) in entry.commands.iter().enumerate() {
+            let event = index as u32 + 1;
+            let Some(kind) = lampas_model::profile::direct3d11_command(command) else {
+                continue;
+            };
+            spans.push(ProfileSpan {
+                event,
+                kind,
+                depth: 0,
+                pass: None,
+                label: crate::adapter::direct3d11::command_description(command),
+                nanos: samples.get(&event).copied().flatten(),
+            });
+        }
+    }
+    GpuProfile::new(spans)
+}
+
+pub fn profile_text(
+    capture: &Capture,
+    frame: u32,
+    profile: &lampas_direct3d::windows::Profile,
+) -> String {
+    let gpu = profile
+        .samples
+        .as_ref()
+        .map(|samples| profile_gpu(capture, frame, samples));
+    crate::adapter::query_report::replay_profile_text(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|report| (report.errors, report.messages.as_slice())),
+        gpu.as_ref(),
+    )
 }

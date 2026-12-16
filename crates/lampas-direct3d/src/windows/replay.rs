@@ -6,6 +6,7 @@ use std::mem::ManuallyDrop;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
+use lampas_model::profile::{ProfileCommand, ProfileSample};
 use lampas_shader::trace::{Invocation, TraceStage};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY};
@@ -58,6 +59,27 @@ pub struct Profile {
     pub submissions: usize,
     pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
+    pub samples: Option<Vec<ProfileSample>>,
+}
+
+#[derive(Clone, Copy)]
+struct ProfileWrite {
+    before: Option<u32>,
+    after: Option<u32>,
+}
+
+struct ProfileSlot {
+    event: u32,
+    start: u32,
+    end: u32,
+    frequency: u64,
+}
+
+struct D3d12Profiler {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    writes: BTreeMap<u32, ProfileWrite>,
+    slots: Vec<ProfileSlot>,
 }
 
 #[derive(Default)]
@@ -441,6 +463,7 @@ struct ReplayState {
     graphics: GraphicsState,
     compute: ComputeState,
     trace: Option<TraceState>,
+    profile: Option<D3d12Profiler>,
     relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
@@ -840,6 +863,12 @@ fn apply_application_identity(identity: Option<&md::ApplicationIdentity>) -> Res
 }
 
 impl ReplayState {
+    fn write_profile_timestamp(&self, list: &ID3D12GraphicsCommandList, query: u32) {
+        if let Some(profile) = &self.profile {
+            unsafe { list.EndQuery(&profile.heap, D3D12_QUERY_TYPE_TIMESTAMP, query) };
+        }
+    }
+
     fn multisampler(&mut self) -> Result<&mut Multisampler, Error> {
         if self.multisampler.is_none() {
             let multisampler = Multisampler::create(&self.device).map_err(Error::Windows)?;
@@ -895,6 +924,7 @@ impl ReplayState {
             graphics: GraphicsState::default(),
             compute: ComputeState::default(),
             trace: None,
+            profile: None,
             relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
             memory_heaps: BTreeMap::new(),
@@ -7205,6 +7235,8 @@ fn run_commands_until(
                     )
                 }
                 .map_err(windows_error("CreateCommandList"))?;
+                let mut profile_first: Option<u32> = None;
+                let mut profile_end = 0u32;
                 for command in commands.iter().take(allowed) {
                     event += 1;
                     if state
@@ -7223,9 +7255,44 @@ fn run_commands_until(
                         }
                         None => false,
                     };
+                    let profile_write = state
+                        .profile
+                        .as_ref()
+                        .and_then(|profile| profile.writes.get(&event).copied());
+                    if let Some(write) = profile_write
+                        && let Some(query) = write.before
+                    {
+                        state.write_profile_timestamp(&list, query);
+                        profile_first = Some(profile_first.map_or(query, |first| first.min(query)));
+                        profile_end = profile_end.max(query + 1);
+                    }
                     record_command(state, &list, command)?;
+                    if let Some(write) = profile_write
+                        && let Some(query) = write.after
+                    {
+                        state.write_profile_timestamp(&list, query);
+                        profile_first = Some(profile_first.map_or(query, |first| first.min(query)));
+                        profile_end = profile_end.max(query + 1);
+                    }
                     if applied {
                         restore_history_variant(state, &list)?;
+                    }
+                }
+                if let Some(first) = profile_first
+                    && let Some(profile) = state.profile.as_ref()
+                {
+                    let count = profile_end.saturating_sub(first);
+                    if count > 0 {
+                        unsafe {
+                            list.ResolveQueryData(
+                                &profile.heap,
+                                D3D12_QUERY_TYPE_TIMESTAMP,
+                                first,
+                                count,
+                                &profile.readback,
+                                u64::from(first) * 8,
+                            )
+                        };
                     }
                 }
                 unsafe { list.Close() }.map_err(windows_error("Close"))?;
@@ -7799,6 +7866,182 @@ pub fn shader_trace(
     d3d_trace::conclude_trace(&plan, &bytes)
 }
 
+fn plan_profile(
+    capture: &Capture,
+    frame_entry: &Frame,
+    device: &ID3D12Device,
+) -> Result<Option<D3d12Profiler>, Error> {
+    struct PendingPass {
+        start: u32,
+        frequency: u64,
+    }
+    let mut writes = BTreeMap::new();
+    let mut slots = Vec::new();
+    let mut pending_passes: BTreeMap<u32, PendingPass> = BTreeMap::new();
+    let mut passes: Vec<u32> = Vec::new();
+    let mut next = 0u32;
+    let mut event = 0u32;
+    for submission in &frame_entry.submissions {
+        let md::Submission::Execute { queue, commands } = submission else {
+            continue;
+        };
+        let queue_info = capture
+            .queues
+            .get(queue)
+            .ok_or(Error::MissingQueue { queue: queue.raw() })?;
+        let measurable =
+            matches!(queue_info.desc.queue_type, 0 | 2) && queue_info.timestamp_frequency != 0;
+        for command in commands {
+            event += 1;
+            if !measurable {
+                continue;
+            }
+            let Some(command_kind) = lampas_model::profile::direct3d_command(command) else {
+                continue;
+            };
+            match command_kind {
+                ProfileCommand::Action(_) => {
+                    let start = next;
+                    next = next.checked_add(2).ok_or_else(|| {
+                        Error::Windows("Direct3D 12 profile query count exceeds u32".to_owned())
+                    })?;
+                    writes.insert(
+                        event,
+                        ProfileWrite {
+                            before: Some(start),
+                            after: Some(start + 1),
+                        },
+                    );
+                    slots.push(ProfileSlot {
+                        event,
+                        start,
+                        end: start + 1,
+                        frequency: queue_info.timestamp_frequency,
+                    });
+                }
+                ProfileCommand::PassBegin => {
+                    if let md::Command::BeginRenderPass { flags, .. } = command
+                        && flags & 3 != 0
+                    {
+                        return Err(Error::Windows(
+                            "Direct3D 12 profile cannot measure suspended or resumed render passes"
+                                .to_owned(),
+                        ));
+                    }
+                    let start = next;
+                    next = next.checked_add(2).ok_or_else(|| {
+                        Error::Windows("Direct3D 12 profile query count exceeds u32".to_owned())
+                    })?;
+                    writes.insert(
+                        event,
+                        ProfileWrite {
+                            before: Some(start),
+                            after: None,
+                        },
+                    );
+                    pending_passes.insert(
+                        event,
+                        PendingPass {
+                            start,
+                            frequency: queue_info.timestamp_frequency,
+                        },
+                    );
+                    passes.push(event);
+                }
+                ProfileCommand::PassEnd => {
+                    let begin = passes.pop().ok_or_else(|| {
+                        Error::Windows(
+                            "Direct3D 12 profile saw EndRenderPass without BeginRenderPass"
+                                .to_owned(),
+                        )
+                    })?;
+                    let pass = pending_passes.remove(&begin).ok_or_else(|| {
+                        Error::Windows(
+                            "Direct3D 12 profile is missing render pass begin state".to_owned(),
+                        )
+                    })?;
+                    writes.insert(
+                        event,
+                        ProfileWrite {
+                            before: None,
+                            after: Some(pass.start + 1),
+                        },
+                    );
+                    slots.push(ProfileSlot {
+                        event: begin,
+                        start: pass.start,
+                        end: pass.start + 1,
+                        frequency: pass.frequency,
+                    });
+                }
+            }
+        }
+    }
+    if !passes.is_empty() {
+        return Err(Error::Windows(
+            "Direct3D 12 profile frame ends with an unterminated render pass".to_owned(),
+        ));
+    }
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let desc = D3D12_QUERY_HEAP_DESC {
+        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        Count: next,
+        NodeMask: 0,
+    };
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    unsafe { device.CreateQueryHeap(&desc, &mut heap) }
+        .map_err(windows_error("CreateQueryHeap"))?;
+    let heap = heap.ok_or_else(|| {
+        Error::Windows("Direct3D 12 profile CreateQueryHeap returned no heap".to_owned())
+    })?;
+    let readback = create_buffer(
+        device,
+        md::HeapType::Readback,
+        u64::from(next) * 8,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    Ok(Some(D3d12Profiler {
+        heap,
+        readback,
+        writes,
+        slots,
+    }))
+}
+
+fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>, Error> {
+    let Some(profile) = state.profile.take() else {
+        return Ok(None);
+    };
+    let count = profile
+        .slots
+        .iter()
+        .map(|slot| slot.end.max(slot.start) + 1)
+        .max()
+        .unwrap_or(0);
+    let data = map_read(&profile.readback, u64::from(count) * 8)?;
+    let read = |index: u32| -> Option<u64> {
+        let offset = index as usize * 8;
+        let bytes = data.get(offset..offset + 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let mut samples = Vec::with_capacity(profile.slots.len());
+    for slot in &profile.slots {
+        let nanos = match (read(slot.start), read(slot.end)) {
+            (Some(start), Some(end)) if slot.frequency != 0 => {
+                Some(end.saturating_sub(start) as f64 * 1_000_000_000.0 / slot.frequency as f64)
+            }
+            _ => None,
+        };
+        samples.push(ProfileSample {
+            event: slot.event,
+            nanos,
+        });
+    }
+    Ok(Some(samples))
+}
+
 pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let total = std::time::Instant::now();
@@ -7812,8 +8055,10 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let phase_start = std::time::Instant::now();
     upload_start(&mut state, capture, frame)?;
     let upload_nanos = phase_start.elapsed().as_nanos() as u64;
+    state.profile = plan_profile(capture, frame_ref, &state.device)?;
     let phase_start = std::time::Instant::now();
     run_commands(&mut state, capture, frame, frame_ref)?;
+    let samples = finish_profile(&mut state)?;
     let replay_nanos = phase_start.elapsed().as_nanos() as u64;
     let total_nanos = total.elapsed().as_nanos() as u64;
     let validation = match &state.info_queue {
@@ -7845,5 +8090,6 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
         submissions: frame_ref.submissions.len(),
         total_nanos,
         validation,
+        samples,
     })
 }

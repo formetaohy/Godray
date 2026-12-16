@@ -103,22 +103,7 @@ pub struct ValidationReport {
     pub messages: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct ProfileSpan {
-    pub event: u32,
-    pub kind: lampas_frame::EventKind,
-    pub depth: u32,
-    pub pass: Option<u32>,
-    pub label: String,
-    pub nanos: Option<f64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Profile {
-    pub spans: Vec<ProfileSpan>,
-    pub total_nanos: f64,
-    pub measured: usize,
-}
+pub use lampas_model::profile::{GpuProfile as Profile, ProfileSpan};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BufferRange {
@@ -983,6 +968,18 @@ fn profile_events(model: &lampas_frame::Frame) -> BTreeMap<u32, ProfileEvent> {
     events
 }
 
+fn profile_kind(kind: lampas_frame::EventKind) -> Option<lampas_model::profile::ProfileKind> {
+    use lampas_model::profile::ProfileKind;
+    match kind {
+        lampas_frame::EventKind::Pass => Some(ProfileKind::Pass),
+        lampas_frame::EventKind::Draw => Some(ProfileKind::Draw),
+        lampas_frame::EventKind::Dispatch => Some(ProfileKind::Dispatch),
+        lampas_frame::EventKind::Copy => Some(ProfileKind::Copy),
+        lampas_frame::EventKind::Clear => Some(ProfileKind::Clear),
+        _ => None,
+    }
+}
+
 fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData) -> Profile {
     let samples: BTreeMap<u32, Option<f64>> = data
         .samples
@@ -1001,43 +998,24 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
         }
     }
     let mut spans = Vec::new();
-    let mut total_nanos = 0.0f64;
-    let mut measured = 0usize;
     for (index, event) in model.events.iter().enumerate() {
         if event.command_end == 0 {
             continue;
         }
-        if !matches!(
-            event.kind,
-            lampas_frame::EventKind::Pass
-                | lampas_frame::EventKind::Draw
-                | lampas_frame::EventKind::Dispatch
-                | lampas_frame::EventKind::Copy
-                | lampas_frame::EventKind::Clear
-        ) {
+        let Some(kind) = profile_kind(event.kind) else {
             continue;
-        }
+        };
         let nanos = samples.get(&event.id.raw()).copied().flatten();
-        if let Some(value) = nanos {
-            measured += 1;
-            if pass_of[index].is_none() {
-                total_nanos += value;
-            }
-        }
         spans.push(ProfileSpan {
             event: event.id.raw(),
-            kind: event.kind,
+            kind,
             depth: event.depth,
             pass: pass_of[index],
             label: event.label.clone(),
             nanos,
         });
     }
-    Profile {
-        spans,
-        total_nanos,
-        measured,
-    }
+    Profile::new(spans)
 }
 
 #[derive(Clone, Copy, Debug)]

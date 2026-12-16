@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
+use lampas_model::profile::ProfileSample;
 use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
@@ -358,6 +359,128 @@ pub(super) struct SceneTrace {
     pub(super) event: usize,
 }
 
+struct SceneProfile {
+    events: BTreeMap<u32, (ID3D11Query, ID3D11Query)>,
+    disjoint: ID3D11Query,
+}
+
+struct ProfileTimestampGuard {
+    context: ID3D11DeviceContext,
+    query: ID3D11Query,
+}
+
+impl Drop for ProfileTimestampGuard {
+    fn drop(&mut self) {
+        let context_raw = Interface::as_raw(&self.context);
+        let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+        unsafe { (vtable.End)(context_raw, Interface::as_raw(&self.query)) };
+    }
+}
+
+fn create_profile_query(device: &ID3D11Device, query: D3D11_QUERY) -> Result<ID3D11Query, Error> {
+    let mut out: Option<ID3D11Query> = None;
+    unsafe {
+        device
+            .CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: query,
+                    MiscFlags: 0,
+                },
+                Some(&mut out),
+            )
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 profile query creation failed: {error}"
+                ))
+            })?;
+    }
+    out.ok_or_else(|| windows_error("Direct3D 11 profile query creation returned no query"))
+}
+
+fn create_scene_profile(
+    scene: &Scene,
+    commands: &[md::Command],
+) -> Result<Option<SceneProfile>, Error> {
+    let mut events = BTreeMap::new();
+    for (index, command) in commands.iter().enumerate() {
+        if lampas_model::profile::direct3d11_command(command).is_none() {
+            continue;
+        }
+        let start = create_profile_query(&scene.device, D3D11_QUERY_TIMESTAMP)?;
+        let end = create_profile_query(&scene.device, D3D11_QUERY_TIMESTAMP)?;
+        events.insert(index as u32 + 1, (start, end));
+    }
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let disjoint = create_profile_query(&scene.device, D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+    Ok(Some(SceneProfile { events, disjoint }))
+}
+
+fn read_profile_query<T: Default>(
+    context: &ID3D11DeviceContext,
+    query: &ID3D11Query,
+) -> Result<T, Error> {
+    let context_raw = Interface::as_raw(context);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    let mut data = T::default();
+    let size = u32::try_from(std::mem::size_of::<T>())
+        .map_err(|_| windows_error("Direct3D 11 profile query size exceeds u32"))?;
+    loop {
+        let result = unsafe {
+            (vtable.GetData)(
+                context_raw,
+                Interface::as_raw(query),
+                (&mut data as *mut T).cast::<c_void>(),
+                size,
+                0,
+            )
+        };
+        if result.0 == 0 {
+            return Ok(data);
+        }
+        if result.0 == 1 {
+            std::thread::sleep(Duration::from_micros(10));
+            continue;
+        }
+        return Err(windows_error(format!(
+            "Direct3D 11 profile timestamp query failed: 0x{:08x}",
+            result.0
+        )));
+    }
+}
+
+fn finish_scene_profile(
+    context: &ID3D11DeviceContext,
+    profile: Option<SceneProfile>,
+) -> Result<Option<Vec<ProfileSample>>, Error> {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    let context_raw = Interface::as_raw(context);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    unsafe { (vtable.End)(context_raw, Interface::as_raw(&profile.disjoint)) };
+    flush_context(context);
+    let disjoint: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT =
+        read_profile_query(context, &profile.disjoint)?;
+    let valid = !disjoint.Disjoint.as_bool() && disjoint.Frequency != 0;
+    let mut samples = Vec::with_capacity(profile.events.len());
+    for (event, (start, end)) in &profile.events {
+        let nanos = if valid {
+            let start = read_profile_query::<u64>(context, start)?;
+            let end = read_profile_query::<u64>(context, end)?;
+            Some(end.saturating_sub(start) as f64 * 1_000_000_000.0 / disjoint.Frequency as f64)
+        } else {
+            None
+        };
+        samples.push(ProfileSample {
+            event: *event,
+            nanos,
+        });
+    }
+    Ok(Some(samples))
+}
+
 pub(super) struct Scene {
     pub(super) device: ID3D11Device,
     pub(super) context: ID3D11DeviceContext,
@@ -388,6 +511,7 @@ pub(super) struct Scene {
     bound: BoundState,
     variant_states: Vec<StateHandle>,
     pub(super) trace: Option<SceneTrace>,
+    profile: Option<SceneProfile>,
 }
 
 impl Scene {
@@ -464,6 +588,7 @@ impl Scene {
             bound: BoundState::default(),
             variant_states: Vec::new(),
             trace: None,
+            profile: None,
         };
         scene.create_resources(capture)?;
         scene.create_class_linkages(capture)?;
@@ -3537,6 +3662,20 @@ impl Scene {
                 }
                 _ => None,
             };
+            let profile_guard = if is_main_context {
+                self.profile
+                    .as_ref()
+                    .and_then(|profile| profile.events.get(&event))
+                    .map(|(start, end)| {
+                        unsafe { (vtable.End)(context_raw, Interface::as_raw(start)) };
+                        ProfileTimestampGuard {
+                            context: context.clone(),
+                            query: end.clone(),
+                        }
+                    })
+            } else {
+                None
+            };
             match command {
                 md::Command::SetInputLayout(layout) => {
                     let raw = match layout {
@@ -4907,6 +5046,7 @@ impl Scene {
                     self.apply_video_command(context, command)?;
                 }
             }
+            drop(profile_guard);
             if let Some(applied) = applied {
                 Self::restore_variant(context, applied)?;
             }
@@ -5512,9 +5652,18 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
-    let phase_started = Instant::now();
     let context = scene.context.clone();
+    let profile = create_scene_profile(&scene, &frame_entry.commands)?;
+    if let Some(profile) = profile.as_ref() {
+        let context_raw = Interface::as_raw(&context);
+        let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+        unsafe { (vtable.Begin)(context_raw, Interface::as_raw(&profile.disjoint)) };
+    }
+    scene.profile = profile;
+    let phase_started = Instant::now();
     scene.execute_commands(capture, &context, &frame_entry.commands, None, None, None)?;
+    let profile = scene.profile.take();
+    let samples = finish_scene_profile(&context, profile)?;
     let commands_nanos = phase_started.elapsed().as_nanos() as u64;
     let validation = scene.validation();
     Ok(Profile {
@@ -5538,5 +5687,6 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
         submissions: 1,
         total_nanos: started.elapsed().as_nanos() as u64,
         validation,
+        samples,
     })
 }

@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use crate::geometry;
 use crate::{DrawReport, History, PipelineInfo, SubmissionInfo, TimingInfo, Usage};
 use lampas_image::ImageAspect;
+use lampas_model::profile::GpuProfile;
 
 use crate::adapter::format::{decimal, duration, flag, quote, short};
 
@@ -14,6 +15,7 @@ pub(crate) fn replay_profile_text(
     resources: usize,
     submissions: usize,
     validation: Option<(usize, &[String])>,
+    gpu: Option<&GpuProfile>,
 ) -> String {
     let mut out = format!("profile frame {frame}\n");
     for (name, nanos) in phases {
@@ -28,6 +30,44 @@ pub(crate) fn replay_profile_text(
         for message in messages {
             let _ = writeln!(out, "validation {message}");
         }
+    }
+    if let Some(gpu) = gpu {
+        out.push_str(&gpu_profile_text(gpu));
+    }
+    out
+}
+
+pub fn gpu_profile_text(profile: &GpuProfile) -> String {
+    let mut out = format!(
+        "gpu total={} measured={} spans={}\n",
+        duration(profile.total_nanos as u64),
+        profile.measured,
+        profile.spans.len()
+    );
+    if profile.spans.is_empty() {
+        return out;
+    }
+    out.push_str("event kind gpu share pass label\n");
+    for span in &profile.spans {
+        let share = if profile.total_nanos > 0.0 {
+            span.nanos.unwrap_or_default() / profile.total_nanos * 100.0
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "{} {} {} {}% {} {}",
+            span.event,
+            span.kind.name(),
+            span.nanos
+                .map(|nanos| duration(nanos as u64))
+                .unwrap_or_else(|| "-".to_owned()),
+            decimal(share, 1),
+            span.pass
+                .map(|pass| pass.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            quote(&span.label)
+        );
     }
     out
 }

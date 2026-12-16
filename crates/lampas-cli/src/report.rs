@@ -1719,37 +1719,7 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
 }
 
 pub fn profile(profile: &lampas_replay::Profile) -> String {
-    let mut out = format!(
-        "gpu total={} measured={} spans={}\n",
-        duration(profile.total_nanos as u64),
-        profile.measured,
-        profile.spans.len()
-    );
-    if profile.spans.is_empty() {
-        return out;
-    }
-    out.push_str("event kind gpu share pass label\n");
-    for span in &profile.spans {
-        let share = if profile.total_nanos > 0.0 {
-            span.nanos.unwrap_or_default() / profile.total_nanos * 100.0
-        } else {
-            0.0
-        };
-        out.push_str(&format!(
-            "{} {} {} {}% {} {}\n",
-            span.event,
-            span.kind.name(),
-            span.nanos
-                .map(|nanos| duration(nanos as u64))
-                .unwrap_or_else(|| "-".to_owned()),
-            decimal(share, 1),
-            span.pass
-                .map(|pass| pass.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-            quote(&span.label)
-        ));
-    }
-    out
+    lampas_query::adapter::query_report::gpu_profile_text(profile)
 }
 
 pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {

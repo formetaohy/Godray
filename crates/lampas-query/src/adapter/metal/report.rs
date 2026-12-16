@@ -1811,5 +1811,6 @@ pub fn profile_text(profile: &lampas_metal::Profile) -> String {
             .validation
             .as_ref()
             .map(|report| (report.errors, report.messages.as_slice())),
+        None,
     )
 }

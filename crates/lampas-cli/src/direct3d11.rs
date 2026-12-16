@@ -423,7 +423,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
             let profile = lampas_direct3d::windows::profile_d3d11(&data, index, *validate)?;
-            let text = lampas_query::adapter::direct3d::profile_text(&profile);
+            let text = lampas_query::adapter::direct3d11::profile_text(&data, index, &profile);
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
             {
