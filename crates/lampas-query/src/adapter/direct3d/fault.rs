@@ -120,6 +120,13 @@ pub fn fault_report_text(reports: &[D3dFaultReport]) -> String {
         for (index, breadcrumb) in report.breadcrumbs.iter().enumerate() {
             breadcrumb_line(&mut out, fault, index, breadcrumb);
         }
+        for (index, frame) in report.call_stack.frames.iter().enumerate() {
+            out.push_str(&format!(
+                "fault-stack fault={fault} index={index} module={} offset=0x{:x}\n",
+                quote(&frame.module),
+                frame.offset
+            ));
+        }
         if let Some(page_fault) = &report.page_fault {
             out.push_str(&format!(
                 "fault-page-fault fault={fault} address=0x{:x} flags=0x{:x} existing={} recentFreed={}\n",
@@ -170,6 +177,12 @@ mod tests {
                     allocation_type: 25,
                 }],
             }),
+            call_stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "probe.exe".to_owned(),
+                    offset: 0x8800,
+                }],
+            },
         }];
         let text = fault_report_text(&reports);
         assert!(text.starts_with("faults 1\n"));
@@ -190,6 +203,7 @@ mod tests {
         assert!(
             text.contains("fault-allocation fault=0 kind=recentFreed index=0 type=heap name=old")
         );
+        assert!(text.contains("fault-stack fault=0 index=0 module=probe.exe offset=0x8800"));
         assert_eq!(fault_report_text(&[]), "faults 0\n");
     }
 }

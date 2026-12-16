@@ -1106,6 +1106,76 @@ pub unsafe extern "system" fn destroy_device(
     state::unregister_device_shared(device);
 }
 
+fn fill_c_string<const N: usize>(target: &mut [c_char; N], text: &str) {
+    let bytes = text.as_bytes();
+    let length = bytes.len().min(N.saturating_sub(1));
+    for (slot, byte) in target.iter_mut().zip(&bytes[..length]) {
+        *slot = *byte as c_char;
+    }
+}
+
+fn layer_spec_version() -> u32 {
+    let mut parts = crate::host::LAYER_API_VERSION.split('.');
+    let major = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1);
+    let minor = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(4);
+    let patch = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    vk::make_api_version(0, major, minor, patch)
+}
+
+fn layer_properties() -> vk::LayerProperties {
+    let mut properties = vk::LayerProperties::default();
+    fill_c_string(&mut properties.layer_name, crate::host::LAYER_NAME);
+    fill_c_string(&mut properties.description, crate::host::LAYER_DESCRIPTION);
+    properties.spec_version = layer_spec_version();
+    properties.implementation_version = crate::host::LAYER_IMPLEMENTATION_VERSION
+        .parse()
+        .unwrap_or(1);
+    properties
+}
+
+fn write_layer_properties(count: *mut u32, properties: *mut vk::LayerProperties) -> vk::Result {
+    if count.is_null() {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    if properties.is_null() {
+        unsafe { *count = 1 };
+        return vk::Result::SUCCESS;
+    }
+    let capacity = unsafe { *count };
+    unsafe { *count = 1 };
+    if capacity < 1 {
+        return vk::Result::INCOMPLETE;
+    }
+    unsafe { *properties = layer_properties() };
+    vk::Result::SUCCESS
+}
+
+#[unsafe(export_name = "vkEnumerateInstanceLayerProperties")]
+unsafe extern "system" fn enumerate_instance_layer_properties(
+    count: *mut u32,
+    properties: *mut vk::LayerProperties,
+) -> vk::Result {
+    write_layer_properties(count, properties)
+}
+
+#[unsafe(export_name = "vkEnumerateDeviceLayerProperties")]
+unsafe extern "system" fn enumerate_device_layer_properties(
+    _physical_device: vk::PhysicalDevice,
+    count: *mut u32,
+    properties: *mut vk::LayerProperties,
+) -> vk::Result {
+    write_layer_properties(count, properties)
+}
+
 #[unsafe(export_name = "vkEnumerateInstanceExtensionProperties")]
 unsafe extern "system" fn enumerate_instance_extension_properties(
     layer_name: *const c_char,
@@ -1124,4 +1194,42 @@ unsafe extern "system" fn enumerate_instance_extension_properties(
         return vk::Result::SUCCESS;
     }
     vk::Result::ERROR_LAYER_NOT_PRESENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_layer_introspection_lists_the_single_capture_layer() {
+        let mut count = 0u32;
+        assert_eq!(
+            write_layer_properties(&mut count, std::ptr::null_mut()),
+            vk::Result::SUCCESS
+        );
+        assert_eq!(count, 1);
+        let mut properties = vk::LayerProperties::default();
+        let mut capacity = 1u32;
+        assert_eq!(
+            write_layer_properties(&mut capacity, &mut properties),
+            vk::Result::SUCCESS
+        );
+        assert_eq!(capacity, 1);
+        assert_eq!(properties.spec_version, layer_spec_version());
+        assert_eq!(properties.implementation_version, 1);
+        let name = unsafe { CStr::from_ptr(properties.layer_name.as_ptr()) };
+        assert_eq!(name.to_str().unwrap(), crate::host::LAYER_NAME);
+        let description = unsafe { CStr::from_ptr(properties.description.as_ptr()) };
+        assert_eq!(
+            description.to_str().unwrap(),
+            crate::host::LAYER_DESCRIPTION
+        );
+        let mut empty = vk::LayerProperties::default();
+        let mut zero = 0u32;
+        assert_eq!(
+            write_layer_properties(&mut zero, &mut empty),
+            vk::Result::INCOMPLETE
+        );
+        assert_eq!(zero, 1);
+    }
 }

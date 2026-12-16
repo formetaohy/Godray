@@ -2999,6 +2999,12 @@ fn direct3d12_capture_file_loads_dred_faults() {
             }],
             recent_freed_allocations: Vec::new(),
         }),
+        call_stack: lampas_core::CallStack {
+            frames: vec![lampas_core::StackFrame {
+                module: "probe.exe".to_owned(),
+                offset: 0x6600,
+            }],
+        },
     }));
     let capture = load_records(&scratch.dir, "fault", &records).unwrap();
     assert_eq!(capture.faults.len(), 1);

@@ -1,3 +1,4 @@
+use lampas_core::CallStack;
 use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_vec, put_vec};
@@ -11,6 +12,7 @@ pub struct D3dFaultReport {
     pub device_state: u32,
     pub breadcrumbs: Vec<D3dAutoBreadcrumb>,
     pub page_fault: Option<D3dPageFault>,
+    pub call_stack: CallStack,
 }
 
 impl D3dFaultReport {
@@ -35,6 +37,7 @@ impl D3dFaultReport {
             }
             None => writer.bool(false),
         }
+        self.call_stack.encode(writer)?;
         Ok(())
     }
 
@@ -53,6 +56,7 @@ impl D3dFaultReport {
         } else {
             None
         };
+        let call_stack = CallStack::decode(reader)?;
         Ok(Self {
             frame,
             operation,
@@ -60,6 +64,7 @@ impl D3dFaultReport {
             device_state,
             breadcrumbs,
             page_fault,
+            call_stack,
         })
     }
 }

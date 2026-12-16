@@ -346,6 +346,7 @@ fn capture_loads_device_fault_records() {
         reports: Vec::new(),
         vendor_binary: vec![7, 8],
         abort_message: Vec::new(),
+        call_stack: Default::default(),
     };
     let record = Record::DeviceFault(fault.clone());
     objects

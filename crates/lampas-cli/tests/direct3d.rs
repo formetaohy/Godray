@@ -245,6 +245,12 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
             }],
             recent_freed_allocations: Vec::new(),
         }),
+        call_stack: lampas_core::CallStack {
+            frames: vec![lampas_core::StackFrame {
+                module: "probe.exe".to_owned(),
+                offset: 0x7700,
+            }],
+        },
     }));
     if let Some(reason) = blocker {
         records.push(md::Record::Blocker(reason.to_owned()));

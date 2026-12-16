@@ -165,6 +165,18 @@ fn write_d3d12_capture(path: &Path) {
             resource: second,
             data: vec![5; 32],
         },
+        d3d12::Record::Fault(d3d12::D3dFaultReport {
+            frame: Some(2),
+            operation: "GetDeviceRemovedReason".to_owned(),
+            reason: 0x887A_0005_u32 as i32,
+            call_stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "probe.exe".to_owned(),
+                    offset: 0xaa00,
+                }],
+            },
+            ..Default::default()
+        }),
     ];
     direct3d_file::write(path, &records).unwrap();
 }
@@ -212,6 +224,10 @@ fn direct3d_plan_prunes_frames_actions_and_dead_content() {
             .keys()
             .all(|(frame, resource, _)| *frame == 1 && *resource != id(2))
     );
+    assert_eq!(capture.faults.len(), 1);
+    assert_eq!(capture.faults[0].operation, "GetDeviceRemovedReason");
+    assert_eq!(capture.faults[0].call_stack.frames.len(), 1);
+    assert_eq!(capture.faults[0].call_stack.frames[0].offset, 0xaa00);
     let output2 = dir.path().join("minimized.lcap");
     let mut oracle = PredicateOracle(|candidate: &Path| {
         let Ok(capture) = direct3d_file::Capture::load(candidate, Verification::Complete) else {
@@ -232,6 +248,10 @@ fn direct3d_plan_prunes_frames_actions_and_dead_content() {
     assert_eq!(outcome.progress.units_kept, 1);
     assert_eq!(outcome.progress.units_total, 2);
     assert!(output2.exists());
+    let minimized =
+        direct3d_file::Capture::load(&output2, Verification::Complete).expect("minimized capture");
+    assert_eq!(minimized.faults.len(), 1);
+    assert_eq!(minimized.faults[0].call_stack.frames[0].offset, 0xaa00);
 }
 
 fn d3d11_buffer(size: u32) -> d3d11_model::ResourceDesc {

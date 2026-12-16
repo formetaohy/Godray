@@ -32,6 +32,12 @@ fn device_fault_records_round_trip_all_fields() {
         reports: Vec::new(),
         vendor_binary: vec![1, 2, 3, 4],
         abort_message: Vec::new(),
+        call_stack: lampas_core::CallStack {
+            frames: vec![lampas_core::StackFrame {
+                module: "probe.exe".to_owned(),
+                offset: 0x5500,
+            }],
+        },
     };
     let Record::DeviceFault(decoded) = round_trip(&Record::DeviceFault(event.clone())) else {
         panic!("expected device fault record");

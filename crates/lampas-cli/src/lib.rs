@@ -7,6 +7,7 @@ use lampas_frame::{Capture, Frame};
 use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
 
+pub mod android;
 pub mod calls;
 pub mod capture;
 pub mod content;
@@ -159,6 +160,8 @@ pub enum Error {
     MissingStack { target: String },
     #[error("{0}")]
     Session(String),
+    #[error("{0}")]
+    Android(String),
     #[error("{0}")]
     Update(#[from] lampas_update::Error),
 }
@@ -323,6 +326,11 @@ enum Command {
             help = "Program to run, followed by its arguments"
         )]
         program: Vec<OsString>,
+    },
+    #[command(about = "Capture frames from an Android application through ADB")]
+    Android {
+        #[command(subcommand)]
+        command: AndroidCommand,
     },
     #[command(about = "Show a capture overview")]
     Summary {
@@ -799,6 +807,57 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum AndroidCommand {
+    #[command(
+        about = "Deploy the capture layer, launch an application and pull the captured frames"
+    )]
+    Capture {
+        #[arg(
+            long,
+            help = "ADB device serial; defaults to the only connected device"
+        )]
+        device: Option<String>,
+        #[arg(
+            long,
+            required_unless_present = "process",
+            help = "Android package name to capture"
+        )]
+        package: Option<String>,
+        #[arg(
+            long,
+            help = "Android process name to capture, such as package:remote; defaults to every process of the package"
+        )]
+        process: Option<String>,
+        #[arg(
+            long,
+            help = "Launcher activity component, such as package/.MainActivity; defaults to the package launcher activity"
+        )]
+        activity: Option<String>,
+        #[arg(long, help = "Local capture file to write")]
+        out: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value = "1",
+            help = "Frame index or inclusive range to capture (1-based), such as 3 or 3..5"
+        )]
+        frames: String,
+        #[arg(long, help = "Stop waiting for the capture after this many seconds")]
+        timeout: Option<u64>,
+        #[arg(long, help = "Force-stop the application once the capture is written")]
+        exit_after_capture: bool,
+        #[arg(
+            long,
+            help = "Fail the capture if its output would exceed this many bytes"
+        )]
+        max_output_bytes: Option<u64>,
+        #[arg(long, help = "Android capture layer library to deploy")]
+        layer: Option<PathBuf>,
+        #[arg(long, help = "ADB executable to run")]
+        adb: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum SessionCommand {
     #[command(about = "Start a persistent background session")]
     Start {
@@ -904,6 +963,36 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             })?;
             format!("capture {}\n", outcome.path.display())
         }
+        Command::Android { command } => match command {
+            AndroidCommand::Capture {
+                device,
+                package,
+                process,
+                activity,
+                out,
+                frames,
+                timeout,
+                exit_after_capture,
+                max_output_bytes,
+                layer,
+                adb,
+            } => {
+                let outcome = android::run(android::AndroidCaptureArgs {
+                    device,
+                    package,
+                    process,
+                    activity,
+                    out,
+                    frames,
+                    timeout,
+                    exit_after_capture,
+                    max_output_bytes,
+                    layer,
+                    adb,
+                })?;
+                format!("capture {}\n", outcome.path.display())
+            }
+        },
         Command::Summary { capture, frame } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;

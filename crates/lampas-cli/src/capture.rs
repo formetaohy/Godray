@@ -185,7 +185,7 @@ impl Drop for LayerDirectory {
     }
 }
 
-fn executable_directory() -> Result<PathBuf, Error> {
+pub(crate) fn executable_directory() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe()?;
     executable
         .parent()
@@ -193,14 +193,14 @@ fn executable_directory() -> Result<PathBuf, Error> {
         .ok_or(Error::MissingExecutableDirectory)
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, Error> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
     Ok(std::env::current_dir()?.join(path))
 }
 
-fn unix_seconds() -> u64 {
+pub(crate) fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())

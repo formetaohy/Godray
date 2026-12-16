@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -305,6 +305,7 @@ struct SharedHandleTarget {
 
 struct ActiveFrame {
     frame: u32,
+    record_start: usize,
     live: Vec<LiveSnapshot>,
     start: BTreeMap<u32, Vec<u8>>,
     states: BTreeMap<u32, Vec<u32>>,
@@ -386,6 +387,7 @@ struct State {
     active: Option<ActiveFrame>,
     active_events: u32,
     stacks: BTreeMap<CallStack, u32>,
+    fault_keys: BTreeSet<(String, i32)>,
     dxgi: dxgi::DxgiState,
 }
 
@@ -568,6 +570,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         active: None,
         active_events: 0,
         stacks: BTreeMap::new(),
+        fault_keys: BTreeSet::new(),
         dxgi: dxgi::DxgiState::default(),
     };
     if STATE.set(Mutex::new(initial)).is_err() {
@@ -1596,29 +1599,111 @@ unsafe fn capture_dred_fault(
     report
 }
 
-fn record_dred_fault(inner: *mut c_void, operation: &str, reason: i32) {
-    let frame = {
-        let guard = state();
-        if guard.finished {
+fn append_fault_record(path: &Path, record: &md::Record) {
+    if !path.is_file() {
+        return;
+    }
+    let id = record.chunk_id();
+    let category = record.category();
+    let payload = match record.encode() {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("w capture fault record could not be encoded: {error}");
             return;
         }
-        guard.active.as_ref().map(|active| active.frame)
     };
-    let report = unsafe { capture_dred_fault(inner, operation, reason, frame) };
-    let mut guard = state();
+    if let Err(error) = lampas_format::append_record(
+        path,
+        lampas_format::SectionKind::Objects,
+        id,
+        category,
+        &payload,
+    ) {
+        eprintln!(
+            "w capture fault record could not be appended to {}: {error}",
+            path.display()
+        );
+    }
+}
+
+fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     if guard.finished {
-        return;
+        return None;
     }
-    if guard.records.iter().any(|record| {
-        matches!(
-            record,
-            md::Record::Fault(existing)
-                if existing.operation == report.operation && existing.reason == report.reason
+    if let Some(active) = guard.active.take() {
+        let frame = active.frame;
+        let has_submission = guard.records.iter().any(|record| {
+            matches!(
+                record,
+                md::Record::Submission { frame: entry, .. }
+                    | md::Record::Present { frame: entry, .. }
+                    if *entry == frame
+            )
+        });
+        if !has_submission {
+            guard.records.truncate(active.record_start);
+        } else {
+            for (resource, data) in active.start {
+                guard.records.push(md::Record::Content {
+                    frame,
+                    stage: ContentStage::Start,
+                    resource: ObjectId::from_raw(resource),
+                    data,
+                });
+            }
+            guard.records.push(md::Record::FrameEnd(frame));
+        }
+    }
+    guard.finished = true;
+    let path = guard.settings.path.clone();
+    let records = std::mem::take(&mut guard.records);
+    clear_capture_state(guard);
+    Some(PendingWrite { path, records })
+}
+
+fn clear_capture_state(guard: &mut State) {
+    guard.resources.clear();
+    guard.descriptor_heaps.clear();
+    guard.descriptors.clear();
+    guard.queues.clear();
+    guard.fences.clear();
+    guard.query_heaps.clear();
+    guard.query_types.clear();
+    guard.heaps.clear();
+    guard.dxgi.swapchains.clear();
+    guard.internal = None;
+}
+
+fn record_dred_fault(inner: *mut c_void, operation: &str, reason: i32) {
+    let stack = lampas_core::capture(0);
+    let (path, frame) = {
+        let guard = state();
+        (
+            guard.settings.path.clone(),
+            guard
+                .active
+                .as_ref()
+                .map(|active| active.frame)
+                .or((guard.frames != 0).then_some(guard.frames)),
         )
-    }) {
+    };
+    let mut report = unsafe { capture_dred_fault(inner, operation, reason, frame) };
+    report.call_stack = stack;
+    let key = (report.operation.clone(), report.reason);
+    let mut guard = state();
+    if !guard.fault_keys.insert(key) {
         return;
     }
-    guard.records.push(md::Record::Fault(report));
+    let record = md::Record::Fault(report);
+    if guard.finished {
+        drop(guard);
+        append_fault_record(&path, &record);
+        return;
+    }
+    guard.records.push(record);
+    let pending = finish_for_fault(&mut guard);
+    drop(guard);
+    publish_capture(pending);
 }
 
 unsafe extern "system" fn device_get_device_removed_reason(this: *mut c_void) -> HRESULT {
@@ -1681,31 +1766,33 @@ pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Opt
             reason = removed.0;
         }
     }
-    Some(md::Record::Fault(unsafe {
-        capture_dred_fault(inner, "Present", reason, frame)
-    }))
+    let mut report = unsafe { capture_dred_fault(inner, "Present", reason, frame) };
+    report.call_stack = lampas_core::capture(0);
+    Some(md::Record::Fault(report))
 }
 
 pub(super) fn record_present_failure(result: HRESULT) {
     let Some(record) = present_failure_record(result, None) else {
         return;
     };
+    let md::Record::Fault(report) = &record else {
+        return;
+    };
+    let key = (report.operation.clone(), report.reason);
     let mut guard = state();
-    if guard.finished {
+    if !guard.fault_keys.insert(key) {
         return;
     }
-    if let md::Record::Fault(report) = &record
-        && guard.records.iter().any(|existing| {
-            matches!(
-                existing,
-                md::Record::Fault(entry)
-                    if entry.operation == report.operation && entry.reason == report.reason
-            )
-        })
-    {
+    if guard.finished {
+        let path = guard.settings.path.clone();
+        drop(guard);
+        append_fault_record(&path, &record);
         return;
     }
     guard.records.push(record);
+    let pending = finish_for_fault(&mut guard);
+    drop(guard);
+    publish_capture(pending);
 }
 
 unsafe fn raw_query_interface(inner: *mut c_void, iid: &GUID) -> bool {
@@ -12380,6 +12467,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         .map(|resource| (resource.id, resource.layouts.clone()))
         .collect();
     guard.records.push(md::Record::FrameBegin(frame));
+    let record_start = guard.records.len() - 1;
     let fence_values: Vec<(ObjectId, u64)> = guard
         .fences
         .values()
@@ -12407,6 +12495,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     guard.active_events = 0;
     guard.active = Some(ActiveFrame {
         frame,
+        record_start,
         live,
         start,
         states,
@@ -12429,6 +12518,7 @@ fn finish_frame(
         mut start,
         states,
         layouts,
+        ..
     } = active;
     wait_all_queues_idle(guard)?;
     let device_raw = guard.device_inner as *mut c_void;
@@ -12500,16 +12590,7 @@ fn finish_frame(
     guard.finished = true;
     let path = guard.settings.path.clone();
     let records = std::mem::take(&mut guard.records);
-    guard.resources.clear();
-    guard.descriptor_heaps.clear();
-    guard.descriptors.clear();
-    guard.queues.clear();
-    guard.fences.clear();
-    guard.query_heaps.clear();
-    guard.query_types.clear();
-    guard.heaps.clear();
-    guard.dxgi.swapchains.clear();
-    guard.internal = None;
+    clear_capture_state(guard);
     Ok(Some(PendingWrite { path, records }))
 }
 

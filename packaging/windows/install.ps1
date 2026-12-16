@@ -59,6 +59,13 @@ try {
         Remove-Item -Force -ErrorAction SilentlyContinue $old
         Copy-Item -Force $source (Join-Path $installDir $file)
     }
+    $androidSource = Join-Path $unpack 'android'
+    if (-not (Test-Path -PathType Container $androidSource)) {
+        throw 'archive is missing android'
+    }
+    $androidDestination = Join-Path $installDir 'android'
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $androidDestination
+    Copy-Item -Recurse -Force $androidSource $androidDestination
 
     $normalized = $installDir.TrimEnd('\')
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

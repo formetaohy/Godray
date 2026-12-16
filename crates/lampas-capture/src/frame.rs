@@ -1601,6 +1601,39 @@ impl Layer {
         self.finish(counters);
     }
 
+    pub fn emergency_capture(&mut self) {
+        if !self.capturing() || tables().capture_faulted() {
+            return;
+        }
+        if self.frame_open {
+            self.extend_frame_stream(Record::FrameEnd(self.frame_index));
+            self.frame_open = false;
+        }
+        self.drain_warnings();
+        self.flush_objects();
+        let Some((path, max_bytes)) = self
+            .request
+            .as_ref()
+            .map(|request| (request.path.clone(), request.max_bytes))
+        else {
+            return;
+        };
+        let content = Arc::new(lampas_format::LiveWriter::new(
+            &path,
+            lampas_core::GraphicsApi::Vulkan,
+            &lampas_format::SectionKind::ALL,
+            Some(lampas_format::SectionKind::Contents),
+            max_bytes,
+        ));
+        tables().replace_content(content);
+        tables().finish_capture();
+        match crate::state::detach_capture(self) {
+            Ok(Some(payload)) => crate::finalize::submit(payload),
+            Ok(None) => {}
+            Err(error) => eprintln!("w capture failed: {error}"),
+        }
+    }
+
     pub fn dispose_faulted(&mut self) {
         if !tables().capture_faulted() || self.request.is_none() {
             return;

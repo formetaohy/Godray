@@ -3466,6 +3466,12 @@ fn dred_fault_record_round_trips_breadcrumbs_and_page_fault_allocations() {
                 allocation_type: 25,
             }],
         }),
+        call_stack: lampas_core::CallStack {
+            frames: vec![lampas_core::StackFrame {
+                module: "probe.exe".to_owned(),
+                offset: 0x4400,
+            }],
+        },
     };
     let record = md::Record::Fault(report.clone());
     assert_eq!(record.chunk_id(), lampas_format::ids::D3D_FAULT);

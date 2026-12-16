@@ -1,6 +1,8 @@
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 
 use ash::vk;
+use lampas_format::SectionKind;
 use lampas_model::Record;
 use lampas_model::vulkan::fault::{QUERY_EXT_INFO, QUERY_KHR_DEBUG_INFO, QUERY_KHR_REPORTS};
 use lampas_model::vulkan::{DeviceFaultEvent, FaultAddress, FaultReport, FaultVendorInfo};
@@ -137,11 +139,66 @@ fn bytes(pointer: *const c_void, size: u64) -> Option<Vec<u8>> {
     Some(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec())
 }
 
-fn push(event: DeviceFaultEvent) {
-    if !state::tables().capturing() {
+fn publish(event: DeviceFaultEvent) {
+    let record = Record::DeviceFault(event);
+    if state::tables().capturing() {
+        state::tables().push_meta_record(record);
         return;
     }
-    state::tables().push_meta_record(Record::DeviceFault(event));
+    append_completed(record);
+}
+
+fn append_completed(record: Record) {
+    let Some(path) = state::tables()
+        .request
+        .as_ref()
+        .map(|request| request.path.clone())
+    else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let id = record.chunk_id();
+    let category = record.category();
+    let payload = match record.encode() {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("w capture fault record could not be encoded: {error}");
+            return;
+        }
+    };
+    if let Err(error) =
+        lampas_format::append_record(&path, SectionKind::Objects, id, category, &payload)
+    {
+        eprintln!(
+            "w capture fault record could not be appended to {}: {error}",
+            path.display()
+        );
+    }
+}
+
+pub fn device_lost(context: &str, result: vk::Result) {
+    if state::tables()
+        .device_lost_recorded
+        .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let event = DeviceFaultEvent {
+        query: QUERY_EXT_INFO,
+        result: result.as_raw(),
+        timeout: 0,
+        description: format!("{context} returned {result:?}"),
+        call_stack: lampas_core::capture(0),
+        ..Default::default()
+    };
+    if state::tables().capturing() {
+        state::tables().push_meta_record(Record::DeviceFault(event));
+        state::layer().emergency_capture();
+    } else {
+        publish(event);
+    }
 }
 
 fn has_report_data(event: &DeviceFaultEvent) -> bool {
@@ -167,8 +224,7 @@ pub unsafe extern "system" fn get_device_fault_info_ext(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { call(device, counts, info) };
-    if !state::tables().capturing()
-        || !matches!(result, vk::Result::SUCCESS | vk::Result::INCOMPLETE)
+    if !matches!(result, vk::Result::SUCCESS | vk::Result::INCOMPLETE)
         || counts.is_null()
         || info.is_null()
     {
@@ -210,9 +266,10 @@ pub unsafe extern "system" fn get_device_fault_info_ext(
         )
         .unwrap_or_default(),
         abort_message: Vec::new(),
+        call_stack: lampas_core::capture(0),
     };
     if has_report_data(&event) {
-        push(event);
+        publish(event);
     }
     result
 }
@@ -233,8 +290,7 @@ pub unsafe extern "system" fn get_device_fault_reports_khr(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { call(device, timeout, counts, infos) };
-    if !state::tables().capturing()
-        || !matches!(result, vk::Result::SUCCESS | vk::Result::INCOMPLETE)
+    if !matches!(result, vk::Result::SUCCESS | vk::Result::INCOMPLETE)
         || counts.is_null()
         || infos.is_null()
     {
@@ -256,11 +312,12 @@ pub unsafe extern "system" fn get_device_fault_reports_khr(
             vendor_info: vendor_info(&info.vendor_info),
         })
         .collect::<Vec<_>>();
-    push(DeviceFaultEvent {
+    publish(DeviceFaultEvent {
         query: QUERY_KHR_REPORTS,
         result: result.as_raw(),
         timeout,
         reports,
+        call_stack: lampas_core::capture(0),
         ..Default::default()
     });
     result
@@ -280,10 +337,7 @@ pub unsafe extern "system" fn get_device_fault_debug_info_khr(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { call(device, debug_info) };
-    if !state::tables().capturing()
-        || !matches!(result, vk::Result::SUCCESS | vk::Result::INCOMPLETE)
-        || debug_info.is_null()
-    {
+    if !matches!(result, vk::Result::SUCCESS | vk::Result::INCOMPLETE) || debug_info.is_null() {
         return result;
     }
     let info = unsafe { &mut *debug_info };
@@ -309,10 +363,11 @@ pub unsafe extern "system" fn get_device_fault_debug_info_khr(
         timeout: 0,
         vendor_binary,
         abort_message,
+        call_stack: lampas_core::capture(0),
         ..Default::default()
     };
     if has_report_data(&event) {
-        push(event);
+        publish(event);
     }
     result
 }

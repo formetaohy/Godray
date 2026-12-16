@@ -58,10 +58,13 @@ mod watch;
 mod writerproof;
 
 pub use host::{
-    CAPTURE_ACTIVE_ENV, CAPTURE_FAILURE_SUFFIX, CAPTURE_FRAME_ENV, CAPTURE_MAX_BYTES_ENV,
-    CAPTURE_PATH_ENV, CaptureRequest, Error, LAYER_API_VERSION, LAYER_DESCRIPTION,
-    LAYER_IMPLEMENTATION_VERSION, LAYER_LIBRARY_ENV, LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION,
-    LAYER_NAME, clear_failure, failure_path, library_file_name, manifest_text, publish_failure,
-    read_failure, resolve_library, write_manifest,
+    ANDROID_ACTIVE_PROPERTY, ANDROID_APP_PROPERTY, ANDROID_CAPTURE_RELATIVE_PATH,
+    ANDROID_FRAME_PROPERTY, ANDROID_LAYER_FILE_NAME, ANDROID_MAX_BYTES_PROPERTY,
+    ANDROID_PATH_PROPERTY, ANDROID_PROCESS_PROPERTY, CAPTURE_ACTIVE_ENV, CAPTURE_APP_ENV,
+    CAPTURE_FAILURE_SUFFIX, CAPTURE_FRAME_ENV, CAPTURE_MAX_BYTES_ENV, CAPTURE_PATH_ENV,
+    CaptureRequest, Error, LAYER_API_VERSION, LAYER_DESCRIPTION, LAYER_IMPLEMENTATION_VERSION,
+    LAYER_LIBRARY_ENV, LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION, LAYER_NAME,
+    android_capture_path, clear_failure, failure_path, library_file_name, manifest_text,
+    publish_failure, read_failure, resolve_library, write_manifest,
 };
 pub use state::{Layer, ResourceEntry, SwapchainTemplate, layer};

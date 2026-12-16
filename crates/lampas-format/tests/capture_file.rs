@@ -452,6 +452,41 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
 }
 
 #[test]
+fn append_record_rewrites_sections_and_preserves_complete_verification() {
+    let scratch = Scratch::new("append");
+    let fixture = build_fixture(&scratch);
+    write_fixture(&fixture);
+    let original = std::fs::read(&fixture.path).unwrap();
+    lampas_format::append_record(
+        &fixture.path,
+        SectionKind::Objects,
+        ids::WARNING,
+        Category::Metadata,
+        b"appended-warning",
+    )
+    .unwrap();
+    let updated = std::fs::read(&fixture.path).unwrap();
+    assert_ne!(original, updated);
+    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
+    while reader.next_metadata_chunk().unwrap().is_some() {}
+    let mut file = RawFile::open(&fixture.path).unwrap();
+    let entry = file.directory.find(SectionKind::Objects).unwrap();
+    let chunks = file.scan(entry).unwrap();
+    assert_eq!(chunks.len(), 3);
+    let payloads: Vec<Vec<u8>> = chunks
+        .iter()
+        .map(|chunk| file.chunk_payload(chunk).unwrap())
+        .collect();
+    assert!(
+        payloads
+            .iter()
+            .any(|payload| payload == b"appended-warning")
+    );
+    let contents = file.directory.find(SectionKind::Contents).unwrap();
+    assert_eq!(file.scan(contents).unwrap().len(), 2);
+}
+
+#[test]
 fn whole_digest_capture_remains_readable() {
     let scratch = Scratch::new("whole-digest");
     let fixture = build_fixture(&scratch);

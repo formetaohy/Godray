@@ -1337,6 +1337,7 @@ fn direct3d11_fault_record_round_trips_removed_reason() {
         device_state: 3,
         breadcrumbs: Vec::new(),
         page_fault: None,
+        call_stack: Default::default(),
     };
     let record = md::Record::Fault(report.clone());
     assert_eq!(record.chunk_id(), lampas_format::ids::D3D11_FAULT);

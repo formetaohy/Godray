@@ -57,13 +57,13 @@ pub fn run() -> Result<String, Error> {
         Version::parse(env!("CARGO_PKG_VERSION")).expect("package version must be semantic");
     let platform = platform()?;
     let install_dir = executable_directory()?;
-    let files = installation_files();
-    for name in &files {
+    for name in installed_files() {
         let path = install_dir.join(name);
         if !path.is_file() {
             return Err(Error::MissingInstalledFile(path));
         }
     }
+    let files = installation_files();
     let agent = ureq::AgentBuilder::new()
         .user_agent(&format!("lampas/{}", env!("CARGO_PKG_VERSION")))
         .timeout_connect(Duration::from_secs(30))
@@ -101,13 +101,20 @@ fn platform() -> Result<&'static str, Error> {
     }
 }
 
-fn installation_files() -> [String; 4] {
+fn installed_files() -> [String; 4] {
     [
         lampas_capture::library_file_name().to_owned(),
         lampas_direct3d::library_file_name().to_owned(),
         lampas_metal::library_file_name().to_owned(),
         format!("lampas{}", std::env::consts::EXE_SUFFIX),
     ]
+}
+
+fn installation_files() -> Vec<String> {
+    let mut files = installed_files().to_vec();
+    files.push("android/arm64-v8a/libVkLayer_LAMPAS_capture.so".to_owned());
+    files.push("android/x86_64/libVkLayer_LAMPAS_capture.so".to_owned());
+    files
 }
 
 fn executable_directory() -> Result<PathBuf, Error> {
@@ -204,7 +211,18 @@ fn extract(archive_path: &Path, destination: &Path, expected: &[String]) -> Resu
         let name = path
             .to_str()
             .ok_or_else(|| Error::UnexpectedArchiveEntry(path.display().to_string()))?
+            .trim_start_matches("./")
             .to_owned();
+        if entry.header().entry_type().is_dir() {
+            let prefix = format!("{}/", name.trim_end_matches('/'));
+            if expected
+                .iter()
+                .any(|candidate| candidate.starts_with(&prefix))
+            {
+                continue;
+            }
+            return Err(Error::UnexpectedArchiveEntry(name));
+        }
         if !expected.iter().any(|candidate| candidate == &name)
             || !entry.header().entry_type().is_file()
         {
@@ -225,12 +243,16 @@ fn extract(archive_path: &Path, destination: &Path, expected: &[String]) -> Resu
     Ok(())
 }
 
+fn staged_key(name: &str) -> String {
+    name.replace(['/', '\\'], "__")
+}
+
 fn staged_path(install_dir: &Path, name: &str) -> PathBuf {
-    install_dir.join(format!(".{name}.new"))
+    install_dir.join(format!(".{}.new", staged_key(name)))
 }
 
 fn backup_path(install_dir: &Path, name: &str) -> PathBuf {
-    install_dir.join(format!("{name}.old"))
+    install_dir.join(format!("{}.old", staged_key(name)))
 }
 
 fn replace_installation(install_dir: &Path, staging: &Path, files: &[String]) -> Result<(), Error> {
@@ -251,6 +273,16 @@ fn replace_installation(install_dir: &Path, staging: &Path, files: &[String]) ->
         let temporary = staged_path(install_dir, name);
         let moved = target.exists();
         if moved && let Err(error) = fs::rename(&target, &backup) {
+            rollback(install_dir, &replaced);
+            cleanup_staged(install_dir, files);
+            return Err(error.into());
+        }
+        if let Some(parent) = target.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            if moved {
+                let _ = fs::rename(&backup, &target);
+            }
             rollback(install_dir, &replaced);
             cleanup_staged(install_dir, files);
             return Err(error.into());
@@ -343,7 +375,11 @@ mod tests {
     fn write_files(directory: &Path, names: &[String], content: &str) {
         fs::create_dir_all(directory).unwrap();
         for name in names {
-            fs::write(directory.join(name), content).unwrap();
+            let path = directory.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
         }
     }
 
@@ -446,7 +482,11 @@ mod tests {
         ));
         let incomplete = root.path().join("incomplete");
         fs::create_dir_all(&incomplete).unwrap();
-        fs::copy(source.join(&names[0]), incomplete.join(&names[0])).unwrap();
+        let first = incomplete.join(&names[0]);
+        if let Some(parent) = first.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::copy(source.join(&names[0]), first).unwrap();
         assert!(matches!(
             replace_installation(&install, &incomplete, &names),
             Err(Error::Io(_))

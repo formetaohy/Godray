@@ -722,6 +722,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Capture { .. }
+        | Command::Android { .. }
         | Command::Layer { .. }
         | Command::Session { .. }
         | Command::Update => Ok(None),

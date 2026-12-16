@@ -147,6 +147,20 @@ fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
     objects
         .push(ids::WARNING, Category::Metadata, &payload)
         .unwrap();
+    let fault = Record::DeviceFault(lampas_model::vulkan::DeviceFaultEvent {
+        query: lampas_model::vulkan::fault::QUERY_EXT_INFO,
+        description: "gpu fault".to_owned(),
+        call_stack: lampas_core::CallStack {
+            frames: vec![lampas_core::StackFrame {
+                module: "probe.exe".to_owned(),
+                offset: 0xbb00,
+            }],
+        },
+        ..Default::default()
+    });
+    objects
+        .push(fault.chunk_id(), fault.category(), &fault.encode().unwrap())
+        .unwrap();
     let contents = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
     let payload = Record::FrameBegin(0).encode().unwrap();
@@ -431,6 +445,23 @@ fn minimize_reduces_to_the_needed_recording_and_command() {
         &input_observation.bodies
     ));
     assert_eq!(oracle.test(&output), Verdict::Holds);
+    let mut minimized = RawFile::open(&output).unwrap();
+    let section = minimized.directory.find(SectionKind::Objects).unwrap();
+    let chunks = minimized.scan(section).unwrap();
+    let mut fault_found = false;
+    for chunk in &chunks {
+        if chunk.id != ids::DEVICE_FAULT {
+            continue;
+        }
+        let payload = minimized.chunk_payload(chunk).unwrap();
+        let Record::DeviceFault(event) = Record::decode(chunk.id, &payload).unwrap() else {
+            panic!("expected device fault");
+        };
+        assert_eq!(event.description, "gpu fault");
+        assert_eq!(event.call_stack.frames[0].offset, 0xbb00);
+        fault_found = true;
+    }
+    assert!(fault_found);
     let without_command = unique_path("minimal-without-command");
     rewrite(
         &input,

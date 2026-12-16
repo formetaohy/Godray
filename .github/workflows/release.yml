@@ -34,9 +34,40 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
 
+  android:
+    name: Android Layer
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Android capture layer
+        run: sh packaging/android/build-layer.sh staging/android
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: staging/android
+          if-no-files-found: error
+
   windows:
     name: Windows
-    needs: version
+    needs: [version, android]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -54,13 +85,19 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
+      - name: Download Android layers
+        uses: actions/download-artifact@v4
+        with:
+          name: android
+          path: staging/android
+
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
           Copy-Item target/release/lampas.exe, target/release/lampas_capture.dll, target/release/lampas_direct3d.dll, target/release/lampas_metal.dll staging
           & .\staging\lampas.exe layer path
-          tar -czf "dist/lampas-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging lampas.exe lampas_capture.dll lampas_direct3d.dll lampas_metal.dll
+          tar -czf "dist/lampas-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging lampas.exe lampas_capture.dll lampas_direct3d.dll lampas_metal.dll android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -71,7 +108,7 @@ jobs:
 
   macos:
     name: macOS
-    needs: version
+    needs: [version, android]
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -89,13 +126,19 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
+      - name: Download Android layers
+        uses: actions/download-artifact@v4
+        with:
+          name: android
+          path: staging/android
+
       - name: Package
         run: |
           version="${{ needs.version.outputs.version }}"
           mkdir -p staging dist
           cp target/release/lampas target/release/liblampas_capture.dylib target/release/liblampas_direct3d.dylib target/release/liblampas_metal.dylib staging/
           staging/lampas layer path
-          tar -czf "dist/lampas-${version}-macos-arm64.tar.gz" -C staging lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_metal.dylib
+          tar -czf "dist/lampas-${version}-macos-arm64.tar.gz" -C staging lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_metal.dylib android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -106,7 +149,7 @@ jobs:
 
   linux:
     name: Linux
-    needs: version
+    needs: [version, android]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -124,13 +167,19 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
+      - name: Download Android layers
+        uses: actions/download-artifact@v4
+        with:
+          name: android
+          path: staging/android
+
       - name: Package
         run: |
           version="${{ needs.version.outputs.version }}"
           mkdir -p staging dist
           cp target/release/lampas target/release/liblampas_capture.so target/release/liblampas_direct3d.so target/release/liblampas_metal.so staging/
           staging/lampas layer path
-          tar -czf "dist/lampas-${version}-linux-x64.tar.gz" -C staging lampas liblampas_capture.so liblampas_direct3d.so liblampas_metal.so
+          tar -czf "dist/lampas-${version}-linux-x64.tar.gz" -C staging lampas liblampas_capture.so liblampas_direct3d.so liblampas_metal.so android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -141,7 +190,7 @@ jobs:
 
   release:
     name: Publish Release
-    needs: [version, windows, macos, linux]
+    needs: [version, android, windows, macos, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

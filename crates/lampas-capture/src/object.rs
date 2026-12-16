@@ -3154,6 +3154,9 @@ pub unsafe extern "system" fn acquire_next_image(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { next_acquire(device, swapchain, timeout, semaphore, fence, image_index) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkAcquireNextImageKHR", result);
+    }
     if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
         return result;
     }
@@ -3191,6 +3194,9 @@ pub unsafe extern "system" fn acquire_next_image2(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { next_acquire(device, acquire_info, image_index) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkAcquireNextImage2KHR", result);
+    }
     if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
         return result;
     }

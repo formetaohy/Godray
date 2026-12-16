@@ -1492,6 +1492,7 @@ pub struct Tables {
     pub spool: SpoolTarget,
     pub request: Option<CaptureRequest>,
     pub capture_phase: std::sync::atomic::AtomicU8,
+    pub device_lost_recorded: std::sync::atomic::AtomicBool,
     pub recording_sequence: std::sync::atomic::AtomicU32,
     pub overhead_record_commands: std::sync::atomic::AtomicU64,
     pub overhead_record_nanos: std::sync::atomic::AtomicU64,
@@ -1599,6 +1600,7 @@ impl Tables {
             } else {
                 CAPTURE_INACTIVE
             }),
+            device_lost_recorded: std::sync::atomic::AtomicBool::new(false),
             recording_sequence: std::sync::atomic::AtomicU32::new(0),
             overhead_record_commands: std::sync::atomic::AtomicU64::new(0),
             overhead_record_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -1701,6 +1703,17 @@ impl Tables {
     pub fn abort_content(&self) {
         if let Some(writer) = self.take_content() {
             writer.abort();
+        }
+    }
+
+    pub fn replace_content(&self, content: Arc<LiveWriter>) {
+        let previous = self
+            .content
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(content);
+        if let Some(previous) = previous {
+            previous.abort();
         }
     }
 

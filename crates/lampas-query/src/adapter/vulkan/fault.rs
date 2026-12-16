@@ -162,6 +162,13 @@ fn event_text(out: &mut String, index: usize, event: &DeviceFaultEvent) {
             quote(&String::from_utf8_lossy(message))
         ));
     }
+    for (position, frame) in event.call_stack.frames.iter().enumerate() {
+        out.push_str(&format!(
+            "fault-stack fault={index} index={position} module={} offset=0x{:x}\n",
+            quote(&frame.module),
+            frame.offset
+        ));
+    }
 }
 
 pub fn fault_text(capture: &Capture) -> String {
@@ -220,6 +227,12 @@ mod tests {
             reports: Vec::new(),
             vendor_binary: vec![1, 2, 3],
             abort_message: Vec::new(),
+            call_stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "probe.exe".to_owned(),
+                    offset: 0x9900,
+                }],
+            },
         });
         capture.device_faults.push(DeviceFaultEvent {
             query: QUERY_KHR_REPORTS,
@@ -270,6 +283,7 @@ mod tests {
             "fault index=2 query=khr-debug-info result=incomplete description=- vendor-binary=1 abort-message=12"
         ));
         assert!(text.contains("abort-message fault=2 index=0 bytes=4 text=fail"));
+        assert!(text.contains("fault-stack fault=0 index=0 module=probe.exe offset=0x9900"));
         assert_eq!(
             fault_text(&Capture::blank(GraphicsApi::Vulkan)),
             "faults 0\n"

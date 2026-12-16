@@ -66,6 +66,9 @@ pub unsafe extern "system" fn queue_wait_idle(deviceless: vk::Queue) -> vk::Resu
     };
     crate::queue::gate_readbacks(deviceless);
     let result = unsafe { wait(deviceless) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkQueueWaitIdle", result);
+    }
     if result != vk::Result::SUCCESS {
         return result;
     }
@@ -92,6 +95,9 @@ pub unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result
         crate::queue::gate_readbacks(queue);
     }
     let result = unsafe { (next.device_wait_idle)(device) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkDeviceWaitIdle", result);
+    }
     if result != vk::Result::SUCCESS {
         return result;
     }
@@ -122,6 +128,9 @@ pub unsafe extern "system" fn wait_for_fences(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let result = unsafe { (next.wait_for_fences)(device, fence_count, fences, wait_all, timeout) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkWaitForFences", result);
+    }
     if result != vk::Result::SUCCESS || fences.is_null() || fence_count == 0 {
         return result;
     }
@@ -232,6 +241,9 @@ pub unsafe extern "system" fn get_fence_status(device: vk::Device, fence: vk::Fe
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let result = unsafe { (next.get_fence_status)(device, fence) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkGetFenceStatus", result);
+    }
     if result != vk::Result::SUCCESS {
         return result;
     }
@@ -275,6 +287,9 @@ pub unsafe extern "system" fn wait_semaphores(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { wait(device, wait_info, timeout) };
+    if result == vk::Result::ERROR_DEVICE_LOST {
+        crate::fault::device_lost("vkWaitSemaphores", result);
+    }
     if result != vk::Result::SUCCESS || wait_info.is_null() {
         return result;
     }

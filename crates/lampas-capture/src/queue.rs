@@ -528,10 +528,12 @@ unsafe fn submit_impl(
     };
     if result != vk::Result::SUCCESS {
         discard_staged(staged);
-        let mut layer = state::layer();
-        layer.blocker(format!(
+        state::layer().blocker(format!(
             "vkQueueSubmit returned {result:?} while capture was recording, so the frame's submission stream is incomplete and replay refuses this capture"
         ));
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            crate::fault::device_lost("vkQueueSubmit", result);
+        }
         return result;
     }
     let _order = crate::order::submission_order();
@@ -565,7 +567,11 @@ pub unsafe extern "system" fn submit(
             layer.dispose_faulted();
             layer.scan_watches();
         }
-        return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
+        let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            crate::fault::device_lost("vkQueueSubmit", result);
+        }
+        return result;
     };
     let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
     {
@@ -612,7 +618,11 @@ pub unsafe extern "system" fn submit2(
             layer.dispose_faulted();
             layer.scan_watches();
         }
-        return unsafe { next_submit(queue, submit_count, submits, fence) };
+        let result = unsafe { next_submit(queue, submit_count, submits, fence) };
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            crate::fault::device_lost("vkQueueSubmit2", result);
+        }
+        return result;
     };
     let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
     {
@@ -924,7 +934,11 @@ pub unsafe extern "system" fn present(
             layer.dispose_faulted();
             layer.scan_watches();
         }
-        return unsafe { next_present(queue, present_info) };
+        let result = unsafe { next_present(queue, present_info) };
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            crate::fault::device_lost("vkQueuePresentKHR", result);
+        }
+        return result;
     }
     let Some(scan) = scan_present(info) else {
         return unsafe { next_present(queue, present_info) };
@@ -987,6 +1001,10 @@ pub unsafe extern "system" fn present(
         }),
         None => aggregate_success,
     };
+    let device_lost = result == vk::Result::ERROR_DEVICE_LOST
+        || results
+            .as_ref()
+            .is_some_and(|results| results.contains(&vk::Result::ERROR_DEVICE_LOST));
     let successes = (0..scan.swapchains.len())
         .filter(|index| successful(*index))
         .count();
@@ -1015,11 +1033,14 @@ pub unsafe extern "system" fn present(
     if !presented {
         if record_only.is_some() || snapshot.is_some() || boundary.is_some() {
             discard_staged(staged);
-            let mut layer = state::layer();
-            layer.warning(format!(
+            state::layer().warning(format!(
                 "present on queue 0x{:x} returned {result:?}, so the frame was not counted as presented",
                 queue.as_raw()
             ));
+        }
+        if device_lost {
+            drop(_order);
+            crate::fault::device_lost("vkQueuePresentKHR", vk::Result::ERROR_DEVICE_LOST);
         }
     } else {
         if let Some(present) = record_only {

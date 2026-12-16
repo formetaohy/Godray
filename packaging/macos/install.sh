@@ -45,6 +45,9 @@ for file in lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_me
   rm -f "${install_dir}/${file}.old"
   mv -f "${update_dir}/${file}" "${install_dir}/${file}"
 done
+[ -d "${update_dir}/android" ] || fail "archive is missing android"
+rm -rf "${install_dir}/android"
+mv -f "${update_dir}/android" "${install_dir}/android"
 rmdir "$update_dir"
 update_dir=""
 wrapper="${bin_dir}/lampas"

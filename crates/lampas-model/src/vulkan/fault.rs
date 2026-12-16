@@ -1,3 +1,4 @@
+use lampas_core::CallStack;
 use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_bytes, get_vec, put_bytes, put_vec};
@@ -97,6 +98,7 @@ pub struct DeviceFaultEvent {
     pub reports: Vec<FaultReport>,
     pub vendor_binary: Vec<u8>,
     pub abort_message: Vec<u8>,
+    pub call_stack: CallStack,
 }
 
 impl DeviceFaultEvent {
@@ -122,7 +124,9 @@ impl DeviceFaultEvent {
             report.encode(writer)
         })?;
         put_bytes(writer, &self.vendor_binary)?;
-        put_bytes(writer, &self.abort_message)
+        put_bytes(writer, &self.abort_message)?;
+        self.call_stack.encode(writer)?;
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -143,6 +147,7 @@ impl DeviceFaultEvent {
             reports: get_vec(reader, FaultReport::decode)?,
             vendor_binary: get_bytes(reader)?,
             abort_message: get_bytes(reader)?,
+            call_stack: CallStack::decode(reader)?,
         })
     }
 }
