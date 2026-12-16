@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use lampas_frame::{Capture, Frame};
 use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
@@ -290,6 +290,36 @@ impl From<AspectArg> for content::AspectChoice {
     }
 }
 
+#[derive(Args)]
+pub(crate) struct CaptureOptions {
+    #[arg(long, help = "Capture file to write")]
+    out: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value = "1",
+        help = "Frame index or inclusive range to capture (1-based), such as 3 or 3..5"
+    )]
+    frames: String,
+    #[arg(long, help = "Terminate the program after this many seconds")]
+    timeout: Option<u64>,
+    #[arg(long, help = "Terminate the program once the capture is written")]
+    exit: bool,
+    #[arg(
+        long,
+        help = "Fail the capture if its output would exceed this many bytes"
+    )]
+    max_bytes: Option<u64>,
+}
+
+#[derive(Args)]
+pub(crate) struct FrameArg {
+    #[arg(
+        long,
+        help = "Frame index to inspect; defaults to the last captured frame"
+    )]
+    frame: Option<u32>,
+}
+
 #[derive(Parser)]
 #[command(
     name = "lampas",
@@ -305,23 +335,8 @@ pub struct Arguments {
 enum Command {
     #[command(about = "Capture frames from a program")]
     Capture {
-        #[arg(long, help = "Capture file to write")]
-        out: Option<PathBuf>,
-        #[arg(
-            long,
-            default_value = "1",
-            help = "Frame index or inclusive range to capture (1-based), such as 3 or 3..5"
-        )]
-        frames: String,
-        #[arg(long, help = "Terminate the program after this many seconds")]
-        timeout: Option<u64>,
-        #[arg(long, help = "Terminate the program once the capture is written")]
-        exit_after_capture: bool,
-        #[arg(
-            long,
-            help = "Fail the capture if its output would exceed this many bytes"
-        )]
-        max_output_bytes: Option<u64>,
+        #[command(flatten)]
+        options: CaptureOptions,
         #[arg(
             required = true,
             num_args = 1..,
@@ -333,55 +348,70 @@ enum Command {
     },
     #[command(about = "Capture frames from an Android application through ADB")]
     Android {
-        #[command(subcommand)]
-        command: AndroidCommand,
+        #[command(flatten)]
+        options: CaptureOptions,
+        #[arg(
+            long,
+            help = "ADB device serial; defaults to the only connected device"
+        )]
+        device: Option<String>,
+        #[arg(
+            long,
+            required_unless_present = "process",
+            help = "Android package name to capture"
+        )]
+        package: Option<String>,
+        #[arg(
+            long,
+            help = "Android process name to capture, such as package:remote; defaults to every process of the package"
+        )]
+        process: Option<String>,
+        #[arg(
+            long,
+            help = "Launcher activity component, such as package/.MainActivity; defaults to the package launcher activity"
+        )]
+        activity: Option<String>,
+        #[arg(long, help = "Android capture layer library to deploy")]
+        layer: Option<PathBuf>,
+        #[arg(long, help = "ADB executable to run")]
+        adb: Option<PathBuf>,
     },
     #[command(about = "Show a capture overview")]
     Summary {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
-    #[command(about = "List frame events")]
+    #[command(about = "List frame events or API calls")]
     Events {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
-        #[arg(long, help = "Only list draw and dispatch calls")]
+        #[arg(
+            long,
+            conflicts_with = "calls",
+            help = "Only list draw and dispatch events"
+        )]
         draws: bool,
-        #[arg(long, help = "Stop after this many events")]
+        #[arg(long, help = "List API calls instead of frame events")]
+        calls: bool,
+        #[arg(long, help = "Stop after this many entries")]
         limit: Option<usize>,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
-    },
-    #[command(about = "List the API calls a frame submitted")]
-    Calls {
-        capture: PathBuf,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Show the full state of one frame event")]
     Draw {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Show captured GPU device fault reports and shader abort messages")]
     Fault { capture: PathBuf },
     #[command(about = "Show the call stack recorded for an event or resource")]
     Stack {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(
             long,
@@ -397,41 +427,32 @@ enum Command {
             help = "Resource id from the resources listing"
         )]
         resource: Option<u32>,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "List captured resources")]
     Resources {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(long, help = "Filter by resource kind")]
         kind: Option<String>,
         #[arg(long, help = "Only list resources read or written by this event")]
-        used_by: Option<u32>,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
+        event: Option<u32>,
     },
     #[command(about = "Show which events read or write a resource")]
     Usage {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(help = "Resource id from the resources listing")]
         resource: u32,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Export captured buffer or image content")]
     Content {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(long, help = "Resource id to export; defaults to the presented image")]
-        id: Option<u32>,
+        resource: Option<u32>,
         #[arg(
             long,
             value_enum,
@@ -481,27 +502,11 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
-    #[command(about = "Export the presented image")]
-    Screenshot {
-        capture: PathBuf,
-        #[arg(long, help = "Destination file; .png and .exr are supported")]
-        out: PathBuf,
-        #[arg(long, help = "Overwrite destination files that already exist")]
-        force: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
-    },
-    #[command(about = "Replay the captured frame on a Vulkan device")]
+    #[command(about = "Replay the captured frame and optionally export or override it")]
     Replay {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(
             long,
@@ -511,8 +516,8 @@ enum Command {
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
         #[arg(long, help = "Do not compare the replayed image with the capture")]
-        skip_compare: bool,
-        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        no_compare: bool,
+        #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
         #[arg(
             long,
@@ -542,29 +547,23 @@ enum Command {
             help = "Inject raw buffer or image content before a captured event executes; may be repeated"
         )]
         edit: Vec<String>,
-        #[arg(
-            long,
-            help = "Frame index to replay; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Measure per-event GPU time by replaying the frame")]
     Profile {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
-        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
-        #[arg(
-            long,
-            help = "Frame index to profile; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Decode the indices and vertices one draw consumed")]
     Geometry {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(help = "Event id of the draw from the events listing")]
         event: u32,
-        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
         #[arg(long, default_value_t = 0, help = "Instance of the draw to decode")]
         instance: u32,
@@ -580,38 +579,32 @@ enum Command {
             help = "How many vertices or indices to print; defaults to every consumed one"
         )]
         count: Option<u32>,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Inspect and export ray tracing acceleration structures")]
     Acceleration {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(long, help = "Only show structures built by this event")]
         event: Option<u32>,
         #[arg(long, help = "Only show the acceleration structure with this id")]
-        id: Option<u32>,
+        resource: Option<u32>,
         #[arg(long, help = "Write selected triangles as a Wavefront OBJ file")]
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite the destination file if it already exists")]
         force: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Trace every event that wrote one pixel")]
     History {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
-        #[arg(long, default_value_t = 0, help = "Pixel x coordinate")]
+        #[arg(help = "Pixel x coordinate")]
         x: u32,
-        #[arg(long, default_value_t = 0, help = "Pixel y coordinate")]
+        #[arg(help = "Pixel y coordinate")]
         y: u32,
         #[arg(long, help = "Image to trace; defaults to the presented image")]
-        id: Option<u32>,
+        resource: Option<u32>,
         #[arg(
             long,
             value_enum,
@@ -629,16 +622,13 @@ enum Command {
             help = "Stop after this many candidate writers"
         )]
         events: usize,
-        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Trace the scalar values a shader invocation computes")]
-    ShaderTrace {
+    Trace {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(help = "Event id of the draw or dispatch from the events listing")]
         event: u32,
@@ -687,16 +677,13 @@ enum Command {
             help = "Maximum number of trace records to keep"
         )]
         records: u32,
-        #[arg(long, help = "Enable the Vulkan validation layer during tracing")]
+        #[arg(long, help = "Enable the validation layer during tracing")]
         validate: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Show shader debug printf messages for one event")]
     Messages {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(help = "Event id of the draw or dispatch from the events listing")]
         event: u32,
@@ -708,13 +695,8 @@ enum Command {
             help = "Maximum number of messages to capture"
         )]
         limit: u32,
-        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "List shader modules")]
     Shaders {
@@ -735,26 +717,22 @@ enum Command {
     Instrumentation { capture: PathBuf },
     #[command(about = "List queue submissions and presents")]
     Submissions {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Verify a capture file")]
     Validate { capture: PathBuf },
     #[command(about = "Decode GPU queries captured in the frame")]
     Timing {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
     #[command(about = "Shrink a capture to the smallest frame that still satisfies an oracle")]
     Minimize {
+        #[command(flatten)]
+        frame: FrameArg,
         capture: PathBuf,
         #[arg(long, help = "Destination of the minimized capture")]
         out: PathBuf,
@@ -762,7 +740,7 @@ enum Command {
             long,
             help = "Fail the minimized capture if its output would exceed this many bytes"
         )]
-        max_output_bytes: Option<u64>,
+        max_bytes: Option<u64>,
         #[arg(
             long,
             value_enum,
@@ -777,25 +755,13 @@ enum Command {
             help = "Run a custom oracle instead, as the last arguments; {capture} expands to the candidate path, exit code 0 means the property holds"
         )]
         oracle: Vec<String>,
-        #[arg(
-            long,
-            help = "Frame index the capture minimizes down to; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
-        #[arg(
-            long,
-            conflicts_with = "no_validate",
-            help = "Drive the replay oracle with the Vulkan validation layer active; this is the default"
-        )]
-        validate: bool,
-        #[arg(
-            long,
-            help = "Disable the Vulkan validation layer in the replay oracle"
-        )]
+        #[arg(long, help = "Disable the validation layer in the replay oracle")]
         no_validate: bool,
     },
     #[command(about = "Compare two captures")]
     Diff {
+        #[command(flatten)]
+        frame: FrameArg,
         left: PathBuf,
         right: PathBuf,
         #[arg(long, help = "Compare captured resource content byte by byte as well")]
@@ -808,16 +774,11 @@ enum Command {
         limit: usize,
         #[arg(long, help = "Exit with code 3 when the captures differ")]
         fail_on_difference: bool,
-        #[arg(
-            long,
-            help = "Frame index to inspect; defaults to the last captured frame"
-        )]
-        frame: Option<u32>,
     },
-    #[command(about = "Inspect the capture layer installation")]
+    #[command(about = "Inspect or install the capture layer")]
     Layer {
-        #[command(subcommand)]
-        command: LayerCommand,
+        #[arg(long, help = "Write a Vulkan layer manifest into this directory")]
+        manifest: Option<PathBuf>,
     },
     #[command(
         about = "Serve capture commands with a persistent cache, or manage cross-process sessions",
@@ -831,55 +792,30 @@ enum Command {
     Update,
 }
 
-#[derive(Subcommand)]
-enum AndroidCommand {
-    #[command(
-        about = "Deploy the capture layer, launch an application and pull the captured frames"
-    )]
-    Capture {
-        #[arg(
-            long,
-            help = "ADB device serial; defaults to the only connected device"
-        )]
-        device: Option<String>,
-        #[arg(
-            long,
-            required_unless_present = "process",
-            help = "Android package name to capture"
-        )]
-        package: Option<String>,
-        #[arg(
-            long,
-            help = "Android process name to capture, such as package:remote; defaults to every process of the package"
-        )]
-        process: Option<String>,
-        #[arg(
-            long,
-            help = "Launcher activity component, such as package/.MainActivity; defaults to the package launcher activity"
-        )]
-        activity: Option<String>,
-        #[arg(long, help = "Local capture file to write")]
-        out: Option<PathBuf>,
-        #[arg(
-            long,
-            default_value = "1",
-            help = "Frame index or inclusive range to capture (1-based), such as 3 or 3..5"
-        )]
-        frames: String,
-        #[arg(long, help = "Stop waiting for the capture after this many seconds")]
-        timeout: Option<u64>,
-        #[arg(long, help = "Force-stop the application once the capture is written")]
-        exit_after_capture: bool,
-        #[arg(
-            long,
-            help = "Fail the capture if its output would exceed this many bytes"
-        )]
-        max_output_bytes: Option<u64>,
-        #[arg(long, help = "Android capture layer library to deploy")]
-        layer: Option<PathBuf>,
-        #[arg(long, help = "ADB executable to run")]
-        adb: Option<PathBuf>,
-    },
+impl Command {
+    fn frame(&self) -> Option<u32> {
+        match self {
+            Self::Summary { frame, .. }
+            | Self::Events { frame, .. }
+            | Self::Draw { frame, .. }
+            | Self::Stack { frame, .. }
+            | Self::Resources { frame, .. }
+            | Self::Usage { frame, .. }
+            | Self::Content { frame, .. }
+            | Self::Replay { frame, .. }
+            | Self::Profile { frame, .. }
+            | Self::Geometry { frame, .. }
+            | Self::Acceleration { frame, .. }
+            | Self::History { frame, .. }
+            | Self::Trace { frame, .. }
+            | Self::Messages { frame, .. }
+            | Self::Submissions { frame, .. }
+            | Self::Timing { frame, .. }
+            | Self::Minimize { frame, .. }
+            | Self::Diff { frame, .. } => frame.frame,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -916,17 +852,6 @@ pub enum SessionCommand {
     },
 }
 
-#[derive(Subcommand)]
-enum LayerCommand {
-    #[command(about = "Print the resolved capture layer library")]
-    Path,
-    #[command(about = "Write a Vulkan layer manifest for the capture layer")]
-    Manifest {
-        #[arg(long, help = "Directory that receives the manifest")]
-        output: PathBuf,
-    },
-}
-
 pub(crate) fn select_frame(
     data: &Capture,
     path: &std::path::Path,
@@ -957,68 +882,56 @@ pub fn run() -> Result<(), Error> {
 }
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
-    if let Some(output) = direct3d::dispatch(&command)? {
+    let frame = command.frame();
+    if let Some(output) = direct3d::dispatch(&command, frame)? {
         return Ok(output);
     }
-    if let Some(output) = direct3d11::dispatch(&command)? {
+    if let Some(output) = direct3d11::dispatch(&command, frame)? {
         return Ok(output);
     }
-    if let Some(output) = metal::dispatch(&command)? {
+    if let Some(output) = metal::dispatch(&command, frame)? {
         return Ok(output);
     }
-    if let Some(output) = vulkan::dispatch(&command, session)? {
+    if let Some(output) = vulkan::dispatch(&command, frame, session)? {
         return Ok(output);
     }
     let output = match command {
-        Command::Capture {
-            out,
-            frames,
-            timeout,
-            exit_after_capture,
-            max_output_bytes,
-            program,
-        } => {
+        Command::Capture { options, program } => {
             let outcome = capture::run(capture::CaptureArgs {
-                out,
-                frames,
-                timeout,
-                exit_after_capture,
-                max_output_bytes,
+                out: options.out,
+                frames: options.frames,
+                timeout: options.timeout,
+                exit_after_capture: options.exit,
+                max_output_bytes: options.max_bytes,
                 program,
             })?;
             format!("capture {}\n", outcome.path.display())
         }
-        Command::Android { command } => match command {
-            AndroidCommand::Capture {
+        Command::Android {
+            options,
+            device,
+            package,
+            process,
+            activity,
+            layer,
+            adb,
+        } => {
+            let outcome = android::run(android::AndroidCaptureArgs {
                 device,
                 package,
                 process,
                 activity,
-                out,
-                frames,
-                timeout,
-                exit_after_capture,
-                max_output_bytes,
+                out: options.out,
+                frames: options.frames,
+                timeout: options.timeout,
+                exit_after_capture: options.exit,
+                max_output_bytes: options.max_bytes,
                 layer,
                 adb,
-            } => {
-                let outcome = android::run(android::AndroidCaptureArgs {
-                    device,
-                    package,
-                    process,
-                    activity,
-                    out,
-                    frames,
-                    timeout,
-                    exit_after_capture,
-                    max_output_bytes,
-                    layer,
-                    adb,
-                })?;
-                format!("capture {}\n", outcome.path.display())
-            }
-        },
-        Command::Summary { capture, frame } => {
+            })?;
+            format!("capture {}\n", outcome.path.display())
+        }
+        Command::Summary { capture, .. } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let frame = session.frame(&capture, index)?;
@@ -1029,31 +942,31 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Events {
             capture,
             draws,
+            calls,
             limit,
-            frame,
+            ..
         } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let frame = session.frame(&capture, index)?;
-            let data = entry.borrow();
-            report::issues(&frame);
-            report::events(&data, &frame, draws, limit)
-        }
-        Command::Calls { capture, frame } => {
-            let entry = session.load(&capture)?;
-            let data = entry.borrow();
-            let index = select_frame(&data, &capture, frame)?;
-            calls::text(&data, index)?
+            if calls {
+                let data = entry.borrow();
+                crate::calls::text(&data, index)?
+            } else {
+                let frame = session.frame(&capture, index)?;
+                let data = entry.borrow();
+                report::issues(&frame);
+                report::events(&data, &frame, draws, limit)
+            }
         }
         Command::Resources {
             capture,
             kind,
-            used_by,
-            frame,
+            event,
+            ..
         } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let filter = match used_by {
+            let filter = match event {
                 Some(event) => {
                     let frame = session.frame(&capture, index)?;
                     report::issues(&frame);
@@ -1081,7 +994,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         }
         Command::Content {
             capture,
-            id,
+            resource,
             stage,
             mip,
             layer,
@@ -1091,12 +1004,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             slice,
             out,
             force,
-            frame,
+            ..
         } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let mut data = entry.borrow_mut();
-            let target = content::target(&data, &capture, index, id)?;
+            let target = content::target(&data, &capture, index, resource)?;
             data.attach_content(&capture, |frame, candidate, _stage| {
                 frame == index && candidate == target
             })?;
@@ -1144,45 +1057,22 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 )
             }
         }
-        Command::Screenshot {
-            capture,
-            out,
-            force,
-            frame,
-        } => {
-            let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame)?;
-            let mut data = entry.borrow_mut();
-            let target = data
-                .presented_image(index)
-                .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?;
-            data.attach_content(&capture, |frame, candidate, _stage| {
-                frame == index && candidate == target
-            })?;
-            let exported = content::export_presented(&data, &capture, index, &out, force)?;
-            format!(
-                "wrote {} {} {}\n",
-                out.display(),
-                format::bytes(exported.bytes),
-                exported.format
-            )
-        }
         Command::Replay {
             capture,
             out,
             force,
-            skip_compare,
+            no_compare,
             validate,
             event,
             image,
             shader,
             content,
             edit,
-            frame: frame_index,
+            ..
         } => {
             let overrides = parse_overrides(&shader, &content, &edit)?;
             let entry = session.load(&capture)?;
-            let index = select_frame(&entry.borrow(), &capture, frame_index)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
             let frame = session.frame(&capture, index)?;
             let mut data = entry.borrow_mut();
             let boundary = match event {
@@ -1223,7 +1113,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 .map(|device_index| lampas_replay::DevicePlan::of(&data, device_index))
                 .collect::<Result<_, _>>()?;
             let options = lampas_replay::Options {
-                compare: !skip_compare,
+                compare: !no_compare,
                 validate,
                 profile: false,
                 boundary,
@@ -1242,7 +1132,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         frame == index
                             && match stage {
                                 ContentStage::Start => true,
-                                ContentStage::End => !skip_compare || id == readback,
+                                ContentStage::End => !no_compare || id == readback,
                             }
                     });
                     let federation_result = federation_thread
@@ -1327,9 +1217,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             String::new()
         }
         Command::Profile {
-            capture,
-            validate,
-            frame,
+            capture, validate, ..
         } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
@@ -1381,7 +1269,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Timing { .. } => {
             unreachable!("query commands dispatch through their API adapter")
         }
-        Command::ShaderTrace {
+        Command::Trace {
             capture,
             event,
             stage,
@@ -1395,7 +1283,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             export,
             records,
             validate,
-            frame,
+            ..
         } => {
             if export.is_some() {
                 return Err(Error::ShaderTraceSelection(
@@ -1457,10 +1345,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Minimize {
             capture,
             out,
-            max_output_bytes,
+            max_bytes,
             property,
             oracle,
-            frame,
             no_validate,
             ..
         } => {
@@ -1483,7 +1370,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 &capture,
                 &out,
                 &mut tester,
-                max_output_bytes,
+                max_bytes,
             )
             .map_err(Error::Minimize)?;
             report::minimize(&outcome, tester.notes())
@@ -1494,27 +1381,22 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             content,
             limit,
             fail_on_difference,
-            frame,
+            ..
         } => diff::run(&left, &right, content, limit, fail_on_difference, frame)?,
-        Command::Layer { command } => match command {
-            LayerCommand::Path => {
-                let executable = std::env::current_exe()?;
-                let directory = executable
-                    .parent()
-                    .ok_or(Error::MissingExecutableDirectory)?;
-                let library = lampas_capture::resolve_library(directory)?;
-                format!("{}\n", library.display())
+        Command::Layer { manifest } => {
+            let executable = std::env::current_exe()?;
+            let directory = executable
+                .parent()
+                .ok_or(Error::MissingExecutableDirectory)?;
+            let library = lampas_capture::resolve_library(directory)?;
+            match manifest {
+                None => format!("{}\n", library.display()),
+                Some(output) => {
+                    let path = lampas_capture::write_manifest(&output, &library)?;
+                    format!("{}\n", path.display())
+                }
             }
-            LayerCommand::Manifest { output } => {
-                let executable = std::env::current_exe()?;
-                let directory = executable
-                    .parent()
-                    .ok_or(Error::MissingExecutableDirectory)?;
-                let library = lampas_capture::resolve_library(directory)?;
-                let manifest = lampas_capture::write_manifest(&output, &library)?;
-                format!("{}\n", manifest.display())
-            }
-        },
+        }
         Command::Session { .. } => unreachable!("lampas session dispatches before execute"),
         Command::Update => lampas_update::run()?,
     };
@@ -2005,5 +1887,31 @@ mod tests {
         let error = parse_content_files(&[spec.clone(), spec]).unwrap_err();
         assert!(error.to_string().contains("more than once"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn frame_is_scoped_to_capture_inspection_commands() {
+        let parsed =
+            Arguments::try_parse_from(["lampas", "summary", "capture.lcap", "--frame", "2"])
+                .unwrap();
+        assert_eq!(parsed.command.frame(), Some(2));
+        let parsed =
+            Arguments::try_parse_from(["lampas", "events", "capture.lcap", "--frame", "3"])
+                .unwrap();
+        assert_eq!(parsed.command.frame(), Some(3));
+        let parsed = Arguments::try_parse_from(["lampas", "layer"]).unwrap();
+        assert_eq!(parsed.command.frame(), None);
+        assert!(Arguments::try_parse_from(["lampas", "layer", "--frame", "2"]).is_err());
+        assert!(
+            Arguments::try_parse_from([
+                "lampas",
+                "android",
+                "--frame",
+                "2",
+                "--package",
+                "com.example.app",
+            ])
+            .is_err()
+        );
     }
 }

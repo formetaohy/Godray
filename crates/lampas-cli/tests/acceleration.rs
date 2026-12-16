@@ -439,7 +439,9 @@ fn direct3d_acceleration_reports_structures_instances_and_exports_obj() {
         reply.text
     );
 
-    let filtered = run_command(format!("acceleration {quoted_capture} --event 2 --id 5"));
+    let filtered = run_command(format!(
+        "acceleration {quoted_capture} --event 2 --resource 5"
+    ));
     assert_eq!(filtered.code, 0, "{}", filtered.text);
     assert!(
         filtered.text.contains("structures 1\n"),
@@ -477,7 +479,7 @@ fn direct3d_acceleration_reports_structures_instances_and_exports_obj() {
 
     let local = dir.path().join("blas.obj");
     let reply = run_command(format!(
-        "acceleration {quoted_capture} --id 4 --out {}",
+        "acceleration {quoted_capture} --resource 4 --out {}",
         quoted(&local)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);

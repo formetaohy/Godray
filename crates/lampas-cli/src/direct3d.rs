@@ -14,70 +14,74 @@ fn is_direct3d(path: &Path) -> Result<bool, Error> {
     Ok(file.api == GraphicsApi::Direct3D12)
 }
 
-pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
     match command {
-        Command::Summary { capture, frame } => {
+        Command::Summary { capture, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            data.select_frame(*frame)?;
+            data.select_frame(frame)?;
             Ok(Some(file::summary(&data)))
         }
         Command::Events {
             capture,
             draws,
+            calls,
             limit,
-            frame,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            Ok(Some(events_text(&data, index, *draws, *limit)))
+            let index = data.select_frame(frame)?;
+            Ok(Some(if *calls {
+                calls_text(&data, index)
+            } else {
+                events_text(&data, index, *draws, *limit)
+            }))
         }
         Command::Resources {
             capture,
             kind,
-            used_by,
-            frame,
+            event,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            Ok(Some(resources_text(
-                &data,
-                index,
-                kind.as_deref(),
-                *used_by,
-            )))
+            let index = data.select_frame(frame)?;
+            Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
         }
         Command::Content {
             capture,
-            id,
+            resource,
             stage,
             dir,
             slice,
             out,
             force,
-            frame,
             mip,
             layer,
             sample,
             aspect,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            let Some(id) = id else {
-                return Err(Error::NoPresentedImage(capture.clone()));
+            let index = data.select_frame(frame)?;
+            let id = match resource {
+                Some(id) => *id,
+                None => data
+                    .presented_image(index)
+                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?
+                    .raw(),
             };
-            let resource = ObjectId::from_raw(*id);
+            let resource = ObjectId::from_raw(id);
             let kind = data.resource(resource)?.resource.kind.kind_name();
             let stage = match stage {
                 ContentStageArg::Start => ContentStage::Start,
@@ -171,61 +175,17 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 )))
             }
         }
-        Command::Screenshot {
-            capture,
-            out,
-            force,
-            frame,
-        } => {
-            if !is_direct3d(capture)? {
-                return Ok(None);
-            }
-            let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            let image = data
-                .presented_image(index)
-                .ok_or(Error::NoPresentedImage(capture.clone()))?;
-            if !data.resource(image)?.resource.is_texture() {
-                return Err(Error::Direct3D(FileError::Windows(format!(
-                    "presented resource {} is not a texture",
-                    image.raw()
-                ))));
-            }
-            let selection = crate::content::Selection {
-                mip_level: 0,
-                array_layer: 0,
-                sample: 0,
-                aspect: None,
-                depth_slice: None,
-            };
-            let exported = crate::direct3d_content::export(
-                &data,
-                image,
-                ContentStage::End,
-                index,
-                selection,
-                out,
-                *force,
-            )?;
-            Ok(Some(format!(
-                "wrote {} {} {}\n",
-                out.display(),
-                crate::format::bytes(exported.bytes),
-                exported.format
-            )))
-        }
         Command::Replay {
             capture,
             out,
             force,
             validate,
-            skip_compare,
+            no_compare,
             event,
             image,
             shader,
             content,
             edit,
-            frame,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -233,7 +193,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             let query = lampas_query::adapter::direct3d::query_frame(&data, index);
             let boundary = match event {
                 Some(event) => {
@@ -307,7 +267,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     id.raw()
                 ));
             }
-            let compare = boundary.is_none() && !*skip_compare && override_lines.is_empty();
+            let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
             let outcome = lampas_direct3d::windows::replay(
                 &data,
                 index,
@@ -366,7 +326,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             ));
             if boundary.is_some() {
                 text.push_str("compare notApplicable boundary\n");
-            } else if *skip_compare {
+            } else if *no_compare {
                 text.push_str("compare skipped\n");
             } else if !override_lines.is_empty() {
                 text.push_str("compare skipped\n");
@@ -412,25 +372,17 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(file::validate_text(&data)))
         }
-        Command::Calls { capture, frame } => {
-            if !is_direct3d(capture)? {
-                return Ok(None);
-            }
-            let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            Ok(Some(calls_text(&data, index)))
-        }
         Command::Stack {
             capture,
             event,
             resource,
-            frame,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             if let Some(event_id) = event {
                 let entry = data.frames.get(&index).ok_or_else(|| Error::MissingFrame {
                     path: capture.clone(),
@@ -459,12 +411,12 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 Ok(Some(crate::stack::text("resource", resource.raw(), stack)?))
             }
         }
-        Command::Submissions { capture, frame } => {
+        Command::Submissions { capture, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::submissions_text(
                 &data, index,
             )))
@@ -486,12 +438,12 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 &data.faults,
             )))
         }
-        Command::Timing { capture, frame } => {
+        Command::Timing { capture, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::timing_text(
                 &data, index,
             )))
@@ -503,30 +455,24 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(lampas_query::adapter::direct3d::pipelines_text(&data)))
         }
-        Command::Draw {
-            capture,
-            event,
-            frame,
-        } => {
+        Command::Draw { capture, event, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::draw_text(
                 &data, index, *event,
             )?))
         }
         Command::Usage {
-            capture,
-            resource,
-            frame,
+            capture, resource, ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::usage_text(
                 &data,
                 index,
@@ -534,15 +480,13 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             )?))
         }
         Command::Profile {
-            capture,
-            validate,
-            frame,
+            capture, validate, ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             let profile = lampas_direct3d::windows::profile(&data, index, *validate)?;
             let text = lampas_query::adapter::direct3d::profile_text(&data, index, &profile);
             if let Some(validation) = &profile.validation
@@ -562,19 +506,18 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             sub,
             first,
             count,
-            frame,
             ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
-        Command::ShaderTrace {
+        Command::Trace {
             capture,
             event,
             stage,
@@ -588,7 +531,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             export,
             records,
             validate,
-            frame,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
@@ -638,7 +581,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 tess_coord.as_deref(),
             )?;
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             let trace = lampas_direct3d::windows::shader_trace(
                 &data,
                 index,
@@ -654,21 +597,21 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         Command::Acceleration {
             capture,
             event,
-            id,
+            resource,
             out,
             force,
-            frame,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::acceleration_text(
                 &data,
                 index,
                 *event,
-                *id,
+                *resource,
                 out.as_deref(),
                 *force,
             )?))
@@ -677,25 +620,25 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             capture,
             x,
             y,
-            id,
+            resource,
             aspect,
             mip,
             layer,
             events,
             validate,
-            frame,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::history_text(
                 &data,
                 index,
                 *x,
                 *y,
-                *id,
+                *resource,
                 (*aspect).into(),
                 *mip,
                 *layer,

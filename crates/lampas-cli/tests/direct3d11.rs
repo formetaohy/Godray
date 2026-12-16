@@ -441,7 +441,7 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
     let quoted_capture = quoted(&capture);
     let texture1d = dir.path().join("texture1d.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --out {}",
+        "content {quoted_capture} --resource 3 --out {}",
         quoted(&texture1d)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -452,7 +452,7 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
     );
     let texture3d = dir.path().join("texture3d.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --out {}",
+        "content {quoted_capture} --resource 1 --out {}",
         quoted(&texture3d)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -460,7 +460,7 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
     assert_eq!(std::fs::read(&texture3d).unwrap().len(), 32);
     let slice = dir.path().join("texture3d-slice.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --slice 1 --out {}",
+        "content {quoted_capture} --resource 1 --slice 1 --out {}",
         quoted(&slice)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -470,7 +470,7 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
     );
     let sample = dir.path().join("sample.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 2 --sample 1 --out {}",
+        "content {quoted_capture} --resource 2 --sample 1 --out {}",
         quoted(&sample)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -478,20 +478,20 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
     assert_eq!(std::fs::read(&sample).unwrap(), msaa_data[64..128]);
     let stencil = dir.path().join("sample-stencil.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 2 --sample 2 --aspect color --out {}",
+        "content {quoted_capture} --resource 2 --sample 2 --aspect color --out {}",
         quoted(&stencil)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
     assert_eq!(std::fs::read(&stencil).unwrap(), msaa_data[128..192]);
     let missing = dir.path().join("missing.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 2 --sample 9 --out {}",
+        "content {quoted_capture} --resource 2 --sample 9 --out {}",
         quoted(&missing)
     ));
     assert_eq!(reply.code, 1, "{}", reply.text);
     let directory = dir.path().join("all");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 2 --dir {}",
+        "content {quoted_capture} --resource 2 --dir {}",
         quoted(&directory)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -551,7 +551,7 @@ fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
     let quoted_capture = quoted(&capture);
     let recombined = dir.path().join("rgb.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect planes --out {}",
+        "content {quoted_capture} --resource 1 --aspect planes --out {}",
         quoted(&recombined)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -567,28 +567,28 @@ fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
     assert_eq!(pixels[11], 255);
     let luma = dir.path().join("luma.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect plane0 --out {}",
+        "content {quoted_capture} --resource 1 --aspect plane0 --out {}",
         quoted(&luma)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
     assert_eq!(std::fs::read(&luma).unwrap(), vec![16, 16, 235, 235]);
     let chroma = dir.path().join("chroma.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect plane1 --out {}",
+        "content {quoted_capture} --resource 1 --aspect plane1 --out {}",
         quoted(&chroma)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
     assert_eq!(std::fs::read(&chroma).unwrap(), vec![128, 128]);
     let default = dir.path().join("default.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --out {}",
+        "content {quoted_capture} --resource 1 --out {}",
         quoted(&default)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
     assert_eq!(std::fs::read(&default).unwrap(), vec![16, 16, 235, 235]);
     let directory = dir.path().join("all");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --dir {}",
+        "content {quoted_capture} --resource 1 --dir {}",
         quoted(&directory)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -597,7 +597,7 @@ fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
     assert!(directory.join("1-mip0-layer0-plane1-plane 1.raw").is_file());
     let png = dir.path().join("rgb.png");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect planes --out {}",
+        "content {quoted_capture} --resource 1 --aspect planes --out {}",
         quoted(&png)
     ));
     assert_eq!(reply.code, 0, "{}", reply.text);
@@ -1284,7 +1284,7 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         "{}",
         buffer_usage.text
     );
-    let used = run_command(format!("resources {quoted_capture} --used-by 7"));
+    let used = run_command(format!("resources {quoted_capture} --event 7"));
     assert!(
         used.text.contains("resource 4 kind texture2d"),
         "{}",
@@ -1296,7 +1296,7 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         used.text
     );
 
-    let history = run_command(format!("history {quoted_capture} --x 1 --y 0"));
+    let history = run_command(format!("history {quoted_capture} 1 0"));
     assert_eq!(history.code, 0, "{}", history.text);
     for expected in [
         "image 4 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 1,0",
@@ -1878,7 +1878,7 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
         "{}",
         usage.text
     );
-    let used = run_command(format!("resources {quoted_capture} --used-by 2"));
+    let used = run_command(format!("resources {quoted_capture} --event 2"));
     assert_eq!(used.code, 0, "{}", used.text);
     assert!(used.text.contains("resource 1"), "{}", used.text);
     assert!(used.text.contains("resource 2"), "{}", used.text);
@@ -1889,7 +1889,7 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
         "{}",
         crypto.text
     );
-    let used_crypto = run_command(format!("resources {quoted_capture} --used-by 12"));
+    let used_crypto = run_command(format!("resources {quoted_capture} --event 12"));
     assert_eq!(used_crypto.code, 0, "{}", used_crypto.text);
     assert!(
         used_crypto.text.contains("resource 1"),
@@ -1910,7 +1910,7 @@ fn shader_trace_rejects_unsupported_direct3d11_stage() {
     write_capture(&capture);
     let quoted_capture = quoted(&capture);
     let reply = run_command(format!(
-        "shader-trace {quoted_capture} 1 --stage task --invocation 0 0 0"
+        "trace {quoted_capture} 1 --stage task --invocation 0 0 0"
     ));
     assert_eq!(reply.code, 1, "{}", reply.text);
     assert!(

@@ -36,66 +36,58 @@ fn texture_type_name(texture_type: u32) -> &'static str {
     }
 }
 
-pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
     match command {
-        Command::Summary { capture, frame } => {
+        Command::Summary { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            data.select_frame(*frame)?;
+            data.select_frame(frame)?;
             Ok(Some(file::summary(&data)))
         }
         Command::Events {
             capture,
             draws,
+            calls,
             limit,
-            frame,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            Ok(Some(events_text(&data, index, *draws, *limit)))
+            let index = data.select_frame(frame)?;
+            Ok(Some(if *calls {
+                calls_text(&data, index)
+            } else {
+                events_text(&data, index, *draws, *limit)
+            }))
         }
         Command::Resources {
             capture,
             kind,
-            used_by,
-            frame,
+            event,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            Ok(Some(resources_text(
-                &data,
-                index,
-                kind.as_deref(),
-                *used_by,
-            )))
-        }
-        Command::Calls { capture, frame } => {
-            if !is_metal(capture)? {
-                return Ok(None);
-            }
-            let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            Ok(Some(calls_text(&data, index)))
+            let index = data.select_frame(frame)?;
+            Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
         }
         Command::Stack {
             capture,
             event,
             resource,
-            frame,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             if let Some(event_id) = event {
                 let entry = data.frames.get(&index).ok_or_else(|| Error::MissingFrame {
                     path: capture.clone(),
@@ -126,24 +118,24 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         }
         Command::Content {
             capture,
-            id,
+            resource,
             stage,
             dir,
             slice,
             out,
             force,
-            frame,
             mip,
             layer,
             sample,
             aspect,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            let resource = match id {
+            let index = data.select_frame(frame)?;
+            let resource = match resource {
                 Some(id) => ObjectId::from_raw(*id),
                 None => data
                     .presented_image(index)
@@ -449,40 +441,17 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 ))),
             }
         }
-        Command::Screenshot {
-            capture,
-            out,
-            force,
-            frame,
-        } => {
-            if !is_metal(capture)? {
-                return Ok(None);
-            }
-            let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
-            let image = data
-                .presented_image(index)
-                .ok_or(Error::NoPresentedImage(capture.clone()))?;
-            let exported = write_presented(&data, image, index, out, *force)?;
-            Ok(Some(format!(
-                "wrote {} {} {}\n",
-                out.display(),
-                crate::format::bytes(exported.bytes),
-                exported.format
-            )))
-        }
         Command::Replay {
             capture,
             out,
             force,
-            skip_compare,
+            no_compare,
             validate,
             event,
             image,
             shader,
             content,
             edit,
-            frame,
             ..
         } => {
             if !is_metal(capture)? {
@@ -490,7 +459,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             data.check_replayable(index)?;
             let boundary = match event {
                 Some(event) => {
@@ -567,7 +536,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     id.raw()
                 ));
             }
-            let compare = boundary.is_none() && !*skip_compare && override_lines.is_empty();
+            let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
             let output = lampas_metal::replay(
                 &data,
                 index,
@@ -618,7 +587,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             ));
             if boundary.is_some() {
                 text.push_str("compare notApplicable boundary\n");
-            } else if *skip_compare {
+            } else if *no_compare {
                 text.push_str("compare skipped\n");
             } else if !override_lines.is_empty() {
                 text.push_str("compare skipped\n");
@@ -687,30 +656,24 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(shaders_text(&data, dump.as_deref(), *force)?))
         }
-        Command::Draw {
-            capture,
-            event,
-            frame,
-        } => {
+        Command::Draw { capture, event, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::draw_text(
                 &data, index, *event,
             )?))
         }
         Command::Usage {
-            capture,
-            resource,
-            frame,
+            capture, resource, ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::usage_text(
                 &data,
                 index,
@@ -724,14 +687,13 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             sub,
             first,
             count,
-            frame,
             ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
@@ -740,25 +702,25 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             capture,
             x,
             y,
-            id,
+            resource,
             aspect,
             mip,
             layer,
             events,
             validate,
-            frame,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::history_text(
                 &data,
                 index,
                 *x,
                 *y,
-                *id,
+                *resource,
                 (*aspect).into(),
                 *mip,
                 *layer,
@@ -781,12 +743,12 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 "Metal captures do not support instrumentation".to_owned(),
             )))
         }
-        Command::Submissions { capture, frame } => {
+        Command::Submissions { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::submissions_text(
                 &data, index,
             )))
@@ -798,24 +760,22 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let _ = Capture::load(capture, Verification::Complete)?;
             Ok(Some("faults 0\n".to_owned()))
         }
-        Command::Timing { capture, frame } => {
+        Command::Timing { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let _ = data.select_frame(*frame)?;
+            let _ = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::timing_text()))
         }
         Command::Profile {
-            capture,
-            validate,
-            frame,
+            capture, validate, ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             let profile = lampas_metal::profile(&data, index, *validate)?;
             let text = lampas_query::adapter::metal::profile_text(&data, index, &profile);
             if let Some(validation) = &profile.validation
@@ -828,7 +788,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             Ok(Some(text))
         }
-        Command::ShaderTrace {
+        Command::Trace {
             capture,
             event,
             stage,
@@ -842,7 +802,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             export,
             records,
             validate,
-            frame,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
@@ -881,7 +841,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 tess_coord.as_deref(),
             )?;
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             let count = data
                 .frames
                 .get(&index)
@@ -900,21 +860,21 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         Command::Acceleration {
             capture,
             event,
-            id,
+            resource,
             out,
             force,
-            frame,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(*frame)?;
+            let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::acceleration_text(
                 &data,
                 index,
                 *event,
-                *id,
+                *resource,
                 out.as_deref(),
                 *force,
             )?))
@@ -984,53 +944,6 @@ fn write_texture_image(
     force: bool,
 ) -> Result<Exported, Error> {
     crate::content::write_image(width, height, format, aspect, data, out, force)
-}
-
-fn write_presented(
-    capture: &Capture,
-    image: ObjectId,
-    frame: u32,
-    out: &Path,
-    force: bool,
-) -> Result<Exported, Error> {
-    let entry = capture.resource(image)?;
-    let md::ResourceKind::Texture(texture) = &entry.resource.kind else {
-        return Err(metal_error(format!(
-            "presented resource {image} is not a texture"
-        )));
-    };
-    let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
-        metal_error(format!(
-            "presented texture format {} has no pixel decoder",
-            texture.pixel_format
-        ))
-    })?;
-    let aspect = layout::primary_aspect(format).ok_or_else(|| {
-        metal_error(format!(
-            "presented texture format {format} has no displayable aspect"
-        ))
-    })?;
-    let slices = layout::texture_layout(texture).map_err(metal_error)?;
-    let slice = slices
-        .iter()
-        .find(|slice| slice.mip == 0 && slice.layer == 0)
-        .ok_or_else(|| metal_error("presented texture has no base subresource"))?;
-    if slice.slices > 1 {
-        return Err(Error::MultiSlice {
-            id: image.raw(),
-            slices: slice.slices,
-            path: out.to_path_buf(),
-        });
-    }
-    let content = capture
-        .content(frame, image, ContentStage::End)
-        .ok_or(Error::MissingContent(image.raw(), ContentStage::End))?;
-    let start = slice.offset as usize;
-    let end = start + slice.len as usize;
-    let data = content
-        .get(start..end)
-        .ok_or(Error::IncompleteContent(image.raw()))?;
-    write_texture_image(slice.width, slice.height, format, aspect, data, out, force)
 }
 
 fn is_draw(command: &md::Command) -> bool {

@@ -290,7 +290,7 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
         resources.text
     );
 
-    let filtered = run_command(format!("resources {quoted_capture} --used-by 3"));
+    let filtered = run_command(format!("resources {quoted_capture} --event 3"));
     assert_eq!(filtered.code, 0, "{}", filtered.text);
     assert!(filtered.text.contains("resource 1 kind buffer"));
     assert!(!filtered.text.contains("resource 2 kind texture2d"));
@@ -312,7 +312,7 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
     assert!(draws.text.contains("event 5 draw primitives-indirect 3"));
     assert!(!draws.text.contains("event 1"));
 
-    let calls = run_command(format!("calls {quoted_capture}"));
+    let calls = run_command(format!("events {quoted_capture} --calls"));
     assert_eq!(calls.code, 0, "{}", calls.text);
     assert!(calls.text.contains("seq queue depth call"));
     assert!(calls.text.contains("4 q0 0 draw primitives 3"));
@@ -322,7 +322,7 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
             .contains("5 q0 0 draw primitives-indirect 3 indirect 1@0")
     );
 
-    let indirect_resources = run_command(format!("resources {quoted_capture} --used-by 5"));
+    let indirect_resources = run_command(format!("resources {quoted_capture} --event 5"));
     assert_eq!(indirect_resources.code, 0, "{}", indirect_resources.text);
     assert!(indirect_resources.text.contains("resource 1 kind buffer"));
     assert!(
@@ -349,7 +349,7 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
     let quoted_capture = quoted(&capture);
     let buffer_out = dir.path().join("buffer.raw");
     let content = run_command(format!(
-        "content {quoted_capture} --id 1 --stage end --out {}",
+        "content {quoted_capture} --resource 1 --stage end --out {}",
         quoted(&buffer_out)
     ));
     assert_eq!(content.code, 0, "{}", content.text);
@@ -360,7 +360,7 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
 
     let raw_out = dir.path().join("image.raw");
     let content = run_command(format!(
-        "content {quoted_capture} --id 2 --out {}",
+        "content {quoted_capture} --resource 2 --out {}",
         quoted(&raw_out)
     ));
     assert_eq!(content.code, 0, "{}", content.text);
@@ -368,7 +368,7 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
 
     let png_out = dir.path().join("image.png");
     let content = run_command(format!(
-        "content {quoted_capture} --id 2 --out {}",
+        "content {quoted_capture} --resource 2 --out {}",
         quoted(&png_out)
     ));
     assert_eq!(content.code, 0, "{}", content.text);
@@ -376,7 +376,7 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
 
     let screenshot = dir.path().join("shot.png");
     let shot = run_command(format!(
-        "screenshot {quoted_capture} --out {}",
+        "content {quoted_capture} --out {}",
         quoted(&screenshot)
     ));
     assert_eq!(shot.code, 0, "{}", shot.text);
@@ -385,14 +385,14 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
 
     let directory = dir.path().join("all");
     let all = run_command(format!(
-        "content {quoted_capture} --id 2 --dir {}",
+        "content {quoted_capture} --resource 2 --dir {}",
         quoted(&directory)
     ));
     assert_eq!(all.code, 0, "{}", all.text);
     assert!(all.text.contains("files=1"));
 
     let missing = run_command(format!(
-        "content {quoted_capture} --id 1 --out {}",
+        "content {quoted_capture} --resource 1 --out {}",
         quoted(&png_out)
     ));
     assert_eq!(missing.code, 1);
@@ -403,7 +403,7 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
     );
 
     let bad_mip = run_command(format!(
-        "content {quoted_capture} --id 2 --mip 1 --out {}",
+        "content {quoted_capture} --resource 2 --mip 1 --out {}",
         quoted(&dir.path().join("bad.raw"))
     ));
     assert_eq!(bad_mip.code, 1);
@@ -652,7 +652,7 @@ fn metal_capture_reports_multisample_textures_and_indirect_commands() {
     );
     assert!(!draws.text.contains("event 1"));
 
-    let used_by = run_command(format!("resources {quoted_capture} --used-by 4"));
+    let used_by = run_command(format!("resources {quoted_capture} --event 4"));
     assert_eq!(used_by.code, 0, "{}", used_by.text);
     assert!(used_by.text.contains("resource 1 kind buffer"));
     assert!(
@@ -672,7 +672,7 @@ fn metal_capture_reports_multisample_textures_and_indirect_commands() {
 
     let sample_out = dir.path().join("sample1.raw");
     let content = run_command(format!(
-        "content {quoted_capture} --id 2 --sample 1 --out {}",
+        "content {quoted_capture} --resource 2 --sample 1 --out {}",
         quoted(&sample_out)
     ));
     assert_eq!(content.code, 0, "{}", content.text);
@@ -683,7 +683,7 @@ fn metal_capture_reports_multisample_textures_and_indirect_commands() {
 
     let directory = dir.path().join("all");
     let all = run_command(format!(
-        "content {quoted_capture} --id 2 --dir {}",
+        "content {quoted_capture} --resource 2 --dir {}",
         quoted(&directory)
     ));
     assert_eq!(all.code, 0, "{}", all.text);
@@ -695,7 +695,7 @@ fn metal_capture_reports_multisample_textures_and_indirect_commands() {
     }
 
     let bad = run_command(format!(
-        "content {quoted_capture} --id 2 --sample 4 --out {}",
+        "content {quoted_capture} --resource 2 --sample 4 --out {}",
         quoted(&dir.path().join("bad.raw"))
     ));
     assert_eq!(bad.code, 1);
@@ -859,10 +859,10 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
     write_capture(&capture);
     let quoted_capture = quoted(&capture);
     let stage = run_command(format!(
-        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0 --stage geometry"
+        "trace {quoted_capture} 4 --stage fragment --pixel 0 0 --stage geometry"
     ));
     assert_ne!(stage.code, 0);
-    let unsupported = run_command(format!("shader-trace {quoted_capture} 4 --stage geometry"));
+    let unsupported = run_command(format!("trace {quoted_capture} 4 --stage geometry"));
     assert_eq!(unsupported.code, 1);
     assert!(
         unsupported
@@ -872,7 +872,7 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
         unsupported.text
     );
     let export = run_command(format!(
-        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0 --export main"
+        "trace {quoted_capture} 4 --stage fragment --pixel 0 0 --export main"
     ));
     assert_eq!(export.code, 1);
     assert!(
@@ -883,11 +883,11 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
         export.text
     );
     let records = run_command(format!(
-        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0 --records 0"
+        "trace {quoted_capture} 4 --stage fragment --pixel 0 0 --records 0"
     ));
     assert_eq!(records.code, 1);
     let missing_event = run_command(format!(
-        "shader-trace {quoted_capture} 0 --stage fragment --pixel 0 0"
+        "trace {quoted_capture} 0 --stage fragment --pixel 0 0"
     ));
     assert_eq!(missing_event.code, 1);
     assert!(
@@ -895,7 +895,7 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
         "{}",
         missing_event.text
     );
-    let missing_pixel = run_command(format!("shader-trace {quoted_capture} 4 --stage fragment"));
+    let missing_pixel = run_command(format!("trace {quoted_capture} 4 --stage fragment"));
     assert_eq!(missing_pixel.code, 1);
     assert!(
         missing_pixel.text.contains("requires --pixel X Y"),
@@ -903,7 +903,7 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
         missing_pixel.text
     );
     let no_fragment = run_command(format!(
-        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0"
+        "trace {quoted_capture} 4 --stage fragment --pixel 0 0"
     ));
     assert_eq!(no_fragment.code, 1);
     assert!(
@@ -916,7 +916,7 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
     write_trace_capture(&valid);
     let quoted_valid = quoted(&valid);
     let bad_source = run_command(format!(
-        "shader-trace {quoted_valid} 3 --stage vertex --vertex 0 --instance 0"
+        "trace {quoted_valid} 3 --stage vertex --vertex 0 --instance 0"
     ));
     assert_eq!(bad_source.code, 1, "{}", bad_source.text);
     assert!(
@@ -932,13 +932,13 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
         bad_source.text
     );
     let missing = run_command(format!(
-        "shader-trace {quoted_valid} 9 --stage fragment --pixel 0 0"
+        "trace {quoted_valid} 9 --stage fragment --pixel 0 0"
     ));
     assert_eq!(missing.code, 1);
     assert!(missing.text.contains("has no event 9"), "{}", missing.text);
     if !cfg!(target_os = "macos") {
         let trace = run_command(format!(
-            "shader-trace {quoted_valid} 3 --stage fragment --pixel 0 0"
+            "trace {quoted_valid} 3 --stage fragment --pixel 0 0"
         ));
         assert_eq!(trace.code, 1, "{}", trace.text);
         assert!(
@@ -1374,7 +1374,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
         "{}",
         usage.text
     );
-    let used = run_command(format!("resources {quoted_capture} --used-by 1"));
+    let used = run_command(format!("resources {quoted_capture} --event 1"));
     assert!(
         used.text.contains("resource 3 kind texture2d"),
         "{}",
@@ -1386,7 +1386,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
         used.text
     );
 
-    let history = run_command(format!("history {quoted_capture} --x 1 --y 0"));
+    let history = run_command(format!("history {quoted_capture} 1 0"));
     assert_eq!(history.code, 0, "{}", history.text);
     for expected in [
         "image 3 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 1,0",
@@ -1752,11 +1752,13 @@ fn metal_acceleration_command_inspects_and_exports_scene() {
         "{}",
         report.text
     );
-    let filtered = run_command(format!("acceleration {quoted_capture} --id 5 --event 2"));
+    let filtered = run_command(format!(
+        "acceleration {quoted_capture} --resource 5 --event 2"
+    ));
     assert_eq!(filtered.code, 0, "{}", filtered.text);
     assert!(filtered.text.contains("structures 1"), "{}", filtered.text);
     assert!(filtered.text.contains("structure 5"), "{}", filtered.text);
-    let missing = run_command(format!("acceleration {quoted_capture} --id 99"));
+    let missing = run_command(format!("acceleration {quoted_capture} --resource 99"));
     assert_eq!(missing.code, 0, "{}", missing.text);
     assert!(missing.text.contains("structures 0"), "{}", missing.text);
     let obj = dir.path().join("scene.obj");
@@ -1806,7 +1808,7 @@ fn metal_acceleration_command_inspects_and_exports_scene() {
     assert_eq!(usage.code, 0, "{}", usage.text);
     assert!(usage.text.contains("write"), "{}", usage.text);
     let content = run_command(format!(
-        "content {quoted_capture} --id 5 --out {}",
+        "content {quoted_capture} --resource 5 --out {}",
         quoted(&obj)
     ));
     assert_ne!(content.code, 0);
@@ -2130,7 +2132,7 @@ fn metal_motion_and_indirect_acceleration_capture_reports_and_exports() {
     assert!(text.contains("v 10 20 30"), "{text}");
     assert!(text.contains("v 15 20 30"), "{text}");
     assert!(text.contains("v 6 2 3"), "{text}");
-    let filtered = run_command(format!("acceleration {quoted_capture} --id 10"));
+    let filtered = run_command(format!("acceleration {quoted_capture} --resource 10"));
     assert_eq!(filtered.code, 0, "{}", filtered.text);
     assert!(filtered.text.contains("structures 1"), "{}", filtered.text);
     assert!(

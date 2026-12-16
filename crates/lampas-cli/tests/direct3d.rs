@@ -316,8 +316,8 @@ fn direct3d_capture_reports_summary_resources_events_and_validation() {
         format!("resources {quoted_capture}"),
         format!("resources {quoted_capture} --kind buffer"),
         format!("resources {quoted_capture} --kind image"),
-        format!("resources {quoted_capture} --used-by 1"),
-        format!("resources {quoted_capture} --used-by 2"),
+        format!("resources {quoted_capture} --event 1"),
+        format!("resources {quoted_capture} --event 2"),
         format!("events {quoted_capture}"),
         format!("events {quoted_capture} --draws"),
         format!("events {quoted_capture} --limit 1"),
@@ -395,25 +395,25 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
     let out = dir.path().join("content.raw");
     let directory = dir.path().join("all");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --stage start --out {}",
+        "content {quoted_capture} --resource 1 --stage start --out {}",
         quoted(&out)
     ));
     assert_success(&reply, "64B buffer");
     assert_eq!(std::fs::read(&out).unwrap(), vec![7; 64]);
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --stage start --out {}",
+        "content {quoted_capture} --resource 1 --stage start --out {}",
         quoted(&out)
     ));
     assert_failure(&reply, "exists:");
     std::fs::write(&out, b"old").unwrap();
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --stage start --out {} --force",
+        "content {quoted_capture} --resource 1 --stage start --out {} --force",
         quoted(&out)
     ));
     assert_success(&reply, "64B buffer");
     assert_eq!(std::fs::read(&out).unwrap(), vec![7; 64]);
     let reply = run_command(format!(
-        "content {quoted_capture} --id 2 --dir {}",
+        "content {quoted_capture} --resource 2 --dir {}",
         quoted(&directory)
     ));
     assert_success(&reply, "files=1 size=64B");
@@ -422,7 +422,7 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
         vec![7; 64]
     );
     let missing_out = dir.path().join("missing.raw");
-    let reply = run_command(format!("content {quoted_capture} --id 2"));
+    let reply = run_command(format!("content {quoted_capture} --resource 2"));
     assert_failure(&reply, "content needs --out or --dir");
     let reply = run_command(format!(
         "content {quoted_capture} --out {}",
@@ -430,29 +430,29 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
     ));
     assert_failure(&reply, "has no presented image");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --stage end --out {}",
+        "content {quoted_capture} --resource 1 --stage end --out {}",
         quoted(&missing_out)
     ));
     assert_failure(&reply, "resource 1 has no end content");
     let rejections = [
         format!(
-            "content {quoted_capture} --id 1 --mip 1 --out {}",
+            "content {quoted_capture} --resource 1 --mip 1 --out {}",
             quoted(&missing_out)
         ),
         format!(
-            "content {quoted_capture} --id 1 --layer 1 --out {}",
+            "content {quoted_capture} --resource 1 --layer 1 --out {}",
             quoted(&missing_out)
         ),
         format!(
-            "content {quoted_capture} --id 1 --sample 1 --out {}",
+            "content {quoted_capture} --resource 1 --sample 1 --out {}",
             quoted(&missing_out)
         ),
         format!(
-            "content {quoted_capture} --id 1 --slice 0 --dir {}",
+            "content {quoted_capture} --resource 1 --slice 0 --dir {}",
             quoted(&directory)
         ),
         format!(
-            "content {quoted_capture} --id 1 --aspect color --out {}",
+            "content {quoted_capture} --resource 1 --aspect color --out {}",
             quoted(&missing_out)
         ),
     ];
@@ -461,7 +461,7 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
         assert_failure(&reply, "is a buffer and has no subresources");
     }
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --frame 9 --out {}",
+        "content {quoted_capture} --resource 1 --frame 9 --out {}",
         quoted(&missing_out)
     ));
     assert_failure(&reply, "direct3d capture frame 9 is missing");
@@ -492,7 +492,7 @@ fn direct3d_replay_validates_boundary_options_and_delegates_to_replay() {
         &boundary_edit,
         "content edits by event cannot be combined with a replay boundary",
     );
-    let reply = run_command(format!("replay {quoted_capture} --frame 9 --skip-compare"));
+    let reply = run_command(format!("replay {quoted_capture} --frame 9 --no-compare"));
     assert_failure(&reply, "direct3d capture frame 9 is missing");
     let bad = dir.path().join("bad.raw");
     std::fs::write(&bad, vec![0u8; 63]).unwrap();
@@ -600,9 +600,9 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     assert_failure(&usage_missing, "has no resource 9");
     let shaders = run_command(format!("shaders {quoted_capture}"));
     assert_success(&shaders, "shaders 0");
-    let history = run_command(format!("history {quoted_capture}"));
+    let history = run_command(format!("history {quoted_capture} 0 0"));
     assert_failure(&history, "has no presented image");
-    let history_buffer = run_command(format!("history {quoted_capture} --id 1"));
+    let history_buffer = run_command(format!("history {quoted_capture} 0 0 --resource 1"));
     assert_failure(&history_buffer, "is a buffer and has no pixels");
     let profile = run_command(format!("profile {quoted_capture} --frame 9"));
     assert_failure(&profile, "direct3d capture frame 9 is missing");
@@ -610,7 +610,7 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
         &run_command(format!("messages {quoted_capture} 1")),
         "Direct3D 12 captures do not support messages yet",
     );
-    let calls = run_command(format!("calls {quoted_capture}"));
+    let calls = run_command(format!("events {quoted_capture} --calls"));
     assert_success(&calls, "seq queue depth call");
     assert_success(&calls, "1 q10 0 barrier 2 0x0 -> 0x8");
     assert_success(&calls, "1 q10 0 copy 1@0 -> 2@0 bytes 64");
@@ -623,17 +623,14 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
         &run_command(format!("pipelines {quoted_capture}")),
         "pipelines 0",
     );
-    let reply = run_command(format!(
-        "screenshot {quoted_capture} --out {}",
-        quoted(&out)
-    ));
+    let reply = run_command(format!("content {quoted_capture} --out {}", quoted(&out)));
     assert_failure(&reply, "has no presented image");
     let quoted_vulkan = quoted(&vulkan);
     for (line, expected) in [
         (format!("summary {quoted_vulkan}"), "api Vulkan"),
         (format!("resources {quoted_vulkan}"), "resources 0"),
         (format!("events {quoted_vulkan}"), "events 0"),
-        (format!("calls {quoted_vulkan}"), "calls 0"),
+        (format!("events {quoted_vulkan} --calls"), "calls 0"),
         (format!("validate {quoted_vulkan}"), "api Vulkan"),
     ] {
         let reply = run_command(line);
@@ -641,7 +638,7 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
         assert!(!reply.text.contains("Direct3D"), "{}", reply.text);
     }
     let reply = run_command(format!(
-        "content {quoted_vulkan} --id 1 --out {}",
+        "content {quoted_vulkan} --resource 1 --out {}",
         quoted(&out)
     ));
     assert_failure(&reply, "has no resource 1");
@@ -1099,37 +1096,37 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     );
     let out = dir.path().join("texture.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --stage end --out {}",
+        "content {quoted_capture} --resource 3 --stage end --out {}",
         quoted(&out)
     ));
     assert_success(&reply, "16B texture2d");
     assert_eq!(std::fs::read(&out).unwrap(), vec![1; 16]);
     let png = dir.path().join("texture.png");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --stage end --out {}",
+        "content {quoted_capture} --resource 3 --stage end --out {}",
         quoted(&png)
     ));
     assert_success(&reply, "png");
     let png_bytes = std::fs::read(&png).unwrap();
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --stage end --aspect depth --out {}",
+        "content {quoted_capture} --resource 3 --stage end --aspect depth --out {}",
         quoted(&dir.path().join("bad.png"))
     ));
     assert_failure(&reply, "has no depth aspect");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --stage end --mip 1 --out {}",
+        "content {quoted_capture} --resource 3 --stage end --mip 1 --out {}",
         quoted(&dir.path().join("bad.raw"))
     ));
     assert_failure(&reply, "has no mip 1 layer 0");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --stage end --sample 1 --out {}",
+        "content {quoted_capture} --resource 3 --stage end --sample 1 --out {}",
         quoted(&dir.path().join("bad.raw"))
     ));
     assert_failure(&reply, "has no captured sample 1");
     let exported = dir.path().join("texture-dir");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 3 --stage end --dir {}",
+        "content {quoted_capture} --resource 3 --stage end --dir {}",
         quoted(&exported)
     ));
     assert_success(&reply, "files=1 size=16B");
@@ -1201,7 +1198,7 @@ fn direct3d_content_recombines_multiplanar_planes() {
     let quoted_capture = quoted(&capture);
     let raw = dir.path().join("rgb.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect planes --out {}",
+        "content {quoted_capture} --resource 1 --aspect planes --out {}",
         quoted(&raw)
     ));
     assert_success(&reply, "16B");
@@ -1216,7 +1213,7 @@ fn direct3d_content_recombines_multiplanar_planes() {
     assert_eq!(pixels[11], 255);
     let png = dir.path().join("rgb.png");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect planes --out {}",
+        "content {quoted_capture} --resource 1 --aspect planes --out {}",
         quoted(&png)
     ));
     assert_success(&reply, "png");
@@ -1227,14 +1224,14 @@ fn direct3d_content_recombines_multiplanar_planes() {
     );
     let plane = dir.path().join("uv.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect plane1 --out {}",
+        "content {quoted_capture} --resource 1 --aspect plane1 --out {}",
         quoted(&plane)
     ));
     assert_success(&reply, "2B");
     assert_eq!(std::fs::read(&plane).unwrap(), vec![128, 128]);
     let luma = dir.path().join("luma.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 1 --aspect plane0 --out {}",
+        "content {quoted_capture} --resource 1 --aspect plane0 --out {}",
         quoted(&luma)
     ));
     assert_success(&reply, "4B");
@@ -2118,7 +2115,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
         &events,
         "event 9 write-buffer-immediate count 1 modes 1 values 1@0=0x7",
     );
-    let calls = run_command(format!("calls {quoted_capture}"));
+    let calls = run_command(format!("events {quoted_capture} --calls"));
     assert_success(&calls, "seq queue depth call");
     assert_success(&calls, "1 q12 0 barriers 3");
     assert_success(&calls, "1 q12 0 dispatch-mesh 2 3 4");
@@ -2141,10 +2138,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
     assert_success(&pipelines, "id kind stages detail");
     assert_success(&pipelines, "20 compute cs=3 root=8 flags=0x0 nodeMask=0");
     let png = dir.path().join("shot.png");
-    let reply = run_command(format!(
-        "screenshot {quoted_capture} --out {}",
-        quoted(&png)
-    ));
+    let reply = run_command(format!("content {quoted_capture} --out {}", quoted(&png)));
     assert_success(&reply, "png");
     assert!(
         std::fs::read(&png)
@@ -2152,13 +2146,10 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
             .starts_with(&[0x89, b'P', b'N', b'G'])
     );
     let raw = dir.path().join("shot.raw");
-    let reply = run_command(format!(
-        "screenshot {quoted_capture} --out {}",
-        quoted(&raw)
-    ));
+    let reply = run_command(format!("content {quoted_capture} --out {}", quoted(&raw)));
     assert_success(&reply, "16B");
     assert_eq!(std::fs::read(&raw).unwrap(), image);
-    let history = run_command(format!("history {quoted_capture} --x 0 --y 0"));
+    let history = run_command(format!("history {quoted_capture} 0 0"));
     assert_success(&history, "image 3 VK_FORMAT_R8G8B8A8_UNORM 2x2 pixel 0,0");
     assert_success(&history, "mip=0 layer=0 aspect=color samples=1 writers=1");
     assert_success(&history, "initial unknown");
@@ -2166,9 +2157,9 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
     assert_success(&history, "outcome=unprobed");
     assert_success(&history, "end (0.04,0.08,0.12,1)");
     assert_success(&history, "firstChange -");
-    let history_buffer = run_command(format!("history {quoted_capture} --id 1 --x 0 --y 0"));
+    let history_buffer = run_command(format!("history {quoted_capture} 0 0 --resource 1"));
     assert_failure(&history_buffer, "is a buffer and has no pixels");
-    let history_outside = run_command(format!("history {quoted_capture} --x 2 --y 0"));
+    let history_outside = run_command(format!("history {quoted_capture} 2 0"));
     assert_failure(&history_outside, "pixel 2,0 is outside 2x2 mip 0");
 }
 
@@ -2264,19 +2255,19 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
     let quoted_capture = quoted(&capture);
     let sample = dir.path().join("sample.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 6 --frame 1 --stage end --sample 2 --out {}",
+        "content {quoted_capture} --resource 6 --frame 1 --stage end --sample 2 --out {}",
         quoted(&sample)
     ));
     assert_success(&reply, "16B texture2d");
     assert_eq!(std::fs::read(&sample).unwrap(), vec![0x33; 16]);
     let reply = run_command(format!(
-        "content {quoted_capture} --id 6 --frame 1 --stage end --sample 4 --out {}",
+        "content {quoted_capture} --resource 6 --frame 1 --stage end --sample 4 --out {}",
         quoted(&dir.path().join("bad.raw"))
     ));
     assert_failure(&reply, "has no captured sample 4");
     let exported = dir.path().join("samples");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 6 --frame 1 --stage end --dir {}",
+        "content {quoted_capture} --resource 6 --frame 1 --stage end --dir {}",
         quoted(&exported)
     ));
     assert_success(&reply, "files=4 size=64B");
@@ -2290,21 +2281,21 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
     );
     let depth_raw = dir.path().join("depth.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 7 --frame 1 --stage end --aspect depth --out {}",
+        "content {quoted_capture} --resource 7 --frame 1 --stage end --aspect depth --out {}",
         quoted(&depth_raw)
     ));
     assert_success(&reply, "16B texture2d");
     assert_eq!(std::fs::read(&depth_raw).unwrap(), vec![1u8; 16]);
     let stencil_raw = dir.path().join("stencil.raw");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 7 --frame 1 --stage end --aspect stencil --out {}",
+        "content {quoted_capture} --resource 7 --frame 1 --stage end --aspect stencil --out {}",
         quoted(&stencil_raw)
     ));
     assert_success(&reply, "4B texture2d");
     assert_eq!(std::fs::read(&stencil_raw).unwrap(), vec![2u8; 4]);
     let planes = dir.path().join("planes");
     let reply = run_command(format!(
-        "content {quoted_capture} --id 7 --frame 1 --stage end --dir {}",
+        "content {quoted_capture} --resource 7 --frame 1 --stage end --dir {}",
         quoted(&planes)
     ));
     assert_success(&reply, "files=2 size=20B");
@@ -2504,7 +2495,7 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
     assert_success(&draws, "event 5 dispatch-graph");
     assert_success(&draws, "event 6 dispatch-mesh 1 1 1");
     assert_success(&draws, "events 3");
-    let used = run_command(format!("resources {quoted_capture} --used-by 1"));
+    let used = run_command(format!("resources {quoted_capture} --event 1"));
     assert_success(&used, "resource 1 kind buffer");
     assert_success(&used, "resources 1");
     let pipelines = run_command(format!("pipelines {quoted_capture}"));
@@ -2528,20 +2519,20 @@ fn shader_trace_accepts_direct3d_mesh_stage_and_reports_event_mismatch() {
     write_direct3d_capture(&capture, None);
     let quoted_capture = quoted(&capture);
     let reply = run_command(format!(
-        "shader-trace {quoted_capture} 1 --stage mesh --invocation 0 0 0"
+        "trace {quoted_capture} 1 --stage mesh --invocation 0 0 0"
     ));
     assert_failure(
         &reply,
         "Direct3D 12 mesh shader trace requires a DispatchMesh event, but event 1 is not a mesh dispatch",
     );
     let reply = run_command(format!(
-        "shader-trace {quoted_capture} 1 --stage task --invocation 0 0 0"
+        "trace {quoted_capture} 1 --stage task --invocation 0 0 0"
     ));
     assert_failure(
         &reply,
         "Direct3D 12 task shader trace requires a DispatchMesh event, but event 1 is not a mesh dispatch",
     );
-    let reply = run_command(format!("shader-trace {quoted_capture} 1 --stage vertex"));
+    let reply = run_command(format!("trace {quoted_capture} 1 --stage vertex"));
     assert_failure(&reply, "vertex tracing requires --vertex");
 }
 
@@ -3159,7 +3150,7 @@ fn direct3d_video_commands_report_events_resources_and_summary() {
         &events,
         "event 2 video-process processor 30 inputs 1 output 2#0 lut true field false",
     );
-    let used = run_command(format!("resources {quoted_capture} --used-by 2"));
+    let used = run_command(format!("resources {quoted_capture} --event 2"));
     assert_success(&used, "resource 1 kind buffer");
     assert_success(&used, "resource 3 kind buffer");
     assert_success(&used, "resources 3");
@@ -3504,11 +3495,11 @@ fn direct3d_video_encode_extension_and_cpu_resolve_cli() {
         &events,
         "video-execute-extension command 32 bytes 16 refs 1",
     );
-    let used = run_command(format!("resources {quoted_capture} --used-by 1"));
+    let used = run_command(format!("resources {quoted_capture} --event 1"));
     assert_success(&used, "resource 1 kind buffer");
     assert_success(&used, "resource 2 kind buffer");
     assert_success(&used, "resources 5");
-    let calls = run_command(format!("calls {quoted_capture}"));
+    let calls = run_command(format!("events {quoted_capture} --calls"));
     assert_success(&calls, "video-encoder-cpu-resolve encoder 30");
     assert_success(
         &calls,
