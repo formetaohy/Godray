@@ -1582,5 +1582,9 @@ pub fn command_description(command: &md::Command) -> String {
             parameters.data.len(),
             parameters.references.len()
         ),
+        md::Command::VideoSetProtectedSession { session } => format!(
+            "video-set-protected-session {}",
+            session.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+        ),
     }
 }

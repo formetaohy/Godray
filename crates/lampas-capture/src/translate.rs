@@ -304,6 +304,16 @@ pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
 }
 
 pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
+    unmodeled_chain(
+        "vkCreateBuffer",
+        info.p_next,
+        &[
+            vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO.as_raw(),
+            vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+            crate::video::ST_VIDEO_PROFILE_LIST_INFO,
+            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+        ],
+    );
     let external_handle_types = unsafe {
         crate::ffi::chain_find::<vk::ExternalMemoryBufferCreateInfo<'_>>(
             info.p_next,
@@ -387,6 +397,20 @@ pub(crate) fn chain_device_address_alignment(p_next: *const std::ffi::c_void) ->
 }
 
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
+    unmodeled_chain(
+        "vkCreateImage",
+        info.p_next,
+        &[
+            vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO.as_raw(),
+            vk::StructureType::EXTERNAL_FORMAT_ANDROID.as_raw(),
+            vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO.as_raw(),
+            vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw(),
+            crate::video::ST_VIDEO_PROFILE_LIST_INFO,
+            vk::StructureType::OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV.as_raw(),
+            VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
+            IMAGE_TILING_CONTROL_CREATE_INFO_EXT,
+        ],
+    );
     let view_formats = unsafe {
         crate::ffi::chain_find::<vk::ImageFormatListCreateInfo<'_>>(
             info.p_next,
@@ -661,6 +685,11 @@ pub fn image_external_format(info: &vk::ImageCreateInfo<'_>) -> Option<u64> {
 pub fn sampler_ycbcr_conversion(
     info: &vk::SamplerYcbcrConversionCreateInfo<'_>,
 ) -> SamplerYcbcrConversion {
+    unmodeled_chain(
+        "vkCreateSamplerYcbcrConversion",
+        info.p_next,
+        &[vk::StructureType::EXTERNAL_FORMAT_ANDROID.as_raw()],
+    );
     let external_format = external_format(info.p_next);
     SamplerYcbcrConversion {
         format: info.format.as_raw() as u32,
@@ -680,7 +709,7 @@ pub fn sampler_ycbcr_conversion(
         migration: None,
     }
 }
-fn unmodeled_chain(subject: &str, next: *const std::ffi::c_void, modeled: &[i32]) {
+pub(crate) fn unmodeled_chain(subject: &str, next: *const std::ffi::c_void, modeled: &[i32]) {
     if next.is_null() {
         return;
     }
@@ -3193,6 +3222,60 @@ mod tests {
             super::image(&vk::ImageCreateInfo::default()).tiling_control,
             None
         );
+    }
+
+    #[test]
+    fn creation_pnext_chains_report_unmodeled_structures() {
+        #[repr(C)]
+        struct Unknown {
+            s_type: i32,
+            p_next: *const std::ffi::c_void,
+        }
+        let unknown = Unknown {
+            s_type: 1_234_567,
+            p_next: std::ptr::null(),
+        };
+        let link = (&unknown as *const Unknown).cast::<std::ffi::c_void>();
+        let _ = super::image(&vk::ImageCreateInfo {
+            p_next: link,
+            ..Default::default()
+        });
+        let _ = super::buffer(&vk::BufferCreateInfo {
+            p_next: link,
+            ..Default::default()
+        });
+        let _ = super::sampler_ycbcr_conversion(&vk::SamplerYcbcrConversionCreateInfo {
+            p_next: link,
+            ..Default::default()
+        });
+        let warnings = crate::state::tables().warnings_since(0);
+        for subject in [
+            "vkCreateImage",
+            "vkCreateBuffer",
+            "vkCreateSamplerYcbcrConversion",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| {
+                    warning.contains(subject)
+                        && warning.contains("1234567")
+                        && warning.contains("does not model")
+                }),
+                "missing {subject} warning"
+            );
+        }
+
+        let alignment = BufferDeviceAddressAlignmentAllocateInfoValveRaw {
+            s_type: BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+            p_next: std::ptr::null(),
+            alignment: 256,
+        };
+        let before = crate::state::tables().warnings_since(0).len();
+        let parsed = super::buffer(&vk::BufferCreateInfo {
+            p_next: (&alignment as *const BufferDeviceAddressAlignmentAllocateInfoValveRaw).cast(),
+            ..Default::default()
+        });
+        assert_eq!(parsed.device_address_alignment, Some(256));
+        assert_eq!(crate::state::tables().warnings_since(0).len(), before);
     }
 
     #[test]

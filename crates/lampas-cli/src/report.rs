@@ -955,6 +955,13 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 codecs.join(",")
             )
         }
+        Object::GpaSession(session) => format!(
+            "secondaryCopySource={}",
+            session
+                .secondary_copy_source
+                .map(|source| label(capture, source))
+                .unwrap_or_else(|| "-".to_owned())
+        ),
         Object::DataGraphPipelineSession(session) => format!(
             "pipeline={} flags={:#x} neuralStatistics={} bindings={}",
             label(capture, session.pipeline),

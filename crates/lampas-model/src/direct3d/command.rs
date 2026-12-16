@@ -1800,6 +1800,9 @@ pub enum Command {
         extension_command: ObjectId,
         parameters: super::VideoParameterPayload,
     },
+    VideoSetProtectedSession {
+        session: Option<ObjectId>,
+    },
 }
 
 impl Command {
@@ -2676,6 +2679,10 @@ impl Command {
                 writer.u32(extension_command.raw());
                 parameters.encode(writer)?;
             }
+            Self::VideoSetProtectedSession { session } => {
+                writer.u8(92);
+                put_option_object(writer, *session);
+            }
         }
         Ok(())
     }
@@ -3340,6 +3347,9 @@ impl Command {
             91 => Ok(Self::VideoExecuteExtensionCommand {
                 extension_command: ObjectId::from_raw(reader.u32()?),
                 parameters: super::VideoParameterPayload::decode(reader)?,
+            }),
+            92 => Ok(Self::VideoSetProtectedSession {
+                session: get_option_object(reader)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",

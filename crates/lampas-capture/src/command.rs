@@ -292,7 +292,7 @@ fn unsupported_rendering_attachment(next: *const std::ffi::c_void) {
     }
 }
 
-fn warn_unmodeled_chain(subject: &str, next: *const std::ffi::c_void) {
+pub(crate) fn warn_unmodeled_chain(subject: &str, next: *const std::ffi::c_void) {
     if next.is_null() {
         return;
     }

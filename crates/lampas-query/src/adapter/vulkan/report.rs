@@ -1379,6 +1379,42 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         label(capture, *parameters),
                         update.update_sequence_count
                     ),
+                    lampas_model::vulkan::HostEventKind::GpaClockMode { device, info } => format!(
+                        "set device {device} GPA clock mode {} memory {} engine {}",
+                        lampas_model::vulkan::gpa::clock_mode_name(info.clock_mode),
+                        info.memory_clock_ratio_to_peak,
+                        info.engine_clock_ratio_to_peak
+                    ),
+                    lampas_model::vulkan::HostEventKind::GpaDeviceClockInfo { device, info } => {
+                        format!(
+                            "query device {device} GPA clocks memory {} MHz ({}) engine {} MHz ({})",
+                            info.memory_clock_frequency,
+                            info.memory_clock_ratio_to_peak,
+                            info.engine_clock_frequency,
+                            info.engine_clock_ratio_to_peak
+                        )
+                    }
+                    lampas_model::vulkan::HostEventKind::GpaSessionReset { session } => {
+                        format!("reset {}", label(capture, *session))
+                    }
+                    lampas_model::vulkan::HostEventKind::GpaSessionStatus { session, status } => {
+                        let status_text = match *status {
+                            0 => "ready",
+                            1 => "not ready",
+                            _ => "failed",
+                        };
+                        format!("query {} status {status_text}", label(capture, *session))
+                    }
+                    lampas_model::vulkan::HostEventKind::GpaSessionResults {
+                        session,
+                        sample_id,
+                        size,
+                        data,
+                    } => format!(
+                        "read {} sample {sample_id} results {size} bytes ({} captured)",
+                        label(capture, *session),
+                        data.len()
+                    ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;

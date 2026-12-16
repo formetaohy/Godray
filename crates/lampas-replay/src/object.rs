@@ -497,6 +497,7 @@ pub struct Scene {
     optical_flow_session_destroys: Vec<Option<vk::PFN_vkDestroyOpticalFlowSessionNV>>,
     video_session_destroys: Vec<Option<crate::context::FnVideoDestroySession>>,
     video_session_parameters_destroys: Vec<Option<crate::context::FnVideoDestroySessionParameters>>,
+    gpa_session_destroys: Vec<Option<crate::context::FnDestroyGpaSessionAmd>>,
     cuda_module_destroys: Vec<Option<vk::PFN_vkDestroyCudaModuleNV>>,
     cuda_function_destroys: Vec<Option<vk::PFN_vkDestroyCudaFunctionNV>>,
     cu_module_destroys: Vec<Option<vk::PFN_vkDestroyCuModuleNVX>>,
@@ -520,6 +521,8 @@ pub struct Scene {
     pub video_sessions: HashMap<ObjectId, vk::VideoSessionKHR>,
     pub video_session_parameters: HashMap<ObjectId, vk::VideoSessionParametersKHR>,
     pub video_session_memories: HashMap<ObjectId, Vec<vk::DeviceMemory>>,
+    pub gpa_sessions: HashMap<ObjectId, lampas_model::vulkan::gpa::GpaSessionAmd>,
+    pending_gpa_sessions: HashMap<ObjectId, ObjectId>,
     pub cuda_modules: HashMap<ObjectId, vk::CudaModuleNV>,
     pub cuda_functions: HashMap<ObjectId, vk::CudaFunctionNV>,
     pub cu_modules: HashMap<ObjectId, vk::CuModuleNVX>,
@@ -675,6 +678,11 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_video_session_parameters_khr)
                 .collect(),
+            gpa_session_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_gpa_session_amd)
+                .collect(),
             cuda_module_destroys: federation
                 .realms
                 .iter()
@@ -731,6 +739,8 @@ impl Scene {
             video_sessions: HashMap::new(),
             video_session_parameters: HashMap::new(),
             video_session_memories: HashMap::new(),
+            gpa_sessions: HashMap::new(),
+            pending_gpa_sessions: HashMap::new(),
             cuda_modules: HashMap::new(),
             cuda_functions: HashMap::new(),
             cu_modules: HashMap::new(),
@@ -963,6 +973,12 @@ impl Scene {
                 let context = federation.object_realm(capture, entry.id)?;
                 let handle = crate::video::create_session_parameters(context, &scene, parameters)?;
                 scene.video_session_parameters.insert(entry.id, handle);
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::GpaSession(session) = &entry.object {
+                let context = federation.object_realm(capture, entry.id)?;
+                scene.create_gpa_session(context, entry.id, session)?;
             }
         }
         for entry in capture.objects.iter() {
@@ -4530,6 +4546,97 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn gpa_session(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+    ) -> Result<lampas_model::vulkan::gpa::GpaSessionAmd, Error> {
+        if let Some(handle) = self.gpa_sessions.get(&id).copied() {
+            return Ok(handle);
+        }
+        let source = self
+            .pending_gpa_sessions
+            .remove(&id)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        let source_handle = self.gpa_session(context, source)?;
+        self.create_gpa_session_handle(context, id, source_handle)
+    }
+
+    pub fn create_gpa_clones(
+        &mut self,
+        context: &crate::realm::Realm,
+        source: ObjectId,
+    ) -> Result<(), Error> {
+        loop {
+            let mut created = Vec::new();
+            let mut next = source;
+            while let Some((id, _)) = self
+                .pending_gpa_sessions
+                .iter()
+                .find(|(_, candidate)| **candidate == next)
+                .map(|(id, candidate)| (*id, *candidate))
+            {
+                self.pending_gpa_sessions.remove(&id);
+                let source_handle = self.gpa_session(context, next)?;
+                self.create_gpa_session_handle(context, id, source_handle)?;
+                created.push(id);
+                next = id;
+            }
+            if created.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn create_gpa_session(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        session: &lampas_model::vulkan::GpaSession,
+    ) -> Result<(), Error> {
+        match session.secondary_copy_source {
+            Some(source) => {
+                self.pending_gpa_sessions.insert(id, source);
+                Ok(())
+            }
+            None => self.create_gpa_session_handle(context, id, 0).map(|_| ()),
+        }
+    }
+
+    fn create_gpa_session_handle(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        secondary_copy_source: lampas_model::vulkan::gpa::GpaSessionAmd,
+    ) -> Result<lampas_model::vulkan::gpa::GpaSessionAmd, Error> {
+        let create = context
+            .optional
+            .create_gpa_session_amd
+            .ok_or(Error::MissingExtension("VK_AMD_gpa_interface"))?;
+        let info = lampas_model::vulkan::gpa::GpaSessionCreateInfoAmd {
+            s_type: lampas_model::vulkan::gpa::STRUCTURE_TYPE_GPA_SESSION_CREATE_INFO_AMD,
+            p_next: std::ptr::null(),
+            secondary_copy_source,
+        };
+        let mut handle = 0;
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateGpaSessionAMD",
+                source: result,
+            });
+        }
+        self.gpa_sessions.insert(id, handle);
+        Ok(handle)
+    }
+
     pub fn video_session_parameters(
         &self,
         id: ObjectId,
@@ -5085,6 +5192,12 @@ impl Scene {
                     for memory in memories {
                         devices[realm].free_memory(memory, None);
                     }
+                }
+            }
+            for (id, session) in std::mem::take(&mut self.gpa_sessions) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.gpa_session_destroys[realm] {
+                    destroy(devices[realm].handle(), session, std::ptr::null());
                 }
             }
             for (id, view) in std::mem::take(&mut self.views) {

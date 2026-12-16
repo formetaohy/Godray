@@ -2698,7 +2698,12 @@ impl SubmissionOrder {
                     | lampas_model::vulkan::HostEventKind::OpticalFlowBind { .. }
                     | lampas_model::vulkan::HostEventKind::VideoSessionParametersUpdate {
                         ..
-                    } => {}
+                    }
+                    | lampas_model::vulkan::HostEventKind::GpaClockMode { .. }
+                    | lampas_model::vulkan::HostEventKind::GpaDeviceClockInfo { .. }
+                    | lampas_model::vulkan::HostEventKind::GpaSessionReset { .. }
+                    | lampas_model::vulkan::HostEventKind::GpaSessionStatus { .. }
+                    | lampas_model::vulkan::HostEventKind::GpaSessionResults { .. } => {}
                 }
             }
         }

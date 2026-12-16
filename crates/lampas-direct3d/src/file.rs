@@ -2007,6 +2007,16 @@ impl Capture {
                 }
                 self.validate_video_payload(parameters, "extension command parameters")?;
             }
+            md::Command::VideoSetProtectedSession { session } => {
+                if let Some(session) = session
+                    && !self.protected_sessions.contains_key(session)
+                {
+                    return Err(Error::MissingObject {
+                        kind: "protected session",
+                        id: session.raw(),
+                    });
+                }
+            }
         }
         Ok(())
     }

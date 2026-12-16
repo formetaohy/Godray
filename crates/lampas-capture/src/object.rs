@@ -4082,6 +4082,7 @@ pub unsafe extern "system" fn create_query_pool(
                 captured.per_partition_feedback,
             )
         } else {
+            crate::translate::unmodeled_chain("vkCreateQueryPool", info.p_next, &[]);
             (None, None, None)
         };
     state::register_object_shared(

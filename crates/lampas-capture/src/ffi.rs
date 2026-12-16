@@ -1607,6 +1607,51 @@ pub type FnGetDataGraphPipelinePropertiesArm = unsafe extern "system" fn(
     u32,
     *mut lampas_model::vulkan::data_graph::DataGraphPipelinePropertyQueryResultArm,
 ) -> vk::Result;
+pub type FnCreateGpaSessionAmd = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::gpa::GpaSessionCreateInfoAmd,
+    *const vk::AllocationCallbacks<'_>,
+    *mut lampas_model::vulkan::gpa::GpaSessionAmd,
+) -> vk::Result;
+pub type FnDestroyGpaSessionAmd = unsafe extern "system" fn(
+    vk::Device,
+    lampas_model::vulkan::gpa::GpaSessionAmd,
+    *const vk::AllocationCallbacks<'_>,
+);
+pub type FnSetGpaDeviceClockModeAmd = unsafe extern "system" fn(
+    vk::Device,
+    *mut lampas_model::vulkan::gpa::GpaDeviceClockModeInfoAmd,
+) -> vk::Result;
+pub type FnGetGpaDeviceClockInfoAmd = unsafe extern "system" fn(
+    vk::Device,
+    *mut lampas_model::vulkan::gpa::GpaDeviceGetClockInfoAmd,
+) -> vk::Result;
+pub type FnCmdBeginGpaSessionAmd = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    lampas_model::vulkan::gpa::GpaSessionAmd,
+) -> vk::Result;
+pub type FnCmdEndGpaSessionAmd = FnCmdBeginGpaSessionAmd;
+pub type FnCmdBeginGpaSampleAmd = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    lampas_model::vulkan::gpa::GpaSessionAmd,
+    *const lampas_model::vulkan::gpa::GpaSampleBeginInfoAmd,
+    *mut u32,
+) -> vk::Result;
+pub type FnCmdEndGpaSampleAmd =
+    unsafe extern "system" fn(vk::CommandBuffer, lampas_model::vulkan::gpa::GpaSessionAmd, u32);
+pub type FnGetGpaSessionStatusAmd =
+    unsafe extern "system" fn(vk::Device, lampas_model::vulkan::gpa::GpaSessionAmd) -> vk::Result;
+pub type FnGetGpaSessionResultsAmd = unsafe extern "system" fn(
+    vk::Device,
+    lampas_model::vulkan::gpa::GpaSessionAmd,
+    u32,
+    *mut usize,
+    *mut std::ffi::c_void,
+) -> vk::Result;
+pub type FnResetGpaSessionAmd =
+    unsafe extern "system" fn(vk::Device, lampas_model::vulkan::gpa::GpaSessionAmd) -> vk::Result;
+pub type FnCmdCopyGpaSessionResultsAmd =
+    unsafe extern "system" fn(vk::CommandBuffer, lampas_model::vulkan::gpa::GpaSessionAmd);
 pub type FnCreateExecutionGraphPipelinesAmdx = unsafe extern "system" fn(
     vk::Device,
     vk::PipelineCache,
@@ -1921,6 +1966,18 @@ pub struct DeviceNext {
     pub cmd_optical_flow_execute: Option<vk::PFN_vkCmdOpticalFlowExecuteNV>,
     pub create_video_session_khr: Option<vk::PFN_vkCreateVideoSessionKHR>,
     pub destroy_video_session_khr: Option<vk::PFN_vkDestroyVideoSessionKHR>,
+    pub create_gpa_session_amd: Option<FnCreateGpaSessionAmd>,
+    pub destroy_gpa_session_amd: Option<FnDestroyGpaSessionAmd>,
+    pub set_gpa_device_clock_mode_amd: Option<FnSetGpaDeviceClockModeAmd>,
+    pub get_gpa_device_clock_info_amd: Option<FnGetGpaDeviceClockInfoAmd>,
+    pub cmd_begin_gpa_session_amd: Option<FnCmdBeginGpaSessionAmd>,
+    pub cmd_end_gpa_session_amd: Option<FnCmdEndGpaSessionAmd>,
+    pub cmd_begin_gpa_sample_amd: Option<FnCmdBeginGpaSampleAmd>,
+    pub cmd_end_gpa_sample_amd: Option<FnCmdEndGpaSampleAmd>,
+    pub get_gpa_session_status_amd: Option<FnGetGpaSessionStatusAmd>,
+    pub get_gpa_session_results_amd: Option<FnGetGpaSessionResultsAmd>,
+    pub reset_gpa_session_amd: Option<FnResetGpaSessionAmd>,
+    pub cmd_copy_gpa_session_results_amd: Option<FnCmdCopyGpaSessionResultsAmd>,
     pub create_video_session_parameters_khr: Option<vk::PFN_vkCreateVideoSessionParametersKHR>,
     pub update_video_session_parameters_khr: Option<vk::PFN_vkUpdateVideoSessionParametersKHR>,
     pub destroy_video_session_parameters_khr: Option<vk::PFN_vkDestroyVideoSessionParametersKHR>,
@@ -2589,6 +2646,18 @@ impl DeviceNext {
                 cmd_optical_flow_execute: load_optional!(c"vkCmdOpticalFlowExecuteNV"),
                 create_video_session_khr: load_optional!(c"vkCreateVideoSessionKHR"),
                 destroy_video_session_khr: load_optional!(c"vkDestroyVideoSessionKHR"),
+                create_gpa_session_amd: load_optional!(c"vkCreateGpaSessionAMD"),
+                destroy_gpa_session_amd: load_optional!(c"vkDestroyGpaSessionAMD"),
+                set_gpa_device_clock_mode_amd: load_optional!(c"vkSetGpaDeviceClockModeAMD"),
+                get_gpa_device_clock_info_amd: load_optional!(c"vkGetGpaDeviceClockInfoAMD"),
+                cmd_begin_gpa_session_amd: load_optional!(c"vkCmdBeginGpaSessionAMD"),
+                cmd_end_gpa_session_amd: load_optional!(c"vkCmdEndGpaSessionAMD"),
+                cmd_begin_gpa_sample_amd: load_optional!(c"vkCmdBeginGpaSampleAMD"),
+                cmd_end_gpa_sample_amd: load_optional!(c"vkCmdEndGpaSampleAMD"),
+                get_gpa_session_status_amd: load_optional!(c"vkGetGpaSessionStatusAMD"),
+                get_gpa_session_results_amd: load_optional!(c"vkGetGpaSessionResultsAMD"),
+                reset_gpa_session_amd: load_optional!(c"vkResetGpaSessionAMD"),
+                cmd_copy_gpa_session_results_amd: load_optional!(c"vkCmdCopyGpaSessionResultsAMD"),
                 create_video_session_parameters_khr: load_optional!(
                     c"vkCreateVideoSessionParametersKHR"
                 ),

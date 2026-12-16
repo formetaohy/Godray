@@ -188,6 +188,7 @@ fn event_kind(command: &md::Command) -> EventKind {
         md::Command::ExecuteIndirectRtasOperations { .. } => {
             EventKind::AccelerationStructureOperation
         }
+        md::Command::VideoSetProtectedSession { .. } => EventKind::State,
         _ => EventKind::Other,
     }
 }
@@ -816,6 +817,7 @@ fn command_accesses(
             }
         }
         md::Command::CopyDescriptors { .. } => {}
+        md::Command::VideoSetProtectedSession { .. } => {}
         md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
             for operation in operations {
                 for (address, access) in operation.addresses() {

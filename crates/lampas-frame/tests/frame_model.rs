@@ -2063,3 +2063,158 @@ fn execution_graph_binds_dispatches_and_records_scratch_and_indirect_edges() {
         })
     );
 }
+
+#[test]
+fn gpa_session_commands_and_host_events_become_query_events() {
+    use lampas_model::vulkan::gpa::{
+        GpaClockModeInfo, GpaDeviceClockInfo, GpaPerfCounter, GpaSampleBeginInfo, GpaSession,
+    };
+    let mut capture = base_capture();
+    let session = id(70);
+    let clone = id(71);
+    capture.objects.insert(
+        session,
+        Some(0),
+        "gpa".to_owned(),
+        Object::GpaSession(GpaSession {
+            secondary_copy_source: None,
+        }),
+    );
+    capture.objects.insert(
+        clone,
+        Some(0),
+        "gpaClone".to_owned(),
+        Object::GpaSession(GpaSession {
+            secondary_copy_source: Some(session),
+        }),
+    );
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 1,
+        frame_index: 0,
+        kind: HostEventKind::GpaClockMode {
+            device: 0,
+            info: GpaClockModeInfo {
+                clock_mode: 2,
+                memory_clock_ratio_to_peak: 0.5,
+                engine_clock_ratio_to_peak: 0.75,
+            },
+        },
+    }));
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 2,
+        frame_index: 0,
+        kind: HostEventKind::GpaDeviceClockInfo {
+            device: 0,
+            info: GpaDeviceClockInfo {
+                memory_clock_ratio_to_peak: 0.5,
+                engine_clock_ratio_to_peak: 0.75,
+                memory_clock_frequency: 1200,
+                engine_clock_frequency: 2400,
+            },
+        },
+    }));
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 3,
+        frame_index: 0,
+        kind: HostEventKind::GpaSessionReset { session },
+    }));
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 4,
+        frame_index: 0,
+        kind: HostEventKind::GpaSessionStatus { session, status: 0 },
+    }));
+    capture.frame_ops.push(FrameOp::HostEvent(HostEvent {
+        sequence: 5,
+        frame_index: 0,
+        kind: HostEventKind::GpaSessionResults {
+            session,
+            sample_id: 4,
+            size: 8,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        },
+    }));
+    submit(
+        &mut capture,
+        vec![
+            Command::BeginGpaSession { session },
+            Command::BeginGpaSample {
+                session,
+                info: GpaSampleBeginInfo {
+                    sample_type: 0,
+                    sample_internal_operations: false,
+                    cache_flush_on_counter_collection: true,
+                    sq_shader_mask_enable: false,
+                    sq_shader_mask: 0,
+                    perf_counters: vec![GpaPerfCounter {
+                        block_type: 22,
+                        block_instance: 0,
+                        event_id: 0,
+                    }],
+                    streaming_perf_trace_sample_interval: 0,
+                    perf_counter_device_memory_limit: 0,
+                    sq_thread_trace_enable: false,
+                    sq_thread_trace_suppress_instruction_tokens: false,
+                    sq_thread_trace_device_memory_limit: 0,
+                    timing_pre_sample: 0,
+                    timing_post_sample: 0,
+                },
+                sample_id: 4,
+            },
+            Command::EndGpaSample {
+                session,
+                sample_id: 4,
+            },
+            Command::EndGpaSession { session },
+            Command::CopyGpaSessionResults { session: clone },
+        ],
+    );
+    let frame = Frame::build(&capture, 0).unwrap();
+    let labels: Vec<&str> = frame
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::Query)
+        .map(|event| event.label.as_str())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("GPA clock mode profiling"))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("GPA clocks memory 1200 MHz"))
+    );
+    assert!(labels.iter().any(|label| label.starts_with("Reset")));
+    assert!(labels.iter().any(|label| label.contains("status ready")));
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("8 bytes, 8 captured"))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("BeginGpaSession("))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("sample 4, cumulative, 1 counters"))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("EndGpaSample(") && label.contains("sample 4"))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("EndGpaSession("))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("CopyGpaSessionResults("))
+    );
+}

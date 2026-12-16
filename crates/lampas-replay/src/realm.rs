@@ -1109,6 +1109,18 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_decode_video_khr: None,
         cmd_encode_video_khr: None,
         cmd_end_video_coding_khr: None,
+        create_gpa_session_amd: None,
+        destroy_gpa_session_amd: None,
+        set_gpa_device_clock_mode_amd: None,
+        get_gpa_device_clock_info_amd: None,
+        cmd_begin_gpa_session_amd: None,
+        cmd_end_gpa_session_amd: None,
+        cmd_begin_gpa_sample_amd: None,
+        cmd_end_gpa_sample_amd: None,
+        get_gpa_session_status_amd: None,
+        get_gpa_session_results_amd: None,
+        reset_gpa_session_amd: None,
+        cmd_copy_gpa_session_results_amd: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1532,6 +1544,21 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(
         cmd_dispatch_graph_indirect_count_amdx,
         c"vkCmdDispatchGraphIndirectCountAMDX"
+    );
+    extended!(create_gpa_session_amd, c"vkCreateGpaSessionAMD");
+    extended!(destroy_gpa_session_amd, c"vkDestroyGpaSessionAMD");
+    extended!(set_gpa_device_clock_mode_amd, c"vkSetGpaDeviceClockModeAMD");
+    extended!(get_gpa_device_clock_info_amd, c"vkGetGpaDeviceClockInfoAMD");
+    extended!(cmd_begin_gpa_session_amd, c"vkCmdBeginGpaSessionAMD");
+    extended!(cmd_end_gpa_session_amd, c"vkCmdEndGpaSessionAMD");
+    extended!(cmd_begin_gpa_sample_amd, c"vkCmdBeginGpaSampleAMD");
+    extended!(cmd_end_gpa_sample_amd, c"vkCmdEndGpaSampleAMD");
+    extended!(get_gpa_session_status_amd, c"vkGetGpaSessionStatusAMD");
+    extended!(get_gpa_session_results_amd, c"vkGetGpaSessionResultsAMD");
+    extended!(reset_gpa_session_amd, c"vkResetGpaSessionAMD");
+    extended!(
+        cmd_copy_gpa_session_results_amd,
+        c"vkCmdCopyGpaSessionResultsAMD"
     );
     optional
 }

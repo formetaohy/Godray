@@ -2267,6 +2267,18 @@ pub(super) fn apply_command(
             }
             unsafe { resolve_input_layout(state, list, input, output) }
         }
+        md::Command::VideoSetProtectedSession { session } => {
+            let session = session_raw(state, *session)?;
+            let slot = list_slot(
+                list.kind,
+                video_abi::VIDEO_LIST_SET_SESSION,
+                video_abi::VIDEO_ENCODE_SET_SESSION,
+            );
+            let call: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                unsafe { video_slot(list.raw(), slot) };
+            unsafe { call(list.raw(), session) };
+            Ok(())
+        }
         _ => Err(Error::Windows(
             "Direct3D 12 replay encountered a command that cannot execute on a video command list"
                 .to_owned(),

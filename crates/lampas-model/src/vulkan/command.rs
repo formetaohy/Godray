@@ -9,6 +9,7 @@ use crate::codec::{
 use crate::error::{Error, Result};
 use crate::vulkan::RenderPassTileShading;
 use crate::vulkan::acceleration::{ClusterBuild, PartitionedBuild};
+use crate::vulkan::gpa::{GpaSampleBeginInfo, sample_type_name};
 use crate::vulkan::indirect::GeneratedCommandsInfo;
 use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
@@ -296,6 +297,11 @@ pub mod tag {
     pub const DECODE_VIDEO: u8 = 120;
     pub const ENCODE_VIDEO: u8 = 121;
     pub const END_VIDEO_CODING: u8 = 122;
+    pub const BEGIN_GPA_SESSION: u8 = 123;
+    pub const END_GPA_SESSION: u8 = 124;
+    pub const BEGIN_GPA_SAMPLE: u8 = 125;
+    pub const END_GPA_SAMPLE: u8 = 126;
+    pub const COPY_GPA_SESSION_RESULTS: u8 = 127;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1210,6 +1216,24 @@ pub enum Command {
     },
     EndVideoCoding {
         flags: u32,
+    },
+    BeginGpaSession {
+        session: ObjectId,
+    },
+    EndGpaSession {
+        session: ObjectId,
+    },
+    BeginGpaSample {
+        session: ObjectId,
+        info: GpaSampleBeginInfo,
+        sample_id: u32,
+    },
+    EndGpaSample {
+        session: ObjectId,
+        sample_id: u32,
+    },
+    CopyGpaSessionResults {
+        session: ObjectId,
     },
 }
 
@@ -2696,6 +2720,11 @@ impl Command {
             Self::DecodeVideo { info } => info.deep_bytes(),
             Self::EncodeVideo { info } => info.deep_bytes(),
             Self::EndVideoCoding { .. } => 0,
+            Self::BeginGpaSample { info, .. } => heap_vec(&info.perf_counters),
+            Self::BeginGpaSession { .. }
+            | Self::EndGpaSession { .. }
+            | Self::EndGpaSample { .. }
+            | Self::CopyGpaSessionResults { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }
@@ -3479,6 +3508,24 @@ impl Command {
             },
             tag::END_VIDEO_CODING => Self::EndVideoCoding {
                 flags: reader.u32()?,
+            },
+            tag::BEGIN_GPA_SESSION => Self::BeginGpaSession {
+                session: get_object(reader)?,
+            },
+            tag::END_GPA_SESSION => Self::EndGpaSession {
+                session: get_object(reader)?,
+            },
+            tag::BEGIN_GPA_SAMPLE => Self::BeginGpaSample {
+                session: get_object(reader)?,
+                info: GpaSampleBeginInfo::decode(reader)?,
+                sample_id: reader.u32()?,
+            },
+            tag::END_GPA_SAMPLE => Self::EndGpaSample {
+                session: get_object(reader)?,
+                sample_id: reader.u32()?,
+            },
+            tag::COPY_GPA_SESSION_RESULTS => Self::CopyGpaSessionResults {
+                session: get_object(reader)?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -4491,6 +4538,26 @@ impl std::fmt::Display for Command {
             ),
             Self::EndVideoCoding { flags } => {
                 write!(formatter, "EndVideoCoding(flags {flags:#x})")
+            }
+            Self::BeginGpaSession { session } => {
+                write!(formatter, "BeginGpaSession(#{session})")
+            }
+            Self::EndGpaSession { session } => write!(formatter, "EndGpaSession(#{session})"),
+            Self::BeginGpaSample {
+                session,
+                info,
+                sample_id,
+            } => write!(
+                formatter,
+                "BeginGpaSample(#{session}, sample {sample_id}, {}, {} counters)",
+                sample_type_name(info.sample_type),
+                info.perf_counters.len()
+            ),
+            Self::EndGpaSample { session, sample_id } => {
+                write!(formatter, "EndGpaSample(#{session}, sample {sample_id})")
+            }
+            Self::CopyGpaSessionResults { session } => {
+                write!(formatter, "CopyGpaSessionResults(#{session})")
             }
             Self::ExecuteGeneratedCommands { info } => match info {
                 GeneratedCommandsInfo::Ext(info) => write!(

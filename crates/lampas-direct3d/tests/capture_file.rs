@@ -2764,6 +2764,9 @@ fn direct3d_video_encode_extension_and_cpu_resolve_validate() {
             extension_command: id(32),
             parameters: payload.clone(),
         },
+        md::Command::VideoSetProtectedSession {
+            session: Some(id(90)),
+        },
     ];
     let cpu_output = md::VideoEncoderCpuResolveOutput {
         resolved_layout_metadata: md::VideoEncoderCpuResolveBuffer::new(4, vec![1; 4]).unwrap(),

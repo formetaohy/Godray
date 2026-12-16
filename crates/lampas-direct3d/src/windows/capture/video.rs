@@ -1716,22 +1716,24 @@ unsafe extern "system" fn proxy_encoder_cpu_resolve(
 
 unsafe extern "system" fn video_list_set_session(this: *mut c_void, session: *mut c_void) {
     let wrapper = unsafe { wrapper_from(this) };
-    let finished = state().finished;
-    if !finished && !session.is_null() {
-        abort_capture(
-            "the captured program bound a protected resource session to a Direct3D 12 video command list, which lampas does not record yet",
-        );
+    let (session_id, session_inner) = if session.is_null() {
+        (None, std::ptr::null_mut())
+    } else {
+        unsafe { resolve_protected_session(session) }
+    };
+    let slot = video_list_slot(
+        wrapper.kind,
+        video_abi::VIDEO_LIST_SET_SESSION,
+        video_abi::VIDEO_ENCODE_SET_SESSION,
+    );
+    unsafe {
+        call_list_slot_generic(wrapper, slot, [session_inner as usize, 0, 0, 0, 0, 0]);
     }
-    if finished || session.is_null() {
-        let slot = video_list_slot(
-            wrapper.kind,
-            video_abi::VIDEO_LIST_SET_SESSION,
-            video_abi::VIDEO_ENCODE_SET_SESSION,
-        );
-        unsafe {
-            call_list_slot_generic(wrapper, slot, [session as usize, 0, 0, 0, 0, 0]);
-        }
-    }
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoSetProtectedSession {
+            session: session_id,
+        })
+    });
 }
 
 fn video_list_slot(kind: Kind, common: usize, encode: usize) -> usize {

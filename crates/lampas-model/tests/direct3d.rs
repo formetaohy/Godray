@@ -3337,6 +3337,10 @@ fn direct3d_video_encode_extension_and_cpu_resolve_round_trip() {
             extension_command: id(102),
             parameters: payload.clone(),
         },
+        md::Command::VideoSetProtectedSession {
+            session: Some(id(90)),
+        },
+        md::Command::VideoSetProtectedSession { session: None },
     ];
     for command in commands {
         let mut writer = Writer::new();

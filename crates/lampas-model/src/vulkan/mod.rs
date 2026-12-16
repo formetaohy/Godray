@@ -3,6 +3,7 @@ pub mod command;
 pub mod content;
 pub mod data_graph;
 pub mod execution_graph;
+pub mod gpa;
 pub mod host;
 pub mod indirect;
 pub mod layout;
@@ -42,6 +43,9 @@ pub use execution_graph::{
     DispatchGraphCountInfoAmdx, DispatchGraphInfoAmdx, ExecutionGraphNode, ExecutionGraphPipeline,
     ExecutionGraphPipelineScratchSizeAmdx, GraphDispatchInfo,
     PipelineShaderStageNodeCreateInfoAmdx, PipelineStageNode,
+};
+pub use gpa::{
+    GpaClockModeInfo, GpaDeviceClockInfo, GpaPerfCounter, GpaSampleBeginInfo, GpaSession,
 };
 pub use host::{
     CustomBorderColorEvent, CustomBorderColorOp, HostDescriptorRange, HostDescriptorWrite,

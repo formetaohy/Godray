@@ -27,6 +27,7 @@ mod ffi;
 mod finalize;
 pub mod frame;
 mod gate;
+mod gpa;
 pub mod host;
 mod hostimage;
 mod hostpointer;

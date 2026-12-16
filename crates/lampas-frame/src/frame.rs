@@ -2302,6 +2302,62 @@ impl<'a> Walker<'a> {
                                 update.update_sequence_count
                             ),
                         ),
+                        lampas_model::vulkan::HostEventKind::GpaClockMode { device, info } => (
+                            EventKind::Query,
+                            format!(
+                                "Set device {device} GPA clock mode {} (memory {}, engine {}) on the host",
+                                lampas_model::vulkan::gpa::clock_mode_name(info.clock_mode),
+                                info.memory_clock_ratio_to_peak,
+                                info.engine_clock_ratio_to_peak
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::GpaDeviceClockInfo {
+                            device,
+                            info,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "Query device {device} GPA clocks memory {} MHz ({}) engine {} MHz ({}) on the host",
+                                info.memory_clock_frequency,
+                                info.memory_clock_ratio_to_peak,
+                                info.engine_clock_frequency,
+                                info.engine_clock_ratio_to_peak
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::GpaSessionReset { session } => (
+                            EventKind::Query,
+                            format!("Reset {} on the host", capture.object_label(*session)),
+                        ),
+                        lampas_model::vulkan::HostEventKind::GpaSessionStatus {
+                            session,
+                            status,
+                        } => {
+                            let status_text = match *status {
+                                0 => "ready",
+                                1 => "not ready",
+                                _ => "failed",
+                            };
+                            (
+                                EventKind::Query,
+                                format!(
+                                    "Query {} status {status_text} on the host",
+                                    capture.object_label(*session)
+                                ),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::GpaSessionResults {
+                            session,
+                            sample_id,
+                            size,
+                            data,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "Read {} sample {sample_id} results ({size} bytes, {} captured) on the host",
+                                capture.object_label(*session),
+                                data.len()
+                            ),
+                        ),
                     };
                     let index = self.push_leaf_with(kind, label, Vec::new());
                     if let lampas_model::vulkan::HostEventKind::Event { event: target, set } =
@@ -6209,6 +6265,41 @@ impl<'a> Walker<'a> {
             Command::EndVideoCoding { flags } => {
                 let label = format!("EndVideoCoding(flags {flags:#x})");
                 self.push_leaf(EventKind::Video, label);
+            }
+            Command::BeginGpaSession { session } => {
+                let label = format!("BeginGpaSession({})", self.capture.object_label(*session));
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::EndGpaSession { session } => {
+                let label = format!("EndGpaSession({})", self.capture.object_label(*session));
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::BeginGpaSample {
+                session,
+                info,
+                sample_id,
+            } => {
+                let label = format!(
+                    "BeginGpaSample({}, sample {sample_id}, {}, {} counters)",
+                    self.capture.object_label(*session),
+                    lampas_model::vulkan::gpa::sample_type_name(info.sample_type),
+                    info.perf_counters.len()
+                );
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::EndGpaSample { session, sample_id } => {
+                let label = format!(
+                    "EndGpaSample({}, sample {sample_id})",
+                    self.capture.object_label(*session)
+                );
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::CopyGpaSessionResults { session } => {
+                let label = format!(
+                    "CopyGpaSessionResults({})",
+                    self.capture.object_label(*session)
+                );
+                self.push_leaf(EventKind::Query, label);
             }
         }
         Ok(())

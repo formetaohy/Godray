@@ -4,6 +4,7 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::Result;
 use crate::vulkan::RenderPassTileShading;
+use crate::vulkan::gpa::{GpaClockModeInfo, GpaDeviceClockInfo, MAX_GPA_RESULT_BYTES};
 use crate::vulkan::video::VideoSessionParametersUpdate;
 
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
@@ -520,7 +521,7 @@ impl Present {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HostEventKind {
     Event {
         event: ObjectId,
@@ -556,6 +557,27 @@ pub enum HostEventKind {
         parameters: ObjectId,
         update: Box<VideoSessionParametersUpdate>,
     },
+    GpaClockMode {
+        device: u32,
+        info: GpaClockModeInfo,
+    },
+    GpaDeviceClockInfo {
+        device: u32,
+        info: GpaDeviceClockInfo,
+    },
+    GpaSessionReset {
+        session: ObjectId,
+    },
+    GpaSessionStatus {
+        session: ObjectId,
+        status: i32,
+    },
+    GpaSessionResults {
+        session: ObjectId,
+        sample_id: u32,
+        size: u64,
+        data: Vec<u8>,
+    },
 }
 
 impl HostEventKind {
@@ -568,6 +590,11 @@ impl HostEventKind {
     const EVENT_WAIT: u8 = 6;
     const OPTICAL_FLOW_BIND: u8 = 7;
     const VIDEO_SESSION_PARAMETERS_UPDATE: u8 = 8;
+    const GPA_CLOCK_MODE: u8 = 9;
+    const GPA_DEVICE_CLOCK_INFO: u8 = 10;
+    const GPA_SESSION_RESET: u8 = 11;
+    const GPA_SESSION_STATUS: u8 = 12;
+    const GPA_SESSION_RESULTS: u8 = 13;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -629,6 +656,45 @@ impl HostEventKind {
                 writer.u32(parameters.raw());
                 update.encode(writer)?;
             }
+            Self::GpaClockMode { device, info } => {
+                writer.u8(Self::GPA_CLOCK_MODE);
+                writer.u32(*device);
+                info.encode(writer);
+            }
+            Self::GpaDeviceClockInfo { device, info } => {
+                writer.u8(Self::GPA_DEVICE_CLOCK_INFO);
+                writer.u32(*device);
+                info.encode(writer);
+            }
+            Self::GpaSessionReset { session } => {
+                writer.u8(Self::GPA_SESSION_RESET);
+                writer.u32(session.raw());
+            }
+            Self::GpaSessionStatus { session, status } => {
+                writer.u8(Self::GPA_SESSION_STATUS);
+                writer.u32(session.raw());
+                writer.i32(*status);
+            }
+            Self::GpaSessionResults {
+                session,
+                sample_id,
+                size,
+                data,
+            } => {
+                if data.len() > MAX_GPA_RESULT_BYTES {
+                    return Err(crate::error::Error::OutOfRange {
+                        kind: "GPA session result bytes",
+                        value: data.len() as u64,
+                        limit: MAX_GPA_RESULT_BYTES as u64,
+                    });
+                }
+                writer.u8(Self::GPA_SESSION_RESULTS);
+                writer.u32(session.raw());
+                writer.u32(*sample_id);
+                writer.u64(*size);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
         }
         Ok(())
     }
@@ -671,6 +737,40 @@ impl HostEventKind {
                 parameters: ObjectId::from_raw(reader.u32()?),
                 update: Box::new(VideoSessionParametersUpdate::decode(reader)?),
             },
+            Self::GPA_CLOCK_MODE => Self::GpaClockMode {
+                device: reader.u32()?,
+                info: GpaClockModeInfo::decode(reader)?,
+            },
+            Self::GPA_DEVICE_CLOCK_INFO => Self::GpaDeviceClockInfo {
+                device: reader.u32()?,
+                info: GpaDeviceClockInfo::decode(reader)?,
+            },
+            Self::GPA_SESSION_RESET => Self::GpaSessionReset {
+                session: ObjectId::from_raw(reader.u32()?),
+            },
+            Self::GPA_SESSION_STATUS => Self::GpaSessionStatus {
+                session: ObjectId::from_raw(reader.u32()?),
+                status: reader.i32()?,
+            },
+            Self::GPA_SESSION_RESULTS => {
+                let session = ObjectId::from_raw(reader.u32()?);
+                let sample_id = reader.u32()?;
+                let size = reader.u64()?;
+                let length = reader.count()?;
+                if length > MAX_GPA_RESULT_BYTES {
+                    return Err(crate::error::Error::OutOfRange {
+                        kind: "GPA session result bytes",
+                        value: length as u64,
+                        limit: MAX_GPA_RESULT_BYTES as u64,
+                    });
+                }
+                Self::GpaSessionResults {
+                    session,
+                    sample_id,
+                    size,
+                    data: reader.slice(length)?.to_vec(),
+                }
+            }
             kind => {
                 return Err(crate::error::Error::UnknownTag {
                     kind: "host event",
@@ -711,7 +811,7 @@ impl EventStates {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostEvent {
     pub sequence: u64,
     pub frame_index: u32,

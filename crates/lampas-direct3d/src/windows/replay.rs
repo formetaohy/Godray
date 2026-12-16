@@ -6504,7 +6504,8 @@ fn record_command(
         | md::Command::VideoResolveEncoderOutputMetadata1 { .. }
         | md::Command::VideoResolveEncoderInputParamLayout { .. }
         | md::Command::VideoInitializeExtensionCommand { .. }
-        | md::Command::VideoExecuteExtensionCommand { .. } => {
+        | md::Command::VideoExecuteExtensionCommand { .. }
+        | md::Command::VideoSetProtectedSession { .. } => {
             return Err(Error::Windows(
                 "Direct3D 12 replay encountered a video command on a graphics command list"
                     .to_owned(),

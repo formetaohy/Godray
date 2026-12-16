@@ -771,6 +771,8 @@ fn execute_core_with(
         temporary_buffers: Vec::new(),
         edits: BTreeMap::new(),
         edits_active: false,
+        gpa_samples: HashMap::new(),
+        gpa_results_warned: false,
     };
     replayer.mark_host_descriptor_spans(capture, frame);
     let instrumentation_realm = match probe {
@@ -1157,6 +1159,8 @@ struct Replayer {
     temporary_buffers: Vec<TemporaryBuffer>,
     edits: BTreeMap<u32, Vec<PreparedEdit>>,
     edits_active: bool,
+    gpa_samples: HashMap<(ObjectId, u32), u32>,
+    gpa_results_warned: bool,
 }
 
 enum PreparedEditKind {
@@ -3725,6 +3729,111 @@ impl Replayer {
             }
             Command::EndVideoCoding { flags } => {
                 crate::video::end(self.realm(), buffer, *flags)?;
+            }
+            Command::BeginGpaSession { session } => {
+                let Some(call) = self.realm().optional.cmd_begin_gpa_session_amd else {
+                    return Err(Error::MissingExtension("VK_AMD_gpa_interface"));
+                };
+                let context = self.federation.realm(self.recording_realm);
+                let handle = self.scene.gpa_session(context, *session)?;
+                let result = unsafe { call(buffer, handle) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkCmdBeginGpaSessionAMD",
+                        source: result,
+                    });
+                }
+            }
+            Command::EndGpaSession { session } => {
+                let Some(call) = self.realm().optional.cmd_end_gpa_session_amd else {
+                    return Err(Error::MissingExtension("VK_AMD_gpa_interface"));
+                };
+                let context = self.federation.realm(self.recording_realm);
+                let handle = self.scene.gpa_session(context, *session)?;
+                let result = unsafe { call(buffer, handle) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkCmdEndGpaSessionAMD",
+                        source: result,
+                    });
+                }
+                self.scene.create_gpa_clones(context, *session)?;
+            }
+            Command::BeginGpaSample {
+                session,
+                info,
+                sample_id,
+            } => {
+                let Some(call) = self.realm().optional.cmd_begin_gpa_sample_amd else {
+                    return Err(Error::MissingExtension("VK_AMD_gpa_interface"));
+                };
+                let context = self.federation.realm(self.recording_realm);
+                let handle = self.scene.gpa_session(context, *session)?;
+                let counters: Vec<lampas_model::vulkan::gpa::GpaPerfCounterAmd> = info
+                    .perf_counters
+                    .iter()
+                    .map(|counter| lampas_model::vulkan::gpa::GpaPerfCounterAmd {
+                        block_type: counter.block_type as i32,
+                        block_instance: counter.block_instance,
+                        event_id: counter.event_id,
+                    })
+                    .collect();
+                let raw = lampas_model::vulkan::gpa::GpaSampleBeginInfoAmd {
+                    s_type: lampas_model::vulkan::gpa::STRUCTURE_TYPE_GPA_SAMPLE_BEGIN_INFO_AMD,
+                    p_next: std::ptr::null(),
+                    sample_type: info.sample_type as i32,
+                    sample_internal_operations: u32::from(info.sample_internal_operations),
+                    cache_flush_on_counter_collection: u32::from(
+                        info.cache_flush_on_counter_collection,
+                    ),
+                    sq_shader_mask_enable: u32::from(info.sq_shader_mask_enable),
+                    sq_shader_mask: info.sq_shader_mask,
+                    perf_counter_count: counters.len() as u32,
+                    p_perf_counters: if counters.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        counters.as_ptr()
+                    },
+                    streaming_perf_trace_sample_interval: info.streaming_perf_trace_sample_interval,
+                    perf_counter_device_memory_limit: info.perf_counter_device_memory_limit,
+                    sq_thread_trace_enable: u32::from(info.sq_thread_trace_enable),
+                    sq_thread_trace_suppress_instruction_tokens: u32::from(
+                        info.sq_thread_trace_suppress_instruction_tokens,
+                    ),
+                    sq_thread_trace_device_memory_limit: info.sq_thread_trace_device_memory_limit,
+                    timing_pre_sample: info.timing_pre_sample,
+                    timing_post_sample: info.timing_post_sample,
+                };
+                let mut replayed_id = 0u32;
+                let result = unsafe { call(buffer, handle, &raw, &mut replayed_id) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkCmdBeginGpaSampleAMD",
+                        source: result,
+                    });
+                }
+                self.gpa_samples.insert((*session, *sample_id), replayed_id);
+            }
+            Command::EndGpaSample { session, sample_id } => {
+                let Some(call) = self.realm().optional.cmd_end_gpa_sample_amd else {
+                    return Err(Error::MissingExtension("VK_AMD_gpa_interface"));
+                };
+                let context = self.federation.realm(self.recording_realm);
+                let handle = self.scene.gpa_session(context, *session)?;
+                let replayed_id = self
+                    .gpa_samples
+                    .get(&(*session, *sample_id))
+                    .copied()
+                    .unwrap_or(*sample_id);
+                unsafe { call(buffer, handle, replayed_id) };
+            }
+            Command::CopyGpaSessionResults { session } => {
+                let Some(call) = self.realm().optional.cmd_copy_gpa_session_results_amd else {
+                    return Err(Error::MissingExtension("VK_AMD_gpa_interface"));
+                };
+                let context = self.federation.realm(self.recording_realm);
+                let handle = self.scene.gpa_session(context, *session)?;
+                unsafe { call(buffer, handle) };
             }
             Command::CudaLaunchKernel {
                 function,
@@ -8273,6 +8382,67 @@ impl Replayer {
                 *parameters,
                 update,
             ),
+            lampas_model::vulkan::HostEventKind::GpaClockMode { device, info } => {
+                let realm = *device as usize;
+                if realm >= self.federation.realms.len() {
+                    return Err(Error::DeviceOutOfRange {
+                        object: ObjectId::NONE,
+                        device: *device,
+                        realms: self.federation.realms.len(),
+                    });
+                }
+                if info.clock_mode == lampas_model::vulkan::gpa::GPA_DEVICE_CLOCK_MODE_QUERY_AMD {
+                    return Ok(());
+                }
+                let optional = &self.federation.realm(realm).optional;
+                let set = optional
+                    .set_gpa_device_clock_mode_amd
+                    .ok_or(Error::MissingExtension("VK_AMD_gpa_interface"))?;
+                let raw = lampas_model::vulkan::gpa::GpaDeviceClockModeInfoAmd {
+                    s_type:
+                        lampas_model::vulkan::gpa::STRUCTURE_TYPE_GPA_DEVICE_CLOCK_MODE_INFO_AMD,
+                    p_next: std::ptr::null(),
+                    clock_mode: info.clock_mode as i32,
+                    memory_clock_ratio_to_peak: info.memory_clock_ratio_to_peak,
+                    engine_clock_ratio_to_peak: info.engine_clock_ratio_to_peak,
+                };
+                let result = unsafe { set(self.federation.realm(realm).device.handle(), &raw) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkSetGpaDeviceClockModeAMD",
+                        source: result,
+                    });
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::GpaDeviceClockInfo { .. } => Ok(()),
+            lampas_model::vulkan::HostEventKind::GpaSessionReset { session } => {
+                let realm = self.scene.owner(*session)?;
+                let context = self.federation.realm(realm);
+                let reset = context
+                    .optional
+                    .reset_gpa_session_amd
+                    .ok_or(Error::MissingExtension("VK_AMD_gpa_interface"))?;
+                let handle = self.scene.gpa_session(context, *session)?;
+                let result = unsafe { reset(context.device.handle(), handle) };
+                if result != vk::Result::SUCCESS {
+                    return Err(Error::Vulkan {
+                        call: "vkResetGpaSessionAMD",
+                        source: result,
+                    });
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::GpaSessionStatus { .. } => Ok(()),
+            lampas_model::vulkan::HostEventKind::GpaSessionResults { data, .. } => {
+                if !data.is_empty() && !self.gpa_results_warned {
+                    self.gpa_results_warned = true;
+                    self.warnings.push(
+                        "the capture read GPU Performance API session results, whose hardware counter readings replay does not reproduce or compare".to_owned(),
+                    );
+                }
+                Ok(())
+            }
         }
     }
 

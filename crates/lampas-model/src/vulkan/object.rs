@@ -8,6 +8,7 @@ use crate::codec::{
 };
 use crate::error::{Error, Result};
 use crate::vulkan::command::{Rect, Viewport};
+use crate::vulkan::gpa::GpaSession;
 use crate::vulkan::indirect::{
     ExtIndirectCommandsLayout, IndirectExecutionSet, NvIndirectCommandsLayout,
 };
@@ -101,6 +102,7 @@ pub enum Object {
     DataGraphPipelineSession(DataGraphPipelineSession),
     VideoSession(VideoSession),
     VideoSessionParameters(Box<VideoSessionParameters>),
+    GpaSession(GpaSession),
 }
 
 impl Object {
@@ -165,6 +167,7 @@ impl Object {
             Self::DataGraphPipelineSession(_) => ObjectKind::DataGraphPipelineSession,
             Self::VideoSession(_) => ObjectKind::VideoSession,
             Self::VideoSessionParameters(_) => ObjectKind::VideoSessionParameters,
+            Self::GpaSession(_) => ObjectKind::GpaSession,
         }
     }
 
@@ -339,6 +342,10 @@ impl Object {
                 writer.u8(40);
                 value.encode(writer)
             }
+            Self::GpaSession(value) => {
+                writer.u8(41);
+                value.encode(writer)
+            }
         }
     }
 
@@ -387,6 +394,7 @@ impl Object {
             )),
             39 => Self::VideoSession(VideoSession::decode(reader)?),
             40 => Self::VideoSessionParameters(Box::new(VideoSessionParameters::decode(reader)?)),
+            41 => Self::GpaSession(GpaSession::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",

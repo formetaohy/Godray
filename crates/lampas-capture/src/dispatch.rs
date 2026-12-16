@@ -402,6 +402,20 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         }
         b"vkCreateVideoSessionKHR" => entry(crate::object::create_video_session as *const ()),
         b"vkDestroyVideoSessionKHR" => entry(crate::object::destroy_video_session as *const ()),
+        b"vkCreateGpaSessionAMD" => entry(crate::gpa::create_gpa_session as *const ()),
+        b"vkDestroyGpaSessionAMD" => entry(crate::gpa::destroy_gpa_session as *const ()),
+        b"vkSetGpaDeviceClockModeAMD" => entry(crate::gpa::set_gpa_device_clock_mode as *const ()),
+        b"vkGetGpaDeviceClockInfoAMD" => entry(crate::gpa::get_gpa_device_clock_info as *const ()),
+        b"vkGetGpaSessionStatusAMD" => entry(crate::gpa::get_gpa_session_status as *const ()),
+        b"vkGetGpaSessionResultsAMD" => entry(crate::gpa::get_gpa_session_results as *const ()),
+        b"vkResetGpaSessionAMD" => entry(crate::gpa::reset_gpa_session as *const ()),
+        b"vkCmdBeginGpaSessionAMD" => entry(crate::gpa::cmd_begin_gpa_session as *const ()),
+        b"vkCmdEndGpaSessionAMD" => entry(crate::gpa::cmd_end_gpa_session as *const ()),
+        b"vkCmdBeginGpaSampleAMD" => entry(crate::gpa::cmd_begin_gpa_sample as *const ()),
+        b"vkCmdEndGpaSampleAMD" => entry(crate::gpa::cmd_end_gpa_sample as *const ()),
+        b"vkCmdCopyGpaSessionResultsAMD" => {
+            entry(crate::gpa::cmd_copy_gpa_session_results as *const ())
+        }
         b"vkCreateVideoSessionParametersKHR" => {
             entry(crate::object::create_video_session_parameters as *const ())
         }

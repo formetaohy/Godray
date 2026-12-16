@@ -95,6 +95,7 @@ pub enum ObjectKind {
     DataGraphPipelineSession,
     VideoSession,
     VideoSessionParameters,
+    GpaSession,
 }
 
 impl ObjectKind {
@@ -141,6 +142,7 @@ impl ObjectKind {
             Self::DataGraphPipelineSession => "data graph pipeline session",
             Self::VideoSession => "video session",
             Self::VideoSessionParameters => "video session parameters",
+            Self::GpaSession => "GPA session",
         }
     }
 }

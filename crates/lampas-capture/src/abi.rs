@@ -334,5 +334,19 @@ pub fn verify() {
         let _: vk::PFN_vkQueueSubmit = same(crate::queue::submit);
         let _: vk::PFN_vkQueueSubmit2 = same(crate::queue::submit2);
         let _: vk::PFN_vkQueuePresentKHR = same(crate::queue::present);
+
+        let _: crate::ffi::FnCreateGpaSessionAmd = same(crate::gpa::create_gpa_session);
+        let _: crate::ffi::FnDestroyGpaSessionAmd = same(crate::gpa::destroy_gpa_session);
+        let _: crate::ffi::FnSetGpaDeviceClockModeAmd = same(crate::gpa::set_gpa_device_clock_mode);
+        let _: crate::ffi::FnGetGpaDeviceClockInfoAmd = same(crate::gpa::get_gpa_device_clock_info);
+        let _: crate::ffi::FnGetGpaSessionStatusAmd = same(crate::gpa::get_gpa_session_status);
+        let _: crate::ffi::FnGetGpaSessionResultsAmd = same(crate::gpa::get_gpa_session_results);
+        let _: crate::ffi::FnResetGpaSessionAmd = same(crate::gpa::reset_gpa_session);
+        let _: crate::ffi::FnCmdBeginGpaSessionAmd = same(crate::gpa::cmd_begin_gpa_session);
+        let _: crate::ffi::FnCmdEndGpaSessionAmd = same(crate::gpa::cmd_end_gpa_session);
+        let _: crate::ffi::FnCmdBeginGpaSampleAmd = same(crate::gpa::cmd_begin_gpa_sample);
+        let _: crate::ffi::FnCmdEndGpaSampleAmd = same(crate::gpa::cmd_end_gpa_sample);
+        let _: crate::ffi::FnCmdCopyGpaSessionResultsAmd =
+            same(crate::gpa::cmd_copy_gpa_session_results);
     });
 }
