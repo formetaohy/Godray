@@ -394,10 +394,7 @@ impl Module {
     }
 
     pub fn constant(&self, id: u32) -> Option<&Constant> {
-        match self.values.get(id as usize) {
-            Some(ValueSlot::Constant(index)) => self.constants.get(*index as usize),
-            _ => None,
-        }
+        self.constants.get(id as usize)
     }
 
     pub fn md_operand(&self, index: u64) -> MdOperand {

@@ -12,7 +12,6 @@ use crate::file::Error;
 
 pub const TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE: u32 = 33;
 
-const SENTINEL: u8 = 0xff;
 const VERTEX_CAPACITY_LIMIT: u64 = 1 << 24;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,8 +45,7 @@ pub struct MeshCapture {
     pub signature: lampas_shader::dxbc::signature::Signature,
     pub layout: StreamOutputLayout,
     pub primitive: StreamPrimitive,
-    pub vertices_per_instance: u32,
-    pub primitives_per_instance: u32,
+    pub vertices_per_instance: u64,
     pub instances: u32,
     pub topology: u32,
     pub tessellated: bool,
@@ -58,6 +56,9 @@ pub struct MeshCapture {
 struct ScanState {
     shaders: [Option<ObjectId>; 6],
     topology: Option<u32>,
+    index_buffer: Option<ObjectId>,
+    index_format: u32,
+    index_offset: u32,
     instanced: bool,
 }
 
@@ -81,6 +82,15 @@ fn scan_state(capture: &Capture, state: &mut ScanState, command: &md::Command, d
             }
         }
         md::Command::SetPrimitiveTopology(topology) => state.topology = Some(*topology),
+        md::Command::SetIndexBuffer {
+            resource,
+            format,
+            offset,
+        } => {
+            state.index_buffer = *resource;
+            state.index_format = *format;
+            state.index_offset = *offset;
+        }
         md::Command::ClearState => *state = ScanState::default(),
         md::Command::ExecuteCommandList {
             list,
@@ -156,19 +166,82 @@ fn is_mesh_draw(command: &md::Command) -> bool {
         )
 }
 
-fn input_primitive(topology: u32) -> Result<StreamPrimitive, Error> {
-    let kind = match topology {
-        1 => StreamPrimitiveKind::Point,
-        2 | 3 | 10 | 11 => StreamPrimitiveKind::Line,
-        4 | 5 | 12 | 13 => StreamPrimitiveKind::Triangle,
-        _ => {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InputShape {
+    pub kind: StreamPrimitiveKind,
+    pub strip_vertices: u32,
+}
+
+fn input_shape(topology: u32) -> Result<InputShape, Error> {
+    let (kind, strip_vertices) = match topology {
+        1 => (StreamPrimitiveKind::Point, 0),
+        2 => (StreamPrimitiveKind::Line, 0),
+        3 => (StreamPrimitiveKind::Line, 2),
+        4 => (StreamPrimitiveKind::Triangle, 0),
+        5 => (StreamPrimitiveKind::Triangle, 3),
+        other => {
             return Err(windows_error(format!(
-                "Direct3D 11 primitive topology {topology} cannot be exported"
+                "Direct3D 11 primitive topology {other} cannot be exported"
             )));
         }
     };
-    let strip = matches!(topology, 3 | 5 | 11 | 13);
-    Ok(StreamPrimitive { kind, strip })
+    Ok(InputShape {
+        kind,
+        strip_vertices,
+    })
+}
+
+fn input_primitive(topology: u32) -> Result<StreamPrimitive, Error> {
+    let shape = input_shape(topology)?;
+    Ok(StreamPrimitive {
+        kind: shape.kind,
+        strip: shape.strip_vertices != 0,
+    })
+}
+
+pub fn strip_streamed_vertices(indices: &[u32], strip_vertices: u32, restart: u32) -> u64 {
+    let width = u64::from(strip_vertices.max(1));
+    let mut run = 0u64;
+    let mut streamed = 0u64;
+    for &index in indices {
+        if index == restart {
+            run = 0;
+            continue;
+        }
+        run += 1;
+        if run >= width {
+            streamed += width;
+        }
+    }
+    streamed
+}
+
+pub fn input_streamed_vertices(elements: u64, shape: InputShape) -> u64 {
+    let width = u64::from(shape.strip_vertices.max(shape.kind.vertices()).max(1));
+    if shape.strip_vertices == 0 {
+        elements / width * width
+    } else if elements >= width {
+        (elements - (width - 1)) * width
+    } else {
+        0
+    }
+}
+
+fn input_width(topology: u32) -> Result<u64, Error> {
+    let width = match topology {
+        1 => 1,
+        2 | 3 => 2,
+        4 | 5 => 3,
+        10 | 11 => 4,
+        12 | 13 => 6,
+        33..=64 => u64::from(topology - 32),
+        other => {
+            return Err(windows_error(format!(
+                "Direct3D 11 primitive topology {other} cannot be exported"
+            )));
+        }
+    };
+    Ok(width)
 }
 
 fn gs_stream_primitive(capture: &Capture, gs: ObjectId) -> Result<StreamPrimitive, Error> {
@@ -283,7 +356,10 @@ fn read_buffer_region_raw(
     Ok(out)
 }
 
-fn indirect_arguments(scene: &Scene, command: &md::Command) -> Result<Option<(u32, u32)>, Error> {
+fn indirect_arguments(
+    scene: &Scene,
+    command: &md::Command,
+) -> Result<Option<(u32, u32, Option<u32>)>, Error> {
     let (buffer, offset, indexed) = match command {
         md::Command::DrawInstancedIndirect { buffer, offset } => (*buffer, *offset, false),
         md::Command::DrawIndexedInstancedIndirect { buffer, offset } => (*buffer, *offset, true),
@@ -299,201 +375,58 @@ fn indirect_arguments(scene: &Scene, command: &md::Command) -> Result<Option<(u3
     )?;
     let count = u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes"));
     let instances = u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes"));
-    Ok(Some((count, instances)))
+    let start_index = if indexed {
+        Some(u32::from_le_bytes(
+            bytes[8..12].try_into().expect("four bytes"),
+        ))
+    } else {
+        None
+    };
+    Ok(Some((count, instances, start_index)))
 }
 
-type CreateWithStreamOutput = unsafe extern "system" fn(
-    *mut std::ffi::c_void,
-    *const std::ffi::c_void,
-    usize,
-    *const D3D11_SO_DECLARATION_ENTRY,
-    u32,
-    *const u32,
-    u32,
-    u32,
-    *mut std::ffi::c_void,
-    *mut *mut std::ffi::c_void,
-) -> windows::core::HRESULT;
-
-const VTABLE_CREATE_VERTEX_SO: usize = 12;
-const VTABLE_CREATE_GEOMETRY_SO: usize = 15;
-const VTABLE_CREATE_HULL_SO: usize = 17;
-const VTABLE_CREATE_DOMAIN_SO: usize = 18;
-
-unsafe fn device_vtable_entry(device: &ID3D11Device, slot: usize) -> CreateWithStreamOutput {
-    let vtable = unsafe { *(Interface::as_raw(device) as *const *const usize) };
-    unsafe { std::mem::transmute::<usize, CreateWithStreamOutput>(*vtable.add(slot)) }
-}
-
-enum StreamShader {
-    Vertex(ID3D11VertexShader),
-    Hull(ID3D11HullShader),
-    Domain(ID3D11DomainShader),
-    Geometry(ID3D11GeometryShader),
-}
-
-fn create_stream_shader(
+fn create_stream_object(
     scene: &Scene,
-    stage: md::ShaderStage,
     bytecode: &[u8],
     entries: &[D3D11_SO_DECLARATION_ENTRY],
     strides: &[u32],
-) -> Result<StreamShader, Error> {
-    let slot = match stage {
-        md::ShaderStage::Vertex => VTABLE_CREATE_VERTEX_SO,
-        md::ShaderStage::Geometry => VTABLE_CREATE_GEOMETRY_SO,
-        md::ShaderStage::Hull => VTABLE_CREATE_HULL_SO,
-        md::ShaderStage::Domain => VTABLE_CREATE_DOMAIN_SO,
-        other => {
-            return Err(windows_error(format!(
-                "Direct3D 11 stream output capture does not support the {other:?} stage"
-            )));
-        }
-    };
-    let create = unsafe { device_vtable_entry(&scene.device, slot) };
-    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-    let result = unsafe {
-        create(
-            Interface::as_raw(&scene.device),
-            bytecode.as_ptr().cast(),
-            bytecode.len(),
-            entries.as_ptr(),
-            u32::try_from(entries.len()).unwrap_or(0),
-            strides.as_ptr(),
-            u32::try_from(strides.len()).unwrap_or(0),
-            0,
-            std::ptr::null_mut(),
-            &mut raw,
-        )
-    };
-    if result.is_err() || raw.is_null() {
-        return Err(windows_error(format!(
-            "Direct3D 11 stream output shader creation failed: {result}"
-        )));
+) -> Result<ID3D11GeometryShader, Error> {
+    let mut shader: Option<ID3D11GeometryShader> = None;
+    unsafe {
+        scene
+            .device
+            .CreateGeometryShaderWithStreamOutput(
+                bytecode,
+                Some(entries),
+                Some(strides),
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut shader as *mut Option<ID3D11GeometryShader>),
+            )
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 stream output shader creation failed: {error}"
+                ))
+            })?;
     }
-    let shader = match stage {
-        md::ShaderStage::Vertex => {
-            StreamShader::Vertex(unsafe { ID3D11VertexShader::from_raw(raw) })
-        }
-        md::ShaderStage::Geometry => {
-            StreamShader::Geometry(unsafe { ID3D11GeometryShader::from_raw(raw) })
-        }
-        md::ShaderStage::Hull => StreamShader::Hull(unsafe { ID3D11HullShader::from_raw(raw) }),
-        md::ShaderStage::Domain => {
-            StreamShader::Domain(unsafe { ID3D11DomainShader::from_raw(raw) })
-        }
-        other => {
-            return Err(windows_error(format!(
-                "Direct3D 11 stream output capture does not support the {other:?} stage"
-            )));
-        }
-    };
-    Ok(shader)
+    shader.ok_or_else(|| windows_error("Direct3D 11 created no stream output shader"))
 }
 
-fn bind_stream_shader(
+fn bind_stream_object(
     vtable: &ID3D11DeviceContext_Vtbl,
     context_raw: *mut std::ffi::c_void,
-    shader: &StreamShader,
+    shader: &ID3D11GeometryShader,
 ) {
     unsafe {
-        match shader {
-            StreamShader::Vertex(shader) => {
-                (vtable.VSSetShader)(context_raw, Interface::as_raw(shader), std::ptr::null(), 0)
-            }
-            StreamShader::Hull(shader) => {
-                (vtable.HSSetShader)(context_raw, Interface::as_raw(shader), std::ptr::null(), 0)
-            }
-            StreamShader::Domain(shader) => {
-                (vtable.DSSetShader)(context_raw, Interface::as_raw(shader), std::ptr::null(), 0)
-            }
-            StreamShader::Geometry(shader) => {
-                (vtable.GSSetShader)(context_raw, Interface::as_raw(shader), std::ptr::null(), 0)
-            }
-        }
+        (vtable.GSSetShader)(context_raw, Interface::as_raw(shader), std::ptr::null(), 0);
         (vtable.PSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
     }
 }
 
-fn unbind_stream_shaders(vtable: &ID3D11DeviceContext_Vtbl, context_raw: *mut std::ffi::c_void) {
+fn unbind_stream_object(vtable: &ID3D11DeviceContext_Vtbl, context_raw: *mut std::ffi::c_void) {
     unsafe {
-        (vtable.VSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
         (vtable.GSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
-        (vtable.HSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
-        (vtable.DSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
     }
-}
-
-fn sentinel_fill(
-    scene: &Scene,
-    context_raw: *mut std::ffi::c_void,
-    vtable: &ID3D11DeviceContext_Vtbl,
-    buffer: &ID3D11Buffer,
-    bytes: u32,
-) -> Result<(), Error> {
-    let pattern = vec![SENTINEL; bytes as usize];
-    let staging_desc = D3D11_BUFFER_DESC {
-        ByteWidth: bytes.max(16),
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-        MiscFlags: 0,
-        StructureByteStride: 0,
-    };
-    let mut staging: Option<ID3D11Buffer> = None;
-    unsafe {
-        scene
-            .device
-            .CreateBuffer(&staging_desc, None, Some(&mut staging))
-            .map_err(|error| {
-                windows_error(format!(
-                    "Direct3D 11 sentinel staging buffer creation failed: {error}"
-                ))
-            })?;
-    }
-    let staging = staging.ok_or_else(|| windows_error("Direct3D 11 created no staging buffer"))?;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    let result = unsafe {
-        (vtable.Map)(
-            context_raw,
-            Interface::as_raw(&staging),
-            0,
-            D3D11_MAP_WRITE,
-            0,
-            &mut mapped,
-        )
-    };
-    if result.is_err() {
-        return Err(windows_error(format!(
-            "Direct3D 11 sentinel staging map failed: {result}"
-        )));
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped.pData.cast::<u8>(), bytes as usize);
-        (vtable.Unmap)(context_raw, Interface::as_raw(&staging), 0);
-        (vtable.CopySubresourceRegion)(
-            context_raw,
-            Interface::as_raw(buffer),
-            0,
-            0,
-            0,
-            0,
-            Interface::as_raw(&staging),
-            0,
-            std::ptr::null(),
-        );
-    }
-    Ok(())
-}
-
-pub fn scan_sentinel(bytes: &[u8], stride: u32) -> u32 {
-    let stride = stride.max(4) as usize;
-    let mut end = bytes.len();
-    while end >= 4 && bytes[end - 4..end].iter().all(|byte| *byte == SENTINEL) {
-        end -= 4;
-    }
-    let vertices = end / stride;
-    u32::try_from(vertices).unwrap_or(u32::MAX)
 }
 
 fn dispatch_draw(
@@ -569,25 +502,22 @@ fn dispatch_draw(
 struct CapturePass {
     vertices: u32,
     bytes: Vec<u8>,
+    overflowed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_pass(
     scene: &mut Scene,
-    capture: &Capture,
-    commands: &[md::Command],
-    event: u32,
     target: &md::Command,
     topology: u32,
     entries: &[D3D11_SO_DECLARATION_ENTRY],
     strides: &[u32],
-    stage: md::ShaderStage,
     bytecode: &[u8],
     stride: u32,
     capacity: u64,
+    vertices_per_primitive: u32,
 ) -> Result<CapturePass, Error> {
-    execute_frame(scene, capture, &commands[..event as usize - 1])?;
-    let shader = create_stream_shader(scene, stage, bytecode, entries, strides)?;
+    let shader = create_stream_object(scene, bytecode, entries, strides)?;
     let buffer_bytes = capacity * u64::from(stride);
     let bytes32 = u32::try_from(buffer_bytes)
         .map_err(|_| windows_error("Direct3D 11 stream output buffer size overflows"))?;
@@ -615,17 +545,35 @@ fn run_pass(
     let context = scene.context.clone();
     let context_raw = Interface::as_raw(&context);
     let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
-    sentinel_fill(scene, context_raw, vtable, &so_buffer, bytes32)?;
     let so_raw = Interface::as_raw(&so_buffer);
-    bind_stream_shader(vtable, context_raw, &shader);
+    let statistics_desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_SO_STATISTICS_STREAM0,
+        MiscFlags: 0,
+    };
+    let mut statistics_query: Option<ID3D11Query> = None;
+    unsafe {
+        scene
+            .device
+            .CreateQuery(&statistics_desc, Some(&mut statistics_query))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 stream output statistics query creation failed: {error}"
+                ))
+            })?;
+    }
+    let statistics_query = statistics_query
+        .ok_or_else(|| windows_error("Direct3D 11 created no stream output statistics query"))?;
+    bind_stream_object(vtable, context_raw, &shader);
     unsafe {
         (vtable.SOSetTargets)(context_raw, 1, &so_raw, &0u32);
+        (vtable.Begin)(context_raw, Interface::as_raw(&statistics_query));
     }
     dispatch_draw(scene, vtable, context_raw, topology, target)?;
     unsafe {
+        (vtable.End)(context_raw, Interface::as_raw(&statistics_query));
         (vtable.SOSetTargets)(context_raw, 0, std::ptr::null(), std::ptr::null());
     }
-    unbind_stream_shaders(vtable, context_raw);
+    unbind_stream_object(vtable, context_raw);
     let event_query = D3D11_QUERY_DESC {
         Query: D3D11_QUERY_EVENT,
         MiscFlags: 0,
@@ -669,15 +617,57 @@ fn run_pass(
             result.0
         )));
     }
-    let bytes = read_buffer_region_raw(
-        &scene.device,
-        &context,
-        Interface::as_raw(&so_buffer),
-        0,
-        bytes32,
-    )?;
-    let vertices = scan_sentinel(&bytes, stride);
-    Ok(CapturePass { vertices, bytes })
+    let statistics = loop {
+        let mut statistics_out = D3D11_QUERY_DATA_SO_STATISTICS::default();
+        let result = unsafe {
+            (vtable.GetData)(
+                context_raw,
+                Interface::as_raw(&statistics_query),
+                (&mut statistics_out as *mut D3D11_QUERY_DATA_SO_STATISTICS)
+                    .cast::<std::ffi::c_void>(),
+                u32::try_from(std::mem::size_of::<D3D11_QUERY_DATA_SO_STATISTICS>())
+                    .expect("Direct3D 11 stream output statistics fit u32"),
+                0,
+            )
+        };
+        if result.0 == 0 {
+            break statistics_out;
+        }
+        if result.0 == 1 {
+            std::thread::sleep(std::time::Duration::from_micros(10));
+            continue;
+        }
+        return Err(windows_error(format!(
+            "Direct3D 11 stream output statistics query failed: 0x{:08x}",
+            result.0
+        )));
+    };
+    let vertices64 = statistics
+        .NumPrimitivesWritten
+        .checked_mul(u64::from(vertices_per_primitive.max(1)))
+        .ok_or_else(|| windows_error("Direct3D 11 stream output vertex count overflows"))?;
+    let vertices = u32::try_from(vertices64).unwrap_or(u32::MAX);
+    let byte_width = u64::from(vertices) * u64::from(stride.max(1));
+    let byte_width32 = u32::try_from(byte_width.min(u64::from(u32::MAX)))
+        .map_err(|_| windows_error("Direct3D 11 stream output readback size overflows"))?
+        .min(bytes32);
+    let bytes = if byte_width32 == 0 {
+        Vec::new()
+    } else {
+        read_buffer_region_raw(
+            &scene.device,
+            &context,
+            Interface::as_raw(&so_buffer),
+            0,
+            byte_width32,
+        )?
+    };
+    let overflowed = statistics.PrimitivesStorageNeeded > statistics.NumPrimitivesWritten;
+    Ok(CapturePass {
+        vertices,
+        bytes,
+        overflowed,
+    })
 }
 
 pub fn capture_mesh(
@@ -718,22 +708,16 @@ pub fn capture_mesh(
     let topology = state
         .topology
         .ok_or_else(|| windows_error("Direct3D 11 draw has no primitive topology bound"))?;
-    let tessellated = ds.is_some() && gs.is_none();
-    if cage && !tessellated {
+    let tessellated = ds.is_some() && gs.is_none() && hs.is_some();
+    if cage {
         return Err(windows_error(
-            "Direct3D 11 control cage export requires a tessellated draw",
+            "Direct3D 11 control cage export is impossible through stream output: hull shader output never reaches the stream output stage",
         ));
     }
-    let (source_shader, source_stage) = match (cage, gs, ds) {
-        (true, _, _) => (
-            hs.ok_or_else(|| {
-                windows_error("Direct3D 11 tessellated draw has no hull shader bound")
-            })?,
-            md::ShaderStage::Hull,
-        ),
-        (false, Some(gs), _) => (gs, md::ShaderStage::Geometry),
-        (false, None, Some(ds)) => (ds, md::ShaderStage::Domain),
-        (false, None, None) => (vs, md::ShaderStage::Vertex),
+    let source_shader = match (gs, ds) {
+        (Some(gs), _) => gs,
+        (None, Some(ds)) => ds,
+        (None, None) => vs,
     };
     let shader = capture.shaders.get(&source_shader).ok_or_else(|| {
         windows_error(format!(
@@ -741,13 +725,34 @@ pub fn capture_mesh(
             source_shader.raw()
         ))
     })?;
-    let signature =
+    let signature = if lampas_shader::dxil::is_dxil_container(&shader.bytecode) {
+        let data = lampas_shader::dxil::reflect::parse_runtime_data(&shader.bytecode)
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 shader {} runtime data cannot be decoded: {error}",
+                    source_shader.raw()
+                ))
+            })?
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 shader {} has no runtime data chunk",
+                    source_shader.raw()
+                ))
+            })?;
+        lampas_shader::dxil::signature::output_signature(&data).map_err(|error| {
+            windows_error(format!(
+                "Direct3D 11 shader {} output signature cannot be decoded: {error}",
+                source_shader.raw()
+            ))
+        })?
+    } else {
         lampas_shader::dxbc::signature::output_signature(&shader.bytecode).map_err(|error| {
             windows_error(format!(
                 "Direct3D 11 shader {} output signature cannot be decoded: {error}",
                 source_shader.raw()
             ))
-        })?;
+        })?
+    };
     let layout = stream_output_layout(&signature).map_err(|error| {
         windows_error(format!(
             "Direct3D 11 shader {} stream output layout cannot be built: {error}",
@@ -786,20 +791,23 @@ pub fn capture_mesh(
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
+    let mut indirect_start_index: Option<u32> = None;
+    execute_frame(&mut scene, capture, &commands[..event as usize - 1])?;
     if vertices_per_instance.is_none() {
         if matches!(target, md::Command::DrawAuto) {
             return Err(windows_error(
                 "Direct3D 11 DrawAuto post-transform export is not supported",
             ));
         }
-        execute_frame(&mut scene, capture, &commands[..event as usize - 1])?;
-        let Some((count, count_instances)) = indirect_arguments(&scene, target)? else {
+        let Some((count, count_instances, start_index)) = indirect_arguments(&scene, target)?
+        else {
             return Err(windows_error(format!(
                 "Direct3D 11 event {event} is not a draw"
             )));
         };
         vertices_per_instance = Some(count);
         instances = count_instances;
+        indirect_start_index = start_index;
     }
     if instances == 0 {
         return Err(windows_error("Direct3D 11 draw has zero instances"));
@@ -838,21 +846,19 @@ pub fn capture_mesh(
             .saturating_mul(u64::from(cage_control_points.expect("cage control points")))
             .max(16)
     } else if gs.is_some() {
-        let input_per_primitive: u64 = match primitive.kind {
-            StreamPrimitiveKind::Point => 1,
-            StreamPrimitiveKind::Line => 2,
-            StreamPrimitiveKind::Triangle => 3,
-        };
+        let input_per_primitive = input_width(topology)?.max(1);
         let gs_bytecode = &gs_shader.expect("geometry shader checked").bytecode;
         let max_out = lampas_shader::dxbc::geometry_max_output_vertices(gs_bytecode).unwrap_or(64);
-        let input_primitives = u64::from(input_vertices).div_ceil(input_per_primitive.max(1));
+        let input_primitives = u64::from(input_vertices).div_ceil(input_per_primitive);
         input_primitives.saturating_mul(u64::from(max_out.max(1)))
     } else if tessellated {
         let patches = u64::from(input_vertices) / u64::from(input_control_points.max(1));
         let budget = hull.map(|hull| hull.vertex_budget()).unwrap_or(4096);
         patches.saturating_mul(budget.max(1)).max(16)
     } else {
-        u64::from(input_vertices).saturating_mul(u64::from(instances))
+        let shape = input_shape(topology)?;
+        let expanded = input_streamed_vertices(u64::from(input_vertices), shape);
+        expanded.saturating_mul(u64::from(instances)).max(16)
     };
     let capacity = budget.clamp(16, VERTEX_CAPACITY_LIMIT);
     let names: Vec<CString> = layout
@@ -882,47 +888,63 @@ pub fn capture_mesh(
         })
         .collect();
     let strides = [layout.stride];
-    let pass = run_pass(
-        &mut scene,
-        capture,
-        commands,
-        event,
-        target,
-        topology,
-        &entries,
-        &strides,
-        source_stage,
-        &shader.bytecode,
-        layout.stride,
-        capacity,
-    )?;
+    let mut capacity = capacity;
+    let pass = loop {
+        let pass = run_pass(
+            &mut scene,
+            target,
+            topology,
+            &entries,
+            &strides,
+            &shader.bytecode,
+            layout.stride,
+            capacity,
+            primitive.kind.vertices().max(1),
+        )?;
+        if !pass.overflowed {
+            break pass;
+        }
+        if capacity >= VERTEX_CAPACITY_LIMIT {
+            return Err(windows_error(
+                "Direct3D 11 stream output capacity exceeds the vertex limit",
+            ));
+        }
+        capacity = capacity.saturating_mul(2).min(VERTEX_CAPACITY_LIMIT);
+    };
     if pass.vertices == 0 {
         return Err(windows_error(
             "Direct3D 11 stream output captured no vertices",
         ));
     }
-    let primitives_per_instance = if gs.is_none() && !tessellated && !cage {
-        let n = u64::from(input_vertices);
-        let count = match topology {
-            1 => n,
-            2 | 10 | 11 => n / 2,
-            3 => n.saturating_sub(1),
-            4 | 12 | 13 => n / 3,
-            5 => n.saturating_sub(2),
-            _ => n,
+    let stream_vertices_per_instance = if gs.is_none() && !tessellated && !cage {
+        let shape = input_shape(topology)?;
+        let expected = if shape.strip_vertices != 0 && is_indexed_draw(target) {
+            strip_cut_streamed_vertices(
+                &scene,
+                target,
+                &state,
+                shape,
+                input_vertices,
+                indirect_start_index,
+            )?
+        } else {
+            input_streamed_vertices(u64::from(input_vertices), shape)
         };
-        u32::try_from(count).unwrap_or(u32::MAX)
-    } else {
-        let width = primitive.kind.vertices();
-        if width == 0 {
-            return Err(windows_error("Direct3D 11 stream primitive width is zero"));
+        if u64::from(pass.vertices) != expected.saturating_mul(u64::from(instances)) {
+            return Err(windows_error(
+                "Direct3D 11 stream output vertex count does not match the draw expansion",
+            ));
         }
-        pass.vertices / width
+        expected
+    } else {
+        if !u64::from(pass.vertices).is_multiple_of(u64::from(instances)) {
+            return Err(windows_error(
+                "Direct3D 11 stream output vertex count is not uniform across instances",
+            ));
+        }
+        u64::from(pass.vertices) / u64::from(instances)
     };
-    let width = u64::from(pass.vertices) * u64::from(layout.stride);
-    let trimmed = u32::try_from(width)
-        .map_err(|_| windows_error("Direct3D 11 stream output readback size overflows"))?;
-    let bytes = pass.bytes[..trimmed as usize].to_vec();
+    let bytes = pass.bytes;
     Ok(MeshCapture {
         stride: layout.stride,
         vertices: pass.vertices,
@@ -930,11 +952,162 @@ pub fn capture_mesh(
         signature,
         layout,
         primitive,
-        vertices_per_instance: input_vertices,
-        primitives_per_instance,
+        vertices_per_instance: stream_vertices_per_instance,
         instances,
         topology,
         tessellated,
         cage_control_points,
     })
+}
+
+fn is_indexed_draw(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::DrawIndexed { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
+    )
+}
+
+fn first_index(command: &md::Command) -> u32 {
+    match command {
+        md::Command::DrawIndexed { start_index, .. } => *start_index,
+        md::Command::DrawIndexedInstanced { start_index, .. } => *start_index,
+        _ => 0,
+    }
+}
+
+const DXGI_FORMAT_R16_UINT: u32 = 57;
+const DXGI_FORMAT_R32_UINT: u32 = 42;
+
+fn strip_cut_streamed_vertices(
+    scene: &Scene,
+    target: &md::Command,
+    state: &ScanState,
+    shape: InputShape,
+    elements: u32,
+    indirect_start_index: Option<u32>,
+) -> Result<u64, Error> {
+    let Some(buffer) = state.index_buffer else {
+        return Err(windows_error(
+            "Direct3D 11 indexed strip draw has no index buffer bound",
+        ));
+    };
+    let width = match state.index_format {
+        DXGI_FORMAT_R16_UINT => 2u64,
+        DXGI_FORMAT_R32_UINT => 4u64,
+        other => {
+            return Err(windows_error(format!(
+                "Direct3D 11 index buffer format {other} cannot be exported"
+            )));
+        }
+    };
+    let restart = match width {
+        2 => 0xffffu32,
+        _ => 0xffff_ffff,
+    };
+    if elements == 0 {
+        return Ok(0);
+    }
+    let start_index = indirect_start_index.unwrap_or_else(|| first_index(target));
+    let byte_offset = u64::from(state.index_offset) + u64::from(start_index) * width;
+    let byte_count = u64::from(elements) * width;
+    let bytes32 = u32::try_from(byte_count)
+        .map_err(|_| windows_error("Direct3D 11 index buffer read size overflows"))?;
+    let offset32 = u32::try_from(byte_offset)
+        .map_err(|_| windows_error("Direct3D 11 index buffer offset overflows"))?;
+    let raw = scene.resource_raw(buffer)?;
+    let data = read_buffer_region_raw(&scene.device, &scene.context, raw, offset32, bytes32)?;
+    let mut indices = Vec::with_capacity(elements as usize);
+    for chunk in data.chunks_exact(width as usize) {
+        let value = match width {
+            2 => u32::from(u16::from_le_bytes([chunk[0], chunk[1]])),
+            _ => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+        };
+        indices.push(value);
+    }
+    Ok(strip_streamed_vertices(
+        &indices,
+        shape.strip_vertices,
+        restart,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputShape, input_streamed_vertices, strip_streamed_vertices};
+    use super::{StreamPrimitive, StreamPrimitiveKind};
+
+    fn shape(kind: StreamPrimitiveKind, strip_vertices: u32) -> InputShape {
+        InputShape {
+            kind,
+            strip_vertices,
+        }
+    }
+
+    #[test]
+    fn list_streamed_vertices_drop_incomplete_primitives() {
+        assert_eq!(
+            input_streamed_vertices(7, shape(StreamPrimitiveKind::Triangle, 0)),
+            6
+        );
+        assert_eq!(
+            input_streamed_vertices(9, shape(StreamPrimitiveKind::Triangle, 0)),
+            9
+        );
+        assert_eq!(
+            input_streamed_vertices(5, shape(StreamPrimitiveKind::Line, 0)),
+            4
+        );
+        assert_eq!(
+            input_streamed_vertices(4, shape(StreamPrimitiveKind::Point, 0)),
+            4
+        );
+    }
+
+    #[test]
+    fn strip_streamed_vertices_expand_complete_primitives() {
+        assert_eq!(
+            input_streamed_vertices(4, shape(StreamPrimitiveKind::Triangle, 3)),
+            6
+        );
+        assert_eq!(
+            input_streamed_vertices(3, shape(StreamPrimitiveKind::Triangle, 3)),
+            3
+        );
+        assert_eq!(
+            input_streamed_vertices(2, shape(StreamPrimitiveKind::Triangle, 3)),
+            0
+        );
+        assert_eq!(
+            input_streamed_vertices(5, shape(StreamPrimitiveKind::Line, 2)),
+            8
+        );
+    }
+
+    #[test]
+    fn strip_restart_cuts_primitive_runs() {
+        let restart = 0xffff_ffff;
+        assert_eq!(
+            strip_streamed_vertices(&[0, 1, 2, restart, 3, 4, 5], 3, restart),
+            6
+        );
+        assert_eq!(
+            strip_streamed_vertices(&[0, 1, restart, 2, 3, 4], 3, restart),
+            3
+        );
+        assert_eq!(strip_streamed_vertices(&[restart, restart], 3, restart), 0);
+        assert_eq!(
+            strip_streamed_vertices(&[0, 1, 2, 3, restart], 3, restart),
+            6
+        );
+    }
+
+    #[test]
+    fn stream_primitive_shapes_cover_lists() {
+        let _ = StreamPrimitive {
+            kind: StreamPrimitiveKind::Point,
+            strip: false,
+        };
+    }
 }

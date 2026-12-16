@@ -4,6 +4,7 @@ pub mod metadata;
 pub mod module;
 pub mod rdat;
 pub mod reflect;
+pub mod signature;
 pub mod state;
 pub mod text;
 pub mod trace;
