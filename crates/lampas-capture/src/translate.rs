@@ -331,6 +331,7 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
             info.queue_family_index_count,
         ),
         external_handle_types,
+        device_address_alignment: chain_device_address_alignment(info.p_next),
         memory: lampas_model::vulkan::MemoryBinding::default(),
         video_profiles: unsafe {
             crate::video::capture_video_profile_list(info.p_next).unwrap_or_default()
@@ -350,12 +351,39 @@ fn sharing_queue_families(
 }
 
 const VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+const IMAGE_TILING_CONTROL_CREATE_INFO_EXT: i32 = 1_000_687_001;
+const BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE: i32 = 1_000_709_002;
 
 #[repr(C)]
 struct VideoEncodeDownsampledPictureImageCreateInfoRaw {
     s_type: i32,
     p_next: *const std::ffi::c_void,
     downsample_factors: u32,
+}
+
+#[repr(C)]
+struct ImageTilingControlCreateInfoExtRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    tiling_control: u32,
+}
+
+#[repr(C)]
+struct BufferDeviceAddressAlignmentAllocateInfoValveRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    alignment: u32,
+}
+
+pub(crate) fn chain_device_address_alignment(p_next: *const std::ffi::c_void) -> Option<u32> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<BufferDeviceAddressAlignmentAllocateInfoValveRaw>(
+            p_next,
+            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+        )
+    }?;
+    let alignment = unsafe { (*pointer).alignment };
+    (alignment != 0).then_some(alignment)
 }
 
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
@@ -404,6 +432,14 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         )
     }
     .map(|pointer| unsafe { (*pointer).usage.as_raw() });
+    let tiling_control = unsafe {
+        crate::ffi::chain_find::<ImageTilingControlCreateInfoExtRaw>(
+            info.p_next,
+            IMAGE_TILING_CONTROL_CREATE_INFO_EXT,
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).tiling_control })
+    .filter(|control| *control != 0);
     Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
@@ -428,6 +464,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         external_handle_types,
         downsample_factors,
         optical_flow_usage,
+        tiling_control,
         initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
         video_profiles: unsafe {
@@ -3111,6 +3148,52 @@ pub fn variable_descriptor_counts(info: &vk::DescriptorSetAllocateInfo<'_>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_device_address_alignment_and_image_tiling_control() {
+        let alignment = BufferDeviceAddressAlignmentAllocateInfoValveRaw {
+            s_type: BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+            p_next: std::ptr::null(),
+            alignment: 0x10000,
+        };
+        assert_eq!(
+            chain_device_address_alignment(
+                (&alignment as *const BufferDeviceAddressAlignmentAllocateInfoValveRaw).cast()
+            ),
+            Some(0x10000)
+        );
+        let zero = BufferDeviceAddressAlignmentAllocateInfoValveRaw {
+            s_type: BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+            p_next: std::ptr::null(),
+            alignment: 0,
+        };
+        assert_eq!(
+            chain_device_address_alignment(
+                (&zero as *const BufferDeviceAddressAlignmentAllocateInfoValveRaw).cast()
+            ),
+            None
+        );
+        let info = vk::BufferCreateInfo {
+            p_next: (&alignment as *const BufferDeviceAddressAlignmentAllocateInfoValveRaw).cast(),
+            ..Default::default()
+        };
+        assert_eq!(super::buffer(&info).device_address_alignment, Some(0x10000));
+
+        let tiling = ImageTilingControlCreateInfoExtRaw {
+            s_type: IMAGE_TILING_CONTROL_CREATE_INFO_EXT,
+            p_next: std::ptr::null(),
+            tiling_control: 2,
+        };
+        let info = vk::ImageCreateInfo {
+            p_next: (&tiling as *const ImageTilingControlCreateInfoExtRaw).cast(),
+            ..Default::default()
+        };
+        assert_eq!(super::image(&info).tiling_control, Some(2));
+        assert_eq!(
+            super::image(&vk::ImageCreateInfo::default()).tiling_control,
+            None
+        );
+    }
 
     #[test]
     fn translated_sampler_image_pipeline_mapping_and_queue_state_matches_source() {

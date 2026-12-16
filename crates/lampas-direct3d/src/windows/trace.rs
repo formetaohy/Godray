@@ -78,6 +78,10 @@ fn supports_dxbc_stage(stage: TraceStage) -> bool {
     )
 }
 
+fn supports_mesh_stage(stage: TraceStage) -> bool {
+    matches!(stage, TraceStage::Task | TraceStage::Mesh)
+}
+
 fn supports_ray_stage(stage: TraceStage) -> bool {
     matches!(
         stage,
@@ -115,7 +119,9 @@ fn stream_stage_shader(stream: &md::StreamPipeline, stage: TraceStage) -> Option
             | (TraceStage::TessellationEvaluation, md::PipelineSubobject::DomainShader(bytes))
             | (TraceStage::Geometry, md::PipelineSubobject::GeometryShader(bytes))
             | (TraceStage::Fragment, md::PipelineSubobject::PixelShader(bytes))
-            | (TraceStage::Compute, md::PipelineSubobject::ComputeShader(bytes)) => {
+            | (TraceStage::Compute, md::PipelineSubobject::ComputeShader(bytes))
+            | (TraceStage::Task, md::PipelineSubobject::AmplificationShader(bytes))
+            | (TraceStage::Mesh, md::PipelineSubobject::MeshShader(bytes)) => {
                 Some(bytes.as_slice())
             }
             _ => None,
@@ -598,9 +604,9 @@ pub(super) fn plan_trace(
     export: Option<&str>,
     capacity: u32,
 ) -> Result<TracePlan, Error> {
-    if !supports_dxbc_stage(stage) && !supports_ray_stage(stage) {
+    if !supports_dxbc_stage(stage) && !supports_mesh_stage(stage) && !supports_ray_stage(stage) {
         return Err(windows_error(format!(
-            "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute and ray tracing stages, not {}",
+            "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute, task, mesh and ray tracing stages, not {}",
             stage.name()
         )));
     }
@@ -656,8 +662,20 @@ pub(super) fn plan_trace(
                 "Direct3D 12 compute shader trace requires a dispatch event, but event {event} is not a dispatch"
             )));
         }
+        TraceStage::Mesh | TraceStage::Task
+            if !matches!(
+                command,
+                md::Command::DispatchMesh { .. } | md::Command::ExecuteIndirect { .. }
+            ) =>
+        {
+            return Err(windows_error(format!(
+                "Direct3D 12 {} shader trace requires a DispatchMesh event, but event {event} is not a mesh dispatch",
+                stage.name()
+            )));
+        }
         stage
             if is_graphics_stage(stage)
+                && !matches!(stage, TraceStage::Task | TraceStage::Mesh)
                 && !matches!(
                     command,
                     md::Command::DrawInstanced { .. }

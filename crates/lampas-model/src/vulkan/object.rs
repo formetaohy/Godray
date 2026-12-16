@@ -406,6 +406,7 @@ pub struct Buffer {
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
     pub external_handle_types: u32,
+    pub device_address_alignment: Option<u32>,
     pub memory: MemoryBinding,
     pub video_profiles: Vec<VideoProfile>,
 }
@@ -430,6 +431,7 @@ impl Buffer {
             Ok(())
         })?;
         writer.u32(self.external_handle_types);
+        put_option_u32(writer, self.device_address_alignment);
         self.memory.encode(writer);
         put_vec(writer, &self.video_profiles, |writer, profile| {
             profile.encode(writer);
@@ -447,6 +449,7 @@ impl Buffer {
             sharing_mode: reader.u32()?,
             queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
             external_handle_types: reader.u32()?,
+            device_address_alignment: get_option_u32(reader)?,
             memory: MemoryBinding::decode(reader)?,
             video_profiles: get_vec(reader, VideoProfile::decode)?,
         })
@@ -511,6 +514,7 @@ pub struct Image {
     pub external_handle_types: u32,
     pub downsample_factors: Option<u32>,
     pub optical_flow_usage: Option<u32>,
+    pub tiling_control: Option<u32>,
     pub initial_layout: u32,
     pub memory: MemoryBinding,
     pub video_profiles: Vec<VideoProfile>,
@@ -574,6 +578,7 @@ impl Image {
         writer.u32(self.external_handle_types);
         put_option_u32(writer, self.downsample_factors);
         put_option_u32(writer, self.optical_flow_usage);
+        put_option_u32(writer, self.tiling_control);
         writer.u32(self.initial_layout);
         self.memory.encode(writer);
         put_vec(writer, &self.video_profiles, |writer, profile| {
@@ -641,6 +646,7 @@ impl Image {
             external_handle_types: reader.u32()?,
             downsample_factors: get_option_u32(reader)?,
             optical_flow_usage: get_option_u32(reader)?,
+            tiling_control: get_option_u32(reader)?,
             initial_layout: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
             video_profiles: get_vec(reader, VideoProfile::decode)?,
@@ -3371,6 +3377,7 @@ pub struct Memory {
     pub memory_type_index: u32,
     pub dedicated: Option<DedicatedMemory>,
     pub external: Option<ExternalMemory>,
+    pub device_address_alignment: Option<u32>,
 }
 
 impl Memory {
@@ -3388,6 +3395,7 @@ impl Memory {
             }
             None => writer.bool(false),
         }
+        put_option_u32(writer, self.device_address_alignment);
         Ok(())
     }
 
@@ -3400,6 +3408,7 @@ impl Memory {
                 true => Some(ExternalMemory::decode(reader)?),
                 false => None,
             },
+            device_address_alignment: get_option_u32(reader)?,
         })
     }
 }

@@ -411,6 +411,137 @@ fn decodes_instance_pointer_arrays_and_offset_instances() {
 }
 
 #[test]
+fn decodes_mid_level_instances_and_flattens_transforms_in_obj() {
+    let mut contents = BTreeMap::new();
+    contents.insert(
+        id(10),
+        floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    );
+    contents.insert(
+        id(11),
+        instance(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 200.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            0,
+            0xff,
+            0,
+            0,
+            0x1000,
+        ),
+    );
+    contents.insert(
+        id(12),
+        instance(
+            [
+                [1.0, 0.0, 0.0, 100.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            0,
+            0xff,
+            0,
+            0,
+            0x2000,
+        ),
+    );
+    let input = Input {
+        frame: 1,
+        structures: vec![
+            StructureInput {
+                event: 1,
+                key: key(1, 0),
+                kind: StructureKind::BottomLevel,
+                flags: 0,
+                geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
+                    flags: 0,
+                    vertex: Some(BufferStride {
+                        buffer: id(10),
+                        offset: 0,
+                        stride: 12,
+                    }),
+                    vertex_format: PixelFormat::R32G32B32Sfloat,
+                    index: None,
+                    transform: None,
+                    primitive_count: 1,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                    indirect: false,
+                })],
+                instances: None,
+                source: None,
+            },
+            StructureInput {
+                event: 2,
+                key: key(2, 0),
+                kind: StructureKind::MidLevel,
+                flags: 0,
+                geometries: Vec::new(),
+                instances: Some(InstancesInput {
+                    data: BufferSlice {
+                        buffer: id(11),
+                        offset: 0,
+                    },
+                    count: 1,
+                    primitive_offset: 0,
+                    array_of_pointers: false,
+                    indirect: false,
+                }),
+                source: None,
+            },
+            StructureInput {
+                event: 3,
+                key: key(3, 0),
+                kind: StructureKind::TopLevel,
+                flags: 0,
+                geometries: Vec::new(),
+                instances: Some(InstancesInput {
+                    data: BufferSlice {
+                        buffer: id(12),
+                        offset: 0,
+                    },
+                    count: 1,
+                    primitive_offset: 0,
+                    array_of_pointers: false,
+                    indirect: false,
+                }),
+                source: None,
+            },
+        ],
+        references: BTreeMap::from([(0x1000, key(1, 0)), (0x2000, key(2, 0))]),
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    assert_eq!(scene.structures[1].kind, StructureKind::MidLevel);
+    assert_eq!(scene.structures[1].instances.len(), 1);
+    let report = lampas_query::adapter::acceleration::report(
+        &scene,
+        lampas_query::adapter::acceleration::Selection::default(),
+    );
+    assert!(report.contains("structure 2 offset 0 kind mid"), "{report}");
+    let path = std::env::temp_dir().join(format!(
+        "lampas-query-acceleration-mid-{}.obj",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    lampas_query::adapter::acceleration::write_obj(
+        &scene,
+        lampas_query::adapter::acceleration::Selection::default(),
+        &path,
+        false,
+    )
+    .unwrap();
+    let obj = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(obj.contains("v 100 200 0"), "{obj}");
+    assert!(obj.contains("v 101 200 0"), "{obj}");
+    assert!(obj.contains("v 100 201 0"), "{obj}");
+}
+
+#[test]
 fn decodes_update_builds_and_selects_latest_structure() {
     let mut contents = BTreeMap::new();
     contents.insert(

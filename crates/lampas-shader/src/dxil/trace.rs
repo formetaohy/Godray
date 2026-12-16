@@ -126,7 +126,14 @@ fn instrument_module(
         counter_address: (capacity + 1) * RECORD_BYTES,
         type_defs: &type_defs,
     };
-    module.transform_function(&entry_symbol, &handle_lines, &guard, &mut emitter)?;
+    let preserve_control_flow = invocation.stage() == TraceStage::Task;
+    module.transform_function(
+        &entry_symbol,
+        &handle_lines,
+        &guard,
+        &mut emitter,
+        preserve_control_flow,
+    )?;
     let points = emitter.points;
     if !points.is_empty() {
         module.ensure_declaration(
@@ -914,7 +921,9 @@ impl ModuleText {
         let mut lines = Vec::new();
         let mut conditions = Vec::new();
         match invocation {
-            Invocation::Compute { x, y, z } => {
+            Invocation::Compute { x, y, z }
+            | Invocation::Task { x, y, z }
+            | Invocation::Mesh { x, y, z } => {
                 self.ensure_declaration(
                     "declare i32 @dx.op.threadId.i32(i32, i32)",
                     "nounwind readnone",
@@ -1103,12 +1112,6 @@ impl ModuleText {
                     conditions.push(name);
                 }
             }
-            Invocation::Task { .. } | Invocation::Mesh { .. } => {
-                return Err(Error::DxilUnsupported(format!(
-                    "stage {} cannot be traced through DXIL",
-                    invocation.stage().name()
-                )));
-            }
         }
         let mut current = conditions
             .first()
@@ -1138,6 +1141,7 @@ impl ModuleText {
         handle: &[String],
         guard: &[String],
         emitter: &mut Emitter<'_>,
+        preserve_control_flow: bool,
     ) -> Result<()> {
         let start = self
             .body
@@ -1176,42 +1180,101 @@ impl ModuleText {
         }
         body.extend(handle.iter().cloned());
         body.extend(guard.iter().cloned());
-        body.push("  br i1 %tr.gm, label %tr.body, label %tr.reject".to_owned());
-        body.push("tr.reject:".to_owned());
-        body.push("  ret void".to_owned());
-        body.push("tr.body:".to_owned());
-        let mut phi_code = Vec::new();
-        for line in code {
-            let is_phi = line.trim_start().starts_with('%')
-                && line
-                    .split_once(" = ")
-                    .is_some_and(|(_, rest)| rest.starts_with("phi "));
-            if is_phi {
-                let fixed = line
-                    .replace(", %0 ]", ", %tr.body ]")
-                    .replace(", %0]", ", %tr.body]");
-                body.push(fixed);
-                if let Some(code) = emitter.instruction(&line) {
-                    phi_code.extend(code);
+        if preserve_control_flow {
+            let mut trace_blocks = 0u32;
+            let mut pending = Vec::new();
+            let mut block_label = Some("0".to_owned());
+            let mut split_predecessors = Vec::new();
+            for line in code {
+                let trimmed = line.trim_start();
+                if let Some(number) = label_comment_number(trimmed) {
+                    body.push(line);
+                    block_label = Some(number.to_string());
+                    continue;
                 }
-                continue;
+                if is_terminator(trimmed) {
+                    if !pending.is_empty() {
+                        let label = append_trace_block(
+                            &mut body,
+                            std::mem::take(&mut pending),
+                            &mut trace_blocks,
+                        );
+                        if let Some(old) = &block_label {
+                            split_predecessors.push((old.clone(), label));
+                        }
+                    }
+                    body.push(line);
+                    continue;
+                }
+                body.push(line.clone());
+                if let Some(code) = emitter.instruction(&line) {
+                    pending.extend(code);
+                }
+            }
+            if !pending.is_empty() {
+                let label = append_trace_block(&mut body, pending, &mut trace_blocks);
+                if let Some(old) = block_label {
+                    split_predecessors.push((old, label));
+                }
+            }
+            for line in &mut body {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with('%')
+                    && trimmed
+                        .split_once(" = ")
+                        .is_some_and(|(_, rest)| rest.starts_with("phi "))
+                {
+                    for (old, new) in &split_predecessors {
+                        *line = line
+                            .replace(&format!(", %{old} ]"), &format!(", {new} ]"))
+                            .replace(&format!(", %{old}]"), &format!(", {new}]"));
+                    }
+                }
+            }
+        } else {
+            body.push("  br i1 %tr.gm, label %tr.body, label %tr.reject".to_owned());
+            body.push("tr.reject:".to_owned());
+            body.push("  ret void".to_owned());
+            body.push("tr.body:".to_owned());
+            let mut phi_code = Vec::new();
+            for line in code {
+                let is_phi = line.trim_start().starts_with('%')
+                    && line
+                        .split_once(" = ")
+                        .is_some_and(|(_, rest)| rest.starts_with("phi "));
+                if is_phi {
+                    let fixed = line
+                        .replace(", %0 ]", ", %tr.body ]")
+                        .replace(", %0]", ", %tr.body]");
+                    body.push(fixed);
+                    if let Some(code) = emitter.instruction(&line) {
+                        phi_code.extend(code);
+                    }
+                    continue;
+                }
+                if !phi_code.is_empty() {
+                    body.append(&mut phi_code);
+                }
+                body.push(line.clone());
+                if let Some(code) = emitter.instruction(&line) {
+                    body.extend(code);
+                }
             }
             if !phi_code.is_empty() {
                 body.append(&mut phi_code);
             }
-            body.push(line.clone());
-            if let Some(code) = emitter.instruction(&line) {
-                body.extend(code);
-            }
-        }
-        if !phi_code.is_empty() {
-            body.append(&mut phi_code);
         }
         let mut mapping = BTreeMap::new();
         let mut next = 1u32;
         for line in &body {
             let trimmed = line.trim_start();
-            if let Some((result, _)) = parse_assignment(trimmed)
+            if let Some(number) = label_comment_number(trimmed) {
+                mapping.entry(number).or_insert_with(|| {
+                    let assigned = next;
+                    next += 1;
+                    assigned
+                });
+            } else if let Some((result, _)) = parse_assignment(trimmed)
                 && let Some(number) = result.strip_prefix('%')
                 && !number.is_empty()
                 && number.bytes().all(|byte| byte.is_ascii_digit())
@@ -1226,6 +1289,11 @@ impl ModuleText {
         }
         if mapping.iter().any(|(old, new)| old != new) {
             for line in &mut body {
+                if let Some(number) = label_comment_number(line.trim_start())
+                    && let Some(new) = mapping.get(&number)
+                {
+                    *line = replace_label_comment_number(line, *new);
+                }
                 *line = renumber_numbers(line, &mapping);
             }
             for point in &mut emitter.points {
@@ -1274,6 +1342,42 @@ struct SignatureElement {
     name: String,
     node: u32,
     fields: Vec<String>,
+}
+
+fn append_trace_block(body: &mut Vec<String>, code: Vec<String>, index: &mut u32) -> String {
+    let id = *index;
+    *index += 1;
+    body.push(format!(
+        "  br i1 %tr.gm, label %tr.trace.{id}, label %tr.skip.{id}"
+    ));
+    body.push(format!("tr.trace.{id}:"));
+    body.extend(code);
+    body.push(format!("  br label %tr.skip.{id}"));
+    body.push(format!("tr.skip.{id}:"));
+    format!("%tr.skip.{id}")
+}
+
+fn label_comment_number(trimmed: &str) -> Option<u32> {
+    let rest = trimmed.strip_prefix("; <label>:")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
+fn replace_label_comment_number(line: &str, number: u32) -> String {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let Some(rest) = line.trim_start().strip_prefix("; <label>:") else {
+        return line.to_owned();
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    format!("{indent}; <label>:{number}{}", &rest[digits..])
+}
+
+fn is_terminator(trimmed: &str) -> bool {
+    trimmed.starts_with("br ")
+        || trimmed.starts_with("switch ")
+        || trimmed.starts_with("unreachable")
+        || trimmed == "ret"
+        || trimmed.starts_with("ret ")
 }
 
 fn float_literal(value: f32) -> String {
@@ -2015,6 +2119,77 @@ attributes #2 = { nounwind }
         assert_eq!(result.points[1].instruction, "%3 = mul i32 %2, 3");
         assert_eq!(result.points[2].instruction, "%4 = add i32 %3, 7");
         assert!(result.ir.contains("atomicBinOp.i32(i32 78"));
+    }
+
+    #[test]
+    fn instruments_branchy_task_shader_without_skipping_dispatch_flow() {
+        let body = r#"define void @main() {
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %2 = call i32 @dx.op.threadId.i32(i32 93, i32 0)
+  %3 = icmp eq i32 %2, 0
+  br i1 %3, label %4, label %6
+
+; <label>:4                                       ; preds = %0
+  %5 = add i32 %2, 1
+  br label %8
+
+; <label>:6                                       ; preds = %0
+  %7 = add i32 %2, 2
+  br label %8
+
+; <label>:8                                       ; preds = %6, %4
+  %9 = phi i32 [ %5, %4 ], [ %7, %6 ]
+  %10 = add i32 %9, 3
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %1, i32 0, i32 undef, i32 %10, i32 undef, i32 undef, i32 undef, i8 1)
+  ret void
+}"#;
+        let original = COMPUTE_IR
+            .split_once("define void @main() {")
+            .expect("function")
+            .1
+            .split_once("}\n")
+            .expect("function end")
+            .0;
+        let original = format!("define void @main() {{{original}}}");
+        let ir = COMPUTE_IR
+            .replace(&original, body)
+            .replace("!\"cs\", i32 6, i32 0", "!\"as\", i32 6, i32 6");
+        let result = instrument(&ir, Invocation::Task { x: 1, y: 0, z: 0 }, 8, 0)
+            .expect("instrumented task shader");
+        assert!(!result.ir.contains("tr.reject:"));
+        assert!(result.ir.contains("; <label>:4"));
+        assert!(result.ir.contains("%9 = phi i32 [ %5, %tr.skip.1 ]"));
+        assert!(result.ir.contains("[ %7, %tr.skip.2 ]"));
+        assert!(result.ir.contains("tr.trace.0:"));
+        assert!(result.ir.contains("tr.trace.3:"));
+        assert!(
+            result
+                .points
+                .iter()
+                .any(|point| { point.instruction == "%10 = add i32 %9, 3" })
+        );
+    }
+
+    #[test]
+    fn instruments_mesh_and_task_dispatch_invocations() {
+        for (profile, invocation) in [
+            (
+                "!\"ms\", i32 6, i32 6",
+                Invocation::Mesh { x: 2, y: 3, z: 0 },
+            ),
+            (
+                "!\"as\", i32 6, i32 6",
+                Invocation::Task { x: 4, y: 5, z: 1 },
+            ),
+        ] {
+            let ir = COMPUTE_IR.replace("!\"cs\", i32 6, i32 0", profile);
+            let result = instrument(&ir, invocation, 8, 0).expect("instrumented dispatch shader");
+            assert!(result.points.len() >= 2);
+            assert!(result.ir.contains("dx.op.threadId.i32(i32 93, i32 0)"));
+            assert!(result.ir.contains("dx.op.threadId.i32(i32 93, i32 1)"));
+            assert!(result.ir.contains("dx.op.threadId.i32(i32 93, i32 2)"));
+            assert!(result.ir.contains("%tr.gm = and i1"));
+        }
     }
 
     #[test]

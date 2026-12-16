@@ -325,6 +325,7 @@ fn vulkan_stack_reports_command_and_resource_module_offsets() {
                     sharing_mode: 0,
                     queue_families: Vec::new(),
                     external_handle_types: 0,
+                    device_address_alignment: None,
                     memory: MemoryBinding::default(),
                     video_profiles: Vec::new(),
                 })),

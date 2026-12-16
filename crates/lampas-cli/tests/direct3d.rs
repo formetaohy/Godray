@@ -2484,7 +2484,7 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
 }
 
 #[test]
-fn shader_trace_rejects_unsupported_direct3d_stage() {
+fn shader_trace_accepts_direct3d_mesh_stage_and_reports_event_mismatch() {
     let dir = TempDir::new("trace-stage");
     let capture = dir.path().join("capture.lmp");
     write_direct3d_capture(&capture, None);
@@ -2494,7 +2494,14 @@ fn shader_trace_rejects_unsupported_direct3d_stage() {
     ));
     assert_failure(
         &reply,
-        "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute and ray tracing stages",
+        "Direct3D 12 mesh shader trace requires a DispatchMesh event, but event 1 is not a mesh dispatch",
+    );
+    let reply = run_command(format!(
+        "shader-trace {quoted_capture} 1 --stage task --invocation 0 0 0"
+    ));
+    assert_failure(
+        &reply,
+        "Direct3D 12 task shader trace requires a DispatchMesh event, but event 1 is not a mesh dispatch",
     );
     let reply = run_command(format!("shader-trace {quoted_capture} 1 --stage vertex"));
     assert_failure(&reply, "vertex tracing requires --vertex");

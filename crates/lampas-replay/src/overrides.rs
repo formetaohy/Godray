@@ -271,6 +271,8 @@ mod tests {
             sharing_mode: 0,
             queue_families: Vec::new(),
             external_handle_types: 0,
+            device_address_alignment: None,
+
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
         })
@@ -423,6 +425,7 @@ mod tests {
             external_handle_types: 0,
             downsample_factors: None,
             optical_flow_usage: None,
+            tiling_control: None,
             initial_layout: 0,
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),

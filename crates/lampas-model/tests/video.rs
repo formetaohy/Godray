@@ -132,6 +132,7 @@ fn sample_image() -> Image {
         external_handle_types: 0,
         downsample_factors: None,
         optical_flow_usage: None,
+        tiling_control: None,
         initial_layout: 0,
         memory: MemoryBinding::default(),
         video_profiles: Vec::new(),
@@ -760,6 +761,7 @@ fn query_pool_video_encode_feedback_round_trips() {
         statistics: 0,
         video_profile: Some(all_profiles().remove(1)),
         video_encode_feedback: Some(0x1 | 0x2 | 0x8 | 0x200),
+        video_encode_per_partition_feedback: Some((4, 0x1 | 0x2 | 0x4)),
     };
     assert_eq!(pool.counters(), 4);
     assert_eq!(
@@ -779,6 +781,10 @@ fn query_pool_video_encode_feedback_round_trips() {
     assert_eq!(decoded.count, pool.count);
     assert_eq!(decoded.video_profile, pool.video_profile);
     assert_eq!(decoded.video_encode_feedback, pool.video_encode_feedback);
+    assert_eq!(
+        decoded.video_encode_per_partition_feedback,
+        Some((4, 0x1 | 0x2 | 0x4))
+    );
     assert_eq!(decoded.counters(), 4);
     assert_eq!(decoded.counter_names(), pool.counter_names());
 }
@@ -794,6 +800,7 @@ fn buffer_and_image_round_trip_video_profiles() {
         sharing_mode: 0,
         queue_families: Vec::new(),
         external_handle_types: 0,
+        device_address_alignment: Some(0x10000),
         memory: MemoryBinding::default(),
         video_profiles: profiles.clone(),
     };
@@ -801,6 +808,7 @@ fn buffer_and_image_round_trip_video_profiles() {
         panic!("expected buffer");
     };
     assert_eq!(decoded.video_profiles, profiles);
+    assert_eq!(decoded.device_address_alignment, Some(0x10000));
 
     let image = Image {
         video_profiles: profiles.clone(),

@@ -13,9 +13,13 @@ pub enum Error {
     )]
     AccelerationInstanceReference { reference: u64 },
     #[error(
-        "acceleration structure {id}@{offset} referenced by a top-level instance was not built in this frame"
+        "acceleration structure {id}@{offset} referenced by an instance was not built in this frame or has the wrong kind"
     )]
     AccelerationReferencedStructure { id: u32, offset: u64 },
+    #[error(
+        "acceleration structure {id}@{offset} nests deeper than two mid-level acceleration structure levels"
+    )]
+    AccelerationInstanceDepth { id: u32, offset: u64 },
     #[error("{0}")]
     VulkanGeometry(#[from] lampas_frame::geometry::Error),
     #[error("{0}")]

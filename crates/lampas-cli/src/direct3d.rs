@@ -587,6 +587,8 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 crate::ShaderTraceArg::Geometry => lampas_shader::trace::TraceStage::Geometry,
                 crate::ShaderTraceArg::Fragment => lampas_shader::trace::TraceStage::Fragment,
                 crate::ShaderTraceArg::Compute => lampas_shader::trace::TraceStage::Compute,
+                crate::ShaderTraceArg::Task => lampas_shader::trace::TraceStage::Task,
+                crate::ShaderTraceArg::Mesh => lampas_shader::trace::TraceStage::Mesh,
                 crate::ShaderTraceArg::RayGeneration => {
                     lampas_shader::trace::TraceStage::RayGeneration
                 }
@@ -597,12 +599,6 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 crate::ShaderTraceArg::ClosestHit => lampas_shader::trace::TraceStage::ClosestHit,
                 crate::ShaderTraceArg::Miss => lampas_shader::trace::TraceStage::Miss,
                 crate::ShaderTraceArg::Callable => lampas_shader::trace::TraceStage::Callable,
-                _ => {
-                    return Err(Error::Direct3D(FileError::Windows(
-                        "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute and ray tracing stages"
-                            .to_owned(),
-                    )));
-                }
             };
             if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
                 return Err(Error::ShaderTraceRecords {

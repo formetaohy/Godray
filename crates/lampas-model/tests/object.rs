@@ -52,6 +52,7 @@ fn sample_image() -> Image {
         external_handle_types: 4,
         downsample_factors: Some(0x15),
         optical_flow_usage: Some(0x2),
+        tiling_control: Some(2),
         initial_layout: 5,
         memory: MemoryBinding {
             memory: Some(ObjectId::from_raw(9)),
@@ -152,12 +153,14 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
             }),
             origin: Some(ObjectId::from_raw(11)),
         }),
+        device_address_alignment: Some(0x10000),
     };
     let Object::Memory(decoded) = round_trip_object(Object::Memory(memory)) else {
         panic!("expected memory object");
     };
     assert_eq!(decoded.allocation_size, 4096);
     assert_eq!(decoded.memory_type_index, 3);
+    assert_eq!(decoded.device_address_alignment, Some(0x10000));
     assert_eq!(
         decoded.dedicated,
         Some(DedicatedMemory::Buffer(ObjectId::from_raw(9)))
@@ -186,12 +189,14 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
         memory_type_index: 0,
         dedicated: None,
         external: None,
+        device_address_alignment: None,
     };
     let Object::Memory(decoded) = round_trip_object(Object::Memory(plain)) else {
         panic!("expected memory object");
     };
     assert!(decoded.external.is_none());
     assert!(decoded.dedicated.is_none());
+    assert!(decoded.device_address_alignment.is_none());
 
     let layout = Object::DescriptorSetLayout(DescriptorSetLayout {
         flags: 0x4,
@@ -243,6 +248,7 @@ fn buffer_round_trips_extended_usage_flags() {
         sharing_mode: 0,
         queue_families: Vec::new(),
         external_handle_types: 0,
+        device_address_alignment: Some(0x10000),
         memory: MemoryBinding::default(),
         video_profiles: Vec::new(),
     };
@@ -253,6 +259,7 @@ fn buffer_round_trips_extended_usage_flags() {
         panic!("expected buffer object");
     };
     assert_eq!(decoded.usage, 0x1_0002_0123);
+    assert_eq!(decoded.device_address_alignment, Some(0x10000));
     assert!(decoded.usage_flags2);
 }
 
@@ -374,6 +381,7 @@ fn object_decode_rejects_unknown_tags_out_of_range_fields_and_missing_dimensions
             }),
             origin: None,
         }),
+        device_address_alignment: None,
     };
     let mut writer = Writer::new();
     Object::Memory(memory).encode(&mut writer).unwrap();
@@ -547,6 +555,7 @@ fn tensor_objects_views_descriptors_and_dedicated_memory_round_trip() {
         memory_type_index: 2,
         dedicated: Some(DedicatedMemory::Tensor(ObjectId::from_raw(12))),
         external: None,
+        device_address_alignment: None,
     };
     let Object::Memory(decoded) = round_trip_object(Object::Memory(memory)) else {
         panic!("expected memory object");

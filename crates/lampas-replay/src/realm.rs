@@ -8,6 +8,15 @@ use lampas_model::vulkan::SamplerCustomBorderColor;
 use crate::device::{DevicePlan, Profile};
 use crate::error::{Error, check};
 
+const BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE: i32 = 1_000_709_002;
+
+#[repr(C)]
+struct BufferDeviceAddressAlignmentAllocateInfoValve {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    alignment: u32,
+}
+
 struct BorderColorTable {
     registered: BTreeMap<u32, ([u32; 4], u32)>,
     private: BTreeMap<u32, ([u32; 4], u32)>,
@@ -665,7 +674,15 @@ impl Realm {
         dedicated: Option<vk::MemoryDedicatedAllocateInfo<'_>>,
         device_address: bool,
     ) -> Result<vk::DeviceMemory, Error> {
-        self.allocate_memory_with(size, memory_type, dedicated, device_address, None, None)
+        self.allocate_memory_with(
+            size,
+            memory_type,
+            dedicated,
+            device_address,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn allocate_memory_tensor_dedicated(
@@ -675,7 +692,15 @@ impl Realm {
         tensor: u64,
         device_address: bool,
     ) -> Result<vk::DeviceMemory, Error> {
-        self.allocate_memory_with(size, memory_type, None, device_address, None, Some(tensor))
+        self.allocate_memory_with(
+            size,
+            memory_type,
+            None,
+            device_address,
+            None,
+            Some(tensor),
+            None,
+        )
     }
 
     pub fn allocate_memory_with(
@@ -686,6 +711,7 @@ impl Realm {
         device_address: bool,
         external: Option<crate::external::Allocation>,
         tensor_dedicated: Option<u64>,
+        address_alignment: Option<u32>,
     ) -> Result<vk::DeviceMemory, Error> {
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -763,7 +789,17 @@ impl Realm {
                 as *const lampas_model::vulkan::tensor::MemoryDedicatedAllocateInfoTensorArm)
                 .cast();
         }
-        if device_address {
+        let mut alignment =
+            address_alignment.map(|alignment| BufferDeviceAddressAlignmentAllocateInfoValve {
+                s_type: BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+                p_next: std::ptr::null(),
+                alignment,
+            });
+        if let Some(raw) = alignment.as_mut() {
+            raw.p_next = chain;
+            chain = (raw as *const BufferDeviceAddressAlignmentAllocateInfoValve).cast();
+        }
+        if device_address || address_alignment.is_some() {
             flags.p_next = chain;
             chain = (&flags as *const vk::MemoryAllocateFlagsInfo<'_>).cast();
         }

@@ -3882,6 +3882,18 @@ fn prepare_trace(
                             replaced = true;
                             true
                         }
+                        md::PipelineSubobject::AmplificationShader(bytes)
+                            if stage == TraceStage::Task =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        md::PipelineSubobject::MeshShader(bytes) if stage == TraceStage::Mesh => {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
                         _ => true,
                     });
                     if !replaced {

@@ -59,6 +59,8 @@ fn base_capture() -> Capture {
             sharing_mode: 0,
             queue_families: Vec::new(),
             external_handle_types: 0,
+            device_address_alignment: None,
+
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
         }),
@@ -318,6 +320,8 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             external_handle_types: 0,
             downsample_factors: None,
             optical_flow_usage: None,
+            tiling_control: None,
+
             initial_layout: 1,
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
@@ -483,6 +487,8 @@ fn memory_indirect_and_decompression_commands_drive_frame_edges() {
                 sharing_mode: 0,
                 queue_families: Vec::new(),
                 external_handle_types: 0,
+                device_address_alignment: None,
+
                 memory: MemoryBinding::default(),
                 video_profiles: Vec::new(),
             }),
@@ -728,6 +734,8 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
                 external_handle_types: 0,
                 downsample_factors: None,
                 optical_flow_usage: Some(1),
+                tiling_control: None,
+
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
                 video_profiles: Vec::new(),
@@ -893,6 +901,8 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             external_handle_types: 0,
             downsample_factors: None,
             optical_flow_usage: None,
+            tiling_control: None,
+
             initial_layout: 0,
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
@@ -951,6 +961,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             memory_type_index: 0,
             dedicated: None,
             external: None,
+            device_address_alignment: None,
         }),
     );
     submit(
@@ -1398,6 +1409,8 @@ fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
                 sharing_mode: 0,
                 queue_families: Vec::new(),
                 external_handle_types: 0,
+                device_address_alignment: None,
+
                 memory: MemoryBinding::default(),
                 video_profiles: Vec::new(),
             }),
@@ -1897,6 +1910,8 @@ fn execution_graph_binds_dispatches_and_records_scratch_and_indirect_edges() {
                 sharing_mode: 0,
                 queue_families: Vec::new(),
                 external_handle_types: 0,
+                device_address_alignment: None,
+
                 memory: MemoryBinding::default(),
                 video_profiles: Vec::new(),
             }),

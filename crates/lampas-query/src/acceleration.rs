@@ -13,6 +13,7 @@ pub struct StructureKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructureKind {
     TopLevel,
+    MidLevel,
     BottomLevel,
 }
 
@@ -20,6 +21,7 @@ impl StructureKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::TopLevel => "top",
+            Self::MidLevel => "mid",
             Self::BottomLevel => "bottom",
         }
     }
@@ -465,7 +467,7 @@ impl<C: Contents> Decoder<'_, C> {
         let mut geometries = Vec::new();
         let mut instances = Vec::new();
         match input.kind {
-            StructureKind::TopLevel => {
+            StructureKind::TopLevel | StructureKind::MidLevel => {
                 let source = input
                     .instances
                     .as_ref()

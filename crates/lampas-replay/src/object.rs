@@ -43,12 +43,28 @@ struct CuModuleTexturingModeCreateInfoNvx {
 }
 
 const STRUCTURE_TYPE_VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+const IMAGE_TILING_CONTROL_CREATE_INFO_EXT: i32 = 1_000_687_001;
+const BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE: i32 = 1_000_709_002;
 
 #[repr(C)]
 struct DownsampledPictureImageCreateInfoRaw {
     s_type: i32,
     p_next: *const std::ffi::c_void,
     downsample_factors: u32,
+}
+
+#[repr(C)]
+struct ImageTilingControlCreateInfoExtRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    tiling_control: u32,
+}
+
+#[repr(C)]
+struct BufferDeviceAddressAlignmentAllocateInfoValve {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    alignment: u32,
 }
 
 pub fn preserved_store(op: u32) -> u32 {
@@ -397,6 +413,7 @@ fn allocate_dedicated(
                 memory_type,
                 Some(dedicated),
                 device_address,
+                None,
                 None,
                 None,
             )?
@@ -2506,6 +2523,17 @@ impl Scene {
         if let Some(profiles) = video_profiles.as_mut() {
             info.p_next = profiles.attach(info.p_next);
         }
+        let mut alignment = buffer.device_address_alignment.map(|alignment| {
+            BufferDeviceAddressAlignmentAllocateInfoValve {
+                s_type: BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
+                p_next: std::ptr::null(),
+                alignment,
+            }
+        });
+        if let Some(raw) = alignment.as_mut() {
+            raw.p_next = info.p_next;
+            info.p_next = (raw as *const BufferDeviceAddressAlignmentAllocateInfoValve).cast();
+        }
         let handle = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
@@ -2766,6 +2794,7 @@ impl Scene {
             device_address,
             allocation,
             tensor_dedicated,
+            memory.device_address_alignment,
         )?;
         if export_required {
             if export_handle.is_none() && !self.external_fallback_warned {
@@ -3325,6 +3354,18 @@ impl Scene {
         };
         if let Some(profiles) = video_profiles.as_mut() {
             create.p_next = profiles.attach(create.p_next);
+        }
+        let mut tiling_control =
+            image
+                .tiling_control
+                .map(|tiling_control| ImageTilingControlCreateInfoExtRaw {
+                    s_type: IMAGE_TILING_CONTROL_CREATE_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    tiling_control,
+                });
+        if let Some(raw) = tiling_control.as_mut() {
+            raw.p_next = create.p_next;
+            create.p_next = (raw as *const ImageTilingControlCreateInfoExtRaw).cast();
         }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)

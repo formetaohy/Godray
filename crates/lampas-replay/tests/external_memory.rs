@@ -9,6 +9,7 @@ fn memory(external: Option<ExternalMemory>) -> Memory {
         memory_type_index: 0,
         dedicated: None,
         external,
+        device_address_alignment: None,
     }
 }
 

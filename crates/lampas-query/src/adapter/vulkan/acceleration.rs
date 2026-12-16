@@ -17,8 +17,9 @@ use lampas_model::vulkan::{
 use crate::adapter::Error;
 use crate::adapter::acceleration::Selection;
 
-const ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL: u32 = 1;
-const ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 2;
+const ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL: u32 = 0;
+const ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 1;
+const ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX: u32 = 1_000_648_000;
 const INDEX_TYPE_UINT16: u32 = 0;
 const INDEX_TYPE_UINT32: u32 = 1;
 const INDEX_TYPE_NONE: u32 = 1_000_165_000;
@@ -126,6 +127,7 @@ fn structure_kind(capture: &Capture, build: &AccelerationStructureBuild) -> Stru
     {
         match structure.kind {
             ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL => return StructureKind::TopLevel,
+            ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX => return StructureKind::MidLevel,
             ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL => return StructureKind::BottomLevel,
             _ => {}
         }
@@ -386,6 +388,7 @@ mod tests {
             sharing_mode: 0,
             queue_families: Vec::new(),
             external_handle_types: 0,
+            device_address_alignment: None,
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
         })
@@ -409,6 +412,48 @@ mod tests {
     }
 
     #[test]
+    fn classifies_captured_acceleration_structure_kinds() {
+        let mut capture = FrameCapture::blank(GraphicsApi::Vulkan);
+        for (raw, kind) in [(1u32, 0u32), (2, 1), (3, 1_000_648_000), (4, 2)] {
+            capture.objects.insert(
+                ObjectId::from_raw(raw),
+                None,
+                String::new(),
+                Object::AccelerationStructure(AccelerationStructure {
+                    kind,
+                    flags: 0,
+                    size: 0,
+                    device_address: 0,
+                    backing: None,
+                    backing_offset: 0,
+                }),
+            );
+        }
+        let build = |destination: u32| mv::AccelerationStructureBuild {
+            destination: ObjectId::from_raw(destination),
+            source: None,
+            flags: 0,
+            mode: 0,
+            geometries: Vec::new(),
+            ranges: BuildRanges::Direct(Vec::new()),
+            scratch: VulkanSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+        };
+        assert_eq!(structure_kind(&capture, &build(1)), StructureKind::TopLevel);
+        assert_eq!(
+            structure_kind(&capture, &build(2)),
+            StructureKind::BottomLevel
+        );
+        assert_eq!(structure_kind(&capture, &build(3)), StructureKind::MidLevel);
+        assert_eq!(
+            structure_kind(&capture, &build(4)),
+            StructureKind::BottomLevel
+        );
+    }
+
+    #[test]
     fn vulkan_scene_decodes_builds_and_instances() {
         let mut capture = FrameCapture::blank(GraphicsApi::Vulkan);
         for (raw, size) in [(1u32, 36u64), (2, 6), (3, 64)] {
@@ -421,7 +466,7 @@ mod tests {
             None,
             String::new(),
             Object::AccelerationStructure(AccelerationStructure {
-                kind: 2,
+                kind: 1,
                 flags: 0,
                 size: 1024,
                 device_address: 0x5000,
@@ -434,7 +479,7 @@ mod tests {
             None,
             String::new(),
             Object::AccelerationStructure(AccelerationStructure {
-                kind: 1,
+                kind: 0,
                 flags: 0,
                 size: 1024,
                 device_address: 0x6000,

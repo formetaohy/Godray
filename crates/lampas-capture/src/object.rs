@@ -3081,6 +3081,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             external_handle_types: 0,
             downsample_factors: None,
             optical_flow_usage: None,
+            tiling_control: None,
             initial_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),
             video_profiles: Vec::new(),
@@ -3262,6 +3263,7 @@ pub unsafe extern "system" fn allocate_memory(
         memory_type_index: info.memory_type_index,
         dedicated: dedicated_target(info.p_next),
         external,
+        device_address_alignment: crate::translate::chain_device_address_alignment(info.p_next),
     });
     state::register_object_shared(
         device,
@@ -4067,16 +4069,21 @@ pub unsafe extern "system" fn create_query_pool(
         vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR => QueryKind::VideoEncodeFeedback,
         _ => QueryKind::Other,
     };
-    let (video_profile, video_encode_feedback) = if kind == QueryKind::VideoEncodeFeedback {
-        let Some((profile, flags)) =
-            (unsafe { crate::video::capture_video_encode_feedback_query_pool(info) })
-        else {
-            return result;
+    let (video_profile, video_encode_feedback, video_encode_per_partition_feedback) =
+        if kind == QueryKind::VideoEncodeFeedback {
+            let Some(captured) =
+                (unsafe { crate::video::capture_video_encode_feedback_query_pool(info) })
+            else {
+                return result;
+            };
+            (
+                Some(captured.profile),
+                Some(captured.encode_feedback_flags),
+                captured.per_partition_feedback,
+            )
+        } else {
+            (None, None, None)
         };
-        (Some(profile), Some(flags))
-    } else {
-        (None, None)
-    };
     state::register_object_shared(
         device,
         ObjectKind::QueryPool,
@@ -4088,6 +4095,7 @@ pub unsafe extern "system" fn create_query_pool(
             statistics: info.pipeline_statistics.as_raw(),
             video_profile,
             video_encode_feedback,
+            video_encode_per_partition_feedback,
         }),
         ResourceEntry::Pool {
             device: device.as_raw() as usize,

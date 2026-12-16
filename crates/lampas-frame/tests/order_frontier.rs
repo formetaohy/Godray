@@ -67,6 +67,8 @@ fn base_capture() -> Capture {
                 sharing_mode: 0,
                 queue_families: Vec::new(),
                 external_handle_types: 0,
+                device_address_alignment: None,
+
                 memory: MemoryBinding::default(),
                 video_profiles: Vec::new(),
             }),
@@ -96,6 +98,8 @@ fn base_capture() -> Capture {
             external_handle_types: 0,
             downsample_factors: None,
             optical_flow_usage: None,
+            tiling_control: None,
+
             initial_layout: 0,
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
@@ -770,6 +774,8 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
                 sharing_mode: 0,
                 queue_families: Vec::new(),
                 external_handle_types: 0,
+                device_address_alignment: None,
+
                 memory: MemoryBinding::default(),
                 video_profiles: Vec::new(),
             }),
@@ -811,6 +817,8 @@ fn video_decode_and_encode_barriers_use_vulkan_stage_and_access_bits() {
             sharing_mode: 0,
             queue_families: Vec::new(),
             external_handle_types: 0,
+            device_address_alignment: None,
+
             memory: MemoryBinding::default(),
             video_profiles: Vec::new(),
         }),

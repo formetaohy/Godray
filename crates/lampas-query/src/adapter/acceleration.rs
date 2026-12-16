@@ -141,13 +141,44 @@ fn decimal(value: f64) -> String {
     }
 }
 
-fn world(matrix: &[[f32; 4]; 3], point: [f32; 3]) -> [f64; 3] {
+type Matrix = [[f64; 4]; 3];
+
+fn identity() -> Matrix {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ]
+}
+
+fn to_matrix(matrix: &[[f32; 4]; 3]) -> Matrix {
+    matrix.map(|row| row.map(f64::from))
+}
+
+fn compose(parent: &Matrix, child: &Matrix) -> Matrix {
+    let mut result = [[0.0f64; 4]; 3];
+    for (row, values) in result.iter_mut().enumerate() {
+        for (column, value) in values.iter_mut().enumerate() {
+            if column == 3 {
+                *value = parent[row][0] * child[0][3]
+                    + parent[row][1] * child[1][3]
+                    + parent[row][2] * child[2][3]
+                    + parent[row][3];
+            } else {
+                *value = parent[row][0] * child[0][column]
+                    + parent[row][1] * child[1][column]
+                    + parent[row][2] * child[2][column];
+            }
+        }
+    }
+    result
+}
+
+fn world(matrix: &Matrix, point: [f32; 3]) -> [f64; 3] {
     let x = f64::from(point[0]);
     let y = f64::from(point[1]);
     let z = f64::from(point[2]);
-    let apply = |row: [f32; 4]| {
-        f64::from(row[0]) * x + f64::from(row[1]) * y + f64::from(row[2]) * z + f64::from(row[3])
-    };
+    let apply = |row: [f64; 4]| row[0] * x + row[1] * y + row[2] * z + row[3];
     [apply(matrix[0]), apply(matrix[1]), apply(matrix[2])]
 }
 
@@ -155,7 +186,7 @@ fn write_triangle(
     out: &mut String,
     first: usize,
     triangle: [[f32; 3]; 3],
-    transform: Option<&[[f32; 4]; 3]>,
+    transform: Option<&Matrix>,
 ) {
     for vertex in triangle {
         let position = match transform {
@@ -175,6 +206,68 @@ fn write_triangle(
         );
     }
     let _ = writeln!(out, "f {} {} {}", first, first + 1, first + 2);
+}
+
+fn write_instances(
+    scene: &Scene,
+    out: &mut String,
+    structure: &Structure,
+    transform: &Matrix,
+    path: &str,
+    depth: u8,
+    first: &mut usize,
+) -> Result<(), Error> {
+    for (instance_index, instance) in structure.instances.iter().enumerate() {
+        let Some(key) = instance.structure else {
+            return Err(Error::AccelerationInstanceReference {
+                reference: instance.reference,
+            });
+        };
+        let Some(reference) = scene.structure(key) else {
+            return Err(Error::AccelerationReferencedStructure {
+                id: key.id.raw(),
+                offset: key.offset,
+            });
+        };
+        let combined = compose(transform, &to_matrix(&instance.transform));
+        match reference.kind {
+            StructureKind::BottomLevel => {
+                let _ = writeln!(
+                    out,
+                    "o {path}_instance_{instance_index}_blas_{}_{}",
+                    key.id.raw(),
+                    key.offset
+                );
+                for geometry in &reference.geometries {
+                    for triangle in geometry.triangles() {
+                        write_triangle(out, *first, triangle.vertices, Some(&combined));
+                        *first += 3;
+                    }
+                }
+            }
+            StructureKind::MidLevel => {
+                if depth >= 2 {
+                    return Err(Error::AccelerationInstanceDepth {
+                        id: key.id.raw(),
+                        offset: key.offset,
+                    });
+                }
+                let nested = format!(
+                    "{path}_instance_{instance_index}_mid_{}_{}",
+                    key.id.raw(),
+                    key.offset
+                );
+                write_instances(scene, out, reference, &combined, &nested, depth + 1, first)?;
+            }
+            StructureKind::TopLevel => {
+                return Err(Error::AccelerationReferencedStructure {
+                    id: key.id.raw(),
+                    offset: key.offset,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn write_obj(
@@ -197,59 +290,51 @@ pub fn write_obj(
     let mut first = 1usize;
     if top_level.is_empty() {
         for structure in selected {
-            for (geometry_index, geometry) in structure.geometries.iter().enumerate() {
-                if geometry.triangles().is_empty() {
-                    continue;
+            let root = format!(
+                "structure_{}_{}",
+                structure.key.id.raw(),
+                structure.key.offset
+            );
+            match structure.kind {
+                StructureKind::BottomLevel => {
+                    for (geometry_index, geometry) in structure.geometries.iter().enumerate() {
+                        if geometry.triangles().is_empty() {
+                            continue;
+                        }
+                        let _ = writeln!(out, "o {root}_geometry_{geometry_index}");
+                        for triangle in geometry.triangles() {
+                            write_triangle(&mut out, first, triangle.vertices, None);
+                            first += 3;
+                        }
+                    }
                 }
-                let _ = writeln!(
-                    out,
-                    "o structure_{}_{}_geometry_{geometry_index}",
-                    structure.key.id.raw(),
-                    structure.key.offset
-                );
-                for triangle in geometry.triangles() {
-                    write_triangle(&mut out, first, triangle.vertices, None);
-                    first += 3;
-                }
+                StructureKind::TopLevel | StructureKind::MidLevel => write_instances(
+                    scene,
+                    &mut out,
+                    structure,
+                    &identity(),
+                    &root,
+                    0,
+                    &mut first,
+                )?,
             }
         }
     } else {
         for structure in top_level {
-            for (instance_index, instance) in structure.instances.iter().enumerate() {
-                let Some(key) = instance.structure else {
-                    return Err(Error::AccelerationInstanceReference {
-                        reference: instance.reference,
-                    });
-                };
-                let Some(reference) = scene
-                    .structure(key)
-                    .filter(|candidate| candidate.kind == StructureKind::BottomLevel)
-                else {
-                    return Err(Error::AccelerationReferencedStructure {
-                        id: key.id.raw(),
-                        offset: key.offset,
-                    });
-                };
-                let _ = writeln!(
-                    out,
-                    "o structure_{}_{}_instance_{instance_index}_blas_{}_{}",
-                    structure.key.id.raw(),
-                    structure.key.offset,
-                    key.id.raw(),
-                    key.offset
-                );
-                for geometry in &reference.geometries {
-                    for triangle in geometry.triangles() {
-                        write_triangle(
-                            &mut out,
-                            first,
-                            triangle.vertices,
-                            Some(&instance.transform),
-                        );
-                        first += 3;
-                    }
-                }
-            }
+            let root = format!(
+                "structure_{}_{}",
+                structure.key.id.raw(),
+                structure.key.offset
+            );
+            write_instances(
+                scene,
+                &mut out,
+                structure,
+                &identity(),
+                &root,
+                0,
+                &mut first,
+            )?;
         }
     }
     crate::adapter::io::write_file(path, out.as_bytes(), force)?;

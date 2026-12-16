@@ -92,6 +92,7 @@ const ST_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO: i32 = 1_000_586_003;
 const ST_VIDEO_ENCODE_PROFILE_RGB_CONVERSION: i32 = 1_000_390_002;
 const ST_VIDEO_ENCODE_SESSION_RGB_CONVERSION_CREATE: i32 = 1_000_390_003;
 const ST_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO: i32 = 1_000_299_005;
+const ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO: i32 = 1_000_598_002;
 const ST_VIDEO_PROFILE_LIST_INFO: i32 = 1_000_023_013;
 
 trait ChainNode: Any {
@@ -379,6 +380,10 @@ node!(RateLimitedQuantizationMapInfo { rate_limited: u32 });
 node!(DownsampledPicturesInfo { downsample_factors: u32, downsampled_input_picture_count: u32, p_downsampled_input_pictures: *const c_void, filter_class: i32, reference_source: u32, components: u32 });
 node!(QueryPoolFeedbackCreateInfo {
     encode_feedback_flags: u32
+});
+node!(QueryPoolPerPartitionFeedbackCreateInfo {
+    max_per_partition_feedback_entries: u32,
+    per_partition_encode_feedback_flags: u32
 });
 
 pub struct StdMaterializer {
@@ -723,6 +728,19 @@ pub fn create_encode_feedback_query_pool(
         QueryPoolFeedbackCreateInfo::new(ST_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO, flags),
         profile_pointer,
     );
+    let feedback_pointer =
+        if let Some((entries, per_partition_flags)) = pool.video_encode_per_partition_feedback {
+            chain.push(
+                QueryPoolPerPartitionFeedbackCreateInfo::new(
+                    ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO,
+                    entries,
+                    per_partition_flags,
+                ),
+                feedback_pointer,
+            )
+        } else {
+            feedback_pointer
+        };
     let mut info = vk::QueryPoolCreateInfo::default()
         .query_type(vk::QueryType::from_raw(pool.query_type as i32))
         .query_count(pool.count)

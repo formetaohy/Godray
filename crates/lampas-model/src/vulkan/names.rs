@@ -734,6 +734,8 @@ pub fn acceleration_structure_type(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("TOP_LEVEL"),
         1 => Some("BOTTOM_LEVEL"),
+        2 => Some("GENERIC"),
+        1_000_648_000 => Some("MID_LEVEL"),
         _ => None,
     }
 }

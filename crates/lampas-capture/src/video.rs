@@ -21,6 +21,7 @@ const ST_VIDEO_ENCODE_RATE_CONTROL: i32 = 1_000_299_001;
 const ST_VIDEO_ENCODE_USAGE: i32 = 1_000_299_004;
 const ST_VIDEO_ENCODE_QUALITY_LEVEL_INFO: i32 = 1_000_299_008;
 const ST_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO: i32 = 1_000_299_005;
+const ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO: i32 = 1_000_598_002;
 const ST_VIDEO_PROFILE_INFO: i32 = 1_000_023_000;
 const ST_VIDEO_PROFILE_LIST_INFO: i32 = 1_000_023_013;
 const PROFILE_EXTENSION_TYPES: [i32; 10] = [
@@ -73,6 +74,15 @@ const ST_VIDEO_ENCODE_SESSION_INTRA_REFRESH_CREATE: i32 = 1_000_552_001;
 const ST_VIDEO_ENCODE_QUANTIZATION_MAP_SESSION_PARAMETERS_CREATE: i32 = 1_000_553_005;
 const ST_VIDEO_ENCODE_PROFILE_RGB_CONVERSION: i32 = 1_000_390_002;
 const ST_VIDEO_ENCODE_SESSION_RGB_CONVERSION_CREATE: i32 = 1_000_390_003;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QueryPoolVideoEncodePerPartitionFeedbackCreateInfoKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub max_per_partition_feedback_entries: u32,
+    pub per_partition_encode_feedback_flags: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1539,12 +1549,19 @@ pub(crate) unsafe fn capture_video_profile_list(
     Some(output)
 }
 
+pub struct CapturedVideoEncodeFeedbackQueryPool {
+    pub profile: VideoProfile,
+    pub encode_feedback_flags: u32,
+    pub per_partition_feedback: Option<(u32, u32)>,
+}
+
 pub unsafe fn capture_video_encode_feedback_query_pool(
     info: &vk::QueryPoolCreateInfo<'_>,
-) -> Option<(VideoProfile, u32)> {
+) -> Option<CapturedVideoEncodeFeedbackQueryPool> {
     let mut allowed = PROFILE_EXTENSION_TYPES.to_vec();
     allowed.push(ST_VIDEO_PROFILE_INFO);
     allowed.push(ST_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO);
+    allowed.push(ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO);
     if !unsafe { chain_check(info.p_next, &allowed, "VkQueryPoolCreateInfo") } {
         return None;
     }
@@ -1563,6 +1580,7 @@ pub unsafe fn capture_video_encode_feedback_query_pool(
             &[
                 ST_VIDEO_PROFILE_INFO,
                 ST_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO,
+                ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO,
             ],
         )
     }?;
@@ -1578,7 +1596,23 @@ pub unsafe fn capture_video_encode_feedback_query_pool(
         return None;
     };
     let feedback = unsafe { &*feedback_pointer };
-    Some((profile, feedback.encode_feedback_flags.as_raw()))
+    let per_partition = unsafe {
+        chain_find::<QueryPoolVideoEncodePerPartitionFeedbackCreateInfoKhr>(
+            info.p_next,
+            ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO,
+        )
+    }
+    .map(|pointer| unsafe {
+        (
+            (*pointer).max_per_partition_feedback_entries,
+            (*pointer).per_partition_encode_feedback_flags,
+        )
+    });
+    Some(CapturedVideoEncodeFeedbackQueryPool {
+        profile,
+        encode_feedback_flags: feedback.encode_feedback_flags.as_raw(),
+        per_partition_feedback: per_partition,
+    })
 }
 
 pub unsafe fn capture_session(info: &vk::VideoSessionCreateInfoKHR<'_>) -> Option<VideoSession> {
@@ -3061,6 +3095,62 @@ mod tests {
         first: u32,
         second: u32,
         child: *const u8,
+    }
+
+    #[test]
+    fn captures_video_encode_feedback_query_pool_and_per_partition_feedback() {
+        let codec = vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(100);
+        let profile = vk::VideoProfileInfoKHR {
+            p_next: (&codec as *const vk::VideoEncodeH264ProfileInfoKHR<'_>).cast(),
+            video_codec_operation: vk::VideoCodecOperationFlagsKHR::ENCODE_H264,
+            chroma_subsampling: vk::VideoChromaSubsamplingFlagsKHR::TYPE_420,
+            luma_bit_depth: vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            chroma_bit_depth: vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            ..Default::default()
+        };
+        let feedback = vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR {
+            p_next: (&profile as *const vk::VideoProfileInfoKHR<'_>).cast(),
+            encode_feedback_flags: vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BUFFER_OFFSET
+                | vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BYTES_WRITTEN,
+            ..Default::default()
+        };
+        let per_partition = QueryPoolVideoEncodePerPartitionFeedbackCreateInfoKhr {
+            s_type: ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO,
+            p_next: (&feedback as *const vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR<'_>).cast(),
+            max_per_partition_feedback_entries: 4,
+            per_partition_encode_feedback_flags: 0x1 | 0x2 | 0x4,
+        };
+        let info = vk::QueryPoolCreateInfo {
+            p_next: (&per_partition
+                as *const QueryPoolVideoEncodePerPartitionFeedbackCreateInfoKhr)
+                .cast(),
+            ..Default::default()
+        };
+        let captured =
+            unsafe { capture_video_encode_feedback_query_pool(&info) }.expect("captured");
+        assert_eq!(
+            captured.profile.codec_operation,
+            vk::VideoCodecOperationFlagsKHR::ENCODE_H264.as_raw()
+        );
+        assert_eq!(
+            captured.profile.codec,
+            VideoCodecProfile::EncodeH264 { profile_idc: 100 }
+        );
+        assert_eq!(
+            captured.encode_feedback_flags,
+            (vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BUFFER_OFFSET
+                | vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BYTES_WRITTEN)
+                .as_raw()
+        );
+        assert_eq!(captured.per_partition_feedback, Some((4, 0x1 | 0x2 | 0x4)));
+
+        let no_partition = vk::QueryPoolCreateInfo {
+            p_next: (&feedback as *const vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR<'_>).cast(),
+            ..Default::default()
+        };
+        let captured =
+            unsafe { capture_video_encode_feedback_query_pool(&no_partition) }.expect("captured");
+        assert_eq!(captured.per_partition_feedback, None);
     }
 
     #[test]

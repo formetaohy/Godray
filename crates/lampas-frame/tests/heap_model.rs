@@ -61,6 +61,7 @@ fn buffer(size: u64, memory: MemoryBinding) -> Object {
         sharing_mode: 0,
         queue_families: Vec::new(),
         external_handle_types: 0,
+        device_address_alignment: None,
         memory,
         video_profiles: Vec::new(),
     })
