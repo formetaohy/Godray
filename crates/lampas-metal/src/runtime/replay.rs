@@ -9,15 +9,21 @@ use lampas_model::ContentStage;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSError, NSRange, NSString, NSURL};
+use objc2_foundation::{NSArray, NSError, NSRange, NSString, NSURL};
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
-    MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLIndirectCommandBuffer,
-    MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType, MTLIndirectComputeCommand,
-    MTLIndirectRenderCommand, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLAccelerationStructure, MTLAccelerationStructureBoundingBoxGeometryDescriptor,
+    MTLAccelerationStructureCommandEncoder, MTLAccelerationStructureDescriptor,
+    MTLAccelerationStructureGeometryDescriptor, MTLAccelerationStructureInstanceDescriptorType,
+    MTLAccelerationStructureRefitOptions, MTLAccelerationStructureTriangleGeometryDescriptor,
+    MTLAccelerationStructureUsage, MTLAttributeFormat, MTLBlendFactor, MTLBlendOperation,
+    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLCullMode,
+    MTLDataType, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLFunction, MTLIndexType, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+    MTLIndirectCommandType, MTLIndirectComputeCommand, MTLIndirectRenderCommand,
+    MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLLoadAction, MTLMatrixLayout,
+    MTLMotionBorderMode, MTLOrigin, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
     MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
@@ -36,6 +42,14 @@ const ALIGNMENT: u64 = 256;
 
 fn align_up(value: u64, alignment: u64) -> u64 {
     value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+fn index(value: u64, what: &str) -> Result<usize, file::Error> {
+    usize::try_from(value).map_err(|_| {
+        metal(format!(
+            "Metal replay {what} value {value} exceeds addressable memory"
+        ))
+    })
 }
 
 fn metal(message: impl Into<String>) -> file::Error {
@@ -399,6 +413,7 @@ enum ReplayEncoder {
     Render(Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>),
     Compute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
     Blit(Retained<ProtocolObject<dyn objc2_metal::MTLBlitCommandEncoder>>),
+    Acceleration(Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>),
 }
 
 impl ReplayEncoder {
@@ -407,6 +422,7 @@ impl ReplayEncoder {
             Self::Render(encoder) => encoder.endEncoding(),
             Self::Compute(encoder) => encoder.endEncoding(),
             Self::Blit(encoder) => encoder.endEncoding(),
+            Self::Acceleration(encoder) => encoder.endEncoding(),
         }
     }
 }
@@ -415,6 +431,7 @@ enum EncoderKind {
     Render(Box<md::RenderPassDesc>),
     Compute,
     Blit,
+    Acceleration,
 }
 
 fn is_encoder_setup(command: &md::Command) -> bool {
@@ -466,6 +483,8 @@ struct Replay {
     buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLBuffer>>>,
     textures: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTexture>>>,
     indirect_buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
+    acceleration_structures:
+        BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLAccelerationStructure>>>,
     libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLLibrary>>>,
     functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunction>>>,
     render_pipelines: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
@@ -488,6 +507,7 @@ impl Replay {
             buffers: BTreeMap::new(),
             textures: BTreeMap::new(),
             indirect_buffers: BTreeMap::new(),
+            acceleration_structures: BTreeMap::new(),
             libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
@@ -625,6 +645,28 @@ impl Replay {
                         ))
                     })?;
                     replay.indirect_buffers.insert(id, buffer);
+                }
+                md::ResourceKind::AccelerationStructure(desc) => {
+                    let structure = if let Some(model) = &desc.descriptor {
+                        let descriptor = replay.acceleration_descriptor(model)?;
+                        device.newAccelerationStructureWithDescriptor(&descriptor)
+                    } else {
+                        let size = usize::try_from(desc.size.max(1)).map_err(|_| {
+                            metal(format!(
+                                "Metal acceleration structure {} size {} exceeds addressable memory",
+                                id.raw(),
+                                desc.size
+                            ))
+                        })?;
+                        device.newAccelerationStructureWithSize(size)
+                    }
+                    .ok_or_else(|| {
+                        metal(format!(
+                            "Metal could not recreate acceleration structure {}",
+                            id.raw()
+                        ))
+                    })?;
+                    replay.acceleration_structures.insert(id, structure);
                 }
             }
         }
@@ -832,6 +874,205 @@ impl Replay {
             })
     }
 
+    fn acceleration_structure(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLAccelerationStructure>, file::Error> {
+        self.acceleration_structures
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal replay has no acceleration structure {}",
+                    id.raw()
+                ))
+            })
+    }
+
+    fn configure_geometry_common(
+        &self,
+        descriptor: &MTLAccelerationStructureGeometryDescriptor,
+        model: &md::GeometryDescriptor,
+    ) -> Result<(), file::Error> {
+        descriptor.setIntersectionFunctionTableOffset(index(
+            u64::from(model.intersection_function_table_offset),
+            "intersection function table offset",
+        )?);
+        descriptor.setOpaque(model.opaque);
+        descriptor.setAllowDuplicateIntersectionFunctionInvocation(
+            model.allow_duplicate_intersection_function_invocation,
+        );
+        if let Some(slice) = model.primitive_data_buffer {
+            descriptor.setPrimitiveDataBuffer(Some(self.buffer(slice.buffer)?));
+            unsafe {
+                descriptor.setPrimitiveDataBufferOffset(index(
+                    slice.offset,
+                    "primitive data buffer offset",
+                )?);
+            }
+        }
+        descriptor
+            .setPrimitiveDataStride(index(model.primitive_data_stride, "primitive data stride")?);
+        descriptor.setPrimitiveDataElementSize(index(
+            model.primitive_data_element_size,
+            "primitive data element size",
+        )?);
+        Ok(())
+    }
+
+    fn geometry_descriptor(
+        &self,
+        model: &md::GeometryDescriptor,
+    ) -> Result<Retained<MTLAccelerationStructureGeometryDescriptor>, file::Error> {
+        match &model.geometry {
+            md::GeometryKind::Triangles(triangles) => {
+                let descriptor = MTLAccelerationStructureTriangleGeometryDescriptor::new();
+                if let Some(slice) = triangles.vertex_buffer {
+                    descriptor.setVertexBuffer(Some(self.buffer(slice.buffer)?));
+                    unsafe {
+                        descriptor
+                            .setVertexBufferOffset(index(slice.offset, "vertex buffer offset")?);
+                    }
+                }
+                descriptor.setVertexFormat(MTLAttributeFormat(index(
+                    u64::from(triangles.vertex_format),
+                    "vertex format",
+                )?));
+                descriptor.setVertexStride(index(triangles.vertex_stride, "vertex stride")?);
+                if let Some(slice) = triangles.index_buffer {
+                    descriptor.setIndexBuffer(Some(self.buffer(slice.buffer)?));
+                    unsafe {
+                        descriptor
+                            .setIndexBufferOffset(index(slice.offset, "index buffer offset")?);
+                    }
+                }
+                descriptor.setIndexType(MTLIndexType(index(
+                    u64::from(triangles.index_type),
+                    "index type",
+                )?));
+                descriptor.setTriangleCount(index(triangles.triangle_count, "triangle count")?);
+                if let Some(slice) = triangles.transformation_matrix {
+                    unsafe {
+                        descriptor.setTransformationMatrixBuffer(Some(self.buffer(slice.buffer)?));
+                        descriptor.setTransformationMatrixBufferOffset(index(
+                            slice.offset,
+                            "transformation matrix buffer offset",
+                        )?);
+                    }
+                }
+                descriptor.setTransformationMatrixLayout(MTLMatrixLayout(index(
+                    u64::from(triangles.transformation_matrix_layout),
+                    "transformation matrix layout",
+                )?
+                    as isize));
+                self.configure_geometry_common(&descriptor, model)?;
+                Ok(descriptor.into_super())
+            }
+            md::GeometryKind::BoundingBoxes(boxes) => {
+                let descriptor = MTLAccelerationStructureBoundingBoxGeometryDescriptor::new();
+                if let Some(slice) = boxes.bounding_box_buffer {
+                    descriptor.setBoundingBoxBuffer(Some(self.buffer(slice.buffer)?));
+                    unsafe {
+                        descriptor.setBoundingBoxBufferOffset(index(
+                            slice.offset,
+                            "bounding box buffer offset",
+                        )?);
+                    }
+                }
+                unsafe {
+                    descriptor.setBoundingBoxStride(index(boxes.stride, "bounding box stride")?);
+                }
+                descriptor.setBoundingBoxCount(index(boxes.count, "bounding box count")?);
+                self.configure_geometry_common(&descriptor, model)?;
+                Ok(descriptor.into_super())
+            }
+        }
+    }
+
+    fn acceleration_descriptor(
+        &self,
+        model: &md::AccelerationStructureDescriptor,
+    ) -> Result<Retained<MTLAccelerationStructureDescriptor>, file::Error> {
+        match model {
+            md::AccelerationStructureDescriptor::Primitive(primitive) => {
+                let descriptor = MTLPrimitiveAccelerationStructureDescriptor::new();
+                descriptor.setUsage(MTLAccelerationStructureUsage(index(
+                    primitive.usage,
+                    "usage",
+                )?));
+                descriptor.setMotionStartBorderMode(MTLMotionBorderMode(
+                    primitive.motion_start_border_mode,
+                ));
+                descriptor
+                    .setMotionEndBorderMode(MTLMotionBorderMode(primitive.motion_end_border_mode));
+                descriptor.setMotionStartTime(f32::from_bits(primitive.motion_start_time_bits));
+                descriptor.setMotionEndTime(f32::from_bits(primitive.motion_end_time_bits));
+                unsafe {
+                    descriptor.setMotionKeyframeCount(index(
+                        u64::from(primitive.motion_keyframe_count),
+                        "motion keyframe count",
+                    )?);
+                }
+                let mut geometries = Vec::with_capacity(primitive.geometries.len());
+                for geometry in &primitive.geometries {
+                    geometries.push(self.geometry_descriptor(geometry)?);
+                }
+                let array = NSArray::from_retained_slice(&geometries);
+                descriptor.setGeometryDescriptors(Some(&array));
+                Ok(descriptor.into_super())
+            }
+            md::AccelerationStructureDescriptor::Instance(instance) => {
+                let descriptor = MTLInstanceAccelerationStructureDescriptor::new();
+                descriptor.setUsage(MTLAccelerationStructureUsage(index(
+                    instance.usage,
+                    "usage",
+                )?));
+                descriptor.setInstanceDescriptorType(
+                    MTLAccelerationStructureInstanceDescriptorType(index(
+                        u64::from(instance.instance_descriptor_type),
+                        "instance descriptor type",
+                    )?),
+                );
+                if let Some(slice) = instance.instance_descriptor_buffer {
+                    descriptor.setInstanceDescriptorBuffer(Some(self.buffer(slice.buffer)?));
+                    unsafe {
+                        descriptor.setInstanceDescriptorBufferOffset(index(
+                            slice.offset,
+                            "instance descriptor buffer offset",
+                        )?);
+                    }
+                }
+                unsafe {
+                    descriptor.setInstanceDescriptorStride(index(
+                        instance.instance_descriptor_stride,
+                        "instance descriptor stride",
+                    )?);
+                }
+                descriptor.setInstanceCount(index(instance.instance_count, "instance count")?);
+                let mut structures =
+                    Vec::with_capacity(instance.instanced_acceleration_structures.len());
+                for id in &instance.instanced_acceleration_structures {
+                    structures.push(self.acceleration_structures.get(id).cloned().ok_or_else(
+                        || {
+                            metal(format!(
+                                "Metal replay has no instanced acceleration structure {}",
+                                id.raw()
+                            ))
+                        },
+                    )?);
+                }
+                let array = NSArray::from_retained_slice(&structures);
+                descriptor.setInstancedAccelerationStructures(Some(&array));
+                descriptor.setInstanceTransformationMatrixLayout(MTLMatrixLayout(index(
+                    u64::from(instance.transformation_matrix_layout),
+                    "transformation matrix layout",
+                )?
+                    as isize));
+                Ok(descriptor.into_super())
+            }
+        }
+    }
+
     fn depth_stencil(
         &self,
         id: ObjectId,
@@ -938,6 +1179,7 @@ impl Replay {
                     }
                 }
                 md::ResourceKind::IndirectCommandBuffer(_) => {}
+                md::ResourceKind::AccelerationStructure(_) => {}
             }
         }
         encoder.endEncoding();
@@ -1466,9 +1708,9 @@ impl Replay {
             }
             md::Command::SetRenderArgumentTable { stages, table } => {
                 let mut mtl4 = self.mtl4.borrow_mut();
-                for bit in 0..5usize {
+                for (bit, slot) in mtl4.render.iter_mut().enumerate() {
                     if stages & (1 << bit) != 0 {
-                        mtl4.render[bit] = Some(*table);
+                        *slot = Some(*table);
                     }
                 }
                 return Ok(());
@@ -1499,7 +1741,7 @@ impl Replay {
             match encoder {
                 ReplayEncoder::Render(encoder) => self.bind_render_argument_tables(encoder)?,
                 ReplayEncoder::Compute(encoder) => self.bind_compute_argument_table(encoder)?,
-                ReplayEncoder::Blit(_) => {}
+                ReplayEncoder::Blit(_) | ReplayEncoder::Acceleration(_) => {}
             }
         }
         match (encoder, command) {
@@ -2064,6 +2306,131 @@ impl Replay {
                     *value,
                 );
             }
+            (
+                ReplayEncoder::Acceleration(encoder),
+                md::Command::BuildAccelerationStructure {
+                    destination,
+                    descriptor,
+                    scratch_buffer,
+                    scratch_offset,
+                },
+            ) => {
+                let destination = self.acceleration_structure(*destination)?;
+                let descriptor = self.acceleration_descriptor(descriptor)?;
+                let scratch = self.buffer(*scratch_buffer)?;
+                encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                    destination,
+                    &descriptor,
+                    scratch,
+                    index(*scratch_offset, "scratch buffer offset")?,
+                );
+            }
+            (
+                ReplayEncoder::Acceleration(encoder),
+                md::Command::RefitAccelerationStructure {
+                    source,
+                    descriptor,
+                    destination,
+                    scratch_buffer,
+                    scratch_offset,
+                    options,
+                },
+            ) => {
+                let source = self.acceleration_structure(*source)?;
+                let descriptor = self.acceleration_descriptor(descriptor)?;
+                let destination = match destination {
+                    Some(destination) => Some(self.acceleration_structure(*destination)?),
+                    None => None,
+                };
+                let scratch = match scratch_buffer {
+                    Some(scratch) => Some(self.buffer(*scratch)?),
+                    None => None,
+                };
+                let offset = index(*scratch_offset, "scratch buffer offset")?;
+                match options {
+                    Some(options) => unsafe {
+                        encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset_options(
+                            source,
+                            &descriptor,
+                            destination,
+                            scratch,
+                            offset,
+                            MTLAccelerationStructureRefitOptions(index(
+                                *options,
+                                "refit options",
+                            )?),
+                        );
+                    },
+                    None => unsafe {
+                        encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            source,
+                            &descriptor,
+                            destination,
+                            scratch,
+                            offset,
+                        );
+                    },
+                }
+            }
+            (
+                ReplayEncoder::Acceleration(encoder),
+                md::Command::CopyAccelerationStructure {
+                    source,
+                    destination,
+                },
+            ) => {
+                let source = self.acceleration_structure(*source)?;
+                let destination = self.acceleration_structure(*destination)?;
+                unsafe {
+                    encoder.copyAccelerationStructure_toAccelerationStructure(source, destination);
+                }
+            }
+            (
+                ReplayEncoder::Acceleration(encoder),
+                md::Command::CopyAndCompactAccelerationStructure {
+                    source,
+                    destination,
+                },
+            ) => {
+                let source = self.acceleration_structure(*source)?;
+                let destination = self.acceleration_structure(*destination)?;
+                encoder.copyAndCompactAccelerationStructure_toAccelerationStructure(
+                    source,
+                    destination,
+                );
+            }
+            (
+                ReplayEncoder::Acceleration(encoder),
+                md::Command::WriteCompactedAccelerationStructureSize {
+                    acceleration_structure,
+                    buffer,
+                    offset,
+                    size_data_type,
+                },
+            ) => {
+                let acceleration_structure =
+                    self.acceleration_structure(*acceleration_structure)?;
+                let buffer = self.buffer(*buffer)?;
+                let offset = index(*offset, "compacted size buffer offset")?;
+                match size_data_type {
+                    Some(size_data_type) => unsafe {
+                        encoder
+                            .writeCompactedAccelerationStructureSize_toBuffer_offset_sizeDataType(
+                                acceleration_structure,
+                                buffer,
+                                offset,
+                                MTLDataType(index(*size_data_type, "compacted size data type")?),
+                            );
+                    },
+                    None => {
+                        encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
+                            acceleration_structure,
+                            buffer,
+                            offset,
+                        );
+                    }
+                }
+            }
             _ => {
                 return Err(metal(
                     "Metal replay encountered a command that does not match its encoder",
@@ -2206,6 +2573,12 @@ impl Replay {
                         id.raw()
                     )));
                 }
+                md::ResourceKind::AccelerationStructure(_) => {
+                    return Err(metal(format!(
+                        "Metal resource {} is an acceleration structure and has no editable content",
+                        id.raw()
+                    )));
+                }
             }
         }
         encoder.endEncoding();
@@ -2310,6 +2683,16 @@ impl Replay {
                             })?;
                             current = Some(ReplayEncoder::Blit(encoder));
                         }
+                        EncoderKind::Acceleration => {
+                            let encoder = command_buffer
+                                .accelerationStructureCommandEncoder()
+                                .ok_or_else(|| {
+                                    metal(
+                                        "Metal replay could not resume an acceleration structure encoder",
+                                    )
+                                })?;
+                            current = Some(ReplayEncoder::Acceleration(encoder));
+                        }
                     }
                 }
             }
@@ -2358,6 +2741,21 @@ impl Replay {
                     let end_index = encoder_end(index);
                     current = Some(ReplayEncoder::Blit(encoder));
                     context = Some((EncoderKind::Blit, Vec::new(), end_index));
+                    dirty = true;
+                    continue;
+                }
+                md::Command::BeginAccelerationStructure => {
+                    if current.is_some() {
+                        return Err(metal("Metal replay saw a nested encoder"));
+                    }
+                    let encoder = command_buffer
+                        .accelerationStructureCommandEncoder()
+                        .ok_or_else(|| {
+                            metal("Metal replay could not create an acceleration structure encoder")
+                        })?;
+                    let end_index = encoder_end(index);
+                    current = Some(ReplayEncoder::Acceleration(encoder));
+                    context = Some((EncoderKind::Acceleration, Vec::new(), end_index));
                     dirty = true;
                     continue;
                 }
@@ -2411,6 +2809,10 @@ impl Replay {
             }
             md::ResourceKind::IndirectCommandBuffer(_) => Err(format!(
                 "Metal replay does not read indirect command buffer {} content",
+                id.raw()
+            )),
+            md::ResourceKind::AccelerationStructure(_) => Err(format!(
+                "Metal replay does not read acceleration structure {} content",
                 id.raw()
             )),
         }

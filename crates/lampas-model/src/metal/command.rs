@@ -4,6 +4,9 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
 
+use super::acceleration::{
+    AccelerationStructureDescriptor, decode_optional_u64, encode_optional_u64,
+};
 use super::argument::ArgumentTableState;
 use super::pipeline::{decode_option_object, encode_option_object, unknown_tag};
 
@@ -417,6 +420,35 @@ pub enum Command {
         length: u64,
         index: u32,
     },
+    BeginAccelerationStructure,
+    BuildAccelerationStructure {
+        destination: ObjectId,
+        descriptor: AccelerationStructureDescriptor,
+        scratch_buffer: ObjectId,
+        scratch_offset: u64,
+    },
+    RefitAccelerationStructure {
+        source: ObjectId,
+        descriptor: AccelerationStructureDescriptor,
+        destination: Option<ObjectId>,
+        scratch_buffer: Option<ObjectId>,
+        scratch_offset: u64,
+        options: Option<u64>,
+    },
+    CopyAccelerationStructure {
+        source: ObjectId,
+        destination: ObjectId,
+    },
+    CopyAndCompactAccelerationStructure {
+        source: ObjectId,
+        destination: ObjectId,
+    },
+    WriteCompactedAccelerationStructureSize {
+        acceleration_structure: ObjectId,
+        buffer: ObjectId,
+        offset: u64,
+        size_data_type: Option<u64>,
+    },
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -760,6 +792,63 @@ impl Command {
                 writer.u64(*length);
                 writer.u32(*index);
             }
+            Self::BeginAccelerationStructure => writer.u8(49),
+            Self::BuildAccelerationStructure {
+                destination,
+                descriptor,
+                scratch_buffer,
+                scratch_offset,
+            } => {
+                writer.u8(50);
+                writer.u32(destination.raw());
+                descriptor.encode(writer)?;
+                writer.u32(scratch_buffer.raw());
+                writer.u64(*scratch_offset);
+            }
+            Self::RefitAccelerationStructure {
+                source,
+                descriptor,
+                destination,
+                scratch_buffer,
+                scratch_offset,
+                options,
+            } => {
+                writer.u8(51);
+                writer.u32(source.raw());
+                descriptor.encode(writer)?;
+                encode_option_object(writer, *destination);
+                encode_option_object(writer, *scratch_buffer);
+                writer.u64(*scratch_offset);
+                encode_optional_u64(writer, *options)?;
+            }
+            Self::CopyAccelerationStructure {
+                source,
+                destination,
+            } => {
+                writer.u8(52);
+                writer.u32(source.raw());
+                writer.u32(destination.raw());
+            }
+            Self::CopyAndCompactAccelerationStructure {
+                source,
+                destination,
+            } => {
+                writer.u8(53);
+                writer.u32(source.raw());
+                writer.u32(destination.raw());
+            }
+            Self::WriteCompactedAccelerationStructureSize {
+                acceleration_structure,
+                buffer,
+                offset,
+                size_data_type,
+            } => {
+                writer.u8(54);
+                writer.u32(acceleration_structure.raw());
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+                encode_optional_u64(writer, *size_data_type)?;
+            }
         }
         Ok(())
     }
@@ -941,6 +1030,35 @@ impl Command {
             48 => Self::SetThreadgroupMemoryLength {
                 length: reader.u64()?,
                 index: reader.u32()?,
+            },
+            49 => Self::BeginAccelerationStructure,
+            50 => Self::BuildAccelerationStructure {
+                destination: ObjectId::from_raw(reader.u32()?),
+                descriptor: AccelerationStructureDescriptor::decode(reader)?,
+                scratch_buffer: ObjectId::from_raw(reader.u32()?),
+                scratch_offset: reader.u64()?,
+            },
+            51 => Self::RefitAccelerationStructure {
+                source: ObjectId::from_raw(reader.u32()?),
+                descriptor: AccelerationStructureDescriptor::decode(reader)?,
+                destination: decode_option_object(reader)?,
+                scratch_buffer: decode_option_object(reader)?,
+                scratch_offset: reader.u64()?,
+                options: decode_optional_u64(reader)?,
+            },
+            52 => Self::CopyAccelerationStructure {
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+            },
+            53 => Self::CopyAndCompactAccelerationStructure {
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+            },
+            54 => Self::WriteCompactedAccelerationStructureSize {
+                acceleration_structure: ObjectId::from_raw(reader.u32()?),
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                size_data_type: decode_optional_u64(reader)?,
             },
             value => return Err(unknown_tag("metal command", value)),
         };

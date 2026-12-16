@@ -266,6 +266,7 @@ pub fn content_size(resource: &md::ResourceDesc) -> Result<u64, String> {
             Ok(slices.last().map_or(0, |slice| slice.offset + slice.len))
         }
         md::ResourceKind::IndirectCommandBuffer(_) => Ok(0),
+        md::ResourceKind::AccelerationStructure(_) => Ok(0),
     }
 }
 

@@ -106,6 +106,15 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                         u8::from(aabbs.indirect),
                     );
                 }
+                Geometry::Unsupported {
+                    kind,
+                    primitive_count,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "geometry {index} {kind} primitives {primitive_count} decoded 0"
+                    );
+                }
             }
         }
         for (index, instance) in structure.instances.iter().enumerate() {

@@ -154,6 +154,19 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 ContentStageArg::Start => ContentStage::Start,
                 ContentStageArg::End => ContentStage::End,
             };
+            match &entry.resource.kind {
+                md::ResourceKind::IndirectCommandBuffer(_) => {
+                    return Err(metal_error(format!(
+                        "Metal resource {resource} is an indirect command buffer and has no content"
+                    )));
+                }
+                md::ResourceKind::AccelerationStructure(_) => {
+                    return Err(metal_error(format!(
+                        "Metal resource {resource} is an acceleration structure and has no content"
+                    )));
+                }
+                _ => {}
+            }
             let content = data
                 .content(index, resource, stage)
                 .ok_or(Error::MissingContent(resource.raw(), stage))?;
@@ -430,6 +443,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 }
                 md::ResourceKind::IndirectCommandBuffer(_) => Err(metal_error(format!(
                     "Metal resource {resource} is an indirect command buffer and has no content"
+                ))),
+                md::ResourceKind::AccelerationStructure(_) => Err(metal_error(format!(
+                    "Metal resource {resource} is an acceleration structure and has no content"
                 ))),
             }
         }
@@ -708,7 +724,28 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         }
         Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
         Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
-        Command::Acceleration { capture, .. } => unsupported_if_metal(capture, "acceleration"),
+        Command::Acceleration {
+            capture,
+            event,
+            id,
+            out,
+            force,
+            frame,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(lampas_query::adapter::metal::acceleration_text(
+                &data,
+                index,
+                *event,
+                *id,
+                out.as_deref(),
+                *force,
+            )?))
+        }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Capture { .. }
         | Command::Layer { .. }
@@ -891,6 +928,9 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
             md::ResourceKind::IndirectCommandBuffer(_) => {
                 kind == "indirect-command-buffer" || kind == "icb"
             }
+            md::ResourceKind::AccelerationStructure(_) => {
+                kind == "acceleration-structure" || kind == "acceleration"
+            }
         },
     }
 }
@@ -978,6 +1018,54 @@ fn resources_text(
                     buffer.max_kernel_buffer_bind_count,
                     buffer.max_kernel_threadgroup_memory_bind_count,
                     buffer.options
+                );
+            }
+            md::ResourceKind::AccelerationStructure(acceleration) => {
+                let (descriptor, detail) = match &acceleration.descriptor {
+                    Some(md::AccelerationStructureDescriptor::Primitive(primitive)) => (
+                        "primitive",
+                        format!(
+                            "geometries {} triangles {} boxes {}",
+                            primitive.geometries.len(),
+                            primitive
+                                .geometries
+                                .iter()
+                                .filter_map(|geometry| match &geometry.geometry {
+                                    md::GeometryKind::Triangles(triangles) =>
+                                        Some(triangles.triangle_count),
+                                    md::GeometryKind::BoundingBoxes(_) => None,
+                                })
+                                .sum::<u64>(),
+                            primitive
+                                .geometries
+                                .iter()
+                                .filter_map(|geometry| match &geometry.geometry {
+                                    md::GeometryKind::BoundingBoxes(boxes) => Some(boxes.count),
+                                    md::GeometryKind::Triangles(_) => None,
+                                })
+                                .sum::<u64>(),
+                        ),
+                    ),
+                    Some(md::AccelerationStructureDescriptor::Instance(instance)) => (
+                        "instance",
+                        format!(
+                            "instances {} structures {}",
+                            instance.instance_count,
+                            instance.instanced_acceleration_structures.len()
+                        ),
+                    ),
+                    None => ("size", String::new()),
+                };
+                let detail = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {detail}")
+                };
+                let _ = writeln!(
+                    out,
+                    "resource {} kind acceleration-structure size {} descriptor {descriptor}{detail}{name}",
+                    resource.id.raw(),
+                    crate::format::bytes(acceleration.size)
                 );
             }
         }

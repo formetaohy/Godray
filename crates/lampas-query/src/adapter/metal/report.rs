@@ -71,6 +71,7 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             md::ResourceKind::Buffer(_) => (None, None),
             md::ResourceKind::Texture(texture) => pixel_info(texture),
             md::ResourceKind::IndirectCommandBuffer(_) => (None, None),
+            md::ResourceKind::AccelerationStructure(_) => (None, None),
         };
         result.resources.insert(
             resource.id,
@@ -83,6 +84,9 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
                     }
                     md::ResourceKind::IndirectCommandBuffer(_) => {
                         "indirect-command-buffer".to_owned()
+                    }
+                    md::ResourceKind::AccelerationStructure(_) => {
+                        "acceleration-structure".to_owned()
                     }
                 },
                 name: resource.resource.name.clone(),
@@ -167,6 +171,15 @@ fn event_kind(command: &md::Command) -> EventKind {
         md::Command::CopyBufferToBuffer { .. } => EventKind::Copy,
         md::Command::FillBuffer { .. } => EventKind::Clear,
         md::Command::BeginRenderPass(_) => EventKind::RenderPass,
+        md::Command::BuildAccelerationStructure { .. }
+        | md::Command::RefitAccelerationStructure { .. } => EventKind::BuildAccelerationStructure,
+        md::Command::CopyAccelerationStructure { .. }
+        | md::Command::CopyAndCompactAccelerationStructure { .. } => {
+            EventKind::CopyAccelerationStructure
+        }
+        md::Command::WriteCompactedAccelerationStructureSize { .. } => {
+            EventKind::AccelerationStructureOperation
+        }
         _ => EventKind::Other,
     }
 }
@@ -249,6 +262,48 @@ fn indirect_command_accesses(
                         push_access(out, *resource, Access::Read);
                     }
                 }
+            }
+        }
+    }
+}
+
+fn acceleration_descriptor_accesses(
+    descriptor: &md::AccelerationStructureDescriptor,
+    out: &mut Vec<ResourceAccess>,
+) {
+    match descriptor {
+        md::AccelerationStructureDescriptor::Primitive(primitive) => {
+            for geometry in &primitive.geometries {
+                if let Some(slice) = geometry.primitive_data_buffer {
+                    push_access(out, slice.buffer, Access::Read);
+                }
+                match &geometry.geometry {
+                    md::GeometryKind::Triangles(triangles) => {
+                        for slice in [
+                            triangles.vertex_buffer,
+                            triangles.index_buffer,
+                            triangles.transformation_matrix,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            push_access(out, slice.buffer, Access::Read);
+                        }
+                    }
+                    md::GeometryKind::BoundingBoxes(boxes) => {
+                        if let Some(slice) = boxes.bounding_box_buffer {
+                            push_access(out, slice.buffer, Access::Read);
+                        }
+                    }
+                }
+            }
+        }
+        md::AccelerationStructureDescriptor::Instance(instance) => {
+            if let Some(slice) = instance.instance_descriptor_buffer {
+                push_access(out, slice.buffer, Access::Read);
+            }
+            for structure in &instance.instanced_acceleration_structures {
+                push_access(out, *structure, Access::Read);
             }
         }
     }
@@ -379,6 +434,54 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             } else {
                 indirect_command_accesses(capture, frame, *buffer, None, &mut out);
             }
+        }
+        md::Command::BuildAccelerationStructure {
+            destination,
+            descriptor,
+            scratch_buffer,
+            ..
+        } => {
+            acceleration_descriptor_accesses(descriptor, &mut out);
+            push_access(&mut out, *scratch_buffer, Access::Write);
+            push_access(&mut out, *destination, Access::Write);
+        }
+        md::Command::RefitAccelerationStructure {
+            source,
+            descriptor,
+            destination,
+            scratch_buffer,
+            ..
+        } => {
+            acceleration_descriptor_accesses(descriptor, &mut out);
+            if let Some(scratch_buffer) = scratch_buffer {
+                push_access(&mut out, *scratch_buffer, Access::Write);
+            }
+            match destination {
+                Some(destination) => {
+                    push_access(&mut out, *source, Access::Read);
+                    push_access(&mut out, *destination, Access::Write);
+                }
+                None => push_access(&mut out, *source, Access::ReadWrite),
+            }
+        }
+        md::Command::CopyAccelerationStructure {
+            source,
+            destination,
+        }
+        | md::Command::CopyAndCompactAccelerationStructure {
+            source,
+            destination,
+        } => {
+            push_access(&mut out, *source, Access::Read);
+            push_access(&mut out, *destination, Access::Write);
+        }
+        md::Command::WriteCompactedAccelerationStructureSize {
+            acceleration_structure,
+            buffer,
+            ..
+        } => {
+            push_access(&mut out, *acceleration_structure, Access::Read);
+            push_access(&mut out, *buffer, Access::Write);
         }
         _ => {}
     }
@@ -561,6 +664,7 @@ fn metal_state(
                 state.compute_argument = None;
                 state.refresh_argument_buffers();
             }
+            md::Command::BeginAccelerationStructure => {}
             md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
             md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
             md::Command::SetDepthStencilState(value) => state.depth_stencil_state = *value,

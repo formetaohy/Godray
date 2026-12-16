@@ -364,6 +364,13 @@ impl Capture {
         for pipeline in self.compute_pipelines.values() {
             self.require_function(pipeline.function, "compute function")?;
         }
+        for resource in self.resources.values() {
+            if let md::ResourceKind::AccelerationStructure(acceleration) = &resource.resource.kind
+                && let Some(descriptor) = &acceleration.descriptor
+            {
+                self.validate_acceleration_descriptor(descriptor)?;
+            }
+        }
         for ((frame, resource, _), data) in &self.contents {
             let entry = self.require_resource(*resource)?;
             if matches!(
@@ -372,6 +379,15 @@ impl Capture {
             ) {
                 return Err(Error::Metal(format!(
                     "metal frame {frame} holds content for indirect command buffer {}",
+                    resource.raw()
+                )));
+            }
+            if matches!(
+                entry.resource.kind,
+                md::ResourceKind::AccelerationStructure(_)
+            ) {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} holds content for acceleration structure {}",
                     resource.raw()
                 )));
             }
@@ -887,6 +903,75 @@ impl Capture {
                     )));
                 }
             }
+            md::Command::BeginAccelerationStructure => {}
+            md::Command::BuildAccelerationStructure {
+                destination,
+                descriptor,
+                scratch_buffer,
+                scratch_offset,
+            } => {
+                self.require_acceleration_structure(*destination)?;
+                let length = self.buffer_length(*scratch_buffer)?;
+                if *scratch_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} builds into acceleration structure {} with scratch buffer {} at offset {scratch_offset} beyond its {length}-byte length",
+                        destination.raw(),
+                        scratch_buffer.raw()
+                    )));
+                }
+                self.validate_acceleration_descriptor(descriptor)?;
+            }
+            md::Command::RefitAccelerationStructure {
+                source,
+                descriptor,
+                destination,
+                scratch_buffer,
+                scratch_offset,
+                ..
+            } => {
+                self.require_acceleration_structure(*source)?;
+                if let Some(destination) = destination {
+                    self.require_acceleration_structure(*destination)?;
+                }
+                if let Some(scratch_buffer) = scratch_buffer {
+                    let length = self.buffer_length(*scratch_buffer)?;
+                    if *scratch_offset > length {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} refits acceleration structure {} with scratch buffer {} at offset {scratch_offset} beyond its {length}-byte length",
+                            source.raw(),
+                            scratch_buffer.raw()
+                        )));
+                    }
+                }
+                self.validate_acceleration_descriptor(descriptor)?;
+            }
+            md::Command::CopyAccelerationStructure {
+                source,
+                destination,
+            }
+            | md::Command::CopyAndCompactAccelerationStructure {
+                source,
+                destination,
+            } => {
+                self.require_acceleration_structure(*source)?;
+                self.require_acceleration_structure(*destination)?;
+            }
+            md::Command::WriteCompactedAccelerationStructureSize {
+                acceleration_structure,
+                buffer,
+                offset,
+                ..
+            } => {
+                self.require_acceleration_structure(*acceleration_structure)?;
+                let length = self.buffer_length(*buffer)?;
+                if *offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} writes the compacted size of acceleration structure {} to buffer {} at offset {offset} beyond its {length}-byte length",
+                        acceleration_structure.raw(),
+                        buffer.raw()
+                    )));
+                }
+            }
             md::Command::SetRenderPipelineState(None)
             | md::Command::SetComputePipelineState(None)
             | md::Command::SetComputeArgumentTable(None)
@@ -924,6 +1009,150 @@ impl Capture {
             | md::Command::BeginCompute
             | md::Command::BeginBlit
             | md::Command::EndEncoding => {}
+        }
+        Ok(())
+    }
+
+    fn require_acceleration_structure(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        let entry = self.require_resource(resource)?;
+        if matches!(
+            &entry.resource.kind,
+            md::ResourceKind::AccelerationStructure(_)
+        ) {
+            Ok(entry)
+        } else {
+            Err(Error::Metal(format!(
+                "metal resource {} is not an acceleration structure",
+                resource.raw()
+            )))
+        }
+    }
+
+    fn validate_buffer_slice(&self, slice: md::BufferSlice, what: &str) -> Result<(), Error> {
+        let length = self.buffer_length(slice.buffer)?;
+        if slice.offset > length {
+            return Err(Error::Metal(format!(
+                "metal acceleration structure {what} uses buffer {} at offset {} beyond its {length}-byte length",
+                slice.buffer.raw(),
+                slice.offset
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_acceleration_descriptor(
+        &self,
+        descriptor: &md::AccelerationStructureDescriptor,
+    ) -> Result<(), Error> {
+        match descriptor {
+            md::AccelerationStructureDescriptor::Primitive(primitive) => {
+                if primitive.motion_keyframe_count != 1 {
+                    return Err(Error::Metal(format!(
+                        "metal primitive acceleration structure uses {} motion keyframes, which lampas does not support",
+                        primitive.motion_keyframe_count
+                    )));
+                }
+                for geometry in &primitive.geometries {
+                    if let Some(slice) = geometry.primitive_data_buffer {
+                        self.validate_buffer_slice(slice, "primitive data buffer")?;
+                    }
+                    match &geometry.geometry {
+                        md::GeometryKind::Triangles(triangles) => {
+                            if triangles.triangle_count > 0 && triangles.vertex_buffer.is_none() {
+                                return Err(Error::Metal(
+                                    "metal triangle geometry has triangles but no vertex buffer"
+                                        .to_owned(),
+                                ));
+                            }
+                            if let Some(slice) = triangles.vertex_buffer {
+                                self.validate_buffer_slice(slice, "vertex buffer")?;
+                            }
+                            if let Some(slice) = triangles.index_buffer {
+                                self.validate_buffer_slice(slice, "index buffer")?;
+                            }
+                            if let Some(slice) = triangles.transformation_matrix {
+                                self.validate_buffer_slice(slice, "transformation matrix buffer")?;
+                            }
+                            if !matches!(
+                                triangles.index_type,
+                                md::acceleration::INDEX_TYPE_UINT16
+                                    | md::acceleration::INDEX_TYPE_UINT32
+                            ) {
+                                return Err(Error::Metal(format!(
+                                    "metal triangle geometry has unsupported index type {}",
+                                    triangles.index_type
+                                )));
+                            }
+                            if !matches!(
+                                triangles.transformation_matrix_layout,
+                                md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR
+                                    | md::acceleration::MATRIX_LAYOUT_ROW_MAJOR
+                            ) {
+                                return Err(Error::Metal(format!(
+                                    "metal triangle geometry has unsupported transformation matrix layout {}",
+                                    triangles.transformation_matrix_layout
+                                )));
+                            }
+                        }
+                        md::GeometryKind::BoundingBoxes(boxes) => {
+                            if boxes.count > 0 && boxes.bounding_box_buffer.is_none() {
+                                return Err(Error::Metal(
+                                    "metal bounding box geometry has boxes but no bounding box buffer"
+                                        .to_owned(),
+                                ));
+                            }
+                            if let Some(slice) = boxes.bounding_box_buffer {
+                                self.validate_buffer_slice(slice, "bounding box buffer")?;
+                            }
+                            if boxes.stride < 24 {
+                                return Err(Error::Metal(format!(
+                                    "metal bounding box geometry stride {} is shorter than 24 bytes",
+                                    boxes.stride
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            md::AccelerationStructureDescriptor::Instance(instance) => {
+                let descriptor_size = match instance.instance_descriptor_type {
+                    md::acceleration::INSTANCE_DESCRIPTOR_DEFAULT => 64,
+                    md::acceleration::INSTANCE_DESCRIPTOR_USER_ID => 68,
+                    other => {
+                        return Err(Error::Metal(format!(
+                            "metal instance acceleration structure has unsupported instance descriptor type {other}"
+                        )));
+                    }
+                };
+                if instance.instance_count > 0 && instance.instance_descriptor_buffer.is_none() {
+                    return Err(Error::Metal(
+                        "metal instance acceleration structure has instances but no instance descriptor buffer"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(slice) = instance.instance_descriptor_buffer {
+                    self.validate_buffer_slice(slice, "instance descriptor buffer")?;
+                }
+                if instance.instance_descriptor_stride < descriptor_size {
+                    return Err(Error::Metal(format!(
+                        "metal instance acceleration structure stride {} is shorter than {descriptor_size} bytes",
+                        instance.instance_descriptor_stride
+                    )));
+                }
+                for structure in &instance.instanced_acceleration_structures {
+                    self.require_acceleration_structure(*structure)?;
+                }
+                if !matches!(
+                    instance.transformation_matrix_layout,
+                    md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR
+                        | md::acceleration::MATRIX_LAYOUT_ROW_MAJOR
+                ) {
+                    return Err(Error::Metal(format!(
+                        "metal instance acceleration structure has unsupported transformation matrix layout {}",
+                        instance.transformation_matrix_layout
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1028,6 +1257,15 @@ impl Capture {
                 resource.raw()
             )));
         }
+        if matches!(
+            entry.resource.kind,
+            md::ResourceKind::AccelerationStructure(_)
+        ) {
+            return Err(Error::Metal(format!(
+                "Metal resource {} is an acceleration structure and has no content",
+                resource.raw()
+            )));
+        }
         let expected = layout::content_size(&entry.resource).map_err(Error::Metal)?;
         if data.len() as u64 != expected {
             return Err(Error::Metal(format!(
@@ -1099,6 +1337,15 @@ impl Capture {
         ) {
             return Err(Error::InvalidOverride(format!(
                 "resource {} is an indirect command buffer and has no editable content",
+                resource.raw()
+            )));
+        }
+        if matches!(
+            entry.resource.kind,
+            md::ResourceKind::AccelerationStructure(_)
+        ) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} is an acceleration structure and has no editable content",
                 resource.raw()
             )));
         }

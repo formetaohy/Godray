@@ -286,5 +286,56 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::SetThreadgroupMemoryLength { length, index } => {
             format!("threadgroup-memory {index} length {length}")
         }
+        md::Command::BeginAccelerationStructure => "begin-acceleration-structure".to_owned(),
+        md::Command::BuildAccelerationStructure {
+            destination,
+            scratch_buffer,
+            scratch_offset,
+            ..
+        } => format!(
+            "build-acceleration-structure {} scratch {}@{scratch_offset}",
+            destination.raw(),
+            scratch_buffer.raw()
+        ),
+        md::Command::RefitAccelerationStructure {
+            source,
+            destination,
+            scratch_buffer,
+            scratch_offset,
+            options,
+            ..
+        } => format!(
+            "refit-acceleration-structure {} destination {} scratch {}@{scratch_offset} options {}",
+            source.raw(),
+            option_id(*destination),
+            option_id(*scratch_buffer),
+            options.map_or_else(|| "-".to_owned(), |value| value.to_string())
+        ),
+        md::Command::CopyAccelerationStructure {
+            source,
+            destination,
+        } => format!(
+            "copy-acceleration-structure {} -> {}",
+            source.raw(),
+            destination.raw()
+        ),
+        md::Command::CopyAndCompactAccelerationStructure {
+            source,
+            destination,
+        } => format!(
+            "copy-and-compact-acceleration-structure {} -> {}",
+            source.raw(),
+            destination.raw()
+        ),
+        md::Command::WriteCompactedAccelerationStructureSize {
+            acceleration_structure,
+            buffer,
+            offset,
+            ..
+        } => format!(
+            "write-compacted-acceleration-structure-size {} -> {}@{offset}",
+            acceleration_structure.raw(),
+            buffer.raw()
+        ),
     }
 }

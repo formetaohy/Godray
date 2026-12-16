@@ -645,6 +645,150 @@ fn metal_records_round_trip_every_indirect_command_variant() {
 }
 
 #[test]
+fn metal_acceleration_structure_records_round_trip() {
+    let primitive = md::AccelerationStructureDescriptor::Primitive(md::PrimitiveDescriptor {
+        usage: 1,
+        motion_start_border_mode: 0,
+        motion_end_border_mode: 0,
+        motion_start_time_bits: 0.0f32.to_bits(),
+        motion_end_time_bits: 1.0f32.to_bits(),
+        motion_keyframe_count: 1,
+        geometries: vec![
+            md::GeometryDescriptor {
+                intersection_function_table_offset: 3,
+                opaque: true,
+                allow_duplicate_intersection_function_invocation: false,
+                primitive_data_buffer: Some(md::BufferSlice {
+                    buffer: id(7),
+                    offset: 16,
+                }),
+                primitive_data_stride: 8,
+                primitive_data_element_size: 4,
+                geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                    vertex_buffer: Some(md::BufferSlice {
+                        buffer: id(1),
+                        offset: 0,
+                    }),
+                    vertex_stride: 12,
+                    vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
+                    index_buffer: Some(md::BufferSlice {
+                        buffer: id(2),
+                        offset: 4,
+                    }),
+                    index_type: md::acceleration::INDEX_TYPE_UINT16,
+                    triangle_count: 3,
+                    transformation_matrix: Some(md::BufferSlice {
+                        buffer: id(3),
+                        offset: 8,
+                    }),
+                    transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+                }),
+            },
+            md::GeometryDescriptor {
+                intersection_function_table_offset: 0,
+                opaque: false,
+                allow_duplicate_intersection_function_invocation: true,
+                primitive_data_buffer: None,
+                primitive_data_stride: 0,
+                primitive_data_element_size: 0,
+                geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
+                    bounding_box_buffer: Some(md::BufferSlice {
+                        buffer: id(4),
+                        offset: 0,
+                    }),
+                    stride: 24,
+                    count: 2,
+                }),
+            },
+        ],
+    });
+    let instance = md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
+        usage: 0,
+        instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_USER_ID,
+        instance_descriptor_buffer: Some(md::BufferSlice {
+            buffer: id(5),
+            offset: 64,
+        }),
+        instance_descriptor_stride: 68,
+        instance_count: 2,
+        instanced_acceleration_structures: vec![id(8)],
+        transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_ROW_MAJOR,
+    });
+    let resource = md::Record::Resource {
+        id: id(8),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: "acceleration".to_owned(),
+            kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                size: 4096,
+                descriptor: Some(primitive.clone()),
+            }),
+        },
+    };
+    let payload = resource.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(ids::METAL_RESOURCE, &payload).unwrap(),
+        resource
+    );
+    let commands = vec![
+        md::Command::BeginAccelerationStructure,
+        md::Command::BuildAccelerationStructure {
+            destination: id(8),
+            descriptor: primitive,
+            scratch_buffer: id(6),
+            scratch_offset: 16,
+        },
+        md::Command::RefitAccelerationStructure {
+            source: id(8),
+            descriptor: instance.clone(),
+            destination: None,
+            scratch_buffer: Some(id(6)),
+            scratch_offset: 32,
+            options: Some(3),
+        },
+        md::Command::CopyAccelerationStructure {
+            source: id(8),
+            destination: id(9),
+        },
+        md::Command::CopyAndCompactAccelerationStructure {
+            source: id(8),
+            destination: id(9),
+        },
+        md::Command::WriteCompactedAccelerationStructureSize {
+            acceleration_structure: id(8),
+            buffer: id(6),
+            offset: 64,
+            size_data_type: Some(85),
+        },
+        md::Command::EndEncoding,
+    ];
+    for command in commands {
+        let mut writer = lampas_core::binary::Writer::new();
+        command.encode(&mut writer).unwrap();
+        let payload = writer.finish();
+        let mut reader = lampas_core::binary::Reader::new(&payload);
+        assert_eq!(md::Command::decode(&mut reader).unwrap(), command);
+        reader.finish().unwrap();
+    }
+    let record = md::Record::Resource {
+        id: id(9),
+        created: 2,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                size: 2048,
+                descriptor: Some(instance),
+            }),
+        },
+    };
+    let payload = record.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(ids::METAL_RESOURCE, &payload).unwrap(),
+        record
+    );
+}
+
+#[test]
 fn metal_vertex_descriptor_tolerates_sparse_attributes() {
     let descriptor = md::VertexDescriptorDesc {
         attributes: vec![None, None],

@@ -6,12 +6,17 @@ use lampas_format::ids;
 use crate::error::{Error, Result};
 use crate::stage::ContentStage;
 
+pub mod acceleration;
 pub mod argument;
 pub mod command;
 pub mod indirect;
 pub mod pipeline;
 pub mod resource;
 
+pub use acceleration::{
+    AccelerationStructureDesc, AccelerationStructureDescriptor, BoundingBoxGeometry, BufferSlice,
+    GeometryDescriptor, GeometryKind, InstanceDescriptor, PrimitiveDescriptor, TriangleGeometry,
+};
 pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
     Command, DrawArguments, DrawIndexedArguments, IndirectRange, RenderPassAttachment,

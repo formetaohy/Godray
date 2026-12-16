@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::acceleration::{
     AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents, GeometryInput,
-    IndexBuffer, IndexFormat, Input, InstancesInput, Scene, StructureInput, StructureKey,
-    StructureKind, TriangleGeometryInput,
+    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput, Scene, StructureInput,
+    StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
 };
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
@@ -208,6 +208,7 @@ fn structure_input(
                     vertex_format: format,
                     index,
                     transform: transform.map(buffer_slice),
+                    transform_layout: TransformLayout::RowMajor,
                     primitive_count: range.primitive_count,
                     primitive_offset: range.primitive_offset,
                     first_vertex: range.first_vertex,
@@ -241,7 +242,11 @@ fn structure_input(
                     data: buffer_slice(*instance_slice),
                     count: range.primitive_count,
                     primitive_offset: range.primitive_offset,
-                    array_of_pointers: *array_of_pointers,
+                    layout: if *array_of_pointers {
+                        InstanceLayout::ArrayOfPointers
+                    } else {
+                        InstanceLayout::Vulkan
+                    },
                     indirect: range.indirect,
                 });
             }

@@ -208,6 +208,18 @@ fn install_device(device: *mut AnyObject) {
         sel!(newSamplerStateWithDescriptor:),
         replacement_new_sampler as *const () as usize,
     );
+    let _ = install_optional(
+        device,
+        "newAccelerationStructureWithSize:",
+        sel!(newAccelerationStructureWithSize:),
+        replacement_new_acceleration_structure_size as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newAccelerationStructureWithDescriptor:",
+        sel!(newAccelerationStructureWithDescriptor:),
+        replacement_new_acceleration_structure_descriptor as *const () as usize,
+    );
     super::mtl4::install_device(device);
 }
 
@@ -243,7 +255,10 @@ unsafe extern "C-unwind" fn replacement_set_label(
         };
         if matches!(
             kind,
-            ObjectKind::Buffer | ObjectKind::Texture | ObjectKind::IndirectCommandBuffer
+            ObjectKind::Buffer
+                | ObjectKind::Texture
+                | ObjectKind::IndirectCommandBuffer
+                | ObjectKind::AccelerationStructure
         ) {
             capturer.record(md::Record::ObjectNamed { id, name: text });
         }
@@ -304,6 +319,18 @@ fn install_command_buffer(command_buffer: *mut AnyObject) {
         "blitCommandEncoder",
         sel!(blitCommandEncoder),
         replacement_blit_encoder as *const () as usize,
+    );
+    let _ = install_optional(
+        command_buffer,
+        "accelerationStructureCommandEncoder",
+        sel!(accelerationStructureCommandEncoder),
+        replacement_acceleration_encoder as *const () as usize,
+    );
+    let _ = install_optional(
+        command_buffer,
+        "accelerationStructureCommandEncoderWithDescriptor:",
+        sel!(accelerationStructureCommandEncoderWithDescriptor:),
+        replacement_acceleration_encoder_descriptor as *const () as usize,
     );
     let _ = install(
         command_buffer,
@@ -586,6 +613,57 @@ fn install_blit_encoder(encoder: *mut AnyObject) {
     );
 }
 
+fn install_acceleration_encoder(encoder: *mut AnyObject) {
+    let _ = install_optional(
+        encoder,
+        "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:",
+        sel!(buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:),
+        replacement_build_acceleration_structure as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:",
+        sel!(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:),
+        replacement_refit_acceleration_structure as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:options:",
+        sel!(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:options:),
+        replacement_refit_acceleration_structure_options as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyAccelerationStructure:toAccelerationStructure:",
+        sel!(copyAccelerationStructure:toAccelerationStructure:),
+        replacement_copy_acceleration_structure as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyAndCompactAccelerationStructure:toAccelerationStructure:",
+        sel!(copyAndCompactAccelerationStructure:toAccelerationStructure:),
+        replacement_copy_and_compact_acceleration_structure as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "writeCompactedAccelerationStructureSize:toBuffer:offset:",
+        sel!(writeCompactedAccelerationStructureSize:toBuffer:offset:),
+        replacement_write_compacted_size as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",
+        sel!(writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:),
+        replacement_write_compacted_size_type as *const () as usize,
+    );
+    let _ = install(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_end_encoding as *const () as usize,
+    );
+}
+
 fn install_indirect_command_buffer(buffer: *mut AnyObject) {
     let _ = install(
         buffer,
@@ -825,6 +903,68 @@ pub(super) fn resource_option(
     id
 }
 
+pub(super) fn nullable_resource(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    kind: ObjectKind,
+    label: &str,
+) -> Result<Option<lampas_core::ObjectId>, ()> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    match capturer.lookup(pointer as usize, kind) {
+        Some(id) => Ok(Some(id)),
+        None => {
+            capturer.note_blocker(format!(
+                "Metal {label} used by a captured frame was not created through a captured call"
+            ));
+            Err(())
+        }
+    }
+}
+
+pub(super) fn collect_descriptor_resources(
+    descriptor: &md::AccelerationStructureDescriptor,
+    out: &mut BTreeSet<lampas_core::ObjectId>,
+) {
+    match descriptor {
+        md::AccelerationStructureDescriptor::Primitive(primitive) => {
+            for geometry in &primitive.geometries {
+                if let Some(slice) = geometry.primitive_data_buffer {
+                    out.insert(slice.buffer);
+                }
+                match &geometry.geometry {
+                    md::GeometryKind::Triangles(triangles) => {
+                        for slice in [
+                            triangles.vertex_buffer,
+                            triangles.index_buffer,
+                            triangles.transformation_matrix,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            out.insert(slice.buffer);
+                        }
+                    }
+                    md::GeometryKind::BoundingBoxes(boxes) => {
+                        if let Some(slice) = boxes.bounding_box_buffer {
+                            out.insert(slice.buffer);
+                        }
+                    }
+                }
+            }
+        }
+        md::AccelerationStructureDescriptor::Instance(instance) => {
+            if let Some(slice) = instance.instance_descriptor_buffer {
+                out.insert(slice.buffer);
+            }
+            for structure in &instance.instanced_acceleration_structures {
+                out.insert(*structure);
+            }
+        }
+    }
+}
+
 pub(super) fn collect_resource_ids(
     command: &md::Command,
     out: &mut BTreeSet<lampas_core::ObjectId>,
@@ -947,6 +1087,51 @@ pub(super) fn collect_resource_ids(
             indirect_buffer, ..
         } => {
             out.insert(*indirect_buffer);
+        }
+        md::Command::BuildAccelerationStructure {
+            destination,
+            descriptor,
+            scratch_buffer,
+            ..
+        } => {
+            out.insert(*destination);
+            out.insert(*scratch_buffer);
+            collect_descriptor_resources(descriptor, out);
+        }
+        md::Command::RefitAccelerationStructure {
+            source,
+            descriptor,
+            destination,
+            scratch_buffer,
+            ..
+        } => {
+            out.insert(*source);
+            if let Some(destination) = destination {
+                out.insert(*destination);
+            }
+            if let Some(scratch_buffer) = scratch_buffer {
+                out.insert(*scratch_buffer);
+            }
+            collect_descriptor_resources(descriptor, out);
+        }
+        md::Command::CopyAccelerationStructure {
+            source,
+            destination,
+        }
+        | md::Command::CopyAndCompactAccelerationStructure {
+            source,
+            destination,
+        } => {
+            out.insert(*source);
+            out.insert(*destination);
+        }
+        md::Command::WriteCompactedAccelerationStructureSize {
+            acceleration_structure,
+            buffer,
+            ..
+        } => {
+            out.insert(*acceleration_structure);
+            out.insert(*buffer);
         }
         _ => {}
     }
@@ -1442,6 +1627,57 @@ unsafe extern "C-unwind" fn replacement_new_sampler(
     result
 }
 
+unsafe extern "C-unwind" fn replacement_new_acceleration_structure_size(
+    this: *mut AnyObject,
+    sel: Sel,
+    size: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newAccelerationStructureWithSize:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, size) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            metadata::register_acceleration_structure(
+                capturer,
+                result,
+                md::AccelerationStructureDesc {
+                    size: u64::try_from(size).unwrap_or(u64::MAX),
+                    descriptor: None,
+                },
+            );
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_acceleration_structure_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newAccelerationStructureWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let size = metadata::call_return_usize(result, sel!(size)).unwrap_or(0) as u64;
+            let descriptor = metadata::acceleration_structure_descriptor(capturer, descriptor);
+            metadata::register_acceleration_structure(
+                capturer,
+                result,
+                md::AccelerationStructureDesc { size, descriptor },
+            );
+        });
+    }
+    result
+}
+
 unsafe extern "C-unwind" fn replacement_new_function(
     this: *mut AnyObject,
     sel: Sel,
@@ -1638,6 +1874,441 @@ unsafe extern "C-unwind" fn replacement_blit_encoder(
         install_blit_encoder(result);
     }
     result
+}
+
+unsafe extern "C-unwind" fn replacement_acceleration_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "accelerationStructureCommandEncoder",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                push_encoder_command(
+                    capturer,
+                    this as usize,
+                    md::Command::BeginAccelerationStructure,
+                );
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+            }
+        });
+        install_acceleration_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_acceleration_encoder_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "accelerationStructureCommandEncoderWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                push_encoder_command(
+                    capturer,
+                    this as usize,
+                    md::Command::BeginAccelerationStructure,
+                );
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+            }
+        });
+        install_acceleration_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_build_acceleration_structure(
+    this: *mut AnyObject,
+    sel: Sel,
+    acceleration_structure: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    scratch_buffer: *mut AnyObject,
+    scratch_buffer_offset: usize,
+) {
+    let call = original!(
+        "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            acceleration_structure,
+            descriptor,
+            scratch_buffer,
+            scratch_buffer_offset,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let Some(destination) = resource_option(
+            capturer,
+            acceleration_structure,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some(scratch) = resource_option(
+            capturer,
+            scratch_buffer,
+            ObjectKind::Buffer,
+            "scratch buffer",
+        ) else {
+            return;
+        };
+        let Some(descriptor) = metadata::acceleration_structure_descriptor(capturer, descriptor)
+        else {
+            return;
+        };
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::BuildAccelerationStructure {
+                destination,
+                descriptor,
+                scratch_buffer: scratch,
+                scratch_offset: u64::try_from(scratch_buffer_offset).unwrap_or(u64::MAX),
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_refit_acceleration_structure(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    destination: *mut AnyObject,
+    scratch_buffer: *mut AnyObject,
+    scratch_buffer_offset: usize,
+) {
+    let call = original!(
+        "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            descriptor,
+            destination,
+            scratch_buffer,
+            scratch_buffer_offset,
+        )
+    };
+    record_refit(
+        this,
+        source,
+        descriptor,
+        destination,
+        scratch_buffer,
+        scratch_buffer_offset,
+        None,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_refit_acceleration_structure_options(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    destination: *mut AnyObject,
+    scratch_buffer: *mut AnyObject,
+    scratch_buffer_offset: usize,
+    options: usize,
+) {
+    let call = original!(
+        "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            descriptor,
+            destination,
+            scratch_buffer,
+            scratch_buffer_offset,
+            options,
+        )
+    };
+    record_refit(
+        this,
+        source,
+        descriptor,
+        destination,
+        scratch_buffer,
+        scratch_buffer_offset,
+        Some(options as u64),
+    );
+}
+
+fn record_refit(
+    this: *mut AnyObject,
+    source: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    destination: *mut AnyObject,
+    scratch_buffer: *mut AnyObject,
+    scratch_buffer_offset: usize,
+    options: Option<u64>,
+) {
+    with_encoder(this, |capturer, owner| {
+        let Some(source) = resource_option(
+            capturer,
+            source,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let destination = match nullable_resource(
+            capturer,
+            destination,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) {
+            Ok(destination) => destination,
+            Err(()) => return,
+        };
+        let scratch_buffer = match nullable_resource(
+            capturer,
+            scratch_buffer,
+            ObjectKind::Buffer,
+            "scratch buffer",
+        ) {
+            Ok(scratch_buffer) => scratch_buffer,
+            Err(()) => return,
+        };
+        let Some(descriptor) = metadata::acceleration_structure_descriptor(capturer, descriptor)
+        else {
+            return;
+        };
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::RefitAccelerationStructure {
+                source,
+                descriptor,
+                destination,
+                scratch_buffer,
+                scratch_offset: u64::try_from(scratch_buffer_offset).unwrap_or(u64::MAX),
+                options,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_acceleration_structure(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    destination: *mut AnyObject,
+) {
+    let call = original!(
+        "copyAccelerationStructure:toAccelerationStructure:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
+    );
+    unsafe { call(this, sel, source, destination) };
+    with_encoder(this, |capturer, owner| {
+        let Some(source) = resource_option(
+            capturer,
+            source,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some(destination) = resource_option(
+            capturer,
+            destination,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::CopyAccelerationStructure {
+                source,
+                destination,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_and_compact_acceleration_structure(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    destination: *mut AnyObject,
+) {
+    let call = original!(
+        "copyAndCompactAccelerationStructure:toAccelerationStructure:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
+    );
+    unsafe { call(this, sel, source, destination) };
+    with_encoder(this, |capturer, owner| {
+        let Some(source) = resource_option(
+            capturer,
+            source,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some(destination) = resource_option(
+            capturer,
+            destination,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::CopyAndCompactAccelerationStructure {
+                source,
+                destination,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_write_compacted_size(
+    this: *mut AnyObject,
+    sel: Sel,
+    acceleration_structure: *mut AnyObject,
+    buffer: *mut AnyObject,
+    offset: usize,
+) {
+    let call = original!(
+        "writeCompactedAccelerationStructureSize:toBuffer:offset:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, acceleration_structure, buffer, offset) };
+    record_write_compacted(this, acceleration_structure, buffer, offset, None);
+}
+
+unsafe extern "C-unwind" fn replacement_write_compacted_size_type(
+    this: *mut AnyObject,
+    sel: Sel,
+    acceleration_structure: *mut AnyObject,
+    buffer: *mut AnyObject,
+    offset: usize,
+    size_data_type: usize,
+) {
+    let call = original!(
+        "writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            acceleration_structure,
+            buffer,
+            offset,
+            size_data_type,
+        )
+    };
+    record_write_compacted(
+        this,
+        acceleration_structure,
+        buffer,
+        offset,
+        Some(size_data_type as u64),
+    );
+}
+
+fn record_write_compacted(
+    this: *mut AnyObject,
+    acceleration_structure: *mut AnyObject,
+    buffer: *mut AnyObject,
+    offset: usize,
+    size_data_type: Option<u64>,
+) {
+    with_encoder(this, |capturer, owner| {
+        let Some(acceleration_structure) = resource_option(
+            capturer,
+            acceleration_structure,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some(buffer) = resource_option(capturer, buffer, ObjectKind::Buffer, "size buffer")
+        else {
+            return;
+        };
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::WriteCompactedAccelerationStructureSize {
+                acceleration_structure,
+                buffer,
+                offset: u64::try_from(offset).unwrap_or(u64::MAX),
+                size_data_type,
+            },
+        );
+    });
 }
 
 fn record_present(command_buffer: *mut AnyObject, drawable: *mut AnyObject) {

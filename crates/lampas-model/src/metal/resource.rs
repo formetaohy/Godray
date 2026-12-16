@@ -3,6 +3,8 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::error::{Error, Result};
 
+use super::acceleration::AccelerationStructureDesc;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferDesc {
     pub length: u64,
@@ -182,11 +184,12 @@ impl ArgumentTableDesc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Buffer(BufferDesc),
     Texture(TextureDesc),
     IndirectCommandBuffer(IndirectCommandBufferDesc),
+    AccelerationStructure(AccelerationStructureDesc),
 }
 
 impl ResourceKind {
@@ -195,10 +198,11 @@ impl ResourceKind {
             Self::Buffer(_) => "buffer",
             Self::Texture(_) => "texture",
             Self::IndirectCommandBuffer(_) => "indirect command buffer",
+            Self::AccelerationStructure(_) => "acceleration structure",
         }
     }
 
-    fn encode(&self, writer: &mut Writer) {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
             Self::Buffer(desc) => {
                 writer.u8(0);
@@ -212,7 +216,12 @@ impl ResourceKind {
                 writer.u8(2);
                 desc.encode(writer);
             }
+            Self::AccelerationStructure(desc) => {
+                writer.u8(3);
+                desc.encode(writer)?;
+            }
         }
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -221,6 +230,9 @@ impl ResourceKind {
             1 => Ok(Self::Texture(TextureDesc::decode(reader)?)),
             2 => Ok(Self::IndirectCommandBuffer(
                 IndirectCommandBufferDesc::decode(reader)?,
+            )),
+            3 => Ok(Self::AccelerationStructure(
+                AccelerationStructureDesc::decode(reader)?,
             )),
             value => Err(Error::UnknownTag {
                 kind: "metal resource kind",
@@ -239,7 +251,7 @@ pub struct ResourceDesc {
 impl ResourceDesc {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.string(&self.name)?;
-        self.kind.encode(writer);
+        self.kind.encode(writer)?;
         Ok(())
     }
 

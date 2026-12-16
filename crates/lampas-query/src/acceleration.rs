@@ -79,6 +79,12 @@ pub struct IndexBuffer {
     pub format: IndexFormat,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransformLayout {
+    RowMajor,
+    ColumnMajor,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriangleGeometryInput {
     pub flags: u32,
@@ -86,6 +92,7 @@ pub struct TriangleGeometryInput {
     pub vertex_format: PixelFormat,
     pub index: Option<IndexBuffer>,
     pub transform: Option<BufferSlice>,
+    pub transform_layout: TransformLayout,
     pub primitive_count: u32,
     pub primitive_offset: u32,
     pub first_vertex: u32,
@@ -106,6 +113,22 @@ pub struct AabbGeometryInput {
 pub enum GeometryInput {
     Triangles(TriangleGeometryInput),
     Aabbs(AabbGeometryInput),
+    Unsupported {
+        kind: &'static str,
+        primitive_count: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstanceLayout {
+    Vulkan,
+    ArrayOfPointers,
+    Metal {
+        descriptor_type: u32,
+        stride: u64,
+        transform_layout: TransformLayout,
+        structures: Vec<ObjectId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +136,7 @@ pub struct InstancesInput {
     pub data: BufferSlice,
     pub count: u32,
     pub primitive_offset: u32,
-    pub array_of_pointers: bool,
+    pub layout: InstanceLayout,
     pub indirect: bool,
 }
 
@@ -177,6 +200,7 @@ pub struct Triangles {
     pub vertex_format: PixelFormat,
     pub index: Option<IndexBuffer>,
     pub transform: Option<BufferSlice>,
+    pub transform_layout: TransformLayout,
     pub primitive_count: u32,
     pub primitive_offset: u32,
     pub first_vertex: u32,
@@ -199,6 +223,10 @@ pub struct Aabbs {
 pub enum Geometry {
     Triangles(Triangles),
     Aabbs(Aabbs),
+    Unsupported {
+        kind: &'static str,
+        primitive_count: u64,
+    },
 }
 
 impl Geometry {
@@ -206,13 +234,16 @@ impl Geometry {
         match self {
             Self::Triangles(triangles) => triangles.primitive_count as u64,
             Self::Aabbs(aabbs) => aabbs.primitive_count,
+            Self::Unsupported {
+                primitive_count, ..
+            } => *primitive_count,
         }
     }
 
     pub fn triangles(&self) -> &[Triangle] {
         match self {
             Self::Triangles(triangles) => &triangles.triangles,
-            Self::Aabbs(_) => &[],
+            Self::Aabbs(_) | Self::Unsupported { .. } => &[],
         }
     }
 }
@@ -221,9 +252,9 @@ impl Geometry {
 pub struct Instance {
     pub transform: [[f32; 4]; 3],
     pub custom_index: u32,
-    pub mask: u8,
+    pub mask: u32,
     pub sbt_offset: u32,
-    pub flags: u8,
+    pub flags: u32,
     pub reference: u64,
     pub structure: Option<StructureKey>,
 }
@@ -284,6 +315,14 @@ pub enum Error {
     UnknownVertexFormat { format: u32 },
     #[error("triangle geometry index format code 0x{format:x} is not supported")]
     UnsupportedIndexFormat { format: u32 },
+    #[error(
+        "acceleration structure transformation matrix layout code 0x{layout:x} is not supported"
+    )]
+    UnsupportedTransformLayout { layout: u32 },
+    #[error(
+        "acceleration structure {kind} geometry with {primitives} primitive(s) cannot be decoded"
+    )]
+    UnsupportedGeometry { kind: &'static str, primitives: u64 },
     #[error("geometry stride {stride} is shorter than the {size}-byte element")]
     ShortStride { stride: u64, size: u64 },
     #[error("acceleration structure {id}@{offset} geometry {geometry} has no vertex buffer")]
@@ -388,11 +427,22 @@ fn float(data: &[u8], offset: usize) -> f32 {
     ])
 }
 
-fn transform3x4(data: &[u8]) -> [[f32; 4]; 3] {
+fn transform3x4(data: &[u8], layout: TransformLayout) -> [[f32; 4]; 3] {
     let mut matrix = [[0f32; 4]; 3];
-    for (row, values) in matrix.iter_mut().enumerate() {
-        for (column, value) in values.iter_mut().enumerate() {
-            *value = float(data, (row * 4 + column) * 4);
+    match layout {
+        TransformLayout::RowMajor => {
+            for (row, values) in matrix.iter_mut().enumerate() {
+                for (column, value) in values.iter_mut().enumerate() {
+                    *value = float(data, (row * 4 + column) * 4);
+                }
+            }
+        }
+        TransformLayout::ColumnMajor => {
+            for column in 0..4 {
+                for (row, values) in matrix.iter_mut().enumerate() {
+                    values[column] = float(data, (column * 3 + row) * 4);
+                }
+            }
         }
     }
     matrix
@@ -505,6 +555,13 @@ impl<C: Contents> Decoder<'_, C> {
                 Ok(Geometry::Triangles(self.triangles(key, index, input)?))
             }
             GeometryInput::Aabbs(input) => Ok(Geometry::Aabbs(self.aabbs(key, index, input)?)),
+            GeometryInput::Unsupported {
+                kind,
+                primitive_count,
+            } => Ok(Geometry::Unsupported {
+                kind,
+                primitive_count: *primitive_count,
+            }),
         }
     }
 
@@ -535,7 +592,7 @@ impl<C: Contents> Decoder<'_, C> {
                         .checked_add(u64::from(input.transform_offset))
                         .ok_or(Error::OffsetOverflow)?;
                     let bytes = self.region(slice.buffer, offset, 48)?;
-                    Some(transform3x4(bytes))
+                    Some(transform3x4(bytes, input.transform_layout))
                 }
                 None => None,
             };
@@ -628,6 +685,7 @@ impl<C: Contents> Decoder<'_, C> {
             vertex_format: input.vertex_format,
             index: input.index,
             transform: input.transform,
+            transform_layout: input.transform_layout,
             primitive_count: input.primitive_count,
             primitive_offset: input.primitive_offset,
             first_vertex: input.first_vertex,
@@ -705,46 +763,100 @@ impl<C: Contents> Decoder<'_, C> {
             .checked_add(u64::from(source.primitive_offset))
             .ok_or(Error::OffsetOverflow)?;
         let mut instances = Vec::new();
-        for index in 0..source.count {
-            let (buffer, offset) = if source.array_of_pointers {
-                let pointer_offset = base
-                    .checked_add(
-                        u64::from(index)
-                            .checked_mul(8)
-                            .ok_or(Error::OffsetOverflow)?,
-                    )
-                    .ok_or(Error::OffsetOverflow)?;
-                let bytes = self.region(source.data.buffer, pointer_offset, 8)?;
-                let pointer = u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]);
-                self.resolve_pointer(pointer)?
-            } else {
-                let offset = base
-                    .checked_add(
-                        u64::from(index)
-                            .checked_mul(64)
-                            .ok_or(Error::OffsetOverflow)?,
-                    )
-                    .ok_or(Error::OffsetOverflow)?;
-                (source.data.buffer, offset)
-            };
-            let bytes = self.region(buffer, offset, 64)?;
-            let word = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
-            let word2 = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
-            let reference = u64::from_le_bytes([
-                bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61], bytes[62],
-                bytes[63],
-            ]);
-            instances.push(Instance {
-                transform: transform3x4(&bytes[..48]),
-                custom_index: word & 0x00ff_ffff,
-                mask: (word >> 24) as u8,
-                sbt_offset: word2 & 0x00ff_ffff,
-                flags: (word2 >> 24) as u8,
-                reference,
-                structure: self.resolve_reference(reference),
-            });
+        match &source.layout {
+            InstanceLayout::Vulkan | InstanceLayout::ArrayOfPointers => {
+                let array_of_pointers = matches!(source.layout, InstanceLayout::ArrayOfPointers);
+                for index in 0..source.count {
+                    let (buffer, offset) = if array_of_pointers {
+                        let pointer_offset = base
+                            .checked_add(
+                                u64::from(index)
+                                    .checked_mul(8)
+                                    .ok_or(Error::OffsetOverflow)?,
+                            )
+                            .ok_or(Error::OffsetOverflow)?;
+                        let bytes = self.region(source.data.buffer, pointer_offset, 8)?;
+                        let pointer = u64::from_le_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                            bytes[7],
+                        ]);
+                        self.resolve_pointer(pointer)?
+                    } else {
+                        let offset = base
+                            .checked_add(
+                                u64::from(index)
+                                    .checked_mul(64)
+                                    .ok_or(Error::OffsetOverflow)?,
+                            )
+                            .ok_or(Error::OffsetOverflow)?;
+                        (source.data.buffer, offset)
+                    };
+                    let bytes = self.region(buffer, offset, 64)?;
+                    let word = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
+                    let word2 = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
+                    let reference = u64::from_le_bytes([
+                        bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61],
+                        bytes[62], bytes[63],
+                    ]);
+                    instances.push(Instance {
+                        transform: transform3x4(&bytes[..48], TransformLayout::RowMajor),
+                        custom_index: word & 0x00ff_ffff,
+                        mask: word >> 24,
+                        sbt_offset: word2 & 0x00ff_ffff,
+                        flags: word2 >> 24,
+                        reference,
+                        structure: self.resolve_reference(reference),
+                    });
+                }
+            }
+            InstanceLayout::Metal {
+                descriptor_type,
+                stride,
+                transform_layout,
+                structures,
+            } => {
+                let size = if *descriptor_type == 1 { 68u64 } else { 64u64 };
+                if *stride < size {
+                    return Err(Error::ShortStride {
+                        stride: *stride,
+                        size,
+                    });
+                }
+                for index in 0..source.count {
+                    let offset = base
+                        .checked_add(
+                            u64::from(index)
+                                .checked_mul(*stride)
+                                .ok_or(Error::OffsetOverflow)?,
+                        )
+                        .ok_or(Error::OffsetOverflow)?;
+                    let bytes = self.region(source.data.buffer, offset, size)?;
+                    let transform = transform3x4(&bytes[..48], *transform_layout);
+                    let options = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
+                    let mask = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
+                    let table_offset =
+                        u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]);
+                    let structure_index =
+                        u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+                    let user_id = if *descriptor_type == 1 {
+                        u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]])
+                    } else {
+                        0
+                    };
+                    let structure = structures
+                        .get(structure_index as usize)
+                        .map(|id| StructureKey { id: *id, offset: 0 });
+                    instances.push(Instance {
+                        transform,
+                        custom_index: user_id,
+                        mask,
+                        sbt_offset: table_offset,
+                        flags: options,
+                        reference: u64::from(structure_index),
+                        structure,
+                    });
+                }
+            }
         }
         Ok(instances)
     }

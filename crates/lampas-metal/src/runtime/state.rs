@@ -30,6 +30,7 @@ pub enum ObjectKind {
     Buffer,
     Texture,
     IndirectCommandBuffer,
+    AccelerationStructure,
     Library,
     Function,
     RenderPipeline,

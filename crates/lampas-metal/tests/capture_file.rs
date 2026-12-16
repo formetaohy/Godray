@@ -630,6 +630,175 @@ fn indirect_capture_records() -> Vec<md::Record> {
     ]
 }
 
+fn acceleration_records() -> Vec<md::Record> {
+    let descriptor = md::AccelerationStructureDescriptor::Primitive(md::PrimitiveDescriptor {
+        usage: 1,
+        motion_start_border_mode: 0,
+        motion_end_border_mode: 0,
+        motion_start_time_bits: 0.0f32.to_bits(),
+        motion_end_time_bits: 1.0f32.to_bits(),
+        motion_keyframe_count: 1,
+        geometries: vec![md::GeometryDescriptor {
+            intersection_function_table_offset: 0,
+            opaque: false,
+            allow_duplicate_intersection_function_invocation: true,
+            primitive_data_buffer: None,
+            primitive_data_stride: 0,
+            primitive_data_element_size: 0,
+            geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                vertex_buffer: Some(md::BufferSlice {
+                    buffer: id(1),
+                    offset: 0,
+                }),
+                vertex_stride: 12,
+                vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
+                index_buffer: Some(md::BufferSlice {
+                    buffer: id(2),
+                    offset: 0,
+                }),
+                index_type: md::acceleration::INDEX_TYPE_UINT16,
+                triangle_count: 1,
+                transformation_matrix: None,
+                transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+            }),
+        }],
+    });
+    let vertices: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let indices: Vec<u8> = [0u16, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "vertices".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: vertices.len() as u64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "indices".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: indices.len() as u64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "scratch".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 256,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(4),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "blas".to_owned(),
+                kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                    size: 1024,
+                    descriptor: Some(descriptor.clone()),
+                }),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginAccelerationStructure,
+                md::Command::BuildAccelerationStructure {
+                    destination: id(4),
+                    descriptor,
+                    scratch_buffer: id(3),
+                    scratch_offset: 0,
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vertices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: indices,
+        },
+    ]
+}
+
+#[test]
+fn metal_acceleration_structure_capture_validates_and_rejects_corruption() {
+    let dir = TempDir::new("acceleration");
+    let path = dir.path().join("metal.lcap");
+    file::write(&path, &acceleration_records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.resources.len(), 4);
+    let validation = file::validate_text(&capture);
+    assert!(validation.contains("api Metal"), "{validation}");
+    assert!(validation.contains("valid "), "{validation}");
+    let summary = file::summary(&capture);
+    assert!(summary.contains("frame 1 commands 3"), "{summary}");
+    assert!(summary.contains("resources 4"), "{summary}");
+    let mut capture = capture;
+    let error = capture
+        .override_start_content(1, id(4), vec![0; 1024])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("acceleration structure"),
+        "{error}"
+    );
+    let error = capture
+        .override_event_content(1, 1, id(4), vec![0; 1024])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("acceleration structure"),
+        "{error}"
+    );
+    let mut bad = acceleration_records();
+    if let md::Record::Commands { commands, .. } = &mut bad[7]
+        && let md::Command::BuildAccelerationStructure { scratch_buffer, .. } = &mut commands[1]
+    {
+        *scratch_buffer = id(99);
+    }
+    let bad_path = dir.path().join("bad.lcap");
+    file::write(&bad_path, &bad).unwrap();
+    let error = Capture::load(&bad_path, Verification::Complete).unwrap_err();
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+}
+
 #[test]
 fn metal_capture_validates_indirect_command_buffers() {
     let dir = TempDir::new("indirect");

@@ -1207,6 +1207,304 @@ fn metal_stack_reports_event_and_resource_module_offsets() {
     );
 }
 
+fn write_acceleration_capture(path: &Path) {
+    let vertices: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let indices: Vec<u8> = [0u16, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let instance: Vec<u8> = [
+        1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0,
+    ]
+    .into_iter()
+    .flat_map(f32::to_le_bytes)
+    .chain(0u32.to_le_bytes())
+    .chain(255u32.to_le_bytes())
+    .chain(0u32.to_le_bytes())
+    .chain(0u32.to_le_bytes())
+    .collect();
+    assert_eq!(instance.len(), 64);
+    let primitive = md::AccelerationStructureDescriptor::Primitive(md::PrimitiveDescriptor {
+        usage: 1,
+        motion_start_border_mode: 0,
+        motion_end_border_mode: 0,
+        motion_start_time_bits: 0.0f32.to_bits(),
+        motion_end_time_bits: 1.0f32.to_bits(),
+        motion_keyframe_count: 1,
+        geometries: vec![md::GeometryDescriptor {
+            intersection_function_table_offset: 0,
+            opaque: false,
+            allow_duplicate_intersection_function_invocation: true,
+            primitive_data_buffer: None,
+            primitive_data_stride: 0,
+            primitive_data_element_size: 0,
+            geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                vertex_buffer: Some(md::BufferSlice {
+                    buffer: id(1),
+                    offset: 0,
+                }),
+                vertex_stride: 12,
+                vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
+                index_buffer: Some(md::BufferSlice {
+                    buffer: id(2),
+                    offset: 0,
+                }),
+                index_type: md::acceleration::INDEX_TYPE_UINT16,
+                triangle_count: 1,
+                transformation_matrix: None,
+                transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+            }),
+        }],
+    });
+    let instance_descriptor =
+        md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
+            usage: 0,
+            instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_DEFAULT,
+            instance_descriptor_buffer: Some(md::BufferSlice {
+                buffer: id(4),
+                offset: 0,
+            }),
+            instance_descriptor_stride: 64,
+            instance_count: 1,
+            instanced_acceleration_structures: vec![id(5)],
+            transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+        });
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "vertices".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: vertices.len() as u64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "indices".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: indices.len() as u64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "scratch".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 256,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(4),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "instances".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: instance.len() as u64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(5),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "blas".to_owned(),
+                kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                    size: 1024,
+                    descriptor: Some(primitive.clone()),
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(6),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "tlas".to_owned(),
+                kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                    size: 2048,
+                    descriptor: Some(instance_descriptor.clone()),
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(7),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "tlas-scratch".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 512,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginAccelerationStructure,
+                md::Command::BuildAccelerationStructure {
+                    destination: id(5),
+                    descriptor: primitive,
+                    scratch_buffer: id(3),
+                    scratch_offset: 0,
+                },
+                md::Command::BuildAccelerationStructure {
+                    destination: id(6),
+                    descriptor: instance_descriptor,
+                    scratch_buffer: id(7),
+                    scratch_offset: 0,
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vertices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: indices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(4),
+            data: instance,
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_acceleration_command_inspects_and_exports_scene() {
+    let dir = TempDir::new("acceleration");
+    let capture = dir.path().join("acceleration.lcap");
+    write_acceleration_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let report = run_command(format!("acceleration {quoted_capture}"));
+    assert_eq!(report.code, 0, "{}", report.text);
+    assert!(
+        report.text.contains("frame 1 structures 2"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("structure 5 offset 0 kind bottom"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report
+            .text
+            .contains("geometry 0 triangles flags 0 primitives 1"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("structure 6 offset 0 kind top"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report
+            .text
+            .contains("instance 0 blas 5@0 transform 1,0,0,10,0,1,0,20,0,0,1,30 mask 255 custom 0 sbt 0 flags 0"),
+        "{}",
+        report.text
+    );
+    let filtered = run_command(format!("acceleration {quoted_capture} --id 5 --event 2"));
+    assert_eq!(filtered.code, 0, "{}", filtered.text);
+    assert!(filtered.text.contains("structures 1"), "{}", filtered.text);
+    assert!(filtered.text.contains("structure 5"), "{}", filtered.text);
+    let missing = run_command(format!("acceleration {quoted_capture} --id 99"));
+    assert_eq!(missing.code, 0, "{}", missing.text);
+    assert!(missing.text.contains("structures 0"), "{}", missing.text);
+    let obj = dir.path().join("scene.obj");
+    let exported = run_command(format!(
+        "acceleration {quoted_capture} --out {}",
+        quoted(&obj)
+    ));
+    assert_eq!(exported.code, 0, "{}", exported.text);
+    assert!(exported.text.contains("wrote "), "{}", exported.text);
+    let text = std::fs::read_to_string(&obj).unwrap();
+    assert!(
+        text.contains("o structure_6_0_instance_0_blas_5_0"),
+        "{text}"
+    );
+    assert!(text.contains("v 10 20 30"), "{text}");
+    assert!(text.contains("v 11 20 30"), "{text}");
+    assert!(text.contains("v 10 21 30"), "{text}");
+    assert!(text.contains("f 1 2 3"), "{text}");
+    let resources = run_command(format!(
+        "resources {quoted_capture} --kind acceleration-structure"
+    ));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    assert!(
+        resources
+            .text
+            .contains("resource 5 kind acceleration-structure size 1KiB descriptor primitive geometries 1 triangles 1 boxes 0 name blas"),
+        "{}",
+        resources.text
+    );
+    assert!(
+        resources
+            .text
+            .contains("resource 6 kind acceleration-structure size 2KiB descriptor instance instances 1 structures 1 name tlas"),
+        "{}",
+        resources.text
+    );
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    assert!(
+        events
+            .text
+            .contains("event 2 build-acceleration-structure 5 scratch 3@0"),
+        "{}",
+        events.text
+    );
+    let usage = run_command(format!("usage {quoted_capture} 5"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(usage.text.contains("write"), "{}", usage.text);
+    let content = run_command(format!(
+        "content {quoted_capture} --id 5 --out {}",
+        quoted(&obj)
+    ));
+    assert_ne!(content.code, 0);
+    assert!(
+        content.text.contains("acceleration structure"),
+        "{}",
+        content.text
+    );
+}
+
 fn write_mtl4_capture(path: &Path) {
     let texture = md::TextureDesc {
         texture_type: layout::TEXTURE_TYPE_2D,
