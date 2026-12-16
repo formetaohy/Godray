@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Next-generation graphics debugger for Vulkan, Direct3D 12 and Metal"
+description = "Next-generation graphics debugger for Vulkan, Direct3D 12, Direct3D 11 and Metal"
 license = "MIT"
 repository = "https://github.com/formetaohy/Lampas"
 
@@ -30,6 +30,7 @@ zstd = "0.14"
 lampas-cli = { version = "0.1.0", path = "crates/lampas-cli" }
 lampas-capture = { version = "0.1.0", path = "crates/lampas-capture" }
 lampas-core = { version = "0.1.0", path = "crates/lampas-core" }
+lampas-control = { version = "0.1.0", path = "crates/lampas-control" }
 lampas-format = { version = "0.1.0", path = "crates/lampas-format" }
 lampas-direct3d = { version = "0.1.0", path = "crates/lampas-direct3d" }
 lampas-frame = { version = "0.1.0", path = "crates/lampas-frame" }
@@ -68,6 +69,7 @@ lampas-cli = { workspace = true }
 
 [dev-dependencies]
 lampas-core = { workspace = true }
+lampas-control = { workspace = true }
 lampas-format = { workspace = true }
 lampas-model = { workspace = true }
 

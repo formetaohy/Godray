@@ -149,11 +149,7 @@ fn publish(event: DeviceFaultEvent) {
 }
 
 fn append_completed(record: Record) {
-    let Some(path) = state::tables()
-        .request
-        .as_ref()
-        .map(|request| request.path.clone())
-    else {
+    let Some(path) = state::tables().request_path() else {
         return;
     };
     if !path.is_file() {

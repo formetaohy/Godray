@@ -235,23 +235,66 @@ impl Layer {
     fn capture_first(&self) -> u32 {
         self.request
             .as_ref()
-            .map(|request| request.first_frame)
-            .unwrap_or(1)
+            .map_or(u32::MAX, |request| request.first_frame)
     }
 
     fn capture_last(&self) -> u32 {
         self.request
             .as_ref()
-            .map(|request| request.last_frame)
-            .unwrap_or(1)
+            .map_or(0, |request| request.last_frame)
     }
 
     pub(crate) fn captures_frame(&self) -> bool {
-        self.frame_index >= self.capture_first() && self.frame_index <= self.capture_last()
+        self.request.as_ref().is_some_and(|request| {
+            self.frame_index >= request.first_frame && self.frame_index <= request.last_frame
+        })
     }
 
     fn range_started(&self) -> bool {
-        self.frame_index >= self.capture_first()
+        self.request
+            .as_ref()
+            .is_some_and(|request| self.frame_index >= request.first_frame)
+    }
+
+    fn poll_live_trigger(&mut self) {
+        if self.request.is_some() {
+            return;
+        }
+        let Some(control) = lampas_control::global() else {
+            return;
+        };
+        let Some(trigger) = control.try_claim() else {
+            return;
+        };
+        let first_frame = if self.frame_submitted {
+            self.present_count.saturating_add(2)
+        } else {
+            self.present_count.saturating_add(1)
+        };
+        let last_frame = first_frame.saturating_add(trigger.frames.saturating_sub(1));
+        let request = match crate::host::CaptureRequest::new(
+            trigger.path.clone(),
+            first_frame,
+            last_frame,
+            trigger.max_bytes,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                control.finish(trigger.id, Err(error.to_string()));
+                return;
+            }
+        };
+        let writer = Arc::new(lampas_format::LiveWriter::new(
+            &request.path,
+            lampas_core::GraphicsApi::Vulkan,
+            &lampas_format::SectionKind::ALL,
+            Some(lampas_format::SectionKind::Contents),
+            request.max_bytes,
+        ));
+        tables().replace_content(writer);
+        tables().set_request(Some(request.clone()));
+        self.request = Some(request);
+        self.capture_id = Some(trigger.id);
     }
 
     pub fn record_host_event(&mut self, event: ObjectId, set: bool) {
@@ -419,6 +462,9 @@ impl Layer {
             self.frame.insert_host(entry.image);
         }
         self.scan_watches();
+        if self.request.is_none() {
+            return PresentOutcome::RecordOnly;
+        }
         if self.present_count + 1 < self.capture_first() {
             return PresentOutcome::RecordOnly;
         }
@@ -446,7 +492,11 @@ impl Layer {
         self.present_count = self.present_count.saturating_add(1);
         crate::state::note_binary_semaphores(&present.waits, &[]);
         self.extend_frame_stream(Record::Present(present));
-        if self.present_count >= self.capture_last() {
+        let finished = self
+            .request
+            .as_ref()
+            .is_some_and(|request| self.present_count >= request.last_frame);
+        if finished {
             self.boundary_taken = true;
         } else {
             self.rotate_frame();
@@ -467,6 +517,7 @@ impl Layer {
             self.scan_watches();
             return SubmitPlan::Absent;
         }
+        self.poll_live_trigger();
         self.ensure_frame_open();
         self.seed_sparse_binds(queue);
         let captures_frame = self.captures_frame();
@@ -829,6 +880,7 @@ impl Layer {
                 crate::state::lock_recording(&entry).submitted = true;
             }
         }
+        self.frame_submitted = true;
     }
 
     fn merge_queries(&mut self, recordings: &BTreeSet<u32>) {
@@ -940,7 +992,7 @@ impl Layer {
     }
 
     pub fn prepare_flush(&mut self, queue: Option<vk::Queue>) -> Option<CaptureJob> {
-        if !self.capturing() || self.boundary_taken {
+        if !self.capturing() || self.boundary_taken || self.request.is_none() {
             return None;
         }
         if self.captures_frame() {
@@ -999,6 +1051,7 @@ impl Layer {
             self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
         }
         self.frame_open = false;
+        self.frame_submitted = false;
         self.frame_queries.clear();
         self.prune_recordings();
     }
@@ -1675,19 +1728,21 @@ impl Layer {
         ));
         tables().replace_content(content);
         tables().finish_capture();
-        match crate::state::detach_capture(self) {
+        let capture_id = self.capture_id.take();
+        let result = match crate::state::detach_capture(self) {
             Ok(Some(payload)) => crate::finalize::submit(payload),
-            Ok(None) => {}
-            Err(error) => eprintln!("w capture failed: {error}"),
-        }
-    }
-
-    pub fn dispose_faulted(&mut self) {
-        if !tables().capture_faulted() || self.request.is_none() {
-            return;
+            Ok(None) => Err("capture ended without an output path".to_owned()),
+            Err(error) => Err(format!("capture could not be detached: {error}")),
+        };
+        if let Some(id) = capture_id
+            && let Some(control) = lampas_control::global()
+        {
+            match result {
+                Ok(path) => control.finish(id, Ok(path)),
+                Err(message) => control.finish(id, Err(message)),
+            }
         }
         self.request = None;
-        self.release_capture_state();
     }
 
     fn record_micromap_prestate(&mut self) {
@@ -1961,6 +2016,7 @@ impl Layer {
         crate::state::audit_external_semaphores();
         if tables().capture_faulted() {
             self.request = None;
+            self.capture_id = None;
             tables().abort_content();
             self.release_capture_state();
             return;
@@ -2024,16 +2080,39 @@ impl Layer {
         };
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();
-        match crate::state::detach_capture(self) {
+        let capture_id = self.capture_id.take();
+        let result = match crate::state::detach_capture(self) {
             Ok(Some(payload)) => {
                 if tables().capture_faulted() {
-                    return;
+                    Err("capture failed with a device fault".to_owned())
+                } else {
+                    crate::finalize::submit(payload)
                 }
-                crate::finalize::submit(payload)
             }
-            Ok(None) => {}
-            Err(error) => eprintln!("w capture failed: {error}"),
+            Ok(None) => Err("capture ended without an output path".to_owned()),
+            Err(error) => Err(format!("capture could not be detached: {error}")),
+        };
+        if let Some(id) = capture_id
+            && let Some(control) = lampas_control::global()
+        {
+            match result {
+                Ok(path) => control.finish(id, Ok(path)),
+                Err(message) => control.finish(id, Err(message)),
+            }
         }
+        self.request = None;
+    }
+
+    pub fn dispose_faulted(&mut self) {
+        if !tables().capture_faulted() {
+            return;
+        }
+        if self.request.is_none() && self.capture_id.is_none() {
+            return;
+        }
+        self.request = None;
+        self.capture_id = None;
+        self.release_capture_state();
     }
 
     pub fn release_capture_state(&mut self) {

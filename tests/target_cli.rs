@@ -1,0 +1,372 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use lampas_control::{Controller, TargetRecord, TargetState, Trigger};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-target-cli-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn lampas(registry: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(arguments)
+        .env("LAMPAS_TARGET_DIR", registry)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn write_capture(path: &Path) {
+    use lampas_core::GraphicsApi;
+    use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
+    use lampas_model::Record;
+
+    let target = SpoolTarget::beside(path);
+    let objects = ChunkSpool::new(&target);
+    let contents = ChunkSpool::new(&target);
+    let recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    frames
+        .push(
+            ids::FRAME_BEGIN,
+            Category::Metadata,
+            &Record::FrameBegin(1).encode().unwrap(),
+        )
+        .unwrap();
+    frames
+        .push(
+            ids::FRAME_END,
+            Category::Metadata,
+            &Record::FrameEnd(1).encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        path,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn capture_trigger_claims_request_writes_result_and_rejects_second_capture() {
+    let directory = TempDir::new("handshake");
+    let registry = directory.path().join("targets");
+    let target = lampas_control::target_directory(&registry, "app");
+    std::fs::create_dir_all(&target).unwrap();
+    let log = target.join("output.log");
+    lampas_control::write_status(&target, &TargetState::Armed).unwrap();
+    lampas_control::write_target(
+        &target,
+        &TargetRecord {
+            name: "app".to_owned(),
+            pid: std::process::id(),
+            log: log.clone(),
+        },
+    )
+    .unwrap();
+    let controller = Controller::start(target.clone()).unwrap();
+    let out = directory.path().join("frame.lcap");
+    let child = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args([
+            "capture",
+            "--target",
+            "app",
+            "--out",
+            out.to_str().unwrap(),
+            "--frames",
+            "2",
+            "--timeout",
+            "5",
+        ])
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(|| controller.has_pending());
+    let trigger = controller.try_claim().expect("trigger must claim");
+    assert_eq!(trigger.path, out);
+    assert_eq!(trigger.frames, 2);
+    assert_eq!(trigger.max_bytes, None);
+    assert_eq!(lampas_control::read_status(&target), TargetState::Capturing);
+    write_capture(&trigger.path);
+    controller.finish(trigger.id, Ok(trigger.path.clone()));
+    let captured = child.wait_with_output().unwrap();
+    assert!(captured.status.success(), "{}", text(&captured.stderr));
+    assert!(
+        text(&captured.stdout).contains(&format!("capture {}", out.display())),
+        "{}",
+        text(&captured.stdout)
+    );
+    assert_eq!(lampas_control::read_status(&target), TargetState::Captured);
+
+    let targets = lampas(&registry, &["targets"]);
+    assert!(targets.status.success(), "{}", text(&targets.stderr));
+    let listing = text(&targets.stdout);
+    assert!(listing.contains("target app pid "), "{listing}");
+    assert!(listing.contains("state captured"), "{listing}");
+    assert!(
+        listing.contains(&format!("log {}", log.display())),
+        "{listing}"
+    );
+    assert!(listing.contains("targets 1"), "{listing}");
+
+    let second = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            "app",
+            "--out",
+            out.to_str().unwrap(),
+            "--timeout",
+            "1",
+        ],
+    );
+    assert_eq!(second.status.code(), Some(1));
+    assert!(
+        text(&second.stderr).contains("already captured"),
+        "{}",
+        text(&second.stderr)
+    );
+}
+
+#[test]
+fn capture_timeout_removes_request_and_reports_error() {
+    let directory = TempDir::new("timeout");
+    let registry = directory.path().join("targets");
+    let target = lampas_control::target_directory(&registry, "idle");
+    std::fs::create_dir_all(&target).unwrap();
+    lampas_control::write_status(&target, &TargetState::Armed).unwrap();
+    lampas_control::write_target(
+        &target,
+        &TargetRecord {
+            name: "idle".to_owned(),
+            pid: std::process::id(),
+            log: target.join("output.log"),
+        },
+    )
+    .unwrap();
+    let out = directory.path().join("frame.lcap");
+    let captured = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            "idle",
+            "--out",
+            out.to_str().unwrap(),
+            "--timeout",
+            "1",
+        ],
+    );
+    assert_eq!(captured.status.code(), Some(1));
+    assert!(
+        text(&captured.stderr).contains("timed out"),
+        "{}",
+        text(&captured.stderr)
+    );
+    assert!(!target.join(lampas_control::REQUEST_FILE).exists());
+    assert!(!out.exists());
+}
+
+struct ProcessCleanup {
+    registry: PathBuf,
+    name: String,
+}
+
+impl Drop for ProcessCleanup {
+    fn drop(&mut self) {
+        let _ = lampas(&self.registry, &["stop", "--target", &self.name]);
+    }
+}
+
+#[test]
+fn launch_lists_armed_target_and_stop_terminates_it() {
+    let directory = TempDir::new("launch");
+    let registry = directory.path().join("targets");
+    let dummy_library = directory.path().join("layer.dll");
+    std::fs::write(&dummy_library, b"stub").unwrap();
+    let log = directory.path().join("app.log");
+    let (program, arguments): (&str, &[&str]) = if cfg!(windows) {
+        ("ping", &["-n", "30", "127.0.0.1"])
+    } else {
+        ("sleep", &["30"])
+    };
+    let mut launch_arguments = vec![
+        "launch",
+        "--name",
+        "sleeper",
+        "--log",
+        log.to_str().unwrap(),
+        "--",
+        program,
+    ];
+    launch_arguments.extend_from_slice(arguments);
+    let launched = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(&launch_arguments)
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("LAMPAS_LAYER_LIBRARY", &dummy_library)
+        .output()
+        .unwrap();
+    assert!(launched.status.success(), "{}", text(&launched.stderr));
+    let output = text(&launched.stdout);
+    assert!(output.starts_with("launch sleeper pid "), "{output}");
+    let pid: u32 = output.split_whitespace().nth(3).unwrap().parse().unwrap();
+    let _cleanup = ProcessCleanup {
+        registry: registry.clone(),
+        name: "sleeper".to_owned(),
+    };
+
+    let targets = lampas(&registry, &["targets"]);
+    assert!(targets.status.success(), "{}", text(&targets.stderr));
+    let listing = text(&targets.stdout);
+    assert!(
+        listing.contains(&format!("target sleeper pid {pid} state armed log")),
+        "{listing}"
+    );
+    assert!(
+        listing.contains(&format!("log {}", log.display())),
+        "{listing}"
+    );
+
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(&launch_arguments)
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("LAMPAS_LAYER_LIBRARY", &dummy_library)
+        .output()
+        .unwrap();
+    assert_eq!(duplicate.status.code(), Some(1));
+    assert!(
+        text(&duplicate.stderr).contains("already running"),
+        "{}",
+        text(&duplicate.stderr)
+    );
+
+    let out = directory.path().join("frame.lcap");
+    let timed_out = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            "sleeper",
+            "--out",
+            out.to_str().unwrap(),
+            "--timeout",
+            "1",
+        ],
+    );
+    assert_eq!(timed_out.status.code(), Some(1));
+    assert!(
+        text(&timed_out.stderr).contains("timed out"),
+        "{}",
+        text(&timed_out.stderr)
+    );
+
+    let stopped = lampas(
+        &registry,
+        &["stop", "--target", "sleeper", "--timeout", "2"],
+    );
+    assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+    assert!(
+        text(&stopped.stdout).contains(&format!("stop sleeper pid {pid}")),
+        "{}",
+        text(&stopped.stdout)
+    );
+    wait_until(|| !lampas_control::process_alive(pid));
+    let targets = lampas(&registry, &["targets"]);
+    assert!(targets.status.success(), "{}", text(&targets.stderr));
+    assert!(
+        text(&targets.stdout).contains("targets 0"),
+        "{}",
+        text(&targets.stdout)
+    );
+}
+
+#[test]
+fn launch_requires_program_and_control_rejects_invalid_trigger() {
+    let directory = TempDir::new("invalid");
+    let registry = directory.path().join("targets");
+    let dummy_library = directory.path().join("layer.dll");
+    std::fs::write(&dummy_library, b"stub").unwrap();
+    let launched = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(["launch", "--name", "bad"])
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("LAMPAS_LAYER_LIBRARY", &dummy_library)
+        .output()
+        .unwrap();
+    assert_eq!(launched.status.code(), Some(2));
+    let target = lampas_control::target_directory(&registry, "probe");
+    std::fs::create_dir_all(&target).unwrap();
+    lampas_control::write_status(&target, &TargetState::Armed).unwrap();
+    let controller = Controller::start(target.clone()).unwrap();
+    let mut bytes = Trigger {
+        id: 9,
+        path: directory.path().join("x.lcap"),
+        frames: 0,
+        max_bytes: None,
+    }
+    .encode();
+    bytes.clear();
+    std::fs::write(target.join(lampas_control::REQUEST_FILE), bytes).unwrap();
+    wait_until(|| controller.has_pending());
+    let trigger = controller.try_claim();
+    assert!(trigger.is_none());
+    assert!(matches!(
+        lampas_control::read_status(&target),
+        TargetState::Failed(_)
+    ));
+}

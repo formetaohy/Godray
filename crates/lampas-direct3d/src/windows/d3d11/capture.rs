@@ -34,7 +34,7 @@ const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
 const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static FAILURE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static DEVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN: AtomicUsize = AtomicUsize::new(0);
@@ -258,9 +258,17 @@ struct LiveSwapchain {
 }
 
 struct Settings {
-    path: PathBuf,
+    path: Option<PathBuf>,
     first: u32,
     last: u32,
+    live: bool,
+    capture_id: Option<u64>,
+}
+
+struct PendingWrite {
+    path: PathBuf,
+    records: Vec<md::Record>,
+    capture_id: Option<u64>,
 }
 
 struct State {
@@ -269,6 +277,7 @@ struct State {
     context_inner: usize,
     next_id: u32,
     frames: u32,
+    frame_touched: bool,
     finished: bool,
     records: Vec<md::Record>,
     resources: BTreeMap<u32, LiveResource>,
@@ -316,19 +325,32 @@ fn state() -> MutexGuard<'static, State> {
 
 fn failure_message(message: &str) {
     eprintln!("w {message}");
-    let Some(path) = FAILURE_PATH.get() else {
+    let path = FAILURE_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(path) = path else {
         return;
     };
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".part");
     let temporary = PathBuf::from(temporary);
     let _ = std::fs::write(&temporary, message);
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::rename(&temporary, path);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::rename(&temporary, &path);
+}
+
+fn set_failure_path(path: PathBuf) {
+    *FAILURE_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
 }
 
 fn abort_capture(message: &str) -> ! {
     failure_message(message);
+    if let Some(control) = lampas_control::global() {
+        control.fail(message);
+    }
     std::process::abort()
 }
 
@@ -347,28 +369,47 @@ fn settings_from_environment() -> Option<Settings> {
     if std::env::var_os(CAPTURE_ACTIVE_ENV).as_deref() != Some(OsStr::new("1")) {
         return None;
     }
+    if lampas_control::control_directory().is_some() {
+        let _ = lampas_control::global();
+        return Some(Settings {
+            path: None,
+            first: u32::MAX,
+            last: 0,
+            live: true,
+            capture_id: None,
+        });
+    }
     let path = std::env::var_os(CAPTURE_PATH_ENV)?;
     let path = PathBuf::from(path);
     let (first, last) = std::env::var(CAPTURE_FRAME_ENV)
         .ok()
         .and_then(|text| parse_frame_range(&text))
         .unwrap_or((1, 1));
-    Some(Settings { path, first, last })
+    Some(Settings {
+        path: Some(path),
+        first,
+        last,
+        live: false,
+        capture_id: None,
+    })
 }
 
 pub(crate) fn attach() -> Result<(), String> {
     let Some(settings) = settings_from_environment() else {
         return Ok(());
     };
-    let mut failure = settings.path.as_os_str().to_owned();
-    failure.push(".failure");
-    let _ = FAILURE_PATH.set(PathBuf::from(failure));
+    if let Some(path) = settings.path.as_ref() {
+        let mut failure = path.as_os_str().to_owned();
+        failure.push(".failure");
+        set_failure_path(PathBuf::from(failure));
+    }
     let initial = State {
         settings,
         device_inner: 0,
         context_inner: 0,
         next_id: 1,
         frames: 0,
+        frame_touched: false,
         finished: false,
         records: Vec::new(),
         resources: BTreeMap::new(),
@@ -590,7 +631,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.released_decoder_buffers.clear();
 }
 
-fn finish_for_fault(guard: &mut State) -> Option<(PathBuf, Vec<md::Record>)> {
+fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     if guard.finished {
         return None;
     }
@@ -620,24 +661,34 @@ fn finish_for_fault(guard: &mut State) -> Option<(PathBuf, Vec<md::Record>)> {
         guard.records.push(md::Record::FrameEnd(frame));
     }
     guard.finished = true;
-    let path = guard.settings.path.clone();
+    let Some(path) = guard.settings.path.clone() else {
+        let message = "Direct3D 11 capture faulted before a frame was captured".to_owned();
+        if let Some(control) = lampas_control::global() {
+            control.fail(message);
+        }
+        let _ = std::mem::take(&mut guard.records);
+        clear_capture_state(guard);
+        return None;
+    };
+    let capture_id = guard.settings.capture_id.take();
     let records = std::mem::take(&mut guard.records);
     clear_capture_state(guard);
-    Some((path, records))
+    Some(PendingWrite {
+        path,
+        records,
+        capture_id,
+    })
 }
 
 fn record_removed_fault(operation: &str, reason: i32) {
     let stack = lampas_core::capture(0);
-    let (path, frame) = {
+    let frame = {
         let guard = state();
-        (
-            guard.settings.path.clone(),
-            guard
-                .active
-                .as_ref()
-                .map(|active| active.frame)
-                .or((guard.frames != 0).then_some(guard.frames)),
-        )
+        guard
+            .active
+            .as_ref()
+            .map(|active| active.frame)
+            .or((guard.frames != 0).then_some(guard.frames))
     };
     let report = lampas_model::direct3d::D3dFaultReport {
         frame,
@@ -653,16 +704,17 @@ fn record_removed_fault(operation: &str, reason: i32) {
     }
     let record = md::Record::Fault(report);
     if guard.finished {
+        let path = guard.settings.path.clone();
         drop(guard);
-        append_fault_record(&path, &record);
+        if let Some(path) = path {
+            append_fault_record(&path, &record);
+        }
         return;
     }
     guard.records.push(record);
     let pending = finish_for_fault(&mut guard);
     drop(guard);
-    if let Some((path, records)) = pending {
-        publish_records(path, records);
-    }
+    publish_capture(pending);
 }
 
 unsafe extern "system" fn device_get_device_removed_reason(this: *mut c_void) -> HRESULT {
@@ -733,15 +785,15 @@ pub(super) fn record_present_failure(result: HRESULT) {
     if guard.finished {
         let path = guard.settings.path.clone();
         drop(guard);
-        append_fault_record(&path, &record);
+        if let Some(path) = path {
+            append_fault_record(&path, &record);
+        }
         return;
     }
     guard.records.push(record);
     let pending = finish_for_fault(&mut guard);
     drop(guard);
-    if let Some((path, records)) = pending {
-        publish_records(path, records);
-    }
+    publish_capture(pending);
 }
 
 unsafe fn raw_query_interface_iid(inner: *mut c_void, iid: &GUID) -> *mut c_void {
@@ -5440,6 +5492,48 @@ unsafe fn unordered_access_view_desc(raw: *mut c_void) -> D3D11_UNORDERED_ACCESS
     desc
 }
 
+fn failure_journal(destination: &Path) -> PathBuf {
+    let mut path = destination.as_os_str().to_owned();
+    path.push(".failure");
+    PathBuf::from(path)
+}
+
+fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, start: u32) -> bool {
+    let Some(last) = start.checked_add(trigger.frames.saturating_sub(1)) else {
+        if let Some(control) = lampas_control::global() {
+            control.finish(trigger.id, Err("capture frame range overflowed".to_owned()));
+        }
+        return false;
+    };
+    guard.settings.path = Some(trigger.path.clone());
+    guard.settings.first = start;
+    guard.settings.last = last;
+    guard.settings.capture_id = Some(trigger.id);
+    set_failure_path(failure_journal(&trigger.path));
+    true
+}
+
+fn poll_live_trigger(guard: &mut State) {
+    if guard.finished || !guard.settings.live || guard.settings.path.is_some() {
+        return;
+    }
+    let Some(control) = lampas_control::global() else {
+        return;
+    };
+    if !control.has_pending() {
+        return;
+    }
+    let Some(trigger) = control.try_claim() else {
+        return;
+    };
+    let start = if guard.frame_touched {
+        guard.frames.saturating_add(2)
+    } else {
+        guard.frames.saturating_add(1)
+    };
+    accept_live_trigger(guard, trigger, start);
+}
+
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     let device =
         ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
@@ -5478,10 +5572,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn finish_frame(
-    guard: &mut State,
-    present: md::Present,
-) -> Result<Option<(PathBuf, Vec<md::Record>)>, String> {
+fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<PendingWrite>, String> {
     let Some(active) = guard.active.take() else {
         return Ok(None);
     };
@@ -5545,21 +5636,50 @@ fn finish_frame(
         });
     }
     guard.frames = frame;
+    guard.frame_touched = false;
     if frame != guard.settings.last {
         return Ok(None);
     }
     guard.finished = true;
-    let path = guard.settings.path.clone();
+    let Some(path) = guard.settings.path.clone() else {
+        return Err("Direct3D 11 capture finished without an output path".to_owned());
+    };
+    let capture_id = guard.settings.capture_id.take();
     let records = std::mem::take(&mut guard.records);
     clear_capture_state(guard);
-    Ok(Some((path, records)))
+    Ok(Some(PendingWrite {
+        path,
+        records,
+        capture_id,
+    }))
 }
 
-fn publish_records(path: PathBuf, records: Vec<md::Record>) {
-    if let Err(error) = crate::d3d11::write(&path, &records) {
-        failure_message(&format!(
-            "Direct3D 11 capture could not be written: {error}"
-        ));
+fn publish_capture(pending: Option<PendingWrite>) {
+    let Some(pending) = pending else {
+        return;
+    };
+    let PendingWrite {
+        path,
+        records,
+        capture_id,
+    } = pending;
+    match crate::d3d11::write(&path, &records) {
+        Ok(_) => {
+            if let Some(id) = capture_id
+                && let Some(control) = lampas_control::global()
+            {
+                control.finish(id, Ok(path));
+            }
+        }
+        Err(error) => {
+            let message = format!("Direct3D 11 capture could not be written: {error}");
+            failure_message(&message);
+            if let Some(id) = capture_id
+                && let Some(control) = lampas_control::global()
+            {
+                control.finish(id, Err(message));
+            }
+        }
     }
 }
 
@@ -5568,6 +5688,8 @@ fn prepare_frame() {
     if guard.finished {
         return;
     }
+    poll_live_trigger(&mut guard);
+    guard.frame_touched = true;
     let frame = guard.frames + 1;
     if frame < guard.settings.first || frame > guard.settings.last {
         return;
@@ -5950,6 +6072,7 @@ unsafe fn perform_present(
             drop(guard);
             return original();
         }
+        poll_live_trigger(&mut guard);
         let frame = guard.frames + 1;
         if frame >= guard.settings.first && frame <= guard.settings.last {
             if guard.active.is_none()
@@ -5991,20 +6114,19 @@ unsafe fn perform_present(
         } else {
             guard.frames = frame;
         }
+        guard.frame_touched = false;
     }
     let result = original();
     if result.0 < 0 {
-        if let Some((_, records)) = pending.as_mut() {
+        if let Some(pending) = pending.as_mut() {
             if let Some(record) = present_failure_record(result, captured_frame) {
-                records.push(record);
+                pending.records.push(record);
             }
         } else {
             record_present_failure(result);
         }
     }
-    if let Some((path, records)) = pending {
-        publish_records(path, records);
-    }
+    publish_capture(pending);
     result
 }
 

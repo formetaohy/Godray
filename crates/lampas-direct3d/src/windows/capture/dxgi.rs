@@ -507,6 +507,7 @@ unsafe fn perform_present(
             drop(guard);
             return original();
         }
+        super::poll_live_trigger(&mut guard);
         let frame = guard.frames + 1;
         if frame >= guard.settings.first && frame <= guard.settings.last {
             if guard.active.is_none()
@@ -557,6 +558,7 @@ unsafe fn perform_present(
         } else {
             guard.frames = frame;
         }
+        guard.frame_submissions = 0;
     }
     if let Some(wrapped) = released_buffer {
         unsafe { raw_release(wrapped) };

@@ -7,8 +7,8 @@ use lampas_capture::{
     CAPTURE_ACTIVE_ENV, CAPTURE_FRAME_ENV, CAPTURE_MAX_BYTES_ENV, CAPTURE_PATH_ENV, CaptureRequest,
     Error, LAYER_API_VERSION, LAYER_DESCRIPTION, LAYER_IMPLEMENTATION_VERSION, LAYER_LIBRARY_ENV,
     LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION, LAYER_NAME, clear_failure, failure_path,
-    library_file_name, manifest_text, publish_failure, read_failure, resolve_library,
-    write_manifest,
+    library_file_name, live_environment, manifest_text, publish_failure, read_failure,
+    resolve_library, write_manifest,
 };
 
 static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
@@ -332,6 +332,18 @@ fn capture_environment_round_trips_and_prepends_layer_path() {
         OsString::from((1 << 20).to_string())
     );
     let output = limited.environment(directory);
+    let live = live_environment(directory, Path::new("control"));
+    assert_eq!(entry(&live, CAPTURE_ACTIVE_ENV), OsString::from("1"));
+    assert_eq!(
+        entry(&live, lampas_control::CONTROL_DIRECTORY_ENV),
+        OsString::from("control")
+    );
+    assert!(!has_entry(&live, CAPTURE_PATH_ENV));
+    assert!(!has_entry(&live, CAPTURE_FRAME_ENV));
+    assert_eq!(
+        entry(&live, "VK_INSTANCE_LAYERS"),
+        entry(&output, "VK_INSTANCE_LAYERS")
+    );
     capture_environment(
         Some(&entry(&output, CAPTURE_ACTIVE_ENV).to_string_lossy()),
         Some(&entry(&output, CAPTURE_PATH_ENV).to_string_lossy()),

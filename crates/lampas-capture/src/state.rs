@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk::{self, Handle};
@@ -1490,7 +1491,7 @@ pub type DataGraphIdentifierOrigin = (
 
 pub struct Tables {
     pub spool: SpoolTarget,
-    pub request: Option<CaptureRequest>,
+    request: std::sync::Mutex<Option<CaptureRequest>>,
     pub capture_phase: std::sync::atomic::AtomicU8,
     pub device_lost_recorded: std::sync::atomic::AtomicBool,
     pub recording_sequence: std::sync::atomic::AtomicU32,
@@ -1580,6 +1581,14 @@ pub struct Registry {
 impl Tables {
     fn new(spool: SpoolTarget, request: Option<CaptureRequest>) -> Self {
         let active = request.is_some();
+        Self::new_with_active(spool, request, active)
+    }
+
+    fn armed(spool: SpoolTarget) -> Self {
+        Self::new_with_active(spool, None, true)
+    }
+
+    fn new_with_active(spool: SpoolTarget, request: Option<CaptureRequest>, active: bool) -> Self {
         let content = request.as_ref().map(|request| {
             Arc::new(LiveWriter::new(
                 &request.path,
@@ -1594,7 +1603,7 @@ impl Tables {
         Self {
             spool,
             content: Mutex::new(content),
-            request,
+            request: std::sync::Mutex::new(request),
             capture_phase: std::sync::atomic::AtomicU8::new(if active {
                 CAPTURE_ACTIVE
             } else {
@@ -1691,6 +1700,21 @@ impl Tables {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|writer| writer.content())
+    }
+
+    pub fn request_path(&self) -> Option<PathBuf> {
+        self.request
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|request| request.path.clone())
+    }
+
+    pub fn set_request(&self, request: Option<CaptureRequest>) {
+        *self
+            .request
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = request;
     }
 
     pub fn take_content(&self) -> Option<Arc<LiveWriter>> {
@@ -1892,13 +1916,17 @@ impl Tables {
                 std::sync::atomic::Ordering::Acquire,
             )
             .is_ok();
+        if let Some(control) = lampas_control::global() {
+            control.fail(message.clone());
+        }
+        let path = self.request_path();
         if first
-            && let Some(request) = self.request.as_ref()
-            && let Err(error) = crate::host::publish_failure(&request.path, &message)
+            && let Some(path) = path.as_ref()
+            && let Err(error) = crate::host::publish_failure(path, &message)
         {
             eprintln!(
                 "w capture failure journal {}: {error}",
-                crate::host::failure_path(&request.path).display()
+                crate::host::failure_path(path).display()
             );
         }
     }
@@ -2106,12 +2134,18 @@ static TABLES: OnceLock<Tables> = OnceLock::new();
 
 pub fn tables() -> &'static Tables {
     TABLES.get_or_init(|| {
+        let control = lampas_control::global().is_some();
         let request = CaptureRequest::from_environment().ok().flatten();
+        let live = request.is_none() && control;
         let spool = match request.as_ref() {
             Some(request) => SpoolTarget::beside_limited(&request.path, request.max_bytes),
             None => SpoolTarget::temporary(),
         };
-        Tables::new(spool, request)
+        if live {
+            Tables::armed(spool)
+        } else {
+            Tables::new(spool, request)
+        }
     })
 }
 
@@ -3374,6 +3408,8 @@ pub fn resolve_descriptor_buffer_set_shared(
 
 pub struct Layer {
     pub request: Option<CaptureRequest>,
+    pub capture_id: Option<u64>,
+    pub frame_submitted: bool,
     pub spool: SpoolTarget,
     pub frames: ChunkSpool,
     pub last_frames: ChunkSpool,
@@ -3467,6 +3503,8 @@ impl Layer {
         let spool = tables().spool.clone();
         Self {
             request,
+            capture_id: None,
+            frame_submitted: false,
             frames: ChunkSpool::new(&spool),
             last_frames: ChunkSpool::new(&spool),
             spool,
@@ -5963,6 +6001,17 @@ mod tests {
             snapshot.iter().copied().collect::<Vec<_>>(),
             (0..200u32).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn armed_tables_track_without_a_request_until_one_is_installed() {
+        let tables = Tables::armed(SpoolTarget::temporary());
+        assert!(tables.capturing());
+        assert!(tables.request_path().is_none());
+        assert!(tables.content_stream().is_none());
+        let request = CaptureRequest::new(PathBuf::from("frame.lcap"), 1, 1, Some(2048)).unwrap();
+        tables.set_request(Some(request));
+        assert_eq!(tables.request_path(), Some(PathBuf::from("frame.lcap")));
     }
 
     #[test]

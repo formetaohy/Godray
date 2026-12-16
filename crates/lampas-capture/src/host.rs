@@ -222,6 +222,9 @@ impl CaptureRequest {
     }
 
     pub fn from_environment() -> Result<Option<Self>, Error> {
+        if lampas_control::control_directory().is_some() {
+            return Ok(None);
+        }
         let active = configuration_value(CAPTURE_ACTIVE_ENV, ANDROID_ACTIVE_PROPERTY);
         let app = configuration_value(CAPTURE_APP_ENV, ANDROID_APP_PROPERTY);
         let process = android_property(ANDROID_PROCESS_PROPERTY);
@@ -243,30 +246,7 @@ impl CaptureRequest {
     }
 
     pub fn environment(&self, layer_directory: &Path) -> Vec<(OsString, OsString)> {
-        let mut environment = Vec::new();
-        match std::env::var_os("VK_LAYER_PATH") {
-            Some(existing) => environment.push((
-                OsString::from("VK_LAYER_PATH"),
-                prepend_path(&existing, layer_directory),
-            )),
-            None => {
-                let existing = std::env::var_os("VK_ADD_LAYER_PATH");
-                environment.push((
-                    OsString::from("VK_ADD_LAYER_PATH"),
-                    prepend_path(existing.as_deref().unwrap_or_default(), layer_directory),
-                ));
-            }
-        }
-        let layers = match std::env::var_os("VK_INSTANCE_LAYERS") {
-            Some(existing) if !existing.is_empty() => {
-                let mut value = OsString::from(LAYER_NAME);
-                value.push(list_separator().to_string());
-                value.push(existing);
-                value
-            }
-            _ => OsString::from(LAYER_NAME),
-        };
-        environment.push((OsString::from("VK_INSTANCE_LAYERS"), layers));
+        let mut environment = layer_environment(layer_directory);
         environment.push((OsString::from(CAPTURE_ACTIVE_ENV), OsString::from("1")));
         environment.push((
             OsString::from(CAPTURE_PATH_ENV),
@@ -284,6 +264,47 @@ impl CaptureRequest {
         }
         environment
     }
+}
+
+pub fn live_environment(
+    layer_directory: &Path,
+    control_directory: &Path,
+) -> Vec<(OsString, OsString)> {
+    let mut environment = layer_environment(layer_directory);
+    environment.push((OsString::from(CAPTURE_ACTIVE_ENV), OsString::from("1")));
+    environment.push((
+        OsString::from(lampas_control::CONTROL_DIRECTORY_ENV),
+        control_directory.as_os_str().to_owned(),
+    ));
+    environment
+}
+
+fn layer_environment(layer_directory: &Path) -> Vec<(OsString, OsString)> {
+    let mut environment = Vec::new();
+    match std::env::var_os("VK_LAYER_PATH") {
+        Some(existing) => environment.push((
+            OsString::from("VK_LAYER_PATH"),
+            prepend_path(&existing, layer_directory),
+        )),
+        None => {
+            let existing = std::env::var_os("VK_ADD_LAYER_PATH");
+            environment.push((
+                OsString::from("VK_ADD_LAYER_PATH"),
+                prepend_path(existing.as_deref().unwrap_or_default(), layer_directory),
+            ));
+        }
+    }
+    let layers = match std::env::var_os("VK_INSTANCE_LAYERS") {
+        Some(existing) if !existing.is_empty() => {
+            let mut value = OsString::from(LAYER_NAME);
+            value.push(list_separator().to_string());
+            value.push(existing);
+            value
+        }
+        _ => OsString::from(LAYER_NAME),
+    };
+    environment.push((OsString::from("VK_INSTANCE_LAYERS"), layers));
+    environment
 }
 
 pub fn parse_frame_range(value: &str) -> Option<(u32, u32)> {

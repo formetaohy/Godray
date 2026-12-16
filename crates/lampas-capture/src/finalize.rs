@@ -1,7 +1,9 @@
+use std::path::PathBuf;
+
 use crate::io::CapturePayload;
 
-pub fn submit(payload: CapturePayload) {
-    crate::io::write_reported(payload);
+pub fn submit(payload: CapturePayload) -> Result<PathBuf, String> {
+    crate::io::write_reported(payload)
 }
 
 pub fn shutdown() {

@@ -102,18 +102,23 @@ fn encode_recordings(
     Ok(spool)
 }
 
-pub fn write_reported(payload: CapturePayload) {
+pub fn write_reported(payload: CapturePayload) -> Result<PathBuf, String> {
     let path = payload.path.clone();
     match payload.write() {
-        Ok(_) => crate::host::clear_failure(&path),
+        Ok(written) => {
+            crate::host::clear_failure(&path);
+            Ok(written)
+        }
         Err(error) => {
-            if let Err(journal) = crate::host::publish_failure(&path, &error.to_string()) {
+            let message = error.to_string();
+            if let Err(journal) = crate::host::publish_failure(&path, &message) {
                 eprintln!(
                     "w capture failure journal {}: {journal}",
                     crate::host::failure_path(&path).display()
                 );
             }
             eprintln!("w capture failed {path}: {error}", path = path.display());
+            Err(format!("capture could not be written: {error}"))
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -204,27 +204,12 @@ pub fn run_session<R: BufRead, W: Write>(
     Ok(())
 }
 
-pub fn dispatch(command: Option<crate::SessionCommand>) -> Result<String, crate::Error> {
+pub fn dispatch(command: crate::SessionCommand) -> Result<String, crate::Error> {
     let directory = endpoint::directory();
     match command {
-        None => {
-            let stdin = std::io::stdin();
-            let interactive = stdin.is_terminal();
-            if interactive {
-                eprintln!(
-                    "lampas session; one command per line, empty arguments like \"a b\" quote, exit quits"
-                );
-            }
-            run_session(stdin.lock(), std::io::stdout(), interactive)?;
-            Ok(String::new())
-        }
-        Some(crate::SessionCommand::Start { name }) => client::start(&directory, name.as_deref()),
-        Some(crate::SessionCommand::List) => client::list(&directory),
-        Some(crate::SessionCommand::Attach { name }) => {
-            client::attach(&directory, &name)?;
-            Ok(String::new())
-        }
-        Some(crate::SessionCommand::Run { name, command }) => {
+        crate::SessionCommand::Start { name } => client::start(&directory, name.as_deref()),
+        crate::SessionCommand::List => client::list(&directory),
+        crate::SessionCommand::Run { name, command } => {
             let (text, code) = client::run(&directory, &name, &command)?;
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
@@ -236,8 +221,8 @@ pub fn dispatch(command: Option<crate::SessionCommand>) -> Result<String, crate:
             }
             Ok(String::new())
         }
-        Some(crate::SessionCommand::Stop { name }) => client::stop(&directory, &name),
-        Some(crate::SessionCommand::Serve { name }) => {
+        crate::SessionCommand::Stop { name } => client::stop(&directory, &name),
+        crate::SessionCommand::Serve { name } => {
             daemon::serve(&name)?;
             Ok(String::new())
         }

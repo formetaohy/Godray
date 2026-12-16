@@ -103,9 +103,11 @@ pub struct FrameCapture {
 }
 
 pub struct Capturer {
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub first_frame: u32,
     pub last_frame: u32,
+    pub live: bool,
+    pub capture_id: Option<u64>,
     pub records: Vec<md::Record>,
     pub next_ids: ObjectAllocator,
     pub objects: BTreeMap<usize, (ObjectId, ObjectKind)>,
@@ -167,28 +169,42 @@ impl Capturer {
         if std::env::var_os(CAPTURE_ACTIVE_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
             return Ok(None);
         }
-        let path = match std::env::var_os(CAPTURE_PATH_ENV) {
-            Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => {
-                return Err((
-                    None,
-                    "Metal capture is active but LAMPAS_CAPTURE_PATH is not set".to_owned(),
-                ));
+        let live = lampas_control::control_directory().is_some();
+        if live {
+            let _ = lampas_control::global();
+        }
+        let path = if live {
+            None
+        } else {
+            match std::env::var_os(CAPTURE_PATH_ENV) {
+                Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
+                _ => {
+                    return Err((
+                        None,
+                        "Metal capture is active but LAMPAS_CAPTURE_PATH is not set".to_owned(),
+                    ));
+                }
             }
         };
-        let (first_frame, last_frame) = match std::env::var(CAPTURE_FRAME_ENV) {
-            Ok(value) if !value.is_empty() => parse_frame_range(&value).ok_or_else(|| {
-                (
-                    Some(path.clone()),
-                    format!("invalid capture frame range {value:?}"),
-                )
-            })?,
-            _ => (1, 1),
+        let (first_frame, last_frame) = if live {
+            (u32::MAX, 0)
+        } else {
+            match std::env::var(CAPTURE_FRAME_ENV) {
+                Ok(value) if !value.is_empty() => parse_frame_range(&value).ok_or_else(|| {
+                    (
+                        path.clone(),
+                        format!("invalid capture frame range {value:?}"),
+                    )
+                })?,
+                _ => (1, 1),
+            }
         };
         Ok(Some(Self {
             path,
             first_frame,
             last_frame,
+            live,
+            capture_id: None,
             records: Vec::new(),
             next_ids: ObjectAllocator::default(),
             objects: BTreeMap::new(),
@@ -265,11 +281,45 @@ impl Capturer {
         }
     }
 
+    pub fn poll_trigger(&mut self) {
+        if self.completed || self.path.is_some() || !self.live {
+            return;
+        }
+        let Some(control) = lampas_control::global() else {
+            return;
+        };
+        if !control.has_pending() {
+            return;
+        }
+        let Some(trigger) = control.try_claim() else {
+            return;
+        };
+        let first = self.frames_presented.saturating_add(1);
+        let Some(last) = first.checked_add(trigger.frames.saturating_sub(1)) else {
+            control.finish(trigger.id, Err("capture frame range overflowed".to_owned()));
+            return;
+        };
+        self.path = Some(trigger.path.clone());
+        self.first_frame = first;
+        self.last_frame = last;
+        self.capture_id = Some(trigger.id);
+    }
+
     pub fn fail(&mut self, message: impl Into<String>) {
+        if self.completed {
+            return;
+        }
         let message = message.into();
         if self.failure.is_none() {
             self.failure = Some(message.clone());
-            publish_failure(&self.path, &message);
+            if let Some(path) = &self.path {
+                publish_failure(path, &message);
+            }
+            if self.live
+                && let Some(control) = lampas_control::global()
+            {
+                control.fail(message);
+            }
         }
     }
 
@@ -277,10 +327,20 @@ impl Capturer {
         if self.completed {
             return Ok(());
         }
+        let Some(path) = self.path.clone() else {
+            let message = "Metal capture finished without an output path".to_owned();
+            self.fail(message.clone());
+            return Err(message);
+        };
         let records = std::mem::take(&mut self.records);
-        match file::write(&self.path, &records) {
+        match file::write(&path, &records) {
             Ok(_) => {
                 self.completed = true;
+                if let Some(id) = self.capture_id.take()
+                    && let Some(control) = lampas_control::global()
+                {
+                    control.finish(id, Ok(path));
+                }
                 Ok(())
             }
             Err(error) => {

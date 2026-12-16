@@ -8,7 +8,7 @@ use lampas_format::{CaptureReader, TailCursor, TailStatus, Verification};
 
 use crate::Error;
 
-pub struct CaptureArgs {
+pub struct RecordArgs {
     pub out: Option<PathBuf>,
     pub frames: String,
     pub timeout: Option<u64>,
@@ -17,12 +17,12 @@ pub struct CaptureArgs {
     pub program: Vec<OsString>,
 }
 
-pub struct CaptureOutcome {
+pub struct RecordOutcome {
     pub path: PathBuf,
     pub exit_code: Option<i32>,
 }
 
-pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
+pub fn run(args: RecordArgs) -> Result<RecordOutcome, Error> {
     let program = args.program.split_first().ok_or(Error::MissingProgram)?;
     let executable = PathBuf::from(program.0);
     let layer_library = lampas_capture::resolve_library(&executable_directory()?)?;
@@ -48,6 +48,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     let mut command = Command::new(&executable);
     command.args(program.1);
     command.stdin(Stdio::inherit());
+    command.env_remove(lampas_control::CONTROL_DIRECTORY_ENV);
     for (key, value) in request.environment(layer_directory.path()) {
         command.env(key, value);
     }
@@ -123,7 +124,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
             },
         });
     }
-    Ok(CaptureOutcome {
+    Ok(RecordOutcome {
         path: output,
         exit_code: status.code(),
     })
@@ -156,7 +157,7 @@ fn remove_spool_files(output: &Path) {
     }
 }
 
-fn confirm_capture(path: &Path) -> Result<(), Error> {
+pub(crate) fn confirm_capture(path: &Path) -> Result<(), Error> {
     let mut reader = CaptureReader::open(path, Verification::Structural)?;
     loop {
         match reader.next_metadata_chunk()? {
@@ -207,7 +208,7 @@ pub(crate) fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-fn direct3d_library(executable_dir: &Path) -> Result<Option<PathBuf>, Error> {
+pub(crate) fn direct3d_library(executable_dir: &Path) -> Result<Option<PathBuf>, Error> {
     if let Some(configured) = std::env::var_os(lampas_direct3d::LIBRARY_ENV) {
         let path = PathBuf::from(configured);
         if path.is_file() {
@@ -225,7 +226,7 @@ fn direct3d_library(executable_dir: &Path) -> Result<Option<PathBuf>, Error> {
 }
 
 #[cfg(windows)]
-fn spawn_captured(
+pub(crate) fn spawn_captured(
     command: &mut Command,
     library: Option<&Path>,
 ) -> Result<std::process::Child, (String, std::io::Error)> {
@@ -238,7 +239,7 @@ fn spawn_captured(
 }
 
 #[cfg(not(windows))]
-fn spawn_captured(
+pub(crate) fn spawn_captured(
     command: &mut Command,
     _library: Option<&Path>,
 ) -> Result<std::process::Child, (String, std::io::Error)> {

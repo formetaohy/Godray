@@ -9,7 +9,6 @@ use thiserror::Error;
 
 pub mod android;
 pub mod calls;
-pub mod capture;
 pub mod content;
 mod diff;
 mod direct3d;
@@ -17,11 +16,13 @@ mod direct3d11;
 mod direct3d_content;
 pub mod format;
 mod metal;
+pub mod record;
 pub mod report;
 mod search;
 pub mod session;
 pub mod shader;
 pub mod stack;
+mod target;
 mod vulkan;
 
 #[derive(Debug, Error)]
@@ -56,8 +57,22 @@ pub enum Error {
     Image(#[from] lampas_image::Error),
     #[error("{0}")]
     Capture(#[from] lampas_format::Error),
-    #[error("no program; usage: lampas capture -- <program> [args...]")]
+    #[error("no program to launch; use -- <program> [args...]")]
     MissingProgram,
+    #[error("{0}")]
+    Target(String),
+    #[error("target {name} does not exist")]
+    TargetUnknown { name: String },
+    #[error("target {name} pid {pid} is not running")]
+    TargetExited { name: String, pid: u32 },
+    #[error("target {name} pid {pid} is already running")]
+    TargetRunning { name: String, pid: u32 },
+    #[error("no running target")]
+    NoTargets,
+    #[error("multiple running targets: {names}; pass --target")]
+    MultipleTargets { names: String },
+    #[error("capture of target {target} timed out after {seconds} second(s)")]
+    CaptureTimeout { target: String, seconds: u64 },
     #[error("executable has no parent directory")]
     MissingExecutableDirectory,
     #[error("cannot start {program}: {source}")]
@@ -294,7 +309,7 @@ impl From<AspectArg> for content::AspectChoice {
 }
 
 #[derive(Args)]
-pub(crate) struct CaptureOptions {
+pub(crate) struct RecordOptions {
     #[arg(long, help = "Capture file to write")]
     out: Option<PathBuf>,
     #[arg(
@@ -327,7 +342,7 @@ pub(crate) struct FrameArg {
 #[command(
     name = "lampas",
     version,
-    about = "Frame capture and inspection for Vulkan, Direct3D 12 and Metal"
+    about = "Frame capture and inspection for Vulkan, Direct3D 12, Direct3D 11 and Metal"
 )]
 pub struct Arguments {
     #[command(subcommand)]
@@ -336,10 +351,65 @@ pub struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Capture frames from a program")]
+    #[command(about = "Launch a program detached with capture armed")]
+    Launch {
+        #[arg(long, help = "Target name; generated when omitted")]
+        name: Option<String>,
+        #[arg(
+            long,
+            help = "Write program stdout and stderr to this file; defaults inside the target directory"
+        )]
+        log: Option<PathBuf>,
+        #[arg(
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            help = "Program to run, followed by its arguments"
+        )]
+        program: Vec<OsString>,
+    },
+    #[command(about = "Trigger a running target to capture its next presented frames")]
     Capture {
+        #[arg(long, help = "Target name; defaults to the only running target")]
+        target: Option<String>,
+        #[arg(long, help = "Capture file to write")]
+        out: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Number of consecutive presented frames to capture"
+        )]
+        frames: u32,
+        #[arg(
+            long,
+            default_value_t = 60,
+            help = "Seconds to wait for the capture to finish"
+        )]
+        timeout: u64,
+        #[arg(
+            long,
+            help = "Fail the capture if its output would exceed this many bytes"
+        )]
+        max_bytes: Option<u64>,
+    },
+    #[command(about = "List running launched targets")]
+    Targets,
+    #[command(about = "Stop a running launched target")]
+    Stop {
+        #[arg(long, help = "Target name; defaults to the only running target")]
+        target: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 5,
+            help = "Seconds to wait before forcing termination"
+        )]
+        timeout: u64,
+    },
+    #[command(about = "Run a program and capture frames at fixed frame indices")]
+    Record {
         #[command(flatten)]
-        options: CaptureOptions,
+        options: RecordOptions,
         #[arg(
             required = true,
             num_args = 1..,
@@ -352,7 +422,7 @@ enum Command {
     #[command(about = "Capture frames from an Android application through ADB")]
     Android {
         #[command(flatten)]
-        options: CaptureOptions,
+        options: RecordOptions,
         #[arg(
             long,
             help = "ADB device serial; defaults to the only connected device"
@@ -860,12 +930,12 @@ enum Command {
         manifest: Option<PathBuf>,
     },
     #[command(
-        about = "Serve capture commands with a persistent cache, or manage cross-process sessions",
-        long_about = "Without a subcommand, serve capture commands over stdin with a persistent cache; each line is one command whose output ends with an '@@lampas end <code>' sentinel. Subcommands create, list, attach to, run commands in and stop cross-process persistent sessions."
+        about = "Run commands in a persistent cache daemon",
+        long_about = "Manage cross-process persistent cache sessions. Use `lampas session` subcommands to start, list, run commands in and stop sessions; there is no interactive mode."
     )]
     Session {
         #[command(subcommand)]
-        command: Option<SessionCommand>,
+        command: SessionCommand,
     },
     #[command(about = "Update lampas to the latest release")]
     Update,
@@ -908,10 +978,6 @@ pub enum SessionCommand {
     },
     #[command(about = "List running sessions")]
     List,
-    #[command(
-        about = "Attach to a session over stdin/stdout; exit or quit detaches without stopping it"
-    )]
-    Attach { name: String },
     #[command(about = "Run one lampas command in a session and exit with its status")]
     Run {
         name: String,
@@ -977,8 +1043,26 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         return Ok(output);
     }
     let output = match command {
-        Command::Capture { options, program } => {
-            let outcome = capture::run(capture::CaptureArgs {
+        Command::Launch { name, log, program } => {
+            target::launch(target::LaunchArgs { name, log, program })?
+        }
+        Command::Capture {
+            target,
+            out,
+            frames,
+            timeout,
+            max_bytes,
+        } => target::capture(target::CaptureArgs {
+            target,
+            out,
+            frames,
+            timeout,
+            max_bytes,
+        })?,
+        Command::Targets => target::targets()?,
+        Command::Stop { target, timeout } => target::stop(target::StopArgs { target, timeout })?,
+        Command::Record { options, program } => {
+            let outcome = record::run(record::RecordArgs {
                 out: options.out,
                 frames: options.frames,
                 timeout: options.timeout,

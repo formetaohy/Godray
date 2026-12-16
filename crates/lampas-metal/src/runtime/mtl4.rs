@@ -1169,6 +1169,7 @@ fn mtl4_commit(
         if pointers.is_empty() {
             return;
         }
+        capturer.poll_trigger();
         let mut commands = Vec::new();
         let mut command_stacks = Vec::new();
         let mut saw_pending = false;
@@ -1392,6 +1393,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
         if drawable.is_null() {
             return;
         }
+        capturer.poll_trigger();
         let frame = capturer.frames_presented.saturating_add(1);
         if frame < capturer.first_frame || frame > capturer.last_frame {
             capturer.frames_presented = frame;

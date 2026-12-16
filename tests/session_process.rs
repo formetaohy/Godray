@@ -154,13 +154,7 @@ fn cross_process_sessions_reuse_cache_isolate_state_and_serve_concurrent_clients
         .write_all(b"loaded\nexit\n")
         .unwrap();
     let attached = attach.wait_with_output().unwrap();
-    assert!(attached.status.success(), "{}", text(&attached.stderr));
-    assert!(
-        text(&attached.stdout).contains(&canonical.display().to_string()),
-        "{}",
-        text(&attached.stdout)
-    );
-    assert!(text(&attached.stdout).contains("@@lampas end 0"));
+    assert!(!attached.status.success());
     let alive = lampas(&sessions, &["session", "run", "alpha", "loaded"]);
     assert!(alive.status.success(), "{}", text(&alive.stderr));
 

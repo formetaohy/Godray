@@ -756,7 +756,11 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             )?))
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
-        Command::Capture { .. }
+        Command::Launch { .. }
+        | Command::Capture { .. }
+        | Command::Targets
+        | Command::Stop { .. }
+        | Command::Record { .. }
         | Command::Android { .. }
         | Command::Layer { .. }
         | Command::Session { .. }

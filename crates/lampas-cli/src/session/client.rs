@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -471,54 +471,6 @@ pub fn list(directory: &Path) -> Result<String, Error> {
         output.push_str("sessions 0\n");
     }
     Ok(output)
-}
-
-pub fn attach(directory: &Path, name: &str) -> Result<(), Error> {
-    let endpoint = Endpoint::load(directory, name).map_err(Error::Session)?;
-    let mut connection = Connection::open(&endpoint)?;
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
-    if interactive {
-        eprintln!(
-            "lampas session {name}; one command per line, empty arguments like \"a b\" quote, exit detaches"
-        );
-    }
-    attach_stream(
-        &mut connection,
-        stdin.lock(),
-        &mut io::stdout(),
-        interactive,
-    )
-}
-
-fn attach_stream<R: BufRead, W: Write>(
-    connection: &mut Connection,
-    reader: R,
-    writer: &mut W,
-    interactive: bool,
-) -> Result<(), Error> {
-    let mut lines = reader.lines();
-    loop {
-        if interactive {
-            eprint!("lampas> ");
-        }
-        let Some(line) = lines.next() else {
-            break;
-        };
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if matches!(trimmed, "exit" | "quit") {
-            break;
-        }
-        let (text, code) = connection.command(trimmed)?;
-        writer.write_all(text.as_bytes())?;
-        writer.write_all(format!("{END_SENTINEL} {code}\n").as_bytes())?;
-        writer.flush()?;
-    }
-    Ok(())
 }
 
 pub fn run(directory: &Path, name: &str, arguments: &[String]) -> Result<(String, i32), Error> {

@@ -2628,6 +2628,7 @@ type CapturedResource = (lampas_core::ObjectId, md::ResourceKind, usize);
 unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
     let mut plan: Option<CommitPlan> = None;
     state::observe(|capturer| {
+        capturer.poll_trigger();
         let Some(pending) = capturer.pending.get(&(this as usize)).cloned() else {
             return;
         };
