@@ -465,6 +465,13 @@ fn direct3d_content_exports_buffers_and_rejects_invalid_selection() {
         quoted(&missing_out)
     ));
     assert_failure(&reply, "direct3d capture frame 9 is missing");
+    let reply = run_command(format!("stats {quoted_capture} --resource 1 --stage start"));
+    assert_success(&reply, "resource 1 buffer upload stage=start bytes=64B");
+    assert_success(&reply, "min=7 max=7 mean=7 nonzero=64 distinct=1");
+    let reply = run_command(format!(
+        "stats {quoted_capture} --resource 1 --stage start --mip 1"
+    ));
+    assert_failure(&reply, "is a buffer and has no subresources");
 }
 
 #[test]
@@ -1131,6 +1138,16 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     ));
     assert_success(&reply, "files=1 size=16B");
     assert!(exported.join("3-mip0-layer0-plane0-color.raw").is_file());
+    let stats = run_command(format!("stats {quoted_capture} --resource 3"));
+    assert_success(
+        &stats,
+        "resource 3 texture2d target stage=end format=VK_FORMAT_R8G8B8A8_UNORM aspect=color extent=2x2x1 mip=0 layer=0 sample=0",
+    );
+    assert_success(&stats, "pixels=4 nonzeroPixels=4 bounds=0,0,0..1,1,0");
+    assert_success(
+        &stats,
+        "channel r min=0.003922 max=0.003922 mean=0.003922 nonzero=4 nan=0 posInf=0 negInf=0",
+    );
 }
 
 #[test]

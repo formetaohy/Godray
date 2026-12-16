@@ -1,11 +1,14 @@
 use std::fmt::Write as _;
 
 use crate::geometry;
-use crate::{DrawReport, History, PipelineInfo, SubmissionInfo, TimingInfo, Usage};
+use crate::{
+    DrawReport, History, PipelineInfo, Statistics, StatisticsData, SubmissionInfo, TimingInfo,
+    Usage,
+};
 use lampas_image::ImageAspect;
 use lampas_model::profile::GpuProfile;
 
-use crate::adapter::format::{decimal, duration, flag, quote, short};
+use crate::adapter::format::{bytes, decimal, duration, flag, quote, short};
 
 pub(crate) fn replay_profile_text(
     frame: u32,
@@ -72,7 +75,7 @@ pub fn gpu_profile_text(profile: &GpuProfile) -> String {
     out
 }
 
-pub(crate) fn usage_text(usage: &Usage) -> String {
+pub fn usage_text(usage: &Usage) -> String {
     let name = if usage.resource.name.is_empty() {
         "-".to_owned()
     } else {
@@ -90,6 +93,112 @@ pub(crate) fn usage_text(usage: &Usage) -> String {
     }
     if usage.rows.is_empty() {
         out.push_str("uses 0\n");
+    }
+    out
+}
+
+fn statistics_number(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{value:.0}");
+    }
+    let magnitude = value.abs();
+    if (1e-4..1e9).contains(&magnitude) {
+        let text = format!("{value:.6}");
+        let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-" {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        format!("{value:.6e}")
+    }
+}
+
+fn statistics_optional(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_owned(), statistics_number)
+}
+
+pub fn statistics_text(statistics: &Statistics) -> String {
+    let name = if statistics.name.is_empty() {
+        "-".to_owned()
+    } else {
+        quote(&statistics.name)
+    };
+    let stage = match statistics.stage {
+        lampas_model::ContentStage::Start => "start",
+        lampas_model::ContentStage::End => "end",
+    };
+    let mut out = format!(
+        "resource {} {} {} stage={stage}",
+        statistics.resource.raw(),
+        statistics.kind,
+        name
+    );
+    match &statistics.data {
+        StatisticsData::Buffer(buffer) => {
+            let _ = writeln!(out, " bytes={}", bytes(buffer.bytes));
+            let _ = writeln!(
+                out,
+                "min={} max={} mean={} nonzero={} distinct={}",
+                buffer
+                    .min
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                buffer
+                    .max
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                statistics_optional(buffer.mean),
+                buffer.nonzero,
+                buffer.distinct
+            );
+        }
+        StatisticsData::Image(image) => {
+            let selection = &statistics.selection;
+            let _ = writeln!(
+                out,
+                " format={} aspect={} extent={}x{}x{} mip={} layer={} sample={}",
+                image.format.name(),
+                image.aspect.name(),
+                image.extent[0],
+                image.extent[1],
+                image.extent[2],
+                selection.mip_level,
+                selection.array_layer,
+                selection.sample
+            );
+            let bounds = match image.bounds {
+                Some((minimum, maximum)) => format!(
+                    "{},{},{}..{},{},{}",
+                    minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]
+                ),
+                None => "-".to_owned(),
+            };
+            let _ = writeln!(
+                out,
+                "pixels={} nonzeroPixels={} bounds={bounds}",
+                image.pixels, image.nonzero_pixels
+            );
+            for channel in &image.channels {
+                let _ = writeln!(
+                    out,
+                    "channel {} min={} max={} mean={} nonzero={} nan={} posInf={} negInf={}",
+                    channel.name,
+                    statistics_optional(channel.min),
+                    statistics_optional(channel.max),
+                    statistics_optional(channel.mean),
+                    channel.nonzero,
+                    channel.nan,
+                    channel.positive_infinity,
+                    channel.negative_infinity
+                );
+            }
+        }
     }
     out
 }

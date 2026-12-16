@@ -48,6 +48,12 @@ pub enum Error {
     },
     #[error("ycbcr conversion value {value} is not modeled")]
     UnsupportedYcbcr { value: u32 },
+    #[error("DDS cannot encode {format} {aspect}: {reason}")]
+    Dds {
+        format: &'static str,
+        aspect: &'static str,
+        reason: &'static str,
+    },
     #[error("png: {0}")]
     Png(String),
     #[error("exr: {0}")]

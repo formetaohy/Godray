@@ -3,6 +3,7 @@ pub mod adapter;
 pub mod frame;
 pub mod geometry;
 pub mod history;
+pub mod statistics;
 pub mod timing;
 
 pub use adapter::{AspectChoice, Selection};
@@ -16,6 +17,7 @@ pub use history::{
     HistorySampleChange, HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,
     QueryError, history,
 };
+pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
 pub use timing::{
     QueryValues, TimestampSample, TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan,
 };

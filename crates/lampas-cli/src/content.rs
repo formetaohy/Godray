@@ -3,12 +3,15 @@ use std::path::{Path, PathBuf};
 
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png};
+use lampas_image::{
+    ImageAspect, ImageView, PixelFormat, Ycbcr, encode_dds, encode_exr, encode_png,
+};
 use lampas_model::vulkan::{Content, ContentLayer, ContentStage, Object};
 
 use crate::Error;
 
 pub use lampas_query::adapter::{AspectChoice, Selection};
+use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
 
 pub struct Exported {
     pub bytes: u64,
@@ -56,6 +59,77 @@ fn snapshot(
         return Err(Error::IncompleteContent(id.raw()));
     }
     Ok(content)
+}
+
+pub fn statistics(
+    capture: &Capture,
+    frame: u32,
+    id: ObjectId,
+    stage: ContentStage,
+    selection: Selection,
+) -> Result<Statistics, Error> {
+    let content = snapshot(capture, frame, id, stage)?;
+    let kind = capture
+        .objects
+        .get(id)
+        .map(|entry| entry.object.kind().name().replace(' ', "_"))
+        .unwrap_or_else(|| "resource".to_owned());
+    let name = capture.objects.name_of(id).unwrap_or_default().to_owned();
+    let data = match &content.content {
+        Content::Buffer { data, .. } => {
+            if selection.mip_level != 0
+                || selection.array_layer != 0
+                || selection.sample != 0
+                || selection.aspect.is_some()
+                || selection.depth_slice.is_some()
+            {
+                return Err(Error::BufferSubresource(id.raw()));
+            }
+            StatisticsData::Buffer(buffer_statistics(data))
+        }
+        Content::Memory { ranges, .. } => {
+            if selection.depth_slice.is_some() {
+                return Err(Error::NotImage);
+            }
+            let mut flattened = Vec::new();
+            for range in ranges {
+                flattened.extend_from_slice(&range.data);
+            }
+            StatisticsData::Buffer(buffer_statistics(&flattened))
+        }
+        Content::Image {
+            image,
+            format,
+            extent,
+            ..
+        } => {
+            let subresource =
+                Subresource::select(&content.content, *image, *format, *extent, selection)?;
+            let view = subresource.view()?;
+            let view = match selection.depth_slice {
+                Some(index) => {
+                    let depth = subresource.depth();
+                    if depth < 2 {
+                        return Err(Error::NotVolumetric { depth });
+                    }
+                    view.plane(index)?
+                }
+                None => view,
+            };
+            StatisticsData::Image(view.statistics()?)
+        }
+        Content::Alias { .. } | Content::Sparse { .. } => {
+            unreachable!("content aliases resolve to their source before statistics")
+        }
+    };
+    Ok(Statistics {
+        resource: id,
+        kind,
+        name,
+        stage,
+        selection,
+        data,
+    })
 }
 
 pub fn export(
@@ -192,6 +266,7 @@ pub fn export_all(
 pub fn write_image(
     width: u32,
     height: u32,
+    depth: u32,
     format: PixelFormat,
     aspect: ImageAspect,
     data: &[u8],
@@ -202,9 +277,36 @@ pub fn write_image(
         id: 0,
         aspect: aspect.name(),
     })?;
-    let extent = [width, height, 1];
+    let extent = [width, height, depth];
     let view = ImageView::new(format, aspect, extent, layout.row_bytes(extent), data)?;
     write_view(&view, Extension::parse(out)?, out, force)
+}
+
+pub fn write_dds_view(view: &ImageView<'_>, out: &Path, force: bool) -> Result<Exported, Error> {
+    let encoded = encode_dds(view)?;
+    write_file(out, &encoded, force)?;
+    Ok(Exported {
+        bytes: encoded.len() as u64,
+        format: "dds",
+    })
+}
+
+pub fn write_dds_rgba8(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    let row_pitch = width.saturating_mul(4);
+    let view = ImageView::new(
+        PixelFormat::R8G8B8A8Unorm,
+        ImageAspect::Color,
+        [width, height, 1],
+        row_pitch,
+        pixels,
+    )?;
+    write_dds_view(&view, out, force)
 }
 
 fn write_content(
@@ -256,7 +358,10 @@ fn write_content(
             }
             let subresource = Subresource::select(content, *image, *format, *extent, selection)?;
             match Placement::new(subresource.depth(), selection.depth_slice, extension)? {
-                Placement::Volume => write_raw(out, &subresource.layer.data, force),
+                Placement::Volume => match extension {
+                    Extension::Dds => write_view(&subresource.view()?, extension, out, force),
+                    _ => write_raw(out, &subresource.layer.data, force),
+                },
                 Placement::Plane => write_view(&subresource.view()?, extension, out, force),
                 Placement::One(index) => {
                     write_view(&subresource.view()?.plane(index)?, extension, out, force)
@@ -355,6 +460,13 @@ fn write_recombined(
                 format: "exr",
             })
         }
+        Extension::Dds => write_dds_rgba8(
+            converted.width,
+            converted.height,
+            &to_rgba8(&converted),
+            out,
+            force,
+        ),
     }
 }
 
@@ -424,6 +536,11 @@ fn to_rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
         .collect()
 }
 
+pub fn require_raw_extension(out: &Path) -> Result<(), Error> {
+    let extension = Extension::parse(out)?;
+    require_raw(out, extension)
+}
+
 fn require_raw(out: &Path, extension: Extension) -> Result<(), Error> {
     match extension {
         Extension::Raw => Ok(()),
@@ -460,6 +577,7 @@ fn write_view(
                 format: "exr",
             })
         }
+        Extension::Dds => write_dds_view(view, out, force),
     }
 }
 
@@ -497,6 +615,7 @@ enum Extension {
     Raw,
     Png,
     Exr,
+    Dds,
 }
 
 impl Extension {
@@ -512,6 +631,7 @@ impl Extension {
             "raw" => Ok(Self::Raw),
             "png" => Ok(Self::Png),
             "exr" => Ok(Self::Exr),
+            "dds" => Ok(Self::Dds),
             _ => Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
                 extension,
@@ -524,6 +644,7 @@ impl Extension {
             Self::Raw => "raw",
             Self::Png => "png",
             Self::Exr => "exr",
+            Self::Dds => "dds",
         }
     }
 }
@@ -542,7 +663,7 @@ impl Placement {
             Some(_) if depth < 2 => Err(Error::NotVolumetric { depth }),
             Some(index) => Ok(Self::One(index)),
             None if depth < 2 => Ok(Self::Plane),
-            None if extension == Extension::Raw => Ok(Self::Volume),
+            None if matches!(extension, Extension::Raw | Extension::Dds) => Ok(Self::Volume),
             None => Ok(Self::Rejected(depth)),
         }
     }

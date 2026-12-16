@@ -741,3 +741,232 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
         );
     }
 }
+
+#[test]
+fn vulkan_stats_reports_buffer_and_image_channels() {
+    use lampas_core::ObjectId;
+    use lampas_core::binary::Writer;
+    use lampas_format::DedupBlock;
+    use lampas_image::PixelFormat;
+    use lampas_model::vulkan::{
+        Buffer, ContentLayer, ContentSamples, ContentStage, Image, MemoryBinding, Object,
+    };
+
+    let dir = TempDir::new("stats");
+    let capture = dir.path().join("capture.lcap");
+    let target = SpoolTarget::beside(&capture);
+    let mut objects = ChunkSpool::new(&target);
+    let mut contents = ChunkSpool::new(&target);
+    let buffer_id = ObjectId::from_raw(1);
+    let image_id = ObjectId::from_raw(2);
+    for record in [
+        Record::ObjectCreated {
+            id: buffer_id,
+            device: None,
+            name: "constants".to_owned(),
+            object: Box::new(Object::Buffer(Buffer {
+                size: 4,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                device_address_alignment: None,
+                memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
+            })),
+        },
+        Record::ObjectCreated {
+            id: image_id,
+            device: None,
+            name: String::new(),
+            object: Box::new(Object::Image(Image {
+                extent: [2, 2, 1],
+                format: PixelFormat::R8G8B8A8Unorm.vulkan_code(),
+                external_format: None,
+                external_properties: None,
+                migration_format: None,
+                migration_sampled: false,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: 1,
+                usage: 0,
+                flags: 0,
+                tiling: 0,
+                image_type: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                view_formats: Vec::new(),
+                stencil_usage: None,
+                external_handle_types: 0,
+                downsample_factors: None,
+                optical_flow_usage: None,
+                tiling_control: None,
+                initial_layout: 0,
+                memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
+            })),
+        },
+    ] {
+        objects
+            .push(
+                ids::OBJECT_CREATED,
+                Category::Metadata,
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    let buffer_data = vec![1_u8, 2, 2, 4];
+    let buffer_block = DedupBlock::new(&buffer_data);
+    let buffer_key = buffer_block.key();
+    contents
+        .push_dedup_block(Category::Texture, buffer_block)
+        .unwrap();
+    let mut manifest = Writer::new();
+    ContentStage::Start.encode(&mut manifest);
+    manifest.u32(0);
+    manifest.u32(0);
+    manifest.u8(0);
+    manifest.u32(buffer_id.raw());
+    manifest.u32(buffer_data.len() as u32);
+    manifest.u32(1);
+    manifest.bytes(&buffer_key);
+    let header = Record::ContentHeader {
+        resource: buffer_id,
+        stage: ContentStage::Start,
+        frame: 1,
+    }
+    .encode()
+    .unwrap();
+    contents
+        .push(ids::CONTENT_HEADER, Category::Metadata, &header)
+        .unwrap();
+    contents
+        .push(ids::CONTENT, Category::Texture, &manifest.finish())
+        .unwrap();
+    let image_data = vec![0_u8, 0, 0, 0, 255, 0, 0, 0, 0, 128, 0, 128, 0, 0, 255, 255];
+    let image_block = DedupBlock::new(&image_data);
+    let image_key = image_block.key();
+    contents
+        .push_dedup_block(Category::Texture, image_block)
+        .unwrap();
+    let mut manifest = Writer::new();
+    ContentStage::End.encode(&mut manifest);
+    manifest.u32(0);
+    manifest.u32(0);
+    manifest.u8(1);
+    manifest.u32(image_id.raw());
+    manifest.u32(PixelFormat::R8G8B8A8Unorm.vulkan_code());
+    for value in [2_u32, 2, 1] {
+        manifest.u32(value);
+    }
+    manifest.u32(1);
+    ContentSamples::Single.encode(&mut manifest);
+    manifest.u32(1);
+    let layer = ContentLayer {
+        mip_level: 0,
+        array_layer: 0,
+        sample: 0,
+        aspect: lampas_image::ImageAspect::Color,
+        row_pitch: 8,
+        data: image_data.clone(),
+    };
+    layer.encode_header(&mut manifest, image_data.len() as u32);
+    manifest.u32(1);
+    manifest.bytes(&image_key);
+    let header = Record::ContentHeader {
+        resource: image_id,
+        stage: ContentStage::End,
+        frame: 1,
+    }
+    .encode()
+    .unwrap();
+    contents
+        .push(ids::CONTENT_HEADER, Category::Metadata, &header)
+        .unwrap();
+    contents
+        .push(ids::CONTENT, Category::Texture, &manifest.finish())
+        .unwrap();
+    let recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    for record in [Record::FrameBegin(1), Record::FrameEnd(1)] {
+        frames
+            .push(
+                record.chunk_id(),
+                Category::Metadata,
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &capture,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+    let quoted = format!("\"{}\"", capture.display());
+    let dds = dir.path().join("image.dds");
+    let quoted_dds = format!("\"{}\"", dds.display());
+    let replies = run_lines(&[
+        format!("stats {quoted} --resource 1 --stage start"),
+        format!("stats {quoted} --resource 2"),
+        format!("stats {quoted} --resource 1 --stage start --slice 0"),
+        format!("content {quoted} --resource 2 --out {quoted_dds}"),
+    ]);
+    assert_eq!(replies[0].code, 0, "{}", replies[0].text);
+    assert_eq!(
+        replies[0].text,
+        "resource 1 buffer constants stage=start bytes=4B\nmin=1 max=4 mean=2.25 nonzero=4 distinct=3\n"
+    );
+    assert_eq!(replies[1].code, 0, "{}", replies[1].text);
+    for expected in [
+        "resource 2 image - stage=end format=VK_FORMAT_R8G8B8A8_UNORM aspect=color extent=2x2x1 mip=0 layer=0 sample=0",
+        "pixels=4 nonzeroPixels=3 bounds=0,0,0..1,1,0",
+        "channel r min=0 max=1 mean=0.25 nonzero=1 nan=0 posInf=0 negInf=0",
+        "channel g min=0 max=0.501961 mean=0.12549 nonzero=1 nan=0 posInf=0 negInf=0",
+        "channel a min=0 max=1 mean=0.37549 nonzero=2 nan=0 posInf=0 negInf=0",
+        "channel b min=0 max=1 mean=0.25 nonzero=1 nan=0 posInf=0 negInf=0",
+    ] {
+        assert!(
+            replies[1].text.contains(expected),
+            "missing {expected:?} in {}",
+            replies[1].text
+        );
+    }
+    assert_eq!(replies[2].code, 1, "{}", replies[2].text);
+    assert!(
+        replies[2]
+            .text
+            .contains("is a buffer and has no subresources"),
+        "{}",
+        replies[2].text
+    );
+    assert_eq!(replies[3].code, 0, "{}", replies[3].text);
+    assert!(replies[3].text.contains("dds"), "{}", replies[3].text);
+    let bytes = std::fs::read(&dds).unwrap();
+    assert_eq!(bytes.len(), 148 + 16);
+    assert_eq!(&bytes[..4], b"DDS ");
+    assert_eq!(u32::from_le_bytes(bytes[128..132].try_into().unwrap()), 28);
+    assert_eq!(
+        &bytes[148..],
+        &[0_u8, 0, 0, 0, 255, 0, 0, 0, 0, 128, 0, 128, 0, 0, 255, 255]
+    );
+}

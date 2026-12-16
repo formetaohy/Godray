@@ -501,6 +501,58 @@ fn direct3d11_exports_one_three_dimensional_and_multisample_content() {
             .join("2-mip0-layer0-sample0-plane0-color.raw")
             .is_file()
     );
+    let stats = run_command(format!("stats {quoted_capture} --resource 3"));
+    assert_eq!(stats.code, 0, "{}", stats.text);
+    for expected in [
+        "resource 3 texture1d - stage=end format=VK_FORMAT_R8G8B8A8_UNORM aspect=color extent=4x1x1 mip=0 layer=0 sample=0",
+        "pixels=4 nonzeroPixels=4 bounds=0,0,0..3,0,0",
+        "channel r min=0.003922 max=0.05098 mean=0.027451 nonzero=4 nan=0 posInf=0 negInf=0",
+        "channel a min=0.015686 max=0.062745 mean=0.039216 nonzero=4 nan=0 posInf=0 negInf=0",
+    ] {
+        assert!(
+            stats.text.contains(expected),
+            "missing {expected:?} in {}",
+            stats.text
+        );
+    }
+    let stats = run_command(format!("stats {quoted_capture} --resource 4"));
+    assert_eq!(stats.code, 0, "{}", stats.text);
+    assert_eq!(
+        stats.text,
+        "resource 4 buffer - stage=end bytes=16B\nmin=7 max=7 mean=7 nonzero=16 distinct=1\n"
+    );
+    let slice_stats = run_command(format!("stats {quoted_capture} --resource 1 --slice 1"));
+    assert_eq!(slice_stats.code, 0, "{}", slice_stats.text);
+    assert!(slice_stats.text.contains("extent=2x2x1"));
+    assert!(
+        slice_stats
+            .text
+            .contains("pixels=4 nonzeroPixels=4 bounds=0,0,0..1,1,0")
+    );
+    let dds_out = dir.path().join("texture1d.dds");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 3 --out {}",
+        quoted(&dds_out)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("dds"), "{}", reply.text);
+    let bytes = std::fs::read(&dds_out).unwrap();
+    assert_eq!(bytes.len(), 148 + 16);
+    assert_eq!(&bytes[..4], b"DDS ");
+    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 4);
+    assert_eq!(bytes[148..], (1..=16_u8).collect::<Vec<_>>()[..]);
+    let volume_dds = dir.path().join("texture3d.dds");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 1 --out {}",
+        quoted(&volume_dds)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    let bytes = std::fs::read(&volume_dds).unwrap();
+    assert_eq!(bytes.len(), 148 + 32);
+    assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(bytes[132..136].try_into().unwrap()), 4);
+    assert_eq!(bytes[148..], (0..32_u8).collect::<Vec<_>>()[..]);
 }
 
 #[test]

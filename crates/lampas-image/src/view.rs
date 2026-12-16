@@ -216,6 +216,10 @@ impl<'a> ImageView<'a> {
         pixel.copy_from_slice(&image.pixels[offset..offset + 4]);
         Ok(pixel)
     }
+
+    pub fn statistics(&self) -> Result<crate::ImageStatistics> {
+        crate::statistics::image(self)
+    }
 }
 
 fn texel_offset(width: u32, height: u32, local: [u32; 2]) -> Result<usize> {

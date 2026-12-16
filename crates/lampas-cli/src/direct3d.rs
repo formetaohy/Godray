@@ -175,6 +175,50 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 )))
             }
         }
+        Command::Stats {
+            capture,
+            resource,
+            stage,
+            mip,
+            layer,
+            sample,
+            aspect,
+            slice,
+            ..
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            let id = match resource {
+                Some(id) => *id,
+                None => data
+                    .presented_image(index)
+                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?
+                    .raw(),
+            };
+            let resource = ObjectId::from_raw(id);
+            let selection = crate::content::Selection {
+                mip_level: *mip,
+                array_layer: *layer,
+                sample: *sample,
+                aspect: aspect.map(|value| {
+                    crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::from(value))
+                }),
+                depth_slice: *slice,
+            };
+            let statistics = crate::direct3d_content::statistics(
+                &data,
+                resource,
+                (*stage).into(),
+                index,
+                selection,
+            )?;
+            Ok(Some(lampas_query::adapter::query_report::statistics_text(
+                &statistics,
+            )))
+        }
         Command::Replay {
             capture,
             out,

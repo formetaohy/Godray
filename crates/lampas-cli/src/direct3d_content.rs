@@ -9,6 +9,7 @@ use lampas_model::direct3d as md;
 use crate::Error;
 use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use lampas_query::adapter::direct3d::sampling::{TextureSlice, select_slice, texture_slices};
+use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
 
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(file::Error::Windows(message.into()))
@@ -18,6 +19,7 @@ enum Extension {
     Raw,
     Png,
     Exr,
+    Dds,
 }
 
 impl Extension {
@@ -33,6 +35,7 @@ impl Extension {
             "raw" => Ok(Self::Raw),
             "png" => Ok(Self::Png),
             "exr" => Ok(Self::Exr),
+            "dds" => Ok(Self::Dds),
             _ => Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
                 extension,
@@ -120,6 +123,71 @@ pub(crate) fn export_data(
     }
     let selected = select_slice(&slices, resource.raw(), selection)?;
     write_slice(selected, extension, selection.depth_slice, out, force)
+}
+
+pub(crate) fn statistics(
+    capture: &Capture,
+    resource: ObjectId,
+    stage: ContentStage,
+    frame: u32,
+    selection: Selection,
+) -> Result<Statistics, Error> {
+    let entry = capture.resource(resource)?;
+    let data = capture.content(frame, resource, stage).ok_or_else(|| {
+        d3d_error(format!(
+            "resource {} has no {} content",
+            resource.raw(),
+            match stage {
+                ContentStage::Start => "start",
+                ContentStage::End => "end",
+            }
+        ))
+    })?;
+    let kind = entry.resource.kind.kind_name().to_owned();
+    let name = entry.name.clone();
+    let content = match &entry.resource.kind {
+        md::ResourceKind::Buffer { .. } => {
+            if selection.mip_level != 0
+                || selection.array_layer != 0
+                || selection.sample != 0
+                || selection.depth_slice.is_some()
+                || selection.aspect.is_some()
+            {
+                return Err(d3d_error(format!(
+                    "Direct3D 12 resource {} is a buffer and has no subresources",
+                    resource.raw()
+                )));
+            }
+            StatisticsData::Buffer(buffer_statistics(data))
+        }
+        md::ResourceKind::Texture(_) => {
+            if selection.aspect == Some(AspectChoice::Recombined) {
+                return Err(d3d_error(
+                    "Direct3D 12 recombined plane content has no numeric statistics",
+                ));
+            }
+            let slices = texture_slices(&entry.resource, data)?;
+            let selected = select_slice(&slices, resource.raw(), selection)?;
+            let view = selected.view()?;
+            let depth = selected.extent[2];
+            let view = match selection.depth_slice {
+                Some(_) if depth < 2 => return Err(Error::NotVolumetric { depth }),
+                Some(index) => view.plane(index).map_err(|error| {
+                    d3d_error(format!("Direct3D 12 depth slice selection failed: {error}"))
+                })?,
+                None => view,
+            };
+            StatisticsData::Image(view.statistics()?)
+        }
+    };
+    Ok(Statistics {
+        resource,
+        kind,
+        name,
+        stage,
+        selection,
+        data: content,
+    })
 }
 
 pub(crate) fn export(
@@ -246,6 +314,13 @@ fn export_recombined(
                 format: "exr",
             })
         }
+        Extension::Dds => crate::content::write_dds_rgba8(
+            converted.width,
+            converted.height,
+            &rgba8(&converted),
+            out,
+            force,
+        ),
     }
 }
 
@@ -318,6 +393,7 @@ fn write_slice(
                 format: "exr",
             })
         }
+        Extension::Dds => crate::content::write_dds_view(&selected, out, force),
     }
 }
 

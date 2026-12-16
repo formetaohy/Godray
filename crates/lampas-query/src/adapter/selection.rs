@@ -6,7 +6,7 @@ pub enum AspectChoice {
     Recombined,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub mip_level: u32,
     pub array_layer: u32,

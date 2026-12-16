@@ -393,7 +393,7 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
 
     let missing = run_command(format!(
         "content {quoted_capture} --resource 1 --out {}",
-        quoted(&png_out)
+        quoted(&buffer_out)
     ));
     assert_eq!(missing.code, 1);
     assert!(
@@ -408,6 +408,64 @@ fn metal_content_exports_buffers_textures_and_presented_images() {
     ));
     assert_eq!(bad_mip.code, 1);
     assert!(bad_mip.text.contains("has no mip 1 layer 0"));
+
+    let stats = run_command(format!("stats {quoted_capture} --resource 1"));
+    assert_eq!(stats.code, 0, "{}", stats.text);
+    assert_eq!(
+        stats.text,
+        "resource 1 buffer buffer stage=end bytes=8B\nmin=1 max=8 mean=4.5 nonzero=8 distinct=8\n"
+    );
+    let stats = run_command(format!("stats {quoted_capture} --resource 2"));
+    assert_eq!(stats.code, 0, "{}", stats.text);
+    for expected in [
+        "resource 2 texture2d renamed stage=end format=VK_FORMAT_R8G8B8A8_UNORM aspect=color extent=2x2x1 mip=0 layer=0 sample=0",
+        "pixels=4 nonzeroPixels=4 bounds=0,0,0..1,1,0",
+        "channel r min=0 max=0.376471 mean=0.188235 nonzero=3 nan=0 posInf=0 negInf=0",
+        "channel g min=0.031373 max=0.407843 mean=0.219608 nonzero=4 nan=0 posInf=0 negInf=0",
+        "channel a min=0.094118 max=0.470588 mean=0.282353 nonzero=4 nan=0 posInf=0 negInf=0",
+    ] {
+        assert!(
+            stats.text.contains(expected),
+            "missing {expected:?} in {}",
+            stats.text
+        );
+    }
+    let buffer_reject = run_command(format!("stats {quoted_capture} --resource 1 --mip 1"));
+    assert_eq!(buffer_reject.code, 1);
+    assert!(
+        buffer_reject
+            .text
+            .contains("is a buffer and has no subresources")
+    );
+
+    let dds_out = dir.path().join("image.dds");
+    let content = run_command(format!(
+        "content {quoted_capture} --resource 2 --out {}",
+        quoted(&dds_out)
+    ));
+    assert_eq!(content.code, 0, "{}", content.text);
+    assert!(content.text.contains("dds"), "{}", content.text);
+    let bytes = std::fs::read(&dds_out).unwrap();
+    assert_eq!(bytes.len(), 148 + 16);
+    assert_eq!(&bytes[..4], b"DDS ");
+    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(bytes[128..132].try_into().unwrap()), 28);
+    assert_eq!(
+        bytes[148..],
+        (0..16_u8).map(|value| value * 8).collect::<Vec<_>>()[..]
+    );
+    let buffer_dds = dir.path().join("buffer.dds");
+    let content = run_command(format!(
+        "content {quoted_capture} --resource 1 --out {}",
+        quoted(&buffer_dds)
+    ));
+    assert_eq!(content.code, 1);
+    assert!(
+        content.text.contains("unsupported .dds"),
+        "{}",
+        content.text
+    );
 }
 
 fn write_msaa_indirect_capture(path: &Path) {

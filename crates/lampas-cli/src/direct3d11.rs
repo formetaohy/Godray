@@ -180,6 +180,48 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 )))
             }
         }
+        Command::Stats {
+            capture,
+            resource,
+            stage,
+            mip,
+            layer,
+            sample,
+            aspect,
+            slice,
+            ..
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            let id = match resource {
+                Some(id) => *id,
+                None => data
+                    .presented_image(index)
+                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?
+                    .raw(),
+            };
+            let selection = Selection {
+                mip_level: *mip,
+                array_layer: *layer,
+                sample: *sample,
+                aspect: aspect
+                    .map(|value| AspectChoice::Aspect(lampas_image::ImageAspect::from(value))),
+                depth_slice: *slice,
+            };
+            let statistics = statistics(
+                &data,
+                ObjectId::from_raw(id),
+                (*stage).into(),
+                index,
+                selection,
+            )?;
+            Ok(Some(lampas_query::adapter::query_report::statistics_text(
+                &statistics,
+            )))
+        }
         Command::Replay {
             capture,
             out,
@@ -852,6 +894,7 @@ enum Extension {
     Raw,
     Png,
     Exr,
+    Dds,
 }
 
 impl Extension {
@@ -867,6 +910,7 @@ impl Extension {
             "raw" => Ok(Self::Raw),
             "png" => Ok(Self::Png),
             "exr" => Ok(Self::Exr),
+            "dds" => Ok(Self::Dds),
             _ => Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
                 extension,
@@ -1133,6 +1177,7 @@ fn write_view(
                 format: "exr",
             })
         }
+        Extension::Dds => crate::content::write_dds_view(&view, out, force),
     }
 }
 
@@ -1198,6 +1243,62 @@ fn export_data(
     let (slice, format, aspect, extent, row_pitch) =
         texture_view(entry, data, selection, resource)?;
     write_view(format, aspect, extent, row_pitch, slice, out, force)
+}
+
+fn statistics(
+    capture: &d3d11::Capture,
+    resource: ObjectId,
+    stage: ContentStage,
+    frame: u32,
+    selection: Selection,
+) -> Result<lampas_query::statistics::Statistics, Error> {
+    use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
+    let entry = capture.resource(resource)?;
+    let data = capture.content(frame, resource, stage).ok_or_else(|| {
+        d3d_error(format!(
+            "resource {} has no {} content",
+            resource.raw(),
+            match stage {
+                ContentStage::Start => "start",
+                ContentStage::End => "end",
+            }
+        ))
+    })?;
+    let kind = entry.resource.kind.kind_name().to_owned();
+    let name = capture.names.get(&resource).cloned().unwrap_or_default();
+    let content = if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
+        if selection.mip_level != 0
+            || selection.array_layer != 0
+            || selection.sample != 0
+            || selection.depth_slice.is_some()
+            || selection.aspect.is_some()
+        {
+            return Err(d3d_error(format!(
+                "Direct3D 11 resource {} is a buffer and has no subresources",
+                resource.raw()
+            )));
+        }
+        StatisticsData::Buffer(buffer_statistics(data))
+    } else {
+        if selection.aspect == Some(AspectChoice::Recombined) {
+            return Err(d3d_error(
+                "Direct3D 11 recombined plane content has no numeric statistics",
+            ));
+        }
+        let (slice, format, aspect, extent, row_pitch) =
+            texture_view(entry, data, selection, resource.raw())?;
+        let view = ImageView::new(format, aspect, extent, row_pitch, slice)
+            .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
+        StatisticsData::Image(view.statistics()?)
+    };
+    Ok(Statistics {
+        resource,
+        kind,
+        name,
+        stage,
+        selection,
+        data: content,
+    })
 }
 
 fn export(
@@ -1315,6 +1416,17 @@ fn export_recombined(
                 format: "exr",
             })
         }
+        Extension::Dds => crate::content::write_dds_rgba8(
+            converted.width,
+            converted.height,
+            &converted
+                .pixels
+                .iter()
+                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect::<Vec<_>>(),
+            out,
+            force,
+        ),
     }
 }
 

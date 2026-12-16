@@ -76,15 +76,17 @@ pub enum Error {
     },
     #[error("capture {path} failed: {message}")]
     CaptureFailed { path: PathBuf, message: String },
+    #[error("resource {0} is a buffer and has no subresources")]
+    BufferSubresource(u32),
     #[error("resource {0} has no {1} content")]
     MissingContent(u32, lampas_model::vulkan::ContentStage),
     #[error("resource {0} content is incomplete")]
     IncompleteContent(u32),
-    #[error("{path}: no extension; use .raw .png .exr")]
+    #[error("{path}: no extension; use .raw .png .exr .dds")]
     MissingExtension { path: PathBuf },
     #[error("content needs --out or --dir")]
     MissingDestination,
-    #[error("{path}: unsupported .{extension}; use .raw .png .exr")]
+    #[error("{path}: unsupported .{extension}; use .raw .png .exr .dds")]
     UnsupportedExtension { path: PathBuf, extension: String },
     #[error("{0} has no presented image")]
     NoPresentedImage(PathBuf),
@@ -498,10 +500,49 @@ enum Command {
             help = "Zero based depth slice of a 3D image to export instead of the whole volume"
         )]
         slice: Option<u32>,
-        #[arg(long, help = "Destination file; .raw, .png and .exr are supported")]
+        #[arg(
+            long,
+            help = "Destination file; .raw, .png, .exr and .dds are supported"
+        )]
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
+    },
+    #[command(about = "Summarize captured buffer or image content values")]
+    Stats {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(long, help = "Resource id to inspect; defaults to the presented image")]
+        resource: Option<u32>,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "end",
+            help = "Capture stage to inspect"
+        )]
+        stage: ContentStageArg,
+        #[arg(long, default_value_t = 0, help = "Mip level to inspect")]
+        mip: u32,
+        #[arg(long, default_value_t = 0, help = "Array layer to inspect")]
+        layer: u32,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Sample index of a multisampled image to inspect"
+        )]
+        sample: u32,
+        #[arg(
+            long,
+            value_enum,
+            help = "Image aspect to inspect; defaults to the first captured aspect"
+        )]
+        aspect: Option<ImageAspectArg>,
+        #[arg(
+            long,
+            help = "Zero based depth slice of a 3D image to inspect instead of the whole volume"
+        )]
+        slice: Option<u32>,
     },
     #[command(about = "Replay the captured frame and optionally export or override it")]
     Replay {
@@ -802,6 +843,7 @@ impl Command {
             | Self::Resources { frame, .. }
             | Self::Usage { frame, .. }
             | Self::Content { frame, .. }
+            | Self::Stats { frame, .. }
             | Self::Replay { frame, .. }
             | Self::Profile { frame, .. }
             | Self::Geometry { frame, .. }
@@ -1057,6 +1099,41 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 )
             }
         }
+        Command::Stats {
+            capture,
+            resource,
+            stage,
+            mip,
+            layer,
+            sample,
+            aspect,
+            slice,
+            ..
+        } => {
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let mut data = entry.borrow_mut();
+            let target = content::target(&data, &capture, index, resource)?;
+            data.attach_content(&capture, |frame_id, candidate, _stage| {
+                frame_id == index && candidate == target
+            })?;
+            let statistics = content::statistics(
+                &data,
+                index,
+                target,
+                stage.into(),
+                content::Selection {
+                    mip_level: mip,
+                    array_layer: layer,
+                    sample,
+                    aspect: aspect.map(|value| {
+                        content::AspectChoice::Aspect(lampas_image::ImageAspect::from(value))
+                    }),
+                    depth_slice: slice,
+                },
+            )?;
+            lampas_query::adapter::query_report::statistics_text(&statistics)
+        }
         Command::Replay {
             capture,
             out,
@@ -1146,6 +1223,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 content::write_image(
                     report.width,
                     report.height,
+                    1,
                     report.format,
                     report.aspect,
                     &report.pixels,
