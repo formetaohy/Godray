@@ -726,8 +726,12 @@ impl LayoutCtx<'_> {
             }
             IrType::Array { count, element } => {
                 let inner = self.shape(element, annotation)?;
+                let stride = match &inner {
+                    LayoutType::Struct { size, .. } => align16(*size),
+                    _ => align16(footprint(&inner).max(1)),
+                };
                 Some(LayoutType::Array {
-                    stride: align16(footprint(&inner).max(1)),
+                    stride,
                     length: u32::try_from(count).ok(),
                     element: Box::new(inner),
                 })

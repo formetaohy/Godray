@@ -587,6 +587,8 @@ fn direct3d_records_round_trip() {
             num_descriptors: 16,
             flags: 1,
             node_mask: 0,
+            gpu_start: 0,
+            increment: 0,
         },
     });
     let descriptors = [

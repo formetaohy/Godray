@@ -4266,6 +4266,8 @@ unsafe extern "system" fn device_create_descriptor_heap(
         num_descriptors: desc.NumDescriptors,
         flags: desc.Flags.0 as u32,
         node_mask: desc.NodeMask,
+        gpu_start,
+        increment,
     };
     guard.records.push(md::Record::DescriptorHeap {
         id: object,

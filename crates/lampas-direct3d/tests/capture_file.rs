@@ -125,6 +125,8 @@ fn sample_records() -> Vec<md::Record> {
                 num_descriptors: 4,
                 flags: 0,
                 node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
             },
         },
         md::Record::Descriptor {
@@ -2042,6 +2044,8 @@ fn direct3d_preview_rtas_gpu_copy_descriptors_mlir_and_partial_programs_validate
                 num_descriptors: 8,
                 flags: 1,
                 node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
             },
         },
         md::Record::StateObject {

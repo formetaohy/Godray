@@ -145,7 +145,7 @@ fn dxil_bitcode(code: &[u8]) -> Option<&[u8]> {
     }
     let offset = u32::from_le_bytes(chunk.get(16..20)?.try_into().ok()?) as usize;
     let size = u32::from_le_bytes(chunk.get(20..24)?.try_into().ok()?) as usize;
-    let start = offset.checked_add(8)?;
+    let start = 8usize.checked_add(offset)?;
     chunk.get(start..start.checked_add(size)?)
 }
 

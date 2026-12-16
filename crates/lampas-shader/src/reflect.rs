@@ -32,6 +32,7 @@ pub enum ShaderStage {
     ClosestHit,
     Miss,
     Callable,
+    Node,
 }
 
 impl ShaderStage {
@@ -53,6 +54,7 @@ impl ShaderStage {
             ShaderStage::ClosestHit => "closest hit",
             ShaderStage::Miss => "miss",
             ShaderStage::Callable => "callable",
+            ShaderStage::Node => "node",
         }
     }
 
@@ -69,6 +71,7 @@ impl ShaderStage {
             ShaderStage::Object | ShaderStage::Tile => {
                 panic!("Metal-only shader stage has no Vulkan stage flag")
             }
+            ShaderStage::Node => panic!("Direct3D work graph node has no Vulkan stage flag"),
             ShaderStage::RayGeneration => 0x100,
             ShaderStage::AnyHit => 0x200,
             ShaderStage::ClosestHit => 0x400,

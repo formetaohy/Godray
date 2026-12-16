@@ -31,6 +31,8 @@ pub struct DescriptorHeapDesc {
     pub num_descriptors: u32,
     pub flags: u32,
     pub node_mask: u32,
+    pub gpu_start: u64,
+    pub increment: u32,
 }
 
 impl DescriptorHeapDesc {
@@ -39,14 +41,27 @@ impl DescriptorHeapDesc {
         writer.u32(self.num_descriptors);
         writer.u32(self.flags);
         writer.u32(self.node_mask);
+        writer.u64(self.gpu_start);
+        writer.u32(self.increment);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let heap_type = reader.u32()?;
+        let num_descriptors = reader.u32()?;
+        let flags = reader.u32()?;
+        let node_mask = reader.u32()?;
+        let (gpu_start, increment) = if reader.remaining() >= 12 {
+            (reader.u64()?, reader.u32()?)
+        } else {
+            (0, 0)
+        };
         Ok(Self {
-            heap_type: reader.u32()?,
-            num_descriptors: reader.u32()?,
-            flags: reader.u32()?,
-            node_mask: reader.u32()?,
+            heap_type,
+            num_descriptors,
+            flags,
+            node_mask,
+            gpu_start,
+            increment,
         })
     }
 }

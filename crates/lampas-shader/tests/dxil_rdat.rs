@@ -499,3 +499,222 @@ fn reflects_stage_from_program_header() {
         assert_eq!(reflection.stage, expected, "kind {kind}");
     }
 }
+
+fn parts_with_nodes() -> Vec<(u32, Vec<u8>)> {
+    let mut strings = Strings::new();
+    let node_main = strings.push("mainNode");
+    let node_a = strings.push("nodeA");
+    let node_b = strings.push("nodeB");
+    let mut node_id_record = Vec::new();
+    node_id_record.extend_from_slice(&node_a.to_le_bytes());
+    node_id_record.extend_from_slice(&0u32.to_le_bytes());
+    let mut node_id_record_b = Vec::new();
+    node_id_record_b.extend_from_slice(&node_b.to_le_bytes());
+    node_id_record_b.extend_from_slice(&1u32.to_le_bytes());
+    let node_ids = table(&[node_id_record, node_id_record_b]);
+    let mut func_attrib_id = Vec::new();
+    func_attrib_id.extend_from_slice(&1u32.to_le_bytes());
+    func_attrib_id.extend_from_slice(&0u32.to_le_bytes());
+    let mut func_attrib_threads = Vec::new();
+    func_attrib_threads.extend_from_slice(&2u32.to_le_bytes());
+    func_attrib_threads.extend_from_slice(&0u32.to_le_bytes());
+    let mut func_attrib_depth = Vec::new();
+    func_attrib_depth.extend_from_slice(&5u32.to_le_bytes());
+    func_attrib_depth.extend_from_slice(&8u32.to_le_bytes());
+    let func_attribs = table(&[func_attrib_id, func_attrib_threads, func_attrib_depth]);
+    let mut io_attrib_output_id = Vec::new();
+    io_attrib_output_id.extend_from_slice(&1u32.to_le_bytes());
+    io_attrib_output_id.extend_from_slice(&1u32.to_le_bytes());
+    let mut io_attrib_max_records = Vec::new();
+    io_attrib_max_records.extend_from_slice(&2u32.to_le_bytes());
+    io_attrib_max_records.extend_from_slice(&64u32.to_le_bytes());
+    let mut io_attrib_size = Vec::new();
+    io_attrib_size.extend_from_slice(&4u32.to_le_bytes());
+    io_attrib_size.extend_from_slice(&48u32.to_le_bytes());
+    let io_attribs = table(&[io_attrib_output_id, io_attrib_max_records, io_attrib_size]);
+    let (index_data, offsets) = index_table(&[
+        index_array(&[0, 1, 2]),
+        index_array(&[0, 1]),
+        index_array(&[2]),
+        index_array(&[0]),
+        index_array(&[8, 4, 1]),
+        index_array(&[1]),
+    ]);
+    let mut output_node = Vec::new();
+    output_node.extend_from_slice(&(0x4u32 | 0x2).to_le_bytes());
+    output_node.extend_from_slice(&offsets[1].to_le_bytes());
+    let mut input_node = Vec::new();
+    input_node.extend_from_slice(&(0x20u32 | 0x1).to_le_bytes());
+    input_node.extend_from_slice(&offsets[2].to_le_bytes());
+    let io_nodes = table(&[output_node, input_node]);
+    let mut node_info = Vec::new();
+    node_info.extend_from_slice(&1u32.to_le_bytes());
+    node_info.extend_from_slice(&512u32.to_le_bytes());
+    node_info.extend_from_slice(&offsets[0].to_le_bytes());
+    node_info.extend_from_slice(&offsets[3].to_le_bytes());
+    node_info.extend_from_slice(&offsets[5].to_le_bytes());
+    let node_infos = table(&[node_info]);
+    let mut function = Vec::new();
+    for value in [node_main, node_main, u32::MAX, u32::MAX] {
+        function.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in [15u32, 0, 0, 0, 0, 1 << 15, 0x6e] {
+        function.extend_from_slice(&value.to_le_bytes());
+    }
+    function.extend_from_slice(&0u32.to_le_bytes());
+    function.extend_from_slice(&0u32.to_le_bytes());
+    let functions = table(&[function]);
+    vec![
+        (1, strings.data.clone()),
+        (2, index_data),
+        (4, functions),
+        (7, node_ids),
+        (8, io_attribs),
+        (9, func_attribs),
+        (10, io_nodes),
+        (11, node_infos),
+    ]
+}
+
+#[test]
+fn parses_validator_1_8_node_tables() {
+    use lampas_shader::dxil::rdat::{FuncAttrib, IoAttrib, StageExtension};
+    let data = rdat::parse(&rdat(&parts_with_nodes())).expect("valid rdat");
+    assert_eq!(data.functions.len(), 1);
+    let function = &data.functions[0];
+    assert_eq!(function.shader_kind, 15);
+    let Some(StageExtension::Node(node)) = &function.extension else {
+        panic!("node extension missing: {:?}", function.extension);
+    };
+    assert_eq!(node.launch_type, 1);
+    assert_eq!(node.group_shared_bytes, 512);
+    assert_eq!(node.attributes.len(), 3);
+    assert!(matches!(
+        &node.attributes[0],
+        FuncAttrib::Id(id) if id.name == "nodeA"
+    ));
+    assert!(matches!(
+        &node.attributes[2],
+        FuncAttrib::MaxRecursionDepth(8)
+    ));
+    assert_eq!(node.outputs.len(), 1);
+    assert!(node.outputs[0].output());
+    assert!(matches!(
+        &node.outputs[0].attributes[0],
+        IoAttrib::OutputId(id) if id.name == "nodeB"
+    ));
+    assert!(matches!(
+        &node.outputs[0].attributes[1],
+        IoAttrib::MaxRecords(64)
+    ));
+    assert_eq!(node.inputs.len(), 1);
+    assert!(node.inputs[0].input());
+    assert!(matches!(
+        &node.inputs[0].attributes[0],
+        IoAttrib::RecordSizeInBytes(48)
+    ));
+}
+
+fn parts_with_signatures() -> Vec<(u32, Vec<u8>)> {
+    let mut strings = Strings::new();
+    let vertex = strings.push("VSMain");
+    let position = strings.push("POSITION");
+    let mut element = Vec::new();
+    element.extend_from_slice(&position.to_le_bytes());
+    element.extend_from_slice(&u32::MAX.to_le_bytes());
+    element.extend_from_slice(&[3u8, 10u8, 2u8, 0u8]);
+    element.extend_from_slice(&[3u8, 0x0fu8, 0u8, 0u8]);
+    let elements = table(&[element]);
+    let (index_data, offsets) = index_table(&[index_array(&[0])]);
+    let mut vs_info = Vec::new();
+    vs_info.extend_from_slice(&offsets[0].to_le_bytes());
+    vs_info.extend_from_slice(&offsets[0].to_le_bytes());
+    vs_info.extend_from_slice(&0u32.to_le_bytes());
+    vs_info.extend_from_slice(&0u32.to_le_bytes());
+    let vs_infos = table(&[vs_info]);
+    let mut function = Vec::new();
+    for value in [vertex, vertex, u32::MAX, u32::MAX] {
+        function.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in [1u32, 0, 0, 0, 0, 1 << 1, 0x61] {
+        function.extend_from_slice(&value.to_le_bytes());
+    }
+    function.extend_from_slice(&0u32.to_le_bytes());
+    function.extend_from_slice(&0u32.to_le_bytes());
+    let functions = table(&[function]);
+    vec![
+        (1, strings.data.clone()),
+        (2, index_data),
+        (4, functions),
+        (13, elements),
+        (14, vs_infos),
+    ]
+}
+
+#[test]
+fn parses_signature_element_and_stage_info_tables() {
+    use lampas_shader::dxil::rdat::StageExtension;
+    let data = rdat::parse(&rdat(&parts_with_signatures())).expect("valid rdat");
+    let function = &data.functions[0];
+    let Some(StageExtension::Vertex(vertex)) = &function.extension else {
+        panic!("vertex extension missing: {:?}", function.extension);
+    };
+    assert_eq!(vertex.input.len(), 1);
+    let element = &vertex.input[0];
+    assert_eq!(element.semantic_name, "POSITION");
+    assert_eq!(element.semantic_kind, 3);
+    assert_eq!(element.component_type, 10);
+    assert_eq!(element.interpolation_mode, 2);
+    assert_eq!(element.columns, 4);
+    assert_eq!(element.start_column, 0);
+    assert_eq!(element.output_stream, 0);
+    assert_eq!(element.usage_mask, 0xf);
+    assert_eq!(element.dynamic_index_mask, 0);
+}
+
+#[test]
+fn parses_real_dxc_node_library_tables() {
+    use lampas_shader::dxil::rdat::{FuncAttrib, StageExtension};
+    let code = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/node_lib68.dxil"
+    ))
+    .expect("node library sample");
+    let chunk = reflect::container_chunk(&code, b"RDAT").expect("rdat chunk present");
+    let data = rdat::parse(chunk).expect("valid rdat");
+    assert!(!data.functions.is_empty());
+    let node_functions: Vec<_> = data.node_functions().collect();
+    assert!(
+        !node_functions.is_empty(),
+        "functions: {:?}",
+        data.functions
+            .iter()
+            .map(|f| (f.unmangled_name.clone(), f.shader_kind))
+            .collect::<Vec<_>>()
+    );
+    for function in node_functions {
+        let Some(StageExtension::Node(node)) = &function.extension else {
+            panic!("node function {} lacks node info", function.unmangled_name);
+        };
+        assert!(
+            node.launch_type >= 1 && node.launch_type <= 3,
+            "launch type {}",
+            node.launch_type
+        );
+        assert!(
+            node.attributes
+                .iter()
+                .any(|attrib| matches!(attrib, FuncAttrib::NumThreads(_))),
+            "num threads missing for {}",
+            function.unmangled_name
+        );
+        for output in &node.outputs {
+            assert!(output.output());
+        }
+        assert!(
+            !node.inputs.is_empty(),
+            "inputs missing for {}",
+            function.unmangled_name
+        );
+    }
+}

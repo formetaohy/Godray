@@ -253,6 +253,21 @@ fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection 
                 .filter(|function| function.shader_kind < 16)
                 .map(|function| {
                     let stage = function_stage_name(function.shader_kind);
+                    let workgroup = match &function.extension {
+                        Some(lampas_shader::dxil::rdat::StageExtension::Node(node)) => {
+                            Some(node.num_threads())
+                        }
+                        Some(lampas_shader::dxil::rdat::StageExtension::Compute(info)) => {
+                            Some(info.num_threads)
+                        }
+                        Some(lampas_shader::dxil::rdat::StageExtension::Mesh(info)) => {
+                            Some(info.num_threads)
+                        }
+                        Some(lampas_shader::dxil::rdat::StageExtension::Amplification(info)) => {
+                            Some(info.num_threads)
+                        }
+                        _ => None,
+                    };
                     EntryReflection {
                         stage: stage.to_owned(),
                         name: if function.unmangled_name.is_empty() {
@@ -260,7 +275,7 @@ fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection 
                         } else {
                             function.unmangled_name.clone()
                         },
-                        workgroup: None,
+                        workgroup,
                     }
                 })
                 .collect();

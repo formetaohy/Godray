@@ -13,6 +13,8 @@ use lampas_shader::reflect::ShaderStage;
 use crate::adapter::Error;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
+use super::stateobject::{export_reflections, signature_desc, state_graph};
+
 #[derive(Clone)]
 enum RootArgument {
     Table {
@@ -329,7 +331,7 @@ fn descriptor_table_binding(
     capture: &Capture,
     frame: u32,
     ranges: &[DescriptorRangeDesc],
-    argument: Option<&RootArgument>,
+    argument: Option<md::DescriptorRef>,
     cbuffer: &ConstantBuffer,
 ) -> Option<Result<(ObjectId, u64, u64), String>> {
     for range in ranges {
@@ -340,7 +342,7 @@ fn descriptor_table_binding(
         {
             continue;
         }
-        let Some(RootArgument::Table { base }) = argument else {
+        let Some(base) = argument else {
             return Some(Err(
                 "descriptor table is not bound to this root parameter".to_owned()
             ));
@@ -356,7 +358,7 @@ fn descriptor_table_binding(
                 ));
             }
         };
-        return Some(match lookup_descriptor(capture, frame, *base, offset) {
+        return Some(match lookup_descriptor(capture, frame, base, offset) {
             Some((resource, descriptor_offset)) => Ok((
                 resource,
                 descriptor_offset,
@@ -398,10 +400,16 @@ pub fn constants_text(
     for command in commands.iter().take(event as usize - 1) {
         state.apply(command);
     }
-    if state.state_object.is_some() {
-        return Err(Error::UnsupportedQuery(
-            "Direct3D 12 state object constants are not decoded yet".to_owned(),
-        ));
+    if let Some(state_object) = state.state_object {
+        return state_object_constants_text(
+            capture,
+            frame,
+            event,
+            command,
+            state_object,
+            &state,
+            stage_filter,
+        );
     }
     let Some(pipeline_id) = state.pipeline else {
         return Ok(crate::constants::constants_text(&Constants {
@@ -503,13 +511,14 @@ pub fn constants_text(
                 }
                 match &parameter.body {
                     RootParameterBody::DescriptorTable { ranges } => {
-                        match descriptor_table_binding(
-                            capture,
-                            frame,
-                            ranges,
-                            arguments.get(&(index as u32)),
-                            cbuffer,
-                        ) {
+                        let table =
+                            arguments
+                                .get(&(index as u32))
+                                .and_then(|argument| match argument {
+                                    RootArgument::Table { base } => Some(*base),
+                                    _ => None,
+                                });
+                        match descriptor_table_binding(capture, frame, ranges, table, cbuffer) {
                             Some(Ok((resource, offset, requested))) => {
                                 handled = true;
                                 let limit = buffer_size(capture, resource).unwrap_or(0);
@@ -697,6 +706,32 @@ pub fn constants_text(
             }
         }
     }
+    resolve_bound_buffers(
+        capture,
+        frame,
+        event,
+        &written,
+        &needed,
+        &resolved,
+        &mut bindings,
+    )?;
+    Ok(crate::constants::constants_text(&Constants {
+        frame,
+        event,
+        bindings,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_bound_buffers(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    written: &BTreeSet<ObjectId>,
+    needed: &BTreeSet<ObjectId>,
+    resolved: &[BoundBuffer],
+    bindings: &mut [ConstantBinding],
+) -> Result<(), Error> {
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let replay: Vec<ObjectId> = needed
         .iter()
@@ -743,6 +778,525 @@ pub fn constants_text(
                 Some("buffer content is truncated in the capture".to_owned());
         }
     }
+    Ok(())
+}
+
+struct RayRecord {
+    export: String,
+    arguments: Vec<u8>,
+}
+
+fn table_content(capture: &Capture, frame: u32, resource: ObjectId) -> Option<&[u8]> {
+    capture
+        .content(frame, resource, ContentStage::End)
+        .or_else(|| capture.content(frame, resource, ContentStage::Start))
+}
+
+fn decode_ray_record(
+    capture: &Capture,
+    frame: u32,
+    range: Option<&md::BufferRange>,
+    identifiers: &BTreeMap<Vec<u8>, String>,
+) -> Option<RayRecord> {
+    let range = range?;
+    let content = table_content(capture, frame, range.address.resource)?;
+    let start = usize::try_from(range.address.offset).ok()?;
+    let size = usize::try_from(range.size).ok()?;
+    let record = content.get(start..start.checked_add(size)?)?;
+    let identifier: Vec<u8> = record.get(..32)?.to_vec();
+    let export = identifiers.get(&identifier)?.clone();
+    Some(RayRecord {
+        export,
+        arguments: record.get(32..).unwrap_or(&[]).to_vec(),
+    })
+}
+
+fn decode_ray_table(
+    capture: &Capture,
+    frame: u32,
+    table: Option<&md::BufferRangeStride>,
+    identifiers: &BTreeMap<Vec<u8>, String>,
+) -> Vec<RayRecord> {
+    let mut records = Vec::new();
+    let Some(table) = table else {
+        return records;
+    };
+    let Some(content) = table_content(capture, frame, table.address.resource) else {
+        return records;
+    };
+    let base = usize::try_from(table.address.offset).unwrap_or(usize::MAX);
+    let stride = usize::try_from(table.stride).unwrap_or(0);
+    let size = usize::try_from(table.size).unwrap_or(usize::MAX);
+    if stride < 32 || size < stride {
+        return records;
+    };
+    for index in 0..size / stride {
+        let Some(start) = base.checked_add(index * stride) else {
+            break;
+        };
+        let Some(record) = content.get(start..start + stride) else {
+            break;
+        };
+        let identifier: Vec<u8> = match record.get(..32) {
+            Some(bytes) => bytes.to_vec(),
+            None => break,
+        };
+        if let Some(export) = identifiers.get(&identifier) {
+            records.push(RayRecord {
+                export: export.clone(),
+                arguments: record.get(32..).unwrap_or(&[]).to_vec(),
+            });
+        }
+    }
+    records
+}
+
+fn gpu_handle_reference(capture: &Capture, ptr: u64) -> Option<md::DescriptorRef> {
+    for (heap, desc) in &capture.descriptor_heaps {
+        if desc.increment == 0 || ptr < desc.gpu_start {
+            continue;
+        }
+        let offset = ptr - desc.gpu_start;
+        if !offset.is_multiple_of(u64::from(desc.increment)) {
+            continue;
+        }
+        let index = offset / u64::from(desc.increment);
+        if index < u64::from(desc.num_descriptors) {
+            return Some(md::DescriptorRef {
+                heap: *heap,
+                index: index as u32,
+            });
+        }
+    }
+    None
+}
+
+fn gpu_address_buffer(capture: &Capture, address: u64) -> Option<(ObjectId, u64)> {
+    for (resource, base) in &capture.buffer_addresses {
+        if address < *base {
+            continue;
+        }
+        let size = match &capture.resources.get(resource)?.resource.kind {
+            md::ResourceKind::Buffer { size } => *size,
+            md::ResourceKind::Texture(_) => continue,
+        };
+        let offset = address - base;
+        if offset < size.max(1) {
+            return Some((*resource, offset));
+        }
+    }
+    None
+}
+
+enum RecordSlot {
+    Constants(Vec<u32>),
+    Table(md::DescriptorRef),
+    Buffer(ObjectId, u64),
+}
+
+fn emit_state_bindings(
+    capture: &Capture,
+    frame: u32,
+    bindings: &mut Vec<ConstantBinding>,
+    stage: ShaderStage,
+    reflection: &Reflection,
+    signature: &lampas_direct3d::windows::root_signature::RootSignatureDesc,
+    root_argument: &dyn Fn(usize) -> Option<RecordSlot>,
+    needed: &mut BTreeSet<ObjectId>,
+    resolved: &mut Vec<BoundBuffer>,
+) {
+    for cbuffer in &reflection.constant_buffers {
+        let layout = cbuffer.layout.clone();
+        let mut handled = false;
+        for (index, parameter) in signature.parameters.iter().enumerate() {
+            if parameter.visibility != 0 {
+                continue;
+            }
+            match &parameter.body {
+                RootParameterBody::Constants {
+                    register,
+                    space,
+                    count,
+                } if *space == cbuffer.space && *register == cbuffer.register => {
+                    handled = true;
+                    let bytes = root_argument(index).and_then(|slot| match slot {
+                        RecordSlot::Constants(values) => {
+                            let mut bytes = Vec::with_capacity(values.len() * 4);
+                            for word in values {
+                                bytes.extend_from_slice(&word.to_le_bytes());
+                            }
+                            Some(bytes)
+                        }
+                        _ => None,
+                    });
+                    let issue = bytes
+                        .is_none()
+                        .then(|| "root constants are not bound for this parameter".to_owned());
+                    bindings.push(ConstantBinding {
+                        stage: stage.name().to_owned(),
+                        kind: ConstantKind::RootConstants,
+                        set: Some(*space),
+                        binding: Some(*register),
+                        bank: None,
+                        name: cbuffer.name.clone(),
+                        resource: None,
+                        offset: 0,
+                        size: u64::from(*count) * 4,
+                        layout: Some(layout.clone()),
+                        bytes,
+                        issue,
+                    });
+                    break;
+                }
+                RootParameterBody::Descriptor {
+                    kind: RootDescriptorKind::Cbv,
+                    register,
+                    space,
+                } if *space == cbuffer.space && *register == cbuffer.register => {
+                    handled = true;
+                    let argument = root_argument(index).and_then(|slot| match slot {
+                        RecordSlot::Buffer(resource, offset) => Some((resource, offset)),
+                        _ => None,
+                    });
+                    let Some((resource, offset)) = argument else {
+                        bindings.push(ConstantBinding {
+                            stage: stage.name().to_owned(),
+                            kind: ConstantKind::ConstantBuffer,
+                            set: Some(*space),
+                            binding: Some(*register),
+                            bank: None,
+                            name: cbuffer.name.clone(),
+                            resource: None,
+                            offset: 0,
+                            size: u64::from(layout.size()),
+                            layout: Some(layout.clone()),
+                            bytes: None,
+                            issue: Some(
+                                "root constant buffer view is not bound for this parameter"
+                                    .to_owned(),
+                            ),
+                        });
+                        break;
+                    };
+                    let requested = u64::from(layout.size());
+                    let limit = buffer_size(capture, resource).unwrap_or(0);
+                    let effective = if offset >= limit {
+                        0
+                    } else {
+                        offset.saturating_add(requested).min(limit) - offset
+                    };
+                    needed.insert(resource);
+                    resolved.push(BoundBuffer {
+                        binding_index: bindings.len(),
+                        resource,
+                        offset,
+                        effective,
+                    });
+                    bindings.push(ConstantBinding {
+                        stage: stage.name().to_owned(),
+                        kind: ConstantKind::ConstantBuffer,
+                        set: Some(*space),
+                        binding: Some(*register),
+                        bank: None,
+                        name: cbuffer.name.clone(),
+                        resource: Some(resource),
+                        offset,
+                        size: requested,
+                        layout: Some(layout.clone()),
+                        bytes: None,
+                        issue: (effective < requested).then(|| {
+                            format!(
+                                "buffer {} holds {limit} bytes, shorter than the constant buffer",
+                                resource.raw()
+                            )
+                        }),
+                    });
+                    break;
+                }
+                RootParameterBody::DescriptorTable { ranges } => {
+                    let slot = root_argument(index);
+                    let argument = slot.as_ref().and_then(|slot| match slot {
+                        RecordSlot::Table(base) => Some(*base),
+                        _ => None,
+                    });
+                    match descriptor_table_binding(capture, frame, ranges, argument, cbuffer) {
+                        Some(Ok((resource, offset, requested))) => {
+                            handled = true;
+                            let limit = buffer_size(capture, resource).unwrap_or(0);
+                            let effective = if offset >= limit {
+                                0
+                            } else {
+                                offset.saturating_add(requested).min(limit) - offset
+                            };
+                            needed.insert(resource);
+                            resolved.push(BoundBuffer {
+                                binding_index: bindings.len(),
+                                resource,
+                                offset,
+                                effective,
+                            });
+                            bindings.push(ConstantBinding {
+                                stage: stage.name().to_owned(),
+                                kind: ConstantKind::ConstantBuffer,
+                                set: Some(cbuffer.space),
+                                binding: Some(cbuffer.register),
+                                bank: None,
+                                name: cbuffer.name.clone(),
+                                resource: Some(resource),
+                                offset,
+                                size: requested,
+                                layout: Some(layout.clone()),
+                                bytes: None,
+                                issue: (effective < requested).then(|| {
+                                    format!(
+                                        "buffer {} holds {limit} bytes, shorter than the constant buffer",
+                                        resource.raw()
+                                    )
+                                }),
+                            });
+                            break;
+                        }
+                        Some(Err(error)) => {
+                            handled = true;
+                            bindings.push(ConstantBinding {
+                                stage: stage.name().to_owned(),
+                                kind: ConstantKind::ConstantBuffer,
+                                set: Some(cbuffer.space),
+                                binding: Some(cbuffer.register),
+                                bank: None,
+                                name: cbuffer.name.clone(),
+                                resource: None,
+                                offset: 0,
+                                size: u64::from(layout.size()),
+                                layout: Some(layout.clone()),
+                                bytes: None,
+                                issue: Some(error),
+                            });
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !handled {
+            bindings.push(ConstantBinding {
+                stage: stage.name().to_owned(),
+                kind: ConstantKind::ConstantBuffer,
+                set: Some(cbuffer.space),
+                binding: Some(cbuffer.register),
+                bank: None,
+                name: cbuffer.name.clone(),
+                resource: None,
+                offset: 0,
+                size: u64::from(layout.size()),
+                layout: Some(layout),
+                bytes: None,
+                issue: Some(format!(
+                    "no root parameter binds constant buffer register {} space {}",
+                    cbuffer.register, cbuffer.space
+                )),
+            });
+        }
+    }
+}
+
+fn state_object_constants_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    command: &md::Command,
+    state_object: ObjectId,
+    state: &ConstantState,
+    stage_filter: Option<ShaderStage>,
+) -> Result<String, Error> {
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::Direct3D(
+            lampas_direct3d::file::Error::MissingStateObject {
+                state_object: state_object.raw(),
+            },
+        ))?;
+    let graph = state_graph(capture, state_object)?;
+    let exports = export_reflections(&graph);
+    let is_raytracing =
+        object.desc.object_type == 1 || matches!(command, md::Command::DispatchRays { .. });
+    if !is_raytracing {
+        return Err(Error::UnsupportedQuery(
+            "Direct3D 12 non-raytracing state object constants are not decoded yet".to_owned(),
+        ));
+    }
+    let mut bindings = Vec::new();
+    let mut identifiers: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+    for ((owner, kind, name), data) in &capture.state_object_identifiers {
+        if *owner == state_object && *kind == md::IdentifierKind::Shader {
+            identifiers.insert(data.clone(), name.clone());
+        }
+    }
+    let (ray_record, hit_records, miss_records, callable_records) = match command {
+        md::Command::DispatchRays { desc } => (
+            decode_ray_record(capture, frame, desc.ray_generation.as_ref(), &identifiers),
+            decode_ray_table(capture, frame, desc.hit_group.as_ref(), &identifiers),
+            decode_ray_table(capture, frame, desc.miss.as_ref(), &identifiers),
+            decode_ray_table(capture, frame, desc.callable.as_ref(), &identifiers),
+        ),
+        _ => (None, Vec::new(), Vec::new(), Vec::new()),
+    };
+    let global_desc = graph
+        .global_blob
+        .as_deref()
+        .map(signature_desc)
+        .transpose()?;
+    let compute_arguments = state.compute_arguments.clone();
+    let global_argument = |index: usize| match compute_arguments.get(&(index as u32)) {
+        Some(RootArgument::Constants { values }) => Some(RecordSlot::Constants(values.clone())),
+        Some(RootArgument::Table { base }) => Some(RecordSlot::Table(*base)),
+        Some(RootArgument::Buffer {
+            resource, offset, ..
+        }) => Some(RecordSlot::Buffer(*resource, *offset)),
+        None => None,
+    };
+    let mut needed = BTreeSet::new();
+    let mut resolved = Vec::new();
+    if let Some(desc) = &global_desc {
+        for export in &exports {
+            if export.constant_buffers.is_empty() {
+                continue;
+            }
+            if stage_filter.is_some_and(|requested| requested != export.stage) {
+                continue;
+            }
+            let reflection = Reflection {
+                stage: export.stage,
+                constant_buffers: export.constant_buffers.clone(),
+                bindings: Vec::new(),
+            };
+            emit_state_bindings(
+                capture,
+                frame,
+                &mut bindings,
+                export.stage,
+                &reflection,
+                desc,
+                &global_argument,
+                &mut needed,
+                &mut resolved,
+            );
+        }
+    }
+    let mut local_records: Vec<&RayRecord> = Vec::new();
+    if let Some(record) = &ray_record {
+        local_records.push(record);
+    }
+    local_records.extend(hit_records.iter());
+    local_records.extend(miss_records.iter());
+    local_records.extend(callable_records.iter());
+    let mut emitted_shader: BTreeSet<String> = BTreeSet::new();
+    let mut record_shaders: Vec<(&RayRecord, String)> = Vec::new();
+    for record in local_records {
+        for shader in graph.record_shaders(&record.export) {
+            if emitted_shader.insert(shader.clone()) {
+                record_shaders.push((record, shader));
+            }
+        }
+    }
+    for (record, shader) in record_shaders {
+        let local_blob = graph
+            .export_signature
+            .get(&shader)
+            .or_else(|| graph.export_signature.get(&record.export))
+            .or_else(|| graph.export_default_signature.first().map(|(_, blob)| blob));
+        if let Some(blob) = local_blob {
+            let desc = signature_desc(blob)?;
+            let arguments = record.arguments.clone();
+            let mut cursors: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut cursor = 0usize;
+            for (index, parameter) in desc.parameters.iter().enumerate() {
+                cursors.insert(index, cursor);
+                cursor += match &parameter.body {
+                    RootParameterBody::Constants { count, .. } => (*count as usize) * 4,
+                    _ => 8,
+                };
+            }
+            let desc_copy = desc.clone();
+            let parameter_bodies: Vec<RootParameterBody> = desc_copy
+                .parameters
+                .iter()
+                .map(|parameter| parameter.body.clone())
+                .collect();
+            let resolve_gpu_reference = |bytes: &[u8]| {
+                let handle = bytes.get(..8)?;
+                let address = u64::from_le_bytes((*handle).try_into().expect("eight bytes"));
+                gpu_handle_reference(capture, address)
+            };
+            let record_argument = move |index: usize| {
+                let cursor = cursors.get(&index).copied().unwrap_or(0);
+                match parameter_bodies.get(index) {
+                    Some(RootParameterBody::Constants { count, .. }) => {
+                        let count = *count as usize;
+                        let end = cursor.checked_add(count.checked_mul(4)?)?;
+                        let bytes = arguments.get(cursor..end)?;
+                        let mut out = Vec::with_capacity(count);
+                        for chunk in bytes.as_chunks::<4>().0 {
+                            out.push(u32::from_le_bytes(*chunk));
+                        }
+                        Some(RecordSlot::Constants(out))
+                    }
+                    Some(RootParameterBody::DescriptorTable { .. }) => {
+                        let bytes = arguments.get(cursor..cursor.checked_add(8)?)?;
+                        resolve_gpu_reference(bytes).map(RecordSlot::Table)
+                    }
+                    Some(RootParameterBody::Descriptor {
+                        kind: RootDescriptorKind::Cbv,
+                        ..
+                    }) => {
+                        let bytes = arguments.get(cursor..cursor.checked_add(8)?)?;
+                        let handle: [u8; 8] = bytes.try_into().ok()?;
+                        let address = u64::from_le_bytes(handle);
+                        gpu_address_buffer(capture, address)
+                            .map(|(resource, offset)| RecordSlot::Buffer(resource, offset))
+                    }
+                    _ => None,
+                }
+            };
+            let export_reflection = exports.iter().find(|entry| entry.name == shader);
+            let export_stage = export_reflection
+                .map(|entry| entry.stage)
+                .unwrap_or(ShaderStage::RayGeneration);
+            if stage_filter.is_none_or(|requested| requested == export_stage) {
+                let reflection = Reflection {
+                    stage: export_stage,
+                    constant_buffers: export_reflection
+                        .map(|entry| entry.constant_buffers.clone())
+                        .unwrap_or_default(),
+                    bindings: Vec::new(),
+                };
+                emit_state_bindings(
+                    capture,
+                    frame,
+                    &mut bindings,
+                    export_stage,
+                    &reflection,
+                    &desc,
+                    &record_argument,
+                    &mut needed,
+                    &mut resolved,
+                );
+            }
+        }
+    }
+    let written = written_before(capture, frame, event);
+    resolve_bound_buffers(
+        capture,
+        frame,
+        event,
+        &written,
+        &needed,
+        &resolved,
+        &mut bindings,
+    )?;
     Ok(crate::constants::constants_text(&Constants {
         frame,
         event,

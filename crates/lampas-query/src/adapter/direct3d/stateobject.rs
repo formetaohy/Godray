@@ -1,0 +1,254 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use lampas_core::ObjectId;
+use lampas_direct3d::file::Capture;
+use lampas_direct3d::windows::root_signature::{RootSignatureDesc, parse_root_signature};
+use lampas_model::direct3d as md;
+use lampas_shader::dxil::state::LibraryRuntime;
+use lampas_shader::reflect::ShaderStage;
+
+use crate::adapter::Error;
+
+const MAX_DEPTH: u32 = 16;
+
+#[derive(Clone, Debug, Default)]
+pub struct StateGraph {
+    pub libraries: Vec<Vec<u8>>,
+    pub global_blob: Option<Vec<u8>>,
+    pub export_signature: BTreeMap<String, Vec<u8>>,
+    pub export_default_signature: Vec<(String, Vec<u8>)>,
+    pub export_names: BTreeSet<String>,
+    pub hit_groups: BTreeMap<String, Vec<String>>,
+}
+
+impl StateGraph {
+    pub fn record_shaders(&self, export: &str) -> Vec<String> {
+        match self.hit_groups.get(export) {
+            Some(members) => members.clone(),
+            None => vec![export.to_owned()],
+        }
+    }
+}
+
+fn unsupported(message: impl Into<String>) -> Error {
+    Error::UnsupportedQuery(message.into())
+}
+
+fn collect(
+    capture: &Capture,
+    id: ObjectId,
+    graph: &mut StateGraph,
+    depth: u32,
+    chain: &mut BTreeSet<ObjectId>,
+) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return Err(unsupported(
+            "Direct3D 12 state object collection nesting is too deep".to_owned(),
+        ));
+    }
+    if !chain.insert(id) {
+        return Ok(());
+    }
+    let Some(object) = capture.state_objects.get(&id) else {
+        return Err(Error::Direct3D(
+            lampas_direct3d::file::Error::MissingStateObject {
+                state_object: id.raw(),
+            },
+        ));
+    };
+    if let Some(base) = object.base {
+        collect(capture, base, graph, depth + 1, chain)?;
+    }
+    let mut subobject_names: BTreeMap<usize, String> = BTreeMap::new();
+    for (index, subobject) in object.desc.subobjects.iter().enumerate() {
+        let name = match subobject {
+            md::StateSubobject::DxilLibrary { .. } => format!("dxilLibrary{index}"),
+            md::StateSubobject::GlobalRootSignature { .. }
+            | md::StateSubobject::GlobalSerializedRootSignature { .. } => {
+                format!("globalRootSignature{index}")
+            }
+            md::StateSubobject::LocalRootSignature { .. }
+            | md::StateSubobject::LocalSerializedRootSignature { .. } => {
+                format!("localRootSignature{index}")
+            }
+            _ => continue,
+        };
+        subobject_names.insert(index, name);
+    }
+    let mut pending_associations: Vec<(String, Vec<String>)> = Vec::new();
+    let mut named_signatures: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    for (index, subobject) in object.desc.subobjects.iter().enumerate() {
+        match subobject {
+            md::StateSubobject::DxilLibrary { library, exports } => {
+                if library.is_empty() {
+                    continue;
+                }
+                graph.libraries.push(library.clone());
+                if let Some(runtime) = library_runtime(library)? {
+                    merge_library_runtime(graph, &runtime, exports, subobject_names.get(&index));
+                }
+            }
+            md::StateSubobject::ExistingCollection {
+                collection,
+                exports,
+            } => {
+                if let Some(collection) = collection {
+                    collect(capture, *collection, graph, depth + 1, chain)?;
+                }
+                let _ = exports;
+            }
+            md::StateSubobject::GlobalRootSignature { root_signature } => {
+                if let Some(root_id) = root_signature
+                    && let Some(root) = capture.root_signatures.get(root_id)
+                {
+                    graph.global_blob = Some(root.blob.clone());
+                }
+            }
+            md::StateSubobject::GlobalSerializedRootSignature { blob } => {
+                graph.global_blob = Some(blob.clone());
+            }
+            md::StateSubobject::LocalRootSignature { root_signature } => {
+                if let Some(root_id) = root_signature
+                    && let Some(root) = capture.root_signatures.get(root_id)
+                    && let Some(name) = subobject_names.get(&index)
+                {
+                    named_signatures.push((name.clone(), root.blob.clone(), true));
+                }
+            }
+            md::StateSubobject::LocalSerializedRootSignature { blob } => {
+                if let Some(name) = subobject_names.get(&index) {
+                    named_signatures.push((name.clone(), blob.clone(), true));
+                }
+            }
+            md::StateSubobject::SubobjectToExportsAssociation { subobject, exports } => {
+                if let Some(name) = subobject_names.get(&(*subobject as usize)) {
+                    pending_associations.push((name.clone(), exports.clone()));
+                }
+            }
+            md::StateSubobject::DxilSubobjectToExportsAssociation {
+                subobject_name,
+                exports,
+            } => {
+                pending_associations.push((subobject_name.clone(), exports.clone()));
+            }
+            md::StateSubobject::HitGroup {
+                export_name,
+                any_hit,
+                closest_hit,
+                intersection,
+                ..
+            } => {
+                graph.export_names.insert(export_name.clone());
+                let mut members = Vec::new();
+                for member in [closest_hit, any_hit, intersection].into_iter().flatten() {
+                    graph.export_names.insert(member.clone());
+                    members.push(member.clone());
+                }
+                graph.hit_groups.insert(export_name.clone(), members);
+            }
+            _ => {}
+        }
+    }
+    for (name, blob, _local) in named_signatures {
+        if exports_for(&pending_associations, &name).is_empty() {
+            graph.export_default_signature.push((name, blob));
+        } else {
+            for export in exports_for(&pending_associations, &name) {
+                graph.export_signature.insert(export, blob.clone());
+            }
+        }
+    }
+    chain.remove(&id);
+    Ok(())
+}
+
+fn library_runtime(code: &[u8]) -> Result<Option<LibraryRuntime>, Error> {
+    match lampas_shader::dxil::state::library_runtime(code) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
+            format!("Direct3D 12 library reflection failed: {error}"),
+        ))),
+    }
+}
+
+fn merge_library_runtime(
+    graph: &mut StateGraph,
+    runtime: &LibraryRuntime,
+    exports: &[md::ShaderExport],
+    _subobject_name: Option<&String>,
+) {
+    let selected: BTreeSet<String> = exports.iter().map(|export| export.name.clone()).collect();
+    for association in &runtime.associations {
+        let Some((_, blob)) = runtime
+            .local_signatures
+            .iter()
+            .chain(runtime.global_signatures.iter())
+            .find(|(name, _)| *name == association.subobject)
+        else {
+            continue;
+        };
+        let targets: Vec<String> = if association.exports.is_empty() {
+            if selected.is_empty() {
+                runtime.export_functions.clone()
+            } else {
+                selected.iter().cloned().collect()
+            }
+        } else {
+            association.exports.clone()
+        };
+        for export in targets {
+            graph
+                .export_signature
+                .entry(export)
+                .or_insert_with(|| blob.clone());
+        }
+    }
+}
+
+fn exports_for(associations: &[(String, Vec<String>)], subobject: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, exports) in associations {
+        if name == subobject {
+            out.extend(exports.iter().cloned());
+        }
+    }
+    out
+}
+
+pub fn state_graph(capture: &Capture, id: ObjectId) -> Result<StateGraph, Error> {
+    let mut graph = StateGraph::default();
+    let mut chain = BTreeSet::new();
+    collect(capture, id, &mut graph, 0, &mut chain)?;
+    Ok(graph)
+}
+
+pub struct ExportReflection {
+    pub name: String,
+    pub stage: ShaderStage,
+    pub constant_buffers: Vec<lampas_shader::dxbc::reflect::ConstantBuffer>,
+}
+
+pub fn export_reflections(graph: &StateGraph) -> Vec<ExportReflection> {
+    let mut out = Vec::new();
+    for library in &graph.libraries {
+        let Ok(Some(runtime)) = lampas_shader::dxil::state::library_runtime(library) else {
+            continue;
+        };
+        for (name, stage) in &runtime.export_stage {
+            out.push(ExportReflection {
+                name: name.clone(),
+                stage: *stage,
+                constant_buffers: runtime.constant_buffers.clone(),
+            });
+        }
+    }
+    out
+}
+
+pub fn signature_desc(blob: &[u8]) -> Result<RootSignatureDesc, Error> {
+    parse_root_signature(blob).map_err(|message| {
+        Error::Direct3D(lampas_direct3d::file::Error::Windows(format!(
+            "Direct3D 12 root signature is malformed: {message}"
+        )))
+    })
+}

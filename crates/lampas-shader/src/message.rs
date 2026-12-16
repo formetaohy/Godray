@@ -354,6 +354,7 @@ fn execution_models(stage: ShaderStage) -> &'static [ExecutionModel] {
         ShaderStage::ClosestHit => &[ExecutionModel::ClosestHitKHR],
         ShaderStage::Miss => &[ExecutionModel::MissKHR],
         ShaderStage::Callable => &[ExecutionModel::CallableKHR],
+        ShaderStage::Node => &[],
     }
 }
 
@@ -729,10 +730,12 @@ impl Emitter {
                 self.builtin_component(out, BuiltIn::LaunchIdKHR, 2)?,
                 zero,
             ]),
-            ShaderStage::Object | ShaderStage::Tile => Err(Error::MessageUnsupported(format!(
-                "shader stage {} has no Vulkan invocation coordinates",
-                self.stage.name()
-            ))),
+            ShaderStage::Object | ShaderStage::Tile | ShaderStage::Node => {
+                Err(Error::MessageUnsupported(format!(
+                    "shader stage {} has no Vulkan invocation coordinates",
+                    self.stage.name()
+                )))
+            }
         }
     }
 
@@ -1167,11 +1170,13 @@ fn decode_invocation(stage: ShaderStage, words: [u32; 4]) -> Result<MessageInvoc
             x: f32::from_bits(words[0]),
             y: f32::from_bits(words[1]),
         },
-        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh => MessageInvocation::Global {
-            x: words[0],
-            y: words[1],
-            z: words[2],
-        },
+        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh | ShaderStage::Node => {
+            MessageInvocation::Global {
+                x: words[0],
+                y: words[1],
+                z: words[2],
+            }
+        }
         ShaderStage::RayGeneration
         | ShaderStage::Intersection
         | ShaderStage::AnyHit

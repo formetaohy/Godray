@@ -1,0 +1,142 @@
+use lampas_shader::dxil::reflect;
+use lampas_shader::interface::ScalarKind;
+use lampas_shader::layout::LayoutType;
+
+fn member(layout: &LayoutType, index: usize) -> (u32, &LayoutType) {
+    let LayoutType::Struct { members, .. } = layout else {
+        panic!("expected struct layout");
+    };
+    let member = &members[index];
+    (member.offset, &member.ty)
+}
+
+fn f32vec(ty: &LayoutType, count: u64) -> bool {
+    matches!(
+        ty,
+        LayoutType::Vector {
+            scalar: lampas_shader::interface::ScalarType {
+                kind: ScalarKind::Float,
+                width: 32
+            },
+            count: c
+        } if u64::from(*c) == count
+    )
+}
+
+#[test]
+fn dxc_compute_cbuffer_layout_matches_hlsl_rules() {
+    let code = include_bytes!("fixtures/cbuffer_cs66.dxil");
+    let reflection = reflect::reflection(code)
+        .expect("reflection parses")
+        .expect("reflection is present");
+    assert_eq!(reflection.constant_buffers.len(), 1);
+    let cbuffer = &reflection.constant_buffers[0];
+    assert_eq!(cbuffer.register, 0);
+    assert_eq!(cbuffer.space, 2);
+    let LayoutType::Struct { members, size, .. } = &cbuffer.layout else {
+        panic!("expected struct layout");
+    };
+    assert_eq!(members.len(), 7);
+    let (world_offset, world) = member(&cbuffer.layout, 0);
+    assert_eq!(world_offset, 0);
+    let LayoutType::Array {
+        stride,
+        length,
+        element,
+    } = world
+    else {
+        panic!("expected array of columns, got {world:?}");
+    };
+    assert_eq!((*stride, *length), (16, Some(4)));
+    assert!(f32vec(element, 4));
+    let (offset_offset, offset) = member(&cbuffer.layout, 1);
+    assert_eq!(offset_offset, 64);
+    assert!(f32vec(offset, 3));
+    let (scale_offset, scale) = member(&cbuffer.layout, 2);
+    assert_eq!(scale_offset, 76);
+    assert!(matches!(
+        scale,
+        LayoutType::Scalar(lampas_shader::interface::ScalarType {
+            kind: ScalarKind::Float,
+            width: 32
+        })
+    ));
+    let (indices_offset, indices) = member(&cbuffer.layout, 3);
+    assert_eq!(indices_offset, 80);
+    let LayoutType::Array {
+        stride,
+        length,
+        element,
+    } = indices
+    else {
+        panic!("expected array, got {indices:?}");
+    };
+    assert_eq!((*stride, *length), (16, Some(4)));
+    assert!(matches!(
+        **element,
+        LayoutType::Scalar(lampas_shader::interface::ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32
+        })
+    ));
+    let (inner_offset, inner) = member(&cbuffer.layout, 4);
+    assert_eq!(inner_offset, 144);
+    let LayoutType::Array {
+        stride,
+        length,
+        element,
+    } = inner
+    else {
+        panic!("expected struct array, got {inner:?}");
+    };
+    assert_eq!(*stride, 16);
+    assert_eq!(*length, Some(3));
+    let LayoutType::Struct {
+        members: inner_members,
+        size: inner_size,
+        name,
+    } = &**element
+    else {
+        panic!("expected inner struct");
+    };
+    assert_eq!(name, "Inner");
+    assert_eq!(*inner_size, 16);
+    assert_eq!(inner_members[0].offset, 0);
+    assert_eq!(inner_members[1].offset, 8);
+    let (rotation_offset, rotation) = member(&cbuffer.layout, 5);
+    assert_eq!(rotation_offset, 192);
+    let LayoutType::Array {
+        stride,
+        length,
+        element,
+    } = rotation
+    else {
+        panic!("expected array of rows, got {rotation:?}");
+    };
+    assert_eq!((*stride, *length), (16, Some(3)));
+    assert!(f32vec(element, 3));
+    let (tail_offset, tail) = member(&cbuffer.layout, 6);
+    assert_eq!(tail_offset, 236);
+    assert!(matches!(
+        tail,
+        LayoutType::Scalar(lampas_shader::interface::ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32
+        })
+    ));
+    assert_eq!(*size, 240);
+}
+
+#[test]
+fn dxc_bindings_include_cbuffer_register() {
+    let code = include_bytes!("fixtures/cbuffer_cs66.dxil");
+    let reflection = reflect::reflection(code)
+        .expect("reflection parses")
+        .expect("reflection is present");
+    assert!(
+        reflection
+            .bindings
+            .iter()
+            .any(|binding| binding.register == 0 && binding.space == 2)
+    );
+}

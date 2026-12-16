@@ -724,6 +724,8 @@ fn direct3d12_reflection_and_constants_cli() {
                 num_descriptors: 1,
                 flags: 0,
                 node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
             },
         },
         md3::Record::Descriptor {

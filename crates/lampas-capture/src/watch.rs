@@ -1040,12 +1040,20 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    fn test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn real_allocation() -> Box<[u8; 4096]> {
         Box::new([0u8; 4096])
     }
 
     #[test]
     fn mapping_shadow_baseline_alias_and_snapshot_range_stay_consistent() {
+        let _guard = test_lock();
         let memory = ObjectId::from_raw(0x7f00_1001);
         let mut real = real_allocation();
         for round in 0..4u8 {
@@ -1115,6 +1123,7 @@ mod tests {
 
     #[test]
     fn page_scan_uses_baseline_for_device_ranges_and_handles_large_and_faulted_pages() {
+        let _guard = test_lock();
         let memory = ObjectId::from_raw(0x7f00_1009);
         let mut real = real_allocation();
         let shadow = map(memory, 4096, 0, 4096, real.as_mut_ptr() as usize).unwrap();
@@ -1201,6 +1210,7 @@ mod tests {
 
     #[test]
     fn concurrent_watch_operations_leave_no_orphans_and_observations_stay_coherent() {
+        let _guard = test_lock();
         let memory = ObjectId::from_raw(0x7f00_1002);
         let real = real_allocation();
         let address = real.as_ptr() as usize;

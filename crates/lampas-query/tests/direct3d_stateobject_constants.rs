@@ -1,0 +1,233 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::ObjectId;
+use lampas_direct3d::file::{Capture, write};
+use lampas_format::reader::Verification;
+use lampas_model::ContentStage;
+use lampas_model::direct3d as md;
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lampas-query-stateobject-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn root_signature_blob(register: u32, space: u32, count: u32) -> Vec<u8> {
+    let words: &[u32] = &[2, 1, 24, 0, 0, 0, 1, 0, 0x24, register, space, count];
+    let mut blob = Vec::new();
+    for word in words {
+        blob.extend_from_slice(&word.to_le_bytes());
+    }
+    blob
+}
+
+fn table_content(identifier: &[u8; 32], words: &[u32]) -> Vec<u8> {
+    let mut record = Vec::new();
+    record.extend_from_slice(identifier);
+    for word in words {
+        record.extend_from_slice(&word.to_le_bytes());
+    }
+    record.resize(64, 0);
+    record
+}
+
+fn library_blob() -> Vec<u8> {
+    std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lampas-shader/tests/data/lib_closesthit.dxil"
+    ))
+    .expect("dxil library sample")
+}
+
+fn sample_records() -> (Vec<md::Record>, [u8; 32]) {
+    let library = library_blob();
+    let mut identifier = [0u8; 32];
+    identifier[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let blob = root_signature_blob(0, 0, 8);
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "rays.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Runtime(md::RuntimeInfo {
+            sdk_version: 621,
+            library_path: "D3D12\\D3D12Core.dll".to_owned(),
+        }),
+        md::Record::RootSignature {
+            id: id(4),
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: blob.clone(),
+                library: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(5),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "table".to_owned(),
+                heap: md::HeapType::Upload,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 256 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::StateObject {
+            id: id(6),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 1,
+                    roots: Vec::new(),
+                    subobjects: vec![
+                        md::StateSubobject::DxilLibrary {
+                            library,
+                            exports: Vec::new(),
+                        },
+                        md::StateSubobject::LocalSerializedRootSignature { blob },
+                        md::StateSubobject::SubobjectToExportsAssociation {
+                            subobject: 1,
+                            exports: vec!["myClosestHit".to_owned()],
+                        },
+                        md::StateSubobject::GlobalRootSignature {
+                            root_signature: Some(id(4)),
+                        },
+                    ],
+                },
+            },
+        },
+        md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+            state_object: id(6),
+            kind: md::IdentifierKind::Shader,
+            name: "myClosestHit".to_owned(),
+            data: identifier.to_vec(),
+        }),
+        md::Record::Queue {
+            id: id(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 10_000_000,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands: vec![
+                    md::Command::SetStateObject {
+                        state_object: Some(id(6)),
+                    },
+                    md::Command::SetComputeRootSignature {
+                        root_signature: Some(id(4)),
+                    },
+                    md::Command::SetComputeRoot32BitConstants {
+                        root_parameter: 0,
+                        values: vec![0x3f80_0000, 0x4000_0000],
+                        offset: 0,
+                    },
+                    md::Command::DispatchRays {
+                        desc: md::DispatchRaysDesc {
+                            ray_generation: Some(md::BufferRange {
+                                address: md::BufferAddress {
+                                    resource: id(5),
+                                    offset: 0,
+                                },
+                                size: 64,
+                            }),
+                            miss: None,
+                            hit_group: None,
+                            callable: None,
+                            width: 1,
+                            height: 1,
+                            depth: 1,
+                        },
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(5),
+            data: table_content(
+                &identifier,
+                &[
+                    0x4040_0000,
+                    0x4080_0000,
+                    0x40a0_0000,
+                    0x40c0_0000,
+                    0x40e0_0000,
+                    0x4100_0000,
+                    0x4110_0000,
+                    0x4120_0000,
+                ],
+            ),
+        },
+    ];
+    (records, identifier)
+}
+
+#[test]
+fn decodes_state_object_global_root_constants() {
+    let scratch = Scratch::new("constants");
+    let (records, _) = sample_records();
+    let path = scratch.dir.join("rays.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None).unwrap();
+    assert!(text.contains("kind=rootConstants"), "{text}");
+    assert!(text.contains("name=Constants"), "{text}");
+    assert!(text.contains("value=(1.0,2.0"), "{text}");
+}
+
+#[test]
+fn decodes_state_object_local_record_constants() {
+    let scratch = Scratch::new("local");
+    let (records, _) = sample_records();
+    let path = scratch.dir.join("rays-local.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None).unwrap();
+    assert!(text.contains("value=(3.0,4.0,5.0,6.0)"), "{text}");
+    assert!(text.contains("(7.0,8.0,9.0,10.0)"), "{text}");
+}

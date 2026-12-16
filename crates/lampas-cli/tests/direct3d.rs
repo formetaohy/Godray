@@ -984,6 +984,8 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
                 num_descriptors: 1,
                 flags: 0,
                 node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
             },
         },
         md::Record::Descriptor {
@@ -2596,6 +2598,8 @@ fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas(
                 num_descriptors: 8,
                 flags: 1,
                 node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
             },
         },
         md::Record::Descriptor {
