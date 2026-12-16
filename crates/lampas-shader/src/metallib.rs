@@ -1,3 +1,4 @@
+pub mod air;
 pub mod airr;
 mod airr_schema;
 pub mod container;

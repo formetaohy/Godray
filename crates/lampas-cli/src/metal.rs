@@ -690,12 +690,12 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            if disassemble.is_some() {
-                return Err(metal_error(
-                    "Metal shader disassembly is not supported; use --dump",
-                ));
-            }
             let data = Capture::load(capture, Verification::Complete)?;
+            if let Some(directory) = disassemble {
+                let written = disassemble_libraries(&data, directory, *force)?;
+                eprintln!("ll {} files={written}", directory.display());
+                return Ok(Some(shaders_text(&data, dump.as_deref(), *force)?));
+            }
             if let Some(pattern) = find {
                 let shaders = shader_disassembly(&data)?;
                 return Ok(Some(crate::search::text(
@@ -766,31 +766,15 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             sub,
             first,
             count,
-            out,
-            cage,
-            force,
             ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            if *cage {
-                return Err(metal_error(
-                    "Metal mesh export of tessellation cages requires post-tessellation capture, which is not yet wired",
-                ));
-            }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::geometry_text(
-                &data,
-                index,
-                *event,
-                *instance,
-                *sub,
-                *first,
-                *count,
-                out.as_deref(),
-                *force,
+                &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
         Command::History {
@@ -1035,14 +1019,14 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
 fn shader_disassembly(capture: &Capture) -> Result<Vec<lampas_query::adapter::ShaderText>, Error> {
     let mut shaders = Vec::new();
     for (id, library) in &capture.libraries {
-        if !library.source {
-            return Err(metal_error(
-                "Metal metallib libraries cannot be searched; only source libraries are supported",
-            ));
-        }
-        let text = std::str::from_utf8(&library.data)
-            .map_err(|_| metal_error("Metal shader source is not UTF-8"))?
-            .to_owned();
+        let text = if library.source {
+            std::str::from_utf8(&library.data)
+                .map_err(|_| metal_error("Metal shader source is not UTF-8"))?
+                .to_owned()
+        } else {
+            metallib_disassembly(&library.data)
+                .map_err(|error| metal_error(format!("library {}: {error}", id.raw())))?
+        };
         let mut stages = Vec::new();
         for function in capture
             .functions
@@ -1072,6 +1056,53 @@ fn shader_disassembly(capture: &Capture) -> Result<Vec<lampas_query::adapter::Sh
         });
     }
     Ok(shaders)
+}
+
+fn metallib_disassembly(data: &[u8]) -> Result<String, lampas_shader::Error> {
+    let library = lampas_shader::metallib::Library::parse(data)?;
+    let mut out = String::new();
+    let mut found = false;
+    for function in &library.functions {
+        let Some(bitcode) = &function.bitcode else {
+            continue;
+        };
+        if function.name.is_empty() {
+            continue;
+        }
+        let text = lampas_shader::metallib::air::disassemble(bitcode)?;
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&text);
+        found = true;
+    }
+    if !found {
+        return Err(lampas_shader::Error::MetallibUnsupported(
+            "metal library carries no embedded bitcode".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+fn disassemble_libraries(capture: &Capture, directory: &Path, force: bool) -> Result<usize, Error> {
+    std::fs::create_dir_all(directory)?;
+    let mut written = 0usize;
+    for (id, library) in &capture.libraries {
+        if library.source {
+            continue;
+        }
+        let text = metallib_disassembly(&library.data)
+            .map_err(|error| metal_error(format!("library {}: {error}", id.raw())))?;
+        let path = directory.join(format!("library-{}.ll", id.raw()));
+        crate::content::write_file(&path, text.as_bytes(), force)?;
+        written += 1;
+    }
+    if written == 0 {
+        return Err(metal_error(
+            "capture carries no metallib libraries to disassemble",
+        ));
+    }
+    Ok(written)
 }
 
 fn statistics(

@@ -258,7 +258,31 @@ pub struct FixtureFunction {
     pub reflection: Option<Vec<u8>>,
 }
 
+pub struct FixtureFunctionBitcode {
+    pub name: String,
+    pub program: u8,
+    pub reflection: Option<Vec<u8>>,
+    pub bitcode: Option<Vec<u8>>,
+}
+
 pub fn library(functions: &[FixtureFunction]) -> Vec<u8> {
+    let rich: Vec<FixtureFunctionBitcode> = functions
+        .iter()
+        .map(|function| FixtureFunctionBitcode {
+            name: function.name.clone(),
+            program: function.program,
+            reflection: function.reflection.clone(),
+            bitcode: None,
+        })
+        .collect();
+    library_impl(&rich)
+}
+
+pub fn library_with_bitcode(functions: &[FixtureFunctionBitcode]) -> Vec<u8> {
+    library_impl(functions)
+}
+
+fn library_impl(functions: &[FixtureFunctionBitcode]) -> Vec<u8> {
     let has_reflection = functions
         .iter()
         .any(|function| function.reflection.is_some());
@@ -294,12 +318,13 @@ pub fn library(functions: &[FixtureFunction]) -> Vec<u8> {
             name: *b"TYPE",
             value: vec![function.program],
         });
+        let mut offt = Vec::new();
+        for _ in 0..3 {
+            offt.extend_from_slice(&0u64.to_le_bytes());
+        }
         tags.push(Tag {
             name: *b"OFFT",
-            value: [0u64, 0u64, 0u64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
+            value: offt,
         });
         tags.push(Tag {
             name: *b"VERS",
@@ -308,9 +333,14 @@ pub fn library(functions: &[FixtureFunction]) -> Vec<u8> {
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
         });
+        let mdsz = function
+            .bitcode
+            .as_ref()
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0);
         tags.push(Tag {
             name: *b"MDSZ",
-            value: 0u64.to_le_bytes().to_vec(),
+            value: mdsz.to_le_bytes().to_vec(),
         });
         if let Some(Some(offset)) = reflection_offsets.get(index) {
             tags.push(Tag {
@@ -357,7 +387,19 @@ pub fn library(functions: &[FixtureFunction]) -> Vec<u8> {
         }
     }
 
-    let file_size = reflection_offset + reflection_list.len();
+    let bitcode_base = reflection_offset + reflection_list.len();
+    let mut bitcode_cursor = bitcode_base;
+    let mut bitcode_entries = Vec::new();
+    for function in functions {
+        match &function.bitcode {
+            Some(bytes) => {
+                bitcode_entries.push(bitcode_cursor as u64);
+                bitcode_cursor += bytes.len();
+            }
+            None => bitcode_entries.push(0),
+        }
+    }
+    let file_size = bitcode_cursor;
 
     let mut out = Vec::new();
     out.extend_from_slice(b"MTLB");
@@ -393,8 +435,45 @@ pub fn library(functions: &[FixtureFunction]) -> Vec<u8> {
     out.extend_from_slice(&public_md);
     out.extend_from_slice(&private_md);
     out.extend_from_slice(&reflection_list);
+    for function in functions {
+        if let Some(bytes) = &function.bitcode {
+            out.extend_from_slice(bytes);
+        }
+    }
     assert_eq!(out.len(), file_size);
+    let mut position = header_len + 4;
+    for entry in &bitcode_entries {
+        if *entry == 0 {
+            position += function_group_len(&out, position);
+            continue;
+        }
+        let end = position + function_group_len(&out, position);
+        let Some(relative) = out[position..end]
+            .windows(4)
+            .position(|window| window == b"OFFT")
+        else {
+            panic!("function group carries an OFFT tag");
+        };
+        let value_at = position + relative + 4 + 2;
+        out[value_at..value_at + 8].copy_from_slice(&0u64.to_le_bytes());
+        out[value_at + 8..value_at + 16].copy_from_slice(&0u64.to_le_bytes());
+        out[value_at + 16..value_at + 24].copy_from_slice(&entry.to_le_bytes());
+        position = end;
+    }
     out
+}
+
+fn function_group_len(bytes: &[u8], position: usize) -> usize {
+    let size = u32::from_le_bytes(
+        bytes[position..position + 4]
+            .try_into()
+            .expect("group size"),
+    ) as usize;
+    if position + size < bytes.len() && bytes[position + size - 4..position + size] == *b"ENDT" {
+        size
+    } else {
+        4 + size
+    }
 }
 
 const TAG_KERNEL_FUNCTION: u32 = 2;

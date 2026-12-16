@@ -242,12 +242,8 @@ impl CaptureRequest {
 pub fn live_environment(
     layer_directory: &Path,
     control_directory: &Path,
-    vulkan: bool,
 ) -> Vec<(OsString, OsString)> {
-    let mut environment = match vulkan {
-        true => layer_environment(layer_directory),
-        false => Vec::new(),
-    };
+    let mut environment = layer_environment(layer_directory);
     environment.push((OsString::from(CAPTURE_ACTIVE_ENV), OsString::from("1")));
     environment.push((
         OsString::from(lampas_control::CONTROL_DIRECTORY_ENV),

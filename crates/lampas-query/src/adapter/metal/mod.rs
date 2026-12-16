@@ -1,6 +1,5 @@
 pub mod acceleration;
 pub mod constants;
-pub mod meshgeom;
 pub mod model;
 pub mod reflection;
 pub mod report;

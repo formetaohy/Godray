@@ -45,6 +45,7 @@ pub struct Function {
     pub name: String,
     pub program: ProgramType,
     pub reflection_data: Option<Vec<u8>>,
+    pub bitcode: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -377,16 +378,41 @@ impl Library {
                     .find(|(entry, _)| *entry == offset)
                     .map(|(_, data)| data.clone())
             });
-            if let Some(offt) = group.first("OFFT") {
-                read_offsets(offt)?;
-            }
             if let Some(version) = group.first("VERS") {
                 read_version(version)?;
             }
+            let bitcode = match group.first("OFFT") {
+                Some(offt) => {
+                    let (_, _, bitcode_offset) = read_offsets(offt)?;
+                    let size = match group.first("MDSZ") {
+                        Some(value) => {
+                            if value.len() < 8 {
+                                return Err(malformed("MDSZ tag is truncated"));
+                            }
+                            u64::from_le_bytes(value[..8].try_into().expect("slice length matches"))
+                        }
+                        None => 0,
+                    };
+                    if bitcode_offset > 0 && size > 0 {
+                        let start = usize::try_from(bitcode_offset)
+                            .map_err(|_| malformed("bitcode offset overflow"))?;
+                        let length = usize::try_from(size)
+                            .map_err(|_| malformed("bitcode size overflow"))?;
+                        let bytes = bytes
+                            .get(start..start.saturating_add(length))
+                            .ok_or_else(|| malformed("bitcode section lies outside the library"))?;
+                        Some(bytes.to_vec())
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
             functions.push(Function {
                 name,
                 program,
                 reflection_data,
+                bitcode,
             });
         }
 
