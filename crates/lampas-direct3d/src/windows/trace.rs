@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use crate::file::Error;
+use crate::windows::root_signature;
 
 fn windows_error(message: impl Into<String>) -> Error {
     Error::Windows(message.into())
@@ -82,6 +83,7 @@ pub(super) struct LibraryPatch {
 pub(super) enum RootSignaturePatch {
     Reference { root_signature: ObjectId },
     Serialized { subobject: usize, blob: Vec<u8> },
+    AppendSerialized { blob: Vec<u8> },
 }
 
 fn supports_dxbc_stage(stage: TraceStage) -> bool {
@@ -698,6 +700,21 @@ fn prepare_state_object_trace_data(
     invocation: Invocation,
     capacity: u32,
 ) -> Result<StateObjectTraceData, Error> {
+    let library = capture
+        .state_objects
+        .get(&candidate.owner)
+        .and_then(|object| object.desc.subobjects.get(candidate.subobject))
+        .and_then(|subobject| match subobject {
+            md::StateSubobject::DxilLibrary { library, .. } => Some(library.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 state object {} library subobject {} is missing",
+                candidate.owner.raw(),
+                candidate.subobject
+            ))
+        })?;
     let location = find_global_root_signature(capture, state_object, 0)?;
     let (blob, node_mask, root_patch) = match location {
         Some(RootLocation::Reference {
@@ -737,28 +754,24 @@ fn prepare_state_object_trace_data(
             ),
         ),
         None => {
-            return Err(windows_error(format!(
-                "Direct3D 12 state object {} has no global root signature to extend for shader trace",
-                state_object.raw()
-            )));
+            let embedded =
+                root_signature::embedded_root_signature_blob(library).ok_or_else(|| {
+                    windows_error(format!(
+                        "Direct3D 12 state object {} has no global root signature or shader-embedded root signature to extend for shader trace",
+                        state_object.raw()
+                    ))
+                })?;
+            (
+                embedded,
+                0,
+                (
+                    candidate.owner,
+                    RootSignaturePatch::AppendSerialized { blob: Vec::new() },
+                ),
+            )
         }
     };
     let (root_parameter, occupied) = inspect_root_signature(&blob)?;
-    let library = capture
-        .state_objects
-        .get(&candidate.owner)
-        .and_then(|object| object.desc.subobjects.get(candidate.subobject))
-        .and_then(|subobject| match subobject {
-            md::StateSubobject::DxilLibrary { library, .. } => Some(library.as_slice()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            windows_error(format!(
-                "Direct3D 12 state object {} library subobject {} is missing",
-                candidate.owner.raw(),
-                candidate.subobject
-            ))
-        })?;
     let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
     let instrumented = lampas_shader::dxil::trace::instrument_library(
         &ir,
@@ -769,12 +782,23 @@ fn prepare_state_object_trace_data(
     )
     .map_err(|error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")))?;
     let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+    let assembled = if root_signature::contains_root_signature(&assembled) {
+        root_signature::strip_root_signature(&assembled).map_err(windows_error)?
+    } else {
+        assembled
+    };
     let extended_blob = materialize_root_signature(&blob, instrumented.uav_slot)?;
     let root_patch = match root_patch {
         (owner, RootSignaturePatch::Serialized { subobject, .. }) => (
             owner,
             RootSignaturePatch::Serialized {
                 subobject,
+                blob: extended_blob.clone(),
+            },
+        ),
+        (owner, RootSignaturePatch::AppendSerialized { .. }) => (
+            owner,
+            RootSignaturePatch::AppendSerialized {
                 blob: extended_blob.clone(),
             },
         ),
@@ -894,6 +918,120 @@ fn find_generic_program(
         }
     }
     Ok(None)
+}
+
+fn find_partial_graphics_program(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+    depth: usize,
+) -> Result<Option<Vec<String>>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader trace",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::PartialGraphicsProgram {
+            program_name: name,
+            exports,
+            ..
+        } = subobject
+            && name == program_name
+        {
+            return Ok(Some(exports.clone()));
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(exports) =
+            find_partial_graphics_program(capture, base, program_name, depth + 1)?
+    {
+        return Ok(Some(exports));
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(exports) =
+                find_partial_graphics_program(capture, *collection, program_name, depth + 1)?
+        {
+            return Ok(Some(exports));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_generic_program_exports(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+) -> Result<std::collections::BTreeSet<String>, Error> {
+    let raw = find_generic_program(capture, state_object, program_name, 0)?.ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 12 state object {} has no generic program {program_name:?}",
+            state_object.raw()
+        ))
+    })?;
+    let mut active = std::collections::BTreeSet::new();
+    let mut resolved = std::collections::BTreeSet::new();
+    for export in raw {
+        resolve_program_export(
+            capture,
+            state_object,
+            &export,
+            0,
+            &mut active,
+            &mut resolved,
+        )?;
+    }
+    if resolved.is_empty() {
+        return Err(windows_error(format!(
+            "Direct3D 12 generic program {program_name:?} has no shader exports"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_program_export(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    export: &str,
+    depth: usize,
+    active: &mut std::collections::BTreeSet<String>,
+    resolved: &mut std::collections::BTreeSet<String>,
+) -> Result<(), Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 generic program partial exports nest too deeply at {export:?}"
+        )));
+    }
+    if !active.insert(export.to_owned()) {
+        return Err(windows_error(format!(
+            "Direct3D 12 generic program partial export cycle includes {export:?}"
+        )));
+    }
+    if let Some(exports) = find_partial_graphics_program(capture, state_object, export, 0)? {
+        if exports.is_empty() {
+            return Err(windows_error(format!(
+                "Direct3D 12 partial graphics program {export:?} has no shader exports"
+            )));
+        }
+        for inner in exports {
+            resolve_program_export(capture, state_object, &inner, depth + 1, active, resolved)?;
+        }
+    } else {
+        resolved.insert(export.to_owned());
+    }
+    active.remove(export);
+    Ok(())
 }
 
 fn select_named_export(
@@ -1085,13 +1223,7 @@ fn plan_generic_program_trace(
             state_object.raw()
         )));
     }
-    let exports =
-        find_generic_program(capture, state_object, program_name, 0)?.ok_or_else(|| {
-            windows_error(format!(
-                "Direct3D 12 state object {} has no generic program {program_name:?}",
-                state_object.raw()
-            ))
-        })?;
+    let exports = resolve_generic_program_exports(capture, state_object, program_name)?;
     let (_, _, captured_program_identifier) = find_captured_program(capture, program_identifier)?;
     let mut cache = BTreeMap::new();
     let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
@@ -1099,7 +1231,7 @@ fn plan_generic_program_trace(
         &format!("generic program {program_name:?}"),
         state_object,
         &candidates,
-        |candidate| exports.iter().any(|name| name == &candidate.export_name),
+        |candidate| exports.contains(&candidate.export_name),
         stage,
         export,
     )?;
@@ -1680,7 +1812,7 @@ fn clone_param0(
     (copy, ranges)
 }
 
-fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u8>, Error> {
+pub(super) fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u8>, Error> {
     let deserializer = deserializer(blob)?;
     let pointer = unsafe { deserializer.GetUnconvertedRootSignatureDesc() };
     if pointer.is_null() {
@@ -1885,24 +2017,6 @@ fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u8>, Error> 
         ));
     }
     Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec())
-}
-
-pub(super) fn create_traced_root_signature(
-    device: &ID3D12Device,
-    root: &md::RootSignature,
-    slot: u32,
-) -> Result<ID3D12RootSignature, Error> {
-    if root.library.is_some() {
-        return Err(windows_error(
-            "Direct3D 12 root signature libraries cannot be extended for shader trace",
-        ));
-    }
-    let blob = materialize_root_signature(&root.blob, slot)?;
-    unsafe { device.CreateRootSignature(root.node_mask, &blob) }.map_err(|error| {
-        windows_error(format!(
-            "Direct3D 12 CreateRootSignature for traced shader failed: {error}"
-        ))
-    })
 }
 
 pub(super) fn create_root_signature_from_blob(
@@ -2247,6 +2361,80 @@ mod tests {
             .expect("trace plan error");
         assert!(
             error.to_string().contains("has no vertex shader export"),
+            "{error}"
+        );
+    }
+
+    fn partial_program(name: &str, exports: &[&str]) -> md::StateSubobject {
+        md::StateSubobject::PartialGraphicsProgram {
+            program_name: name.to_owned(),
+            exports: exports.iter().map(|value| (*value).to_owned()).collect(),
+            subobjects: Vec::new(),
+            program_type: 1,
+        }
+    }
+
+    #[test]
+    fn generic_program_resolves_partial_graphics_program_exports() {
+        let mut state_object = executable(partial_program("VSPartial", &["VSMain"]));
+        state_object
+            .desc
+            .subobjects
+            .push(partial_program("PSPartial", &["PSMain"]));
+        state_object
+            .desc
+            .subobjects
+            .push(partial_program("WrapPartial", &["VSPartial"]));
+        state_object
+            .desc
+            .subobjects
+            .push(md::StateSubobject::GenericProgram {
+                program_name: "main".to_owned(),
+                exports: vec!["WrapPartial".to_owned(), "PSPartial".to_owned()],
+                subobjects: Vec::new(),
+            });
+        let capture = write_capture(
+            "partial-exports",
+            state_object,
+            vec![7; 32],
+            vec![dispatch_graph(node_input())],
+        );
+        let resolved =
+            resolve_generic_program_exports(&capture, id(9), "main").expect("resolved exports");
+        assert_eq!(
+            resolved.into_iter().collect::<Vec<_>>(),
+            vec!["PSMain".to_owned(), "VSMain".to_owned()]
+        );
+        let error = resolve_generic_program_exports(&capture, id(9), "missing")
+            .expect_err("missing program error");
+        assert!(
+            error.to_string().contains("has no generic program"),
+            "{error}"
+        );
+
+        let mut cyclic = executable(partial_program("FirstPartial", &["SecondPartial"]));
+        cyclic
+            .desc
+            .subobjects
+            .push(partial_program("SecondPartial", &["FirstPartial"]));
+        cyclic
+            .desc
+            .subobjects
+            .push(md::StateSubobject::GenericProgram {
+                program_name: "main".to_owned(),
+                exports: vec!["FirstPartial".to_owned()],
+                subobjects: Vec::new(),
+            });
+        let capture = write_capture(
+            "partial-cycle",
+            cyclic,
+            vec![7; 32],
+            vec![dispatch_graph(node_input())],
+        );
+        let error =
+            resolve_generic_program_exports(&capture, id(9), "main").expect_err("cycle error");
+        assert!(
+            error.to_string().contains("partial export cycle"),
             "{error}"
         );
     }

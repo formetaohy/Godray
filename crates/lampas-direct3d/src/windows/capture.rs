@@ -28,6 +28,7 @@ use crate::windows::barrier as barrier_state;
 use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
 };
+use crate::windows::root_signature;
 use crate::windows::texture::{pack_canonical, texture_layouts};
 use crate::windows::translate::{pipeline, raytracing, resource, signature, state_object, view};
 use crate::windows::write;
@@ -2213,7 +2214,449 @@ unsafe extern "system" fn property_get_program_identifier(
     }
 }
 
-unsafe fn wrap_returned_root_signature(raw: *mut c_void) -> *mut c_void {
+fn find_pipeline_record(records: &[md::Record], id: u32) -> Option<&md::PipelineDesc> {
+    records.iter().rev().find_map(|record| match record {
+        md::Record::Pipeline {
+            id: current,
+            pipeline,
+        } if current.raw() == id => Some(pipeline),
+        _ => None,
+    })
+}
+
+fn find_state_object_record(records: &[md::Record], id: ObjectId) -> Option<&md::StateObject> {
+    records.iter().rev().find_map(|record| match record {
+        md::Record::StateObject {
+            id: current,
+            state_object,
+        } if *current == id => Some(state_object),
+        _ => None,
+    })
+}
+
+fn find_root_signature_record(records: &[md::Record], id: ObjectId) -> Option<&md::RootSignature> {
+    records.iter().rev().find_map(|record| match record {
+        md::Record::RootSignature {
+            id: current,
+            root_signature,
+        } if *current == id => Some(root_signature),
+        _ => None,
+    })
+}
+
+enum RootBlobSource {
+    Captured(ObjectId),
+    Blob(Vec<u8>),
+}
+
+fn state_object_global_root_source(
+    records: &[md::Record],
+    id: ObjectId,
+    depth: usize,
+) -> Option<RootBlobSource> {
+    if depth > 16 {
+        return None;
+    }
+    let object = find_state_object_record(records, id)?;
+    for subobject in &object.desc.subobjects {
+        match subobject {
+            md::StateSubobject::GlobalRootSignature {
+                root_signature: Some(root_signature),
+            } => return Some(RootBlobSource::Captured(*root_signature)),
+            md::StateSubobject::GlobalSerializedRootSignature { blob } => {
+                return Some(RootBlobSource::Blob(blob.clone()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(source) = state_object_global_root_source(records, base, depth + 1)
+    {
+        return Some(source);
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(source) = state_object_global_root_source(records, *collection, depth + 1)
+        {
+            return Some(source);
+        }
+    }
+    None
+}
+
+fn state_object_node_mask(records: &[md::Record], id: ObjectId, depth: usize) -> u32 {
+    if depth > 16 {
+        return 0;
+    }
+    let Some(object) = find_state_object_record(records, id) else {
+        return 0;
+    };
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::NodeMask { node_mask } = subobject {
+            return *node_mask;
+        }
+    }
+    if let Some(base) = object.base {
+        let mask = state_object_node_mask(records, base, depth + 1);
+        if mask != 0 {
+            return mask;
+        }
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+        {
+            let mask = state_object_node_mask(records, *collection, depth + 1);
+            if mask != 0 {
+                return mask;
+            }
+        }
+    }
+    0
+}
+
+fn find_partial_program_exports(
+    records: &[md::Record],
+    id: ObjectId,
+    name: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 16 {
+        return None;
+    }
+    let object = find_state_object_record(records, id)?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::PartialGraphicsProgram {
+            program_name,
+            exports,
+            ..
+        } = subobject
+            && program_name == name
+        {
+            return Some(exports.clone());
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(exports) = find_partial_program_exports(records, base, name, depth + 1)
+    {
+        return Some(exports);
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(exports) =
+                find_partial_program_exports(records, *collection, name, depth + 1)
+        {
+            return Some(exports);
+        }
+    }
+    None
+}
+
+fn expand_partial_program_exports(
+    records: &[md::Record],
+    id: ObjectId,
+    name: &str,
+    depth: usize,
+    output: &mut Vec<String>,
+) {
+    if depth > 16 {
+        output.push(name.to_owned());
+        return;
+    }
+    let Some(exports) = find_partial_program_exports(records, id, name, 0) else {
+        output.push(name.to_owned());
+        return;
+    };
+    for export in exports {
+        expand_partial_program_exports(records, id, &export, depth + 1, output);
+    }
+}
+
+fn find_generic_program_exports(
+    records: &[md::Record],
+    id: ObjectId,
+    program_name: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 16 {
+        return None;
+    }
+    let object = find_state_object_record(records, id)?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::GenericProgram {
+            program_name: name,
+            exports,
+            ..
+        } = subobject
+            && name == program_name
+        {
+            return Some(exports.clone());
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(exports) = find_generic_program_exports(records, base, program_name, depth + 1)
+    {
+        return Some(exports);
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(exports) =
+                find_generic_program_exports(records, *collection, program_name, depth + 1)
+        {
+            return Some(exports);
+        }
+    }
+    None
+}
+
+fn find_work_graph_exports(
+    records: &[md::Record],
+    id: ObjectId,
+    program_name: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 16 {
+        return None;
+    }
+    let object = find_state_object_record(records, id)?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::WorkGraph {
+            program_name: name,
+            nodes,
+            ..
+        } = subobject
+            && name == program_name
+        {
+            return Some(nodes.iter().map(|node| node.shader.clone()).collect());
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(exports) = find_work_graph_exports(records, base, program_name, depth + 1)
+    {
+        return Some(exports);
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(exports) =
+                find_work_graph_exports(records, *collection, program_name, depth + 1)
+        {
+            return Some(exports);
+        }
+    }
+    None
+}
+
+fn collect_dxil_libraries<'a>(
+    records: &'a [md::Record],
+    id: ObjectId,
+    depth: usize,
+    output: &mut Vec<(&'a [u8], &'a [md::ShaderExport])>,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Some(object) = find_state_object_record(records, id) else {
+        return;
+    };
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::DxilLibrary { library, exports } = subobject {
+            output.push((library.as_slice(), exports.as_slice()));
+        }
+    }
+    if let Some(base) = object.base {
+        collect_dxil_libraries(records, base, depth + 1, output);
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+        {
+            collect_dxil_libraries(records, *collection, depth + 1, output);
+        }
+    }
+}
+
+fn select_embedded_root_container(
+    libraries: &[(&[u8], &[md::ShaderExport])],
+    names: Option<&[String]>,
+) -> Option<Vec<u8>> {
+    let mut fallback = None;
+    for (library, exports) in libraries {
+        if !root_signature::contains_root_signature(library) {
+            continue;
+        }
+        if let Some(names) = names
+            && names.iter().any(|name| {
+                exports
+                    .iter()
+                    .any(|export| export.name == *name || export.rename.as_deref() == Some(name))
+            })
+        {
+            return Some(library.to_vec());
+        }
+        if fallback.is_none() {
+            fallback = Some(library.to_vec());
+        }
+    }
+    fallback
+}
+
+#[derive(Clone, Copy)]
+enum StateRootTarget<'a> {
+    Program(&'a str),
+    Shader(&'a str),
+}
+
+fn state_object_root_source(
+    records: &[md::Record],
+    state_object: ObjectId,
+    target: StateRootTarget<'_>,
+) -> Option<(Vec<u8>, u32)> {
+    if let Some(source) = state_object_global_root_source(records, state_object, 0) {
+        return match source {
+            RootBlobSource::Captured(id) => find_root_signature_record(records, id)
+                .map(|root| (root.blob.clone(), root.node_mask)),
+            RootBlobSource::Blob(blob) => {
+                Some((blob, state_object_node_mask(records, state_object, 0)))
+            }
+        };
+    }
+    state_object_embedded_root_source(records, state_object, target)
+}
+
+fn state_object_embedded_root_source(
+    records: &[md::Record],
+    state_object: ObjectId,
+    target: StateRootTarget<'_>,
+) -> Option<(Vec<u8>, u32)> {
+    let node_mask = state_object_node_mask(records, state_object, 0);
+    let names = match &target {
+        StateRootTarget::Shader(name) => Some(vec![(*name).to_owned()]),
+        StateRootTarget::Program(name) => {
+            if let Some(exports) = find_generic_program_exports(records, state_object, name, 0) {
+                let mut expanded = Vec::new();
+                for export in exports {
+                    expand_partial_program_exports(
+                        records,
+                        state_object,
+                        &export,
+                        0,
+                        &mut expanded,
+                    );
+                }
+                Some(expanded)
+            } else {
+                find_work_graph_exports(records, state_object, name, 0)
+            }
+        }
+    };
+    let mut libraries = Vec::new();
+    collect_dxil_libraries(records, state_object, 0, &mut libraries);
+    let blob = select_embedded_root_container(&libraries, names.as_deref())?;
+    Some((blob, node_mask))
+}
+
+fn pipeline_node_mask(pipeline: &md::PipelineDesc) -> u32 {
+    match pipeline {
+        md::PipelineDesc::Graphics(graphics) => graphics.node_mask,
+        md::PipelineDesc::Compute(compute) => compute.node_mask,
+        md::PipelineDesc::Stream(stream) => stream
+            .subobjects
+            .iter()
+            .find_map(|subobject| match subobject {
+                md::PipelineSubobject::NodeMask(mask) => Some(*mask),
+                _ => None,
+            })
+            .unwrap_or(0),
+    }
+}
+
+fn pipeline_root_source(records: &[md::Record], id: ObjectId) -> Option<(Vec<u8>, u32)> {
+    let pipeline = find_pipeline_record(records, id.raw())?;
+    if let Some(root) = pipeline.root_signature()
+        && let Some(record) = find_root_signature_record(records, root)
+    {
+        return Some((record.blob.clone(), record.node_mask));
+    }
+    match pipeline {
+        md::PipelineDesc::Graphics(graphics) => {
+            for bytecode in [
+                &graphics.vs,
+                &graphics.ps,
+                &graphics.ds,
+                &graphics.hs,
+                &graphics.gs,
+            ] {
+                if let Some(blob) = root_signature::embedded_root_signature_blob(bytecode) {
+                    return Some((blob, graphics.node_mask));
+                }
+            }
+        }
+        md::PipelineDesc::Compute(compute) => {
+            if let Some(blob) = root_signature::embedded_root_signature_blob(&compute.cs) {
+                return Some((blob, compute.node_mask));
+            }
+        }
+        md::PipelineDesc::Stream(stream) => {
+            for subobject in &stream.subobjects {
+                match subobject {
+                    md::PipelineSubobject::RootSignature {
+                        root_signature: Some(root),
+                    } => {
+                        if let Some(record) = find_root_signature_record(records, *root) {
+                            return Some((record.blob.clone(), pipeline_node_mask(pipeline)));
+                        }
+                    }
+                    md::PipelineSubobject::SerializedRootSignature(blob)
+                        if root_signature::contains_root_signature(blob) =>
+                    {
+                        return Some((blob.clone(), pipeline_node_mask(pipeline)));
+                    }
+                    _ => {}
+                }
+            }
+            let node_mask = pipeline_node_mask(pipeline);
+            for subobject in &stream.subobjects {
+                let bytecode = match subobject {
+                    md::PipelineSubobject::VertexShader(bytes)
+                    | md::PipelineSubobject::PixelShader(bytes)
+                    | md::PipelineSubobject::DomainShader(bytes)
+                    | md::PipelineSubobject::HullShader(bytes)
+                    | md::PipelineSubobject::GeometryShader(bytes)
+                    | md::PipelineSubobject::ComputeShader(bytes)
+                    | md::PipelineSubobject::AmplificationShader(bytes)
+                    | md::PipelineSubobject::MeshShader(bytes) => bytes.as_slice(),
+                    _ => continue,
+                };
+                if let Some(blob) = root_signature::embedded_root_signature_blob(bytecode) {
+                    return Some((blob, node_mask));
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn wrap_returned_root_signature(
+    raw: *mut c_void,
+    context: &str,
+    source: impl FnOnce(&State) -> Option<(Vec<u8>, u32)>,
+) -> *mut c_void {
     if raw.is_null() {
         return raw;
     }
@@ -2227,10 +2670,35 @@ unsafe fn wrap_returned_root_signature(raw: *mut c_void) -> *mut c_void {
     if let Some(existing) = existing {
         unsafe { wrapper_add_ref(existing) };
         unsafe { raw_release(raw) };
-        existing
-    } else {
-        raw
+        return existing;
     }
+    let mut guard = state();
+    let Some((blob, node_mask)) = source(&guard) else {
+        if guard.finished {
+            drop(guard);
+            return raw;
+        }
+        drop(guard);
+        abort_capture(&format!(
+            "Direct3D 12 {context} returned a root signature with no reconstructible source"
+        ));
+    };
+    let id = guard.next_id;
+    guard.next_id += 1;
+    guard.root_signatures.insert(id, raw as usize);
+    if !guard.finished {
+        guard.records.push(md::Record::RootSignature {
+            id: ObjectId::from_raw(id),
+            root_signature: md::RootSignature {
+                node_mask,
+                blob,
+                library: None,
+            },
+        });
+    }
+    drop(guard);
+    let table = root_signature_table();
+    unsafe { wrap_object(raw, Kind::RootSignature, id, table) }
 }
 
 unsafe extern "system" fn property_get_global_root_signature_for_program(
@@ -2250,7 +2718,21 @@ unsafe extern "system" fn property_get_global_root_signature_for_program(
     };
     if result.0 >= 0 && !output.is_null() {
         let raw = unsafe { *output };
-        let wrapped = unsafe { wrap_returned_root_signature(raw) };
+        let program = unsafe { read_wide_name(name) };
+        let state_object = ObjectId::from_raw(wrapper.object_id);
+        let wrapped = unsafe {
+            wrap_returned_root_signature(
+                raw,
+                "ID3D12StateObjectProperties2::GetGlobalRootSignatureForProgram",
+                |guard| {
+                    state_object_root_source(
+                        &guard.records,
+                        state_object,
+                        StateRootTarget::Program(&program),
+                    )
+                },
+            )
+        };
         unsafe { *output = wrapped };
     }
     result
@@ -2273,7 +2755,21 @@ unsafe extern "system" fn property_get_global_root_signature_for_shader(
     };
     if result.0 >= 0 && !output.is_null() {
         let raw = unsafe { *output };
-        let wrapped = unsafe { wrap_returned_root_signature(raw) };
+        let shader = unsafe { read_wide_name(name) };
+        let state_object = ObjectId::from_raw(wrapper.object_id);
+        let wrapped = unsafe {
+            wrap_returned_root_signature(
+                raw,
+                "ID3D12StateObjectProperties2::GetGlobalRootSignatureForShader",
+                |guard| {
+                    state_object_root_source(
+                        &guard.records,
+                        state_object,
+                        StateRootTarget::Shader(&shader),
+                    )
+                },
+            )
+        };
         unsafe { *output = wrapped };
     }
     result
@@ -3396,7 +3892,12 @@ unsafe extern "system" fn pipeline_state1_get_root_signature(
         unsafe { agility::pipeline_state1_get_root_signature(wrapper.inner, riid, output) };
     if result.0 >= 0 && !output.is_null() {
         let raw = unsafe { *output };
-        let wrapped = unsafe { wrap_returned_root_signature(raw) };
+        let pipeline = ObjectId::from_raw(wrapper.object_id);
+        let wrapped = unsafe {
+            wrap_returned_root_signature(raw, "ID3D12PipelineState1::GetRootSignature", |guard| {
+                pipeline_root_source(&guard.records, pipeline)
+            })
+        };
         unsafe { *output = wrapped };
     }
     result
@@ -12711,4 +13212,183 @@ define_slot_functions! {
     forward_116 => blocked_116 => 116, forward_117 => blocked_117 => 117, forward_118 => blocked_118 => 118, forward_119 => blocked_119 => 119,
     forward_120 => blocked_120 => 120, forward_121 => blocked_121 => 121, forward_122 => blocked_122 => 122, forward_123 => blocked_123 => 123,
     forward_124 => blocked_124 => 124, forward_125 => blocked_125 => 125, forward_126 => blocked_126 => 126, forward_127 => blocked_127 => 127,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let table = 32 + parts.len() * 4;
+        let mut output = vec![0u8; table];
+        output[..4].copy_from_slice(b"DXBC");
+        output[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let count = parts.len() as u32;
+        output[28..32].copy_from_slice(&count.to_le_bytes());
+        let mut offset = table;
+        let mut body = Vec::new();
+        for (index, (fourcc, data)) in parts.iter().enumerate() {
+            let offset_u32 = offset as u32;
+            output[32 + index * 4..36 + index * 4].copy_from_slice(&offset_u32.to_le_bytes());
+            body.extend_from_slice(*fourcc);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            offset = table + body.len();
+        }
+        output.extend_from_slice(&body);
+        let total = output.len() as u32;
+        output[24..28].copy_from_slice(&total.to_le_bytes());
+        output
+    }
+
+    fn shader_with_root_signature() -> Vec<u8> {
+        container(&[
+            (b"SFI0", &[1, 2, 3, 4]),
+            (b"RTS0", &[2, 0, 0, 0, 8, 7, 6, 5]),
+        ])
+    }
+
+    #[test]
+    fn reconstructs_runtime_pipeline_root_signatures() {
+        let serialized = shader_with_root_signature();
+        let records = vec![md::Record::Pipeline {
+            id: ObjectId::from_raw(5),
+            pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+                subobjects: vec![
+                    md::PipelineSubobject::SerializedRootSignature(serialized.clone()),
+                    md::PipelineSubobject::ComputeShader(shader_with_root_signature()),
+                    md::PipelineSubobject::NodeMask(3),
+                ],
+            })),
+        }];
+        assert_eq!(
+            pipeline_root_source(&records, ObjectId::from_raw(5)),
+            Some((serialized, 3))
+        );
+        let embedded = shader_with_root_signature();
+        let records = vec![md::Record::Pipeline {
+            id: ObjectId::from_raw(6),
+            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                root_signature: None,
+                cs: embedded.clone(),
+                node_mask: 0,
+                cached_pso: Vec::new(),
+                flags: 0,
+            })),
+        }];
+        assert_eq!(
+            pipeline_root_source(&records, ObjectId::from_raw(6)),
+            Some((embedded, 0))
+        );
+    }
+
+    #[test]
+    fn reconstructs_runtime_state_object_root_signatures() {
+        let root_blob = shader_with_root_signature();
+        let embedded = shader_with_root_signature();
+        let records = vec![
+            md::Record::RootSignature {
+                id: ObjectId::from_raw(4),
+                root_signature: md::RootSignature {
+                    node_mask: 1,
+                    blob: root_blob.clone(),
+                    library: None,
+                },
+            },
+            md::Record::StateObject {
+                id: ObjectId::from_raw(7),
+                state_object: md::StateObject {
+                    base: None,
+                    desc: md::StateObjectDesc {
+                        object_type: 2,
+                        roots: Vec::new(),
+                        subobjects: vec![md::StateSubobject::GlobalRootSignature {
+                            root_signature: Some(ObjectId::from_raw(4)),
+                        }],
+                    },
+                },
+            },
+            md::Record::StateObject {
+                id: ObjectId::from_raw(8),
+                state_object: md::StateObject {
+                    base: None,
+                    desc: md::StateObjectDesc {
+                        object_type: 4,
+                        roots: Vec::new(),
+                        subobjects: vec![
+                            md::StateSubobject::ExistingCollection {
+                                collection: Some(ObjectId::from_raw(7)),
+                                exports: Vec::new(),
+                            },
+                            md::StateSubobject::DxilLibrary {
+                                library: embedded.clone(),
+                                exports: vec![md::ShaderExport {
+                                    name: "VSMain".to_owned(),
+                                    rename: None,
+                                    flags: 0,
+                                }],
+                            },
+                            md::StateSubobject::GenericProgram {
+                                program_name: "Main".to_owned(),
+                                exports: vec!["VSPartial".to_owned()],
+                                subobjects: Vec::new(),
+                            },
+                            md::StateSubobject::PartialGraphicsProgram {
+                                program_name: "VSPartial".to_owned(),
+                                exports: vec!["VSMain".to_owned()],
+                                subobjects: Vec::new(),
+                                program_type: 1,
+                            },
+                        ],
+                    },
+                },
+            },
+        ];
+        assert_eq!(
+            state_object_root_source(
+                &records,
+                ObjectId::from_raw(8),
+                StateRootTarget::Shader("VSMain")
+            ),
+            Some((root_blob.clone(), 1))
+        );
+        let records = vec![md::Record::StateObject {
+            id: ObjectId::from_raw(9),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 4,
+                    roots: Vec::new(),
+                    subobjects: vec![
+                        md::StateSubobject::DxilLibrary {
+                            library: embedded.clone(),
+                            exports: Vec::new(),
+                        },
+                        md::StateSubobject::GenericProgram {
+                            program_name: "Main".to_owned(),
+                            exports: vec!["VSPartial".to_owned()],
+                            subobjects: Vec::new(),
+                        },
+                        md::StateSubobject::PartialGraphicsProgram {
+                            program_name: "VSPartial".to_owned(),
+                            exports: vec!["VSMain".to_owned()],
+                            subobjects: Vec::new(),
+                            program_type: 1,
+                        },
+                    ],
+                },
+            },
+        }];
+        assert_eq!(
+            state_object_root_source(
+                &records,
+                ObjectId::from_raw(9),
+                StateRootTarget::Program("Main")
+            ),
+            Some((embedded, 0))
+        );
+    }
 }

@@ -17,6 +17,7 @@ mod export;
 mod multisample;
 #[cfg(windows)]
 mod replay;
+mod root_signature;
 #[cfg(windows)]
 mod shader;
 #[cfg(windows)]

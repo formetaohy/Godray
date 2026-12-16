@@ -22,6 +22,7 @@ use crate::windows::barrier as barrier_state;
 use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
 };
+use crate::windows::root_signature;
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
 use crate::windows::trace as d3d_trace;
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
@@ -3778,27 +3779,44 @@ impl TracedStateObjectBuilder<'_> {
                     }
                 }
             }
-            if let Some(d3d_trace::RootSignaturePatch::Serialized { subobject, blob }) = &patch.root
-            {
-                let target = desc.subobjects.get_mut(*subobject).ok_or_else(|| {
-                    Error::Windows(format!(
-                        "Direct3D 12 state object {} has no global root signature subobject {}",
-                        id.raw(),
-                        subobject
-                    ))
-                })?;
-                match target {
-                    md::StateSubobject::GlobalSerializedRootSignature { blob: current } => {
-                        *current = blob.clone();
+            if let Some(patch) = &patch.root {
+                match patch {
+                    d3d_trace::RootSignaturePatch::Serialized { subobject, blob } => {
+                        let target = desc.subobjects.get_mut(*subobject).ok_or_else(|| {
+                            Error::Windows(format!(
+                                "Direct3D 12 state object {} has no global root signature subobject {}",
+                                id.raw(),
+                                subobject
+                            ))
+                        })?;
+                        match target {
+                            md::StateSubobject::GlobalSerializedRootSignature { blob: current } => {
+                                *current = blob.clone();
+                            }
+                            _ => {
+                                return Err(Error::Windows(format!(
+                                    "Direct3D 12 state object {} subobject {} is not a serialized global root signature",
+                                    id.raw(),
+                                    subobject
+                                )));
+                            }
+                        }
                     }
-                    _ => {
-                        return Err(Error::Windows(format!(
-                            "Direct3D 12 state object {} subobject {} is not a serialized global root signature",
-                            id.raw(),
-                            subobject
-                        )));
+                    d3d_trace::RootSignaturePatch::AppendSerialized { blob } => {
+                        desc.subobjects
+                            .push(md::StateSubobject::GlobalSerializedRootSignature {
+                                blob: blob.clone(),
+                            });
                     }
+                    d3d_trace::RootSignaturePatch::Reference { .. } => {}
                 }
+            }
+        }
+        for subobject in &mut desc.subobjects {
+            if let md::StateSubobject::DxilLibrary { library, .. } = subobject
+                && root_signature::contains_root_signature(library)
+            {
+                *library = root_signature::strip_root_signature(library).map_err(Error::Windows)?;
             }
         }
         let base_raw = match model.base {
@@ -3939,20 +3957,20 @@ fn prepare_trace(
     let (root_parameter, root_signature, binding) = match &plan.target {
         d3d_trace::TraceTarget::Pipeline {
             pipeline,
-            root_signature,
+            root_signature: root_signature_id,
             root_parameter,
         } => {
-            let root =
-                capture
-                    .root_signatures
-                    .get(root_signature)
-                    .ok_or(Error::MissingRootSignature {
-                        root_signature: root_signature.raw(),
-                    })?;
-            let root_signature = d3d_trace::create_traced_root_signature(
+            let root = capture.root_signatures.get(root_signature_id).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature_id.raw(),
+                },
+            )?;
+            let extended_blob =
+                d3d_trace::materialize_root_signature(&root.blob, plan.instrumented.uav_slot)?;
+            let root_signature = d3d_trace::create_root_signature_from_blob(
                 &state.device,
-                root,
-                plan.instrumented.uav_slot,
+                root.node_mask,
+                &extended_blob,
             )?;
             apply_default_psdb(
                 state,
@@ -4062,10 +4080,33 @@ fn prepare_trace(
                         )));
                     }
                     if !has_root {
-                        return Err(Error::Windows(format!(
-                            "Direct3D 12 pipeline state stream {} has no root signature subobject to extend for shader trace",
-                            pipeline.raw()
-                        )));
+                        let serialized = traced.subobjects.iter().position(|subobject| {
+                            matches!(subobject, md::PipelineSubobject::SerializedRootSignature(_))
+                        });
+                        match serialized {
+                            Some(index) => {
+                                let original = match &traced.subobjects[index] {
+                                    md::PipelineSubobject::SerializedRootSignature(blob) => {
+                                        blob.clone()
+                                    }
+                                    _ => unreachable!("serialized root signature index"),
+                                };
+                                let extended = d3d_trace::materialize_root_signature(
+                                    &original,
+                                    plan.instrumented.uav_slot,
+                                )?;
+                                if let Some(md::PipelineSubobject::SerializedRootSignature(blob)) =
+                                    traced.subobjects.get_mut(index)
+                                {
+                                    *blob = extended;
+                                }
+                            }
+                            None => traced
+                                .subobjects
+                                .push(md::PipelineSubobject::RootSignature {
+                                    root_signature: Some(*root_signature_id),
+                                }),
+                        }
                     }
                     (
                         md::PipelineDesc::Stream(Box::new(traced)),
