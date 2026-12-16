@@ -63,6 +63,27 @@ pub fn stream_vertex_output(signature: &Signature, layout: &StreamOutputLayout) 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamTopology {
+    PointList,
+    LineList,
+    TriangleList,
+}
+
+impl StreamTopology {
+    pub fn vertices_per_primitive(self) -> u32 {
+        match self {
+            StreamTopology::PointList => 1,
+            StreamTopology::LineList => 2,
+            StreamTopology::TriangleList => 3,
+        }
+    }
+
+    pub fn exact(self, vertices: u32) -> bool {
+        vertices.is_multiple_of(self.vertices_per_primitive())
+    }
+}
+
 fn primitive_kind(vertices: usize) -> PrimitiveKind {
     match vertices {
         1 => PrimitiveKind::Point,
@@ -71,115 +92,56 @@ fn primitive_kind(vertices: usize) -> PrimitiveKind {
     }
 }
 
+fn instance_block(
+    vertices: u32,
+    vertices_per_instance: u64,
+    instances: u32,
+    instance: u32,
+) -> Result<(u64, u64), Error> {
+    let per_instance = vertices_per_instance.max(1);
+    if vertices == 0
+        || instances == 0
+        || instance >= instances
+        || per_instance * u64::from(instances) != u64::from(vertices)
+    {
+        return Err(Error::Truncated {
+            slot: u64::from(vertices),
+        });
+    }
+    Ok((per_instance * u64::from(instance), per_instance))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn decode_stream_mesh(
     output: &VertexOutput,
     bytes: &[u8],
     vertices: u32,
-    vertices_per_primitive: u32,
+    topology: StreamTopology,
     vertices_per_instance: u64,
     instances: u32,
     instance: u32,
 ) -> Result<ExportMesh, Error> {
-    let width = vertices_per_primitive.max(1);
-    if vertices == 0 || !vertices.is_multiple_of(width) {
+    let (base, count) = instance_block(vertices, vertices_per_instance, instances, instance)?;
+    if !topology.exact(u32::try_from(count).unwrap_or(0)) {
         return Err(Error::Truncated {
             slot: u64::from(vertices),
         });
     }
-    if instances == 0 {
-        return Err(Error::Truncated { slot: 0 });
-    }
-    let per_instance_vertices = vertices_per_instance.max(1);
-    if per_instance_vertices * u64::from(instances) != u64::from(vertices) {
-        return Err(Error::Truncated {
-            slot: u64::from(vertices),
-        });
-    }
-    let per_instance = u32::try_from(per_instance_vertices / u64::from(width)).unwrap_or(u32::MAX);
-    let total_primitives = vertices / width;
-    let instance = instance.min(instances.saturating_sub(1));
+    let width = topology.vertices_per_primitive() as usize;
+    let mut rows: Vec<Vec<Vec<f64>>> = Vec::new();
     let mut primitive = Vec::new();
-    let mut rows = Vec::new();
-    let first = instance * per_instance;
-    let last = (first + per_instance).min(total_primitives);
-    for ordinal in first..last {
-        let base = ordinal * width;
-        let mut corners = Vec::with_capacity(width as usize);
-        for corner in 0..width {
-            let slot = u64::from(base + corner);
-            rows.push((
-                base + corner,
-                crate::vsgeom::read_vertex_slot(output, bytes, slot)?,
-            ));
-            corners.push(base + corner);
+    for corners in (0..count).collect::<Vec<u64>>().chunks_exact(width) {
+        let mut vertex = Vec::with_capacity(corners.len());
+        for slot in corners {
+            rows.push(crate::vsgeom::read_vertex_slot(output, bytes, base + slot)?);
+            vertex.push(rows.len() as u32 - 1);
         }
         primitive.push(Primitive {
-            kind: primitive_kind(width as usize),
-            vertex: corners,
+            kind: primitive_kind(vertex.len()),
+            vertex,
         });
     }
-    let mut remap: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
-    let mut values: Vec<Vec<Vec<f64>>> = Vec::new();
-    for (slot, row) in &rows {
-        if remap.contains_key(slot) {
-            continue;
-        }
-        remap.insert(*slot, values.len() as u32);
-        values.push(row.clone());
-    }
-    for primitive_entry in primitive.iter_mut() {
-        for vertex in primitive_entry.vertex.iter_mut() {
-            *vertex = *remap.get(vertex).expect("every vertex was collected");
-        }
-    }
-    let position_index = position_column(output).ok_or(Error::MissingPosition)?;
-    let normal_index = output
-        .slot
-        .iter()
-        .position(|slot| slot.name.to_lowercase().contains("normal"));
-    let uv_index = output.slot.iter().position(|slot| {
-        let name = slot.name.to_lowercase();
-        name.contains("texcoord") || name.contains("uv")
-    });
-    let channel = |row: &[Vec<f64>], column: usize, component: usize| -> f64 {
-        row.get(column)
-            .and_then(|leaf| leaf.get(component))
-            .copied()
-            .unwrap_or(0.0)
-    };
-    let mut position = Vec::new();
-    let mut normal = Vec::new();
-    let mut uv = Vec::new();
-    for row in values.iter() {
-        position.push([
-            channel(row, position_index, 0),
-            channel(row, position_index, 1),
-            channel(row, position_index, 2),
-        ]);
-        if let Some(column) = normal_index {
-            normal.push([
-                channel(row, column, 0),
-                channel(row, column, 1),
-                channel(row, column, 2),
-            ]);
-        }
-        if let Some(column) = uv_index {
-            uv.push([channel(row, column, 0), channel(row, column, 1)]);
-        }
-    }
-    if normal.len() != position.len() {
-        normal.clear();
-    }
-    if uv.len() != position.len() {
-        uv.clear();
-    }
-    Ok(ExportMesh {
-        position,
-        normal,
-        uv,
-        primitive,
-    })
+    assemble_mesh(output, &rows, primitive)
 }
 
 pub fn decode_control_cage(
@@ -187,32 +149,59 @@ pub fn decode_control_cage(
     bytes: &[u8],
     vertices: u32,
     control_points: u32,
+    instances: u32,
+    instance: u32,
 ) -> Result<ExportMesh, Error> {
-    let control_points = control_points.max(1);
-    if vertices == 0 || !vertices.is_multiple_of(control_points) {
+    let control_points = u64::from(control_points.max(1));
+    let per_instance_total = instance_block(
+        vertices,
+        u64::from(vertices) / u64::from(instances.max(1)),
+        instances,
+        instance,
+    )?;
+    let (base, per_instance) = per_instance_total;
+    if !per_instance.is_multiple_of(control_points) {
         return Err(Error::Truncated {
             slot: u64::from(vertices),
         });
     }
-    let patches = vertices / control_points;
+    let patches = per_instance / control_points;
+    let mut rows: Vec<Vec<Vec<f64>>> = Vec::new();
+    let mut seen: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
     let mut primitive = Vec::new();
     for patch in 0..patches {
-        let base = patch * control_points;
+        let patch_base = base + patch * control_points;
         for corner in 0..control_points {
+            let mut vertex = Vec::with_capacity(2);
+            for slot in [
+                patch_base + corner,
+                patch_base + (corner + 1) % control_points,
+            ] {
+                let index = match seen.get(&slot) {
+                    Some(existing) => *existing,
+                    None => {
+                        let index = rows.len() as u32;
+                        rows.push(crate::vsgeom::read_vertex_slot(output, bytes, slot)?);
+                        seen.insert(slot, index);
+                        index
+                    }
+                };
+                vertex.push(index);
+            }
             primitive.push(Primitive {
                 kind: PrimitiveKind::Line,
-                vertex: vec![base + corner, base + (corner + 1) % control_points],
+                vertex,
             });
         }
     }
-    let mut values: Vec<Vec<Vec<f64>>> = Vec::new();
-    for slot in 0..vertices {
-        values.push(crate::vsgeom::read_vertex_slot(
-            output,
-            bytes,
-            u64::from(slot),
-        )?);
-    }
+    assemble_mesh(output, &rows, primitive)
+}
+
+fn assemble_mesh(
+    output: &VertexOutput,
+    rows: &[Vec<Vec<f64>>],
+    primitive: Vec<Primitive>,
+) -> Result<ExportMesh, Error> {
     let position_index = position_column(output).ok_or(Error::MissingPosition)?;
     let normal_index = output
         .slot
@@ -231,7 +220,7 @@ pub fn decode_control_cage(
     let mut position = Vec::new();
     let mut normal = Vec::new();
     let mut uv = Vec::new();
-    for row in values.iter() {
+    for row in rows {
         position.push([
             channel(row, position_index, 0),
             channel(row, position_index, 1),
@@ -345,7 +334,8 @@ mod tests {
         bytes.extend(vertex([1.0, 0.0, 0.0, 1.0], [1.0, 0.0]));
         bytes.extend(vertex([0.0, 1.0, 0.0, 1.0], [0.0, 1.0]));
         let output = output();
-        let mesh = decode_stream_mesh(&output, &bytes, 3, 3, 3, 1, 0).expect("decodes");
+        let mesh = decode_stream_mesh(&output, &bytes, 3, StreamTopology::TriangleList, 3, 1, 0)
+            .expect("decodes");
         assert_eq!(mesh.primitive.len(), 1);
         assert_eq!(mesh.primitive[0].kind, PrimitiveKind::Triangle);
         assert_eq!(mesh.position.len(), 3);
@@ -354,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn instance_selection_slices_primitives_per_instance() {
+    fn instance_selection_slices_vertices_per_instance() {
         let mut bytes = Vec::new();
         for base in 0..2u32 {
             let shift = base as f32;
@@ -363,16 +353,39 @@ mod tests {
             bytes.extend(vertex([shift, 1.0, 0.0, 1.0], [0.0, 1.0]));
         }
         let output = output();
-        let mesh = decode_stream_mesh(&output, &bytes, 6, 3, 3, 2, 1).expect("decodes");
+        let mesh = decode_stream_mesh(&output, &bytes, 6, StreamTopology::TriangleList, 3, 2, 1)
+            .expect("decodes");
         assert_eq!(mesh.primitive.len(), 1);
         assert_eq!(mesh.position.len(), 3);
         assert_eq!(mesh.position[0], [1.0, 0.0, 0.0]);
     }
 
     #[test]
+    fn control_cage_groups_instances_and_patches() {
+        let mut bytes = Vec::new();
+        for instance in 0..2u32 {
+            for point in 0..4u32 {
+                let value = (instance * 10 + point) as f32;
+                bytes.extend(vertex([value, 0.0, 0.0, 1.0], [0.0, 0.0]));
+            }
+        }
+        let output = output();
+        let mesh = decode_control_cage(&output, &bytes, 8, 4, 2, 1).expect("cage decodes");
+        assert_eq!(mesh.primitive.len(), 4);
+        assert_eq!(mesh.position.len(), 4);
+        assert_eq!(mesh.position[0], [10.0, 0.0, 0.0]);
+        assert_eq!(mesh.position[3], [13.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn rejects_unmatched_instance_totals() {
         let output = output();
         let bytes = vec![0u8; 24 * 3];
-        assert!(decode_stream_mesh(&output, &bytes, 3, 3, 2, 2, 0).is_err());
+        assert!(
+            decode_stream_mesh(&output, &bytes, 3, StreamTopology::TriangleList, 2, 2, 0).is_err()
+        );
+        assert!(
+            decode_stream_mesh(&output, &bytes, 3, StreamTopology::TriangleList, 3, 1, 1).is_err()
+        );
     }
 }
