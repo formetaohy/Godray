@@ -10,7 +10,7 @@ pub(crate) use capture::{
     create_device_and_swap_chain_hook, create_device_hook,
 };
 pub use replay::{profile, read_stream_output_vertices, replay};
-pub use trace::shader_trace;
+pub use trace::{VertexOutputOutcome, shader_trace, vertex_output};
 
 pub(crate) fn device_active() -> bool {
     capture::device_active()

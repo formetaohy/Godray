@@ -6,50 +6,50 @@ use crate::trace::{Invocation, MAX_CAPACITY, ScalarKind, TracePoint};
 use super::checksum::dxbc_checksum;
 use super::mnemonics::mnemonic;
 
-const OP_MOV: u16 = 54;
+pub(crate) const OP_MOV: u16 = 54;
 const OP_OR: u16 = 60;
-const OP_IADD: u16 = 30;
-const OP_INE: u16 = 39;
-const OP_ISHL: u16 = 41;
+pub(crate) const OP_IADD: u16 = 30;
+pub(crate) const OP_INE: u16 = 39;
+pub(crate) const OP_ISHL: u16 = 41;
 const OP_LT: u16 = 49;
 const OP_GE: u16 = 29;
-const OP_UMIN: u16 = 84;
+pub(crate) const OP_UMIN: u16 = 84;
 const OP_IF: u16 = 31;
-const OP_RET: u16 = 62;
+pub(crate) const OP_RET: u16 = 62;
 const OP_ENDIF: u16 = 21;
-const OP_STORE_RAW: u16 = 166;
-const OP_DCL_TEMPS: u16 = 104;
+pub(crate) const OP_STORE_RAW: u16 = 166;
+pub(crate) const OP_DCL_TEMPS: u16 = 104;
 const OP_DCL_INPUT: u16 = 95;
-const OP_DCL_INPUT_SGV: u16 = 96;
+pub(crate) const OP_DCL_INPUT_SGV: u16 = 96;
 const OP_DCL_INPUT_PS_SIV: u16 = 100;
-const OP_DCL_UAV_RAW: u16 = 157;
-const OP_DCL_UAV_TYPED: u16 = 156;
-const OP_DCL_UAV_STRUCTURED: u16 = 158;
-const OP_CUSTOMDATA: u16 = 53;
+pub(crate) const OP_DCL_UAV_RAW: u16 = 157;
+pub(crate) const OP_DCL_UAV_TYPED: u16 = 156;
+pub(crate) const OP_DCL_UAV_STRUCTURED: u16 = 158;
+pub(crate) const OP_CUSTOMDATA: u16 = 53;
 const OP_SYNC: u16 = 190;
 const OP_HS_DECLS: u16 = 113;
 const OP_HS_CONTROL_POINT_PHASE: u16 = 114;
 const OP_HS_FORK_PHASE: u16 = 115;
 const OP_HS_JOIN_PHASE: u16 = 116;
 
-const OPERAND_TYPE_TEMP: u32 = 0;
-const OPERAND_TYPE_INPUT: u32 = 1;
-const OPERAND_TYPE_IMMEDIATE32: u32 = 4;
+pub(crate) const OPERAND_TYPE_TEMP: u32 = 0;
+pub(crate) const OPERAND_TYPE_INPUT: u32 = 1;
+pub(crate) const OPERAND_TYPE_IMMEDIATE32: u32 = 4;
 const OPERAND_TYPE_INPUT_PRIMITIVE_ID: u32 = 11;
 const OPERAND_TYPE_INPUT_CONTROL_POINT_ID: u32 = 22;
 const OPERAND_TYPE_INPUT_DOMAIN_POINT: u32 = 28;
-const OPERAND_TYPE_UNORDERED_ACCESS_VIEW: u32 = 30;
+pub(crate) const OPERAND_TYPE_UNORDERED_ACCESS_VIEW: u32 = 30;
 const OPERAND_TYPE_INPUT_THREAD_ID: u32 = 32;
 const OPERAND_TYPE_INPUT_GS_INSTANCE_ID: u32 = 37;
 
 const NAME_POSITION: u32 = 1;
-const NAME_VERTEX_ID: u32 = 6;
-const NAME_INSTANCE_ID: u32 = 8;
+pub(crate) const NAME_VERTEX_ID: u32 = 6;
+pub(crate) const NAME_INSTANCE_ID: u32 = 8;
 
-const EXTRA_TEMPS: u32 = 4;
+pub(crate) const EXTRA_TEMPS: u32 = 4;
 pub const RECORD_BYTES: u32 = 64;
 const PAYLOAD_WORD: u32 = 2;
-const MAX_UAV_SLOTS: u32 = 8;
+pub(crate) const MAX_UAV_SLOTS: u32 = 8;
 
 pub struct Instrumented {
     pub bytecode: Vec<u8>,
@@ -59,35 +59,35 @@ pub struct Instrumented {
 }
 
 #[derive(Clone, Copy)]
-struct Dest {
-    register: u32,
+pub(crate) struct Dest {
+    pub(crate) register: u32,
     mask: u8,
 }
 
-struct SignatureInput {
-    name: &'static str,
-    semantic_index: u32,
-    system_value_type: u32,
-    component_type: u32,
-    register: u32,
-    mask: u8,
-    used_mask: u8,
+pub(crate) struct SignatureInput {
+    pub(crate) name: &'static str,
+    pub(crate) semantic_index: u32,
+    pub(crate) system_value_type: u32,
+    pub(crate) component_type: u32,
+    pub(crate) register: u32,
+    pub(crate) mask: u8,
+    pub(crate) used_mask: u8,
 }
 
-struct Instruction {
-    start: usize,
-    len: usize,
-    opcode: u16,
-    dest: Option<Dest>,
+pub(crate) struct Instruction {
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+    pub(crate) opcode: u16,
+    pub(crate) dest: Option<Dest>,
 }
 
-struct Container {
-    version: [u8; 4],
-    chunks: Vec<([u8; 4], Vec<u8>)>,
+pub(crate) struct Container {
+    pub(crate) version: [u8; 4],
+    pub(crate) chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 impl Container {
-    fn parse(code: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(code: &[u8]) -> Result<Self> {
         if code.len() < 32 || &code[..4] != b"DXBC" {
             return Err(Error::DxbcMalformed("missing DXBC header"));
         }
@@ -123,7 +123,7 @@ impl Container {
         Ok(Self { version, chunks })
     }
 
-    fn assemble(&self) -> Vec<u8> {
+    pub(crate) fn assemble(&self) -> Vec<u8> {
         let header_size = 32 + self.chunks.len() * 4;
         let mut body = Vec::new();
         let mut offsets = Vec::with_capacity(self.chunks.len());
@@ -153,7 +153,7 @@ impl Container {
     }
 }
 
-fn append_signature_inputs(
+pub(crate) fn append_signature_inputs(
     existing: Option<&[u8]>,
     additions: &[SignatureInput],
 ) -> Result<Vec<u8>> {
@@ -228,7 +228,7 @@ fn append_signature_inputs(
     Ok(words)
 }
 
-fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
+pub(crate) fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
     let end = offset
         .checked_add(4)
         .ok_or(Error::DxbcMalformed("word offset"))?;
@@ -238,7 +238,7 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
 }
 
-fn skip_extended(tokens: &[u32], mut position: usize, end: usize) -> Result<usize> {
+pub(crate) fn skip_extended(tokens: &[u32], mut position: usize, end: usize) -> Result<usize> {
     while position < end {
         let value = tokens[position];
         position += 1;
@@ -249,7 +249,7 @@ fn skip_extended(tokens: &[u32], mut position: usize, end: usize) -> Result<usiz
     Err(Error::DxbcMalformed("truncated extended instruction token"))
 }
 
-fn is_declaration(opcode: u16) -> bool {
+pub(crate) fn is_declaration(opcode: u16) -> bool {
     matches!(
         opcode,
         88..=106 | OP_HS_DECLS..=OP_HS_JOIN_PHASE | 143..=162 | 206
@@ -282,7 +282,7 @@ fn instruction_kind(opcode: u16) -> Option<ScalarKind> {
     Some(ScalarKind::Float32)
 }
 
-fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
+pub(crate) fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
     if tokens.len() < 2 {
         return Err(Error::DxbcMalformed("program has no header"));
     }
@@ -355,25 +355,25 @@ fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
     Ok(instructions)
 }
 
-fn dest_temp(register: u32, mask: u8) -> Vec<u32> {
+pub(crate) fn dest_temp(register: u32, mask: u8) -> Vec<u32> {
     vec![2 | (u32::from(mask) << 4) | (1 << 20), register]
 }
 
-fn src_temp_component(register: u32, component: u32) -> Vec<u32> {
+pub(crate) fn src_temp_component(register: u32, component: u32) -> Vec<u32> {
     vec![2 | (2 << 2) | (component << 4) | (1 << 20), register]
 }
 
-fn immediate(value: u32) -> Vec<u32> {
+pub(crate) fn immediate(value: u32) -> Vec<u32> {
     vec![1 | (OPERAND_TYPE_IMMEDIATE32 << 12), value]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResourceModel {
+#[derive(Clone, Copy)]
+pub(crate) enum ResourceModel {
     Legacy,
     FiveOne,
 }
 
-fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32> {
+pub(crate) fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32> {
     let descriptor = 2 | (u32::from(mask) << 4) | (OPERAND_TYPE_UNORDERED_ACCESS_VIEW << 12);
     match model {
         ResourceModel::Legacy => vec![descriptor | (1 << 20), slot],
@@ -381,7 +381,7 @@ fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32> {
     }
 }
 
-fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
+pub(crate) fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
     match model {
         ResourceModel::Legacy => vec![(3u32 << 24) | u32::from(OP_DCL_UAV_RAW), 0x0011_e000, slot],
         ResourceModel::FiveOne => vec![
@@ -395,7 +395,7 @@ fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
     }
 }
 
-fn input_register(register: u32, swizzle: u8) -> Vec<u32> {
+pub(crate) fn input_register(register: u32, swizzle: u8) -> Vec<u32> {
     vec![
         2 | (1 << 2) | (u32::from(swizzle) << 4) | (OPERAND_TYPE_INPUT << 12) | (1 << 20),
         register,
@@ -419,7 +419,7 @@ fn domain_component(component: u32) -> Vec<u32> {
     vec![2 | (1 << 2) | (swizzle << 4) | (OPERAND_TYPE_INPUT_DOMAIN_POINT << 12)]
 }
 
-fn emit(out: &mut Vec<u32>, opcode: u16, extra: u32, operands: &[Vec<u32>]) {
+pub(crate) fn emit(out: &mut Vec<u32>, opcode: u16, extra: u32, operands: &[Vec<u32>]) {
     let length = 1 + operands.iter().map(Vec::len).sum::<usize>();
     debug_assert!(length < 128);
     out.push(((length as u32) << 24) | extra | u32::from(opcode));
@@ -441,7 +441,7 @@ fn emit_or(out: &mut Vec<u32>, dest: u32, left: u32, right: u32) {
     );
 }
 
-fn emit_store_raw(
+pub(crate) fn emit_store_raw(
     out: &mut Vec<u32>,
     slot: u32,
     address: u32,
@@ -952,6 +952,108 @@ fn invocation_program_type(invocation: Invocation) -> Result<u32> {
             other.stage().name()
         ))),
     }
+}
+
+pub(crate) fn scan_used_uavs(
+    tokens: &[u32],
+    instructions: &[&Instruction],
+    model: ResourceModel,
+) -> Result<[bool; MAX_UAV_SLOTS as usize]> {
+    let mut used = [false; MAX_UAV_SLOTS as usize];
+    for instruction in instructions {
+        if matches!(
+            instruction.opcode,
+            OP_DCL_UAV_RAW | OP_DCL_UAV_TYPED | OP_DCL_UAV_STRUCTURED
+        ) {
+            let end = instruction.start + instruction.len;
+            let mut position = instruction.start + 1;
+            if tokens[instruction.start] & 0x8000_0000 != 0 {
+                position = skip_extended(tokens, position, end)?;
+            }
+            if model == ResourceModel::FiveOne {
+                if position + 3 < end {
+                    let lower = tokens[position + 2];
+                    let upper = tokens[position + 3];
+                    if lower <= upper && lower < MAX_UAV_SLOTS {
+                        for slot in lower..=upper.min(MAX_UAV_SLOTS - 1) {
+                            used[slot as usize] = true;
+                        }
+                    }
+                }
+            } else if position + 1 < end {
+                let operand = tokens[position];
+                let register_type = (operand >> 12) & 0xff;
+                let dimension = (operand >> 20) & 3;
+                if register_type == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && dimension == 1 {
+                    let slot = tokens[position + 1];
+                    if slot < MAX_UAV_SLOTS {
+                        used[slot as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+impl ResourceModel {
+    pub(crate) fn of(major: u8, minor: u8) -> Self {
+        if major == 5 && minor >= 1 {
+            ResourceModel::FiveOne
+        } else {
+            ResourceModel::Legacy
+        }
+    }
+}
+
+impl PartialEq for ResourceModel {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Legacy, Self::Legacy) | (Self::FiveOne, Self::FiveOne)
+        )
+    }
+}
+
+impl Eq for ResourceModel {}
+
+pub(crate) fn output_operand(register: u32, component: u32) -> Vec<u32> {
+    vec![
+        2 | (2 << 2) | (component << 4) | (2 << 12) | (1 << 20),
+        register,
+    ]
+}
+
+pub(crate) fn find_sgv(
+    semantic: u32,
+    tokens: &mut [u32],
+    instructions: &[&Instruction],
+    new_decls: &mut Vec<u32>,
+    used: &mut std::collections::BTreeSet<u32>,
+) -> Result<u32> {
+    for instruction in instructions {
+        if instruction.opcode == OP_DCL_INPUT_SGV && instruction.len >= 4 {
+            let name = tokens[instruction.start + 3] & 0xffff;
+            if name == semantic {
+                let register = tokens[instruction.start + 2];
+                let token = tokens[instruction.start + 1];
+                let mask = ((token >> 4) & 0xf) | 1;
+                tokens[instruction.start + 1] = (token & !0xf0) | (mask << 4);
+                return Ok(register);
+            }
+        }
+    }
+    let register = (0..32u32)
+        .find(|candidate| !used.contains(candidate))
+        .ok_or_else(|| Error::DxbcUnsupported("no free shader input register".to_owned()))?;
+    used.insert(register);
+    new_decls.extend_from_slice(&[
+        (4u32 << 24) | u32::from(OP_DCL_INPUT_SGV),
+        0x0010_1012,
+        register,
+        semantic,
+    ]);
+    Ok(register)
 }
 
 pub fn instrument(code: &[u8], invocation: Invocation, capacity: u32) -> Result<Instrumented> {

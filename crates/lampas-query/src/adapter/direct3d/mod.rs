@@ -7,6 +7,7 @@ pub mod reflection;
 pub mod report;
 pub mod sampling;
 pub mod stateobject;
+pub mod vsout;
 
 pub use acceleration::acceleration_text;
 pub use constants::constants_text;

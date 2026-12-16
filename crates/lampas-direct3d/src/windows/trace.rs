@@ -1543,6 +1543,121 @@ fn plan_raytracing_trace(
     })
 }
 
+pub struct VertexOutputOutcome {
+    pub output: lampas_shader::vsout::VertexOutput,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) struct VertexOutputPlan {
+    pub output: lampas_shader::vsout::VertexOutput,
+    pub plan: TracePlan,
+}
+
+pub(super) fn plan_vertex_output(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    mapping: &lampas_shader::vsout::VertexMapping,
+    slots: u64,
+) -> Result<VertexOutputPlan, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(windows_error(
+            "Direct3D 12 vertex output export event ids start at 1",
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    match scan_binding(capture, &commands, index, TraceStage::Vertex)? {
+        ShaderBinding::GenericProgram { .. } => Err(windows_error(
+            "Direct3D 12 vertex output export does not apply to generic programs",
+        )),
+        ShaderBinding::Pipeline {
+            pipeline,
+            root_signature,
+        } => {
+            let pipeline_desc = capture
+                .pipelines
+                .get(&pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let bytecode = pipeline_bytecode(pipeline, TraceStage::Vertex, pipeline_desc)?;
+            let root = capture.root_signatures.get(&root_signature).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature.raw(),
+                },
+            )?;
+            if root.library.is_some() {
+                return Err(windows_error(format!(
+                    "Direct3D 12 root signature {} is created from a library and cannot be extended for vertex output export",
+                    root_signature.raw()
+                )));
+            }
+            let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
+            let (bytecode, output, uav_slot) = if lampas_shader::dxil::is_dxil_container(&bytecode)
+            {
+                let ir = super::dxc::disassemble_ir(&bytecode).map_err(windows_error)?;
+                let instrumented = lampas_shader::dxil::vsout::instrument(&ir, mapping, occupied)
+                    .map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 12 vertex output instrumentation: {error}"
+                    ))
+                })?;
+                (
+                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?,
+                    instrumented.output,
+                    instrumented.uav_slot,
+                )
+            } else {
+                let instrumented = lampas_shader::dxbc::vsout::instrument(
+                    &bytecode, mapping, occupied,
+                )
+                .map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 12 vertex output instrumentation: {error}"
+                    ))
+                })?;
+                (
+                    instrumented.bytecode,
+                    instrumented.output,
+                    instrumented.uav_slot,
+                )
+            };
+            let stride = u64::from(output.stride.max(1));
+            let buffer_bytes = slots
+                .checked_mul(stride)
+                .ok_or_else(|| windows_error("Direct3D 12 vertex output buffer size overflow"))?;
+            let plan = TracePlan {
+                event,
+                stage: TraceStage::Vertex,
+                pipeline,
+                invocation: Invocation::Vertex {
+                    vertex: 0,
+                    instance: 0,
+                },
+                capacity: 0,
+                instrumented: TracedShader {
+                    bytecode,
+                    points: Vec::new(),
+                    uav_slot,
+                    buffer_bytes: buffer_bytes.max(1),
+                    counter_offset: None,
+                },
+                target: TraceTarget::Pipeline {
+                    pipeline,
+                    root_signature,
+                    root_parameter,
+                },
+            };
+            Ok(VertexOutputPlan { output, plan })
+        }
+    }
+}
+
 pub(super) fn conclude_trace(plan: &TracePlan, bytes: &[u8]) -> Result<Trace, Error> {
     let (records, truncated) = decode_records(&plan.instrumented.points, bytes, plan.capacity)
         .map_err(|error| windows_error(format!("Direct3D 12 shader trace decoding: {error}")))?;

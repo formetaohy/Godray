@@ -1,5 +1,6 @@
 pub mod reflect;
 pub mod trace;
+pub mod vsout;
 
 mod checksum;
 mod mnemonics;

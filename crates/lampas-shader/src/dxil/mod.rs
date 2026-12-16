@@ -5,6 +5,7 @@ pub mod rdat;
 pub mod reflect;
 pub mod state;
 pub mod trace;
+pub mod vsout;
 
 pub fn is_dxil_container(code: &[u8]) -> bool {
     if code.len() < 32 || &code[..4] != b"DXBC" {

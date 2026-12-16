@@ -24,7 +24,7 @@ pub struct LibraryExport {
     pub stage: TraceStage,
 }
 
-fn module_start(lines: &[&str]) -> Result<usize> {
+pub(crate) fn module_start(lines: &[&str]) -> Result<usize> {
     lines
         .iter()
         .position(|line| line.starts_with("target datalayout"))
@@ -117,7 +117,7 @@ fn instrument_module(
     module.ensure_type("%dx.types.Handle = type { i8* }");
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
     let binding = major > 6 || (major == 6 && minor >= 6);
-    let handle_lines = module.handle_access(&trace_resource, binding, library)?;
+    let handle_lines = module.handle_access(&trace_resource, binding, library, "tr.")?;
     let guard = module.build_guard(entry_node, invocation)?;
     let type_defs = parse_type_defs(&module.body);
     let mut emitter = Emitter {
@@ -157,7 +157,7 @@ fn instrument_module(
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum IrType {
+pub(crate) enum IrType {
     Void,
     Bool,
     Int(u32),
@@ -171,7 +171,7 @@ enum IrType {
 }
 
 impl IrType {
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         match self {
             Self::Void => "void".to_owned(),
             Self::Bool => "i1".to_owned(),
@@ -201,22 +201,22 @@ enum TypeDef {
     Unknown,
 }
 
-struct TraceResource {
-    slot: u32,
-    range_id: u32,
-    library_symbol: Option<String>,
+pub(crate) struct TraceResource {
+    pub(crate) slot: u32,
+    pub(crate) range_id: u32,
+    pub(crate) library_symbol: Option<String>,
 }
 
-struct EntryPoint {
-    node: u32,
-    symbol: String,
-    export_name: String,
+pub(crate) struct EntryPoint {
+    pub(crate) node: u32,
+    pub(crate) symbol: String,
+    pub(crate) export_name: String,
 }
 
-struct ModuleText {
-    body: Vec<String>,
+pub(crate) struct ModuleText {
+    pub(crate) body: Vec<String>,
     named: Vec<(String, String)>,
-    numbered: BTreeMap<u32, String>,
+    pub(crate) numbered: BTreeMap<u32, String>,
     next_metadata: u32,
     next_attribute: u32,
     new_declarations: Vec<String>,
@@ -226,7 +226,7 @@ struct ModuleText {
 }
 
 impl ModuleText {
-    fn parse(lines: &[&str]) -> Result<Self> {
+    pub(crate) fn parse(lines: &[&str]) -> Result<Self> {
         let mut body = Vec::new();
         let mut named = Vec::new();
         let mut numbered = BTreeMap::new();
@@ -276,21 +276,21 @@ impl ModuleText {
         })
     }
 
-    fn add_node(&mut self, value: String) -> u32 {
+    pub(crate) fn add_node(&mut self, value: String) -> u32 {
         let id = self.next_metadata;
         self.next_metadata += 1;
         self.numbered.insert(id, value);
         id
     }
 
-    fn node(&self, id: u32) -> Result<&str> {
+    pub(crate) fn node(&self, id: u32) -> Result<&str> {
         self.numbered
             .get(&id)
             .map(String::as_str)
             .ok_or(Error::DxilMalformed("metadata reference outside table"))
     }
 
-    fn set_node(&mut self, id: u32, value: String) -> Result<()> {
+    pub(crate) fn set_node(&mut self, id: u32, value: String) -> Result<()> {
         let slot = self
             .numbered
             .get_mut(&id)
@@ -299,14 +299,14 @@ impl ModuleText {
         Ok(())
     }
 
-    fn named_value(&self, name: &str) -> Option<&str> {
+    pub(crate) fn named_value(&self, name: &str) -> Option<&str> {
         self.named
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
 
-    fn set_named(&mut self, name: &str, value: String) {
+    pub(crate) fn set_named(&mut self, name: &str, value: String) {
         if let Some((_, existing)) = self.named.iter_mut().find(|(key, _)| key == name) {
             *existing = value;
         } else {
@@ -314,7 +314,7 @@ impl ModuleText {
         }
     }
 
-    fn entry_node_ids(&self) -> Result<Vec<u32>> {
+    pub(crate) fn entry_node_ids(&self) -> Result<Vec<u32>> {
         let value = self
             .named_value("dx.entryPoints")
             .ok_or(Error::DxilMalformed("missing dx.entryPoints metadata"))?;
@@ -329,7 +329,7 @@ impl ModuleText {
         Ok(nodes)
     }
 
-    fn entry_point_from_node(&self, node: u32) -> Result<Option<EntryPoint>> {
+    pub(crate) fn entry_point_from_node(&self, node: u32) -> Result<Option<EntryPoint>> {
         let fields = self.entry_fields(node)?;
         let function = fields.first().map(String::as_str).unwrap_or("null").trim();
         if function == "null" {
@@ -349,7 +349,7 @@ impl ModuleText {
         }))
     }
 
-    fn entry_stage(&self, entry: &EntryPoint) -> Result<Option<TraceStage>> {
+    pub(crate) fn entry_stage(&self, entry: &EntryPoint) -> Result<Option<TraceStage>> {
         let fields = self.entry_fields(entry.node)?;
         if let Some(properties) = fields.get(4).and_then(|token| reference_id(token)) {
             let operands = tuple_operands(self.node(properties)?)?;
@@ -380,7 +380,7 @@ impl ModuleText {
         })
     }
 
-    fn library_entry(&self, export: &str, stage: TraceStage) -> Result<EntryPoint> {
+    pub(crate) fn library_entry(&self, export: &str, stage: TraceStage) -> Result<EntryPoint> {
         let mut mismatch = None;
         let mut seen = Vec::new();
         for node in self.entry_node_ids()? {
@@ -411,11 +411,11 @@ impl ModuleText {
         )))
     }
 
-    fn entry_fields(&self, node: u32) -> Result<Vec<String>> {
+    pub(crate) fn entry_fields(&self, node: u32) -> Result<Vec<String>> {
         tuple_operands(self.node(node)?)
     }
 
-    fn set_entry_field(&mut self, node: u32, field: usize, value: String) -> Result<()> {
+    pub(crate) fn set_entry_field(&mut self, node: u32, field: usize, value: String) -> Result<()> {
         let mut fields = self.entry_fields(node)?;
         if fields.len() <= field {
             fields.resize(field + 1, "null".to_owned());
@@ -424,7 +424,7 @@ impl ModuleText {
         self.set_node(node, tuple(&fields))
     }
 
-    fn ensure_type(&mut self, definition: &str) {
+    pub(crate) fn ensure_type(&mut self, definition: &str) {
         let name = definition.split(" = ").next().unwrap_or(definition);
         if self.body.iter().any(|line| {
             line.strip_prefix(name)
@@ -436,7 +436,7 @@ impl ModuleText {
         self.type_insert += 1;
     }
 
-    fn attribute_group(&mut self, attributes: &str) -> u32 {
+    pub(crate) fn attribute_group(&mut self, attributes: &str) -> u32 {
         let expected = format!("{{ {attributes} }}");
         for line in &self.body {
             if let Some(rest) = line.strip_prefix("attributes #")
@@ -467,7 +467,7 @@ impl ModuleText {
         id
     }
 
-    fn ensure_declaration(&mut self, prototype: &str, attributes: &str) {
+    pub(crate) fn ensure_declaration(&mut self, prototype: &str, attributes: &str) {
         let Some(symbol) = declaration_symbol(prototype) else {
             return;
         };
@@ -487,7 +487,11 @@ impl ModuleText {
         self.new_declarations.push(format!("{prototype} #{group}"));
     }
 
-    fn signature_elements(&self, entry_node: u32) -> Result<(Option<u32>, Vec<SignatureElement>)> {
+    pub(crate) fn signature_elements(
+        &self,
+        entry_node: u32,
+        list: usize,
+    ) -> Result<(Option<u32>, Vec<SignatureElement>)> {
         let fields = self.entry_fields(entry_node)?;
         let signature = fields.get(2).and_then(|token| reference_id(token));
         let Some(signature_id) = signature else {
@@ -495,7 +499,7 @@ impl ModuleText {
         };
         let signature_fields = tuple_operands(self.node(signature_id)?)?;
         let input_list = signature_fields
-            .first()
+            .get(list)
             .and_then(|token| reference_id(token));
         let Some(list_id) = input_list else {
             return Ok((Some(signature_id), Vec::new()));
@@ -525,14 +529,14 @@ impl ModuleText {
         Ok((Some(signature_id), elements))
     }
 
-    fn ensure_signature_element(
+    pub(crate) fn ensure_signature_element(
         &mut self,
         entry_node: u32,
         semantic: &str,
         template: &[&str],
         required_mask: u32,
     ) -> Result<u32> {
-        let (signature_id, elements) = self.signature_elements(entry_node)?;
+        let (signature_id, elements) = self.signature_elements(entry_node, 0)?;
         if let Some(element) = elements.iter().find(|element| element.name == semantic) {
             let sig_id = element.sig_id;
             let usage_token = element
@@ -636,7 +640,7 @@ impl ModuleText {
         Ok(sig_id)
     }
 
-    fn profile_name(&self) -> Option<String> {
+    pub(crate) fn profile_name(&self) -> Option<String> {
         let model = self.named_value("dx.shaderModel")?;
         let mut operands = tuple_operands(model).ok()?;
         if operands.len() < 3
@@ -650,11 +654,11 @@ impl ModuleText {
             .map(str::to_owned)
     }
 
-    fn is_library(&self) -> bool {
+    pub(crate) fn is_library(&self) -> bool {
         self.profile_name().as_deref() == Some("lib")
     }
 
-    fn add_trace_uav(
+    pub(crate) fn add_trace_uav(
         &mut self,
         entry_node: u32,
         reserved_uav_slots: u32,
@@ -782,11 +786,12 @@ impl ModuleText {
         })
     }
 
-    fn handle_access(
+    pub(crate) fn handle_access(
         &mut self,
         resource: &TraceResource,
         binding: bool,
         library: bool,
+        prefix: &str,
     ) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         if library {
@@ -859,10 +864,13 @@ impl ModuleText {
                 resource.range_id, resource.slot
             ));
         }
+        for line in &mut lines {
+            *line = line.replace("%tr.", &format!("%{prefix}"));
+        }
         Ok(lines)
     }
 
-    fn shader_model(&self) -> (u32, u32) {
+    pub(crate) fn shader_model(&self) -> (u32, u32) {
         let Some(model) = self.named_value("dx.shaderModel") else {
             return (6, 0);
         };
@@ -888,7 +896,11 @@ impl ModuleText {
         (major, minor)
     }
 
-    fn ensure_shader_flags(&mut self, entry_node: u32, invocation: Invocation) -> Result<()> {
+    pub(crate) fn ensure_shader_flags(
+        &mut self,
+        entry_node: u32,
+        invocation: Invocation,
+    ) -> Result<()> {
         let mut required = 1u64 << 4;
         if matches!(
             invocation,
@@ -916,7 +928,7 @@ impl ModuleText {
         Ok(())
     }
 
-    fn ensure_entry_flags(&mut self, entry_node: u32, required: u64) -> Result<()> {
+    pub(crate) fn ensure_entry_flags(&mut self, entry_node: u32, required: u64) -> Result<()> {
         let fields = self.entry_fields(entry_node)?;
         let properties = fields.get(4).cloned().unwrap_or_else(|| "null".to_owned());
         if properties == "null" {
@@ -951,7 +963,11 @@ impl ModuleText {
         Ok(())
     }
 
-    fn build_guard(&mut self, entry_node: u32, invocation: Invocation) -> Result<Vec<String>> {
+    pub(crate) fn build_guard(
+        &mut self,
+        entry_node: u32,
+        invocation: Invocation,
+    ) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         let mut conditions = Vec::new();
         match invocation {
@@ -1344,7 +1360,7 @@ impl ModuleText {
         Ok(())
     }
 
-    fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> String {
         let insert = self
             .body
             .iter()
@@ -1377,11 +1393,11 @@ impl ModuleText {
     }
 }
 
-struct SignatureElement {
-    sig_id: u32,
-    name: String,
-    node: u32,
-    fields: Vec<String>,
+pub(crate) struct SignatureElement {
+    pub(crate) sig_id: u32,
+    pub(crate) name: String,
+    pub(crate) node: u32,
+    pub(crate) fields: Vec<String>,
 }
 
 fn append_trace_block(body: &mut Vec<String>, code: Vec<String>, index: &mut u32) -> String {
@@ -1397,7 +1413,7 @@ fn append_trace_block(body: &mut Vec<String>, code: Vec<String>, index: &mut u32
     format!("%tr.skip.{id}")
 }
 
-fn label_comment_number(trimmed: &str) -> Option<u32> {
+pub(crate) fn label_comment_number(trimmed: &str) -> Option<u32> {
     let rest = trimmed.strip_prefix("; <label>:")?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
@@ -1412,7 +1428,7 @@ fn replace_label_comment_number(line: &str, number: u32) -> String {
     format!("{indent}; <label>:{number}{}", &rest[digits..])
 }
 
-fn is_terminator(trimmed: &str) -> bool {
+pub(crate) fn is_terminator(trimmed: &str) -> bool {
     trimmed.starts_with("br ")
         || trimmed.starts_with("switch ")
         || trimmed.starts_with("unreachable")
@@ -1822,16 +1838,16 @@ fn renumber_numbers(text: &str, mapping: &BTreeMap<u32, u32>) -> String {
     out
 }
 
-fn metadata_string(token: &str) -> Option<&str> {
+pub(crate) fn metadata_string(token: &str) -> Option<&str> {
     let inner = token.strip_prefix("!\"")?.strip_suffix('"')?;
     Some(inner)
 }
 
-fn parse_tagged_u32(token: &str) -> Option<u32> {
+pub(crate) fn parse_tagged_u32(token: &str) -> Option<u32> {
     token.split_whitespace().nth(1)?.parse().ok()
 }
 
-fn entry_export_name(raw: &str) -> String {
+pub(crate) fn entry_export_name(raw: &str) -> String {
     let text = raw
         .strip_prefix('\u{1}')
         .or_else(|| raw.strip_prefix("\\01"))
@@ -1865,7 +1881,7 @@ fn shader_kind_stage(kind: u32) -> Option<TraceStage> {
     })
 }
 
-fn reference_id(token: &str) -> Option<u32> {
+pub(crate) fn reference_id(token: &str) -> Option<u32> {
     let rest = token.trim().strip_prefix('!')?;
     if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -1873,11 +1889,11 @@ fn reference_id(token: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
-fn tuple(operands: &[String]) -> String {
+pub(crate) fn tuple(operands: &[String]) -> String {
     format!("!{{{}}}", operands.join(", "))
 }
 
-fn tuple_operands(value: &str) -> Result<Vec<String>> {
+pub(crate) fn tuple_operands(value: &str) -> Result<Vec<String>> {
     let trimmed = value.trim();
     let rest = trimmed
         .strip_prefix("!{")
@@ -1886,7 +1902,7 @@ fn tuple_operands(value: &str) -> Result<Vec<String>> {
     Ok(split_top_level(rest))
 }
 
-fn split_top_level(text: &str) -> Vec<String> {
+pub(crate) fn split_top_level(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut start = 0usize;
     let mut depth = 0i32;
@@ -1924,7 +1940,7 @@ fn split_top_level(text: &str) -> Vec<String> {
     tokens
 }
 
-fn function_symbol(text: &str) -> Option<String> {
+pub(crate) fn function_symbol(text: &str) -> Option<String> {
     let index = text.find('@')?;
     let rest = &text[index + 1..];
     if let Some(stripped) = rest.strip_prefix('"') {
@@ -1937,14 +1953,14 @@ fn function_symbol(text: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-fn declaration_symbol(line: &str) -> Option<String> {
+pub(crate) fn declaration_symbol(line: &str) -> Option<String> {
     let index = line.find('@')?;
     let rest = &line[index + 1..];
     let end = rest.find('(')?;
     Some(rest[..end].to_owned())
 }
 
-fn function_definition_symbol(line: &str) -> Option<String> {
+pub(crate) fn function_definition_symbol(line: &str) -> Option<String> {
     if !line.starts_with("define ") {
         return None;
     }
@@ -1980,7 +1996,7 @@ fn matching_delimiter(bytes: &[u8], open_index: usize, open: u8, close: u8) -> O
     None
 }
 
-fn parse_type(input: &str) -> Option<(IrType, &str)> {
+pub(crate) fn parse_type(input: &str) -> Option<(IrType, &str)> {
     let s = input.trim_start();
     if s.is_empty() {
         return None;
