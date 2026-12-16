@@ -14,6 +14,7 @@ pub mod order;
 pub mod span;
 pub mod sparse;
 pub mod stream;
+pub mod streamgeom;
 pub mod tessgen;
 pub mod tessgeom;
 pub mod timing;

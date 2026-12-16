@@ -554,10 +554,14 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         Command::Geometry {
             capture,
             event,
+            validate,
             instance,
             sub,
             first,
             count,
+            out,
+            cage,
+            force,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -566,7 +570,17 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d11::geometry_text(
-                &data, index, *event, *instance, *sub, *first, *count,
+                &data,
+                index,
+                *event,
+                *validate,
+                *instance,
+                *sub,
+                *first,
+                *count,
+                out.as_deref(),
+                *cage,
+                *force,
             )?))
         }
         Command::Pipelines { capture } => {

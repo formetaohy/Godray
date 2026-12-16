@@ -1,5 +1,6 @@
 mod capture;
 mod content;
+pub mod mesh;
 mod msaa;
 mod replay;
 mod trace;
@@ -9,6 +10,7 @@ pub(crate) use capture::{
     ORIGINAL_CREATE_DEVICE, ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN, attach,
     create_device_and_swap_chain_hook, create_device_hook,
 };
+pub use mesh::capture_mesh;
 pub use replay::{profile, read_stream_output_vertices, replay};
 pub use trace::shader_trace;
 

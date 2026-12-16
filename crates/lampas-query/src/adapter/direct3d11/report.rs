@@ -873,15 +873,30 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn geometry_text(
     capture: &Capture,
     frame: u32,
     event: u32,
+    validate: bool,
     instance: u32,
     sub: Option<u32>,
     first: u32,
     count: Option<u32>,
+    out: Option<&std::path::Path>,
+    cage: bool,
+    force: bool,
 ) -> Result<String, Error> {
+    if cage && out.is_none() {
+        return Err(Error::UnsupportedQuery(
+            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
+        ));
+    }
+    if let Some(out) = out {
+        return crate::adapter::direct3d11::mesh::export_obj_text(
+            capture, frame, event, validate, instance, out, cage, force,
+        );
+    }
     let mut buffers = EventBuffers::new(capture, frame, event);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
     let contents = geometry_contents(&mut buffers, &input)?;

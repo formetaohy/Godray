@@ -23,8 +23,19 @@ use crate::windows::{
     ReplayVariantKind, ValidationReport,
 };
 
-fn windows_error(message: impl Into<String>) -> Error {
+pub(super) fn windows_error(message: impl Into<String>) -> Error {
     Error::Windows(message.into())
+}
+
+pub(super) fn execute_frame(
+    scene: &mut Scene,
+    capture: &Capture,
+    commands: &[md::Command],
+) -> Result<(), Error> {
+    let context = scene.context.clone();
+    scene.execute_commands(capture, &context, commands, None, None, None)?;
+    flush_context(&context);
+    Ok(())
 }
 
 const SHARED_RESOURCE_FLAGS: u32 = 0x2 | 0x100 | 0x800 | 0x100000 | 0x200000;
@@ -1306,7 +1317,7 @@ impl Scene {
         Ok(())
     }
 
-    fn resource_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
+    pub(super) fn resource_raw(&self, id: ObjectId) -> Result<*mut std::ffi::c_void, Error> {
         self.resources
             .get(&id)
             .map(|(_, handle)| handle.raw())
