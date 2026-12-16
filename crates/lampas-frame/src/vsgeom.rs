@@ -130,7 +130,7 @@ fn read_slot(slot: &VertexSlot, region: &[u8]) -> Vec<f64> {
 pub fn slot_of(mapping: &VertexMapping, instance_rel: u32, rel_vertex: u32) -> u32 {
     instance_rel
         .wrapping_mul(mapping.span.max(1))
-        .wrapping_add(rel_vertex)
+        .wrapping_add(rel_vertex.wrapping_sub(mapping.vertex_base))
 }
 
 fn split_runs(stream: &[u32], restart: bool) -> Vec<Vec<u32>> {

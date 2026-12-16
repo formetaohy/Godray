@@ -177,7 +177,7 @@ fn pipeline_bytecode(
     Ok(bytecode.to_vec())
 }
 
-enum ShaderBinding {
+pub(super) enum ShaderBinding {
     Pipeline {
         pipeline: ObjectId,
         root_signature: ObjectId,
@@ -216,7 +216,7 @@ fn find_captured_program(
         })
 }
 
-fn scan_binding(
+pub(super) fn scan_binding(
     capture: &crate::file::Capture,
     commands: &[&md::Command],
     index: usize,
@@ -1598,7 +1598,7 @@ fn mark_uav_range(occupied: &mut u32, base: u32, count: u32) {
     }
 }
 
-fn inspect_root_signature(blob: &[u8]) -> Result<(u32, u32), Error> {
+pub(super) fn inspect_root_signature(blob: &[u8]) -> Result<(u32, u32), Error> {
     let deserializer = deserializer(blob)?;
     let pointer = unsafe { deserializer.GetUnconvertedRootSignatureDesc() };
     if pointer.is_null() {

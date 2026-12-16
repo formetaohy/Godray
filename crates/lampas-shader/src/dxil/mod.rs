@@ -1,9 +1,11 @@
 pub mod bitcode;
+pub mod meshout;
 pub mod metadata;
 pub mod module;
 pub mod rdat;
 pub mod reflect;
 pub mod state;
+pub mod text;
 pub mod trace;
 
 pub fn is_dxil_container(code: &[u8]) -> bool {

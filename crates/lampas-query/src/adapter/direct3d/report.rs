@@ -905,6 +905,79 @@ fn descriptor_text(capture: &Capture, frame: u32, reference: md::DescriptorRef) 
     }
 }
 
+fn export_obj_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    instance: u32,
+    out: &Path,
+    force: bool,
+) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    let extraction = lampas_direct3d::windows::mesh_capture(capture, frame, event, false)
+        .map_err(|error| d3d12_error(format!("mesh capture: {error}")))?;
+    let plan = &extraction.plan;
+    let output = lampas_frame::dxmesh::vertex_output(&plan.instrumented.output);
+    let mapping = lampas_frame::dxmesh::mapping(plan.span, plan.vertex_base, plan.instance_base);
+    let (topology, patch_points) = lampas_frame::dxmesh::export_topology(plan.topology)
+        .map_err(|error| d3d12_error(format!("mesh export topology: {error}")))?;
+    let mut stream = Vec::new();
+    if plan.indexed {
+        let width = if plan.index_format16 { 2usize } else { 4usize };
+        for ordinal in 0..plan.vertex_count {
+            let start = (plan.first_index as usize + ordinal as usize) * width;
+            let bytes = plan
+                .index_bytes
+                .get(start..start + width)
+                .ok_or_else(|| d3d12_error("mesh export index stream is truncated"))?;
+            let raw = if width == 2 {
+                u32::from(u16::from_le_bytes(bytes.try_into().expect("two bytes")))
+            } else {
+                u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+            };
+            let cut = plan.strip_cut != 0
+                && ((width == 2 && raw == 0xffff) || (width == 4 && raw == u32::MAX));
+            stream.push(if cut { u32::MAX } else { raw });
+        }
+    }
+    let draw = lampas_frame::vsgeom::VsDraw {
+        sub: 0,
+        indexed: plan.indexed,
+        vertex_count: plan.vertex_count,
+        index_count: plan.vertex_count,
+        instance_count: plan.instance_count,
+        first_vertex: plan.first_vertex,
+        first_index: plan.first_index,
+        vertex_offset: plan.base_vertex,
+        first_instance: plan.instance_base,
+        index: stream,
+    };
+    let export = lampas_frame::vsgeom::decode_export_mesh(
+        &output,
+        &extraction.bytes,
+        &mapping,
+        topology,
+        plan.strip_cut != 0 && plan.indexed,
+        &[draw],
+        instance,
+        patch_points,
+    )
+    .map_err(|error| d3d12_error(format!("mesh export: {error}")))?;
+    let text_obj = export.write_obj();
+    crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "wrote {} {} obj vertices={} primitives={} instances={}",
+        out.display(),
+        crate::adapter::format::bytes(text_obj.len() as u64),
+        export.position.len(),
+        export.primitive.len(),
+        plan.instance_count
+    );
+    Ok(text)
+}
+
 pub fn geometry_text(
     capture: &Capture,
     frame: u32,
@@ -913,7 +986,12 @@ pub fn geometry_text(
     sub: Option<u32>,
     first: u32,
     count: Option<u32>,
+    out: Option<&Path>,
+    force: bool,
 ) -> Result<String, Error> {
+    if let Some(out) = out {
+        return export_obj_text(capture, frame, event, instance, out, force);
+    }
     let mut buffers = EventBuffers::new(capture, frame, event);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
     let contents = geometry_contents(&mut buffers, &input)?;
