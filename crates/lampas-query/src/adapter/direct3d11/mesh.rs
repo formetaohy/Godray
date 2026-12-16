@@ -5,19 +5,6 @@ use lampas_direct3d::d3d11::Capture;
 
 use super::super::Error;
 
-#[cfg(windows)]
-fn stream_topology(
-    primitive: lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind,
-) -> lampas_frame::streamgeom::StreamTopology {
-    use lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind;
-    use lampas_frame::streamgeom::StreamTopology;
-    match primitive {
-        StreamPrimitiveKind::Point => StreamTopology::PointList,
-        StreamPrimitiveKind::Line => StreamTopology::LineList,
-        StreamPrimitiveKind::Triangle => StreamTopology::TriangleList,
-    }
-}
-
 #[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)]
 pub fn export_obj_text(
@@ -50,12 +37,6 @@ pub fn export_obj_text(
     let extraction =
         lampas_direct3d::windows::capture_mesh_d3d11(capture, frame, event, validate, cage)
             .map_err(|error| Error::UnsupportedQuery(format!("post-transform capture: {error}")))?;
-    if instance >= extraction.instances {
-        return Err(Error::UnsupportedQuery(format!(
-            "event {event} draws {} instance(s); pass --instance with a value below {}",
-            extraction.instances, extraction.instances
-        )));
-    }
     let output =
         lampas_frame::streamgeom::stream_vertex_output(&extraction.signature, &extraction.layout);
     let export = if cage {
@@ -69,8 +50,6 @@ pub fn export_obj_text(
             &extraction.bytes,
             extraction.vertices,
             control_points,
-            extraction.instances,
-            instance,
         )
         .map_err(|error| Error::UnsupportedQuery(format!("control cage export: {error}")))?
     } else {
@@ -78,8 +57,9 @@ pub fn export_obj_text(
             &output,
             &extraction.bytes,
             extraction.vertices,
-            stream_topology(extraction.primitive.kind),
-            extraction.vertices_per_instance,
+            extraction.primitive.kind.vertices(),
+            u64::from(extraction.primitives_per_instance)
+                * u64::from(extraction.primitive.kind.vertices()),
             extraction.instances,
             instance,
         )

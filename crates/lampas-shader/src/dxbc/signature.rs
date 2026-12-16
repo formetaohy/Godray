@@ -105,58 +105,25 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
     if offset < 8 {
         return Err(Error::DxbcMalformed("signature element offset is invalid"));
     }
-    fn field_offset(stride: usize, record: usize, field: usize) -> usize {
-        if stride == 32 {
-            if field == 0 {
-                record + 4
-            } else {
-                record + 4 + field * 4
-            }
-        } else {
-            record + field * 4
-        }
-    }
-    fn valid_layout(chunk: &[u8], offset: usize, count: usize, stride: usize) -> bool {
-        let array_end = match offset.checked_add(count.saturating_mul(stride)) {
-            Some(end) => end,
-            None => return false,
-        };
-        if array_end > chunk.len() {
-            return false;
-        }
-        let first_name = read_u32(chunk, field_offset(stride, offset, 0)).unwrap_or(0) as usize;
-        if first_name != array_end {
-            return false;
-        }
-        for index in 0..count {
-            let record = offset + index * stride;
-            let name_offset = match read_u32(chunk, field_offset(stride, record, 0)) {
-                Ok(value) => value as usize,
-                Err(_) => return false,
-            };
-            if name_offset < array_end {
-                return false;
-            }
-            if read_string(chunk, name_offset as u32).is_err() {
-                return false;
-            }
-        }
-        true
-    }
     let element_size = if count == 0 {
         24usize
     } else {
-        match (
-            valid_layout(chunk, offset, count, 24),
-            valid_layout(chunk, offset, count, 32),
-        ) {
-            (true, false) => 24,
-            (false, true) => 32,
-            (true, true) | (false, false) => {
+        let name_offset = read_u32(chunk, offset)? as usize;
+        if name_offset < offset {
+            return Err(Error::DxbcMalformed(
+                "signature name precedes the element array",
+            ));
+        }
+        let span = name_offset - offset;
+        if count > 1 {
+            if !span.is_multiple_of(count) {
                 return Err(Error::DxbcMalformed(
-                    "signature element stride is ambiguous",
+                    "signature element stride is indeterminate",
                 ));
             }
+            span / count
+        } else {
+            24
         }
     };
     if element_size != 24 && element_size != 32 {
@@ -179,19 +146,19 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
         if end > chunk.len() {
             return Err(Error::DxbcMalformed("truncated signature element"));
         }
-        let (stream, name_base) = if element_size == 32 {
-            (read_u32(chunk, base)?, base + 4)
-        } else {
-            (0, base)
-        };
-        let name_offset = read_u32(chunk, name_base)?;
-        let index32 = read_u32(chunk, name_base + 4)?;
-        let system_value = read_u32(chunk, name_base + 8)?;
-        let component = component_kind(read_u32(chunk, name_base + 12)?)?;
-        let register = read_u32(chunk, name_base + 16)?;
-        let packed = read_u32(chunk, name_base + 20)?;
+        let name_offset = read_u32(chunk, base)?;
+        let index32 = read_u32(chunk, base + 4)?;
+        let system_value = read_u32(chunk, base + 8)?;
+        let component = component_kind(read_u32(chunk, base + 12)?)?;
+        let register = read_u32(chunk, base + 16)?;
+        let packed = read_u32(chunk, base + 20)?;
         let mask = (packed & 0xff) as u8;
         let written_mask = ((packed >> 8) & 0xff) as u8;
+        let stream = if element_size >= 32 {
+            read_u32(chunk, base + 24).unwrap_or(0)
+        } else {
+            0
+        };
         parameter.push(SignatureParameter {
             semantic: read_string(chunk, name_offset)?,
             index: index32,
@@ -318,9 +285,7 @@ pub fn stream_output_layout(signature: &Signature) -> Result<StreamOutputLayout>
                 parameter.register
             )));
         }
-        let written_valid =
-            parameter.written_mask != 0 && parameter.written_mask & !parameter.mask == 0;
-        let mask = if written_valid {
+        let mask = if parameter.written_mask != 0 {
             parameter.written_mask
         } else {
             parameter.mask
@@ -507,7 +472,7 @@ mod tests {
 
     #[test]
     fn stream_output_layout_uses_written_mask_and_advances_by_width() {
-        let payload = signature_chunk(&[(0, 0, 0, 3, 0, 0x7, 0x6)], &["DATA"]);
+        let payload = signature_chunk(&[(0, 0, 0, 3, 0, 0x9, 0x6)], &["DATA"]);
         let signature = parse_signature(&payload).expect("signature parses");
         let layout = stream_output_layout(&signature).expect("layout");
         let attribute = vertex_attributes(&signature, &layout);
