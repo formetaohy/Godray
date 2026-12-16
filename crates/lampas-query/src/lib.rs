@@ -1,3 +1,4 @@
+pub mod acceleration;
 pub mod frame;
 pub mod geometry;
 pub mod history;

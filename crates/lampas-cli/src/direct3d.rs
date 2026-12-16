@@ -621,6 +621,28 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             )?;
             Ok(Some(crate::report::shader_trace(&trace)))
         }
+        Command::Acceleration {
+            capture,
+            event,
+            id,
+            out,
+            force,
+            frame,
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            Ok(Some(lampas_query_adapter::direct3d::acceleration_text(
+                &data,
+                index,
+                *event,
+                *id,
+                out.as_deref(),
+                *force,
+            )?))
+        }
         Command::History {
             capture,
             x,

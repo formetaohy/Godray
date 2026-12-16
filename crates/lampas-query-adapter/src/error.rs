@@ -7,6 +7,16 @@ pub enum Error {
     #[error("{0}")]
     GeometryQuery(#[from] lampas_query::geometry::Error),
     #[error("{0}")]
+    AccelerationQuery(#[from] lampas_query::acceleration::Error),
+    #[error(
+        "top-level instance references acceleration structure address 0x{reference:x}, which resolves to no captured structure"
+    )]
+    AccelerationInstanceReference { reference: u64 },
+    #[error(
+        "acceleration structure {id}@{offset} referenced by a top-level instance was not built in this frame"
+    )]
+    AccelerationReferencedStructure { id: u32, offset: u64 },
+    #[error("{0}")]
     VulkanGeometry(#[from] lampas_frame::geometry::Error),
     #[error("{0}")]
     MeshGeometry(#[from] lampas_frame::meshgeom::Error),

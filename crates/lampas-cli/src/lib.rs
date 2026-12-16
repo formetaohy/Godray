@@ -573,6 +573,23 @@ enum Command {
         )]
         frame: Option<u32>,
     },
+    #[command(about = "Inspect and export ray tracing acceleration structures")]
+    Acceleration {
+        capture: PathBuf,
+        #[arg(long, help = "Only show structures built by this event")]
+        event: Option<u32>,
+        #[arg(long, help = "Only show the acceleration structure with this id")]
+        id: Option<u32>,
+        #[arg(long, help = "Write selected triangles as a Wavefront OBJ file")]
+        out: Option<PathBuf>,
+        #[arg(long, help = "Overwrite the destination file if it already exists")]
+        force: bool,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "Trace every event that wrote one pixel")]
     History {
         capture: PathBuf,
@@ -1232,6 +1249,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Usage { .. }
         | Command::Stack { .. }
         | Command::Geometry { .. }
+        | Command::Acceleration { .. }
         | Command::History { .. }
         | Command::Pipelines { .. }
         | Command::Submissions { .. }

@@ -708,6 +708,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
         }
         Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
         Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
+        Command::Acceleration { capture, .. } => unsupported_if_metal(capture, "acceleration"),
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Capture { .. }
         | Command::Layer { .. }

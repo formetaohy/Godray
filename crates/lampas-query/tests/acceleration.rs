@@ -1,0 +1,479 @@
+use std::collections::BTreeMap;
+
+use lampas_core::ObjectId;
+use lampas_image::PixelFormat;
+use lampas_query::acceleration::{
+    AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Error, GeometryInput, IndexBuffer,
+    IndexFormat, Input, InstancesInput, StructureInput, StructureKey, StructureKind,
+    TriangleGeometryInput,
+};
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn key(raw: u32, offset: u64) -> StructureKey {
+    StructureKey {
+        id: id(raw),
+        offset,
+    }
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn transform(rows: [[f32; 4]; 3]) -> Vec<u8> {
+    rows.into_iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn instance(
+    rows: [[f32; 4]; 3],
+    custom: u32,
+    mask: u8,
+    sbt: u32,
+    flags: u8,
+    reference: u64,
+) -> Vec<u8> {
+    let mut bytes = transform(rows);
+    bytes.extend_from_slice(&(custom | (u32::from(mask) << 24)).to_le_bytes());
+    bytes.extend_from_slice(&(sbt | (u32::from(flags) << 24)).to_le_bytes());
+    bytes.extend_from_slice(&reference.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn decodes_indexed_triangles_with_range_semantics_and_transform() {
+    let vertex_bytes = floats(&[
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 2.0, 0.0, 0.0,
+    ]);
+    let index_bytes: Vec<u8> = [9u16, 9, 0, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut contents = BTreeMap::new();
+    contents.insert(id(1), vertex_bytes);
+    contents.insert(id(2), index_bytes);
+    contents.insert(
+        id(3),
+        transform([
+            [2.0, 0.0, 0.0, 10.0],
+            [0.0, 2.0, 0.0, 20.0],
+            [0.0, 0.0, 2.0, 30.0],
+        ]),
+    );
+    let input = Input {
+        frame: 1,
+        structures: vec![StructureInput {
+            event: 7,
+            key: key(5, 0),
+            kind: StructureKind::BottomLevel,
+            flags: 3,
+            geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
+                flags: 1,
+                vertex: Some(BufferStride {
+                    buffer: id(1),
+                    offset: 0,
+                    stride: 12,
+                }),
+                vertex_format: PixelFormat::R32G32B32Sfloat,
+                index: Some(IndexBuffer {
+                    slice: BufferSlice {
+                        buffer: id(2),
+                        offset: 0,
+                    },
+                    format: IndexFormat::U16,
+                }),
+                transform: Some(BufferSlice {
+                    buffer: id(3),
+                    offset: 0,
+                }),
+                primitive_count: 1,
+                primitive_offset: 4,
+                first_vertex: 1,
+                transform_offset: 0,
+                indirect: false,
+            })],
+            instances: None,
+        }],
+        address_space: Vec::new(),
+        references: BTreeMap::new(),
+    };
+    let scene = input.decode(&contents).unwrap();
+    assert_eq!(scene.frame, 1);
+    let structure = &scene.structures[0];
+    assert_eq!(structure.event, 7);
+    assert_eq!(structure.key, key(5, 0));
+    assert_eq!(structure.flags, 3);
+    let lampas_query::acceleration::Geometry::Triangles(triangles) = &structure.geometries[0]
+    else {
+        panic!("expected triangles");
+    };
+    assert_eq!(triangles.triangles.len(), 1);
+    let vertices = triangles.triangles[0].vertices;
+    assert_eq!(vertices[0], [12.0, 20.0, 30.0]);
+    assert_eq!(vertices[1], [10.0, 22.0, 30.0]);
+    assert_eq!(vertices[2], [12.0, 22.0, 30.0]);
+}
+
+#[test]
+fn decodes_two_component_and_normalized_vertex_formats() {
+    let mut contents = BTreeMap::new();
+    let mut half = Vec::new();
+    for value in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+        let bits = half_to_bits(value);
+        half.extend_from_slice(&bits.to_le_bytes());
+    }
+    contents.insert(id(1), half);
+    contents.insert(id(2), vec![0, 255, 0, 0, 255, 0, 0, 255, 0]);
+    let input = Input {
+        structures: vec![StructureInput {
+            event: 1,
+            key: key(10, 0),
+            kind: StructureKind::BottomLevel,
+            flags: 0,
+            geometries: vec![
+                GeometryInput::Triangles(TriangleGeometryInput {
+                    flags: 0,
+                    vertex: Some(BufferStride {
+                        buffer: id(1),
+                        offset: 0,
+                        stride: 4,
+                    }),
+                    vertex_format: PixelFormat::R16G16Sfloat,
+                    index: None,
+                    transform: None,
+                    primitive_count: 1,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                    indirect: false,
+                }),
+                GeometryInput::Triangles(TriangleGeometryInput {
+                    flags: 0,
+                    vertex: Some(BufferStride {
+                        buffer: id(2),
+                        offset: 0,
+                        stride: 3,
+                    }),
+                    vertex_format: PixelFormat::R8G8B8A8Unorm,
+                    index: None,
+                    transform: None,
+                    primitive_count: 1,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                    indirect: false,
+                }),
+            ],
+            instances: None,
+        }],
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    let lampas_query::acceleration::Geometry::Triangles(half) = &scene.structures[0].geometries[0]
+    else {
+        panic!("expected triangles");
+    };
+    assert_eq!(
+        half.triangles[0].vertices,
+        [[1.0, 2.0, 0.0], [3.0, 4.0, 0.0], [5.0, 6.0, 0.0]]
+    );
+    let lampas_query::acceleration::Geometry::Triangles(unorm) = &scene.structures[0].geometries[1]
+    else {
+        panic!("expected triangles");
+    };
+    assert_eq!(
+        unorm.triangles[0].vertices,
+        [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    );
+}
+
+fn half_to_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = (bits >> 13) & 0x3ff;
+    sign | ((exponent as u16) << 10) | mantissa as u16
+}
+
+#[test]
+fn decodes_aabbs_with_stride_and_offset() {
+    let mut contents = BTreeMap::new();
+    let mut bytes = floats(&[-1.0]);
+    bytes.extend_from_slice(&floats(&[-2.0, -3.0, 4.0, 5.0, 6.0, 0.0]));
+    bytes.extend_from_slice(&[0u8; 8]);
+    bytes.extend_from_slice(&floats(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+    contents.insert(id(4), bytes);
+    let input = Input {
+        structures: vec![StructureInput {
+            event: 2,
+            key: key(11, 0),
+            kind: StructureKind::BottomLevel,
+            flags: 0,
+            geometries: vec![GeometryInput::Aabbs(AabbGeometryInput {
+                flags: 2,
+                aabbs: Some(BufferStride {
+                    buffer: id(4),
+                    offset: 0,
+                    stride: 32,
+                }),
+                primitive_count: 2,
+                primitive_offset: 4,
+                indirect: false,
+            })],
+            instances: None,
+        }],
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    let lampas_query::acceleration::Geometry::Aabbs(aabbs) = &scene.structures[0].geometries[0]
+    else {
+        panic!("expected aabbs");
+    };
+    assert_eq!(aabbs.bounds.len(), 2);
+    assert_eq!(aabbs.bounds[0].min, [-2.0, -3.0, 4.0]);
+    assert_eq!(aabbs.bounds[0].max, [5.0, 6.0, 0.0]);
+    assert_eq!(aabbs.bounds[1].min, [1.0, 2.0, 3.0]);
+    assert_eq!(aabbs.bounds[1].max, [4.0, 5.0, 6.0]);
+}
+
+#[test]
+fn decodes_direct_and_reference_resolved_instances() {
+    let mut contents = BTreeMap::new();
+    let mut instances = instance(
+        [
+            [1.0, 0.0, 0.0, 5.0],
+            [0.0, 1.0, 0.0, 6.0],
+            [0.0, 0.0, 1.0, 7.0],
+        ],
+        0xabcdef,
+        0x7f,
+        0x12345,
+        4,
+        0x1000,
+    );
+    instances.extend(instance(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        1,
+        255,
+        0,
+        0,
+        0x2010,
+    ));
+    instances.extend(instance(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        2,
+        255,
+        0,
+        0,
+        0x3000,
+    ));
+    contents.insert(id(20), instances);
+    let input = Input {
+        structures: vec![StructureInput {
+            event: 9,
+            key: key(30, 0),
+            kind: StructureKind::TopLevel,
+            flags: 0,
+            geometries: Vec::new(),
+            instances: Some(InstancesInput {
+                data: BufferSlice {
+                    buffer: id(20),
+                    offset: 0,
+                },
+                count: 3,
+                primitive_offset: 0,
+                array_of_pointers: false,
+                indirect: false,
+            }),
+        }],
+        address_space: vec![AddressRange {
+            base: 0x2000,
+            size: 0x100,
+            resource: id(21),
+        }],
+        references: BTreeMap::from([(0x1000, key(1, 0))]),
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    let structure = &scene.structures[0];
+    assert_eq!(structure.kind, StructureKind::TopLevel);
+    assert_eq!(structure.instances.len(), 3);
+    let first = &structure.instances[0];
+    assert_eq!(first.structure, Some(key(1, 0)));
+    assert_eq!(first.custom_index, 0xabcdef);
+    assert_eq!(first.mask, 0x7f);
+    assert_eq!(first.sbt_offset, 0x12345);
+    assert_eq!(first.flags, 4);
+    assert_eq!(first.transform[0][3], 5.0);
+    assert_eq!(first.transform[1][3], 6.0);
+    assert_eq!(first.transform[2][3], 7.0);
+    assert_eq!(structure.instances[1].structure, Some(key(21, 16)));
+    assert_eq!(structure.instances[2].structure, None);
+    assert_eq!(structure.instances[2].reference, 0x3000);
+}
+
+#[test]
+fn decodes_instance_pointer_arrays_and_offset_instances() {
+    let mut contents = BTreeMap::new();
+    let mut pointers = Vec::new();
+    pointers.extend_from_slice(&0x5000u64.to_le_bytes());
+    pointers.extend_from_slice(&0x5040u64.to_le_bytes());
+    contents.insert(id(22), pointers);
+    let mut instances = Vec::new();
+    instances.extend(instance(
+        [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 3.0],
+        ],
+        0x11,
+        0x40,
+        0x22,
+        1,
+        0x6000,
+    ));
+    instances.extend(instance(
+        [
+            [1.0, 0.0, 0.0, 4.0],
+            [0.0, 1.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0, 6.0],
+        ],
+        0x33,
+        0x80,
+        0x44,
+        2,
+        0x6000,
+    ));
+    contents.insert(id(23), instances);
+    let input = Input {
+        structures: vec![StructureInput {
+            event: 10,
+            key: key(31, 0),
+            kind: StructureKind::TopLevel,
+            flags: 0,
+            geometries: Vec::new(),
+            instances: Some(InstancesInput {
+                data: BufferSlice {
+                    buffer: id(22),
+                    offset: 0,
+                },
+                count: 2,
+                primitive_offset: 0,
+                array_of_pointers: true,
+                indirect: false,
+            }),
+        }],
+        address_space: vec![AddressRange {
+            base: 0x5000,
+            size: 0x100,
+            resource: id(23),
+        }],
+        references: BTreeMap::from([(0x6000, key(7, 0))]),
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    assert_eq!(scene.structures[0].instances.len(), 2);
+    assert_eq!(scene.structures[0].instances[0].custom_index, 0x11);
+    assert_eq!(scene.structures[0].instances[0].transform[0][3], 1.0);
+    assert_eq!(scene.structures[0].instances[1].custom_index, 0x33);
+    assert_eq!(scene.structures[0].instances[1].transform[2][3], 6.0);
+    assert_eq!(scene.structures[0].instances[0].structure, Some(key(7, 0)));
+    let mut broken = input.clone();
+    if let Some(source) = broken.structures[0].instances.as_mut() {
+        source.data.buffer = id(22);
+    }
+    contents.insert(id(22), 0x9999u64.to_le_bytes().to_vec());
+    assert_eq!(
+        broken.decode(&contents),
+        Err(Error::UnresolvedPointer { address: 0x9999 })
+    );
+}
+
+#[test]
+fn reports_missing_content_bounds_stride_and_format_errors() {
+    let base = Input {
+        structures: vec![StructureInput {
+            event: 1,
+            key: key(40, 0),
+            kind: StructureKind::BottomLevel,
+            flags: 0,
+            geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
+                flags: 0,
+                vertex: Some(BufferStride {
+                    buffer: id(1),
+                    offset: 0,
+                    stride: 12,
+                }),
+                vertex_format: PixelFormat::R32G32B32Sfloat,
+                index: None,
+                transform: None,
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+                indirect: false,
+            })],
+            instances: None,
+        }],
+        ..Input::default()
+    };
+    let empty = BTreeMap::new();
+    assert_eq!(
+        base.decode(&empty),
+        Err(Error::MissingBufferContent { buffer: id(1) })
+    );
+    let mut short = BTreeMap::new();
+    short.insert(id(1), vec![0u8; 12]);
+    assert_eq!(
+        base.decode(&short),
+        Err(Error::BufferOverrun {
+            buffer: id(1),
+            offset: 12,
+            size: 12,
+            len: 12,
+        })
+    );
+    let mut contents = BTreeMap::new();
+    contents.insert(id(1), vec![0u8; 36]);
+    let mut narrow = base.clone();
+    if let GeometryInput::Triangles(triangles) = &mut narrow.structures[0].geometries[0] {
+        triangles.vertex = Some(BufferStride {
+            buffer: id(1),
+            offset: 0,
+            stride: 8,
+        });
+    }
+    assert_eq!(
+        narrow.decode(&contents),
+        Err(Error::ShortStride {
+            stride: 8,
+            size: 12
+        })
+    );
+    let mut wrong_format = base.clone();
+    if let GeometryInput::Triangles(triangles) = &mut wrong_format.structures[0].geometries[0] {
+        triangles.vertex_format = PixelFormat::D32Sfloat;
+    }
+    assert_eq!(
+        wrong_format.decode(&contents),
+        Err(Error::UnsupportedVertexFormat {
+            format: "D32_SFLOAT"
+        })
+    );
+}

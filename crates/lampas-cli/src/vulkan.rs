@@ -118,6 +118,31 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 *count,
             )?))
         }
+        Command::Acceleration {
+            capture,
+            event,
+            id,
+            out,
+            force,
+            frame,
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, *frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            Ok(Some(lampas_query_adapter::vulkan::acceleration_text(
+                &mut data,
+                capture,
+                &model,
+                *event,
+                *id,
+                out.as_deref(),
+                *force,
+            )?))
+        }
         Command::History {
             capture,
             x,

@@ -557,6 +557,14 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let _ = data.select_frame(*frame)?;
             Ok(Some(lampas_query_adapter::direct3d11::timing_text()))
         }
+        Command::Acceleration { capture, .. } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            Err(Error::Direct3D11Unsupported {
+                command: "acceleration",
+            })
+        }
         Command::Minimize { .. } => Ok(None),
         Command::ShaderTrace {
             capture,

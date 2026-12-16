@@ -1,9 +1,11 @@
+pub mod acceleration;
 pub mod geometry;
 pub mod history;
 pub mod model;
 pub mod report;
 pub mod timing;
 
+pub use acceleration::acceleration_text;
 pub use geometry::geometry_text;
 pub use history::history_text;
 pub use model::query_frame;
