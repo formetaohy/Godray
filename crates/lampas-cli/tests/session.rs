@@ -524,3 +524,220 @@ fn vulkan_stack_reports_command_and_resource_module_offsets() {
         replies[0].text
     );
 }
+
+#[test]
+fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captured_data() {
+    use lampas_core::ObjectId;
+    use lampas_model::vulkan::{
+        ComputePipeline, Object, PhysicalDeviceInfo, PipelineBinary, PipelineBinaryProperties,
+        PipelineStage, PushConstantBankProperties, ShaderInstrumentation,
+        ShaderInstrumentationMetric, ShaderInstrumentationMetricBlock,
+        ShaderInstrumentationProperties, ShaderInstrumentationValues,
+    };
+
+    let dir = TempDir::new("extensions");
+    let capture = dir.path().join("capture.lcap");
+    let target = SpoolTarget::beside(&capture);
+    let mut objects = ChunkSpool::new(&target);
+    let binary_id = ObjectId::from_raw(10);
+    let instrumentation_id = ObjectId::from_raw(11);
+    let pipeline_id = ObjectId::from_raw(12);
+    for (chunk, record) in [
+        (
+            ids::PHYSICAL_DEVICE,
+            Record::PhysicalDevice(PhysicalDeviceInfo {
+                index: 0,
+                name: "extension gpu".to_owned(),
+                vendor_id: 1,
+                device_id: 2,
+                driver_version: 3,
+                device_type: 2,
+                api_version: 0x0042_0000,
+                driver_name: "driver".to_owned(),
+                driver_info: "info".to_owned(),
+                memory_heaps: Vec::new(),
+                memory_types: Vec::new(),
+                queue_families: Vec::new(),
+                noncoherent_atom: 256,
+                timestamp_period: 1.0,
+                device_uuid: [0; 16],
+                driver_uuid: [0; 16],
+                push_constant_bank: Some(PushConstantBankProperties {
+                    max_graphics_push_constant_banks: 4,
+                    max_compute_push_constant_banks: 2,
+                    max_graphics_push_data_banks: 3,
+                    max_compute_push_data_banks: 1,
+                }),
+                pipeline_binary: Some(PipelineBinaryProperties {
+                    internal_cache: true,
+                    internal_cache_control: true,
+                    prefers_internal_cache: false,
+                    precompiled_internal_cache: true,
+                    compressed_data: true,
+                }),
+                shader_instrumentation: Some(ShaderInstrumentationProperties {
+                    num_metrics: 1,
+                    per_basic_block_granularity: true,
+                }),
+                shader_instrumentation_metrics: vec![ShaderInstrumentationMetric {
+                    name: "cycles".to_owned(),
+                    description: "shader cycles".to_owned(),
+                }],
+            }),
+        ),
+        (
+            ids::OBJECT_CREATED,
+            Record::ObjectCreated {
+                id: binary_id,
+                device: Some(0),
+                name: "binary".to_owned(),
+                object: Box::new(Object::PipelineBinary(PipelineBinary {
+                    key: vec![1, 2, 3, 4],
+                    data: vec![5, 6, 7, 8],
+                })),
+            },
+        ),
+        (
+            ids::OBJECT_CREATED,
+            Record::ObjectCreated {
+                id: instrumentation_id,
+                device: Some(0),
+                name: "instrumentation".to_owned(),
+                object: Box::new(Object::ShaderInstrumentation(ShaderInstrumentation {
+                    metric_count: 1,
+                    metrics: vec![ShaderInstrumentationMetric {
+                        name: "cycles".to_owned(),
+                        description: "shader cycles".to_owned(),
+                    }],
+                })),
+            },
+        ),
+        (
+            ids::OBJECT_CREATED,
+            Record::ObjectCreated {
+                id: pipeline_id,
+                device: Some(0),
+                name: "pipeline".to_owned(),
+                object: Box::new(Object::ComputePipeline(ComputePipeline {
+                    layout: ObjectId::NONE,
+                    stage: PipelineStage {
+                        stage: 0x20,
+                        module: ObjectId::NONE,
+                        entry_point: "main".to_owned(),
+                        specialization: Default::default(),
+                        mappings: Vec::new(),
+                        node: None,
+                    },
+                    flags: 0,
+                    flags2: 0,
+                    indirect: None,
+                    subpass_shading: None,
+                    binaries: vec![binary_id],
+                })),
+            },
+        ),
+        (
+            ids::SHADER_INSTRUMENTATION_VALUES,
+            Record::ShaderInstrumentationValues(ShaderInstrumentationValues {
+                instrumentation: instrumentation_id,
+                result: 5,
+                flags: 1,
+                metric_count: 1,
+                blocks: vec![ShaderInstrumentationMetricBlock {
+                    result_index: 1,
+                    result_sub_index: 2,
+                    stages: 0x10,
+                    basic_block_index: 3,
+                    counters: vec![99],
+                }],
+            }),
+        ),
+    ] {
+        objects
+            .push(chunk, Category::Metadata, &record.encode().unwrap())
+            .unwrap();
+    }
+    let contents = ChunkSpool::new(&target);
+    let recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    frames
+        .push(
+            ids::FRAME_BEGIN,
+            Category::Metadata,
+            &Record::FrameBegin(1).encode().unwrap(),
+        )
+        .unwrap();
+    frames
+        .push(
+            ids::FRAME_END,
+            Category::Metadata,
+            &Record::FrameEnd(1).encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        &capture,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+    let quoted = format!("\"{}\"", capture.display());
+    let replies = run_lines(&[
+        format!("summary {quoted}"),
+        format!("pipelines {quoted}"),
+        format!("instrumentation {quoted}"),
+    ]);
+    assert_eq!(replies[0].code, 0, "{}", replies[0].text);
+    for expected in [
+        "pushConstantBank graphicsConstants=4 computeConstants=2 graphicsData=3 computeData=1",
+        "pipelineBinary internalCache=true control=true prefersInternalCache=false precompiledInternalCache=true compressed=true",
+        "shaderInstrumentation numMetrics=1 perBasicBlock=true described=1",
+        "instrumentationMetric index=0 name=cycles description=\"shader cycles\"",
+    ] {
+        assert!(
+            replies[0].text.contains(expected),
+            "missing {expected:?} in {}",
+            replies[0].text
+        );
+    }
+    assert_eq!(replies[1].code, 0, "{}", replies[1].text);
+    assert!(
+        replies[1].text.contains("10 pipelineBinary key=4 data=4"),
+        "{}",
+        replies[1].text
+    );
+    assert!(
+        replies[1].text.contains("binaries=binary"),
+        "{}",
+        replies[1].text
+    );
+    assert_eq!(replies[2].code, 0, "{}", replies[2].text);
+    for expected in [
+        "instrumentation 11 metrics=1",
+        "metric 11 index=0 name=cycles description=\"shader cycles\"",
+        "value index=0 instrumentation=11 result=incomplete flags=0x1 metrics=1 blocks=1",
+        "value-block value=0 index=0 result=1/2 stages=FRAGMENT basicBlock=3 counters=99",
+    ] {
+        assert!(
+            replies[2].text.contains(expected),
+            "missing {expected:?} in {}",
+            replies[2].text
+        );
+    }
+}

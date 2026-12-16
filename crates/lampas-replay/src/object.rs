@@ -499,6 +499,8 @@ pub struct Scene {
     video_session_destroys: Vec<Option<crate::context::FnVideoDestroySession>>,
     video_session_parameters_destroys: Vec<Option<crate::context::FnVideoDestroySessionParameters>>,
     gpa_session_destroys: Vec<Option<crate::context::FnDestroyGpaSessionAmd>>,
+    pipeline_binary_destroys: Vec<Option<crate::context::FnDestroyPipelineBinaryKhr>>,
+    shader_instrumentation_destroys: Vec<Option<crate::context::FnDestroyShaderInstrumentationArm>>,
     cuda_module_destroys: Vec<Option<vk::PFN_vkDestroyCudaModuleNV>>,
     cuda_function_destroys: Vec<Option<vk::PFN_vkDestroyCudaFunctionNV>>,
     cu_module_destroys: Vec<Option<vk::PFN_vkDestroyCuModuleNVX>>,
@@ -524,6 +526,8 @@ pub struct Scene {
     pub video_session_memories: HashMap<ObjectId, Vec<vk::DeviceMemory>>,
     pub gpa_sessions: HashMap<ObjectId, lampas_model::vulkan::gpa::GpaSessionAmd>,
     pending_gpa_sessions: HashMap<ObjectId, ObjectId>,
+    pub pipeline_binaries: HashMap<ObjectId, u64>,
+    pub shader_instrumentations: HashMap<ObjectId, u64>,
     pub cuda_modules: HashMap<ObjectId, vk::CudaModuleNV>,
     pub cuda_functions: HashMap<ObjectId, vk::CudaFunctionNV>,
     pub cu_modules: HashMap<ObjectId, vk::CuModuleNVX>,
@@ -686,6 +690,16 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_gpa_session_amd)
                 .collect(),
+            pipeline_binary_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_pipeline_binary_khr)
+                .collect(),
+            shader_instrumentation_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_shader_instrumentation_arm)
+                .collect(),
             cuda_module_destroys: federation
                 .realms
                 .iter()
@@ -744,6 +758,8 @@ impl Scene {
             video_session_memories: HashMap::new(),
             gpa_sessions: HashMap::new(),
             pending_gpa_sessions: HashMap::new(),
+            pipeline_binaries: HashMap::new(),
+            shader_instrumentations: HashMap::new(),
             cuda_modules: HashMap::new(),
             cuda_functions: HashMap::new(),
             cu_modules: HashMap::new(),
@@ -983,6 +999,18 @@ impl Scene {
             if let Object::GpaSession(session) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 scene.create_gpa_session(context, entry.id, session)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id)?;
+            match &entry.object {
+                Object::PipelineBinary(binary) => {
+                    scene.create_pipeline_binary(context, entry.id, binary)?;
+                }
+                Object::ShaderInstrumentation(_) => {
+                    scene.create_shader_instrumentation(context, entry.id)?;
+                }
+                _ => {}
             }
         }
         for entry in capture.objects.iter() {
@@ -1552,6 +1580,7 @@ impl Scene {
         let mut tokens = Vec::with_capacity(layout.tokens.len());
         for token in &layout.tokens {
             let kind = i32::try_from(token.kind).unwrap_or(i32::MAX);
+            let mut p_next: *const std::ffi::c_void = std::ptr::null();
             let token_data = match token.data {
                 lampas_model::vulkan::ExtIndirectTokenData::None => IndirectCommandsTokenData {
                     execution_set: std::ptr::null(),
@@ -1571,6 +1600,7 @@ impl Scene {
                     stages,
                     offset,
                     size,
+                    bank,
                 } => {
                     let value = Box::new(IndirectCommandsPushConstantToken {
                         stages,
@@ -1579,6 +1609,19 @@ impl Scene {
                     });
                     let pointer = value.as_ref() as *const _;
                     data.push(value);
+                    if bank != 0 {
+                        let bank_info = Box::new(
+                            lampas_model::vulkan::push_bank::PushConstantBankInfoNv {
+                                s_type: lampas_model::vulkan::push_bank::STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV,
+                                p_next: std::ptr::null(),
+                                bank,
+                            },
+                        );
+                        p_next = (bank_info.as_ref()
+                            as *const lampas_model::vulkan::push_bank::PushConstantBankInfoNv)
+                            .cast();
+                        data.push(bank_info);
+                    }
                     IndirectCommandsTokenData {
                         push_constant: pointer,
                     }
@@ -1602,7 +1645,7 @@ impl Scene {
             };
             tokens.push(IndirectCommandsLayoutToken {
                 s_type: STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
-                p_next: std::ptr::null(),
+                p_next,
                 kind,
                 data: token_data,
                 offset: token.offset,
@@ -4660,6 +4703,102 @@ impl Scene {
         }
     }
 
+    fn create_pipeline_binary(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        binary: &lampas_model::vulkan::PipelineBinary,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_pipeline_binaries_khr
+            .ok_or(Error::MissingExtension("VK_KHR_pipeline_binary"))?;
+        let mut key = lampas_model::vulkan::binary::PipelineBinaryKeyKhr::default();
+        if !key.set_bytes(&binary.key) {
+            return Err(Error::UnsupportedCapture(
+                "a captured pipeline binary key exceeds the Vulkan maximum key size".to_owned(),
+            ));
+        }
+        let data = lampas_model::vulkan::binary::PipelineBinaryDataKhr {
+            data_size: binary.data.len(),
+            p_data: binary.data.as_ptr().cast_mut().cast(),
+        };
+        let keys_and_data = lampas_model::vulkan::binary::PipelineBinaryKeysAndDataKhr {
+            binary_count: 1,
+            p_pipeline_binary_keys: &key,
+            p_pipeline_binary_data: &data,
+        };
+        let create_info = lampas_model::vulkan::binary::PipelineBinaryCreateInfoKhr {
+            s_type: lampas_model::vulkan::binary::STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+            p_next: std::ptr::null(),
+            p_keys_and_data_info: &keys_and_data,
+            pipeline: 0,
+            p_pipeline_create_info: std::ptr::null(),
+        };
+        let mut handle = 0u64;
+        let mut handles = lampas_model::vulkan::binary::PipelineBinaryHandlesInfoKhr {
+            s_type: lampas_model::vulkan::binary::STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR,
+            p_next: std::ptr::null(),
+            pipeline_binary_count: 1,
+            p_pipeline_binaries: &mut handle,
+        };
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &create_info,
+                std::ptr::null(),
+                &mut handles,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreatePipelineBinariesKHR",
+                source: result,
+            });
+        }
+        self.pipeline_binaries.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_shader_instrumentation(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_shader_instrumentation_arm
+            .ok_or(Error::MissingExtension("VK_ARM_shader_instrumentation"))?;
+        let info = lampas_model::vulkan::instrumentation::ShaderInstrumentationCreateInfoArm {
+            s_type: lampas_model::vulkan::instrumentation::STRUCTURE_TYPE_SHADER_INSTRUMENTATION_CREATE_INFO_ARM,
+            p_next: std::ptr::null(),
+        };
+        let mut handle = 0u64;
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateShaderInstrumentationARM",
+                source: result,
+            });
+        }
+        self.shader_instrumentations.insert(id, handle);
+        Ok(())
+    }
+
+    pub fn shader_instrumentation(&self, id: ObjectId) -> Result<u64, Error> {
+        self.shader_instrumentations
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
     fn create_gpa_session(
         &mut self,
         context: &crate::realm::Realm,
@@ -5270,6 +5409,18 @@ impl Scene {
                 let realm = owners.get(&id).copied().unwrap_or(0);
                 if let Some(destroy) = self.gpa_session_destroys[realm] {
                     destroy(devices[realm].handle(), session, std::ptr::null());
+                }
+            }
+            for (id, handle) in std::mem::take(&mut self.shader_instrumentations) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.shader_instrumentation_destroys[realm] {
+                    destroy(devices[realm].handle(), handle, std::ptr::null());
+                }
+            }
+            for (id, handle) in std::mem::take(&mut self.pipeline_binaries) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.pipeline_binary_destroys[realm] {
+                    destroy(devices[realm].handle(), handle, std::ptr::null());
                 }
             }
             for (id, view) in std::mem::take(&mut self.views) {

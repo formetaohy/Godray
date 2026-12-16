@@ -11,5 +11,7 @@ pub use fault::fault_text;
 pub use geometry::geometry_text;
 pub use history::history_text;
 pub use model::query_frame;
-pub use report::{draw_text, pipelines_text, submissions_text, usage_text};
+pub use report::{
+    draw_text, instrumentation, instrumentation_text, pipelines_text, submissions_text, usage_text,
+};
 pub use timing::timing_text;

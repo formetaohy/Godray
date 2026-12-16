@@ -115,10 +115,22 @@ pub struct ExtIndirectCommandsToken {
 #[derive(Clone, Copy, Debug)]
 pub enum ExtIndirectTokenData {
     None,
-    ExecutionSet { set_type: u32, stages: u32 },
-    PushConstant { stages: u32, offset: u32, size: u32 },
-    VertexBuffer { binding: u32 },
-    IndexBuffer { mode: u32 },
+    ExecutionSet {
+        set_type: u32,
+        stages: u32,
+    },
+    PushConstant {
+        stages: u32,
+        offset: u32,
+        size: u32,
+        bank: u32,
+    },
+    VertexBuffer {
+        binding: u32,
+    },
+    IndexBuffer {
+        mode: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -310,11 +322,13 @@ impl ExtIndirectCommandsToken {
                 stages,
                 offset,
                 size,
+                bank,
             } => {
                 writer.u8(2);
                 writer.u32(stages);
                 writer.u32(offset);
                 writer.u32(size);
+                writer.u32(bank);
             }
             ExtIndirectTokenData::VertexBuffer { binding } => {
                 writer.u8(3);
@@ -340,6 +354,7 @@ impl ExtIndirectCommandsToken {
                 stages: reader.u32()?,
                 offset: reader.u32()?,
                 size: reader.u32()?,
+                bank: reader.u32()?,
             },
             3 => ExtIndirectTokenData::VertexBuffer {
                 binding: reader.u32()?,

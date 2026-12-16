@@ -412,6 +412,13 @@ pub struct OptionalCommands {
     pub get_gpa_session_results_amd: Option<FnGetGpaSessionResultsAmd>,
     pub reset_gpa_session_amd: Option<FnResetGpaSessionAmd>,
     pub cmd_copy_gpa_session_results_amd: Option<FnCmdCopyGpaSessionResultsAmd>,
+    pub cmd_push_constants2: Option<FnCmdPushConstants2>,
+    pub create_pipeline_binaries_khr: Option<FnCreatePipelineBinariesKhr>,
+    pub destroy_pipeline_binary_khr: Option<FnDestroyPipelineBinaryKhr>,
+    pub create_shader_instrumentation_arm: Option<FnCreateShaderInstrumentationArm>,
+    pub destroy_shader_instrumentation_arm: Option<FnDestroyShaderInstrumentationArm>,
+    pub cmd_begin_shader_instrumentation_arm: Option<FnCmdBeginShaderInstrumentationArm>,
+    pub cmd_end_shader_instrumentation_arm: Option<FnCmdEndShaderInstrumentationArm>,
 }
 
 #[repr(C)]
@@ -587,6 +594,26 @@ pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const Bin
 pub type FnCmdResolveImage2 =
     unsafe extern "system" fn(vk::CommandBuffer, *const vk::ResolveImageInfo2<'_>);
 pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const PushDataInfo);
+pub type FnCmdPushConstants2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const vk::PushConstantsInfoKHR<'_>);
+pub type FnCreatePipelineBinariesKhr = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::binary::PipelineBinaryCreateInfoKhr,
+    *const std::ffi::c_void,
+    *mut lampas_model::vulkan::binary::PipelineBinaryHandlesInfoKhr,
+) -> vk::Result;
+pub type FnDestroyPipelineBinaryKhr =
+    unsafe extern "system" fn(vk::Device, u64, *const std::ffi::c_void);
+pub type FnCreateShaderInstrumentationArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::instrumentation::ShaderInstrumentationCreateInfoArm,
+    *const std::ffi::c_void,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyShaderInstrumentationArm =
+    unsafe extern "system" fn(vk::Device, u64, *const std::ffi::c_void);
+pub type FnCmdBeginShaderInstrumentationArm = unsafe extern "system" fn(vk::CommandBuffer, u64);
+pub type FnCmdEndShaderInstrumentationArm = unsafe extern "system" fn(vk::CommandBuffer);
 
 pub type FnCmdBindTransformFeedbackBuffers = unsafe extern "system" fn(
     vk::CommandBuffer,

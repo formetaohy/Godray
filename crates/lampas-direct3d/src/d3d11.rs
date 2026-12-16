@@ -53,6 +53,7 @@ pub struct Capture {
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
+    pub faults: Vec<lampas_model::direct3d::D3dFaultReport>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -97,6 +98,7 @@ impl Capture {
             event_edits: BTreeMap::new(),
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
+            faults: Vec::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -317,6 +319,7 @@ impl Capture {
                         });
                     }
                 }
+                md::Record::Fault(report) => capture.faults.push(report),
                 md::Record::Blocker(reason) => capture.blockers.push(reason),
                 md::Record::Warning(message) => capture.warnings.push(message),
                 md::Record::CallStack { id, stack } => {
@@ -673,6 +676,7 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
+    let _ = writeln!(out, "faults {}\n", capture.faults.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     for (&frame, entry) in &capture.frames {

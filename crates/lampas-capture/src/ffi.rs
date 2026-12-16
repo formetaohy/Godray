@@ -286,6 +286,8 @@ pub struct InstanceNext {
         Option<FnGetPhysicalDeviceImageFormatProperties2>,
     pub get_application_driver_state_data: Option<FnGetApplicationDriverStateData>,
     pub get_physical_device_internal_handle_nv: Option<FnGetPhysicalDeviceInternalHandleNv>,
+    pub enumerate_physical_device_shader_instrumentation_metrics_arm:
+        Option<FnEnumeratePhysicalDeviceShaderInstrumentationMetricsArm>,
     pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
     pub get_physical_device_calibrateable_time_domains:
         Option<FnGetPhysicalDeviceCalibrateableTimeDomains>,
@@ -382,6 +384,12 @@ impl InstanceNext {
                     instance,
                     c"vkGetPhysicalDeviceInternalHandleNV",
                 ),
+                enumerate_physical_device_shader_instrumentation_metrics_arm:
+                    instance_function_optional(
+                        get_instance_proc_addr,
+                        instance,
+                        c"vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM",
+                    ),
                 get_physical_device_surface_capabilities: load_alias!(
                     c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
                 ),
@@ -1511,6 +1519,50 @@ pub type FnCmdBindDescriptorBufferEmbeddedSamplers2 = unsafe extern "system" fn(
 );
 pub type FnCmdBindHeap = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
 pub type FnCmdPushData = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
+pub type FnEnumeratePhysicalDeviceShaderInstrumentationMetricsArm =
+    unsafe extern "system" fn(
+        vk::PhysicalDevice,
+        *mut u32,
+        *mut lampas_model::vulkan::instrumentation::ShaderInstrumentationMetricDescriptionArm,
+    ) -> vk::Result;
+pub type FnCreatePipelineBinariesKhr = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::binary::PipelineBinaryCreateInfoKhr,
+    *const vk::AllocationCallbacks<'_>,
+    *mut lampas_model::vulkan::binary::PipelineBinaryHandlesInfoKhr,
+) -> vk::Result;
+pub type FnDestroyPipelineBinaryKhr =
+    unsafe extern "system" fn(vk::Device, u64, *const vk::AllocationCallbacks<'_>);
+pub type FnGetPipelineBinaryKeyKhr = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::binary::PipelineCreateInfoKhr,
+    *mut lampas_model::vulkan::binary::PipelineBinaryKeyKhr,
+) -> vk::Result;
+pub type FnGetPipelineBinaryDataKhr = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::binary::PipelineBinaryDataInfoKhr,
+    *mut lampas_model::vulkan::binary::PipelineBinaryKeyKhr,
+    *mut usize,
+    *mut std::ffi::c_void,
+) -> vk::Result;
+pub type FnReleaseCapturedPipelineDataKhr = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::binary::ReleaseCapturedPipelineDataInfoKhr,
+    *const vk::AllocationCallbacks<'_>,
+) -> vk::Result;
+pub type FnCreateShaderInstrumentationArm = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::instrumentation::ShaderInstrumentationCreateInfoArm,
+    *const vk::AllocationCallbacks<'_>,
+    *mut u64,
+) -> vk::Result;
+pub type FnDestroyShaderInstrumentationArm =
+    unsafe extern "system" fn(vk::Device, u64, *const vk::AllocationCallbacks<'_>);
+pub type FnCmdBeginShaderInstrumentationArm = unsafe extern "system" fn(vk::CommandBuffer, u64);
+pub type FnCmdEndShaderInstrumentationArm = unsafe extern "system" fn(vk::CommandBuffer);
+pub type FnGetShaderInstrumentationValuesArm =
+    unsafe extern "system" fn(vk::Device, u64, *mut u32, *mut std::ffi::c_void, u32) -> vk::Result;
+pub type FnClearShaderInstrumentationMetricsArm = unsafe extern "system" fn(vk::Device, u64);
 pub type FnCmdBindTransformFeedbackBuffers = unsafe extern "system" fn(
     vk::CommandBuffer,
     u32,
@@ -2170,6 +2222,17 @@ pub struct DeviceNext {
     pub cmd_bind_resource_heap: Option<FnCmdBindHeap>,
     pub cmd_bind_sampler_heap: Option<FnCmdBindHeap>,
     pub cmd_push_data: Option<FnCmdPushData>,
+    pub create_pipeline_binaries_khr: Option<FnCreatePipelineBinariesKhr>,
+    pub destroy_pipeline_binary_khr: Option<FnDestroyPipelineBinaryKhr>,
+    pub get_pipeline_key_khr: Option<FnGetPipelineBinaryKeyKhr>,
+    pub get_pipeline_binary_data_khr: Option<FnGetPipelineBinaryDataKhr>,
+    pub release_captured_pipeline_data_khr: Option<FnReleaseCapturedPipelineDataKhr>,
+    pub create_shader_instrumentation_arm: Option<FnCreateShaderInstrumentationArm>,
+    pub destroy_shader_instrumentation_arm: Option<FnDestroyShaderInstrumentationArm>,
+    pub cmd_begin_shader_instrumentation_arm: Option<FnCmdBeginShaderInstrumentationArm>,
+    pub cmd_end_shader_instrumentation_arm: Option<FnCmdEndShaderInstrumentationArm>,
+    pub get_shader_instrumentation_values_arm: Option<FnGetShaderInstrumentationValuesArm>,
+    pub clear_shader_instrumentation_metrics_arm: Option<FnClearShaderInstrumentationMetricsArm>,
     pub cmd_bind_transform_feedback_buffers: Option<FnCmdBindTransformFeedbackBuffers>,
     pub cmd_begin_transform_feedback: Option<FnCmdTransformFeedback>,
     pub cmd_end_transform_feedback: Option<FnCmdTransformFeedback>,
@@ -2971,6 +3034,31 @@ impl DeviceNext {
                 cmd_bind_resource_heap: load_optional!(c"vkCmdBindResourceHeapEXT"),
                 cmd_bind_sampler_heap: load_optional!(c"vkCmdBindSamplerHeapEXT"),
                 cmd_push_data: load_optional!(c"vkCmdPushDataEXT"),
+                create_pipeline_binaries_khr: load_optional!(c"vkCreatePipelineBinariesKHR"),
+                destroy_pipeline_binary_khr: load_optional!(c"vkDestroyPipelineBinaryKHR"),
+                get_pipeline_key_khr: load_optional!(c"vkGetPipelineKeyKHR"),
+                get_pipeline_binary_data_khr: load_optional!(c"vkGetPipelineBinaryDataKHR"),
+                release_captured_pipeline_data_khr: load_optional!(
+                    c"vkReleaseCapturedPipelineDataKHR"
+                ),
+                create_shader_instrumentation_arm: load_optional!(
+                    c"vkCreateShaderInstrumentationARM"
+                ),
+                destroy_shader_instrumentation_arm: load_optional!(
+                    c"vkDestroyShaderInstrumentationARM"
+                ),
+                cmd_begin_shader_instrumentation_arm: load_optional!(
+                    c"vkCmdBeginShaderInstrumentationARM"
+                ),
+                cmd_end_shader_instrumentation_arm: load_optional!(
+                    c"vkCmdEndShaderInstrumentationARM"
+                ),
+                get_shader_instrumentation_values_arm: load_optional!(
+                    c"vkGetShaderInstrumentationValuesARM"
+                ),
+                clear_shader_instrumentation_metrics_arm: load_optional!(
+                    c"vkClearShaderInstrumentationMetricsARM"
+                ),
                 cmd_bind_transform_feedback_buffers: load_optional!(
                     c"vkCmdBindTransformFeedbackBuffersEXT"
                 ),

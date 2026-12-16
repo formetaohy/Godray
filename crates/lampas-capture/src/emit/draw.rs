@@ -500,6 +500,7 @@ pub fn push_constants(
     offset: u32,
     size: u32,
     values: *const std::ffi::c_void,
+    bank: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -519,6 +520,7 @@ pub fn push_constants(
             .count(data.len())
             .expect("lampas constant size fits the capture format");
         writer.bytes(data);
+        writer.u32(bank);
     });
 }
 

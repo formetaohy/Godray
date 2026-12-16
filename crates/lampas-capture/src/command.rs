@@ -1088,7 +1088,12 @@ pub unsafe extern "system" fn push_data(
                     std::slice::from_raw_parts(info.data.address.cast::<u8>(), info.data.size)
                 }
             };
-            crate::emit::descriptor::push_data(entry, info.offset, data);
+            crate::emit::descriptor::push_data(
+                entry,
+                info.offset,
+                lampas_model::vulkan::push_bank::bank_from_chain(info.p_next).unwrap_or(0),
+                data,
+            );
         },
         || {},
     );
@@ -1650,7 +1655,7 @@ pub unsafe extern "system" fn push_constants(
             unsafe {
                 (next.cmd_push_constants)(command_buffer, layout, stages, offset, size, values)
             };
-            crate::emit::draw::push_constants(entry, layout, stages, offset, size, values);
+            crate::emit::draw::push_constants(entry, layout, stages, offset, size, values, 0);
         },
         || {},
     );
@@ -1680,6 +1685,7 @@ pub unsafe extern "system" fn push_constants2(
                 info.offset,
                 info.size,
                 info.p_values,
+                lampas_model::vulkan::push_bank::bank_from_chain(info.p_next).unwrap_or(0),
             );
         },
         || {},

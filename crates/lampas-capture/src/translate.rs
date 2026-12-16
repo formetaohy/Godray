@@ -1586,6 +1586,69 @@ fn embedded_sampler(pointer: *const std::ffi::c_void) -> Option<Sampler> {
     Some(sampler(info))
 }
 
+fn mapping_bank(next: *const std::ffi::c_void) -> Option<Option<u32>> {
+    let mut bank = None;
+    let mut unknown = false;
+    unsafe {
+        crate::ffi::chain_each(next, |structure_type| {
+            if structure_type
+                == lampas_model::vulkan::push_bank::STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV
+            {
+                if bank.is_some() {
+                    unknown = true;
+                }
+                bank =
+                    Some(
+                        crate::ffi::chain_find::<
+                            lampas_model::vulkan::push_bank::PushConstantBankInfoNv,
+                        >(next, structure_type)
+                        .map(|pointer| (*pointer).bank)
+                        .unwrap_or(0),
+                    );
+            } else {
+                unknown = true;
+            }
+        })
+    };
+    (!unknown).then_some(bank)
+}
+
+fn pipeline_binaries(next: *const std::ffi::c_void) -> Vec<ObjectId> {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::binary::PipelineBinaryInfoKhr>(
+            next,
+            crate::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+        )
+    }) else {
+        return Vec::new();
+    };
+    let info = unsafe { &*pointer };
+    if info.binary_count == 0 {
+        return Vec::new();
+    }
+    if info.p_pipeline_binaries.is_null() {
+        crate::state::blocker_now(
+            "a pipeline create info carried VkPipelineBinaryInfoKHR with a non zero count and a null binary array, so the pipeline cannot be replayed"
+                .to_owned(),
+        );
+        return Vec::new();
+    }
+    let handles =
+        unsafe { std::slice::from_raw_parts(info.p_pipeline_binaries, info.binary_count as usize) };
+    let mut ids = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let Some(id) = crate::binary::object_id(*handle) else {
+            crate::state::blocker_now(
+                "a pipeline create info referenced a pipeline binary the capture never created, so the pipeline cannot be replayed"
+                    .to_owned(),
+            );
+            return Vec::new();
+        };
+        ids.push(id);
+    }
+    ids
+}
+
 fn shader_mappings(next: *const std::ffi::c_void) -> Vec<ShaderMapping> {
     let Some(pointer) = (unsafe {
         crate::ffi::chain_find::<RawShaderMappingInfo>(
@@ -1612,15 +1675,20 @@ fn shader_mappings(next: *const std::ffi::c_void) -> Vec<ShaderMapping> {
     };
     let mut mappings = Vec::with_capacity(raw.len());
     for mapping in raw {
-        if mapping.s_type != STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING
-            || !mapping.p_next.is_null()
-        {
+        if mapping.s_type != STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING {
             crate::state::blocker_now(
-                "a shader descriptor set and binding mapping used an unmodeled structure chain, so the shader bindings cannot be replayed"
+                "a shader descriptor set and binding mapping carried an unknown structure type, so the shader bindings cannot be replayed"
                     .to_owned(),
             );
             return Vec::new();
         }
+        let Some(push_bank) = mapping_bank(mapping.p_next) else {
+            crate::state::blocker_now(
+                "a shader descriptor set and binding mapping used a pNext chain lampas does not model, so the shader bindings cannot be replayed"
+                    .to_owned(),
+            );
+            return Vec::new();
+        };
         let Some(source) = mapping_source(mapping) else {
             return Vec::new();
         };
@@ -1629,6 +1697,7 @@ fn shader_mappings(next: *const std::ffi::c_void) -> Vec<ShaderMapping> {
             first_binding: mapping.first_binding,
             binding_count: mapping.binding_count,
             resource_mask: mapping.resource_mask,
+            push_bank: push_bank.unwrap_or(0),
             source,
         });
     }
@@ -1874,6 +1943,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
             vk::StructureType::GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV.as_raw(),
             crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
+            crate::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -2363,6 +2433,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         fragment_shading_rate_enum,
         representative_fragment_test,
         custom_resolve,
+        binaries: pipeline_binaries(info.p_next),
     }
 }
 
@@ -2952,6 +3023,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
             vk::StructureType::PIPELINE_DYNAMIC_STATE_CREATE_INFO.as_raw(),
             vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
             crate::address::STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
+            crate::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
         ],
     );
     #[repr(C)]
@@ -3016,6 +3088,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
         dynamic_states,
         libraries,
         allow_cluster_acceleration_structure,
+        binaries: pipeline_binaries(info.p_next),
     }
 }
 
@@ -3030,6 +3103,7 @@ pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipe
         flags2: pipeline_flags2(info.p_next),
         indirect: compute_pipeline_indirect(info.p_next),
         subpass_shading: subpass_shading(info.p_next),
+        binaries: pipeline_binaries(info.p_next),
     }
 }
 

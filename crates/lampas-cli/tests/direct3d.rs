@@ -224,6 +224,28 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
             stack: 1,
         },
     ];
+    records.push(md::Record::Fault(md::D3dFaultReport {
+        frame: Some(1),
+        operation: "GetDeviceRemovedReason".to_owned(),
+        reason: 0x887A_0005_u32 as i32,
+        device_state: 7,
+        breadcrumbs: vec![md::D3dAutoBreadcrumb {
+            command_list: "list".to_owned(),
+            command_queue: "queue".to_owned(),
+            breadcrumb_count: 2,
+            last_breadcrumb: Some(1),
+            operations: vec![3, 4],
+        }],
+        page_fault: Some(md::D3dPageFault {
+            address: 0x1000,
+            flags: 1,
+            existing_allocations: vec![md::D3dDredAllocation {
+                name: "buffer".to_owned(),
+                allocation_type: 34,
+            }],
+            recent_freed_allocations: Vec::new(),
+        }),
+    }));
     if let Some(reason) = blocker {
         records.push(md::Record::Blocker(reason.to_owned()));
     }
@@ -3489,4 +3511,30 @@ fn direct3d_video_encode_extension_and_cpu_resolve_cli() {
     assert_success(&summary, "video 3");
     let validated = run_command(format!("validate {quoted_capture}"));
     assert_success(&validated, "video 3");
+}
+
+#[test]
+fn direct3d_fault_reports_dred_breadcrumbs_and_page_faults() {
+    let dir = TempDir::new("fault");
+    let capture = dir.path().join("capture.lcap");
+    write_direct3d_capture(&capture, None);
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("fault {quoted_capture}"));
+    assert_success(&reply, "faults 1");
+    assert_success(
+        &reply,
+        "fault index=0 frame=1 operation=GetDeviceRemovedReason reason=0x887a0005 description=dxgi-error-device-removed deviceState=page-fault breadcrumbs=1 pageFault=true",
+    );
+    assert_success(
+        &reply,
+        "fault-breadcrumb fault=0 index=0 commandList=list commandQueue=queue count=2 last=1 operations=3,4",
+    );
+    assert_success(
+        &reply,
+        "fault-page-fault fault=0 address=0x1000 flags=0x1 existing=1 recentFreed=0",
+    );
+    assert_success(
+        &reply,
+        "fault-allocation fault=0 kind=existing index=0 type=resource name=buffer",
+    );
 }

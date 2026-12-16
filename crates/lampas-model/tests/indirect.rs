@@ -85,6 +85,7 @@ fn indirect_layout_models_round_trip_and_map_action_tokens() {
                     stages: 0x20,
                     offset: 0,
                     size: 8,
+                    bank: 2,
                 },
             },
             token(TOKEN_DISPATCH),

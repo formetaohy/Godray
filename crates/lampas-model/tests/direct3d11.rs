@@ -1327,3 +1327,21 @@ fn direct3d11_records_round_trip_every_variant() {
         round_trip(md::Record::Video { id: id(70), object });
     }
 }
+
+#[test]
+fn direct3d11_fault_record_round_trips_removed_reason() {
+    let report = lampas_model::direct3d::D3dFaultReport {
+        frame: Some(2),
+        operation: "Present".to_owned(),
+        reason: 0x887A_0006_u32 as i32,
+        device_state: 3,
+        breadcrumbs: Vec::new(),
+        page_fault: None,
+    };
+    let record = md::Record::Fault(report.clone());
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D11_FAULT);
+    let bytes = record.encode().unwrap();
+    let decoded = md::Record::decode(lampas_format::ids::D3D11_FAULT, &bytes).unwrap();
+    assert_eq!(decoded, md::Record::Fault(report));
+    round_trip(md::Record::Fault(Default::default()));
+}

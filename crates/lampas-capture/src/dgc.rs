@@ -116,12 +116,31 @@ pub fn layout_create_info(info: &IndirectCommandsLayoutCreateInfo) -> Option<Obj
             ));
             return None;
         }
+        let mut bank = 0u32;
         if !token.p_next.is_null() {
-            state::blocker_now(
-                "an indirect commands layout token carried pNext structures, which lampas does not model"
-                    .to_owned(),
-            );
-            return None;
+            let mut unknown = false;
+            unsafe {
+                crate::ffi::chain_each(token.p_next, |structure_type| {
+                    if structure_type
+                        == lampas_model::vulkan::push_bank::STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV
+                    {
+                        bank = crate::ffi::chain_find::<
+                            lampas_model::vulkan::push_bank::PushConstantBankInfoNv,
+                        >(token.p_next, structure_type)
+                        .map(|pointer| (*pointer).bank)
+                        .unwrap_or(0);
+                    } else {
+                        unknown = true;
+                    }
+                })
+            };
+            if unknown {
+                state::blocker_now(
+                    "an indirect commands layout token carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+                return None;
+            }
         }
         let kind = token.kind as u32;
         let data = match kind {
@@ -138,6 +157,7 @@ pub fn layout_create_info(info: &IndirectCommandsLayoutCreateInfo) -> Option<Obj
                     stages: data.stages,
                     offset: data.offset,
                     size: data.size,
+                    bank,
                 }
             }
             TOKEN_VERTEX_BUFFER => {

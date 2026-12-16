@@ -416,6 +416,7 @@ pub struct ShadingRateImageState {
 pub struct PushConstantRange {
     pub stages: u32,
     pub offset: u32,
+    pub bank: u32,
     pub data: Vec<u8>,
 }
 
@@ -3027,6 +3028,16 @@ impl<'a> Walker<'a> {
                 self.custom_resolve = true;
                 self.push_leaf(EventKind::Marker, "BeginCustomResolve".to_owned());
             }
+            Command::BeginShaderInstrumentation { instrumentation } => {
+                let label = format!(
+                    "BeginShaderInstrumentation({})",
+                    self.capture.object_label(*instrumentation)
+                );
+                self.push_leaf(EventKind::Marker, label);
+            }
+            Command::EndShaderInstrumentation => {
+                self.push_leaf(EventKind::Marker, "EndShaderInstrumentation".to_owned());
+            }
             Command::BindPipelineShaderGroup {
                 bind_point,
                 pipeline,
@@ -3504,11 +3515,18 @@ impl<'a> Walker<'a> {
             Command::PushConstants {
                 stages,
                 offset,
+                bank,
                 data,
                 ..
             } => {
-                self.state.heap.invalidate_push_data();
-                push_constant_ranges(&mut self.state.push_constants, *stages, *offset, data);
+                self.state.heap.invalidate_push_data_bank(*bank);
+                push_constant_ranges(
+                    &mut self.state.push_constants,
+                    *stages,
+                    *offset,
+                    *bank,
+                    data,
+                );
             }
             Command::SetViewport {
                 first,
@@ -5208,8 +5226,10 @@ impl<'a> Walker<'a> {
                 self.state.ray_tracing_descriptor_sets.clear();
                 self.state.subpass_descriptor_sets.clear();
             }
-            Command::PushData { offset, data } => {
-                self.state.push_constants.clear();
+            Command::PushData { offset, bank, data } => {
+                self.state
+                    .push_constants
+                    .retain(|range| range.bank != *bank);
                 for slots in [
                     &mut self.state.descriptor_sets,
                     &mut self.state.compute_descriptor_sets,
@@ -5220,7 +5240,7 @@ impl<'a> Walker<'a> {
                         slot.pushed.clear();
                     }
                 }
-                self.state.heap.push_data(*offset, data);
+                self.state.heap.push_data(*bank, *offset, data);
             }
             Command::BindShaders { stages, shaders } => {
                 for (stage, shader) in stages.iter().zip(shaders.iter()) {
@@ -7808,6 +7828,7 @@ fn push_constant_ranges(
     ranges: &mut Vec<PushConstantRange>,
     stages: u32,
     offset: u32,
+    bank: u32,
     data: &[u8],
 ) {
     let end = u64::from(offset) + data.len() as u64;
@@ -7815,7 +7836,11 @@ fn push_constant_ranges(
     for existing in ranges.drain(..) {
         let start = u64::from(existing.offset);
         let stop = start + existing.data.len() as u64;
-        if existing.stages != stages || stop <= u64::from(offset) || start >= end {
+        if existing.stages != stages
+            || existing.bank != bank
+            || stop <= u64::from(offset)
+            || start >= end
+        {
             replaced.push(existing);
             continue;
         }
@@ -7824,6 +7849,7 @@ fn push_constant_ranges(
             replaced.push(PushConstantRange {
                 stages,
                 offset: existing.offset,
+                bank,
                 data: existing.data[..keep].to_vec(),
             });
         }
@@ -7832,6 +7858,7 @@ fn push_constant_ranges(
             replaced.push(PushConstantRange {
                 stages,
                 offset: u32::try_from(end).unwrap_or(u32::MAX),
+                bank,
                 data: existing.data[skip..].to_vec(),
             });
         }
@@ -7839,9 +7866,10 @@ fn push_constant_ranges(
     replaced.push(PushConstantRange {
         stages,
         offset,
+        bank,
         data: data.to_vec(),
     });
-    replaced.sort_by_key(|range| (range.stages, range.offset));
+    replaced.sort_by_key(|range| (range.bank, range.stages, range.offset));
     *ranges = replaced;
 }
 

@@ -48,6 +48,13 @@ unsafe extern "system" fn layer_get_physical_device_proc_addr(
     if instance.is_null() || name.is_null() {
         return None;
     }
+    let function = unsafe { CStr::from_ptr(name) };
+    if function.to_bytes() == b"vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM" {
+        return as_entry(
+            crate::instrumentation::enumerate_physical_device_shader_instrumentation_metrics_arm
+                as *const (),
+        );
+    }
     let next = state::instance_next(instance)?;
     if let Some(entry) = instance_entry(name) {
         return Some(entry);
@@ -119,6 +126,10 @@ fn instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetPhysicalDeviceInternalHandleNV" => {
             as_entry(crate::internal_handle::get_physical_device_internal_handle_nv as *const ())
         }
+        b"vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM" => as_entry(
+            crate::instrumentation::enumerate_physical_device_shader_instrumentation_metrics_arm
+                as *const (),
+        ),
         _ => None,
     }
 }
@@ -438,6 +449,127 @@ pub unsafe extern "system" fn get_physical_device_properties2(
     record_properties(physical_device, &info.properties);
     record_resolve_modes(physical_device, info.p_next);
     record_identity_chain(physical_device, info.p_next);
+    record_extension_properties(physical_device, info.p_next);
+}
+
+fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut c_void) {
+    use lampas_model::vulkan::binary::{
+        PhysicalDevicePipelineBinaryPropertiesKhr,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR,
+    };
+    use lampas_model::vulkan::instrumentation::{
+        PhysicalDeviceShaderInstrumentationPropertiesArm,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INSTRUMENTATION_PROPERTIES_ARM,
+    };
+    use lampas_model::vulkan::push_bank::{
+        PhysicalDevicePushConstantBankPropertiesNv,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_CONSTANT_BANK_PROPERTIES_NV,
+    };
+    let push = unsafe {
+        crate::ffi::chain_find::<PhysicalDevicePushConstantBankPropertiesNv>(
+            chain,
+            STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_CONSTANT_BANK_PROPERTIES_NV,
+        )
+    }
+    .map(|pointer| unsafe {
+        lampas_model::vulkan::PushConstantBankProperties {
+            max_graphics_push_constant_banks: (*pointer).max_graphics_push_constant_banks,
+            max_compute_push_constant_banks: (*pointer).max_compute_push_constant_banks,
+            max_graphics_push_data_banks: (*pointer).max_graphics_push_data_banks,
+            max_compute_push_data_banks: (*pointer).max_compute_push_data_banks,
+        }
+    })
+    .filter(|properties| {
+        properties.max_graphics_push_constant_banks != 0
+            || properties.max_compute_push_constant_banks != 0
+            || properties.max_graphics_push_data_banks != 0
+            || properties.max_compute_push_data_banks != 0
+    });
+    let binary = unsafe {
+        crate::ffi::chain_find::<PhysicalDevicePipelineBinaryPropertiesKhr>(
+            chain,
+            STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR,
+        )
+    }
+    .map(|pointer| unsafe {
+        let value = &*pointer;
+        lampas_model::vulkan::PipelineBinaryProperties {
+            internal_cache: value.pipeline_binary_internal_cache != 0,
+            internal_cache_control: value.pipeline_binary_internal_cache_control != 0,
+            prefers_internal_cache: value.pipeline_binary_prefers_internal_cache != 0,
+            precompiled_internal_cache: value.pipeline_binary_precompiled_internal_cache != 0,
+            compressed_data: value.pipeline_binary_compressed_data != 0,
+        }
+    });
+    let instrumentation = unsafe {
+        crate::ffi::chain_find::<PhysicalDeviceShaderInstrumentationPropertiesArm>(
+            chain,
+            STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INSTRUMENTATION_PROPERTIES_ARM,
+        )
+    }
+    .map(|pointer| unsafe {
+        lampas_model::vulkan::ShaderInstrumentationProperties {
+            num_metrics: (*pointer).num_metrics,
+            per_basic_block_granularity: (*pointer).per_basic_block_granularity != 0,
+        }
+    })
+    .filter(|properties| properties.num_metrics != 0 || properties.per_basic_block_granularity);
+    state::update_physical_device_shared(physical_device, |data| {
+        let changed = data.push_constant_bank != push
+            || data.pipeline_binary != binary
+            || data.shader_instrumentation != instrumentation;
+        if push.is_some() {
+            data.push_constant_bank = push;
+        }
+        if binary.is_some() {
+            data.pipeline_binary = binary;
+        }
+        if instrumentation.is_some() {
+            data.shader_instrumentation = instrumentation;
+        }
+        changed
+    });
+}
+
+fn probe_extension_properties(
+    physical_device: vk::PhysicalDevice,
+    instance: &crate::ffi::InstanceNext,
+) {
+    use lampas_model::vulkan::binary::{
+        PhysicalDevicePipelineBinaryPropertiesKhr,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR,
+    };
+    use lampas_model::vulkan::instrumentation::{
+        PhysicalDeviceShaderInstrumentationPropertiesArm,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INSTRUMENTATION_PROPERTIES_ARM,
+    };
+    use lampas_model::vulkan::push_bank::{
+        PhysicalDevicePushConstantBankPropertiesNv,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_CONSTANT_BANK_PROPERTIES_NV,
+    };
+    if let Some(get_properties2) = instance.get_physical_device_properties2 {
+        let mut push = PhysicalDevicePushConstantBankPropertiesNv {
+            s_type: STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_CONSTANT_BANK_PROPERTIES_NV,
+            ..Default::default()
+        };
+        let mut binary = PhysicalDevicePipelineBinaryPropertiesKhr {
+            s_type: STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR,
+            ..Default::default()
+        };
+        let mut instrumentation = PhysicalDeviceShaderInstrumentationPropertiesArm {
+            s_type: STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INSTRUMENTATION_PROPERTIES_ARM,
+            ..Default::default()
+        };
+        binary.p_next = (&raw mut instrumentation).cast();
+        push.p_next = (&raw mut binary).cast();
+        let mut properties = vk::PhysicalDeviceProperties2 {
+            p_next: (&raw mut push).cast(),
+            ..Default::default()
+        };
+        unsafe { get_properties2(physical_device, (&raw mut properties).cast()) };
+        record_extension_properties(physical_device, (&raw mut push).cast::<c_void>());
+    }
+    crate::instrumentation::fetch_metrics(physical_device);
 }
 
 fn record_identity_chain(physical_device: vk::PhysicalDevice, chain: *mut c_void) {
@@ -802,6 +934,7 @@ pub unsafe extern "system" fn create_device(
         record_memory_properties(physical_device, &memory);
     }
     probe_device_identity(physical_device, &instance);
+    probe_extension_properties(physical_device, &instance);
     let needs_resolve_modes = {
         state::physical_device_data(physical_device)
             .is_none_or(|data| !data.resolve_modes_known && data.api_version >= vk::API_VERSION_1_2)

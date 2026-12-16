@@ -27,6 +27,7 @@ pub struct ShaderMapping {
     pub first_binding: u32,
     pub binding_count: u32,
     pub resource_mask: u32,
+    pub push_bank: u32,
     pub source: MappingSource,
 }
 
@@ -358,6 +359,7 @@ impl ShaderMapping {
         writer.u32(self.first_binding);
         writer.u32(self.binding_count);
         writer.u32(self.resource_mask);
+        writer.u32(self.push_bank);
         self.source.encode(writer)
     }
 
@@ -367,6 +369,7 @@ impl ShaderMapping {
             first_binding: reader.u32()?,
             binding_count: reader.u32()?,
             resource_mask: reader.u32()?,
+            push_bank: reader.u32()?,
             source: MappingSource::decode(reader)?,
         })
     }

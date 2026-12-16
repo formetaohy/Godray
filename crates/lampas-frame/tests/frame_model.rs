@@ -953,6 +953,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
                 render_pass: ObjectId::NONE,
                 subpass: 0,
             }),
+            binaries: Vec::new(),
         }),
     );
     capture.objects.insert(

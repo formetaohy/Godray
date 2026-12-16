@@ -773,6 +773,14 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(lampas_query::adapter::metal::pipelines_text(&data)))
         }
+        Command::Instrumentation { capture } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            Err(Error::Metal(lampas_metal::file::Error::Metal(
+                "Metal captures do not support instrumentation".to_owned(),
+            )))
+        }
         Command::Submissions { capture, frame } => {
             if !is_metal(capture)? {
                 return Ok(None);

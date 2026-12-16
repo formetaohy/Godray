@@ -372,6 +372,7 @@ pub struct Capture {
     pub combined_image_sampler_indices: BTreeMap<(u32, u64, u64), u64>,
     pub internal_handles: BTreeMap<lampas_model::vulkan::InternalHandleTarget, u64>,
     pub device_faults: Vec<DeviceFaultEvent>,
+    pub shader_instrumentation_values: Vec<lampas_model::vulkan::ShaderInstrumentationValues>,
     pub present_timing: Vec<PresentTimingEvent>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
     pub border_color_events: Vec<CustomBorderColorEvent>,
@@ -731,6 +732,7 @@ impl Capture {
             combined_image_sampler_indices: BTreeMap::new(),
             internal_handles: BTreeMap::new(),
             device_faults: Vec::new(),
+            shader_instrumentation_values: Vec::new(),
             present_timing: Vec::new(),
             host_descriptor_writes: Vec::new(),
             border_color_events: Vec::new(),
@@ -1199,6 +1201,9 @@ impl Capture {
                         .insert(handle.target, handle.handle);
                 }
                 Record::DeviceFault(fault) => capture.device_faults.push(fault),
+                Record::ShaderInstrumentationValues(values) => {
+                    capture.shader_instrumentation_values.push(values);
+                }
                 Record::PresentTiming(timing) => capture.present_timing.push(timing),
                 Record::Indirect2Layout {
                     recording,
@@ -2019,6 +2024,18 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     if incoming.driver_uuid != [0; 16] {
         target.driver_uuid = incoming.driver_uuid;
     }
+    if incoming.push_constant_bank.is_some() {
+        target.push_constant_bank = incoming.push_constant_bank;
+    }
+    if incoming.pipeline_binary.is_some() {
+        target.pipeline_binary = incoming.pipeline_binary;
+    }
+    if incoming.shader_instrumentation.is_some() {
+        target.shader_instrumentation = incoming.shader_instrumentation;
+    }
+    if !incoming.shader_instrumentation_metrics.is_empty() {
+        target.shader_instrumentation_metrics = incoming.shader_instrumentation_metrics;
+    }
 }
 
 #[cfg(test)]
@@ -2030,6 +2047,7 @@ mod tests {
             layout: ObjectId::NONE,
             stages: 0,
             offset: 0,
+            bank: 0,
             data: vec![0; data_len],
         }])
     }

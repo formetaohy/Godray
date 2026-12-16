@@ -261,6 +261,10 @@ pub struct PhysicalDeviceData {
     pub stencil_resolve_modes: u32,
     pub resolve_modes_known: bool,
     pub driver_state_captured: bool,
+    pub push_constant_bank: Option<lampas_model::vulkan::PushConstantBankProperties>,
+    pub pipeline_binary: Option<lampas_model::vulkan::PipelineBinaryProperties>,
+    pub shader_instrumentation: Option<lampas_model::vulkan::ShaderInstrumentationProperties>,
+    pub shader_instrumentation_metrics: Vec<lampas_model::vulkan::ShaderInstrumentationMetric>,
 }
 
 impl PhysicalDeviceData {
@@ -287,6 +291,10 @@ impl PhysicalDeviceData {
             stencil_resolve_modes: 0,
             resolve_modes_known: false,
             driver_state_captured: false,
+            push_constant_bank: None,
+            pipeline_binary: None,
+            shader_instrumentation: None,
+            shader_instrumentation_metrics: Vec::new(),
         }
     }
 
@@ -308,8 +316,28 @@ impl PhysicalDeviceData {
             timestamp_period: self.query_period,
             device_uuid: self.device_uuid,
             driver_uuid: self.driver_uuid,
+            push_constant_bank: self.push_constant_bank,
+            pipeline_binary: self.pipeline_binary,
+            shader_instrumentation: self.shader_instrumentation,
+            shader_instrumentation_metrics: self.shader_instrumentation_metrics.clone(),
         }
     }
+}
+
+pub fn record_shader_instrumentation_metrics(
+    physical_device: vk::PhysicalDevice,
+    metrics: Vec<lampas_model::vulkan::ShaderInstrumentationMetric>,
+) {
+    if metrics.is_empty() {
+        return;
+    }
+    update_physical_device_shared(physical_device, |data| {
+        if data.shader_instrumentation_metrics == metrics {
+            return false;
+        }
+        data.shader_instrumentation_metrics = metrics;
+        true
+    });
 }
 
 #[derive(Clone, Copy, Debug)]

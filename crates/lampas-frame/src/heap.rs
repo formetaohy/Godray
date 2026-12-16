@@ -48,6 +48,7 @@ pub struct HeapBinding {
 
 #[derive(Clone, Debug)]
 pub struct PushDataRange {
+    pub bank: u32,
     pub offset: u32,
     pub data: Vec<u8>,
 }
@@ -73,10 +74,14 @@ impl HeapState {
         self.sampler_heap = None;
     }
 
-    pub fn push_data(&mut self, offset: u32, data: &[u8]) {
+    pub fn push_data(&mut self, bank: u32, offset: u32, data: &[u8]) {
         let end = u64::from(offset) + data.len() as u64;
         let mut replaced = Vec::with_capacity(self.push_data.len() + 1);
         for existing in self.push_data.drain(..) {
+            if existing.bank != bank {
+                replaced.push(existing);
+                continue;
+            }
             let start = u64::from(existing.offset);
             let stop = start + existing.data.len() as u64;
             if stop <= u64::from(offset) || start >= end {
@@ -86,6 +91,7 @@ impl HeapState {
             if start < u64::from(offset) {
                 let keep = usize::try_from(u64::from(offset) - start).unwrap_or(0);
                 replaced.push(PushDataRange {
+                    bank,
                     offset: existing.offset,
                     data: existing.data[..keep].to_vec(),
                 });
@@ -93,16 +99,18 @@ impl HeapState {
             if stop > end {
                 let skip = usize::try_from(end - start).unwrap_or(0);
                 replaced.push(PushDataRange {
+                    bank,
                     offset: u32::try_from(end).unwrap_or(u32::MAX),
                     data: existing.data[skip..].to_vec(),
                 });
             }
         }
         replaced.push(PushDataRange {
+            bank,
             offset,
             data: data.to_vec(),
         });
-        replaced.sort_by_key(|range| range.offset);
+        replaced.sort_by_key(|range| (range.bank, range.offset));
         self.push_data = replaced;
     }
 
@@ -110,12 +118,17 @@ impl HeapState {
         self.push_data.clear();
     }
 
-    pub fn read_bytes(&self, offset: u32, length: u32) -> Option<Vec<u8>> {
+    pub fn invalidate_push_data_bank(&mut self, bank: u32) {
+        self.push_data.retain(|range| range.bank != bank);
+    }
+
+    pub fn read_bytes(&self, bank: u32, offset: u32, length: u32) -> Option<Vec<u8>> {
         let mut bytes = Vec::with_capacity(length as usize);
         for index in 0..length {
             let position = offset.checked_add(index)?;
             let range = self.push_data.iter().find(|range| {
-                position >= range.offset
+                range.bank == bank
+                    && position >= range.offset
                     && position < range.offset.saturating_add(range.data.len() as u32)
             })?;
             bytes.push(range.data[(position - range.offset) as usize]);
@@ -123,13 +136,13 @@ impl HeapState {
         Some(bytes)
     }
 
-    fn read_u32(&self, offset: u32) -> Option<u32> {
-        let bytes = self.read_bytes(offset, 4)?;
+    fn read_u32(&self, bank: u32, offset: u32) -> Option<u32> {
+        let bytes = self.read_bytes(bank, offset, 4)?;
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
     }
 
-    fn read_u64(&self, offset: u32) -> Option<u64> {
-        let bytes = self.read_bytes(offset, 8)?;
+    fn read_u64(&self, bank: u32, offset: u32) -> Option<u64> {
+        let bytes = self.read_bytes(bank, offset, 8)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 }
@@ -610,7 +623,7 @@ impl HeapModel {
                 use_combined_image_sampler_index,
                 ..
             } => {
-                let Some(raw) = state.heap.read_u32(*push_offset) else {
+                let Some(raw) = state.heap.read_u32(mapping.push_bank, *push_offset) else {
                     return self.fallback_binding(capture, state, binding, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
@@ -631,7 +644,7 @@ impl HeapModel {
                 use_combined_image_sampler_index,
                 ..
             } => {
-                let Some(address) = state.heap.read_u64(*push_offset) else {
+                let Some(address) = state.heap.read_u64(mapping.push_bank, *push_offset) else {
                     return Ok(());
                 };
                 let Some((buffer, buffer_offset)) =
@@ -674,7 +687,7 @@ impl HeapModel {
                 use_combined_image_sampler_index,
                 ..
             } => {
-                let Some(address) = state.heap.read_u64(*push_offset) else {
+                let Some(address) = state.heap.read_u64(mapping.push_bank, *push_offset) else {
                     return Ok(());
                 };
                 let Some((buffer, buffer_offset)) =
@@ -717,7 +730,7 @@ impl HeapModel {
                 let Some(heap) = state.heap.resource_heap else {
                     return Ok(());
                 };
-                let Some(extra) = state.heap.read_u32(*push_offset) else {
+                let Some(extra) = state.heap.read_u32(mapping.push_bank, *push_offset) else {
                     return push_whole_heap_read(capture, heap, stages, edges, true);
                 };
                 let start = u64::from(*heap_offset).saturating_add(u64::from(extra));
@@ -731,7 +744,7 @@ impl HeapModel {
             }
             MappingSource::PushData { .. } => Ok(()),
             MappingSource::PushAddress { offset } => {
-                let Some(address) = state.heap.read_u64(*offset) else {
+                let Some(address) = state.heap.read_u64(mapping.push_bank, *offset) else {
                     return Ok(());
                 };
                 push_resolved_address(capture, address, stage.device, binding.kind, stages, edges)
@@ -740,7 +753,7 @@ impl HeapModel {
                 push_offset,
                 address_offset,
             } => {
-                let Some(address) = state.heap.read_u64(*push_offset) else {
+                let Some(address) = state.heap.read_u64(mapping.push_bank, *push_offset) else {
                     return Ok(());
                 };
                 let Some((buffer, buffer_offset)) =

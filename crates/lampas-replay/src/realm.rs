@@ -1145,6 +1145,13 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_gpa_session_results_amd: None,
         reset_gpa_session_amd: None,
         cmd_copy_gpa_session_results_amd: None,
+        cmd_push_constants2: None,
+        create_pipeline_binaries_khr: None,
+        destroy_pipeline_binary_khr: None,
+        create_shader_instrumentation_arm: None,
+        destroy_shader_instrumentation_arm: None,
+        cmd_begin_shader_instrumentation_arm: None,
+        cmd_end_shader_instrumentation_arm: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1297,6 +1304,27 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_bind_resource_heap, c"vkCmdBindResourceHeapEXT");
     extended!(cmd_bind_sampler_heap, c"vkCmdBindSamplerHeapEXT");
     extended!(cmd_push_data, c"vkCmdPushDataEXT");
+    optional.cmd_push_constants2 = command_pointer(instance, handle, c"vkCmdPushConstants2KHR")
+        .or_else(|| command_pointer(instance, handle, c"vkCmdPushConstants2"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    extended!(create_pipeline_binaries_khr, c"vkCreatePipelineBinariesKHR");
+    extended!(destroy_pipeline_binary_khr, c"vkDestroyPipelineBinaryKHR");
+    extended!(
+        create_shader_instrumentation_arm,
+        c"vkCreateShaderInstrumentationARM"
+    );
+    extended!(
+        destroy_shader_instrumentation_arm,
+        c"vkDestroyShaderInstrumentationARM"
+    );
+    extended!(
+        cmd_begin_shader_instrumentation_arm,
+        c"vkCmdBeginShaderInstrumentationARM"
+    );
+    extended!(
+        cmd_end_shader_instrumentation_arm,
+        c"vkCmdEndShaderInstrumentationARM"
+    );
     extended!(cmd_begin_custom_resolve_ext, c"vkCmdBeginCustomResolveEXT");
     extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");
     extended!(write_sampler_descriptors, c"vkWriteSamplerDescriptorsEXT");

@@ -70,6 +70,10 @@ fn simple_record_variants_round_trip_and_report_identity() {
             timestamp_period: 1.5,
             device_uuid: [7_u8; 16],
             driver_uuid: [9_u8; 16],
+            push_constant_bank: None,
+            pipeline_binary: None,
+            shader_instrumentation: None,
+            shader_instrumentation_metrics: Vec::new(),
         }),
         Record::DriverState(DriverState {
             physical_device: 2,
@@ -362,6 +366,7 @@ fn object_created_record_round_trips_wrapped_objects() {
                     size: 128,
                 }),
                 subpass_shading: None,
+                binaries: vec![ObjectId::from_raw(6)],
             })),
         },
         Record::ObjectCreated {
@@ -848,4 +853,74 @@ fn indirect_acceleration_layout_record_round_trips_and_reports_identity() {
     let decoded = round_trip(&record);
     assert_eq!(decoded.chunk_id(), record.chunk_id());
     assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
+}
+
+#[test]
+fn shader_instrumentation_values_and_extension_properties_round_trip() {
+    let record =
+        Record::ShaderInstrumentationValues(lampas_model::vulkan::ShaderInstrumentationValues {
+            instrumentation: ObjectId::from_raw(7),
+            result: 5,
+            flags: 3,
+            metric_count: 2,
+            blocks: vec![lampas_model::vulkan::ShaderInstrumentationMetricBlock {
+                result_index: 1,
+                result_sub_index: 2,
+                stages: 0x10,
+                basic_block_index: 4,
+                counters: vec![11, 22],
+            }],
+        });
+    let decoded = round_trip(&record);
+    assert_eq!(decoded.chunk_id(), ids::SHADER_INSTRUMENTATION_VALUES);
+    assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
+
+    let physical = Record::PhysicalDevice(PhysicalDeviceInfo {
+        index: 0,
+        name: "extension gpu".to_owned(),
+        vendor_id: 1,
+        device_id: 2,
+        driver_version: 3,
+        device_type: 2,
+        api_version: 0x0042_0000,
+        driver_name: "driver".to_owned(),
+        driver_info: "info".to_owned(),
+        memory_heaps: Vec::new(),
+        memory_types: Vec::new(),
+        queue_families: Vec::new(),
+        noncoherent_atom: 256,
+        timestamp_period: 1.0,
+        device_uuid: [1; 16],
+        driver_uuid: [2; 16],
+        push_constant_bank: Some(lampas_model::vulkan::PushConstantBankProperties {
+            max_graphics_push_constant_banks: 4,
+            max_compute_push_constant_banks: 2,
+            max_graphics_push_data_banks: 3,
+            max_compute_push_data_banks: 1,
+        }),
+        pipeline_binary: Some(lampas_model::vulkan::PipelineBinaryProperties {
+            internal_cache: true,
+            internal_cache_control: true,
+            prefers_internal_cache: false,
+            precompiled_internal_cache: true,
+            compressed_data: true,
+        }),
+        shader_instrumentation: Some(lampas_model::vulkan::ShaderInstrumentationProperties {
+            num_metrics: 2,
+            per_basic_block_granularity: true,
+        }),
+        shader_instrumentation_metrics: vec![
+            lampas_model::vulkan::ShaderInstrumentationMetric {
+                name: "cycles".to_owned(),
+                description: "shader cycles".to_owned(),
+            },
+            lampas_model::vulkan::ShaderInstrumentationMetric {
+                name: "waves".to_owned(),
+                description: "shader waves".to_owned(),
+            },
+        ],
+    });
+    let decoded = round_trip(&physical);
+    assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);
+    assert_eq!(format!("{decoded:?}"), format!("{physical:?}"));
 }

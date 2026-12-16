@@ -30,6 +30,7 @@ fn accepts_each_command_with_key_option_combinations() {
         ],
         &["lampas", "calls", "capture.lcap"],
         &["lampas", "fault", "capture.lcap"],
+        &["lampas", "instrumentation", "capture.lcap"],
         &["lampas", "draw", "capture.lcap", "12", "--frame", "1"],
         &[
             "lampas",

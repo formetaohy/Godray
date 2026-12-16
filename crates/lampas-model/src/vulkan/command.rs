@@ -303,6 +303,8 @@ pub mod tag {
     pub const END_GPA_SAMPLE: u8 = 126;
     pub const COPY_GPA_SESSION_RESULTS: u8 = 127;
     pub const BEGIN_CUSTOM_RESOLVE: u8 = 128;
+    pub const BEGIN_SHADER_INSTRUMENTATION: u8 = 129;
+    pub const END_SHADER_INSTRUMENTATION: u8 = 130;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +638,10 @@ pub enum Command {
     },
     EndRendering,
     BeginCustomResolve,
+    BeginShaderInstrumentation {
+        instrumentation: ObjectId,
+    },
+    EndShaderInstrumentation,
     BindPipeline {
         bind_point: u32,
         pipeline: ObjectId,
@@ -666,6 +672,7 @@ pub enum Command {
         layout: ObjectId,
         stages: u32,
         offset: u32,
+        bank: u32,
         data: Vec<u8>,
     },
     SetViewport {
@@ -924,6 +931,7 @@ pub enum Command {
     },
     PushData {
         offset: u32,
+        bank: u32,
         data: Vec<u8>,
     },
     ResetQueryPool {
@@ -2667,6 +2675,8 @@ impl Command {
             | Self::EndRenderPass
             | Self::EndRendering
             | Self::BeginCustomResolve
+            | Self::BeginShaderInstrumentation { .. }
+            | Self::EndShaderInstrumentation
             | Self::BindPipeline { .. }
             | Self::BindIndexBuffer { .. }
             | Self::Draw { .. }
@@ -2854,6 +2864,10 @@ impl Command {
             },
             tag::END_RENDERING => Self::EndRendering,
             tag::BEGIN_CUSTOM_RESOLVE => Self::BeginCustomResolve,
+            tag::BEGIN_SHADER_INSTRUMENTATION => Self::BeginShaderInstrumentation {
+                instrumentation: get_object(reader)?,
+            },
+            tag::END_SHADER_INSTRUMENTATION => Self::EndShaderInstrumentation,
             tag::BIND_PIPELINE => Self::BindPipeline {
                 bind_point: reader.u32()?,
                 pipeline: get_object(reader)?,
@@ -2880,6 +2894,7 @@ impl Command {
                 stages: reader.u32()?,
                 offset: reader.u32()?,
                 data: get_bytes(reader)?,
+                bank: reader.u32()?,
             },
             tag::SET_VIEWPORT => Self::SetViewport {
                 first: reader.u32()?,
@@ -3139,6 +3154,7 @@ impl Command {
             tag::PUSH_DATA => Self::PushData {
                 offset: reader.u32()?,
                 data: get_bytes(reader)?,
+                bank: reader.u32()?,
             },
             tag::BEGIN_QUERY => Self::BeginQuery {
                 pool: get_object(reader)?,
@@ -3587,6 +3603,10 @@ impl std::fmt::Display for Command {
             ),
             Self::EndRendering => formatter.write_str("EndRendering"),
             Self::BeginCustomResolve => formatter.write_str("BeginCustomResolve"),
+            Self::BeginShaderInstrumentation { instrumentation } => {
+                write!(formatter, "BeginShaderInstrumentation(#{instrumentation})")
+            }
+            Self::EndShaderInstrumentation => formatter.write_str("EndShaderInstrumentation"),
             Self::BindPipeline {
                 bind_point,
                 pipeline,
@@ -3642,10 +3662,11 @@ impl std::fmt::Display for Command {
                 layout,
                 stages,
                 offset,
+                bank,
                 data,
             } => write!(
                 formatter,
-                "PushConstants(#{layout}, {stages:#x}, {offset}, {} bytes)",
+                "PushConstants(#{layout}, {stages:#x}, {offset}, bank {bank}, {} bytes)",
                 data.len()
             ),
             Self::SetViewport {
@@ -4059,8 +4080,12 @@ impl std::fmt::Display for Command {
                 "BindSamplerHeap(#{buffer}, {offset}, {size}, reserved {reserved_offset}..{})",
                 reserved_offset.saturating_add(*reserved_size)
             ),
-            Self::PushData { offset, data } => {
-                write!(formatter, "PushData({offset}, {} bytes)", data.len())
+            Self::PushData { offset, bank, data } => {
+                write!(
+                    formatter,
+                    "PushData({offset}, bank {bank}, {} bytes)",
+                    data.len()
+                )
             }
             Self::BeginQuery {
                 pool,

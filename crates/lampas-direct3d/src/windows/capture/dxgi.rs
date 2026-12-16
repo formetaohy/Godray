@@ -500,6 +500,7 @@ unsafe fn perform_present(
 ) -> HRESULT {
     let mut pending = None;
     let mut released_buffer = None;
+    let mut captured_frame = None;
     {
         let mut guard = state();
         if guard.finished {
@@ -552,6 +553,7 @@ unsafe fn perform_present(
                 }
             };
             guard.frames = frame;
+            captured_frame = Some(frame);
         } else {
             guard.frames = frame;
         }
@@ -559,9 +561,21 @@ unsafe fn perform_present(
     if let Some(wrapped) = released_buffer {
         unsafe { raw_release(wrapped) };
     }
-    publish_capture(pending);
     let result = original();
-    if result.0 >= 0 {
+    if result.0 < 0 {
+        if let Some(pending) = pending.as_mut() {
+            if let Some(record) = super::present_failure_record(result, captured_frame) {
+                pending.records.push(record);
+            }
+        } else {
+            super::record_present_failure(result);
+        }
+    }
+    publish_capture(pending);
+    if result.0 < 0 {
+        return result;
+    }
+    {
         let mut guard = state();
         if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
             swapchain.next_index = (swapchain.next_index + 1) % swapchain.buffer_count.max(1);

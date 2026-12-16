@@ -533,7 +533,7 @@ pub fn bind_sampler_heap(
     );
 }
 
-pub fn push_data(entry: &crate::state::RecordingEntry, offset: u32, data: &[u8]) {
+pub fn push_data(entry: &crate::state::RecordingEntry, offset: u32, bank: u32, data: &[u8]) {
     if !tables().capturing() {
         return;
     }
@@ -544,6 +544,7 @@ pub fn push_data(entry: &crate::state::RecordingEntry, offset: u32, data: &[u8])
             .count(data.len())
             .expect("lampas push data size fits the capture format");
         writer.bytes(data);
+        writer.u32(bank);
         for chunk in data.as_chunks::<8>().0 {
             let address = u64::from_le_bytes(*chunk);
             if address != 0

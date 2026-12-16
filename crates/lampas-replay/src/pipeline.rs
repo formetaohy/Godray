@@ -120,12 +120,19 @@ pub fn split_by_realm(
                 ycbcr_conversions.insert(*id, *handle);
             }
         }
+        let mut pipeline_binaries = std::collections::BTreeMap::new();
+        for (id, handle) in &tables.pipeline_binaries {
+            if scene.owner(*id)? == realm {
+                pipeline_binaries.insert(*id, *handle);
+            }
+        }
         inputs.tables = PipelineTables {
             shaders,
             pipeline_layouts,
             render_passes,
             buffer_addresses,
             ycbcr_conversions,
+            pipeline_binaries,
         };
         result.push((realm, inputs));
     }
@@ -139,6 +146,7 @@ pub struct PipelineTables {
     pub render_passes: std::collections::BTreeMap<ObjectId, vk::RenderPass>,
     pub buffer_addresses: std::collections::BTreeMap<ObjectId, vk::DeviceAddress>,
     pub ycbcr_conversions: std::collections::HashMap<ObjectId, vk::SamplerYcbcrConversion>,
+    pub pipeline_binaries: std::collections::BTreeMap<ObjectId, u64>,
 }
 
 fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
@@ -150,6 +158,46 @@ fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
 struct ChainHeader {
     s_type: i32,
     p_next: *mut c_void,
+}
+
+struct PipelineBinaryChain {
+    handles: Vec<u64>,
+    info: lampas_model::vulkan::binary::PipelineBinaryInfoKhr,
+}
+
+impl PipelineBinaryChain {
+    fn build(tables: &PipelineTables, binaries: &[ObjectId]) -> Result<Option<Self>, Error> {
+        if binaries.is_empty() {
+            return Ok(None);
+        }
+        let handles = binaries
+            .iter()
+            .map(|id| {
+                tables
+                    .pipeline_binaries
+                    .get(id)
+                    .copied()
+                    .ok_or(Error::MissingObject(id.raw()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let info = lampas_model::vulkan::binary::PipelineBinaryInfoKhr {
+            s_type: lampas_model::vulkan::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+            p_next: std::ptr::null(),
+            binary_count: u32::try_from(handles.len()).map_err(|_| {
+                Error::UnsupportedCapture(
+                    "a pipeline references more binaries than Vulkan can report".to_owned(),
+                )
+            })?,
+            p_pipeline_binaries: handles.as_ptr(),
+        };
+        Ok(Some(Self { handles, info }))
+    }
+
+    fn attach(&mut self, chain: *const std::ffi::c_void) -> *const std::ffi::c_void {
+        let _ = &self.handles;
+        self.info.p_next = chain;
+        (&self.info as *const lampas_model::vulkan::binary::PipelineBinaryInfoKhr).cast()
+    }
 }
 
 fn chain_nodes(nodes: &mut [Option<*mut c_void>]) -> *mut c_void {
@@ -318,6 +366,11 @@ impl PipelineInputs {
                     .collect(),
                 ycbcr_conversions: scene
                     .ycbcr_conversions
+                    .iter()
+                    .map(|(id, handle)| (*id, *handle))
+                    .collect(),
+                pipeline_binaries: scene
+                    .pipeline_binaries
                     .iter()
                     .map(|(id, handle)| (*id, *handle))
                     .collect(),
@@ -1029,6 +1082,11 @@ impl Scene {
                 .iter()
                 .map(|(id, handle)| (*id, *handle))
                 .collect(),
+            pipeline_binaries: self
+                .pipeline_binaries
+                .iter()
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
         }
     }
 
@@ -1187,6 +1245,7 @@ pub(crate) fn compile_graphics(
     if pipeline.stages.is_empty() && !pipeline.links_libraries() && !pipeline.is_library() {
         return Err(Error::MissingShaderStages(id));
     }
+    let binary_pipeline = !pipeline.binaries.is_empty();
     let entry_points: Vec<CString> = pipeline
         .stages
         .iter()
@@ -1201,13 +1260,17 @@ pub(crate) fn compile_graphics(
         .iter()
         .map(SpecializationBuild::info)
         .collect();
-    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
-        .stages
-        .iter()
-        .map(|stage| {
-            crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
-        })
-        .collect::<Result<_, Error>>()?;
+    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = if binary_pipeline {
+        (0..pipeline.stages.len()).map(|_| None).collect()
+    } else {
+        pipeline
+            .stages
+            .iter()
+            .map(|stage| {
+                crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+            })
+            .collect::<Result<_, Error>>()?
+    };
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
         .iter()
@@ -1215,11 +1278,15 @@ pub(crate) fn compile_graphics(
         .zip(specialization_infos.iter())
         .zip(mapping_builds.iter())
         .map(|(((stage, entry), specialization), mapping)| {
-            let module = tables
-                .shaders
-                .get(&stage.module)
-                .copied()
-                .ok_or(Error::MissingObject(stage.module.raw()))?;
+            let module = if binary_pipeline && stage.module.is_none() {
+                vk::ShaderModule::null()
+            } else {
+                tables
+                    .shaders
+                    .get(&stage.module)
+                    .copied()
+                    .ok_or(Error::MissingObject(stage.module.raw()))?
+            };
             let mut info = vk::PipelineShaderStageCreateInfo::default()
                 .stage(raw_stage_flags(stage.stage))
                 .module(module)
@@ -1252,19 +1319,30 @@ pub(crate) fn compile_graphics(
             .iter()
             .map(|group| group.iter().map(SpecializationBuild::info).collect())
             .collect();
-    let group_mappings: Vec<Vec<Option<crate::mapping::MappingBuild>>> = pipeline
-        .shader_groups
-        .iter()
-        .map(|group| {
-            group
-                .stages
-                .iter()
-                .map(|stage| {
-                    crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
-                })
-                .collect::<Result<_, Error>>()
-        })
-        .collect::<Result<_, Error>>()?;
+    let group_mappings: Vec<Vec<Option<crate::mapping::MappingBuild>>> = if binary_pipeline {
+        pipeline
+            .shader_groups
+            .iter()
+            .map(|group| (0..group.stages.len()).map(|_| None).collect())
+            .collect()
+    } else {
+        pipeline
+            .shader_groups
+            .iter()
+            .map(|group| {
+                group
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        crate::mapping::MappingBuild::build(
+                            &stage.mappings,
+                            &tables.ycbcr_conversions,
+                        )
+                    })
+                    .collect::<Result<_, Error>>()
+            })
+            .collect::<Result<_, Error>>()?
+    };
     let mut group_stages: Vec<Vec<vk::PipelineShaderStageCreateInfo>> =
         Vec::with_capacity(pipeline.shader_groups.len());
     for (index, group) in pipeline.shader_groups.iter().enumerate() {
@@ -1278,11 +1356,15 @@ pub(crate) fn compile_graphics(
             .zip(specializations.iter())
             .zip(mappings.iter())
             .map(|(((stage, entry), specialization), mapping)| {
-                let module = tables
-                    .shaders
-                    .get(&stage.module)
-                    .copied()
-                    .ok_or(Error::MissingObject(stage.module.raw()))?;
+                let module = if binary_pipeline && stage.module.is_none() {
+                    vk::ShaderModule::null()
+                } else {
+                    tables
+                        .shaders
+                        .get(&stage.module)
+                        .copied()
+                        .ok_or(Error::MissingObject(stage.module.raw()))?
+                };
                 let mut info = vk::PipelineShaderStageCreateInfo::default()
                     .stage(raw_stage_flags(stage.stage))
                     .module(module)
@@ -2090,6 +2172,10 @@ pub(crate) fn compile_graphics(
         groups.p_next = info.p_next;
         info.p_next = (groups as *const vk::GraphicsPipelineShaderGroupsCreateInfoNV<'_>).cast();
     }
+    let mut binary_chain = PipelineBinaryChain::build(tables, &pipeline.binaries)?;
+    if let Some(chain) = binary_chain.as_mut() {
+        info.p_next = chain.attach(info.p_next);
+    }
     let pipelines = unsafe {
         target.device.create_graphics_pipelines(
             target.pipeline_cache,
@@ -2114,6 +2200,7 @@ fn compile_ray_tracing(
     if pipeline.stages.is_empty() && pipeline.libraries.is_empty() {
         return Err(Error::MissingShaderStages(id));
     }
+    let binary_pipeline = !pipeline.binaries.is_empty();
     let entry_points: Vec<CString> = pipeline
         .stages
         .iter()
@@ -2128,13 +2215,17 @@ fn compile_ray_tracing(
         .iter()
         .map(SpecializationBuild::info)
         .collect();
-    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = pipeline
-        .stages
-        .iter()
-        .map(|stage| {
-            crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
-        })
-        .collect::<Result<_, Error>>()?;
+    let mapping_builds: Vec<Option<crate::mapping::MappingBuild>> = if binary_pipeline {
+        (0..pipeline.stages.len()).map(|_| None).collect()
+    } else {
+        pipeline
+            .stages
+            .iter()
+            .map(|stage| {
+                crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+            })
+            .collect::<Result<_, Error>>()?
+    };
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
         .iter()
@@ -2142,11 +2233,15 @@ fn compile_ray_tracing(
         .zip(specialization_infos.iter())
         .zip(mapping_builds.iter())
         .map(|(((stage, entry), specialization), mapping)| {
-            let module = tables
-                .shaders
-                .get(&stage.module)
-                .copied()
-                .ok_or(Error::MissingObject(stage.module.raw()))?;
+            let module = if binary_pipeline && stage.module.is_none() {
+                vk::ShaderModule::null()
+            } else {
+                tables
+                    .shaders
+                    .get(&stage.module)
+                    .copied()
+                    .ok_or(Error::MissingObject(stage.module.raw()))?
+            };
             let mut info = vk::PipelineShaderStageCreateInfo::default()
                 .stage(raw_stage_flags(stage.stage))
                 .module(module)
@@ -2225,6 +2320,10 @@ fn compile_ray_tracing(
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
+    let mut binary_chain = PipelineBinaryChain::build(tables, &pipeline.binaries)?;
+    if let Some(chain) = binary_chain.as_mut() {
+        info.p_next = chain.attach(info.p_next);
+    }
     let pipelines = unsafe {
         target.ray_tracing.create_ray_tracing_pipelines(
             vk::DeferredOperationKHR::null(),
@@ -2245,17 +2344,25 @@ fn compile_compute(
     target: &CompileTarget,
     pipeline: &lampas_model::vulkan::ComputePipeline,
 ) -> Result<vk::Pipeline, Error> {
-    let module = tables
-        .shaders
-        .get(&pipeline.stage.module)
-        .copied()
-        .ok_or(Error::MissingObject(pipeline.stage.module.raw()))?;
+    let binary_pipeline = !pipeline.binaries.is_empty();
+    let module = if binary_pipeline && pipeline.stage.module.is_none() {
+        vk::ShaderModule::null()
+    } else {
+        tables
+            .shaders
+            .get(&pipeline.stage.module)
+            .copied()
+            .ok_or(Error::MissingObject(pipeline.stage.module.raw()))?
+    };
     let layout = pipeline_layout(tables, pipeline.layout)?;
     let entry = c_string(&pipeline.stage.entry_point)?;
     let specialization = SpecializationBuild::from(&pipeline.stage);
     let specialization_info = specialization.info();
-    let mapping =
-        crate::mapping::MappingBuild::build(&pipeline.stage.mappings, &tables.ycbcr_conversions)?;
+    let mapping = if binary_pipeline {
+        None
+    } else {
+        crate::mapping::MappingBuild::build(&pipeline.stage.mappings, &tables.ycbcr_conversions)?
+    };
     let mut info = vk::ComputePipelineCreateInfo::default()
         .flags(replay_pipeline_flags(pipeline.flags))
         .stage(
@@ -2321,6 +2428,10 @@ fn compile_compute(
         subpass.p_next = info.p_next;
         info.p_next =
             (subpass as *const crate::address::SubpassShadingPipelineCreateInfoHuawei).cast();
+    }
+    let mut binary_chain = PipelineBinaryChain::build(tables, &pipeline.binaries)?;
+    if let Some(chain) = binary_chain.as_mut() {
+        info.p_next = chain.attach(info.p_next);
     }
     let pipelines = unsafe {
         target.device.create_compute_pipelines(
@@ -3079,6 +3190,7 @@ mod tests {
             dynamic_states: Vec::new(),
             libraries,
             allow_cluster_acceleration_structure: false,
+            binaries: Vec::new(),
         }
     }
 

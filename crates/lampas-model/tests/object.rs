@@ -470,6 +470,7 @@ fn tile_shading_render_pass_and_subpass_shading_pipeline_round_trip() {
             render_pass: ObjectId::from_raw(9),
             subpass: 1,
         }),
+        binaries: Vec::new(),
     };
     let Object::ComputePipeline(decoded) = round_trip_object(Object::ComputePipeline(pipeline))
     else {
@@ -1019,4 +1020,32 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
             stencil_format: 127,
         })
     );
+}
+
+#[test]
+fn pipeline_binary_and_shader_instrumentation_objects_round_trip() {
+    let binary = Object::PipelineBinary(lampas_model::vulkan::PipelineBinary {
+        key: vec![1, 2, 3, 4],
+        data: vec![5, 6, 7, 8],
+    });
+    let Object::PipelineBinary(decoded) = round_trip_object(binary) else {
+        panic!("expected pipeline binary object");
+    };
+    assert_eq!(decoded.key, vec![1, 2, 3, 4]);
+    assert_eq!(decoded.data, vec![5, 6, 7, 8]);
+
+    let instrumentation =
+        Object::ShaderInstrumentation(lampas_model::vulkan::ShaderInstrumentation {
+            metric_count: 1,
+            metrics: vec![lampas_model::vulkan::ShaderInstrumentationMetric {
+                name: "cycles".to_owned(),
+                description: "shader cycles".to_owned(),
+            }],
+        });
+    let Object::ShaderInstrumentation(decoded) = round_trip_object(instrumentation) else {
+        panic!("expected shader instrumentation object");
+    };
+    assert_eq!(decoded.metric_count, 1);
+    assert_eq!(decoded.metrics[0].name, "cycles");
+    assert_eq!(decoded.metrics[0].description, "shader cycles");
 }

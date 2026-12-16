@@ -1,6 +1,7 @@
 mod abi;
 mod address;
 mod android;
+mod binary;
 mod blockpipe;
 mod capability;
 mod clock;
@@ -36,6 +37,7 @@ mod hostwrite;
 mod indirect;
 mod indirect_acceleration;
 mod instance;
+mod instrumentation;
 mod internal_handle;
 mod io;
 mod memory;

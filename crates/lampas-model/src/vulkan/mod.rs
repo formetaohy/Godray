@@ -1,4 +1,5 @@
 pub mod acceleration;
+pub mod binary;
 pub mod command;
 pub mod content;
 pub mod data_graph;
@@ -7,6 +8,7 @@ pub mod fault;
 pub mod gpa;
 pub mod host;
 pub mod indirect;
+pub mod instrumentation;
 pub mod layout;
 pub mod manifest;
 pub mod mapping;
@@ -14,6 +16,7 @@ pub mod metadata;
 pub mod names;
 pub mod object;
 pub mod present_timing;
+pub mod push_bank;
 pub mod query;
 pub mod sparse;
 pub mod state;
@@ -24,6 +27,9 @@ pub mod video;
 
 pub use acceleration::{
     AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,
+};
+pub use binary::{
+    MAX_PIPELINE_BINARY_KEY_SIZE_KHR, PipelineBinary, PipelineBinaryProperties, PipelineBinarySet,
 };
 pub use command::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
@@ -60,6 +66,10 @@ pub use indirect::{
     ExtIndirectTokenData, GeneratedAction, GeneratedCommandsInfo, IndirectExecutionSet,
     NvGeneratedCommandsInfo, NvIndirectCommandsLayout, NvIndirectCommandsToken,
     NvPushConstantToken,
+};
+pub use instrumentation::{
+    ShaderInstrumentation, ShaderInstrumentationMetric, ShaderInstrumentationMetricBlock,
+    ShaderInstrumentationProperties, ShaderInstrumentationValues,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,
@@ -98,6 +108,7 @@ pub use object::{
 pub use present_timing::{
     PastPresentationTiming, PresentStageTime, PresentTimingEvent, TimeDomainEntry,
 };
+pub use push_bank::PushConstantBankProperties;
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
     QueryRange, QueryResult, QueryResultLayout, TimeDomain, statistics_names,

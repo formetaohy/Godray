@@ -12,6 +12,7 @@ use crate::vulkan::gpa::GpaSession;
 use crate::vulkan::indirect::{
     ExtIndirectCommandsLayout, IndirectExecutionSet, NvIndirectCommandsLayout,
 };
+use crate::vulkan::instrumentation::ShaderInstrumentation;
 use crate::vulkan::mapping::{ShaderMapping, decode_mappings, encode_mappings};
 use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
@@ -103,6 +104,8 @@ pub enum Object {
     VideoSession(VideoSession),
     VideoSessionParameters(Box<VideoSessionParameters>),
     GpaSession(GpaSession),
+    PipelineBinary(crate::vulkan::PipelineBinary),
+    ShaderInstrumentation(ShaderInstrumentation),
 }
 
 impl Object {
@@ -168,6 +171,8 @@ impl Object {
             Self::VideoSession(_) => ObjectKind::VideoSession,
             Self::VideoSessionParameters(_) => ObjectKind::VideoSessionParameters,
             Self::GpaSession(_) => ObjectKind::GpaSession,
+            Self::PipelineBinary(_) => ObjectKind::PipelineBinary,
+            Self::ShaderInstrumentation(_) => ObjectKind::ShaderInstrumentation,
         }
     }
 
@@ -346,6 +351,14 @@ impl Object {
                 writer.u8(41);
                 value.encode(writer)
             }
+            Self::PipelineBinary(value) => {
+                writer.u8(42);
+                value.encode(writer)
+            }
+            Self::ShaderInstrumentation(value) => {
+                writer.u8(43);
+                value.encode(writer)
+            }
         }
     }
 
@@ -395,6 +408,8 @@ impl Object {
             39 => Self::VideoSession(VideoSession::decode(reader)?),
             40 => Self::VideoSessionParameters(Box::new(VideoSessionParameters::decode(reader)?)),
             41 => Self::GpaSession(GpaSession::decode(reader)?),
+            42 => Self::PipelineBinary(crate::vulkan::PipelineBinary::decode(reader)?),
+            43 => Self::ShaderInstrumentation(ShaderInstrumentation::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -1547,6 +1562,7 @@ pub struct GraphicsPipeline {
     pub fragment_shading_rate_enum: Option<PipelineFragmentShadingRateEnum>,
     pub representative_fragment_test: Option<bool>,
     pub custom_resolve: Option<CustomResolve>,
+    pub binaries: Vec<ObjectId>,
 }
 
 pub mod pipeline_state {
@@ -1857,7 +1873,11 @@ impl GraphicsPipeline {
             }
             None => writer.bool(false),
         }
-        put_custom_resolve(writer, self.custom_resolve.as_ref())
+        put_custom_resolve(writer, self.custom_resolve.as_ref())?;
+        put_vec(writer, &self.binaries, |writer, id| {
+            writer.u32(id.raw());
+            Ok(())
+        })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2109,6 +2129,7 @@ impl GraphicsPipeline {
             false => None,
         };
         let custom_resolve = get_custom_resolve(reader)?;
+        let binaries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
         Ok(Self {
             layout,
             stages,
@@ -2180,6 +2201,7 @@ impl GraphicsPipeline {
             fragment_shading_rate_enum,
             representative_fragment_test,
             custom_resolve,
+            binaries,
         })
     }
 }
@@ -2199,6 +2221,7 @@ pub struct ComputePipeline {
     pub flags2: u64,
     pub indirect: Option<PipelineIndirectBuffer>,
     pub subpass_shading: Option<SubpassShadingPipeline>,
+    pub binaries: Vec<ObjectId>,
 }
 
 impl ComputePipeline {
@@ -2224,7 +2247,10 @@ impl ComputePipeline {
             }
             None => writer.bool(false),
         }
-        Ok(())
+        put_vec(writer, &self.binaries, |writer, id| {
+            writer.u32(id.raw());
+            Ok(())
+        })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2247,6 +2273,7 @@ impl ComputePipeline {
             }),
             false => None,
         };
+        let binaries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
         Ok(Self {
             layout,
             stage,
@@ -2254,6 +2281,7 @@ impl ComputePipeline {
             flags2,
             indirect,
             subpass_shading,
+            binaries,
         })
     }
 }
@@ -2362,6 +2390,7 @@ pub struct RayTracingPipeline {
     pub dynamic_states: Vec<u32>,
     pub libraries: Vec<ObjectId>,
     pub allow_cluster_acceleration_structure: bool,
+    pub binaries: Vec<ObjectId>,
 }
 
 impl RayTracingPipeline {
@@ -2384,7 +2413,10 @@ impl RayTracingPipeline {
             Ok(())
         })?;
         writer.bool(self.allow_cluster_acceleration_structure);
-        Ok(())
+        put_vec(writer, &self.binaries, |writer, id| {
+            writer.u32(id.raw());
+            Ok(())
+        })
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2398,6 +2430,7 @@ impl RayTracingPipeline {
             dynamic_states: get_vec(reader, |reader| Ok(reader.u32()?))?,
             libraries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             allow_cluster_acceleration_structure: reader.bool()?,
+            binaries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
         })
     }
 }

@@ -3224,7 +3224,7 @@ impl Replayer {
                 };
                 unsafe { bind(buffer, &info) };
             }
-            Command::PushData { offset, data } => {
+            Command::PushData { offset, bank, data } => {
                 let push = self
                     .realm()
                     .optional
@@ -3233,9 +3233,21 @@ impl Replayer {
                 let mut patched = data.clone();
                 self.patcher
                     .relocate_addresses(&mut patched, self.recording_realm)?;
+                let bank_info = lampas_model::vulkan::push_bank::PushConstantBankInfoNv {
+                    s_type:
+                        lampas_model::vulkan::push_bank::STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV,
+                    p_next: std::ptr::null(),
+                    bank: *bank,
+                };
                 let info = PushDataInfo {
                     s_type: 1_000_135_004,
-                    p_next: std::ptr::null(),
+                    p_next: if *bank != 0 {
+                        (&bank_info
+                            as *const lampas_model::vulkan::push_bank::PushConstantBankInfoNv)
+                            .cast()
+                    } else {
+                        std::ptr::null()
+                    },
                     offset: *offset,
                     data: HostAddressRangeConst {
                         address: patched.as_ptr().cast(),
@@ -3377,6 +3389,7 @@ impl Replayer {
                 layout,
                 stages,
                 offset,
+                bank,
                 data,
             } => {
                 let Some(handle) = self.scene.pipeline_layouts.get(layout).copied() else {
@@ -3385,15 +3398,38 @@ impl Replayer {
                 let mut patched = data.clone();
                 self.patcher
                     .relocate_addresses(&mut patched, self.recording_realm)?;
-                unsafe {
-                    self.realm().device.cmd_push_constants(
-                        buffer,
-                        handle,
-                        vk::ShaderStageFlags::from_raw(*stages),
-                        *offset,
-                        &patched,
-                    )
-                };
+                if *bank == 0 {
+                    unsafe {
+                        self.realm().device.cmd_push_constants(
+                            buffer,
+                            handle,
+                            vk::ShaderStageFlags::from_raw(*stages),
+                            *offset,
+                            &patched,
+                        )
+                    };
+                } else {
+                    let Some(call) = self.realm().optional.cmd_push_constants2 else {
+                        return Err(Error::MissingExtension(
+                            "vkCmdPushConstants2KHR, which replay needs to push constants to a non-zero bank",
+                        ));
+                    };
+                    let bank_info =
+                        lampas_model::vulkan::push_bank::PushConstantBankInfoNv {
+                            s_type: lampas_model::vulkan::push_bank::STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV,
+                            p_next: std::ptr::null(),
+                            bank: *bank,
+                        };
+                    let mut info = vk::PushConstantsInfoKHR::default()
+                        .layout(handle)
+                        .stage_flags(vk::ShaderStageFlags::from_raw(*stages))
+                        .offset(*offset)
+                        .values(&patched);
+                    info.p_next = (&bank_info
+                        as *const lampas_model::vulkan::push_bank::PushConstantBankInfoNv)
+                        .cast();
+                    unsafe { call(buffer, &info) };
+                }
             }
             Command::SetViewport {
                 first,
@@ -3745,6 +3781,19 @@ impl Replayer {
             }
             Command::EndVideoCoding { flags } => {
                 crate::video::end(self.realm(), buffer, *flags)?;
+            }
+            Command::BeginShaderInstrumentation { instrumentation } => {
+                let Some(call) = self.realm().optional.cmd_begin_shader_instrumentation_arm else {
+                    return Err(Error::MissingExtension("VK_ARM_shader_instrumentation"));
+                };
+                let handle = self.scene.shader_instrumentation(*instrumentation)?;
+                unsafe { call(buffer, handle) };
+            }
+            Command::EndShaderInstrumentation => {
+                let Some(call) = self.realm().optional.cmd_end_shader_instrumentation_arm else {
+                    return Err(Error::MissingExtension("VK_ARM_shader_instrumentation"));
+                };
+                unsafe { call(buffer) };
             }
             Command::BeginGpaSession { session } => {
                 let Some(call) = self.realm().optional.cmd_begin_gpa_session_amd else {

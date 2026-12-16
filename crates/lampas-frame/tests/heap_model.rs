@@ -160,6 +160,7 @@ fn capture_with_mapping(mapping: ShaderMapping) -> Capture {
             flags2: 0,
             indirect: None,
             subpass_shading: None,
+            binaries: Vec::new(),
         }),
     );
     capture
@@ -216,6 +217,7 @@ fn constant_offset() -> ShaderMapping {
         first_binding: 0,
         binding_count: 1,
         resource_mask: 0x7fff_ffff,
+        push_bank: 0,
         source: MappingSource::ConstantOffset {
             heap_offset: 32,
             heap_array_stride: 0,
@@ -232,6 +234,7 @@ fn indirect_address_mapping() -> ShaderMapping {
         first_binding: 0,
         binding_count: 1,
         resource_mask: 0x7fff_ffff,
+        push_bank: 0,
         source: MappingSource::IndirectAddress {
             push_offset: 0,
             address_offset: 0,
@@ -281,6 +284,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
         first_binding: 0,
         binding_count: 1,
         resource_mask: 0x7fff_ffff,
+        push_bank: 0,
         source: MappingSource::PushIndex {
             heap_offset: 32,
             push_offset: 0,
@@ -304,6 +308,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
         0,
         Command::PushData {
             offset: 0,
+            bank: 0,
             data: 1u32.to_le_bytes().to_vec(),
         },
     );
@@ -318,6 +323,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
         first_binding: 0,
         binding_count: 1,
         resource_mask: 0x7fff_ffff,
+        push_bank: 0,
         source: MappingSource::IndirectIndex {
             heap_offset: 32,
             push_offset: 0,
@@ -354,6 +360,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
         0,
         Command::PushData {
             offset: 0,
+            bank: 0,
             data: 0x5000u64.to_le_bytes().to_vec(),
         },
     );
@@ -375,6 +382,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
         first_binding: 0,
         binding_count: 1,
         resource_mask: 0x7fff_ffff,
+        push_bank: 0,
         source: MappingSource::ShaderRecordIndex {
             heap_offset: 32,
             shader_record_offset: 0,
@@ -416,6 +424,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
             dynamic_states: Vec::new(),
             libraries: Vec::new(),
             allow_cluster_acceleration_structure: false,
+            binaries: Vec::new(),
         }),
     );
     capture.objects.insert(
@@ -509,6 +518,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
         0,
         Command::PushData {
             offset: 0,
+            bank: 0,
             data: 0x5000u64.to_le_bytes().to_vec(),
         },
     );

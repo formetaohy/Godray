@@ -368,3 +368,108 @@ fn capture_loads_device_fault_records() {
     assert_eq!(capture.device_faults, vec![fault]);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn capture_merges_extension_properties_and_loads_shader_instrumentation_values() {
+    use lampas_model::vulkan::{
+        PhysicalDeviceInfo, PipelineBinaryProperties, PushConstantBankProperties,
+        ShaderInstrumentationMetric, ShaderInstrumentationMetricBlock,
+        ShaderInstrumentationProperties, ShaderInstrumentationValues,
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "lampas-frame-extension-properties-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let base = PhysicalDeviceInfo {
+        index: 0,
+        name: "extension gpu".to_owned(),
+        vendor_id: 1,
+        device_id: 2,
+        driver_version: 3,
+        device_type: 2,
+        api_version: 0x0042_0000,
+        driver_name: "driver".to_owned(),
+        driver_info: "info".to_owned(),
+        memory_heaps: Vec::new(),
+        memory_types: Vec::new(),
+        queue_families: Vec::new(),
+        noncoherent_atom: 256,
+        timestamp_period: 1.0,
+        device_uuid: [0; 16],
+        driver_uuid: [0; 16],
+        push_constant_bank: Some(PushConstantBankProperties {
+            max_graphics_push_constant_banks: 4,
+            max_compute_push_constant_banks: 2,
+            max_graphics_push_data_banks: 3,
+            max_compute_push_data_banks: 1,
+        }),
+        pipeline_binary: Some(PipelineBinaryProperties {
+            internal_cache: true,
+            internal_cache_control: true,
+            prefers_internal_cache: false,
+            precompiled_internal_cache: true,
+            compressed_data: true,
+        }),
+        shader_instrumentation: Some(ShaderInstrumentationProperties {
+            num_metrics: 1,
+            per_basic_block_granularity: true,
+        }),
+        shader_instrumentation_metrics: Vec::new(),
+    };
+    let mut later = base.clone();
+    later.push_constant_bank = None;
+    later.pipeline_binary = None;
+    later.shader_instrumentation = None;
+    later.shader_instrumentation_metrics = vec![ShaderInstrumentationMetric {
+        name: "cycles".to_owned(),
+        description: "shader cycles".to_owned(),
+    }];
+    for record in [
+        Record::PhysicalDevice(base.clone()),
+        Record::PhysicalDevice(later),
+        Record::ShaderInstrumentationValues(ShaderInstrumentationValues {
+            instrumentation: id(7),
+            result: 5,
+            flags: 1,
+            metric_count: 1,
+            blocks: vec![ShaderInstrumentationMetricBlock {
+                result_index: 2,
+                result_sub_index: 3,
+                stages: 0x10,
+                basic_block_index: 4,
+                counters: vec![99],
+            }],
+        }),
+    ] {
+        objects
+            .push(
+                record.chunk_id(),
+                Category::Metadata,
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    let capture = Capture::load_metadata(&path).unwrap();
+    let device = &capture.physical_devices[0];
+    assert_eq!(device.push_constant_bank, base.push_constant_bank);
+    assert_eq!(device.pipeline_binary, base.pipeline_binary);
+    assert_eq!(device.shader_instrumentation, base.shader_instrumentation);
+    assert_eq!(device.shader_instrumentation_metrics.len(), 1);
+    assert_eq!(device.shader_instrumentation_metrics[0].name, "cycles");
+    assert_eq!(capture.shader_instrumentation_values.len(), 1);
+    assert_eq!(capture.shader_instrumentation_values[0].metric_count, 1);
+    let _ = std::fs::remove_dir_all(&directory);
+}

@@ -146,6 +146,10 @@ pub struct PhysicalDeviceInfo {
     pub timestamp_period: f32,
     pub device_uuid: [u8; 16],
     pub driver_uuid: [u8; 16],
+    pub push_constant_bank: Option<crate::vulkan::PushConstantBankProperties>,
+    pub pipeline_binary: Option<crate::vulkan::PipelineBinaryProperties>,
+    pub shader_instrumentation: Option<crate::vulkan::ShaderInstrumentationProperties>,
+    pub shader_instrumentation_metrics: Vec<crate::vulkan::ShaderInstrumentationMetric>,
 }
 
 impl PhysicalDeviceInfo {
@@ -177,6 +181,32 @@ impl PhysicalDeviceInfo {
         writer.f32(self.timestamp_period);
         writer.bytes(&self.device_uuid);
         writer.bytes(&self.driver_uuid);
+        match &self.push_constant_bank {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match &self.pipeline_binary {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match &self.shader_instrumentation {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        crate::codec::put_vec(
+            writer,
+            &self.shader_instrumentation_metrics,
+            |writer, metric| metric.encode(writer),
+        )?;
         Ok(())
     }
 
@@ -221,6 +251,25 @@ impl PhysicalDeviceInfo {
             .slice(16)?
             .try_into()
             .expect("lampas driver uuid is 16 bytes");
+        let push_constant_bank = if reader.bool()? {
+            Some(crate::vulkan::PushConstantBankProperties::decode(reader)?)
+        } else {
+            None
+        };
+        let pipeline_binary = if reader.bool()? {
+            Some(crate::vulkan::PipelineBinaryProperties::decode(reader)?)
+        } else {
+            None
+        };
+        let shader_instrumentation = if reader.bool()? {
+            Some(crate::vulkan::ShaderInstrumentationProperties::decode(
+                reader,
+            )?)
+        } else {
+            None
+        };
+        let shader_instrumentation_metrics =
+            crate::codec::get_vec(reader, crate::vulkan::ShaderInstrumentationMetric::decode)?;
         Ok(Self {
             index,
             name,
@@ -238,6 +287,10 @@ impl PhysicalDeviceInfo {
             timestamp_period,
             device_uuid,
             driver_uuid,
+            push_constant_bank,
+            pipeline_binary,
+            shader_instrumentation,
+            shader_instrumentation_metrics,
         })
     }
 }

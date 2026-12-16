@@ -698,6 +698,8 @@ enum Command {
     },
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
+    #[command(about = "Report shader instrumentation metrics and captured values")]
+    Instrumentation { capture: PathBuf },
     #[command(about = "List queue submissions and presents")]
     Submissions {
         capture: PathBuf,
@@ -1259,6 +1261,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Acceleration { .. }
         | Command::History { .. }
         | Command::Pipelines { .. }
+        | Command::Instrumentation { .. }
         | Command::Submissions { .. }
         | Command::Timing { .. } => {
             unreachable!("query commands dispatch through their API adapter")

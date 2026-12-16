@@ -835,7 +835,8 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
     }
     for range in &state.push_constants {
         out.push_str(&format!(
-            "pc stages={} offset={} data={}\n",
+            "pc bank={} stages={} offset={} data={}\n",
+            range.bank,
             names::shader_stage(range.stages),
             range.offset,
             range
@@ -1141,13 +1142,24 @@ pub fn pipelines(capture: &Capture) -> String {
                         pipeline
                             .libraries
                             .iter()
-                            .map(|library| library.raw().to_string())
+                            .map(|library| label(capture, *library))
                             .collect::<Vec<_>>()
                             .join(",")
                     ));
                 }
                 if pipeline.library_flags != 0 {
                     details.push_str(&format!(" interfaces={:#x}", pipeline.library_flags));
+                }
+                if !pipeline.binaries.is_empty() {
+                    details.push_str(&format!(
+                        " binaries={}",
+                        pipeline
+                            .binaries
+                            .iter()
+                            .map(|binary| label(capture, *binary))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
                 }
                 out.push_str(&format!(
                     "{} graphics {} {details}\n",
@@ -1219,13 +1231,24 @@ pub fn pipelines(capture: &Capture) -> String {
                 rows += 1;
             }
             Object::ComputePipeline(pipeline) => {
+                let mut details = format!("layout={}", label(capture, pipeline.layout));
+                if !pipeline.binaries.is_empty() {
+                    details.push_str(&format!(
+                        " binaries={}",
+                        pipeline
+                            .binaries
+                            .iter()
+                            .map(|binary| label(capture, *binary))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
                 out.push_str(&format!(
-                    "{} compute {}:{}@{} layout={}\n",
+                    "{} compute {}:{}@{} {details}\n",
                     entry.id.raw(),
                     names::shader_stage(pipeline.stage.stage),
                     pipeline.stage.entry_point,
-                    pipeline.stage.module.raw(),
-                    label(capture, pipeline.layout)
+                    pipeline.stage.module.raw()
                 ));
                 rows += 1;
             }
@@ -1256,7 +1279,18 @@ pub fn pipelines(capture: &Capture) -> String {
                         pipeline
                             .libraries
                             .iter()
-                            .map(|library| library.raw().to_string())
+                            .map(|library| label(capture, *library))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
+                if !pipeline.binaries.is_empty() {
+                    details.push_str(&format!(
+                        " binaries={}",
+                        pipeline
+                            .binaries
+                            .iter()
+                            .map(|binary| label(capture, *binary))
                             .collect::<Vec<_>>()
                             .join(",")
                     ));
@@ -1265,6 +1299,15 @@ pub fn pipelines(capture: &Capture) -> String {
                     "{} rt {} {details}\n",
                     entry.id.raw(),
                     if stages.is_empty() { "-" } else { &stages }
+                ));
+                rows += 1;
+            }
+            Object::PipelineBinary(binary) => {
+                out.push_str(&format!(
+                    "{} pipelineBinary key={} data={}\n",
+                    entry.id.raw(),
+                    binary.key.len(),
+                    binary.data.len()
                 ));
                 rows += 1;
             }
@@ -1594,6 +1637,121 @@ pub fn pipelines_text(capture: &Capture) -> String {
     pipelines(capture)
 }
 
+pub fn instrumentation(capture: &Capture) -> String {
+    let mut out = String::new();
+    let mut rows = 0usize;
+    for entry in capture.objects.iter() {
+        if let Object::ShaderInstrumentation(instrumentation) = &entry.object {
+            out.push_str(&format!(
+                "instrumentation {} metrics={}\n",
+                entry.id.raw(),
+                instrumentation.metric_count
+            ));
+            for (index, metric) in instrumentation.metrics.iter().enumerate() {
+                out.push_str(&format!(
+                    "metric {} index={index} name={} description={}\n",
+                    entry.id.raw(),
+                    quote(&metric.name),
+                    quote(&metric.description)
+                ));
+            }
+            rows += 1;
+        }
+    }
+    if rows == 0 {
+        out.push_str("instrumentation 0\n");
+    }
+    out.push_str(&format!(
+        "values {}\n",
+        capture.shader_instrumentation_values.len()
+    ));
+    for (index, values) in capture.shader_instrumentation_values.iter().enumerate() {
+        out.push_str(&format!(
+            "value index={index} instrumentation={} result={} flags={:#x} metrics={} blocks={}\n",
+            values.instrumentation.raw(),
+            crate::adapter::vulkan::fault::result_name(values.result),
+            values.flags,
+            values.metric_count,
+            values.blocks.len()
+        ));
+        for (block_index, block) in values.blocks.iter().enumerate() {
+            out.push_str(&format!(
+                "value-block value={index} index={block_index} result={}/{} stages={} basicBlock={} counters={}\n",
+                block.result_index,
+                block.result_sub_index,
+                names::shader_stage(block.stages),
+                block.basic_block_index,
+                block
+                    .counters
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+    }
+    out
+}
+
+pub fn instrumentation_text(capture: &Capture) -> String {
+    instrumentation(capture)
+}
+
 pub fn submissions_text(capture: &Capture, frame: u32) -> String {
     submissions(capture, frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instrumentation;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_frame::Capture;
+    use lampas_model::vulkan::{
+        Object, ShaderInstrumentation, ShaderInstrumentationMetric,
+        ShaderInstrumentationMetricBlock, ShaderInstrumentationValues,
+    };
+
+    #[test]
+    fn instrumentation_report_lists_metric_descriptors_and_captured_values() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let id = ObjectId::from_raw(7);
+        capture.objects.insert(
+            id,
+            Some(0),
+            "instrumentation".to_owned(),
+            Object::ShaderInstrumentation(ShaderInstrumentation {
+                metric_count: 1,
+                metrics: vec![ShaderInstrumentationMetric {
+                    name: "cycles".to_owned(),
+                    description: "shader cycles".to_owned(),
+                }],
+            }),
+        );
+        capture
+            .shader_instrumentation_values
+            .push(ShaderInstrumentationValues {
+                instrumentation: id,
+                result: 5,
+                flags: 1,
+                metric_count: 1,
+                blocks: vec![ShaderInstrumentationMetricBlock {
+                    result_index: 2,
+                    result_sub_index: 3,
+                    stages: 0x10,
+                    basic_block_index: 4,
+                    counters: vec![99],
+                }],
+            });
+        let text = instrumentation(&capture);
+        assert!(text.contains("instrumentation 7 metrics=1"));
+        assert!(text.contains("metric 7 index=0 name=cycles description=\"shader cycles\""));
+        assert!(text.contains(
+            "value index=0 instrumentation=7 result=incomplete flags=0x1 metrics=1 blocks=1"
+        ));
+        assert!(text.contains(
+            "value-block value=0 index=0 result=2/3 stages=FRAGMENT basicBlock=4 counters=99"
+        ));
+        let empty = instrumentation(&Capture::blank(GraphicsApi::Vulkan));
+        assert_eq!(empty, "instrumentation 0\nvalues 0\n");
+    }
 }

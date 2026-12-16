@@ -2973,3 +2973,45 @@ fn direct3d_video_encode_extension_and_cpu_resolve_validate() {
             .contains("configuration does not match codec")
     );
 }
+
+#[test]
+fn direct3d12_capture_file_loads_dred_faults() {
+    let scratch = Scratch::new("fault");
+    let mut records = sample_records();
+    records.push(md::Record::Fault(md::D3dFaultReport {
+        frame: Some(1),
+        operation: "GetDeviceRemovedReason".to_owned(),
+        reason: 0x887A_0005_u32 as i32,
+        device_state: 7,
+        breadcrumbs: vec![md::D3dAutoBreadcrumb {
+            command_list: "list".to_owned(),
+            command_queue: "queue".to_owned(),
+            breadcrumb_count: 2,
+            last_breadcrumb: Some(1),
+            operations: vec![3, 4],
+        }],
+        page_fault: Some(md::D3dPageFault {
+            address: 0x1000,
+            flags: 1,
+            existing_allocations: vec![md::D3dDredAllocation {
+                name: "buffer".to_owned(),
+                allocation_type: 34,
+            }],
+            recent_freed_allocations: Vec::new(),
+        }),
+    }));
+    let capture = load_records(&scratch.dir, "fault", &records).unwrap();
+    assert_eq!(capture.faults.len(), 1);
+    assert_eq!(capture.faults[0].operation, "GetDeviceRemovedReason");
+    assert_eq!(capture.faults[0].breadcrumbs.len(), 1);
+    assert_eq!(
+        capture.faults[0]
+            .page_fault
+            .as_ref()
+            .unwrap()
+            .existing_allocations[0]
+            .name,
+        "buffer"
+    );
+    assert!(summary(&capture).contains("faults 1"));
+}

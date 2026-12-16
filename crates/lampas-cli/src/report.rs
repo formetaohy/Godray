@@ -128,6 +128,52 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 ),
             );
         }
+        if let Some(bank) = device.push_constant_bank {
+            fact(
+                "pushConstantBank",
+                format!(
+                    "graphicsConstants={} computeConstants={} graphicsData={} computeData={}",
+                    bank.max_graphics_push_constant_banks,
+                    bank.max_compute_push_constant_banks,
+                    bank.max_graphics_push_data_banks,
+                    bank.max_compute_push_data_banks
+                ),
+            );
+        }
+        if let Some(binary) = device.pipeline_binary {
+            fact(
+                "pipelineBinary",
+                format!(
+                    "internalCache={} control={} prefersInternalCache={} precompiledInternalCache={} compressed={}",
+                    binary.internal_cache,
+                    binary.internal_cache_control,
+                    binary.prefers_internal_cache,
+                    binary.precompiled_internal_cache,
+                    binary.compressed_data
+                ),
+            );
+        }
+        if let Some(instrumentation) = device.shader_instrumentation {
+            fact(
+                "shaderInstrumentation",
+                format!(
+                    "numMetrics={} perBasicBlock={} described={}",
+                    instrumentation.num_metrics,
+                    instrumentation.per_basic_block_granularity,
+                    device.shader_instrumentation_metrics.len()
+                ),
+            );
+        }
+        for (index, metric) in device.shader_instrumentation_metrics.iter().enumerate() {
+            fact(
+                "instrumentationMetric",
+                format!(
+                    "index={index} name={} description={}",
+                    quote(&metric.name),
+                    quote(&metric.description)
+                ),
+            );
+        }
         for family in &device.queue_families {
             fact(
                 "queueFamily",
@@ -1119,6 +1165,14 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             layout.stream_strides.len(),
             layout.stream_strides,
             layout.tokens.len()
+        ),
+        Object::ShaderInstrumentation(instrumentation) => {
+            format!("metrics={}", instrumentation.metrics.len())
+        }
+        Object::PipelineBinary(binary) => format!(
+            "key={} data={}",
+            binary.key.len(),
+            bytes(binary.data.len() as u64)
         ),
         Object::IndirectExecutionSet(set) => format!(
             "type={} initial={} max={} pipelines={} shaders={} layouts={} pushRanges={}",

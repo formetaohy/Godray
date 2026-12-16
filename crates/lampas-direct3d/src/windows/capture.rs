@@ -949,6 +949,7 @@ unsafe extern "system" fn create_device_hook(
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
+    unsafe { force_dred_settings() };
     let result = unsafe { original(adapter, level, riid, out) };
     if result.0 < 0 || out.is_null() {
         return result;
@@ -1044,6 +1045,18 @@ unsafe extern "system" fn get_interface_hook(
         unsafe { *output = wrapped };
         return result;
     }
+    if clsid_value == CLSID_D3D12DeviceRemovedExtendedData
+        && riid_value == ID3D12DeviceRemovedExtendedDataSettings::IID
+    {
+        let settings = unsafe { ID3D12DeviceRemovedExtendedDataSettings::from_raw(raw) };
+        unsafe {
+            settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+        unsafe { raw_add_ref(raw) };
+        unsafe { *output = raw };
+        return result;
+    }
     if clsid_value == agility::CLSID_DEBUG && agility::DEBUG_INTERFACES.contains(&riid_value) {
         let wrapped = unsafe { wrap_debug(raw) };
         unsafe { *output = wrapped };
@@ -1070,7 +1083,15 @@ unsafe extern "system" fn get_debug_interface_hook(
         return result;
     }
     let iid = unsafe { *riid };
-    if agility::DEBUG_INTERFACES.contains(&iid) {
+    if iid == ID3D12DeviceRemovedExtendedDataSettings::IID {
+        let settings = unsafe { ID3D12DeviceRemovedExtendedDataSettings::from_raw(raw) };
+        unsafe {
+            settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+        unsafe { raw_add_ref(raw) };
+        unsafe { *output = raw };
+    } else if agility::DEBUG_INTERFACES.contains(&iid) {
         let wrapped = unsafe { wrap_debug(raw) };
         unsafe { *output = wrapped };
     }
@@ -1118,7 +1139,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         Id::GetCustomHeapProperties,
         Id::GetCopyableFootprints,
         Id::CreateFence,
-        Id::GetDeviceRemovedReason,
         Id::MakeResident,
         Id::Evict,
         Id::GetAdapterLuid,
@@ -1133,7 +1153,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         std::mem::offset_of!(ID3D12Device1_Vtbl, CreatePipelineLibrary) / 8,
         std::mem::offset_of!(ID3D12Device4_Vtbl, GetResourceAllocationInfo1) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, CreateLifetimeTracker) / 8,
-        std::mem::offset_of!(ID3D12Device5_Vtbl, RemoveDevice) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, EnumerateMetaCommands) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, EnumerateMetaCommandParameters) / 8,
         std::mem::offset_of!(
@@ -1247,6 +1266,10 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         device_open_shared_handle_by_name as *const () as usize;
     table[Id::SetStablePowerState.slot()] = device_set_stable_power_state as *const () as usize;
     table[Id::GetResourceTiling.slot()] = device_get_resource_tiling as *const () as usize;
+    table[Id::GetDeviceRemovedReason.slot()] =
+        device_get_device_removed_reason as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device5_Vtbl, RemoveDevice) / 8] =
+        device_remove_device as *const () as usize;
     table[Id::CreateCommandQueue.slot()] = device_create_command_queue as *const () as usize;
     table[Id::CreateGraphicsPipelineState.slot()] =
         device_create_graphics_pipeline_state as *const () as usize;
@@ -1377,6 +1400,312 @@ fn root_option_raw(option: &ManuallyDrop<Option<ID3D12RootSignature>>) -> *mut c
     value
         .as_ref()
         .map_or(std::ptr::null_mut(), Interface::as_raw)
+}
+
+unsafe fn force_dred_settings() {
+    let original = ORIGINAL_GET_DEBUG_INTERFACE.load(Ordering::Acquire);
+    let entry = if original != 0 {
+        original
+    } else {
+        let Ok(entry) = (unsafe { resolve_named_export(b"d3d12.dll", b"D3D12GetDebugInterface") })
+        else {
+            return;
+        };
+        entry
+    };
+    let get_debug: unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(entry) };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let result = unsafe { get_debug(&ID3D12DeviceRemovedExtendedDataSettings::IID, &mut raw) };
+    if result.0 < 0 || raw.is_null() {
+        return;
+    }
+    let settings = unsafe { ID3D12DeviceRemovedExtendedDataSettings::from_raw(raw) };
+    unsafe {
+        settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    }
+}
+
+unsafe fn width_text(pointer: *const u16) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    while length < 4096 {
+        if unsafe { *pointer.add(length) } == 0 {
+            break;
+        }
+        length += 1;
+    }
+    if length == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(pointer, length) })
+}
+
+unsafe fn ansi_text(pointer: *const u8) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    while length < 4096 {
+        if unsafe { *pointer.add(length) } == 0 {
+            break;
+        }
+        length += 1;
+    }
+    if length == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(pointer, length) }).into_owned()
+}
+
+unsafe fn dred_allocation_nodes(
+    mut pointer: *const D3D12_DRED_ALLOCATION_NODE,
+) -> Vec<md::D3dDredAllocation> {
+    let mut allocations = Vec::new();
+    let mut visited = 0usize;
+    while !pointer.is_null() && visited < 4096 {
+        let node = unsafe { &*pointer };
+        let mut name = unsafe { width_text(node.ObjectNameW.0) };
+        if name.is_empty() {
+            name = unsafe { ansi_text(node.ObjectNameA) };
+        }
+        allocations.push(md::D3dDredAllocation {
+            name,
+            allocation_type: node.AllocationType.0,
+        });
+        pointer = node.pNext;
+        visited += 1;
+    }
+    allocations
+}
+
+unsafe fn dred_allocation_nodes1(
+    mut pointer: *const D3D12_DRED_ALLOCATION_NODE1,
+) -> Vec<md::D3dDredAllocation> {
+    let mut allocations = Vec::new();
+    let mut visited = 0usize;
+    while !pointer.is_null() && visited < 4096 {
+        let node = unsafe { &*pointer };
+        let mut name = unsafe { width_text(node.ObjectNameW.0) };
+        if name.is_empty() {
+            name = unsafe { ansi_text(node.ObjectNameA) };
+        }
+        allocations.push(md::D3dDredAllocation {
+            name,
+            allocation_type: node.AllocationType.0,
+        });
+        pointer = node.pNext;
+        visited += 1;
+    }
+    allocations
+}
+
+unsafe fn capture_dred_fault(
+    inner: *mut c_void,
+    operation: &str,
+    reason: i32,
+    frame: Option<u32>,
+) -> md::D3dFaultReport {
+    let mut report = md::D3dFaultReport {
+        frame,
+        operation: operation.to_owned(),
+        reason,
+        ..Default::default()
+    };
+    let state_raw =
+        unsafe { raw_query_interface_object(inner, &ID3D12DeviceRemovedExtendedData2::IID) };
+    let dred2 = state_raw.map(|raw| unsafe { ID3D12DeviceRemovedExtendedData2::from_raw(raw) });
+    if let Some(dred2) = &dred2 {
+        report.device_state = unsafe { dred2.GetDeviceState() }.0 as u32;
+    }
+    let Some(dred_raw) =
+        (unsafe { raw_query_interface_object(inner, &ID3D12DeviceRemovedExtendedData::IID) })
+    else {
+        return report;
+    };
+    let dred = unsafe { ID3D12DeviceRemovedExtendedData::from_raw(dred_raw) };
+    if let Ok(output) = unsafe { dred.GetAutoBreadcrumbsOutput() } {
+        let mut pointer = output.pHeadAutoBreadcrumbNode;
+        let mut visited = 0usize;
+        while !pointer.is_null() && visited < 1024 {
+            let node = unsafe { &*pointer };
+            let mut command_list = unsafe { width_text(node.pCommandListDebugNameW.0) };
+            if command_list.is_empty() {
+                command_list = unsafe { ansi_text(node.pCommandListDebugNameA) };
+            }
+            let mut command_queue = unsafe { width_text(node.pCommandQueueDebugNameW.0) };
+            if command_queue.is_empty() {
+                command_queue = unsafe { ansi_text(node.pCommandQueueDebugNameA) };
+            }
+            let last_breadcrumb = if node.pLastBreadcrumbValue.is_null() {
+                None
+            } else {
+                Some(unsafe { *node.pLastBreadcrumbValue })
+            };
+            let operations = if node.pCommandHistory.is_null() || node.BreadcrumbCount == 0 {
+                Vec::new()
+            } else {
+                let count = (node.BreadcrumbCount as usize).min(65536);
+                unsafe { std::slice::from_raw_parts(node.pCommandHistory, count) }
+                    .iter()
+                    .map(|operation| operation.0 as u32)
+                    .collect()
+            };
+            report.breadcrumbs.push(md::D3dAutoBreadcrumb {
+                command_list,
+                command_queue,
+                breadcrumb_count: node.BreadcrumbCount,
+                last_breadcrumb,
+                operations,
+            });
+            pointer = node.pNext;
+            visited += 1;
+        }
+    }
+    if let Ok(output) = unsafe { dred.GetPageFaultAllocationOutput() } {
+        report.page_fault = Some(md::D3dPageFault {
+            address: output.PageFaultVA,
+            flags: 0,
+            existing_allocations: unsafe {
+                dred_allocation_nodes(output.pHeadExistingAllocationNode)
+            },
+            recent_freed_allocations: unsafe {
+                dred_allocation_nodes(output.pHeadRecentFreedAllocationNode)
+            },
+        });
+    }
+    if let Some(dred2) = &dred2 {
+        let mut output = D3D12_DRED_PAGE_FAULT_OUTPUT2::default();
+        if unsafe { dred2.GetPageFaultAllocationOutput2(&mut output) }.is_ok() {
+            let page_fault = report.page_fault.get_or_insert_with(|| md::D3dPageFault {
+                address: output.PageFaultVA,
+                flags: 0,
+                existing_allocations: unsafe {
+                    dred_allocation_nodes1(output.pHeadExistingAllocationNode)
+                },
+                recent_freed_allocations: unsafe {
+                    dred_allocation_nodes1(output.pHeadRecentFreedAllocationNode)
+                },
+            });
+            page_fault.flags = output.PageFaultFlags.0 as u32;
+        }
+    }
+    report
+}
+
+fn record_dred_fault(inner: *mut c_void, operation: &str, reason: i32) {
+    let frame = {
+        let guard = state();
+        if guard.finished {
+            return;
+        }
+        guard.active.as_ref().map(|active| active.frame)
+    };
+    let report = unsafe { capture_dred_fault(inner, operation, reason, frame) };
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if guard.records.iter().any(|record| {
+        matches!(
+            record,
+            md::Record::Fault(existing)
+                if existing.operation == report.operation && existing.reason == report.reason
+        )
+    }) {
+        return;
+    }
+    guard.records.push(md::Record::Fault(report));
+}
+
+unsafe extern "system" fn device_get_device_removed_reason(this: *mut c_void) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { device_vtable(wrapper.inner) };
+    let result = unsafe { (vtable.GetDeviceRemovedReason)(wrapper.inner) };
+    if result.0 < 0 {
+        record_dred_fault(wrapper.inner, "GetDeviceRemovedReason", result.0);
+    }
+    result
+}
+
+unsafe extern "system" fn device_remove_device(this: *mut c_void) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device5_Vtbl) };
+    unsafe { (vtable.RemoveDevice)(wrapper.inner) };
+    let reason = {
+        let vtable = unsafe { device_vtable(wrapper.inner) };
+        unsafe { (vtable.GetDeviceRemovedReason)(wrapper.inner) }
+    };
+    let reason = if reason.0 < 0 {
+        reason.0
+    } else {
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0
+    };
+    record_dred_fault(wrapper.inner, "RemoveDevice", reason);
+}
+
+pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Option<md::Record> {
+    let device_removed = [
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0,
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG.0,
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET.0,
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DRIVER_INTERNAL_ERROR.0,
+    ];
+    if !device_removed.contains(&result.0) {
+        return None;
+    }
+    let (inner, frame) = {
+        let guard = state();
+        (
+            guard.device_inner as *mut c_void,
+            frame.or_else(|| {
+                guard
+                    .active
+                    .as_ref()
+                    .map(|active| active.frame)
+                    .or((guard.frames != 0).then_some(guard.frames))
+            }),
+        )
+    };
+    if inner.is_null() {
+        return None;
+    }
+    let mut reason = result.0;
+    if result.0 == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0 {
+        let vtable = unsafe { device_vtable(inner) };
+        let removed = unsafe { (vtable.GetDeviceRemovedReason)(inner) };
+        if removed.0 != 0 {
+            reason = removed.0;
+        }
+    }
+    Some(md::Record::Fault(unsafe {
+        capture_dred_fault(inner, "Present", reason, frame)
+    }))
+}
+
+pub(super) fn record_present_failure(result: HRESULT) {
+    let Some(record) = present_failure_record(result, None) else {
+        return;
+    };
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if let md::Record::Fault(report) = &record
+        && guard.records.iter().any(|existing| {
+            matches!(
+                existing,
+                md::Record::Fault(entry)
+                    if entry.operation == report.operation && entry.reason == report.reason
+            )
+        })
+    {
+        return;
+    }
+    guard.records.push(record);
 }
 
 unsafe fn raw_query_interface(inner: *mut c_void, iid: &GUID) -> bool {

@@ -418,6 +418,7 @@ mod tests {
                 flags2: 0,
                 indirect: None,
                 subpass_shading: None,
+                binaries: Vec::new(),
             }),
         );
         (capture, pipeline)

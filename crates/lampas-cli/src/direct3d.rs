@@ -469,12 +469,22 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 &data, index,
             )))
         }
+        Command::Instrumentation { capture } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            Err(Error::Direct3DUnsupported {
+                command: "instrumentation",
+            })
+        }
         Command::Fault { capture } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let _ = Capture::load(capture, Verification::Complete)?;
-            Ok(Some("faults 0\n".to_owned()))
+            let data = Capture::load(capture, Verification::Complete)?;
+            Ok(Some(lampas_query::adapter::direct3d::fault_report_text(
+                &data.faults,
+            )))
         }
         Command::Timing { capture, frame } => {
             if !is_direct3d(capture)? {

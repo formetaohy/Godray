@@ -3439,3 +3439,38 @@ fn direct3d_video_encode_extension_and_cpu_resolve_round_trip() {
     assert_eq!(metadata.subregions[0].start_offset, 256);
     assert_eq!(metadata.subregions[0].header_size, 64);
 }
+
+#[test]
+fn dred_fault_record_round_trips_breadcrumbs_and_page_fault_allocations() {
+    let report = md::D3dFaultReport {
+        frame: Some(3),
+        operation: "GetDeviceRemovedReason".to_owned(),
+        reason: 0x887A_0005_u32 as i32,
+        device_state: 7,
+        breadcrumbs: vec![md::D3dAutoBreadcrumb {
+            command_list: "list".to_owned(),
+            command_queue: "queue".to_owned(),
+            breadcrumb_count: 2,
+            last_breadcrumb: Some(1),
+            operations: vec![3, 4],
+        }],
+        page_fault: Some(md::D3dPageFault {
+            address: 0x1000,
+            flags: 1,
+            existing_allocations: vec![md::D3dDredAllocation {
+                name: "buffer".to_owned(),
+                allocation_type: 34,
+            }],
+            recent_freed_allocations: vec![md::D3dDredAllocation {
+                name: "heap".to_owned(),
+                allocation_type: 25,
+            }],
+        }),
+    };
+    let record = md::Record::Fault(report.clone());
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D_FAULT);
+    round_trip(record);
+    let bytes = md::Record::Fault(report.clone()).encode().unwrap();
+    let decoded = md::Record::decode(lampas_format::ids::D3D_FAULT, &bytes).unwrap();
+    assert_eq!(decoded, md::Record::Fault(report));
+}

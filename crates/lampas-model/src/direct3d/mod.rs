@@ -36,7 +36,9 @@ pub use descriptor::{
     Descriptor, DescriptorHeapDesc, DescriptorRef, DsvDesc, DsvDimension, RtvDesc, RtvDimension,
     SamplerBorderColor, SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
-pub use diagnostics::DumpFileConfig;
+pub use diagnostics::{
+    D3dAutoBreadcrumb, D3dDredAllocation, D3dFaultReport, D3dPageFault, DumpFileConfig,
+};
 pub use meta_command::{
     MetaCommand, MetaCommandParameter, MetaCommandPayload, MetaCommandReference, MetaCommandStage,
 };
@@ -335,6 +337,7 @@ pub enum Record {
         first: u32,
         stacks: Vec<u32>,
     },
+    Fault(D3dFaultReport),
 }
 
 impl Record {
@@ -385,6 +388,7 @@ impl Record {
             Self::CallStack { .. } => ids::CALL_STACK,
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
+            Self::Fault(_) => ids::D3D_FAULT,
         }
     }
 
@@ -616,6 +620,7 @@ impl Record {
                 writer.u32(*first);
                 put_u32_slice(&mut writer, stacks)?;
             }
+            Self::Fault(report) => report.encode(&mut writer)?,
         }
         Ok(writer.finish())
     }
@@ -857,6 +862,8 @@ impl Record {
                 first: reader.u32()?,
                 stacks: get_u32_slice(&mut reader)?,
             }
+        } else if id == ids::D3D_FAULT {
+            Self::Fault(D3dFaultReport::decode(&mut reader)?)
         } else {
             return Err(Error::UnknownChunk(id));
         };

@@ -9,6 +9,9 @@ use lampas_model::vulkan::mapping::{
     RawShaderRecordIndex, STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
     STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO,
 };
+use lampas_model::vulkan::push_bank::{
+    PushConstantBankInfoNv, STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV,
+};
 use lampas_model::vulkan::{MappingSource, Sampler, ShaderMapping};
 
 use crate::error::Error;
@@ -18,6 +21,7 @@ pub struct MappingBuild {
     header: RawShaderMappingInfo,
     mappings: Vec<RawShaderMapping>,
     samplers: Vec<SamplerBuild>,
+    banks: Vec<PushConstantBankInfoNv>,
 }
 
 impl MappingBuild {
@@ -30,6 +34,7 @@ impl MappingBuild {
         }
         let mut samplers = Vec::with_capacity(mappings.len());
         let mut raw_mappings = Vec::with_capacity(mappings.len());
+        let mut banks = Vec::with_capacity(mappings.len());
         for mapping in mappings {
             let sampler = match embedded_sampler(&mapping.source) {
                 Some(sampler) => {
@@ -49,9 +54,22 @@ impl MappingBuild {
                 }
                 None => None,
             };
+            let bank = if mapping.push_bank == 0 {
+                None
+            } else {
+                banks.push(PushConstantBankInfoNv {
+                    s_type: STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV,
+                    p_next: std::ptr::null(),
+                    bank: mapping.push_bank,
+                });
+                Some(banks.last().expect("push constant bank was just pushed")
+                    as *const PushConstantBankInfoNv)
+            };
             raw_mappings.push(RawShaderMapping {
                 s_type: STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING,
-                p_next: std::ptr::null(),
+                p_next: bank
+                    .map(|bank| bank.cast::<c_void>())
+                    .unwrap_or(std::ptr::null()),
                 descriptor_set: mapping.descriptor_set,
                 first_binding: mapping.first_binding,
                 binding_count: mapping.binding_count,
@@ -71,6 +89,7 @@ impl MappingBuild {
             header,
             mappings: raw_mappings,
             samplers,
+            banks,
         }))
     }
 
@@ -78,6 +97,7 @@ impl MappingBuild {
         debug_assert_eq!(self.header.mappings, self.mappings.as_ptr());
         debug_assert_eq!(self.header.mapping_count as usize, self.mappings.len());
         let _ = &self.samplers;
+        let _ = &self.banks;
         (&self.header as *const RawShaderMappingInfo).cast::<c_void>()
     }
 }
@@ -263,6 +283,7 @@ mod tests {
             first_binding: 3,
             binding_count: 4,
             resource_mask: 5,
+            push_bank: 0,
             source,
         }
     }

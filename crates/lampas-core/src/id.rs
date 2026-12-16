@@ -96,6 +96,8 @@ pub enum ObjectKind {
     VideoSession,
     VideoSessionParameters,
     GpaSession,
+    PipelineBinary,
+    ShaderInstrumentation,
 }
 
 impl ObjectKind {
@@ -143,6 +145,8 @@ impl ObjectKind {
             Self::VideoSession => "video session",
             Self::VideoSessionParameters => "video session parameters",
             Self::GpaSession => "GPA session",
+            Self::PipelineBinary => "pipeline binary",
+            Self::ShaderInstrumentation => "shader instrumentation",
         }
     }
 }

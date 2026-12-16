@@ -268,6 +268,7 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
     writer.u32(16);
     writer.count(4).unwrap();
     writer.bytes(&[1, 2, 3, 4]);
+    writer.u32(3);
     writer.u8(tag::BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS);
     writer.u32(1_000_165_000);
     writer.u32(9);
@@ -338,8 +339,9 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
         command => panic!("unexpected command {command:?}"),
     }
     match Command::decode(&mut reader).unwrap() {
-        Command::PushData { offset, data } => {
+        Command::PushData { offset, bank, data } => {
             assert_eq!(offset, 16);
+            assert_eq!(bank, 3);
             assert_eq!(data, [1, 2, 3, 4]);
         }
         command => panic!("unexpected command {command:?}"),
@@ -768,6 +770,7 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
         flags2: 2,
         indirect: None,
         subpass_shading: None,
+        binaries: Vec::new(),
     };
     let object = Object::ComputePipeline(pipeline);
     let mut writer = Writer::new();
@@ -1841,4 +1844,48 @@ fn begin_custom_resolve_decodes_and_labels() {
     reader.finish().unwrap();
     assert!(matches!(command, Command::BeginCustomResolve));
     assert_eq!(command.to_string(), "BeginCustomResolve");
+}
+
+#[test]
+fn push_constant_bank_and_shader_instrumentation_commands_decode() {
+    let mut writer = Writer::new();
+    writer.u8(tag::BEGIN_SHADER_INSTRUMENTATION);
+    writer.u32(42);
+    writer.u8(tag::END_SHADER_INSTRUMENTATION);
+    writer.u8(tag::PUSH_CONSTANTS);
+    writer.u32(9);
+    writer.u32(0x10);
+    writer.u32(4);
+    writer.count(4).unwrap();
+    writer.bytes(&[1, 2, 3, 4]);
+    writer.u32(5);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    match Command::decode(&mut reader).unwrap() {
+        Command::BeginShaderInstrumentation { instrumentation } => {
+            assert_eq!(instrumentation, ObjectId::from_raw(42));
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    assert!(matches!(
+        Command::decode(&mut reader).unwrap(),
+        Command::EndShaderInstrumentation
+    ));
+    match Command::decode(&mut reader).unwrap() {
+        Command::PushConstants {
+            layout,
+            stages,
+            offset,
+            bank,
+            data,
+        } => {
+            assert_eq!(layout, ObjectId::from_raw(9));
+            assert_eq!(stages, 0x10);
+            assert_eq!(offset, 4);
+            assert_eq!(bank, 5);
+            assert_eq!(data, [1, 2, 3, 4]);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    reader.finish().unwrap();
 }

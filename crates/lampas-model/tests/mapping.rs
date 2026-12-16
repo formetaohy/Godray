@@ -42,6 +42,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 1,
             binding_count: 2,
             resource_mask: 0x3,
+            push_bank: 0,
             source: MappingSource::ConstantOffset {
                 heap_offset: 16,
                 heap_array_stride: 24,
@@ -55,6 +56,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x4,
+            push_bank: 0,
             source: MappingSource::PushIndex {
                 heap_offset: 1,
                 push_offset: 2,
@@ -73,6 +75,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x8,
+            push_bank: 0,
             source: MappingSource::IndirectIndex {
                 heap_offset: 1,
                 push_offset: 2,
@@ -93,6 +96,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x10,
+            push_bank: 0,
             source: MappingSource::IndirectIndexArray {
                 heap_offset: 1,
                 push_offset: 2,
@@ -111,6 +115,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x20,
+            push_bank: 0,
             source: MappingSource::ResourceHeapData {
                 heap_offset: 1,
                 push_offset: 2,
@@ -121,6 +126,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x20,
+            push_bank: 0,
             source: MappingSource::PushData { offset: 7 },
         },
         ShaderMapping {
@@ -128,6 +134,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x40,
+            push_bank: 0,
             source: MappingSource::PushAddress { offset: 8 },
         },
         ShaderMapping {
@@ -135,6 +142,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x40,
+            push_bank: 0,
             source: MappingSource::IndirectAddress {
                 push_offset: 9,
                 address_offset: 10,
@@ -145,6 +153,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x80,
+            push_bank: 0,
             source: MappingSource::ShaderRecordIndex {
                 heap_offset: 1,
                 shader_record_offset: 2,
@@ -163,6 +172,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x20,
+            push_bank: 0,
             source: MappingSource::ShaderRecordData { offset: 11 },
         },
         ShaderMapping {
@@ -170,6 +180,7 @@ fn mappings() -> Vec<ShaderMapping> {
             first_binding: 0,
             binding_count: 1,
             resource_mask: 0x100,
+            push_bank: 3,
             source: MappingSource::ShaderRecordAddress { offset: 12 },
         },
     ]
@@ -190,6 +201,7 @@ fn shader_mappings_round_trip_every_source_and_reject_unknown_codes() {
         assert_eq!(decoded.first_binding, expected.first_binding);
         assert_eq!(decoded.binding_count, expected.binding_count);
         assert_eq!(decoded.resource_mask, expected.resource_mask);
+        assert_eq!(decoded.push_bank, expected.push_bank);
         assert_eq!(decoded.source.code(), expected.source.code());
     }
     let mut writer = Writer::new();
@@ -202,6 +214,7 @@ fn shader_mappings_round_trip_every_source_and_reject_unknown_codes() {
     writer.u32(0);
     writer.u32(1);
     writer.u32(1);
+    writer.u32(0);
     writer.u32(999);
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);

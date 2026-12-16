@@ -548,6 +548,110 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
     result
 }
 
+fn record_removed_fault(operation: &str, reason: i32) {
+    let frame = {
+        let guard = state();
+        if guard.finished {
+            return;
+        }
+        guard.active.as_ref().map(|active| active.frame)
+    };
+    let report = lampas_model::direct3d::D3dFaultReport {
+        frame,
+        operation: operation.to_owned(),
+        reason,
+        ..Default::default()
+    };
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if guard.records.iter().any(|record| {
+        matches!(
+            record,
+            md::Record::Fault(existing)
+                if existing.operation == report.operation && existing.reason == report.reason
+        )
+    }) {
+        return;
+    }
+    guard.records.push(md::Record::Fault(report));
+}
+
+unsafe extern "system" fn device_get_device_removed_reason(this: *mut c_void) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device_Vtbl) };
+    let result = unsafe { (vtable.GetDeviceRemovedReason)(wrapper.inner) };
+    if result.0 < 0 {
+        record_removed_fault("GetDeviceRemovedReason", result.0);
+    }
+    result
+}
+
+pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Option<md::Record> {
+    let device_removed = [
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0,
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG.0,
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET.0,
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DRIVER_INTERNAL_ERROR.0,
+    ];
+    if !device_removed.contains(&result.0) {
+        return None;
+    }
+    let (inner, frame) = {
+        let guard = state();
+        (
+            guard.device_inner as *mut c_void,
+            frame.or_else(|| {
+                guard
+                    .active
+                    .as_ref()
+                    .map(|active| active.frame)
+                    .or((guard.frames != 0).then_some(guard.frames))
+            }),
+        )
+    };
+    if inner.is_null() {
+        return None;
+    }
+    let mut reason = result.0;
+    if result.0 == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0 {
+        let vtable = unsafe { &**(inner as *const *const ID3D11Device_Vtbl) };
+        let removed = unsafe { (vtable.GetDeviceRemovedReason)(inner) };
+        if removed.0 != 0 {
+            reason = removed.0;
+        }
+    }
+    Some(md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
+        frame,
+        operation: "Present".to_owned(),
+        reason,
+        ..Default::default()
+    }))
+}
+
+pub(super) fn record_present_failure(result: HRESULT) {
+    let Some(record) = present_failure_record(result, None) else {
+        return;
+    };
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if let md::Record::Fault(report) = &record
+        && guard.records.iter().any(|existing| {
+            matches!(
+                existing,
+                md::Record::Fault(entry)
+                    if entry.operation == report.operation && entry.reason == report.reason
+            )
+        })
+    {
+        return;
+    }
+    guard.records.push(record);
+}
+
 unsafe fn raw_query_interface_iid(inner: *mut c_void, iid: &GUID) -> *mut c_void {
     unsafe { raw_query_interface_object(inner, iid).unwrap_or(std::ptr::null_mut()) }
 }
@@ -1483,7 +1587,6 @@ fn device_table() -> Vec<usize> {
         std::mem::offset_of!(ID3D11Device_Vtbl, SetPrivateDataInterface) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, GetFeatureLevel) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, GetCreationFlags) / 8,
-        std::mem::offset_of!(ID3D11Device_Vtbl, GetDeviceRemovedReason) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, GetExceptionMode) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, SetExceptionMode) / 8,
         std::mem::offset_of!(ID3D11Device4_Vtbl, RegisterDeviceRemovedEvent) / 8,
@@ -1491,6 +1594,8 @@ fn device_table() -> Vec<usize> {
     ] {
         table[slot] = forwarder(slot);
     }
+    table[std::mem::offset_of!(ID3D11Device_Vtbl, GetDeviceRemovedReason) / 8] =
+        device_get_device_removed_reason as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -5755,6 +5860,7 @@ unsafe fn perform_present(
         return original();
     }
     let mut pending = None;
+    let mut captured_frame = None;
     {
         let mut guard = state();
         if guard.finished {
@@ -5798,14 +5904,25 @@ unsafe fn perform_present(
                     abort_capture(&message);
                 }
             };
+            captured_frame = Some(frame);
         } else {
             guard.frames = frame;
+        }
+    }
+    let result = original();
+    if result.0 < 0 {
+        if let Some((_, records)) = pending.as_mut() {
+            if let Some(record) = present_failure_record(result, captured_frame) {
+                records.push(record);
+            }
+        } else {
+            record_present_failure(result);
         }
     }
     if let Some((path, records)) = pending {
         publish_records(path, records);
     }
-    original()
+    result
 }
 
 const UNSUPPORTED_MISC_FLAGS: u32 = 524288;

@@ -204,6 +204,16 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let data = entry.borrow();
             Ok(Some(lampas_query::adapter::vulkan::pipelines_text(&data)))
         }
+        Command::Instrumentation { capture } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let data = entry.borrow();
+            Ok(Some(lampas_query::adapter::vulkan::instrumentation_text(
+                &data,
+            )))
+        }
         Command::Submissions { capture, frame } => {
             if !is_vulkan(capture)? {
                 return Ok(None);

@@ -15,6 +15,7 @@ pub mod dynamic;
 pub mod execution_graph;
 pub mod gpa;
 pub mod indirect;
+pub mod instrumentation;
 pub mod marker;
 pub mod memory_indirect;
 pub mod micromap;

@@ -896,3 +896,24 @@ fn direct3d11_planar_layout_packs_planes_and_layers() {
         .is_none()
     );
 }
+
+#[test]
+fn direct3d11_capture_file_loads_device_removed_faults() {
+    let scratch = Scratch::new("fault");
+    let path = scratch.file("fault");
+    let mut records = records();
+    records.push(md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
+        frame: Some(2),
+        operation: "Present".to_owned(),
+        reason: 0x887A_0006_u32 as i32,
+        device_state: 3,
+        breadcrumbs: Vec::new(),
+        page_fault: None,
+    }));
+    d3d11::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.faults.len(), 1);
+    assert_eq!(capture.faults[0].operation, "Present");
+    assert_eq!(capture.faults[0].reason, 0x887A_0006_u32 as i32);
+    assert!(d3d11::summary(&capture).contains("faults 1"));
+}

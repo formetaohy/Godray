@@ -539,6 +539,14 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 &data,
             )))
         }
+        Command::Instrumentation { capture } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            Err(Error::Direct3D11Unsupported {
+                command: "instrumentation",
+            })
+        }
         Command::Submissions { capture, frame } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
@@ -553,8 +561,10 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
-            let _ = d3d11::Capture::load(capture, Verification::Complete)?;
-            Ok(Some("faults 0\n".to_owned()))
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            Ok(Some(lampas_query::adapter::direct3d11::fault_report_text(
+                &data.faults,
+            )))
         }
         Command::Timing { capture, frame } => {
             if !is_direct3d11(capture)? {

@@ -18,6 +18,37 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroySampler" => entry(crate::object::destroy_sampler as *const ()),
         b"vkCreateShadersEXT" => entry(crate::object::create_shaders as *const ()),
         b"vkDestroyShaderEXT" => entry(crate::object::destroy_shader as *const ()),
+        b"vkCreatePipelineBinariesKHR" => {
+            entry(crate::binary::create_pipeline_binaries_khr as *const ())
+        }
+        b"vkDestroyPipelineBinaryKHR" => {
+            entry(crate::binary::destroy_pipeline_binary_khr as *const ())
+        }
+        b"vkGetPipelineKeyKHR" => entry(crate::binary::get_pipeline_key_khr as *const ()),
+        b"vkGetPipelineBinaryDataKHR" => {
+            entry(crate::binary::get_pipeline_binary_data_khr as *const ())
+        }
+        b"vkReleaseCapturedPipelineDataKHR" => {
+            entry(crate::binary::release_captured_pipeline_data_khr as *const ())
+        }
+        b"vkCreateShaderInstrumentationARM" => {
+            entry(crate::instrumentation::create_shader_instrumentation_arm as *const ())
+        }
+        b"vkDestroyShaderInstrumentationARM" => {
+            entry(crate::instrumentation::destroy_shader_instrumentation_arm as *const ())
+        }
+        b"vkCmdBeginShaderInstrumentationARM" => {
+            entry(crate::instrumentation::cmd_begin_shader_instrumentation_arm as *const ())
+        }
+        b"vkCmdEndShaderInstrumentationARM" => {
+            entry(crate::instrumentation::cmd_end_shader_instrumentation_arm as *const ())
+        }
+        b"vkGetShaderInstrumentationValuesARM" => {
+            entry(crate::instrumentation::get_shader_instrumentation_values_arm as *const ())
+        }
+        b"vkClearShaderInstrumentationMetricsARM" => {
+            entry(crate::instrumentation::clear_shader_instrumentation_metrics_arm as *const ())
+        }
         b"vkCmdBindShadersEXT" => entry(crate::command::bind_shaders as *const ()),
         b"vkCreateSamplerYcbcrConversion" | b"vkCreateSamplerYcbcrConversionKHR" => {
             entry(crate::object::create_sampler_ycbcr_conversion as *const ())

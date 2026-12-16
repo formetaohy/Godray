@@ -103,7 +103,7 @@ fn write_capture(path: &Path) -> Vec<u8> {
         texture3d.push(value);
     }
     let texture1d = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-    let records = vec![
+    let mut records = vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -340,6 +340,14 @@ fn write_capture(path: &Path) -> Vec<u8> {
             data: vec![7; 16],
         },
     ];
+    records.push(md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
+        frame: Some(1),
+        operation: "GetDeviceRemovedReason".to_owned(),
+        reason: 0x887A_0006_u32 as i32,
+        device_state: 3,
+        breadcrumbs: Vec::new(),
+        page_fault: None,
+    }));
     d3d11::write(path, &records).unwrap();
     msaa_data
 }
@@ -1947,5 +1955,23 @@ fn direct3d11_stack_reports_event_and_resource_module_offsets() {
             .contains("no call stack recorded for resource 2"),
         "{}",
         missing.text
+    );
+}
+
+#[test]
+fn direct3d11_fault_reports_device_removed_reason() {
+    let dir = TempDir::new("fault");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("fault {quoted_capture}"));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("faults 1"), "{}", reply.text);
+    assert!(
+        reply.text.contains(
+            "fault index=0 frame=1 operation=GetDeviceRemovedReason reason=0x887a0006 description=dxgi-error-device-hung deviceState=hung breadcrumbs=0 pageFault=false"
+        ),
+        "{}",
+        reply.text
     );
 }

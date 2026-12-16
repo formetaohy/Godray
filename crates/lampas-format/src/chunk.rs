@@ -56,6 +56,7 @@ pub mod ids {
     pub const COMBINED_IMAGE_SAMPLER_INDEX: ChunkId = chunk_id(b"IVCI");
     pub const INTERNAL_HANDLE: ChunkId = chunk_id(b"IHNV");
     pub const DEVICE_FAULT: ChunkId = chunk_id(b"DFLT");
+    pub const SHADER_INSTRUMENTATION_VALUES: ChunkId = chunk_id(b"SIVL");
     pub const PRESENT_TIMING: ChunkId = chunk_id(b"PRTI");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const DESCRIPTOR_BUFFER_SET: ChunkId = chunk_id(b"DSBF");
@@ -141,6 +142,7 @@ pub mod ids {
     pub const D3D_DRIVER_MESSAGE: ChunkId = chunk_id(b"D3DM");
     pub const D3D_DUMP_FILE: ChunkId = chunk_id(b"D3DF");
     pub const D3D_VIDEO: ChunkId = chunk_id(b"D3VD");
+    pub const D3D_FAULT: ChunkId = chunk_id(b"D3FT");
     pub const D3D11_CAPTURE_INFO: ChunkId = chunk_id(b"D1CI");
     pub const D3D11_DEVICE: ChunkId = chunk_id(b"D1DV");
     pub const D3D11_RESOURCE: ChunkId = chunk_id(b"D1DR");
@@ -166,6 +168,7 @@ pub mod ids {
     pub const D3D11_CLASS_INSTANCE: ChunkId = chunk_id(b"D1IN");
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
     pub const D3D11_VIDEO: ChunkId = chunk_id(b"D1VD");
+    pub const D3D11_FAULT: ChunkId = chunk_id(b"D1FT");
     pub const METAL_CAPTURE_INFO: ChunkId = chunk_id(b"MTCI");
     pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
     pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
@@ -189,7 +192,7 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
 
-    pub const KNOWN: [ChunkId; 146] = [
+    pub const KNOWN: [ChunkId; 149] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -205,6 +208,7 @@ pub mod ids {
         COMBINED_IMAGE_SAMPLER_INDEX,
         INTERNAL_HANDLE,
         DEVICE_FAULT,
+        SHADER_INSTRUMENTATION_VALUES,
         PRESENT_TIMING,
         DESCRIPTOR_WRITE,
         DESCRIPTOR_BUFFER_SET,
@@ -289,6 +293,7 @@ pub mod ids {
         D3D_DRIVER_MESSAGE,
         D3D_DUMP_FILE,
         D3D_VIDEO,
+        D3D_FAULT,
         D3D11_CAPTURE_INFO,
         D3D11_DEVICE,
         D3D11_RESOURCE,
@@ -314,6 +319,7 @@ pub mod ids {
         D3D11_CLASS_INSTANCE,
         D3D11_SWAPCHAIN_RESIZE,
         D3D11_VIDEO,
+        D3D11_FAULT,
         METAL_CAPTURE_INFO,
         METAL_DEVICE,
         METAL_RESOURCE,
