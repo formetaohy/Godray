@@ -1,5 +1,7 @@
 use crate::binding::BindingKind;
-use crate::dxbc::reflect::{Reflection, ResourceBinding};
+use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
+use crate::dxil::metadata::{self, DxilMetadata};
+use crate::dxil::module::{self, Module};
 use crate::error::Result;
 use crate::reflect::ShaderStage;
 
@@ -136,19 +138,122 @@ pub fn parse_runtime_data(code: &[u8]) -> Result<Option<RuntimeData>> {
     rdat::parse(chunk).map(Some)
 }
 
-pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
-    let Some(chunk) = container_chunk(code, b"RDAT") else {
+fn dxil_bitcode(code: &[u8]) -> Option<&[u8]> {
+    let chunk = container_chunk(code, b"DXIL")?;
+    if chunk.get(8..12)? != b"DXIL" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(chunk.get(16..20)?.try_into().ok()?) as usize;
+    let size = u32::from_le_bytes(chunk.get(20..24)?.try_into().ok()?) as usize;
+    let start = offset.checked_add(8)?;
+    chunk.get(start..start.checked_add(size)?)
+}
+
+pub fn dxil_metadata(code: &[u8]) -> Result<Option<(Module, DxilMetadata)>> {
+    let Some(bitcode) = dxil_bitcode(code) else {
         return Ok(None);
     };
-    let data = rdat::parse(chunk)?;
+    if bitcode.len() < 4 {
+        return Ok(None);
+    }
+    let module = module::parse(bitcode)?;
+    let metadata = metadata::decode(&module)?;
+    Ok(Some((module, metadata)))
+}
+
+fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
+    let mut bindings = Vec::new();
+    let mut constant_buffers = Vec::new();
+    for resource in &metadata.textures {
+        let kind = if resource.kind == rdat::KIND_ACCELERATION_STRUCTURE {
+            BindingKind::AccelerationStructure
+        } else if resource.class == 1 {
+            if matches!(
+                resource.kind,
+                rdat::KIND_TYPED_BUFFER | rdat::KIND_RAW_BUFFER | rdat::KIND_STRUCTURED_BUFFER
+            ) {
+                BindingKind::StorageBuffer { read_only: false }
+            } else {
+                BindingKind::StorageImage { read_only: false }
+            }
+        } else if matches!(
+            resource.kind,
+            rdat::KIND_TYPED_BUFFER | rdat::KIND_RAW_BUFFER | rdat::KIND_STRUCTURED_BUFFER
+        ) {
+            BindingKind::StorageBuffer { read_only: true }
+        } else {
+            BindingKind::SampledImage {
+                depth: false,
+                arrayed: matches!(
+                    resource.kind,
+                    rdat::KIND_TEXTURE_1D_ARRAY
+                        | rdat::KIND_TEXTURE_2D_ARRAY
+                        | rdat::KIND_TEXTURE_2D_MS_ARRAY
+                        | rdat::KIND_TEXTURE_CUBE_ARRAY
+                ),
+                multisampled: matches!(
+                    resource.kind,
+                    rdat::KIND_TEXTURE_2D_MS | rdat::KIND_TEXTURE_2D_MS_ARRAY
+                ),
+                combined: false,
+            }
+        };
+        bindings.push(ResourceBinding {
+            name: resource.name.clone(),
+            kind,
+            register: resource.register,
+            space: resource.space,
+            count: resource.count.max(1),
+        });
+    }
+    for cbuffer in &metadata.cbuffers {
+        bindings.push(ResourceBinding {
+            name: cbuffer.name.clone(),
+            kind: BindingKind::UniformBuffer,
+            register: cbuffer.register,
+            space: cbuffer.space,
+            count: cbuffer.count.max(1),
+        });
+        if let Some(layout) = metadata::cbuffer_layout(module, &metadata.structs, cbuffer) {
+            constant_buffers.push(ConstantBuffer {
+                name: cbuffer.name.clone(),
+                register: cbuffer.register,
+                space: cbuffer.space,
+                layout,
+            });
+        }
+    }
+    Reflection {
+        stage: ShaderStage::Compute,
+        constant_buffers,
+        bindings,
+    }
+}
+
+pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
     let stage = program_kind(code)
         .and_then(stage_for_kind)
         .unwrap_or(ShaderStage::Compute);
-    Ok(Some(Reflection {
-        stage,
-        constant_buffers: Vec::new(),
-        bindings: resource_bindings(&data),
-    }))
+    if let Some(chunk) = container_chunk(code, b"RDAT") {
+        let data = rdat::parse(chunk)?;
+        let mut reflection = Reflection {
+            stage,
+            constant_buffers: Vec::new(),
+            bindings: resource_bindings(&data),
+        };
+        if let Some((module, metadata)) = dxil_metadata(code)? {
+            reflection.constant_buffers = metadata_reflection(&module, &metadata).constant_buffers;
+        }
+        return Ok(Some(reflection));
+    }
+    match dxil_metadata(code)? {
+        Some((module, metadata)) => {
+            let mut reflection = metadata_reflection(&module, &metadata);
+            reflection.stage = stage;
+            Ok(Some(reflection))
+        }
+        None => Ok(None),
+    }
 }
 
 pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<LibraryReflection>> {
@@ -156,10 +261,14 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
         return Ok(None);
     };
     let data = rdat::parse(chunk)?;
+    let mut constant_buffers = Vec::new();
+    if let Some((module, metadata)) = dxil_metadata(code)? {
+        constant_buffers = metadata_reflection(&module, &metadata).constant_buffers;
+    }
     Ok(Some(LibraryReflection {
         reflection: Reflection {
             stage,
-            constant_buffers: Vec::new(),
+            constant_buffers,
             bindings: resource_bindings(&data),
         },
         functions: data.functions,

@@ -1,3 +1,6 @@
+pub mod bitcode;
+pub mod metadata;
+pub mod module;
 pub mod rdat;
 pub mod reflect;
 pub mod trace;

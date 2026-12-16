@@ -86,6 +86,8 @@ pub enum Error {
     DxbcUnsupported(String),
     #[error("dxil runtime data is malformed: {0}")]
     RdatMalformed(&'static str),
+    #[error("llvm bitcode is malformed: {0}")]
+    BitcodeMalformed(&'static str),
     #[error("dxil module text is malformed: {0}")]
     DxilMalformed(&'static str),
     #[error("dxil instrumentation cannot handle {0}")]
