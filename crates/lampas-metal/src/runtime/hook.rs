@@ -729,8 +729,10 @@ fn install_indirect_compute_command(command: *mut AnyObject) {
 }
 
 fn push_encoder_command(capturer: &mut Capturer, owner: usize, command: md::Command) {
+    let stack = capturer.capture_stack();
     if let Some(pending) = capturer.pending.get_mut(&owner) {
         pending.commands.push(command);
+        pending.command_stacks.push(stack);
     }
 }
 
@@ -1417,6 +1419,7 @@ fn register_pending_command_buffer(
         Pending {
             queue: queue as usize,
             commands: Vec::new(),
+            command_stacks: Vec::new(),
             present_texture: None,
         },
     );
@@ -1489,9 +1492,7 @@ unsafe extern "C-unwind" fn replacement_render_encoder(
         state::observe(|capturer| {
             if capturer.pending.contains_key(&(this as usize)) {
                 let pass = metadata::render_pass_desc(capturer, descriptor);
-                if let Some(pending) = capturer.pending.get_mut(&(this as usize)) {
-                    pending.commands.push(md::Command::BeginRenderPass(pass));
-                }
+                push_encoder_command(capturer, this as usize, md::Command::BeginRenderPass(pass));
                 capturer
                     .encoder_owner
                     .insert(result as usize, this as usize);
@@ -1515,9 +1516,7 @@ unsafe extern "C-unwind" fn replacement_compute_encoder(
     if !result.is_null() {
         state::observe(|capturer| {
             if capturer.pending.contains_key(&(this as usize)) {
-                if let Some(pending) = capturer.pending.get_mut(&(this as usize)) {
-                    pending.commands.push(md::Command::BeginCompute);
-                }
+                push_encoder_command(capturer, this as usize, md::Command::BeginCompute);
                 capturer
                     .encoder_owner
                     .insert(result as usize, this as usize);
@@ -1541,9 +1540,7 @@ unsafe extern "C-unwind" fn replacement_blit_encoder(
     if !result.is_null() {
         state::observe(|capturer| {
             if capturer.pending.contains_key(&(this as usize)) {
-                if let Some(pending) = capturer.pending.get_mut(&(this as usize)) {
-                    pending.commands.push(md::Command::BeginBlit);
-                }
+                push_encoder_command(capturer, this as usize, md::Command::BeginBlit);
                 capturer
                     .encoder_owner
                     .insert(result as usize, this as usize);
@@ -1621,6 +1618,7 @@ struct CommitPlan {
     queue: usize,
     device: usize,
     commands: Vec<md::Command>,
+    command_stacks: Vec<u32>,
     indirect_commands: Vec<(lampas_core::ObjectId, Vec<Vec<md::IndirectCommand>>)>,
     present_texture: Option<lampas_core::ObjectId>,
     new_resources: Vec<(lampas_core::ObjectId, md::ResourceKind, usize)>,
@@ -1703,6 +1701,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             queue: pending.queue,
             device: capturer.device_ptr,
             commands: pending.commands,
+            command_stacks: pending.command_stacks,
             indirect_commands,
             present_texture: pending.present_texture,
             new_resources,
@@ -1747,6 +1746,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         }
         let snapshot = start_snapshot.take();
         let commands = plan_ref.commands.clone();
+        let command_stacks = plan_ref.command_stacks.clone();
         let indirect_commands = plan_ref.indirect_commands.clone();
         let new_resources = plan_ref.new_resources.clone();
         let present_texture = plan_ref.present_texture;
@@ -1776,6 +1776,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                     ..state::FrameCapture::default()
                 });
             active.commands.extend(commands);
+            active.command_stacks.extend(command_stacks);
             active.start_contents.extend(contents);
             for entry in new_resources {
                 active.resource_ids.insert(entry.0);
@@ -1836,6 +1837,13 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             frame,
                             commands: active.commands,
                         });
+                        if active.command_stacks.iter().any(|stack| *stack != 0) {
+                            capturer.record(md::Record::EventStacks {
+                                frame,
+                                first: 1,
+                                stacks: active.command_stacks,
+                            });
+                        }
                         for (buffer, slots) in active.indirect_commands {
                             capturer.record(md::Record::IndirectCommands {
                                 frame,

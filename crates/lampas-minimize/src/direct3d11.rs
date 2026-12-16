@@ -201,7 +201,8 @@ impl Plan for Direct3D11Plan {
             |id, payload| {
                 let record = md::Record::decode(id, &payload)?;
                 let keep = match &record {
-                    md::Record::TileMapping { frame, .. } => *frame == self.frame,
+                    md::Record::TileMapping { frame, .. }
+                    | md::Record::EventStacks { frame, .. } => *frame == self.frame,
                     md::Record::Commands { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }

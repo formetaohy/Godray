@@ -12,6 +12,50 @@ fn is_vulkan(path: &Path) -> Result<bool, Error> {
 
 pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Option<String>, Error> {
     match command {
+        Command::Stack {
+            capture,
+            event,
+            resource,
+            frame,
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, *frame)?;
+            if let Some(event_id) = event {
+                let model = session.frame(capture, index)?;
+                let event = model
+                    .events
+                    .iter()
+                    .find(|candidate| candidate.id.raw() == *event_id)
+                    .ok_or_else(|| Error::MissingEvent {
+                        path: capture.clone(),
+                        event: *event_id,
+                    })?;
+                let data = entry.borrow();
+                let stack = event
+                    .command
+                    .and_then(|key| data.command_stacks.get(&key))
+                    .and_then(|stack| data.stacks.get(stack));
+                Ok(Some(crate::stack::text("event", *event_id, stack)?))
+            } else {
+                let resource =
+                    ObjectId::from_raw(resource.expect("clap requires an event or resource"));
+                let data = entry.borrow();
+                if data.objects.get(resource).is_none() {
+                    return Err(Error::MissingResource {
+                        path: capture.clone(),
+                        resource: resource.raw(),
+                    });
+                }
+                let stack = data
+                    .resource_stacks
+                    .get(&resource)
+                    .and_then(|stack| data.stacks.get(stack));
+                Ok(Some(crate::stack::text("resource", resource.raw(), stack)?))
+            }
+        }
         Command::Draw {
             capture,
             event,

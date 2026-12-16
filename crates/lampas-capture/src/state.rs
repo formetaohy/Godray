@@ -900,6 +900,14 @@ impl RecordingBuffer {
             self.seal();
         }
         self.state.commands = self.commands;
+        let stack = tables().capture_stack();
+        if stack != 0 {
+            tables().push_meta_record(lampas_model::Record::CommandStack {
+                recording: self.recording,
+                command: self.commands,
+                stack,
+            });
+        }
         let state = &mut self.state;
         let result = self.block.emit(|writer| write(state, writer));
         self.commands = self.commands.saturating_add(1);
@@ -1506,7 +1514,14 @@ pub struct Tables {
     pub format_caches: RwLock<FormatCaches>,
     pub descriptor_sequences: RwLock<HashMap<(ObjectId, u32), u64>>,
     pub registry: RwLock<Registry>,
+    pub stacks: Mutex<StackTable>,
     pub blockpipe: crate::blockpipe::BlockPipe,
+}
+
+#[derive(Default)]
+pub struct StackTable {
+    ids: BTreeMap<lampas_core::CallStack, u32>,
+    next: u32,
 }
 
 pub const OBJECT_SPOOL_SHARDS: usize = 16;
@@ -1611,8 +1626,32 @@ impl Tables {
             format_caches: RwLock::new(FormatCaches::default()),
             descriptor_sequences: RwLock::new(HashMap::new()),
             registry: RwLock::new(Registry::default()),
+            stacks: Mutex::new(StackTable::default()),
             blockpipe: crate::blockpipe::BlockPipe::new(),
         }
+    }
+
+    pub fn capture_stack(&self) -> u32 {
+        if !self.capturing() {
+            return 0;
+        }
+        let stack = lampas_stack::capture(0);
+        if stack.is_empty() {
+            return 0;
+        }
+        let mut table = self
+            .stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(id) = table.ids.get(&stack) {
+            return *id;
+        }
+        let id = table.next.max(1);
+        table.next = id.saturating_add(1);
+        table.ids.insert(stack.clone(), id);
+        drop(table);
+        self.push_meta_record(Record::CallStack { id, stack });
+        id
     }
 
     pub fn content_stream(&self) -> Option<lampas_format::ContentStream> {
@@ -2108,6 +2147,16 @@ pub fn register_object_shared(
     );
     tables().resources_write().insert(id, entry);
     write_object_shared(id);
+    let stack = tables().capture_stack();
+    if stack != 0 {
+        tables().push_object_record_for(
+            id,
+            Record::ResourceStack {
+                resource: id,
+                stack,
+            },
+        );
+    }
     id
 }
 

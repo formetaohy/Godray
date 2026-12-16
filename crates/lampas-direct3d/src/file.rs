@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use lampas_core::{GraphicsApi, ObjectId};
+use lampas_core::{CallStack, GraphicsApi, ObjectId};
 use lampas_format::{
     CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
 };
@@ -341,6 +341,7 @@ pub struct Frame {
     pub resource_states: BTreeMap<ObjectId, Vec<u32>>,
     pub resource_layouts: BTreeMap<ObjectId, Vec<Option<u32>>>,
     pub query_results: BTreeMap<ObjectId, md::QueryResult>,
+    pub event_stacks: BTreeMap<u32, u32>,
     pub begun: bool,
     pub ended: bool,
 }
@@ -385,6 +386,8 @@ pub struct Capture {
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub shader_overrides: BTreeSet<ShaderTarget>,
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
+    pub stacks: BTreeMap<u32, CallStack>,
+    pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -432,6 +435,8 @@ impl Capture {
             contents: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
             event_edits: BTreeMap::new(),
+            stacks: BTreeMap::new(),
+            resource_stacks: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -718,6 +723,25 @@ impl Capture {
                 }
                 md::Record::Blocker(reason) => capture.blockers.push(reason),
                 md::Record::Warning(reason) => capture.warnings.push(reason),
+                md::Record::CallStack { id, stack } => {
+                    capture.stacks.insert(id, stack);
+                }
+                md::Record::ResourceStack { resource, stack } => {
+                    capture.resource_stacks.insert(resource, stack);
+                }
+                md::Record::EventStacks {
+                    frame,
+                    first,
+                    stacks,
+                } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    for (offset, stack) in stacks.into_iter().enumerate() {
+                        if stack != 0 {
+                            let event = first.saturating_add(offset as u32);
+                            entry.event_stacks.insert(event, stack);
+                        }
+                    }
+                }
             }
         }
         let stats = reader.stats();

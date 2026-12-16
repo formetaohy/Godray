@@ -1,5 +1,5 @@
-use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_core::{CallStack, ObjectId};
 use lampas_format::ChunkId;
 use lampas_format::ids;
 
@@ -297,6 +297,19 @@ pub enum Record {
     DumpFile(DumpFileConfig),
     Blocker(String),
     Warning(String),
+    CallStack {
+        id: u32,
+        stack: CallStack,
+    },
+    ResourceStack {
+        resource: ObjectId,
+        stack: u32,
+    },
+    EventStacks {
+        frame: u32,
+        first: u32,
+        stacks: Vec<u32>,
+    },
 }
 
 impl Record {
@@ -339,6 +352,9 @@ impl Record {
             Self::DumpFile(_) => ids::D3D_DUMP_FILE,
             Self::Blocker(_) => ids::D3D_BLOCKER,
             Self::Warning(_) => ids::D3D_WARNING,
+            Self::CallStack { .. } => ids::CALL_STACK,
+            Self::ResourceStack { .. } => ids::RESOURCE_STACK,
+            Self::EventStacks { .. } => ids::EVENT_STACKS,
         }
     }
 
@@ -532,6 +548,23 @@ impl Record {
             Self::DriverReportedMessages(enabled) => writer.bool(*enabled),
             Self::DumpFile(config) => config.encode(&mut writer),
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
+            Self::CallStack { id, stack } => {
+                writer.u32(*id);
+                stack.encode(&mut writer)?;
+            }
+            Self::ResourceStack { resource, stack } => {
+                writer.u32(resource.raw());
+                writer.u32(*stack);
+            }
+            Self::EventStacks {
+                frame,
+                first,
+                stacks,
+            } => {
+                writer.u32(*frame);
+                writer.u32(*first);
+                put_u32_slice(&mut writer, stacks)?;
+            }
         }
         Ok(writer.finish())
     }
@@ -734,6 +767,22 @@ impl Record {
             Self::Blocker(reader.string()?)
         } else if id == ids::D3D_WARNING {
             Self::Warning(reader.string()?)
+        } else if id == ids::CALL_STACK {
+            Self::CallStack {
+                id: reader.u32()?,
+                stack: CallStack::decode(&mut reader)?,
+            }
+        } else if id == ids::RESOURCE_STACK {
+            Self::ResourceStack {
+                resource: ObjectId::from_raw(reader.u32()?),
+                stack: reader.u32()?,
+            }
+        } else if id == ids::EVENT_STACKS {
+            Self::EventStacks {
+                frame: reader.u32()?,
+                first: reader.u32()?,
+                stacks: get_u32_slice(&mut reader)?,
+            }
         } else {
             return Err(Error::UnknownChunk(id));
         };

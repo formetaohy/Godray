@@ -209,6 +209,33 @@ fn write_capture(path: &Path) {
             frame: 1,
             texture: id(2),
         },
+        md::Record::CallStack {
+            id: 1,
+            stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "metal-app".to_owned(),
+                    offset: 0x2100,
+                }],
+            },
+        },
+        md::Record::CallStack {
+            id: 2,
+            stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "MetalKit".to_owned(),
+                    offset: 0x4800,
+                }],
+            },
+        },
+        md::Record::ResourceStack {
+            resource: id(1),
+            stack: 2,
+        },
+        md::Record::EventStacks {
+            frame: 1,
+            first: 1,
+            stacks: vec![0, 1, 0, 0, 0, 0],
+        },
         md::Record::FrameEnd(1),
         md::Record::Content {
             frame: 1,
@@ -1126,5 +1153,38 @@ fn metal_diff_compares_captures_and_content() {
         different.text.contains("firstByte=0 left=0x03 right=0x04"),
         "{}",
         different.text
+    );
+}
+
+#[test]
+fn metal_stack_reports_event_and_resource_module_offsets() {
+    let dir = TempDir::new("stack");
+    let capture = dir.path().join("metal.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let event = run_command(format!("stack {quoted_capture} --event 2"));
+    assert_eq!(event.code, 0, "{}", event.text);
+    assert!(event.text.contains("event 2 stack 1"), "{}", event.text);
+    assert!(event.text.contains("metal-app+0x2100"), "{}", event.text);
+    let resource = run_command(format!("stack {quoted_capture} --resource 1"));
+    assert_eq!(resource.code, 0, "{}", resource.text);
+    assert!(
+        resource.text.contains("resource 1 stack 1"),
+        "{}",
+        resource.text
+    );
+    assert!(
+        resource.text.contains("MetalKit+0x4800"),
+        "{}",
+        resource.text
+    );
+    let missing = run_command(format!("stack {quoted_capture} --resource 2"));
+    assert_ne!(missing.code, 0, "{}", missing.text);
+    assert!(
+        missing
+            .text
+            .contains("no call stack recorded for resource 2"),
+        "{}",
+        missing.text
     );
 }

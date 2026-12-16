@@ -19,6 +19,7 @@ mod metal;
 pub mod report;
 pub mod session;
 pub mod shader;
+pub mod stack;
 pub mod update;
 mod vulkan;
 
@@ -157,6 +158,10 @@ pub enum Error {
     ShaderTraceRecords { max: u32 },
     #[error("shader trace selection: {0}")]
     ShaderTraceSelection(&'static str),
+    #[error("no call stack recorded for {target}")]
+    MissingStack { target: String },
+    #[error("{0}")]
+    Session(String),
     #[error("{0}")]
     Update(#[from] update::Error),
 }
@@ -356,6 +361,29 @@ enum Command {
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
+    #[command(about = "Show the call stack recorded for an event or resource")]
+    Stack {
+        capture: PathBuf,
+        #[arg(
+            long,
+            conflicts_with = "resource",
+            required_unless_present = "resource",
+            help = "Event id from the events listing"
+        )]
+        event: Option<u32>,
+        #[arg(
+            long,
+            conflicts_with = "event",
+            required_unless_present = "event",
+            help = "Resource id from the resources listing"
+        )]
+        resource: Option<u32>,
         #[arg(
             long,
             help = "Frame index to inspect; defaults to the last captured frame"
@@ -734,11 +762,49 @@ enum Command {
         command: LayerCommand,
     },
     #[command(
-        about = "Serve capture commands over stdin with a persistent cache; each line is one command whose output ends with an '@@lampas end <code>' sentinel"
+        about = "Serve capture commands with a persistent cache, or manage cross-process sessions",
+        long_about = "Without a subcommand, serve capture commands over stdin with a persistent cache; each line is one command whose output ends with an '@@lampas end <code>' sentinel. Subcommands create, list, attach to, run commands in and stop cross-process persistent sessions."
     )]
-    Session,
+    Session {
+        #[command(subcommand)]
+        command: Option<SessionCommand>,
+    },
     #[command(about = "Update lampas to the latest release")]
     Update,
+}
+
+#[derive(Subcommand)]
+pub enum SessionCommand {
+    #[command(about = "Start a persistent background session")]
+    Start {
+        #[arg(long, help = "Session name; generated when omitted")]
+        name: Option<String>,
+    },
+    #[command(about = "List running sessions")]
+    List,
+    #[command(
+        about = "Attach to a session over stdin/stdout; exit or quit detaches without stopping it"
+    )]
+    Attach { name: String },
+    #[command(about = "Run one lampas command in a session and exit with its status")]
+    Run {
+        name: String,
+        #[arg(
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            help = "Lampas arguments to run in the session"
+        )]
+        command: Vec<String>,
+    },
+    #[command(about = "Stop a persistent session")]
+    Stop { name: String },
+    #[command(hide = true)]
+    Serve {
+        #[arg(long)]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -770,8 +836,10 @@ pub(crate) fn select_frame(
 
 pub fn run() -> Result<(), Error> {
     let arguments = Arguments::parse();
-    if matches!(arguments.command, Command::Session) {
-        session::run();
+    if let Command::Session { command } = arguments.command {
+        let output = session::dispatch(command)?;
+        print!("{output}");
+        return Ok(());
     }
     let mut session = session::Session::default();
     let output = execute(arguments.command, &mut session)?;
@@ -1162,6 +1230,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         }
         Command::Draw { .. }
         | Command::Usage { .. }
+        | Command::Stack { .. }
         | Command::Geometry { .. }
         | Command::History { .. }
         | Command::Pipelines { .. }
@@ -1297,7 +1366,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 format!("{}\n", manifest.display())
             }
         },
-        Command::Session => unreachable!("lampas session dispatches before execute"),
+        Command::Session { .. } => unreachable!("lampas session dispatches before execute"),
         Command::Update => update::run()?,
     };
     Ok(output)

@@ -64,21 +64,6 @@ impl Spools {
     }
 }
 
-pub(super) fn copy_section(
-    source: &mut RawFile,
-    kind: SectionKind,
-    spool: &mut ChunkSpool,
-) -> Result<(), Error> {
-    let Some(section) = source.directory.find(kind) else {
-        return Ok(());
-    };
-    for chunk in source.scan(section)? {
-        let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
-        spool.append_verbatim(&chunk, &bytes)?;
-    }
-    Ok(())
-}
-
 pub(super) fn transform_section<F>(
     source: &mut RawFile,
     kind: SectionKind,

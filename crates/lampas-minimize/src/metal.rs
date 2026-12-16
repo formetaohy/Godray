@@ -9,7 +9,7 @@ use lampas_query::Access;
 
 use crate::backend::Plan;
 use crate::oracle::Error;
-use crate::records::{Spools, copy_section, transform_section};
+use crate::records::{Spools, transform_section};
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
 
@@ -194,7 +194,21 @@ impl Plan for MetalPlan {
         }
         let original = source.file_len;
         let mut spools = Spools::new(output);
-        copy_section(&mut source, SectionKind::Objects, &mut spools.objects)?;
+        transform_section(
+            &mut source,
+            SectionKind::Objects,
+            &mut spools.objects,
+            |id, payload| {
+                let record = md::Record::decode(id, &payload)?;
+                if let md::Record::EventStacks { frame, .. } = &record
+                    && *frame != self.frame
+                {
+                    return Ok(None);
+                }
+                let payload = record.encode()?;
+                Ok(Some((record.chunk_id(), record.category(), payload)))
+            },
+        )?;
         transform_section(
             &mut source,
             SectionKind::Contents,

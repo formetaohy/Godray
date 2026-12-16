@@ -284,6 +284,33 @@ fn write_capture(path: &Path) -> Vec<u8> {
             ],
         },
         md::Record::FrameEnd(1),
+        md::Record::CallStack {
+            id: 1,
+            stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "d3d11-app.exe".to_owned(),
+                    offset: 0x1200,
+                }],
+            },
+        },
+        md::Record::CallStack {
+            id: 2,
+            stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "renderer.dll".to_owned(),
+                    offset: 0x3400,
+                }],
+            },
+        },
+        md::Record::ResourceStack {
+            resource: id(1),
+            stack: 2,
+        },
+        md::Record::EventStacks {
+            frame: 1,
+            first: 1,
+            stacks: vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
         md::Record::Content {
             frame: 1,
             stage: ContentStage::End,
@@ -1878,5 +1905,42 @@ fn shader_trace_rejects_unsupported_direct3d11_stage() {
         ),
         "{}",
         reply.text
+    );
+}
+
+#[test]
+fn direct3d11_stack_reports_event_and_resource_module_offsets() {
+    let dir = TempDir::new("stack");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let event = run_command(format!("stack {quoted_capture} --event 4"));
+    assert_eq!(event.code, 0, "{}", event.text);
+    assert!(event.text.contains("event 4 stack 1"), "{}", event.text);
+    assert!(
+        event.text.contains("d3d11-app.exe+0x1200"),
+        "{}",
+        event.text
+    );
+    let resource = run_command(format!("stack {quoted_capture} --resource 1"));
+    assert_eq!(resource.code, 0, "{}", resource.text);
+    assert!(
+        resource.text.contains("resource 1 stack 1"),
+        "{}",
+        resource.text
+    );
+    assert!(
+        resource.text.contains("renderer.dll+0x3400"),
+        "{}",
+        resource.text
+    );
+    let missing = run_command(format!("stack {quoted_capture} --resource 2"));
+    assert_ne!(missing.code, 0, "{}", missing.text);
+    assert!(
+        missing
+            .text
+            .contains("no call stack recorded for resource 2"),
+        "{}",
+        missing.text
     );
 }

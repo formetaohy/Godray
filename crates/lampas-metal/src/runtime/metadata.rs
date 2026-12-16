@@ -131,6 +131,13 @@ pub fn register_buffer(
             kind: md::ResourceKind::Buffer(desc),
         },
     });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
     id
 }
 
@@ -194,6 +201,13 @@ pub fn register_indirect_command_buffer(
             kind: md::ResourceKind::IndirectCommandBuffer(desc),
         },
     });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
     id
 }
 
@@ -220,6 +234,13 @@ pub fn register_texture(capturer: &mut Capturer, pointer: *mut AnyObject) -> Obj
             kind: md::ResourceKind::Texture(desc),
         },
     });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
     id
 }
 

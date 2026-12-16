@@ -43,6 +43,7 @@ lampas-query = { version = "0.1.0", path = "crates/lampas-query" }
 lampas-query-adapter = { version = "0.1.0", path = "crates/lampas-query-adapter" }
 lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
+lampas-stack = { version = "0.1.0", path = "crates/lampas-stack" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -66,6 +67,11 @@ path = "src/main.rs"
 
 [dependencies]
 lampas-cli = { workspace = true }
+
+[dev-dependencies]
+lampas-core = { workspace = true }
+lampas-format = { workspace = true }
+lampas-model = { workspace = true }
 
 [lints]
 workspace = true

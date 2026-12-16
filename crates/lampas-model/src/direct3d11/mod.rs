@@ -1,5 +1,5 @@
-use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_core::{CallStack, ObjectId};
 use lampas_format::ChunkId;
 use lampas_format::ids;
 
@@ -322,6 +322,19 @@ pub enum Record {
     },
     Blocker(String),
     Warning(String),
+    CallStack {
+        id: u32,
+        stack: CallStack,
+    },
+    ResourceStack {
+        resource: ObjectId,
+        stack: u32,
+    },
+    EventStacks {
+        frame: u32,
+        first: u32,
+        stacks: Vec<u32>,
+    },
 }
 
 impl Record {
@@ -352,6 +365,9 @@ impl Record {
             Self::Content { .. } => ids::D3D11_CONTENT,
             Self::Blocker(_) => ids::D3D11_BLOCKER,
             Self::Warning(_) => ids::D3D11_WARNING,
+            Self::CallStack { .. } => ids::CALL_STACK,
+            Self::ResourceStack { .. } => ids::RESOURCE_STACK,
+            Self::EventStacks { .. } => ids::EVENT_STACKS,
         }
     }
 
@@ -461,6 +477,26 @@ impl Record {
                 writer.bytes(data);
             }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
+            Self::CallStack { id, stack } => {
+                writer.u32(*id);
+                stack.encode(&mut writer)?;
+            }
+            Self::ResourceStack { resource, stack } => {
+                writer.u32(resource.raw());
+                writer.u32(*stack);
+            }
+            Self::EventStacks {
+                frame,
+                first,
+                stacks,
+            } => {
+                writer.u32(*frame);
+                writer.u32(*first);
+                writer.count(stacks.len())?;
+                for stack in stacks {
+                    writer.u32(*stack);
+                }
+            }
         }
         Ok(writer.finish())
     }
@@ -580,6 +616,29 @@ impl Record {
             Self::Blocker(reader.string()?)
         } else if id == ids::D3D11_WARNING {
             Self::Warning(reader.string()?)
+        } else if id == ids::CALL_STACK {
+            Self::CallStack {
+                id: reader.u32()?,
+                stack: CallStack::decode(&mut reader)?,
+            }
+        } else if id == ids::RESOURCE_STACK {
+            Self::ResourceStack {
+                resource: ObjectId::from_raw(reader.u32()?),
+                stack: reader.u32()?,
+            }
+        } else if id == ids::EVENT_STACKS {
+            let frame = reader.u32()?;
+            let first = reader.u32()?;
+            let count = reader.count()?;
+            let mut stacks = Vec::with_capacity(count.min(1 << 16));
+            for _ in 0..count {
+                stacks.push(reader.u32()?);
+            }
+            Self::EventStacks {
+                frame,
+                first,
+                stacks,
+            }
         } else {
             return Err(Error::UnknownChunk(id));
         };

@@ -240,7 +240,8 @@ impl Plan for Direct3DPlan {
                     | md::Record::FenceValue { frame, .. }
                     | md::Record::TileMapping { frame, .. }
                     | md::Record::ResourceState { frame, .. }
-                    | md::Record::ResourceLayout { frame, .. } => *frame == self.frame,
+                    | md::Record::ResourceLayout { frame, .. }
+                    | md::Record::EventStacks { frame, .. } => *frame == self.frame,
                     md::Record::Submission { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }

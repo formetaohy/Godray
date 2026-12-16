@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use lampas_core::{ObjectAllocator, ObjectId};
+use lampas_core::{CallStack, ObjectAllocator, ObjectId};
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -49,6 +49,7 @@ pub struct IndirectTarget {
 pub struct Pending {
     pub queue: usize,
     pub commands: Vec<md::Command>,
+    pub command_stacks: Vec<u32>,
     pub present_texture: Option<ObjectId>,
 }
 
@@ -56,6 +57,7 @@ pub struct Pending {
 pub struct FrameCapture {
     pub frame: u32,
     pub commands: Vec<md::Command>,
+    pub command_stacks: Vec<u32>,
     pub indirect_commands: BTreeMap<ObjectId, Vec<Vec<md::IndirectCommand>>>,
     pub present_texture: Option<ObjectId>,
     pub resources: Vec<(ObjectId, md::ResourceKind, usize)>,
@@ -84,6 +86,7 @@ pub struct Capturer {
     pub blockers_seen: BTreeSet<String>,
     pub failure: Option<String>,
     pub retained: Vec<RetainedObject>,
+    pub stacks: BTreeMap<CallStack, u32>,
 }
 
 fn parse_frame_range(value: &str) -> Option<(u32, u32)> {
@@ -163,6 +166,7 @@ impl Capturer {
             blockers_seen: BTreeSet::new(),
             failure: None,
             retained: Vec::new(),
+            stacks: BTreeMap::new(),
         }))
     }
 
@@ -172,6 +176,20 @@ impl Capturer {
 
     pub fn record(&mut self, record: md::Record) {
         self.records.push(record);
+    }
+
+    pub fn capture_stack(&mut self) -> u32 {
+        let stack = lampas_stack::capture(0);
+        if stack.is_empty() {
+            return 0;
+        }
+        if let Some(id) = self.stacks.get(&stack) {
+            return *id;
+        }
+        let id = self.stacks.len() as u32 + 1;
+        self.stacks.insert(stack.clone(), id);
+        self.record(md::Record::CallStack { id, stack });
+        id
     }
 
     pub fn register_object(&mut self, pointer: usize, kind: ObjectKind) -> ObjectId {

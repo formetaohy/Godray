@@ -581,6 +581,9 @@ name = "lampas"
 version = "0.1.0"
 dependencies = [
  "lampas-cli",
+ "lampas-core",
+ "lampas-format",
+ "lampas-model",
 ]
 
 [[package]]
@@ -593,6 +596,7 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-multisample",
+ "lampas-stack",
  "libc",
  "thiserror",
  "windows-sys 0.61.2",
@@ -625,6 +629,7 @@ dependencies = [
  "thiserror",
  "time",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -653,6 +658,7 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-shader",
+ "lampas-stack",
  "thiserror",
  "windows",
 ]
@@ -700,6 +706,7 @@ dependencies = [
  "lampas-format",
  "lampas-image",
  "lampas-model",
+ "lampas-stack",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -788,6 +795,15 @@ dependencies = [
  "lampas-core",
  "rspirv",
  "thiserror",
+]
+
+[[package]]
+name = "lampas-stack"
+version = "0.1.0"
+dependencies = [
+ "lampas-core",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

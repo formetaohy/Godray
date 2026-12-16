@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use lampas_core::ObjectId;
+use lampas_core::{CallStack, ObjectId};
 use lampas_model::ContentStage;
 use lampas_model::direct3d::{Box3D, Rect, Viewport};
 use lampas_model::direct3d11 as md;
@@ -242,12 +242,14 @@ struct MappedWrite {
 struct DeferredContextState {
     id: u32,
     commands: Vec<md::Command>,
+    command_stacks: Vec<u32>,
 }
 
 struct ActiveFrame {
     frame: u32,
     start: BTreeMap<u32, Vec<u8>>,
     commands: Vec<md::Command>,
+    command_stacks: Vec<u32>,
 }
 
 struct LiveSwapchain {
@@ -280,9 +282,24 @@ struct State {
     keyed_mutex_keys: BTreeMap<u32, u64>,
     decoder_buffers: BTreeMap<(u32, i32), (usize, u32)>,
     released_decoder_buffers: BTreeMap<(u32, i32), Vec<u8>>,
+    stacks: BTreeMap<CallStack, u32>,
 }
 
 impl State {
+    fn capture_stack(&mut self) -> u32 {
+        let stack = lampas_stack::capture(0);
+        if stack.is_empty() {
+            return 0;
+        }
+        if let Some(id) = self.stacks.get(&stack) {
+            return *id;
+        }
+        let id = self.stacks.len() as u32 + 1;
+        self.stacks.insert(stack.clone(), id);
+        self.records.push(md::Record::CallStack { id, stack });
+        id
+    }
+
     fn keyed_mutex_key(&self, resource: u32) -> u64 {
         self.keyed_mutex_keys.get(&resource).copied().unwrap_or(0)
     }
@@ -364,6 +381,7 @@ pub(crate) fn attach() -> Result<(), String> {
         keyed_mutex_keys: BTreeMap::new(),
         decoder_buffers: BTreeMap::new(),
         released_decoder_buffers: BTreeMap::new(),
+        stacks: BTreeMap::new(),
     };
     STATE
         .set(Mutex::new(initial))
@@ -627,6 +645,7 @@ unsafe fn wrap_deferred_context(inner: *mut c_void) -> *mut c_void {
             DeferredContextState {
                 id,
                 commands: Vec::new(),
+                command_stacks: Vec::new(),
             },
         );
         id
@@ -1070,10 +1089,16 @@ fn append_active_command(command: md::Command) {
         return;
     }
     let frame = guard.frames + 1;
-    if let Some(active) = guard.active.as_mut()
-        && active.frame == frame
+    if guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.frame == frame)
     {
-        active.commands.push(command);
+        let stack = guard.capture_stack();
+        if let Some(active) = guard.active.as_mut() {
+            active.commands.push(command);
+            active.command_stacks.push(stack);
+        }
     }
 }
 
@@ -5074,6 +5099,13 @@ fn register_resource_locked(
         id: ObjectId::from_raw(id),
         resource: desc,
     });
+    let stack = guard.capture_stack();
+    if stack != 0 {
+        guard.records.push(md::Record::ResourceStack {
+            resource: ObjectId::from_raw(id),
+            stack,
+        });
+    }
     let wrapped = unsafe { wrap_object(raw, kind, id, table_for(kind)) };
     (id, wrapped)
 }
@@ -5178,6 +5210,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         frame,
         start,
         commands: Vec::new(),
+        command_stacks: Vec::new(),
     });
     Ok(())
 }
@@ -5222,6 +5255,13 @@ fn finish_frame(
             frame,
             commands: active.commands,
         });
+        if active.command_stacks.iter().any(|stack| *stack != 0) {
+            guard.records.push(md::Record::EventStacks {
+                frame,
+                first: 1,
+                stacks: active.command_stacks,
+            });
+        }
     }
     guard.records.push(md::Record::Present { frame, present });
     guard.records.push(md::Record::FrameEnd(frame));
@@ -5299,13 +5339,26 @@ fn append_context_command(wrapper: &Wrapper, command: md::Command) {
     }
     if wrapper.object_id == 0 {
         let frame = guard.frames + 1;
-        if let Some(active) = guard.active.as_mut()
-            && active.frame == frame
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|active| active.frame == frame)
         {
-            active.commands.push(command);
+            let stack = guard.capture_stack();
+            if let Some(active) = guard.active.as_mut() {
+                active.commands.push(command);
+                active.command_stacks.push(stack);
+            }
         }
-    } else if let Some(deferred) = guard.deferred_contexts.get_mut(&(wrapper.inner as usize)) {
-        deferred.commands.push(command);
+    } else if guard
+        .deferred_contexts
+        .contains_key(&(wrapper.inner as usize))
+    {
+        let stack = guard.capture_stack();
+        if let Some(deferred) = guard.deferred_contexts.get_mut(&(wrapper.inner as usize)) {
+            deferred.commands.push(command);
+            deferred.command_stacks.push(stack);
+        }
     }
 }
 
@@ -9570,6 +9623,7 @@ unsafe extern "system" fn context_finish_command_list(
     };
     let origin = deferred.id;
     let commands = std::mem::take(&mut deferred.commands);
+    deferred.command_stacks.clear();
     let id = guard.next_id;
     guard.next_id += 1;
     guard.records.push(md::Record::CommandList {
@@ -10089,8 +10143,10 @@ fn record_tile_operation(wrapper: &Wrapper, operation: md::TileMappingOperation)
             .is_some_and(|active| active.frame == frame)
         {
             let command = tile_operation_command(operation);
+            let stack = guard.capture_stack();
             if let Some(active) = guard.active.as_mut() {
                 active.commands.push(command);
+                active.command_stacks.push(stack);
             }
         } else if guard.frames < guard.settings.last {
             let frame = guard.frames;

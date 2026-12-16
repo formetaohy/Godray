@@ -70,6 +70,45 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let index = data.select_frame(*frame)?;
             Ok(Some(calls_text(&data, index)))
         }
+        Command::Stack {
+            capture,
+            event,
+            resource,
+            frame,
+        } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            if let Some(event_id) = event {
+                let entry = data.frames.get(&index).ok_or_else(|| Error::MissingFrame {
+                    path: capture.clone(),
+                    frame: index,
+                })?;
+                let count = entry.commands.len() as u32;
+                if *event_id == 0 || *event_id > count {
+                    return Err(Error::MissingEvent {
+                        path: capture.clone(),
+                        event: *event_id,
+                    });
+                }
+                let stack = entry
+                    .event_stacks
+                    .get(event_id)
+                    .and_then(|stack| data.stacks.get(stack));
+                Ok(Some(crate::stack::text("event", *event_id, stack)?))
+            } else {
+                let resource =
+                    ObjectId::from_raw(resource.expect("clap requires an event or resource"));
+                data.resource(resource)?;
+                let stack = data
+                    .resource_stacks
+                    .get(&resource)
+                    .and_then(|stack| data.stacks.get(stack));
+                Ok(Some(crate::stack::text("resource", resource.raw(), stack)?))
+            }
+        }
         Command::Content {
             capture,
             id,
@@ -579,9 +618,10 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             Ok(Some(crate::report::shader_trace(&trace)))
         }
         Command::Diff { .. } => Ok(None),
-        Command::Capture { .. } | Command::Layer { .. } | Command::Session | Command::Update => {
-            Ok(None)
-        }
+        Command::Capture { .. }
+        | Command::Layer { .. }
+        | Command::Session { .. }
+        | Command::Update => Ok(None),
     }
 }
 

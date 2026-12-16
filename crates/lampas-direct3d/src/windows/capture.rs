@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use lampas_core::ObjectId;
+use lampas_core::{CallStack, ObjectId};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -148,6 +148,7 @@ struct Wrapper {
     object_id: u32,
     interfaces: Vec<GUID>,
     commands: Mutex<Vec<md::Command>>,
+    command_stacks: Mutex<Vec<u32>>,
     self_pointer: AtomicUsize,
     proxies: Mutex<Vec<usize>>,
     _storage: Box<[usize]>,
@@ -329,10 +330,26 @@ struct State {
     shared_names: BTreeMap<Vec<u16>, SharedHandleTarget>,
     internal: Option<Internal>,
     active: Option<ActiveFrame>,
+    active_events: u32,
+    stacks: BTreeMap<CallStack, u32>,
     dxgi: dxgi::DxgiState,
 }
 
 impl State {
+    fn capture_stack(&mut self) -> u32 {
+        let stack = lampas_stack::capture(0);
+        if stack.is_empty() {
+            return 0;
+        }
+        if let Some(id) = self.stacks.get(&stack) {
+            return *id;
+        }
+        let id = self.stacks.len() as u32 + 1;
+        self.stacks.insert(stack.clone(), id);
+        self.records.push(md::Record::CallStack { id, stack });
+        id
+    }
+
     fn resolve_cpu_handle(
         &self,
         handle: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -495,6 +512,8 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         shared_names: BTreeMap::new(),
         internal: None,
         active: None,
+        active_events: 0,
+        stacks: BTreeMap::new(),
         dxgi: dxgi::DxgiState::default(),
     };
     if STATE.set(Mutex::new(initial)).is_err() {
@@ -1476,6 +1495,7 @@ unsafe fn wrap_object(
         object_id,
         interfaces,
         commands: Mutex::new(Vec::new()),
+        command_stacks: Mutex::new(Vec::new()),
         self_pointer: AtomicUsize::new(0),
         proxies: Mutex::new(Vec::new()),
         _storage: storage,
@@ -2523,11 +2543,19 @@ fn record_command(
         return;
     }
     match build(&mut guard) {
-        Ok(command) => wrapper
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(command),
+        Ok(command) => {
+            let stack = guard.capture_stack();
+            wrapper
+                .commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(command);
+            wrapper
+                .command_stacks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(stack);
+        }
         Err(message) => {
             drop(guard);
             abort_capture(&message);
@@ -2707,6 +2735,7 @@ unsafe extern "system" fn device_create_command_list(
     let wrapped = unsafe { wrap_object(raw, Kind::CommandList, 0, table) };
     if let Some(pipeline) = initial_id {
         let wrapper_ref = unsafe { wrapper_from(wrapped) };
+        let stack = state().capture_stack();
         wrapper_ref
             .commands
             .lock()
@@ -2714,6 +2743,11 @@ unsafe extern "system" fn device_create_command_list(
             .push(md::Command::SetPipelineState {
                 pipeline: Some(pipeline),
             });
+        wrapper_ref
+            .command_stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(stack);
     }
     unsafe { *output = wrapped };
     result
@@ -5126,6 +5160,13 @@ unsafe fn register_resource(
         resource: model_desc.clone(),
         created,
     });
+    let stack = guard.capture_stack();
+    if stack != 0 {
+        guard.records.push(md::Record::ResourceStack {
+            resource: object,
+            stack,
+        });
+    }
     if let Some(session) = binding {
         guard
             .records
@@ -6895,11 +6936,17 @@ unsafe extern "system" fn command_list_reset(
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stacks = wrapper
+            .command_stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         commands.clear();
+        stacks.clear();
         if let Some(pipeline) = initial_id {
             commands.push(md::Command::SetPipelineState {
                 pipeline: Some(pipeline),
             });
+            stacks.push(0);
         }
     }
     result
@@ -7242,16 +7289,24 @@ unsafe extern "system" fn command_list_resource_barrier(
     }
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.ResourceBarrier)(wrapper.inner, patched.len() as u32, patched.as_ptr()) };
-    let guard = state();
-    if !guard.finished {
-        drop(guard);
-        let mut commands = wrapper
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for barrier in model_barriers {
-            commands.push(md::Command::Barrier(barrier));
+    let stack = {
+        let mut guard = state();
+        if guard.finished {
+            return;
         }
+        guard.capture_stack()
+    };
+    let mut commands = wrapper
+        .commands
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut stacks = wrapper
+        .command_stacks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for barrier in model_barriers {
+        commands.push(md::Command::Barrier(barrier));
+        stacks.push(stack);
     }
 }
 
@@ -8846,11 +8901,21 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let stacks = bundle_wrapper
+        .command_stacks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     wrapper
         .commands
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .extend(commands);
+    wrapper
+        .command_stacks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .extend(stacks);
 }
 
 unsafe extern "system" fn command_list_discard_resource(
@@ -10481,6 +10546,7 @@ unsafe extern "system" fn queue_execute_command_lists(
     };
     let mut real_lists = Vec::with_capacity(list_pointers.len());
     let mut commands = Vec::new();
+    let mut stacks = Vec::new();
     for pointer in list_pointers {
         if pointer.is_null() {
             real_lists.push(std::ptr::null_mut());
@@ -10496,8 +10562,16 @@ unsafe extern "system" fn queue_execute_command_lists(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let recorded_stacks = list
+            .command_stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         commands.extend(recorded);
+        stacks.extend(recorded_stacks);
     }
+    stacks.resize(commands.len(), 0);
+    stacks.truncate(commands.len());
     let queue_id = ObjectId::from_raw(wrapper.object_id);
     let submission = md::Submission::Execute {
         queue: queue_id,
@@ -10544,6 +10618,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         guard
             .records
             .push(md::Record::Submission { frame, submission });
+        record_event_stacks(&mut guard, frame, &stacks);
         drop(guard);
         unsafe { execute_queue(wrapper.inner, &real_lists) };
         let mut guard = state();
@@ -10562,7 +10637,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         drop(guard);
         abort_capture(&message);
     }
-    record_present_submission(&mut guard, submission);
+    record_present_submission(&mut guard, submission, &stacks);
     drop(guard);
     unsafe { execute_queue(wrapper.inner, &real_lists) };
 }
@@ -10598,6 +10673,7 @@ unsafe extern "system" fn queue_signal(
                 fence: fence_id,
                 value,
             },
+            &[],
         );
     }
     result
@@ -10630,6 +10706,7 @@ unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, valu
                 fence: fence_id,
                 value,
             },
+            &[],
         );
     }
     result
@@ -10674,6 +10751,7 @@ unsafe fn queue_marker(
                 data: bytes,
             },
         },
+        &[],
     );
 }
 
@@ -11141,7 +11219,22 @@ fn prepare_queue_operation(guard: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-fn record_present_submission(guard: &mut State, submission: md::Submission) {
+fn record_event_stacks(guard: &mut State, frame: u32, stacks: &[u32]) {
+    if stacks.is_empty() {
+        return;
+    }
+    let first = guard.active_events.saturating_add(1);
+    guard.active_events = guard.active_events.saturating_add(stacks.len() as u32);
+    if stacks.iter().any(|stack| *stack != 0) {
+        guard.records.push(md::Record::EventStacks {
+            frame,
+            first,
+            stacks: stacks.to_vec(),
+        });
+    }
+}
+
+fn record_present_submission(guard: &mut State, submission: md::Submission, stacks: &[u32]) {
     if guard.finished || guard.mode != FrameMode::Present {
         return;
     }
@@ -11163,9 +11256,13 @@ fn record_present_submission(guard: &mut State, submission: md::Submission) {
     {
         apply_barrier_states(&mut active.states, &mut active.layouts, resources, commands);
     }
+    let execute = matches!(submission, md::Submission::Execute { .. });
     guard
         .records
         .push(md::Record::Submission { frame, submission });
+    if execute {
+        record_event_stacks(guard, frame, stacks);
+    }
 }
 
 fn publish_capture(pending: Option<PendingWrite>) {
@@ -11236,6 +11333,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
             layouts: resource.layouts.clone(),
         });
     }
+    guard.active_events = 0;
     guard.active = Some(ActiveFrame {
         frame,
         live,

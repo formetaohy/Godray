@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lampas_core::{GraphicsApi, ObjectId};
+use lampas_core::{CallStack, GraphicsApi, ObjectId};
 use lampas_format::{CaptureReader, Verification};
 use lampas_model::Record;
 use lampas_model::vulkan::{
@@ -374,6 +374,9 @@ pub struct Capture {
     pub border_color_events: Vec<CustomBorderColorEvent>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
     pub indirect_acceleration_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::ExecutionLayout>,
+    pub stacks: BTreeMap<u32, CallStack>,
+    pub resource_stacks: BTreeMap<ObjectId, u32>,
+    pub command_stacks: BTreeMap<(u32, u32), u32>,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
     dynamic_layouts: DynamicLayoutCache,
@@ -727,6 +730,9 @@ impl Capture {
             border_color_events: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
             indirect_acceleration_layouts: BTreeMap::new(),
+            stacks: BTreeMap::new(),
+            resource_stacks: BTreeMap::new(),
+            command_stacks: BTreeMap::new(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
             dynamic_layouts: DynamicLayoutCache::default(),
@@ -1223,6 +1229,19 @@ impl Capture {
                         .push(external);
                 }
                 Record::Warning(message) => capture.warnings.push(message),
+                Record::CallStack { id, stack } => {
+                    capture.stacks.insert(id, stack);
+                }
+                Record::ResourceStack { resource, stack } => {
+                    capture.resource_stacks.insert(resource, stack);
+                }
+                Record::CommandStack {
+                    recording,
+                    command,
+                    stack,
+                } => {
+                    capture.command_stacks.insert((recording, command), stack);
+                }
             }
         }
         let stats = reader.stats();

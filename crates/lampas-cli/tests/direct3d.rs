@@ -176,6 +176,11 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
                 ],
             },
         },
+        md::Record::EventStacks {
+            frame: 1,
+            first: 1,
+            stacks: vec![1, 2],
+        },
         md::Record::FrameEnd(1),
         md::Record::Content {
             frame: 1,
@@ -190,6 +195,34 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
             data: vec![fill; 64],
         },
         md::Record::Warning("note".to_owned()),
+        md::Record::CallStack {
+            id: 1,
+            stack: lampas_core::CallStack {
+                frames: vec![lampas_core::StackFrame {
+                    module: "probe.exe".to_owned(),
+                    offset: 0x1100,
+                }],
+            },
+        },
+        md::Record::CallStack {
+            id: 2,
+            stack: lampas_core::CallStack {
+                frames: vec![
+                    lampas_core::StackFrame {
+                        module: "probe.exe".to_owned(),
+                        offset: 0x2200,
+                    },
+                    lampas_core::StackFrame {
+                        module: "renderer.dll".to_owned(),
+                        offset: 0x3300,
+                    },
+                ],
+            },
+        },
+        md::Record::ResourceStack {
+            resource: output,
+            stack: 1,
+        },
     ];
     if let Some(reason) = blocker {
         records.push(md::Record::Blocker(reason.to_owned()));
@@ -2642,4 +2675,25 @@ fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas(
     assert_success(&usage, "execute-indirect-rtas count 1");
     let validated = run_command(format!("validate {quoted_capture}"));
     assert_success(&validated, "valid");
+}
+
+#[test]
+fn direct3d_stack_reports_event_and_resource_module_offsets() {
+    let dir = TempDir::new("stack");
+    let capture = dir.path().join("capture.lcap");
+    write_direct3d_capture(&capture, None);
+    let quoted_capture = quoted(&capture);
+    let event = run_command(format!("stack {quoted_capture} --event 2"));
+    assert_success(&event, "event 2 stack 2");
+    assert_success(&event, "probe.exe+0x2200");
+    assert_success(&event, "renderer.dll+0x3300");
+    let resource = run_command(format!("stack {quoted_capture} --resource 2"));
+    assert_success(&resource, "resource 2 stack 1");
+    assert_success(&resource, "probe.exe+0x1100");
+    let missing = run_command(format!("stack {quoted_capture} --resource 1"));
+    assert_failure(&missing, "no call stack recorded for resource 1");
+    let missing = run_command(format!("stack {quoted_capture} --event 9"));
+    assert_failure(&missing, "has no event 9");
+    let missing = run_command(format!("stack {quoted_capture} --resource 99"));
+    assert_failure(&missing, "missing");
 }

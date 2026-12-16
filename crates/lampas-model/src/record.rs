@@ -1,5 +1,5 @@
-use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_core::{CallStack, ObjectId};
 use lampas_format::Category;
 use lampas_format::ChunkId;
 use lampas_format::ids;
@@ -332,6 +332,19 @@ pub enum Record {
     ReplayBlocker(String),
     CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
+    CallStack {
+        id: u32,
+        stack: CallStack,
+    },
+    ResourceStack {
+        resource: ObjectId,
+        stack: u32,
+    },
+    CommandStack {
+        recording: u32,
+        command: u32,
+        stack: u32,
+    },
 }
 
 impl Record {
@@ -388,6 +401,9 @@ impl Record {
             Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
+            Self::CallStack { .. } => ids::CALL_STACK,
+            Self::ResourceStack { .. } => ids::RESOURCE_STACK,
+            Self::CommandStack { .. } => ids::COMMAND_STACK,
         }
     }
 
@@ -580,6 +596,23 @@ impl Record {
             Self::ReplayBlocker(reason) => writer.string(reason)?,
             Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
             Self::Warning(message) => writer.string(message)?,
+            Self::CallStack { id, stack } => {
+                writer.u32(*id);
+                stack.encode(&mut writer)?;
+            }
+            Self::ResourceStack { resource, stack } => {
+                writer.u32(resource.raw());
+                writer.u32(*stack);
+            }
+            Self::CommandStack {
+                recording,
+                command,
+                stack,
+            } => {
+                writer.u32(*recording);
+                writer.u32(*command);
+                writer.u32(*stack);
+            }
         }
         Ok(writer.finish())
     }
@@ -766,6 +799,22 @@ impl Record {
             Self::CaptureOverhead(crate::vulkan::CaptureOverhead::decode(&mut reader)?)
         } else if id == ids::WARNING {
             Self::Warning(reader.string()?)
+        } else if id == ids::CALL_STACK {
+            Self::CallStack {
+                id: reader.u32()?,
+                stack: CallStack::decode(&mut reader)?,
+            }
+        } else if id == ids::RESOURCE_STACK {
+            Self::ResourceStack {
+                resource: ObjectId::from_raw(reader.u32()?),
+                stack: reader.u32()?,
+            }
+        } else if id == ids::COMMAND_STACK {
+            Self::CommandStack {
+                recording: reader.u32()?,
+                command: reader.u32()?,
+                stack: reader.u32()?,
+            }
         } else {
             return Err(crate::error::Error::UnknownChunk(id));
         };

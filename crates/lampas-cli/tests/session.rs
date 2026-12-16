@@ -294,3 +294,232 @@ fn session_io_errors_stop_processing() {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     assert!(output.is_empty());
 }
+
+#[test]
+fn vulkan_stack_reports_command_and_resource_module_offsets() {
+    use lampas_core::{CallStack, StackFrame};
+    use lampas_model::vulkan::command::tag;
+    use lampas_model::vulkan::{
+        Buffer, MemoryBinding, Object, QueueInfo, Recording, RecordingBegin, Submission,
+        SubmissionKind,
+    };
+    use lampas_model::{CommandBlockEncoder, CommandRun};
+
+    let dir = TempDir::new("stack");
+    let capture = dir.path().join("capture.lcap");
+    let target = SpoolTarget::beside(&capture);
+    let mut objects = ChunkSpool::new(&target);
+    objects
+        .push(
+            ids::OBJECT_CREATED,
+            Category::Metadata,
+            &Record::ObjectCreated {
+                id: lampas_core::ObjectId::from_raw(1),
+                device: None,
+                name: "buffer".to_owned(),
+                object: Box::new(Object::Buffer(Buffer {
+                    size: 16,
+                    usage: 0,
+                    usage_flags2: false,
+                    flags: 0,
+                    sharing_mode: 0,
+                    queue_families: Vec::new(),
+                    external_handle_types: 0,
+                    memory: MemoryBinding::default(),
+                    video_profiles: Vec::new(),
+                })),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    objects
+        .push(
+            ids::QUEUE,
+            Category::Metadata,
+            &Record::Queue(QueueInfo {
+                id: 0,
+                device: 0,
+                family: 0,
+                index: 0,
+            })
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    objects
+        .push(
+            ids::CALL_STACK,
+            Category::Metadata,
+            &Record::CallStack {
+                id: 1,
+                stack: CallStack {
+                    frames: vec![StackFrame {
+                        module: "vk-app".to_owned(),
+                        offset: 0x100,
+                    }],
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    objects
+        .push(
+            ids::CALL_STACK,
+            Category::Metadata,
+            &Record::CallStack {
+                id: 2,
+                stack: CallStack {
+                    frames: vec![StackFrame {
+                        module: "vk-app".to_owned(),
+                        offset: 0x240,
+                    }],
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    objects
+        .push(
+            ids::RESOURCE_STACK,
+            Category::Metadata,
+            &Record::ResourceStack {
+                resource: lampas_core::ObjectId::from_raw(1),
+                stack: 1,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    objects
+        .push(
+            ids::COMMAND_STACK,
+            Category::Metadata,
+            &Record::CommandStack {
+                recording: 2,
+                command: 0,
+                stack: 2,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let contents = ChunkSpool::new(&target);
+    let mut recordings = ChunkSpool::new(&target);
+    recordings
+        .push(
+            ids::COMMAND_BUFFER,
+            Category::Command,
+            &Record::CommandBuffer {
+                id: lampas_core::ObjectId::from_raw(2),
+                recording: 2,
+                level: 0,
+                begin: RecordingBegin::default(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let mut encoder = CommandBlockEncoder::new(2);
+    encoder.emit(|writer| {
+        writer.u8(tag::DISPATCH);
+        writer.u32(1);
+        writer.u32(1);
+        writer.u32(1);
+    });
+    recordings
+        .push(ids::COMMAND, Category::Command, &encoder.finish())
+        .unwrap();
+    recordings
+        .push(
+            ids::COMMAND_INDEX,
+            Category::Command,
+            &Record::CommandIndex {
+                runs: vec![CommandRun {
+                    recording: 2,
+                    offset: 0,
+                    commands: 1,
+                }],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let mut frames = ChunkSpool::new(&target);
+    frames
+        .push(
+            ids::FRAME_BEGIN,
+            Category::Metadata,
+            &Record::FrameBegin(1).encode().unwrap(),
+        )
+        .unwrap();
+    frames
+        .push(
+            ids::SUBMIT,
+            Category::Metadata,
+            &Record::Submit(Submission {
+                sequence: 1,
+                queue: 0,
+                frame_index: 1,
+                descriptor_sequence: 0,
+                kind: SubmissionKind::Submit,
+                command_buffers: vec![Recording {
+                    buffer: lampas_core::ObjectId::from_raw(2),
+                    recording: 2,
+                }],
+                waits: Vec::new(),
+                signals: Vec::new(),
+                fence: lampas_core::ObjectId::NONE,
+            })
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    frames
+        .push(
+            ids::FRAME_END,
+            Category::Metadata,
+            &Record::FrameEnd(1).encode().unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        &capture,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+    let quoted = format!("\"{}\"", capture.display());
+    let replies = run_lines(&[format!("stack {quoted} --event 1")]);
+    assert_eq!(replies[0].code, 0, "{}", replies[0].text);
+    assert!(
+        replies[0].text.contains("vk-app+0x240"),
+        "{}",
+        replies[0].text
+    );
+    let replies = run_lines(&[format!("stack {quoted} --resource 1")]);
+    assert_eq!(replies[0].code, 0, "{}", replies[0].text);
+    assert!(
+        replies[0].text.contains("vk-app+0x100"),
+        "{}",
+        replies[0].text
+    );
+}

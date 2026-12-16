@@ -16,6 +16,7 @@ lampas-format = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }
 lampas-shader = { workspace = true }
+lampas-stack = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
