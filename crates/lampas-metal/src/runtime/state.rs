@@ -10,8 +10,6 @@ use objc2::runtime::AnyObject;
 use crate::file;
 
 pub const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
-pub const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
-pub const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
 
 pub struct RetainedObject(pub *mut AnyObject);
 
@@ -106,7 +104,6 @@ pub struct Capturer {
     pub path: Option<PathBuf>,
     pub first_frame: u32,
     pub last_frame: u32,
-    pub live: bool,
     pub capture_id: Option<u64>,
     pub records: Vec<md::Record>,
     pub next_ids: ObjectAllocator,
@@ -131,23 +128,6 @@ pub struct Capturer {
     pub snapshot_queue: usize,
 }
 
-fn parse_frame_range(value: &str) -> Option<(u32, u32)> {
-    let parse = |text: &str| text.trim().parse::<u32>().ok();
-    if let Some((start, end)) = value.split_once("..") {
-        let start = parse(start)?;
-        let end = parse(end)?;
-        if start == 0 || end < start {
-            return None;
-        }
-        return Some((start, end));
-    }
-    let frame = parse(value)?;
-    if frame == 0 {
-        return None;
-    }
-    Some((frame, frame))
-}
-
 fn failure_path(destination: &Path) -> PathBuf {
     let mut path = destination.as_os_str().to_owned();
     path.push(".failure");
@@ -169,41 +149,17 @@ impl Capturer {
         if std::env::var_os(CAPTURE_ACTIVE_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
             return Ok(None);
         }
-        let live = lampas_control::control_directory().is_some();
-        if live {
-            let _ = lampas_control::global();
+        if lampas_control::control_directory().is_none() {
+            return Err((
+                None,
+                "Metal capture is active but LAMPAS_CONTROL_DIR is not set".to_owned(),
+            ));
         }
-        let path = if live {
-            None
-        } else {
-            match std::env::var_os(CAPTURE_PATH_ENV) {
-                Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
-                _ => {
-                    return Err((
-                        None,
-                        "Metal capture is active but LAMPAS_CAPTURE_PATH is not set".to_owned(),
-                    ));
-                }
-            }
-        };
-        let (first_frame, last_frame) = if live {
-            (u32::MAX, 0)
-        } else {
-            match std::env::var(CAPTURE_FRAME_ENV) {
-                Ok(value) if !value.is_empty() => parse_frame_range(&value).ok_or_else(|| {
-                    (
-                        path.clone(),
-                        format!("invalid capture frame range {value:?}"),
-                    )
-                })?,
-                _ => (1, 1),
-            }
-        };
+        let _ = lampas_control::global();
         Ok(Some(Self {
-            path,
-            first_frame,
-            last_frame,
-            live,
+            path: None,
+            first_frame: u32::MAX,
+            last_frame: 0,
             capture_id: None,
             records: Vec::new(),
             next_ids: ObjectAllocator::default(),
@@ -282,7 +238,7 @@ impl Capturer {
     }
 
     pub fn poll_trigger(&mut self) {
-        if self.completed || self.path.is_some() || !self.live {
+        if self.completed || self.path.is_some() {
             return;
         }
         let Some(control) = lampas_control::global() else {
@@ -315,9 +271,7 @@ impl Capturer {
             if let Some(path) = &self.path {
                 publish_failure(path, &message);
             }
-            if self.live
-                && let Some(control) = lampas_control::global()
-            {
+            if let Some(control) = lampas_control::global() {
                 control.fail(message);
             }
         }

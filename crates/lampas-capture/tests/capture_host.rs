@@ -4,11 +4,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use lampas_capture::host::parse_frame_range;
 use lampas_capture::{
-    CAPTURE_ACTIVE_ENV, CAPTURE_FRAME_ENV, CAPTURE_MAX_BYTES_ENV, CAPTURE_PATH_ENV, CaptureRequest,
-    Error, LAYER_API_VERSION, LAYER_DESCRIPTION, LAYER_IMPLEMENTATION_VERSION, LAYER_LIBRARY_ENV,
-    LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION, LAYER_NAME, clear_failure, failure_path,
-    library_file_name, live_environment, manifest_text, publish_failure, read_failure,
-    resolve_library, write_manifest,
+    CAPTURE_ACTIVE_ENV, CaptureRequest, Error, LAYER_API_VERSION, LAYER_DESCRIPTION,
+    LAYER_IMPLEMENTATION_VERSION, LAYER_LIBRARY_ENV, LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION,
+    LAYER_NAME, clear_failure, failure_path, library_file_name, live_environment, manifest_text,
+    publish_failure, read_failure, resolve_library, write_manifest,
 };
 
 static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
@@ -41,9 +40,6 @@ fn set_optional(key: &str, value: Option<&str>) {
 fn clear_environment() {
     for key in [
         CAPTURE_ACTIVE_ENV,
-        CAPTURE_PATH_ENV,
-        CAPTURE_FRAME_ENV,
-        CAPTURE_MAX_BYTES_ENV,
         LAYER_LIBRARY_ENV,
         "VK_LAYER_PATH",
         "VK_ADD_LAYER_PATH",
@@ -51,18 +47,6 @@ fn clear_environment() {
     ] {
         remove(key);
     }
-}
-
-fn capture_environment(
-    active: Option<&str>,
-    path: Option<&str>,
-    frame: Option<&str>,
-    max_bytes: Option<&str>,
-) {
-    set_optional(CAPTURE_ACTIVE_ENV, active);
-    set_optional(CAPTURE_PATH_ENV, path);
-    set_optional(CAPTURE_FRAME_ENV, frame);
-    set_optional(CAPTURE_MAX_BYTES_ENV, max_bytes);
 }
 
 fn layer_environment(layer: Option<&str>, add: Option<&str>, instance: Option<&str>) {
@@ -139,9 +123,7 @@ impl Drop for TempDirectory {
 }
 
 #[test]
-fn capture_request_environment_parses_and_rejects_invalid_input() {
-    let _guard = lock();
-    clear_environment();
+fn capture_request_ranges_and_frame_parsing_validate_input() {
     let single = CaptureRequest::new(PathBuf::from("capture.lcap"), 4, 4, None).unwrap();
     assert_eq!(single.path, PathBuf::from("capture.lcap"));
     assert!(single.frames(4));
@@ -171,7 +153,6 @@ fn capture_request_environment_parses_and_rejects_invalid_input() {
         CaptureRequest::new(PathBuf::from("capture.lcap"), 1, 1, Some(0)),
         Err(Error::InvalidMaxBytes(value)) if value == "0"
     ));
-
     for (text, expected) in [
         ("7", Some((7, 7))),
         (" 7 ", Some((7, 7))),
@@ -212,102 +193,32 @@ fn capture_request_environment_parses_and_rejects_invalid_input() {
     ] {
         assert_eq!(parse_frame_range(text), None, "{text:?}");
     }
-
-    capture_environment(None, Some("capture.lcap"), Some("3"), None);
-    assert!(CaptureRequest::from_environment().unwrap().is_none());
-    for active in ["0", "true", "yes", ""] {
-        capture_environment(Some(active), Some("capture.lcap"), Some("3"), None);
-        assert!(CaptureRequest::from_environment().unwrap().is_none());
-    }
-    capture_environment(Some("1"), None, None, None);
-    assert!(matches!(
-        CaptureRequest::from_environment(),
-        Err(Error::Io(_))
-    ));
-    capture_environment(Some("1"), Some(""), Some("3"), None);
-    assert!(matches!(
-        CaptureRequest::from_environment(),
-        Err(Error::EmptyPath)
-    ));
-    capture_environment(Some("1"), Some("capture.lcap"), None, None);
-    let defaulted = CaptureRequest::from_environment().unwrap().unwrap();
-    assert_eq!(defaulted.path, PathBuf::from("capture.lcap"));
-    assert_eq!((defaulted.first_frame, defaulted.last_frame), (1, 1));
-    assert_eq!(defaulted.max_bytes, None);
-    capture_environment(Some("1"), Some("capture.lcap"), Some("3"), None);
-    let frame = CaptureRequest::from_environment().unwrap().unwrap();
-    assert_eq!((frame.first_frame, frame.last_frame), (3, 3));
-    capture_environment(Some("1"), Some("capture.lcap"), Some("2..4"), None);
-    let range = CaptureRequest::from_environment().unwrap().unwrap();
-    assert_eq!((range.first_frame, range.last_frame), (2, 4));
-    capture_environment(
-        Some("1"),
-        Some("capture.lcap"),
-        Some("2..4"),
-        Some("67108864"),
-    );
-    assert_eq!(
-        CaptureRequest::from_environment()
-            .unwrap()
-            .unwrap()
-            .max_bytes,
-        Some(67_108_864)
-    );
-    for limit in ["many", "", "1.5", "-4"] {
-        capture_environment(Some("1"), Some("capture.lcap"), None, Some(limit));
-        assert!(matches!(
-            CaptureRequest::from_environment(),
-            Err(Error::InvalidMaxBytes(value)) if value == limit
-        ));
-    }
-    capture_environment(Some("1"), Some("capture.lcap"), None, Some("0"));
-    assert!(matches!(
-        CaptureRequest::from_environment(),
-        Err(Error::InvalidMaxBytes(value)) if value == "0"
-    ));
-    for frame in ["abc", "3..x", "", "3..5..7"] {
-        capture_environment(Some("1"), Some("capture.lcap"), Some(frame), None);
-        assert!(matches!(
-            CaptureRequest::from_environment(),
-            Err(Error::InvalidFrame(value)) if value == frame
-        ));
-    }
-    capture_environment(Some("1"), Some("capture.lcap"), Some("0"), None);
-    assert!(matches!(
-        CaptureRequest::from_environment(),
-        Err(Error::InvalidFrame(value)) if value == "0..0"
-    ));
-    capture_environment(Some("1"), Some("capture.lcap"), Some("5..3"), None);
-    assert!(matches!(
-        CaptureRequest::from_environment(),
-        Err(Error::InvalidFrame(value)) if value == "5..3"
-    ));
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-
-        capture_environment(Some("1"), Some("capture.lcap"), None, None);
-        unsafe {
-            std::env::set_var(CAPTURE_FRAME_ENV, OsString::from_wide(&[0xD800]));
-        }
-        assert!(matches!(
-            CaptureRequest::from_environment(),
-            Err(Error::InvalidFrame(_))
-        ));
-    }
-    clear_environment();
 }
 
 #[test]
-fn capture_environment_round_trips_and_prepends_layer_path() {
+fn live_environment_prepends_layer_path_and_sets_control_directory() {
     let _guard = lock();
     clear_environment();
     let directory = Path::new("layer_dir");
-    let request = CaptureRequest::new(PathBuf::from("capture.lcap"), 2, 4, None).unwrap();
-    let limited = CaptureRequest::new(PathBuf::from("capture.lcap"), 2, 4, Some(1 << 20)).unwrap();
+    let control = Path::new("control");
+    let live = live_environment(directory, control);
+    assert_eq!(entry(&live, CAPTURE_ACTIVE_ENV), OsString::from("1"));
+    assert_eq!(
+        entry(&live, lampas_control::CONTROL_DIRECTORY_ENV),
+        OsString::from("control")
+    );
+    assert_eq!(
+        entry(&live, "VK_INSTANCE_LAYERS"),
+        OsString::from(LAYER_NAME)
+    );
+    assert_eq!(
+        entry(&live, "VK_ADD_LAYER_PATH"),
+        directory.as_os_str().to_owned()
+    );
+    assert!(!has_entry(&live, "VK_LAYER_PATH"));
 
     layer_environment(Some("base"), Some("ignored"), Some("VK_LAYER_other"));
-    let environment = request.environment(directory);
+    let environment = live_environment(directory, control);
     assert!(!has_entry(&environment, "VK_ADD_LAYER_PATH"));
     assert_eq!(
         entry(&environment, "VK_LAYER_PATH"),
@@ -317,84 +228,25 @@ fn capture_environment_round_trips_and_prepends_layer_path() {
         entry(&environment, "VK_INSTANCE_LAYERS"),
         OsString::from(format!("{LAYER_NAME}{}VK_LAYER_other", separator()))
     );
-    assert_eq!(entry(&environment, CAPTURE_ACTIVE_ENV), OsString::from("1"));
-    assert_eq!(
-        entry(&environment, CAPTURE_PATH_ENV),
-        OsString::from("capture.lcap")
-    );
-    assert_eq!(
-        entry(&environment, CAPTURE_FRAME_ENV),
-        OsString::from("2..4")
-    );
-    assert!(!has_entry(&environment, CAPTURE_MAX_BYTES_ENV));
-    assert_eq!(
-        entry(&limited.environment(directory), CAPTURE_MAX_BYTES_ENV),
-        OsString::from((1 << 20).to_string())
-    );
-    let output = limited.environment(directory);
-    let live = live_environment(directory, Path::new("control"));
-    assert_eq!(entry(&live, CAPTURE_ACTIVE_ENV), OsString::from("1"));
-    assert_eq!(
-        entry(&live, lampas_control::CONTROL_DIRECTORY_ENV),
-        OsString::from("control")
-    );
-    assert!(!has_entry(&live, CAPTURE_PATH_ENV));
-    assert!(!has_entry(&live, CAPTURE_FRAME_ENV));
-    assert_eq!(
-        entry(&live, "VK_INSTANCE_LAYERS"),
-        entry(&output, "VK_INSTANCE_LAYERS")
-    );
-    capture_environment(
-        Some(&entry(&output, CAPTURE_ACTIVE_ENV).to_string_lossy()),
-        Some(&entry(&output, CAPTURE_PATH_ENV).to_string_lossy()),
-        Some(&entry(&output, CAPTURE_FRAME_ENV).to_string_lossy()),
-        Some(&entry(&output, CAPTURE_MAX_BYTES_ENV).to_string_lossy()),
-    );
-    let round_tripped = CaptureRequest::from_environment().unwrap().unwrap();
-    assert_eq!(round_tripped.path, PathBuf::from("capture.lcap"));
-    assert_eq!(
-        (round_tripped.first_frame, round_tripped.last_frame),
-        (2, 4)
-    );
-    assert_eq!(round_tripped.max_bytes, Some(1 << 20));
-
     layer_environment(None, Some("addbase"), None);
-    let environment = request.environment(directory);
+    let environment = live_environment(directory, control);
     assert!(!has_entry(&environment, "VK_LAYER_PATH"));
     assert_eq!(
         entry(&environment, "VK_ADD_LAYER_PATH"),
         prepended(directory, "addbase")
     );
-    assert_eq!(
-        entry(&environment, "VK_INSTANCE_LAYERS"),
-        OsString::from(LAYER_NAME)
-    );
-    layer_environment(None, None, Some(""));
-    let environment = request.environment(directory);
-    assert_eq!(
-        entry(&environment, "VK_ADD_LAYER_PATH"),
-        directory.as_os_str().to_owned()
-    );
+    layer_environment(None, Some("addbase"), Some(""));
+    let environment = live_environment(directory, control);
     assert_eq!(
         entry(&environment, "VK_INSTANCE_LAYERS"),
         OsString::from(LAYER_NAME)
     );
     layer_environment(Some(""), Some("addbase"), None);
-    let environment = request.environment(directory);
+    let environment = live_environment(directory, control);
     assert!(!has_entry(&environment, "VK_ADD_LAYER_PATH"));
     assert_eq!(
         entry(&environment, "VK_LAYER_PATH"),
         directory.as_os_str().to_owned()
-    );
-    layer_environment(None, None, None);
-    let single = CaptureRequest::new(PathBuf::from("capture.lcap"), 3, 3, None).unwrap();
-    assert_eq!(
-        entry(&single.environment(directory), CAPTURE_FRAME_ENV),
-        OsString::from("3..3")
-    );
-    assert_eq!(
-        entry(&request.environment(directory), CAPTURE_FRAME_ENV),
-        OsString::from("2..4")
     );
     clear_environment();
 }

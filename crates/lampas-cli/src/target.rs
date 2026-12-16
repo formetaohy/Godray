@@ -161,7 +161,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     let cleanup = |directory: &Path| {
         let _ = std::fs::remove_dir_all(directory);
     };
-    let executable_dir = crate::record::executable_directory()?;
+    let executable_dir = crate::launcher::executable_directory()?;
     let layer_library = match lampas_capture::resolve_library(&executable_dir) {
         Ok(library) => library,
         Err(error) => {
@@ -175,7 +175,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         return Err(error.into());
     }
     let log = match args.log {
-        Some(path) => crate::record::absolute(&path)?,
+        Some(path) => crate::launcher::absolute(&path)?,
         None => directory.join("output.log"),
     };
     if let Some(parent) = log.parent() {
@@ -212,7 +212,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let d3d_library = match crate::record::direct3d_library(&executable_dir) {
+    let d3d_library = match crate::launcher::direct3d_library(&executable_dir) {
         Ok(library) => library,
         Err(error) => {
             cleanup(&directory);
@@ -224,7 +224,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         return Err(control_error(error));
     }
     uninherit_standard_handles();
-    let mut child = match crate::record::spawn_captured(&mut command, d3d_library.as_deref()) {
+    let mut child = match crate::launcher::spawn_captured(&mut command, d3d_library.as_deref()) {
         Ok(child) => child,
         Err((program, source)) => {
             cleanup(&directory);
@@ -285,9 +285,9 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         TargetState::Failed(message) => return Err(Error::Target(message)),
     }
     let out = args.out.unwrap_or_else(|| {
-        PathBuf::from(format!("capture-{}.lcap", crate::record::unix_seconds()))
+        PathBuf::from(format!("capture-{}.lcap", crate::launcher::unix_seconds()))
     });
-    let out = crate::record::absolute(&out)?;
+    let out = crate::launcher::absolute(&out)?;
     if out.exists() {
         return Err(Error::DestinationExists { path: out });
     }
@@ -306,7 +306,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             Ok(Some(Ok(path))) => {
                 lampas_control::remove_result(&directory, id);
                 lampas_capture::clear_failure(&out);
-                crate::record::confirm_capture(&path)?;
+                crate::launcher::confirm_capture(&path)?;
                 return Ok(format!("capture {}\n", path.display()));
             }
             Ok(Some(Err(message))) => {
@@ -332,7 +332,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
                 if let Ok(Some(Ok(path))) = lampas_control::read_result(&directory, id) {
                     lampas_control::remove_result(&directory, id);
                     lampas_capture::clear_failure(&out);
-                    crate::record::confirm_capture(&path)?;
+                    crate::launcher::confirm_capture(&path)?;
                     return Ok(format!("capture {}\n", path.display()));
                 }
             }
@@ -342,7 +342,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             if let Ok(Some(Ok(path))) = lampas_control::read_result(&directory, id) {
                 lampas_control::remove_result(&directory, id);
                 lampas_capture::clear_failure(&out);
-                crate::record::confirm_capture(&path)?;
+                crate::launcher::confirm_capture(&path)?;
                 return Ok(format!("capture {}\n", path.display()));
             }
             lampas_control::cancel_trigger(&directory, id);

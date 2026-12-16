@@ -969,7 +969,6 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         | Command::Capture { .. }
         | Command::Targets
         | Command::Stop { .. }
-        | Command::Record { .. }
         | Command::Android { .. }
         | Command::Layer { .. }
         | Command::Session { .. }

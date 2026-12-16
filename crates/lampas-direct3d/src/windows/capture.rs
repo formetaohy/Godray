@@ -34,8 +34,6 @@ use crate::windows::translate::{pipeline, raytracing, resource, signature, state
 use crate::windows::write;
 
 const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
-const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
-const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -356,7 +354,6 @@ struct Settings {
     path: Option<PathBuf>,
     first: u32,
     last: u32,
-    live: bool,
     capture_id: Option<u64>,
 }
 
@@ -522,42 +519,16 @@ fn abort_capture(message: &str) -> ! {
     std::process::abort()
 }
 
-fn parse_frame_range(text: &str) -> Option<(u32, u32)> {
-    if let Some((first, last)) = text.split_once("..") {
-        let first: u32 = first.parse().ok()?;
-        let last: u32 = last.parse().ok()?;
-        (first > 0 && last >= first).then_some((first, last))
-    } else {
-        let frame: u32 = text.parse().ok()?;
-        (frame > 0).then_some((frame, frame))
-    }
-}
-
 fn settings_from_environment() -> Option<Settings> {
     if std::env::var_os(CAPTURE_ACTIVE_ENV).as_deref() != Some(OsStr::new("1")) {
         return None;
     }
-    if lampas_control::control_directory().is_some() {
-        let _ = lampas_control::global();
-        return Some(Settings {
-            path: None,
-            first: u32::MAX,
-            last: 0,
-            live: true,
-            capture_id: None,
-        });
-    }
-    let path = std::env::var_os(CAPTURE_PATH_ENV)?;
-    let path = PathBuf::from(path);
-    let (first, last) = std::env::var(CAPTURE_FRAME_ENV)
-        .ok()
-        .and_then(|text| parse_frame_range(&text))
-        .unwrap_or((1, 1));
+    let _ = lampas_control::control_directory()?;
+    let _ = lampas_control::global();
     Some(Settings {
-        path: Some(path),
-        first,
-        last,
-        live: false,
+        path: None,
+        first: u32::MAX,
+        last: 0,
         capture_id: None,
     })
 }
@@ -1687,7 +1658,7 @@ fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, star
 }
 
 fn poll_live_trigger(guard: &mut State) {
-    if guard.finished || !guard.settings.live || guard.settings.path.is_some() {
+    if guard.finished || guard.settings.path.is_some() {
         return;
     }
     let Some(control) = lampas_control::global() else {

@@ -13,10 +13,6 @@ pub const LAYER_IMPLEMENTATION_VERSION: &str = "1";
 
 pub const LAYER_LIBRARY_ENV: &str = "LAMPAS_LAYER_LIBRARY";
 pub const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
-pub const CAPTURE_PATH_ENV: &str = "LAMPAS_CAPTURE_PATH";
-pub const CAPTURE_FRAME_ENV: &str = "LAMPAS_CAPTURE_FRAME";
-pub const CAPTURE_APP_ENV: &str = "LAMPAS_CAPTURE_APP";
-pub use lampas_format::CAPTURE_MAX_BYTES_ENV;
 
 pub const ANDROID_ACTIVE_PROPERTY: &str = "debug.lampas.capture";
 pub const ANDROID_PATH_PROPERTY: &str = "debug.lampas.capture_path";
@@ -222,11 +218,8 @@ impl CaptureRequest {
     }
 
     pub fn from_environment() -> Result<Option<Self>, Error> {
-        if lampas_control::control_directory().is_some() {
-            return Ok(None);
-        }
-        let active = configuration_value(CAPTURE_ACTIVE_ENV, ANDROID_ACTIVE_PROPERTY);
-        let app = configuration_value(CAPTURE_APP_ENV, ANDROID_APP_PROPERTY);
+        let active = android_property(ANDROID_ACTIVE_PROPERTY);
+        let app = android_property(ANDROID_APP_PROPERTY);
         let process = android_property(ANDROID_PROCESS_PROPERTY);
         let current = android_process_name();
         let default_path = app
@@ -235,34 +228,14 @@ impl CaptureRequest {
             .map(|package| android_capture_path(android_uid(), package));
         resolve_request(
             active,
-            configuration_value(CAPTURE_PATH_ENV, ANDROID_PATH_PROPERTY),
-            configuration_value(CAPTURE_FRAME_ENV, ANDROID_FRAME_PROPERTY),
-            configuration_value(CAPTURE_MAX_BYTES_ENV, ANDROID_MAX_BYTES_PROPERTY),
+            android_property(ANDROID_PATH_PROPERTY),
+            android_property(ANDROID_FRAME_PROPERTY),
+            android_property(ANDROID_MAX_BYTES_PROPERTY),
             app,
             process,
             current.as_deref(),
             default_path,
         )
-    }
-
-    pub fn environment(&self, layer_directory: &Path) -> Vec<(OsString, OsString)> {
-        let mut environment = layer_environment(layer_directory);
-        environment.push((OsString::from(CAPTURE_ACTIVE_ENV), OsString::from("1")));
-        environment.push((
-            OsString::from(CAPTURE_PATH_ENV),
-            self.path.as_os_str().to_owned(),
-        ));
-        environment.push((
-            OsString::from(CAPTURE_FRAME_ENV),
-            OsString::from(format!("{}..{}", self.first_frame, self.last_frame)),
-        ));
-        if let Some(max_bytes) = self.max_bytes {
-            environment.push((
-                OsString::from(CAPTURE_MAX_BYTES_ENV),
-                OsString::from(max_bytes.to_string()),
-            ));
-        }
-        environment
     }
 }
 
@@ -315,10 +288,6 @@ pub fn parse_frame_range(value: &str) -> Option<(u32, u32)> {
     }
     let single = value.trim().parse::<u32>().ok()?;
     Some((single, single))
-}
-
-fn configuration_value(environment: &str, property: &str) -> Option<OsString> {
-    std::env::var_os(environment).or_else(|| android_property(property))
 }
 
 fn resolve_request(

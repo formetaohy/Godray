@@ -11,7 +11,11 @@ use lampas_capture::{
 };
 
 use crate::Error;
-use crate::record::RecordOutcome;
+
+pub struct AndroidCaptureOutcome {
+    pub path: PathBuf,
+    pub exit_code: Option<i32>,
+}
 
 const ANDROID_LAYER_ENV: &str = "LAMPAS_ANDROID_LAYER_LIBRARY";
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
@@ -103,7 +107,7 @@ impl AdbTransport for ProcessTransport {
     }
 }
 
-pub fn run(args: AndroidCaptureArgs) -> Result<RecordOutcome, Error> {
+pub fn run(args: AndroidCaptureArgs) -> Result<AndroidCaptureOutcome, Error> {
     let mut transport = ProcessTransport {
         executable: args.adb.clone().unwrap_or_else(|| PathBuf::from("adb")),
     };
@@ -113,7 +117,7 @@ pub fn run(args: AndroidCaptureArgs) -> Result<RecordOutcome, Error> {
 pub(crate) fn run_with_transport<T: AdbTransport + ?Sized>(
     transport: &mut T,
     args: AndroidCaptureArgs,
-) -> Result<RecordOutcome, Error> {
+) -> Result<AndroidCaptureOutcome, Error> {
     let package = resolve_package(&args)?;
     if let Some(process) = &args.process {
         validate_identifier(process, "process", |byte| {
@@ -135,10 +139,10 @@ pub(crate) fn run_with_transport<T: AdbTransport + ?Sized>(
         format!("{first_frame}..{last_frame}")
     };
     let output = match &args.out {
-        Some(path) => crate::record::absolute(path)?,
-        None => crate::record::absolute(&PathBuf::from(format!(
+        Some(path) => crate::launcher::absolute(path)?,
+        None => crate::launcher::absolute(&PathBuf::from(format!(
             "capture-{}.lcap",
-            crate::record::unix_seconds()
+            crate::launcher::unix_seconds()
         )))?,
     };
     if output.exists() {
@@ -172,7 +176,7 @@ pub(crate) fn run_with_transport<T: AdbTransport + ?Sized>(
     match (outcome, cleanup) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(RecordOutcome {
+        (Ok(()), Ok(())) => Ok(AndroidCaptureOutcome {
             path: output,
             exit_code: None,
         }),
@@ -529,7 +533,7 @@ fn resolve_layer<T: AdbTransport + ?Sized>(
     validate_identifier(abi, "ABI", |byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
     })?;
-    let candidate = crate::record::executable_directory()?
+    let candidate = crate::launcher::executable_directory()?
         .join("android")
         .join(abi)
         .join(ANDROID_LAYER_FILE_NAME);

@@ -15,8 +15,8 @@ mod direct3d;
 mod direct3d11;
 mod direct3d_content;
 pub mod format;
+mod launcher;
 mod metal;
-pub mod record;
 pub mod report;
 mod search;
 pub mod session;
@@ -309,7 +309,7 @@ impl From<AspectArg> for content::AspectChoice {
 }
 
 #[derive(Args)]
-pub(crate) struct RecordOptions {
+pub(crate) struct CaptureOptions {
     #[arg(long, help = "Capture file to write")]
     out: Option<PathBuf>,
     #[arg(
@@ -406,23 +406,10 @@ enum Command {
         )]
         timeout: u64,
     },
-    #[command(about = "Run a program and capture frames at fixed frame indices")]
-    Record {
-        #[command(flatten)]
-        options: RecordOptions,
-        #[arg(
-            required = true,
-            num_args = 1..,
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            help = "Program to run, followed by its arguments"
-        )]
-        program: Vec<OsString>,
-    },
     #[command(about = "Capture frames from an Android application through ADB")]
     Android {
         #[command(flatten)]
-        options: RecordOptions,
+        options: CaptureOptions,
         #[arg(
             long,
             help = "ADB device serial; defaults to the only connected device"
@@ -1061,17 +1048,6 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         })?,
         Command::Targets => target::targets()?,
         Command::Stop { target, timeout } => target::stop(target::StopArgs { target, timeout })?,
-        Command::Record { options, program } => {
-            let outcome = record::run(record::RecordArgs {
-                out: options.out,
-                frames: options.frames,
-                timeout: options.timeout,
-                exit_after_capture: options.exit,
-                max_output_bytes: options.max_bytes,
-                program,
-            })?;
-            format!("capture {}\n", outcome.path.display())
-        }
         Command::Android {
             options,
             device,
