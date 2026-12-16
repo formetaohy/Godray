@@ -99,6 +99,12 @@ pub enum Error {
     MissingVideoObject { kind: &'static str, object: u32 },
     #[error("direct3d capture duplicates PSDB binding for object {object}")]
     DuplicatePsdbBinding { object: u32 },
+    #[error("direct3d capture duplicates state object database {database}")]
+    DuplicateStateObjectDatabase { database: u32 },
+    #[error("direct3d capture state object database {database} is missing")]
+    MissingStateObjectDatabase { database: u32 },
+    #[error("direct3d state object database: {0}")]
+    StateObjectDatabase(String),
     #[error("direct3d capture frame {frame} duplicates its {part}")]
     DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
@@ -337,6 +343,13 @@ pub struct Queue {
     pub timestamp_frequency: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct StateObjectDatabase {
+    pub path: String,
+    pub desc: md::StateObjectDatabaseDesc,
+    pub operations: Vec<md::StateObjectDatabaseOperation>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub submissions: Vec<md::Submission>,
@@ -363,6 +376,8 @@ pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
     pub application_identity: Option<md::ApplicationIdentity>,
+    pub state_object_databases: BTreeMap<ObjectId, StateObjectDatabase>,
+    pub state_object_database_capture: Option<md::StateObjectDatabaseCapture>,
     pub names: BTreeMap<ObjectId, String>,
     pub annotation_mode: Option<u32>,
     pub driver_messages: Option<bool>,
@@ -414,6 +429,8 @@ impl Capture {
             info: None,
             device: None,
             application_identity: None,
+            state_object_databases: BTreeMap::new(),
+            state_object_database_capture: None,
             names: BTreeMap::new(),
             annotation_mode: None,
             driver_messages: None,
@@ -458,6 +475,7 @@ impl Capture {
             path: path.to_owned(),
         };
         let mut current_frame: u32 = 0;
+        let mut database_transactions: BTreeMap<ObjectId, bool> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             let record = md::Record::decode(chunk.id, &chunk.data)?;
             match record {
@@ -465,6 +483,41 @@ impl Capture {
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
+                }
+                md::Record::StateObjectDatabase { id, path, desc } => {
+                    if capture
+                        .state_object_databases
+                        .insert(
+                            id,
+                            StateObjectDatabase {
+                                path,
+                                desc,
+                                operations: Vec::new(),
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateStateObjectDatabase { database: id.raw() });
+                    }
+                }
+                md::Record::StateObjectDatabaseOperation {
+                    database,
+                    operation,
+                } => {
+                    capture.validate_database_operation(
+                        &mut database_transactions,
+                        database,
+                        &operation,
+                    )?;
+                    capture
+                        .state_object_databases
+                        .get_mut(&database)
+                        .expect("validated state object database exists")
+                        .operations
+                        .push(operation);
+                }
+                md::Record::StateObjectDatabaseCapture(config) => {
+                    capture.state_object_database_capture = Some(config);
                 }
                 md::Record::ObjectNamed { id, name } => {
                     capture.names.insert(id, name.clone());
@@ -818,9 +871,6 @@ impl Capture {
                 capture.require_state_object(base)?;
             }
             capture.validate_state_object_desc(state_object)?;
-            for subobject in &entry.desc.subobjects {
-                capture.validate_subobject(state_object, subobject)?;
-            }
         }
         for (&object, video) in &capture.video_objects {
             if let Some(session) = video.protected_session()
@@ -2096,9 +2146,163 @@ impl Capture {
         }
     }
 
+    fn validate_database_operation(
+        &self,
+        active_transactions: &mut BTreeMap<ObjectId, bool>,
+        database: ObjectId,
+        operation: &md::StateObjectDatabaseOperation,
+    ) -> Result<(), Error> {
+        if !self.state_object_databases.contains_key(&database) {
+            return Err(Error::MissingStateObjectDatabase {
+                database: database.raw(),
+            });
+        }
+        match operation {
+            md::StateObjectDatabaseOperation::SetApplicationDesc { .. } => {}
+            md::StateObjectDatabaseOperation::StorePipelineStateDesc { key, pipeline, .. } => {
+                validate_database_key(key, "pipeline state descriptor")?;
+                self.validate_pipeline_model(pipeline)?;
+            }
+            md::StateObjectDatabaseOperation::StorePipelineStateDesc1 { groups, pipeline } => {
+                validate_database_groups(groups, "pipeline state descriptor")?;
+                self.validate_pipeline_model(pipeline)?;
+            }
+            md::StateObjectDatabaseOperation::StoreStateObjectDesc {
+                key,
+                state_object,
+                parent_key,
+                ..
+            } => {
+                validate_database_key(key, "state object descriptor")?;
+                if let Some(parent) = parent_key {
+                    validate_database_key(parent, "state object descriptor parent")?;
+                }
+                self.validate_state_object_model(
+                    &format!(
+                        "state object database {} stored state object",
+                        database.raw()
+                    ),
+                    state_object,
+                )?;
+            }
+            md::StateObjectDatabaseOperation::StoreStateObjectDesc1 {
+                groups,
+                state_object,
+                parent_group_key,
+                created_object,
+                grow_from_object,
+            } => {
+                validate_database_groups(groups, "state object descriptor")?;
+                if let Some(parent) = parent_group_key {
+                    validate_database_key(parent, "state object descriptor parent group")?;
+                }
+                if let Some(object) = created_object {
+                    self.require_state_object(*object)?;
+                }
+                if let Some(object) = grow_from_object {
+                    self.require_state_object(*object)?;
+                }
+                self.validate_state_object_model(
+                    &format!(
+                        "state object database {} stored state object",
+                        database.raw()
+                    ),
+                    state_object,
+                )?;
+            }
+            md::StateObjectDatabaseOperation::BeginTransaction { .. } => {
+                let active = active_transactions.entry(database).or_insert(false);
+                if *active {
+                    return Err(Error::StateObjectDatabase(format!(
+                        "state object database {} begins a transaction while one is active",
+                        database.raw()
+                    )));
+                }
+                *active = true;
+            }
+            md::StateObjectDatabaseOperation::CommitTransaction
+            | md::StateObjectDatabaseOperation::RollbackTransaction => {
+                let active = active_transactions.entry(database).or_insert(false);
+                if !*active {
+                    return Err(Error::StateObjectDatabase(format!(
+                        "state object database {} ends a transaction that is not active",
+                        database.raw()
+                    )));
+                }
+                *active = false;
+            }
+            md::StateObjectDatabaseOperation::Checkpoint { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn validate_pipeline_model(&self, pipeline: &md::PipelineDesc) -> Result<(), Error> {
+        match pipeline {
+            md::PipelineDesc::Graphics(graphics) => {
+                if let Some(root) = graphics.root_signature
+                    && !self.root_signatures.contains_key(&root)
+                {
+                    return Err(Error::MissingRootSignature {
+                        root_signature: root.raw(),
+                    });
+                }
+            }
+            md::PipelineDesc::Compute(compute) => {
+                if let Some(root) = compute.root_signature
+                    && !self.root_signatures.contains_key(&root)
+                {
+                    return Err(Error::MissingRootSignature {
+                        root_signature: root.raw(),
+                    });
+                }
+            }
+            md::PipelineDesc::Stream(stream) => {
+                for subobject in &stream.subobjects {
+                    match subobject {
+                        md::PipelineSubobject::RootSignature {
+                            root_signature: Some(root),
+                        } => {
+                            if !self.root_signatures.contains_key(root) {
+                                return Err(Error::MissingRootSignature {
+                                    root_signature: root.raw(),
+                                });
+                            }
+                        }
+                        md::PipelineSubobject::Psdb {
+                            session: Some(session),
+                            ..
+                        } => self.require_shader_cache_session(*session)?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_state_object_model(
+        &self,
+        owner: &str,
+        desc: &md::StateObjectDesc,
+    ) -> Result<(), Error> {
+        for root in &desc.roots {
+            if *root as usize >= desc.subobjects.len() {
+                return Err(Error::Windows(format!(
+                    "direct3d {owner} root references subobject {root} of {}",
+                    desc.subobjects.len()
+                )));
+            }
+        }
+        for subobject in &desc.subobjects {
+            self.validate_subobject(owner, desc, subobject)?;
+        }
+        Ok(())
+    }
+
     fn validate_subobject(
         &self,
-        _state_object: ObjectId,
+        owner: &str,
+        desc: &md::StateObjectDesc,
         subobject: &md::StateSubobject,
     ) -> Result<(), Error> {
         match subobject {
@@ -2116,35 +2320,27 @@ impl Capture {
             }
             md::StateSubobject::ExistingCollection {
                 collection: Some(collection),
+                ..
             } => {
                 self.require_state_object(*collection)?;
             }
+            md::StateSubobject::ExistingCollectionByKey { key, .. } => {
+                validate_database_key(key, "existing collection by key")?;
+            }
             md::StateSubobject::SubobjectToExportsAssociation { subobject, .. } => {
-                let object = self
-                    .state_objects
-                    .get(&_state_object)
-                    .expect("validated state object exists");
-                if *subobject as usize >= object.desc.subobjects.len() {
+                if *subobject as usize >= desc.subobjects.len() {
                     return Err(Error::Windows(format!(
-                        "direct3d state object {} association references subobject {} of {}",
-                        _state_object.raw(),
-                        subobject,
-                        object.desc.subobjects.len()
+                        "direct3d {owner} association references subobject {subobject} of {}",
+                        desc.subobjects.len()
                     )));
                 }
             }
             md::StateSubobject::GenericProgram { subobjects, .. } => {
-                let object = self
-                    .state_objects
-                    .get(&_state_object)
-                    .expect("validated state object exists");
                 for subobject in subobjects {
-                    if *subobject as usize >= object.desc.subobjects.len() {
+                    if *subobject as usize >= desc.subobjects.len() {
                         return Err(Error::Windows(format!(
-                            "direct3d state object {} generic program references subobject {} of {}",
-                            _state_object.raw(),
-                            subobject,
-                            object.desc.subobjects.len()
+                            "direct3d {owner} generic program references subobject {subobject} of {}",
+                            desc.subobjects.len()
                         )));
                     }
                 }
@@ -2154,17 +2350,11 @@ impl Capture {
                 ..
             } => self.require_shader_cache_session(*session)?,
             md::StateSubobject::PartialGraphicsProgram { subobjects, .. } => {
-                let object = self
-                    .state_objects
-                    .get(&_state_object)
-                    .expect("validated state object exists");
                 for subobject in subobjects {
-                    if *subobject as usize >= object.desc.subobjects.len() {
+                    if *subobject as usize >= desc.subobjects.len() {
                         return Err(Error::Windows(format!(
-                            "direct3d state object {} partial graphics program references subobject {} of {}",
-                            _state_object.raw(),
-                            subobject,
-                            object.desc.subobjects.len()
+                            "direct3d {owner} partial graphics program references subobject {subobject} of {}",
+                            desc.subobjects.len()
                         )));
                     }
                 }
@@ -2177,7 +2367,9 @@ impl Capture {
                 root_signature: None,
             }
             | md::StateSubobject::DxilLibrary { .. }
-            | md::StateSubobject::ExistingCollection { collection: None }
+            | md::StateSubobject::ExistingCollection {
+                collection: None, ..
+            }
             | md::StateSubobject::DxilSubobjectToExportsAssociation { .. }
             | md::StateSubobject::HitGroup { .. }
             | md::StateSubobject::RaytracingShaderConfig { .. }
@@ -2214,17 +2406,10 @@ impl Capture {
             .state_objects
             .get(&state_object)
             .expect("validated state object exists");
-        for root in &entry.desc.roots {
-            if *root as usize >= entry.desc.subobjects.len() {
-                return Err(Error::Windows(format!(
-                    "direct3d state object {} root references subobject {} of {}",
-                    state_object.raw(),
-                    root,
-                    entry.desc.subobjects.len()
-                )));
-            }
-        }
-        Ok(())
+        self.validate_state_object_model(
+            &format!("state object {}", state_object.raw()),
+            &entry.desc,
+        )
     }
 
     fn require_descriptor_ref(
@@ -2644,6 +2829,11 @@ pub fn summary(capture: &Capture) -> String {
         let _ = writeln!(out, "device {}\n", device.name);
         let _ = writeln!(out, "adapterLuid 0x{:016x}\n", device.adapter_luid);
     }
+    let database_operations: usize = capture
+        .state_object_databases
+        .values()
+        .map(|database| database.operations.len())
+        .sum();
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
     let _ = writeln!(out, "pipelines {}\n", capture.pipelines.len());
@@ -2661,6 +2851,12 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
     let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
+    let _ = writeln!(
+        out,
+        "stateObjectDatabases {}\n",
+        capture.state_object_databases.len()
+    );
+    let _ = writeln!(out, "stateObjectDatabaseOperations {database_operations}\n");
     let _ = writeln!(
         out,
         "shaderCacheSessions {}\n",
@@ -2729,6 +2925,17 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
     let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
+    let database_operations: usize = capture
+        .state_object_databases
+        .values()
+        .map(|database| database.operations.len())
+        .sum();
+    let _ = writeln!(
+        out,
+        "stateObjectDatabases {}\n",
+        capture.state_object_databases.len()
+    );
+    let _ = writeln!(out, "stateObjectDatabaseOperations {database_operations}\n");
     let _ = writeln!(
         out,
         "shaderCacheSessions {}\n",
@@ -2762,6 +2969,23 @@ pub fn validate_text(capture: &Capture) -> String {
         }
     }
     out
+}
+
+fn validate_database_key(key: &[u8], what: &str) -> Result<(), Error> {
+    if key.is_empty() {
+        return Err(Error::StateObjectDatabase(format!("{what} key is empty")));
+    }
+    Ok(())
+}
+
+fn validate_database_groups(
+    groups: &[md::StateObjectDatabaseGroup],
+    what: &str,
+) -> Result<(), Error> {
+    for group in groups {
+        validate_database_key(&group.key, what)?;
+    }
+    Ok(())
 }
 
 pub fn frame_resources(capture: &Capture, frame: u32) -> Vec<ObjectId> {

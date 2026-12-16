@@ -1,3 +1,4 @@
+mod database;
 mod dxgi;
 mod video;
 
@@ -101,6 +102,9 @@ enum Kind {
     ProtectedSession,
     ShaderCacheSession,
     ApplicationIdentity,
+    StateObjectDatabaseFactory,
+    StateObjectDatabase,
+    StateObjectDatabaseCapture,
     DeviceTools,
     DeviceDumpFile,
     Debug,
@@ -126,6 +130,9 @@ impl Kind {
                 | Self::StateObjectProperties
                 | Self::Debug
                 | Self::ApplicationIdentity
+                | Self::StateObjectDatabaseFactory
+                | Self::StateObjectDatabase
+                | Self::StateObjectDatabaseCapture
                 | Self::DeviceTools
                 | Self::DeviceDumpFile
         )
@@ -152,6 +159,9 @@ impl Kind {
             Self::ProtectedSession => "protected resource session",
             Self::ShaderCacheSession => "shader cache session",
             Self::ApplicationIdentity => "application identity",
+            Self::StateObjectDatabaseFactory => "state object database factory",
+            Self::StateObjectDatabase => "state object database",
+            Self::StateObjectDatabaseCapture => "state object database capture",
             Self::DeviceTools => "device tools",
             Self::DeviceDumpFile => "device dump file",
             Self::Debug => "debug",
@@ -1018,6 +1028,21 @@ unsafe extern "system" fn get_interface_hook(
         unsafe { *output = wrapped };
         return result;
     }
+    if clsid_value == agility::CLSID_STATE_OBJECT_FACTORY
+        && (riid_value == agility::IID_STATE_OBJECT_DATABASE_FACTORY
+            || riid_value == agility::IID_STATE_OBJECT_DATABASE_FACTORY1)
+    {
+        let wrapped = unsafe { database::wrap_factory(raw) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    if clsid_value == agility::CLSID_STATE_OBJECT_DATABASE_CAPTURE
+        && riid_value == agility::IID_STATE_OBJECT_DATABASE_CAPTURE
+    {
+        let wrapped = unsafe { database::wrap_capture(raw) };
+        unsafe { *output = wrapped };
+        return result;
+    }
     if clsid_value == agility::CLSID_DEBUG && agility::DEBUG_INTERFACES.contains(&riid_value) {
         let wrapped = unsafe { wrap_debug(raw) };
         unsafe { *output = wrapped };
@@ -1501,6 +1526,20 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::ApplicationIdentity => {
             candidates.truncate(1);
             candidates.push(agility::IID_APPLICATION_IDENTITY);
+        }
+        Kind::StateObjectDatabaseFactory => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_STATE_OBJECT_DATABASE_FACTORY);
+            candidates.push(agility::IID_STATE_OBJECT_DATABASE_FACTORY1);
+        }
+        Kind::StateObjectDatabase => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_STATE_OBJECT_DATABASE);
+            candidates.push(agility::IID_STATE_OBJECT_DATABASE1);
+        }
+        Kind::StateObjectDatabaseCapture => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_STATE_OBJECT_DATABASE_CAPTURE);
         }
         Kind::DeviceTools => {
             candidates.truncate(1);

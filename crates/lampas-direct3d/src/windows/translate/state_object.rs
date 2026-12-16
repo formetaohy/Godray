@@ -395,6 +395,7 @@ impl ParseContext<'_> {
                     .map_or(std::ptr::null_mut(), Interface::as_raw);
                 md::StateSubobject::ExistingCollection {
                     collection: (self.resolve_collection)(pointer)?,
+                    exports: read_exports(value.NumExports, value.pExports, "existing collection")?,
                 }
             }
             7 => {
@@ -828,6 +829,37 @@ impl ParseContext<'_> {
                     flags: value.flags,
                 }
             }
+            36 => {
+                if desc.is_null() {
+                    return Err(
+                        "Direct3D 12 existing collection by key descriptor is null".to_owned()
+                    );
+                }
+                let value = unsafe {
+                    &*desc.cast::<crate::windows::agility::ExistingCollectionByKeyDesc>()
+                };
+                if value.key_size != 0 && value.key.is_null() {
+                    return Err(
+                        "Direct3D 12 existing collection by key key pointer is null".to_owned()
+                    );
+                }
+                let key = if value.key_size == 0 {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(value.key.cast::<u8>(), value.key_size as usize)
+                    }
+                    .to_vec()
+                };
+                md::StateSubobject::ExistingCollectionByKey {
+                    key,
+                    exports: read_exports(
+                        value.num_exports,
+                        value.exports,
+                        "existing collection by key",
+                    )?,
+                }
+            }
             value => {
                 return Err(format!(
                     "Direct3D 12 state subobject type {value} is not supported"
@@ -1045,6 +1077,30 @@ fn alloc_bytes(arena: &mut Vec<Box<dyn Any>>, bytes: &[u8]) -> *const c_void {
     pointer.cast()
 }
 
+fn alloc_exports(
+    arena: &mut Vec<Box<dyn Any>>,
+    exports: &[md::ShaderExport],
+) -> (*const D3D12_EXPORT_DESC, u32) {
+    let mut export_descs = Vec::with_capacity(exports.len());
+    for export in exports {
+        export_descs.push(D3D12_EXPORT_DESC {
+            Name: alloc_wide(arena, &export.name),
+            ExportToRename: alloc_optional_wide(arena, export.rename.as_ref()),
+            Flags: D3D12_EXPORT_FLAGS(export.flags as i32),
+        });
+    }
+    let count = export_descs.len() as u32;
+    let pointer = if export_descs.is_empty() {
+        std::ptr::null()
+    } else {
+        let data = export_descs.into_boxed_slice();
+        let pointer = data.as_ptr();
+        arena.push(Box::new(data));
+        pointer
+    };
+    (pointer, count)
+}
+
 fn alloc_node_id(arena: &mut Vec<Box<dyn Any>>, id: &md::NodeId) -> *const D3D12_NODE_ID {
     let name = alloc_wide(arena, &id.name);
     alloc(
@@ -1178,23 +1234,7 @@ fn build_subobject(
         }
         md::StateSubobject::DxilLibrary { library, exports } => {
             let bytecode = alloc_bytes(arena, library);
-            let mut export_descs = Vec::with_capacity(exports.len());
-            for export in exports {
-                export_descs.push(D3D12_EXPORT_DESC {
-                    Name: alloc_wide(arena, &export.name),
-                    ExportToRename: alloc_optional_wide(arena, export.rename.as_ref()),
-                    Flags: D3D12_EXPORT_FLAGS(export.flags as i32),
-                });
-            }
-            let count = export_descs.len() as u32;
-            let exports_pointer = if export_descs.is_empty() {
-                std::ptr::null()
-            } else {
-                let data = export_descs.into_boxed_slice();
-                let pointer = data.as_ptr();
-                arena.push(Box::new(data));
-                pointer
-            };
+            let (exports_pointer, count) = alloc_exports(arena, exports);
             let value = alloc(
                 arena,
                 D3D12_DXIL_LIBRARY_DESC {
@@ -1211,21 +1251,39 @@ fn build_subobject(
                 value.cast::<c_void>(),
             )
         }
-        md::StateSubobject::ExistingCollection { collection } => {
+        md::StateSubobject::ExistingCollection {
+            collection,
+            exports,
+        } => {
             let raw = collection.map_or(std::ptr::null_mut(), &mut *resolve_collection);
             let collection = state_object_manually_dropped(raw)?;
+            let (exports_pointer, count) = alloc_exports(arena, exports);
             let value = alloc(
                 arena,
                 D3D12_EXISTING_COLLECTION_DESC {
                     pExistingCollection: collection,
-                    NumExports: 0,
-                    pExports: std::ptr::null(),
+                    NumExports: count,
+                    pExports: exports_pointer,
                 },
             );
             (
                 D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION,
                 value.cast::<c_void>(),
             )
+        }
+        md::StateSubobject::ExistingCollectionByKey { key, exports } => {
+            let key_pointer = alloc_bytes(arena, key);
+            let (exports_pointer, count) = alloc_exports(arena, exports);
+            let value = alloc(
+                arena,
+                crate::windows::agility::ExistingCollectionByKeyDesc {
+                    key: key_pointer,
+                    key_size: key.len() as u32,
+                    num_exports: count,
+                    exports: exports_pointer,
+                },
+            );
+            (D3D12_STATE_SUBOBJECT_TYPE(36), value.cast::<c_void>())
         }
         md::StateSubobject::SubobjectToExportsAssociation { subobject, exports } => {
             let target = *node_pointers.get(*subobject as usize).ok_or_else(|| {
@@ -1927,5 +1985,58 @@ fn state_object_manually_dropped(
         Ok(ManuallyDrop::new(Some(unsafe {
             ID3D12StateObject::from_raw(raw)
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_collection_by_key_builds_and_parses() {
+        let desc = md::StateObjectDesc {
+            object_type: 2,
+            roots: vec![0],
+            subobjects: vec![md::StateSubobject::ExistingCollectionByKey {
+                key: b"collection.key".to_vec(),
+                exports: vec![md::ShaderExport {
+                    name: "VSMain".to_owned(),
+                    rename: Some("OldVSMain".to_owned()),
+                    flags: 1,
+                }],
+            }],
+        };
+        let mut resolve_root = |_: ObjectId| std::ptr::null_mut();
+        let mut resolve_collection = |_: ObjectId| std::ptr::null_mut();
+        let mut resolve_session = |_: ObjectId| std::ptr::null_mut();
+        let built = BuiltStateObject::build(
+            &desc,
+            &mut resolve_root,
+            &mut resolve_collection,
+            &mut resolve_session,
+        )
+        .unwrap();
+        let raw_desc = unsafe { &*built.desc() };
+        assert_eq!(raw_desc.NumSubobjects, 1);
+        let raw_subobject = unsafe { *raw_desc.pSubobjects };
+        assert_eq!(raw_subobject.Type, D3D12_STATE_SUBOBJECT_TYPE(36));
+        let value = unsafe {
+            &*raw_subobject
+                .pDesc
+                .cast::<crate::windows::agility::ExistingCollectionByKeyDesc>()
+        };
+        assert_eq!(value.key_size, 14);
+        assert_eq!(value.num_exports, 1);
+        let mut resolve_root = |_: *mut c_void| Ok(None);
+        let mut resolve_collection = |_: *mut c_void| Ok(None);
+        let mut resolve_session = |_: *mut c_void| Ok(None);
+        let parsed = from_windows(
+            raw_desc,
+            &mut resolve_root,
+            &mut resolve_collection,
+            &mut resolve_session,
+        )
+        .unwrap();
+        assert_eq!(parsed, desc);
     }
 }

@@ -417,6 +417,7 @@ pub enum PipelineSubobject {
         session: Option<ObjectId>,
         flags: u32,
     },
+    SerializedRootSignature(Vec<u8>),
 }
 
 impl PipelineSubobject {
@@ -471,6 +472,7 @@ impl PipelineSubobject {
             Self::AmplificationShader(_) => 27,
             Self::MeshShader(_) => 28,
             Self::Psdb { .. } => 29,
+            Self::SerializedRootSignature(_) => 30,
         }
     }
 }
@@ -507,7 +509,8 @@ impl PipelineSubobject {
             | Self::ComputeShader(bytecode)
             | Self::AmplificationShader(bytecode)
             | Self::MeshShader(bytecode)
-            | Self::CachedPso(bytecode) => {
+            | Self::CachedPso(bytecode)
+            | Self::SerializedRootSignature(bytecode) => {
                 writer.count(bytecode.len())?;
                 writer.bytes(bytecode);
             }
@@ -785,6 +788,7 @@ impl PipelineSubobject {
                 session: get_option_object(reader)?,
                 flags: reader.u32()?,
             }),
+            30 => Ok(Self::SerializedRootSignature(reader.bytes()?)),
             value => Err(Error::UnknownTag {
                 kind: "direct3d pipeline subobject",
                 value: u32::from(value),

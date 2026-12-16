@@ -15,6 +15,7 @@ pub mod queue;
 pub mod raytracing;
 pub mod resource;
 pub mod state_object;
+pub mod state_object_database;
 pub mod swapchain;
 pub mod video;
 pub mod workgraph;
@@ -66,6 +67,10 @@ pub use resource::{
 pub use state_object::{
     IdentifierKind, NodeId, NodeOutputOverride, NodeOverrides, OutputLinkageElement, ShaderExport,
     StateObject, StateObjectDesc, StateObjectIdentifier, StateSubobject, WorkGraphNode,
+};
+pub use state_object_database::{
+    StateObjectDatabaseApplication, StateObjectDatabaseCapture, StateObjectDatabaseDesc,
+    StateObjectDatabaseGroup, StateObjectDatabaseOperation,
 };
 pub use swapchain::{Present, SwapchainDesc};
 pub use video::*;
@@ -298,6 +303,16 @@ pub enum Record {
         binding: Option<PsdbBinding>,
     },
     ApplicationIdentity(ApplicationIdentity),
+    StateObjectDatabase {
+        id: ObjectId,
+        path: String,
+        desc: StateObjectDatabaseDesc,
+    },
+    StateObjectDatabaseOperation {
+        database: ObjectId,
+        operation: StateObjectDatabaseOperation,
+    },
+    StateObjectDatabaseCapture(StateObjectDatabaseCapture),
     ObjectNamed {
         id: ObjectId,
         name: String,
@@ -358,6 +373,9 @@ impl Record {
             Self::Video { .. } => ids::D3D_VIDEO,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
+            Self::StateObjectDatabase { .. } => ids::D3D_STATE_OBJECT_DATABASE,
+            Self::StateObjectDatabaseOperation { .. } => ids::D3D_STATE_OBJECT_DATABASE_OPERATION,
+            Self::StateObjectDatabaseCapture(_) => ids::D3D_STATE_OBJECT_DATABASE_CAPTURE,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::AnnotationMode(_) => ids::D3D_ANNOTATION_MODE,
             Self::DriverReportedMessages(_) => ids::D3D_DRIVER_MESSAGE,
@@ -560,6 +578,19 @@ impl Record {
                 }
             }
             Self::ApplicationIdentity(identity) => identity.encode(&mut writer)?,
+            Self::StateObjectDatabase { id, path, desc } => {
+                writer.u32(id.raw());
+                writer.string(path)?;
+                desc.encode(&mut writer);
+            }
+            Self::StateObjectDatabaseOperation {
+                database,
+                operation,
+            } => {
+                writer.u32(database.raw());
+                operation.encode(&mut writer)?;
+            }
+            Self::StateObjectDatabaseCapture(capture) => capture.encode(&mut writer)?,
             Self::ObjectNamed { id, name } => {
                 writer.u32(id.raw());
                 writer.string(name)?;
@@ -782,6 +813,19 @@ impl Record {
             Self::PsdbBinding { object, binding }
         } else if id == ids::D3D_APPLICATION_IDENTITY {
             Self::ApplicationIdentity(ApplicationIdentity::decode(&mut reader)?)
+        } else if id == ids::D3D_STATE_OBJECT_DATABASE {
+            Self::StateObjectDatabase {
+                id: ObjectId::from_raw(reader.u32()?),
+                path: reader.string()?,
+                desc: StateObjectDatabaseDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_STATE_OBJECT_DATABASE_OPERATION {
+            Self::StateObjectDatabaseOperation {
+                database: ObjectId::from_raw(reader.u32()?),
+                operation: StateObjectDatabaseOperation::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_STATE_OBJECT_DATABASE_CAPTURE {
+            Self::StateObjectDatabaseCapture(StateObjectDatabaseCapture::decode(&mut reader)?)
         } else if id == ids::OBJECT_NAMED {
             Self::ObjectNamed {
                 id: ObjectId::from_raw(reader.u32()?),

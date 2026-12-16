@@ -2311,6 +2311,275 @@ fn capture_file_round_trips_video_objects_and_commands() {
 }
 
 #[test]
+fn direct3d_state_object_database_records_validate_and_round_trip() {
+    let scratch = Scratch::new("sodb");
+    let application = md::StateObjectDatabaseApplication {
+        executable: "game.exe".to_owned(),
+        name: "Game".to_owned(),
+        version: 1,
+        engine: "Engine".to_owned(),
+        engine_version: 2,
+        app_id: Some([5; 16]),
+    };
+    let pipeline = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+        subobjects: vec![
+            md::PipelineSubobject::SerializedRootSignature(vec![1, 2, 3]),
+            md::PipelineSubobject::VertexShader(vec![4, 5, 6]),
+        ],
+    }));
+    let stored_state_object = || md::StateObjectDesc {
+        object_type: 2,
+        roots: vec![0],
+        subobjects: vec![md::StateSubobject::ExistingCollectionByKey {
+            key: b"collection.key".to_vec(),
+            exports: vec![md::ShaderExport {
+                name: "VSMain".to_owned(),
+                rename: None,
+                flags: 0,
+            }],
+        }],
+    };
+    let groups = vec![md::StateObjectDatabaseGroup {
+        key: b"group.key".to_vec(),
+        version: 4,
+    }];
+    let records = vec![
+        md::Record::StateObject {
+            id: id(50),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 1,
+                    roots: Vec::new(),
+                    subobjects: Vec::new(),
+                },
+            },
+        },
+        md::Record::StateObjectDatabase {
+            id: id(60),
+            path: "game.sodb".to_owned(),
+            desc: md::StateObjectDatabaseDesc {
+                flags: 1,
+                journal_mode: Some(2),
+                busy_timeout_ms: Some(5000),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::SetApplicationDesc {
+                application: application.clone(),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::StorePipelineStateDesc {
+                key: b"pso.key".to_vec(),
+                version: 1,
+                pipeline: pipeline.clone(),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::StorePipelineStateDesc1 {
+                groups: groups.clone(),
+                pipeline: pipeline.clone(),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::StoreStateObjectDesc {
+                key: b"so.key".to_vec(),
+                version: 2,
+                state_object: stored_state_object(),
+                parent_key: Some(b"parent.key".to_vec()),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::StoreStateObjectDesc1 {
+                groups: groups.clone(),
+                state_object: stored_state_object(),
+                parent_group_key: Some(b"parent.group".to_vec()),
+                created_object: Some(id(50)),
+                grow_from_object: None,
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::BeginTransaction { kind: 1 },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::CommitTransaction,
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::BeginTransaction { kind: 0 },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::RollbackTransaction,
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation: md::StateObjectDatabaseOperation::Checkpoint {
+                mode: 1,
+                journal_mode: 2,
+                previous_journal_mode: Some(0),
+            },
+        },
+        md::Record::StateObjectDatabaseCapture(md::StateObjectDatabaseCapture {
+            enabled: true,
+            path: Some("capture.sodb".to_owned()),
+        }),
+    ];
+    let capture = load_records(&scratch.dir, "sodb", &records).unwrap();
+    let database = capture.state_object_databases.get(&id(60)).unwrap();
+    assert_eq!(database.path, "game.sodb");
+    assert_eq!(database.desc.flags, 1);
+    assert_eq!(database.desc.journal_mode, Some(2));
+    assert_eq!(database.desc.busy_timeout_ms, Some(5000));
+    assert_eq!(database.operations.len(), 10);
+    assert_eq!(
+        capture.state_object_database_capture,
+        Some(md::StateObjectDatabaseCapture {
+            enabled: true,
+            path: Some("capture.sodb".to_owned()),
+        })
+    );
+    let text = summary(&capture);
+    assert!(text.contains("stateObjectDatabases 1"), "{text}");
+    assert!(text.contains("stateObjectDatabaseOperations 10"), "{text}");
+    let validated = validate_text(&capture);
+    assert!(validated.contains("stateObjectDatabases 1"), "{validated}");
+    assert!(
+        validated.contains("stateObjectDatabaseOperations 10"),
+        "{validated}"
+    );
+
+    let mut duplicate = records.clone();
+    duplicate.push(md::Record::StateObjectDatabase {
+        id: id(60),
+        path: "other.sodb".to_owned(),
+        desc: md::StateObjectDatabaseDesc {
+            flags: 0,
+            journal_mode: None,
+            busy_timeout_ms: None,
+        },
+    });
+    assert!(matches!(
+        load_records(&scratch.dir, "sodb-duplicate", &duplicate),
+        Err(Error::DuplicateStateObjectDatabase { database: 60 })
+    ));
+
+    let missing = vec![md::Record::StateObjectDatabaseOperation {
+        database: id(99),
+        operation: md::StateObjectDatabaseOperation::CommitTransaction,
+    }];
+    assert!(matches!(
+        load_records(&scratch.dir, "sodb-missing", &missing),
+        Err(Error::MissingStateObjectDatabase { database: 99 })
+    ));
+
+    let mut empty_key = records.clone();
+    empty_key[2] = md::Record::StateObjectDatabaseOperation {
+        database: id(60),
+        operation: md::StateObjectDatabaseOperation::StorePipelineStateDesc {
+            key: Vec::new(),
+            version: 1,
+            pipeline: pipeline.clone(),
+        },
+    };
+    assert!(
+        load_records(&scratch.dir, "sodb-empty-key", &empty_key)
+            .unwrap_err()
+            .to_string()
+            .contains("key is empty")
+    );
+
+    let mut empty_group = records.clone();
+    empty_group[4] = md::Record::StateObjectDatabaseOperation {
+        database: id(60),
+        operation: md::StateObjectDatabaseOperation::StorePipelineStateDesc1 {
+            groups: vec![md::StateObjectDatabaseGroup {
+                key: Vec::new(),
+                version: 1,
+            }],
+            pipeline: pipeline.clone(),
+        },
+    };
+    assert!(
+        load_records(&scratch.dir, "sodb-empty-group", &empty_group)
+            .unwrap_err()
+            .to_string()
+            .contains("key is empty")
+    );
+
+    let mut inactive_commit = records.clone();
+    inactive_commit[7] = md::Record::StateObjectDatabaseOperation {
+        database: id(60),
+        operation: md::StateObjectDatabaseOperation::CommitTransaction,
+    };
+    inactive_commit.remove(8);
+    assert!(
+        load_records(&scratch.dir, "sodb-inactive-commit", &inactive_commit)
+            .unwrap_err()
+            .to_string()
+            .contains("not active")
+    );
+
+    let mut double_begin = records.clone();
+    double_begin[8] = md::Record::StateObjectDatabaseOperation {
+        database: id(60),
+        operation: md::StateObjectDatabaseOperation::BeginTransaction { kind: 0 },
+    };
+    assert!(
+        load_records(&scratch.dir, "sodb-double-begin", &double_begin)
+            .unwrap_err()
+            .to_string()
+            .contains("while one is active")
+    );
+
+    let mut missing_created = records.clone();
+    if let md::Record::StateObjectDatabaseOperation {
+        operation: md::StateObjectDatabaseOperation::StoreStateObjectDesc1 { created_object, .. },
+        ..
+    } = &mut missing_created[6]
+    {
+        *created_object = Some(id(99));
+    }
+    assert!(matches!(
+        load_records(&scratch.dir, "sodb-missing-created", &missing_created),
+        Err(Error::MissingStateObject { state_object: 99 })
+    ));
+
+    let empty_collection_key = vec![md::Record::StateObject {
+        id: id(52),
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 2,
+                roots: vec![0],
+                subobjects: vec![md::StateSubobject::ExistingCollectionByKey {
+                    key: Vec::new(),
+                    exports: Vec::new(),
+                }],
+            },
+        },
+    }];
+    assert!(
+        load_records(
+            &scratch.dir,
+            "sodb-empty-collection-key",
+            &empty_collection_key
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("key is empty")
+    );
+}
+
+#[test]
 fn direct3d_video_encode_extension_and_cpu_resolve_validate() {
     let scratch = Scratch::new("video-encode");
     let h264_config = md::VideoEncoderCodecConfiguration::H264 {

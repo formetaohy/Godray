@@ -131,6 +131,9 @@ pub mod ids {
     pub const D3D_SHADER_CACHE_SESSION: ChunkId = chunk_id(b"D3SS");
     pub const D3D_PSDB_BINDING: ChunkId = chunk_id(b"D3PB");
     pub const D3D_APPLICATION_IDENTITY: ChunkId = chunk_id(b"D3AI");
+    pub const D3D_STATE_OBJECT_DATABASE: ChunkId = chunk_id(b"D3SB");
+    pub const D3D_STATE_OBJECT_DATABASE_OPERATION: ChunkId = chunk_id(b"D3DO");
+    pub const D3D_STATE_OBJECT_DATABASE_CAPTURE: ChunkId = chunk_id(b"D3DX");
     pub const D3D_ANNOTATION_MODE: ChunkId = chunk_id(b"D3AM");
     pub const D3D_DRIVER_MESSAGE: ChunkId = chunk_id(b"D3DM");
     pub const D3D_DUMP_FILE: ChunkId = chunk_id(b"D3DF");
@@ -182,7 +185,7 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
 
-    pub const KNOWN: [ChunkId; 139] = [
+    pub const KNOWN: [ChunkId; 142] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -272,6 +275,9 @@ pub mod ids {
         D3D_SHADER_CACHE_SESSION,
         D3D_PSDB_BINDING,
         D3D_APPLICATION_IDENTITY,
+        D3D_STATE_OBJECT_DATABASE,
+        D3D_STATE_OBJECT_DATABASE_OPERATION,
+        D3D_STATE_OBJECT_DATABASE_CAPTURE,
         D3D_ANNOTATION_MODE,
         D3D_DRIVER_MESSAGE,
         D3D_DUMP_FILE,

@@ -4,12 +4,12 @@ use std::mem::{align_of, size_of};
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT, D3D12_BOX, D3D12_CLEAR_VALUE, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12Device14_Vtbl,
-    ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl, ID3D12Resource2_Vtbl,
-    ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_EXPORT_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
+    D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    ID3D12Device14_Vtbl, ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl,
+    ID3D12Resource2_Vtbl, ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT};
@@ -34,6 +34,19 @@ pub const IID_RESOURCE3: GUID = GUID::from_u128(0xb5e58a68_46f3_4ece_a278_2246c1
 pub const IID_APPLICATION_IDENTITY: GUID = GUID::from_u128(0x82dc6c85_727b_4a8d_9169_db6ce3e975a0);
 pub const CLSID_APPLICATION_IDENTITY: GUID =
     GUID::from_u128(0x08d8e1e8_75a6_42a7_bf3a_d05fe529c47c);
+pub const CLSID_STATE_OBJECT_FACTORY: GUID =
+    GUID::from_u128(0x54e1c9f3_1303_4112_bf8e_7bf2bb606a73);
+pub const IID_STATE_OBJECT_DATABASE_FACTORY: GUID =
+    GUID::from_u128(0xf5b066f0_648a_4611_bd41_27fd0948b9eb);
+pub const IID_STATE_OBJECT_DATABASE_FACTORY1: GUID =
+    GUID::from_u128(0x68a6585d_0ac7_4fa4_ba33_e3bd442f2833);
+pub const IID_STATE_OBJECT_DATABASE: GUID = GUID::from_u128(0xc56060b7_b5fc_4135_98e0_a1e9997eace0);
+pub const IID_STATE_OBJECT_DATABASE1: GUID =
+    GUID::from_u128(0xc700e43f_47a6_4ec6_ad83_f275400231af);
+pub const CLSID_STATE_OBJECT_DATABASE_CAPTURE: GUID =
+    GUID::from_u128(0x2b6c3e2f_eb8e_4db9_8cf4_1e047e671b7f);
+pub const IID_STATE_OBJECT_DATABASE_CAPTURE: GUID =
+    GUID::from_u128(0xd67447bc_4d6c_4ca5_a2a8_deeea4c145c4);
 pub const CLSID_DEBUG: GUID = GUID::from_u128(0xf2352aeb_dd84_49fe_b97b_a9dcfdcc1b4f);
 pub const IID_DEBUG: GUID = GUID::from_u128(0x344488b7_6846_474b_b989_f027448245e0);
 pub const IID_DEBUG1: GUID = GUID::from_u128(0xaffaa4ca_63fe_4d8e_b8ad_159000af4304);
@@ -282,6 +295,30 @@ pub struct ApplicationDesc {
     pub engine_version: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateObjectDatabaseDesc {
+    pub flags: i32,
+    pub journal_mode: i32,
+    pub busy_timeout_ms: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DatabaseGroupKey {
+    pub key: *const c_void,
+    pub key_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExistingCollectionByKeyDesc {
+    pub key: *const c_void,
+    pub key_size: u32,
+    pub num_exports: u32,
+    pub exports: *const D3D12_EXPORT_DESC,
+}
+
 #[link(name = "d3d12")]
 unsafe extern "system" {
     fn D3D12GetInterface(
@@ -315,6 +352,18 @@ unsafe fn read_optional_wide_string(pointer: *const u16, what: &str) -> Result<S
     unsafe { read_wide_string(pointer, what) }
 }
 
+unsafe fn application_fields_from_windows(
+    desc: &ApplicationDesc,
+) -> Result<(String, String, u64, String, u64), String> {
+    Ok((
+        unsafe { read_optional_wide_string(desc.executable, "application executable") }?,
+        unsafe { read_optional_wide_string(desc.name, "application name") }?,
+        desc.version,
+        unsafe { read_optional_wide_string(desc.engine, "application engine") }?,
+        desc.engine_version,
+    ))
+}
+
 pub unsafe fn application_desc_from_windows(
     desc: *const ApplicationDesc,
     app_id: *const GUID,
@@ -326,16 +375,53 @@ pub unsafe fn application_desc_from_windows(
         return Err("Direct3D 12 application identity id is null".to_owned());
     }
     let desc = unsafe { &*desc };
-    let app_id = unsafe { *app_id };
+    let (executable, name, version, engine, engine_version) =
+        unsafe { application_fields_from_windows(desc) }?;
     Ok(md::ApplicationIdentity {
-        executable: unsafe {
-            read_optional_wide_string(desc.executable, "application executable")
-        }?,
-        name: unsafe { read_optional_wide_string(desc.name, "application name") }?,
-        version: desc.version,
-        engine: unsafe { read_optional_wide_string(desc.engine, "application engine") }?,
-        engine_version: desc.engine_version,
-        app_id: guid_bytes(app_id),
+        executable,
+        name,
+        version,
+        engine,
+        engine_version,
+        app_id: guid_bytes(unsafe { *app_id }),
+    })
+}
+
+pub unsafe fn database_application_from_windows(
+    desc: *const ApplicationDesc,
+    app_id: *const GUID,
+) -> Result<md::StateObjectDatabaseApplication, String> {
+    if desc.is_null() {
+        return Err("Direct3D 12 state object database application descriptor is null".to_owned());
+    }
+    let desc = unsafe { &*desc };
+    let (executable, name, version, engine, engine_version) =
+        unsafe { application_fields_from_windows(desc) }?;
+    Ok(md::StateObjectDatabaseApplication {
+        executable,
+        name,
+        version,
+        engine,
+        engine_version,
+        app_id: if app_id.is_null() {
+            None
+        } else {
+            Some(guid_bytes(unsafe { *app_id }))
+        },
+    })
+}
+
+pub unsafe fn state_object_database_desc_from_windows(
+    desc: *const StateObjectDatabaseDesc,
+) -> Result<md::StateObjectDatabaseDesc, String> {
+    if desc.is_null() {
+        return Err("Direct3D 12 state object database descriptor is null".to_owned());
+    }
+    let desc = unsafe { &*desc };
+    Ok(md::StateObjectDatabaseDesc {
+        flags: desc.flags as u32,
+        journal_mode: Some(desc.journal_mode as u32),
+        busy_timeout_ms: Some(desc.busy_timeout_ms),
     })
 }
 
@@ -461,6 +547,9 @@ const _: () = {
     assert!(size_of::<LinearAlgebraMatrixConversionData>() == 16);
     assert!(size_of::<LinearAlgebraMatrixConversionInfo>() == 56);
     assert!(align_of::<LinearAlgebraMatrixConversionInfo>() == 8);
+    assert!(size_of::<StateObjectDatabaseDesc>() == 12);
+    assert!(size_of::<DatabaseGroupKey>() == 16);
+    assert!(size_of::<ExistingCollectionByKeyDesc>() == 24);
 };
 
 unsafe fn slot_vtable(raw: *mut c_void) -> *const usize {

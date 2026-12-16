@@ -677,6 +677,10 @@ fn stream_subobject_layout(kind: i32) -> Result<(usize, usize), String> {
             std::mem::align_of::<crate::windows::agility::ShaderCacheSessionSubobjectDesc>(),
             std::mem::size_of::<crate::windows::agility::ShaderCacheSessionSubobjectDesc>(),
         ),
+        29 => (
+            std::mem::align_of::<crate::windows::agility::SerializedRootSignature>(),
+            std::mem::size_of::<crate::windows::agility::SerializedRootSignature>(),
+        ),
         value => {
             return Err(format!(
                 "Direct3D 12 pipeline stream subobject type {value} is not supported"
@@ -1151,6 +1155,27 @@ pub fn stream_from_windows(
                     flags: value.flags,
                 }
             }
+            29 => {
+                let value = unsafe {
+                    std::ptr::read_unaligned(
+                        pointer.cast::<crate::windows::agility::SerializedRootSignature>(),
+                    )
+                };
+                if value.size_in_bytes != 0 && value.blob.is_null() {
+                    return Err(
+                        "Direct3D 12 pipeline serialized root signature blob is null".to_owned(),
+                    );
+                }
+                let blob = if value.size_in_bytes == 0 {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(value.blob.cast::<u8>(), value.size_in_bytes)
+                    }
+                    .to_vec()
+                };
+                md::PipelineSubobject::SerializedRootSignature(blob)
+            }
             value => {
                 return Err(format!(
                     "Direct3D 12 pipeline stream subobject type {value} is not supported"
@@ -1542,6 +1567,16 @@ impl BuiltStreamPipeline {
                         },
                     );
                 }
+                md::PipelineSubobject::SerializedRootSignature(blob) => {
+                    let pointer = writer.bytes(blob);
+                    writer.push(
+                        29,
+                        crate::windows::agility::SerializedRootSignature {
+                            blob: pointer,
+                            size_in_bytes: blob.len(),
+                        },
+                    );
+                }
             }
         }
         let size = writer.len;
@@ -1554,5 +1589,33 @@ impl BuiltStreamPipeline {
             _words: writer.words,
             _arena: writer.arena,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialized_root_signature_builds_and_parses() {
+        let desc = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+            subobjects: vec![
+                md::PipelineSubobject::SerializedRootSignature(vec![1, 2, 3, 4]),
+                md::PipelineSubobject::VertexShader(vec![5, 6, 7]),
+            ],
+        }));
+        let mut resolve_root = |_: ObjectId| std::ptr::null_mut();
+        let mut resolve_session = |_: ObjectId| std::ptr::null_mut();
+        let built =
+            BuiltStreamPipeline::build(&desc, &mut resolve_root, &mut resolve_session).unwrap();
+        let first = unsafe {
+            std::ptr::read_unaligned(built.desc.pPipelineStateSubobjectStream.cast::<i32>())
+        };
+        assert_eq!(first, 29);
+        let mut resolve_root = |_: *mut c_void| Ok(None);
+        let mut resolve_session = |_: *mut c_void| Ok(None);
+        let parsed =
+            stream_from_windows(&built.desc, &mut resolve_root, &mut resolve_session).unwrap();
+        assert_eq!(parsed, desc);
     }
 }

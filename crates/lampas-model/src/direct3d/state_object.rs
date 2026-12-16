@@ -222,6 +222,11 @@ pub enum StateSubobject {
     },
     ExistingCollection {
         collection: Option<ObjectId>,
+        exports: Vec<ShaderExport>,
+    },
+    ExistingCollectionByKey {
+        key: Vec<u8>,
+        exports: Vec<ShaderExport>,
     },
     SubobjectToExportsAssociation {
         subobject: u32,
@@ -340,6 +345,7 @@ impl StateSubobject {
             Self::PixelShaderPartialProgramFields { .. } => 22,
             Self::MlirProgram { .. } => 23,
             Self::Graphics(_) => 24,
+            Self::ExistingCollectionByKey { .. } => 25,
         }
     }
 
@@ -359,7 +365,24 @@ impl StateSubobject {
                     export.encode(writer)?;
                 }
             }
-            Self::ExistingCollection { collection } => put_option_object(writer, *collection),
+            Self::ExistingCollection {
+                collection,
+                exports,
+            } => {
+                put_option_object(writer, *collection);
+                writer.count(exports.len())?;
+                for export in exports {
+                    export.encode(writer)?;
+                }
+            }
+            Self::ExistingCollectionByKey { key, exports } => {
+                writer.count(key.len())?;
+                writer.bytes(key);
+                writer.count(exports.len())?;
+                for export in exports {
+                    export.encode(writer)?;
+                }
+            }
             Self::SubobjectToExportsAssociation { subobject, exports } => {
                 writer.u32(*subobject);
                 put_strings(writer, exports)?;
@@ -531,6 +554,11 @@ impl StateSubobject {
             }),
             4 => Ok(Self::ExistingCollection {
                 collection: get_option_object(reader)?,
+                exports: get_exports(reader)?,
+            }),
+            25 => Ok(Self::ExistingCollectionByKey {
+                key: reader.bytes()?,
+                exports: get_exports(reader)?,
             }),
             5 => Ok(Self::SubobjectToExportsAssociation {
                 subobject: reader.u32()?,

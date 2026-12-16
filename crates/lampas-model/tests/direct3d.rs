@@ -1324,6 +1324,11 @@ fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
         },
         md::StateSubobject::ExistingCollection {
             collection: Some(id(7)),
+            exports: vec![md::ShaderExport {
+                name: "Miss".to_owned(),
+                rename: None,
+                flags: 2,
+            }],
         },
         md::StateSubobject::SubobjectToExportsAssociation {
             subobject: 1,
@@ -2384,6 +2389,141 @@ fn direct3d_indirect_rtas_copy_descriptors_mlir_and_partial_program_records_roun
             },
         },
     });
+}
+
+#[test]
+fn direct3d_state_object_database_records_round_trip() {
+    let pipeline = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+        subobjects: vec![
+            md::PipelineSubobject::SerializedRootSignature(vec![1, 2, 3, 4]),
+            md::PipelineSubobject::VertexShader(vec![5, 6, 7]),
+            md::PipelineSubobject::Psdb {
+                session: Some(id(40)),
+                flags: 2,
+            },
+        ],
+    }));
+    let state_object = || md::StateObjectDesc {
+        object_type: 2,
+        roots: vec![0, 1],
+        subobjects: vec![
+            md::StateSubobject::ExistingCollectionByKey {
+                key: b"collection.key".to_vec(),
+                exports: vec![md::ShaderExport {
+                    name: "VSMain".to_owned(),
+                    rename: Some("OldVSMain".to_owned()),
+                    flags: 1,
+                }],
+            },
+            md::StateSubobject::GlobalSerializedRootSignature { blob: vec![8, 9] },
+        ],
+    };
+    round_trip(md::Record::StateObject {
+        id: id(50),
+        state_object: md::StateObject {
+            base: None,
+            desc: state_object(),
+        },
+    });
+    round_trip(md::Record::StateObjectDatabase {
+        id: id(60),
+        path: "game.sodb".to_owned(),
+        desc: md::StateObjectDatabaseDesc {
+            flags: 1,
+            journal_mode: Some(2),
+            busy_timeout_ms: Some(5000),
+        },
+    });
+    round_trip(md::Record::StateObjectDatabase {
+        id: id(61),
+        path: "legacy.sodb".to_owned(),
+        desc: md::StateObjectDatabaseDesc {
+            flags: 0,
+            journal_mode: None,
+            busy_timeout_ms: None,
+        },
+    });
+    let application = md::StateObjectDatabaseApplication {
+        executable: "game.exe".to_owned(),
+        name: "Game".to_owned(),
+        version: 0x0001_0000_0000_0000,
+        engine: "Engine".to_owned(),
+        engine_version: 2,
+        app_id: Some([7; 16]),
+    };
+    let operations = vec![
+        md::StateObjectDatabaseOperation::SetApplicationDesc {
+            application: application.clone(),
+        },
+        md::StateObjectDatabaseOperation::StorePipelineStateDesc {
+            key: b"pipeline.key".to_vec(),
+            version: 3,
+            pipeline: pipeline.clone(),
+        },
+        md::StateObjectDatabaseOperation::StorePipelineStateDesc1 {
+            groups: vec![
+                md::StateObjectDatabaseGroup {
+                    key: b"group.a".to_vec(),
+                    version: 1,
+                },
+                md::StateObjectDatabaseGroup {
+                    key: b"group.b".to_vec(),
+                    version: 4,
+                },
+            ],
+            pipeline: pipeline.clone(),
+        },
+        md::StateObjectDatabaseOperation::StoreStateObjectDesc {
+            key: b"state.key".to_vec(),
+            version: 2,
+            state_object: state_object(),
+            parent_key: Some(b"parent.key".to_vec()),
+        },
+        md::StateObjectDatabaseOperation::StoreStateObjectDesc1 {
+            groups: vec![md::StateObjectDatabaseGroup {
+                key: b"state.group".to_vec(),
+                version: 5,
+            }],
+            state_object: state_object(),
+            parent_group_key: Some(b"parent.group".to_vec()),
+            created_object: Some(id(50)),
+            grow_from_object: None,
+        },
+        md::StateObjectDatabaseOperation::BeginTransaction { kind: 1 },
+        md::StateObjectDatabaseOperation::CommitTransaction,
+        md::StateObjectDatabaseOperation::RollbackTransaction,
+        md::StateObjectDatabaseOperation::Checkpoint {
+            mode: 1,
+            journal_mode: 2,
+            previous_journal_mode: Some(0),
+        },
+    ];
+    for operation in operations {
+        round_trip(md::Record::StateObjectDatabaseOperation {
+            database: id(60),
+            operation,
+        });
+    }
+    let mut without_id = application;
+    without_id.app_id = None;
+    round_trip(md::Record::StateObjectDatabaseOperation {
+        database: id(61),
+        operation: md::StateObjectDatabaseOperation::SetApplicationDesc {
+            application: without_id,
+        },
+    });
+    round_trip(md::Record::StateObjectDatabaseCapture(
+        md::StateObjectDatabaseCapture {
+            enabled: true,
+            path: Some("capture.sodb".to_owned()),
+        },
+    ));
+    round_trip(md::Record::StateObjectDatabaseCapture(
+        md::StateObjectDatabaseCapture {
+            enabled: false,
+            path: None,
+        },
+    ));
 }
 
 #[test]
