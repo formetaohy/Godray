@@ -1781,6 +1781,29 @@ pub fn profile(profile: &lampas_replay::Profile) -> String {
     lampas_query::adapter::query_report::gpu_profile_text(profile)
 }
 
+pub fn messages(messages: &lampas_replay::message::Messages) -> String {
+    let mut out = format!(
+        "messages event={} pipeline={} sites={} count={} capacity={} truncated {}\n",
+        messages.event,
+        messages.pipeline,
+        messages.sites.len(),
+        messages.records.len(),
+        messages.capacity,
+        flag(messages.truncated),
+    );
+    for (index, message) in messages.records.iter().enumerate() {
+        out.push_str(&format!(
+            "message {} site={} stage={} {} text={}\n",
+            index + 1,
+            message.site,
+            message.stage.name(),
+            message.invocation.describe(),
+            quote(&message.text),
+        ));
+    }
+    out
+}
+
 pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
     let mut out = format!(
         "trace pipeline {} shader {} stage {} invocation {} records {} capacity {} truncated {}\n",

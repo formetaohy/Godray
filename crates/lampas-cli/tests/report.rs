@@ -420,3 +420,34 @@ trace pipeline 16 shader 15 stage fragment invocation pixel 3,4 records 2 capaci
         "trace pipeline 16 shader 15 stage geometry invocation primitive 2 invocation 1 records 0 capacity 8 truncated 0\n"
     );
 }
+
+#[test]
+fn shader_messages_report_invocation_site_and_text() {
+    let messages = lampas_replay::message::Messages {
+        event: 8,
+        pipeline: ObjectId::from_raw(16),
+        sites: vec![lampas_shader::message::MessageSite {
+            site: 0,
+            stage: lampas_shader::reflect::ShaderStage::Fragment,
+            format: "x=%d".to_owned(),
+            arguments: vec![lampas_shader::message::MessageArgument {
+                kind: lampas_shader::trace::ScalarKind::Int32,
+                components: 1,
+            }],
+        }],
+        records: vec![lampas_shader::message::Message {
+            site: 0,
+            stage: lampas_shader::reflect::ShaderStage::Fragment,
+            invocation: lampas_shader::message::MessageInvocation::Fragment { x: 3.5, y: 4.0 },
+            text: "line one\nx=7".to_owned(),
+        }],
+        capacity: 1024,
+        truncated: true,
+    };
+    let text = lampas_cli::report::messages(&messages);
+    let expected = "\
+messages event=8 pipeline=16 sites=1 count=1 capacity=1024 truncated 1
+message 1 site=0 stage=fragment pixel 3,4 text=\"line one\\nx=7\"
+";
+    assert_eq!(text, expected);
+}

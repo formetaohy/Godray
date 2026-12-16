@@ -53,6 +53,8 @@ fn exit_codes_classify_replay_divergence_as_three_and_other_errors_as_one() {
         Error::Minimize(lampas_minimize::Error::NoFrame),
         Error::ShaderTraceRecords { max: 1 },
         Error::ShaderTraceSelection("missing"),
+        Error::MessageLimit { max: 1 },
+        Error::MessageStage("object"),
     ];
     for error in failures {
         assert_eq!(error.exit_code(), 1, "{error} must exit with code 1");

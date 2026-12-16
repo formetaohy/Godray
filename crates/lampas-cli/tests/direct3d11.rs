@@ -1923,6 +1923,22 @@ fn shader_trace_rejects_unsupported_direct3d11_stage() {
 }
 
 #[test]
+fn direct3d11_messages_reports_unsupported() {
+    let dir = TempDir::new("messages");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let reply = run_command(format!("messages {} 1", quoted(&capture)));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("Direct3D 11 captures do not support messages yet"),
+        "{}",
+        reply.text
+    );
+}
+
+#[test]
 fn direct3d11_stack_reports_event_and_resource_module_offsets() {
     let dir = TempDir::new("stack");
     let capture = dir.path().join("capture.lcap");

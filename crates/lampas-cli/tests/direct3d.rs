@@ -606,6 +606,10 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     assert_failure(&history_buffer, "is a buffer and has no pixels");
     let profile = run_command(format!("profile {quoted_capture} --frame 9"));
     assert_failure(&profile, "direct3d capture frame 9 is missing");
+    assert_failure(
+        &run_command(format!("messages {quoted_capture} 1")),
+        "Direct3D 12 captures do not support messages yet",
+    );
     let calls = run_command(format!("calls {quoted_capture}"));
     assert_success(&calls, "seq queue depth call");
     assert_success(&calls, "1 q10 0 barrier 2 0x0 -> 0x8");

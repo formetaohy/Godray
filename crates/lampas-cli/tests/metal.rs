@@ -990,6 +990,15 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
         "{}",
         missing_event.text
     );
+    let messages = run_command(format!("messages {quoted_capture} 1"));
+    assert_eq!(messages.code, 1, "{}", messages.text);
+    assert!(
+        messages
+            .text
+            .contains("Metal captures do not support messages"),
+        "{}",
+        messages.text
+    );
     let missing_image = run_command(format!("replay {quoted_capture} --image 99"));
     assert_eq!(missing_image.code, 1);
     assert!(

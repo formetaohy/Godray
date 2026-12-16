@@ -156,6 +156,10 @@ pub enum Error {
     ShaderTraceRecords { max: u32 },
     #[error("shader trace selection: {0}")]
     ShaderTraceSelection(&'static str),
+    #[error("shader message limit must be between 1 and {max}")]
+    MessageLimit { max: u32 },
+    #[error("shader message stage selection: {0}")]
+    MessageStage(&'static str),
     #[error("no call stack recorded for {target}")]
     MissingStack { target: String },
     #[error("{0}")]
@@ -684,6 +688,27 @@ enum Command {
         )]
         records: u32,
         #[arg(long, help = "Enable the Vulkan validation layer during tracing")]
+        validate: bool,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
+    #[command(about = "Show shader debug printf messages for one event")]
+    Messages {
+        capture: PathBuf,
+        #[arg(help = "Event id of the draw or dispatch from the events listing")]
+        event: u32,
+        #[arg(long, value_enum, help = "Only show messages from this shader stage")]
+        stage: Option<ShaderTraceArg>,
+        #[arg(
+            long,
+            default_value_t = 1024,
+            help = "Maximum number of messages to capture"
+        )]
+        limit: u32,
+        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
         validate: bool,
         #[arg(
             long,
@@ -1346,6 +1371,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Usage { .. }
         | Command::Fault { .. }
         | Command::Stack { .. }
+        | Command::Messages { .. }
         | Command::Geometry { .. }
         | Command::Acceleration { .. }
         | Command::History { .. }

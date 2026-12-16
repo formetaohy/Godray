@@ -175,6 +175,82 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 *validate,
             )?))
         }
+        Command::Messages {
+            capture,
+            event,
+            stage,
+            limit,
+            validate,
+            frame,
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let stage = match stage {
+                None => None,
+                Some(crate::ShaderTraceArg::Vertex) => {
+                    Some(lampas_shader::reflect::ShaderStage::Vertex)
+                }
+                Some(crate::ShaderTraceArg::TessellationControl) => {
+                    Some(lampas_shader::reflect::ShaderStage::TessellationControl)
+                }
+                Some(crate::ShaderTraceArg::TessellationEvaluation) => {
+                    Some(lampas_shader::reflect::ShaderStage::TessellationEvaluation)
+                }
+                Some(crate::ShaderTraceArg::Geometry) => {
+                    Some(lampas_shader::reflect::ShaderStage::Geometry)
+                }
+                Some(crate::ShaderTraceArg::Fragment) => {
+                    Some(lampas_shader::reflect::ShaderStage::Fragment)
+                }
+                Some(crate::ShaderTraceArg::Compute) => {
+                    Some(lampas_shader::reflect::ShaderStage::Compute)
+                }
+                Some(crate::ShaderTraceArg::Task) => {
+                    Some(lampas_shader::reflect::ShaderStage::Task)
+                }
+                Some(crate::ShaderTraceArg::Mesh) => {
+                    Some(lampas_shader::reflect::ShaderStage::Mesh)
+                }
+                Some(crate::ShaderTraceArg::RayGeneration) => {
+                    Some(lampas_shader::reflect::ShaderStage::RayGeneration)
+                }
+                Some(crate::ShaderTraceArg::Intersection) => {
+                    Some(lampas_shader::reflect::ShaderStage::Intersection)
+                }
+                Some(crate::ShaderTraceArg::AnyHit) => {
+                    Some(lampas_shader::reflect::ShaderStage::AnyHit)
+                }
+                Some(crate::ShaderTraceArg::ClosestHit) => {
+                    Some(lampas_shader::reflect::ShaderStage::ClosestHit)
+                }
+                Some(crate::ShaderTraceArg::Miss) => {
+                    Some(lampas_shader::reflect::ShaderStage::Miss)
+                }
+                Some(crate::ShaderTraceArg::Callable) => {
+                    Some(lampas_shader::reflect::ShaderStage::Callable)
+                }
+                Some(crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile) => {
+                    return Err(Error::MessageStage(
+                        "Vulkan shader messages do not support object or tile stages",
+                    ));
+                }
+            };
+            if *limit == 0 || *limit > lampas_shader::message::MAX_CAPACITY {
+                return Err(Error::MessageLimit {
+                    max: lampas_shader::message::MAX_CAPACITY,
+                });
+            }
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, *frame)?;
+            let model = session.frame(capture, index)?;
+            crate::report::issues(&model);
+            let mut data = entry.borrow_mut();
+            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+            let messages =
+                lampas_replay::message::collect(&data, index, *event, stage, *validate, *limit)?;
+            Ok(Some(crate::report::messages(&messages)))
+        }
         Command::Fault { capture } => {
             if !is_vulkan(capture)? {
                 return Ok(None);

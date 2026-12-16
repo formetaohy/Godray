@@ -919,6 +919,12 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 *force,
             )?))
         }
+        Command::Messages { capture, .. } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            Err(metal_error("Metal captures do not support messages"))
+        }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Capture { .. }
         | Command::Android { .. }

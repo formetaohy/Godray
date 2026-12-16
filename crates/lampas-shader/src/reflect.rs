@@ -76,6 +76,26 @@ impl ShaderStage {
         }
     }
 
+    pub fn from_vulkan_flag(flag: u32) -> Option<Self> {
+        Some(match flag {
+            0x1 => ShaderStage::Vertex,
+            0x2 => ShaderStage::TessellationControl,
+            0x4 => ShaderStage::TessellationEvaluation,
+            0x8 => ShaderStage::Geometry,
+            0x10 => ShaderStage::Fragment,
+            0x20 => ShaderStage::Compute,
+            0x40 => ShaderStage::Task,
+            0x80 => ShaderStage::Mesh,
+            0x100 => ShaderStage::RayGeneration,
+            0x200 => ShaderStage::AnyHit,
+            0x400 => ShaderStage::ClosestHit,
+            0x800 => ShaderStage::Miss,
+            0x1000 => ShaderStage::Intersection,
+            0x2000 => ShaderStage::Callable,
+            _ => return None,
+        })
+    }
+
     fn from_execution_model(model: ExecutionModel) -> Self {
         match model {
             ExecutionModel::Vertex => ShaderStage::Vertex,

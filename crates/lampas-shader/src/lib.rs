@@ -5,6 +5,7 @@ pub mod dxil;
 pub mod error;
 pub mod interface;
 pub mod meshout;
+pub mod message;
 pub mod msl;
 pub mod reflect;
 pub mod rewrite;

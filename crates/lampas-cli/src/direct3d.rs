@@ -703,6 +703,14 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 *validate,
             )?))
         }
+        Command::Messages { capture, .. } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            Err(Error::Direct3DUnsupported {
+                command: "messages",
+            })
+        }
         Command::Shaders {
             capture,
             dump,

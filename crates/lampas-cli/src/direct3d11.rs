@@ -434,6 +434,14 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             Ok(Some(text))
         }
+        Command::Messages { capture, .. } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            Err(Error::Direct3D11Unsupported {
+                command: "messages",
+            })
+        }
         Command::Shaders {
             capture,
             dump,

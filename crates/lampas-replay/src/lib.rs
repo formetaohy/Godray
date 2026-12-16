@@ -15,6 +15,7 @@ pub mod indirect;
 pub mod instrument;
 pub mod mapping;
 pub mod mesh;
+pub mod message;
 pub mod multisample;
 pub mod object;
 pub mod overrides;

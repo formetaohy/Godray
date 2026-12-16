@@ -62,6 +62,22 @@ pub enum Error {
     TraceRecord { slot: u32, tag: u32, points: u32 },
     #[error("shader entry point function %{function} has no entry block label")]
     TraceEntry { function: u32 },
+    #[error("shader message capacity {capacity} is outside 1..={max}")]
+    MessageCapacity { capacity: u32, max: u32 },
+    #[error("shader message buffer holds {bytes} bytes, but capacity {capacity} needs {needed}")]
+    MessageBuffer {
+        bytes: usize,
+        capacity: u32,
+        needed: usize,
+    },
+    #[error(
+        "shader message record slot {slot} names site {site}, but only {sites} sites were instrumented"
+    )]
+    MessageSite { slot: u32, site: u32, sites: u32 },
+    #[error("shader message format is malformed: {0}")]
+    MessageFormat(String),
+    #[error("shader message instrumentation cannot handle {0}")]
+    MessageUnsupported(String),
     #[error("shader input variable %{variable} has no typed pointer pointee")]
     TraceInput { variable: u32 },
     #[error("dxbc bytecode is malformed: {0}")]
