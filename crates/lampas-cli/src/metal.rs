@@ -813,7 +813,72 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             Ok(Some(text))
         }
-        Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
+        Command::ShaderTrace {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
+            export,
+            records,
+            validate,
+            frame,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            if export.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "--export is only supported for Direct3D 12 ray tracing",
+                ));
+            }
+            match stage {
+                crate::ShaderTraceArg::Vertex
+                | crate::ShaderTraceArg::Fragment
+                | crate::ShaderTraceArg::Compute => {}
+                _ => {
+                    return Err(metal_error(
+                        "Metal shader trace supports only vertex, fragment and compute stages",
+                    ));
+                }
+            }
+            if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
+                return Err(Error::ShaderTraceRecords {
+                    max: lampas_shader::trace::MAX_CAPACITY,
+                });
+            }
+            let invocation = crate::trace_invocation(
+                *stage,
+                pixel.as_deref(),
+                *vertex,
+                *instance,
+                invocation.as_deref(),
+                *primitive,
+                *invocation_index,
+                tess_coord.as_deref(),
+            )?;
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            let count = data
+                .frames
+                .get(&index)
+                .map(|entry| entry.commands.len() as u32)
+                .unwrap_or(0);
+            if *event == 0 || *event > count {
+                return Err(Error::MissingEvent {
+                    path: capture.clone(),
+                    event: *event,
+                });
+            }
+            let trace =
+                lampas_metal::trace::trace(&data, index, *event, invocation, *validate, *records)?;
+            Ok(Some(crate::report::shader_trace(&trace)))
+        }
         Command::Acceleration {
             capture,
             event,
@@ -941,14 +1006,6 @@ fn write_presented(
         .get(start..end)
         .ok_or(Error::IncompleteContent(image.raw()))?;
     write_texture_image(slice.width, slice.height, format, aspect, data, out, force)
-}
-
-fn unsupported_if_metal(path: &Path, command: &'static str) -> Result<Option<String>, Error> {
-    if is_metal(path)? {
-        Err(Error::MetalUnsupported { command })
-    } else {
-        Ok(None)
-    }
 }
 
 fn is_draw(command: &md::Command) -> bool {

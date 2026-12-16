@@ -1,0 +1,1808 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use crate::error::{Error, Result};
+use crate::trace::{
+    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TracePoint, TraceStage,
+};
+
+const MAX_BUFFER_INDEX: u32 = 30;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceConfig {
+    pub function: String,
+    pub stage: TraceStage,
+    pub invocation: Invocation,
+    pub capacity: u32,
+    pub reserved_buffers: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Instrumented {
+    pub source: String,
+    pub points: Vec<TracePoint>,
+    pub buffer_index: u32,
+    pub capacity: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenKind {
+    Ident,
+    Number,
+    Literal,
+    Punct,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Token {
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+}
+
+impl Token {
+    fn text<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.start..self.end]
+    }
+}
+
+fn lex(source: &str) -> Result<Vec<Token>> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    let mut line_start = true;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\n' {
+            line_start = true;
+            index += 1;
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            let start = index;
+            index += 2;
+            let mut closed = false;
+            while index + 1 < bytes.len() {
+                if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+                    index += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[index] == b'\n' {
+                    line_start = true;
+                }
+                index += 1;
+            }
+            if !closed {
+                let _ = start;
+                return Err(Error::MslMalformed("unterminated block comment"));
+            }
+            continue;
+        }
+        if line_start && byte == b'#' {
+            let mut cursor = index + 1;
+            while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+                cursor += 1;
+            }
+            let word_start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+                cursor += 1;
+            }
+            let directive = &source[word_start..cursor];
+            if matches!(
+                directive,
+                "if" | "ifdef" | "ifndef" | "else" | "elif" | "endif"
+            ) {
+                return Err(Error::MslUnsupported(
+                    "shader source uses preprocessor conditionals".to_owned(),
+                ));
+            }
+            while index < bytes.len() {
+                if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'\n') {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == b'\n' {
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            let quote = byte;
+            let start = index;
+            index += 1;
+            let mut closed = false;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote {
+                    index += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[index] == b'\n' {
+                    break;
+                }
+                index += 1;
+            }
+            if !closed {
+                return Err(Error::MslMalformed("unterminated literal"));
+            }
+            tokens.push(Token {
+                kind: TokenKind::Literal,
+                start,
+                end: index,
+            });
+            line_start = false;
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            tokens.push(Token {
+                kind: TokenKind::Ident,
+                start,
+                end: index,
+            });
+            line_start = false;
+            continue;
+        }
+        if byte.is_ascii_digit()
+            || (byte == b'.' && bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+        {
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                let next = bytes[index];
+                if next.is_ascii_alphanumeric() || next == b'.' || next == b'_' {
+                    index += 1;
+                    continue;
+                }
+                if (next == b'+' || next == b'-')
+                    && matches!(bytes[index - 1], b'e' | b'E' | b'p' | b'P')
+                {
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+            tokens.push(Token {
+                kind: TokenKind::Number,
+                start,
+                end: index,
+            });
+            line_start = false;
+            continue;
+        }
+        let rest = &source[index..];
+        let mut length = 1usize;
+        for operator in [
+            "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--", "->", "::",
+            "==", "!=", "<=", ">=", "&&", "||",
+        ] {
+            if rest.starts_with(operator) {
+                length = operator.len();
+                break;
+            }
+        }
+        tokens.push(Token {
+            kind: TokenKind::Punct,
+            start: index,
+            end: index + length,
+        });
+        index += length;
+        line_start = false;
+    }
+    Ok(tokens)
+}
+
+#[derive(Clone, Debug)]
+struct Attribute {
+    name: String,
+    numbers: Vec<u32>,
+}
+
+fn parse_u32_literal(text: &str) -> Option<u32> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn try_attribute(source: &str, tokens: &[Token], index: usize) -> Option<(Vec<Attribute>, usize)> {
+    let first = tokens.get(index)?;
+    if first.text(source) != "[" {
+        return None;
+    }
+    let second = tokens.get(index + 1)?;
+    if second.text(source) != "[" || first.end != second.start {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut cursor = index;
+    let mut close = None;
+    while cursor < tokens.len() {
+        match tokens[cursor].text(source) {
+            "[" => depth += 1,
+            "]" => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(cursor);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    let close = close?;
+    let inner_start = index + 2;
+    let inner_end = close;
+    let mut groups: Vec<&[Token]> = Vec::new();
+    let mut group_start = inner_start;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    for token_index in inner_start..inner_end {
+        match tokens[token_index].text(source) {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => bracket += 1,
+            "]" => bracket -= 1,
+            "," if paren == 0 && bracket == 0 => {
+                groups.push(&tokens[group_start..token_index]);
+                group_start = token_index + 1;
+            }
+            _ => {}
+        }
+    }
+    groups.push(&tokens[group_start..inner_end]);
+    let mut attributes = Vec::new();
+    for group in groups {
+        let Some(name_token) = group.iter().find(|token| token.kind == TokenKind::Ident) else {
+            continue;
+        };
+        let name = name_token.text(source).to_owned();
+        let mut numbers = Vec::new();
+        if let Some(open) = group.iter().position(|token| token.text(source) == "(") {
+            for token in &group[open + 1..] {
+                if token.text(source) == ")" {
+                    break;
+                }
+                if token.kind == TokenKind::Number
+                    && let Some(value) = parse_u32_literal(token.text(source))
+                {
+                    numbers.push(value);
+                }
+            }
+        }
+        attributes.push(Attribute { name, numbers });
+    }
+    Some((attributes, close + 1))
+}
+
+fn split_attributes(
+    source: &str,
+    tokens: &[Token],
+    indices: &[usize],
+) -> Result<(Vec<Attribute>, Vec<usize>)> {
+    let mut attributes = Vec::new();
+    let mut remaining = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < indices.len() {
+        let token_index = indices[cursor];
+        if let Some((found, after)) = try_attribute(source, tokens, token_index) {
+            attributes.extend(found);
+            while cursor < indices.len() && indices[cursor] < after {
+                cursor += 1;
+            }
+        } else {
+            remaining.push(token_index);
+            cursor += 1;
+        }
+    }
+    Ok((attributes, remaining))
+}
+
+fn find_matching(
+    source: &str,
+    tokens: &[Token],
+    open_index: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    if tokens.get(open_index)?.text(source) != open {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (offset, token) in tokens.iter().enumerate().skip(open_index) {
+        let text = token.text(source);
+        if text == open {
+            depth += 1;
+        } else if text == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(offset);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceScalar {
+    Bool,
+    SignedInt,
+    UnsignedInt,
+    Float,
+    Half,
+    Long,
+    Ulong,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValueType {
+    scalar: SourceScalar,
+    components: u32,
+}
+
+impl ValueType {
+    fn kind(self) -> ScalarKind {
+        match self.scalar {
+            SourceScalar::Bool => ScalarKind::Bool,
+            SourceScalar::SignedInt => ScalarKind::Int32,
+            SourceScalar::UnsignedInt => ScalarKind::Uint32,
+            SourceScalar::Float | SourceScalar::Half => ScalarKind::Float32,
+            SourceScalar::Long => ScalarKind::Int64,
+            SourceScalar::Ulong => ScalarKind::Uint64,
+        }
+    }
+}
+
+fn scalar_from_name(name: &str) -> Option<SourceScalar> {
+    match name {
+        "bool" => Some(SourceScalar::Bool),
+        "char" | "int8_t" | "short" | "int16_t" | "int" | "int32_t" => {
+            Some(SourceScalar::SignedInt)
+        }
+        "uchar" | "uint8_t" | "ushort" | "uint16_t" | "uint" | "uint32_t" => {
+            Some(SourceScalar::UnsignedInt)
+        }
+        "half" => Some(SourceScalar::Half),
+        "float" => Some(SourceScalar::Float),
+        "long" | "int64_t" => Some(SourceScalar::Long),
+        "ulong" | "uint64_t" => Some(SourceScalar::Ulong),
+        _ => None,
+    }
+}
+
+fn scalar_and_components(name: &str) -> Option<ValueType> {
+    let name = name.strip_prefix("packed_").unwrap_or(name);
+    let (base, components) = if let Some(first) = name.chars().next_back()
+        && matches!(first, '2' | '3' | '4')
+    {
+        let base = &name[..name.len() - 1];
+        let components = first.to_digit(10)?;
+        (base, components)
+    } else {
+        (name, 1)
+    };
+    Some(ValueType {
+        scalar: scalar_from_name(base)?,
+        components,
+    })
+}
+
+fn is_qualifier(text: &str) -> bool {
+    matches!(
+        text,
+        "const"
+            | "constexpr"
+            | "static"
+            | "thread"
+            | "device"
+            | "constant"
+            | "threadgroup"
+            | "volatile"
+            | "restrict"
+            | "register"
+            | "inline"
+            | "typename"
+            | "signed"
+    )
+}
+
+fn skip_namespace(source: &str, tokens: &[Token], index: usize, end: usize) -> usize {
+    if index + 1 < end
+        && tokens[index].kind == TokenKind::Ident
+        && tokens[index].text(source) == "metal"
+        && tokens[index + 1].text(source) == "::"
+    {
+        index + 2
+    } else {
+        index
+    }
+}
+
+fn parse_type(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Option<(ValueType, usize)> {
+    let mut index = start;
+    loop {
+        let text = tokens.get(index).filter(|_| index < end)?.text(source);
+        if is_qualifier(text) {
+            index += 1;
+            continue;
+        }
+        if text == "unsigned" {
+            if index + 1 < end {
+                let next = tokens[index + 1].text(source);
+                if next == "int" {
+                    return Some((
+                        ValueType {
+                            scalar: SourceScalar::UnsignedInt,
+                            components: 1,
+                        },
+                        index + 2,
+                    ));
+                }
+                if next == "long" {
+                    return Some((
+                        ValueType {
+                            scalar: SourceScalar::Ulong,
+                            components: 1,
+                        },
+                        index + 2,
+                    ));
+                }
+            }
+            return Some((
+                ValueType {
+                    scalar: SourceScalar::UnsignedInt,
+                    components: 1,
+                },
+                index + 1,
+            ));
+        }
+        if text == "signed" {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    index = skip_namespace(source, tokens, index, end);
+    let token = tokens.get(index).filter(|_| index < end)?;
+    if token.kind != TokenKind::Ident {
+        return None;
+    }
+    let name = token.text(source);
+    if name == "vec" {
+        if index + 1 < end && tokens[index + 1].text(source) == "<" {
+            let mut cursor = index + 2;
+            cursor = skip_namespace(source, tokens, cursor, end);
+            let scalar_token = tokens.get(cursor).filter(|_| cursor < end)?;
+            if scalar_token.kind != TokenKind::Ident {
+                return None;
+            }
+            let scalar = scalar_from_name(scalar_token.text(source))?;
+            cursor += 1;
+            if cursor >= end || tokens[cursor].text(source) != "," {
+                return None;
+            }
+            cursor += 1;
+            let count_token = tokens.get(cursor).filter(|_| cursor < end)?;
+            if count_token.kind != TokenKind::Number {
+                return None;
+            }
+            let components = parse_u32_literal(count_token.text(source))?;
+            if !(1..=4).contains(&components) {
+                return None;
+            }
+            cursor += 1;
+            if cursor >= end || tokens[cursor].text(source) != ">" {
+                return None;
+            }
+            return Some((ValueType { scalar, components }, cursor + 1));
+        }
+        return None;
+    }
+    let value = scalar_and_components(name)?;
+    Some((value, index + 1))
+}
+
+fn normalize_statement(source: &str, start: usize, end: usize) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::new();
+    let mut index = start;
+    let mut pending_space = false;
+    while index < end {
+        let byte = bytes[index];
+        if byte == b'/' && index + 1 < end && bytes[index + 1] == b'/' {
+            index += 2;
+            while index < end && bytes[index] != b'\n' {
+                index += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        if byte == b'/' && index + 1 < end && bytes[index + 1] == b'*' {
+            index += 2;
+            while index + 1 < end && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(end);
+            pending_space = true;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            let quote = byte;
+            out.push(char::from(byte));
+            index += 1;
+            while index < end {
+                let current = bytes[index];
+                out.push(char::from(current));
+                index += 1;
+                if current == b'\\' && index < end {
+                    out.push(char::from(bytes[index]));
+                    index += 1;
+                    continue;
+                }
+                if current == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            pending_space = true;
+            index += 1;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        if byte.is_ascii() {
+            out.push(char::from(byte));
+            index += 1;
+        } else {
+            let ch = source[index..].chars().next().expect("utf-8 boundary");
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    out.trim().to_owned()
+}
+
+struct StructDef {
+    fields: Vec<(String, Vec<Attribute>)>,
+}
+
+fn collect_structs(source: &str, tokens: &[Token]) -> Result<BTreeMap<String, StructDef>> {
+    let mut structs = BTreeMap::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if tokens[index].kind == TokenKind::Ident && tokens[index].text(source) == "struct" {
+            let next = index + 1;
+            if next < tokens.len() {
+                if tokens[next].kind == TokenKind::Ident
+                    && tokens.get(next + 1).is_some_and(|t| t.text(source) == "{")
+                {
+                    let name = tokens[next].text(source).to_owned();
+                    let body_open = next + 1;
+                    let body_close = find_matching(source, tokens, body_open, "{", "}")
+                        .ok_or(Error::MslMalformed("unterminated struct body"))?;
+                    let fields = parse_struct_fields(source, tokens, body_open + 1, body_close)?;
+                    structs.insert(name, StructDef { fields });
+                    index = body_close + 1;
+                    continue;
+                }
+                if tokens[next].text(source) == "{" {
+                    let body_open = next;
+                    let body_close = find_matching(source, tokens, body_open, "{", "}")
+                        .ok_or(Error::MslMalformed("unterminated struct body"))?;
+                    if let Some(name_token) = tokens
+                        .get(body_close + 1)
+                        .filter(|token| token.kind == TokenKind::Ident)
+                    {
+                        let fields =
+                            parse_struct_fields(source, tokens, body_open + 1, body_close)?;
+                        structs.insert(name_token.text(source).to_owned(), StructDef { fields });
+                    }
+                    index = body_close + 1;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(structs)
+}
+
+fn parse_struct_fields(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<Vec<(String, Vec<Attribute>)>> {
+    let mut fields = Vec::new();
+    let mut field_start = start;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    for index in start..end {
+        match tokens[index].text(source) {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => bracket += 1,
+            "]" => bracket -= 1,
+            "{" => brace += 1,
+            "}" => brace -= 1,
+            ";" if paren == 0 && bracket == 0 && brace == 0 => {
+                record_field(source, tokens, field_start, index, &mut fields)?;
+                field_start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    record_field(source, tokens, field_start, end, &mut fields)?;
+    Ok(fields)
+}
+
+fn record_field(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+    fields: &mut Vec<(String, Vec<Attribute>)>,
+) -> Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    let indices: Vec<usize> = (start..end).collect();
+    let (attributes, remaining) = split_attributes(source, tokens, &indices)?;
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let name = remaining
+        .iter()
+        .rev()
+        .filter_map(|token_index| {
+            let token = tokens[*token_index];
+            (token.kind == TokenKind::Ident).then(|| token.text(source))
+        })
+        .find(|name| !is_qualifier(name))
+        .map(str::to_owned);
+    if let Some(name) = name {
+        fields.push((name, attributes));
+    }
+    Ok(())
+}
+
+struct Param {
+    name: String,
+    attributes: Vec<Attribute>,
+    type_indices: Vec<usize>,
+}
+
+fn parse_params(
+    source: &str,
+    tokens: &[Token],
+    open: usize,
+    close: usize,
+) -> Result<(Vec<Param>, bool)> {
+    let mut params = Vec::new();
+    let mut has_void_only = false;
+    if open + 1 == close {
+        return Ok((params, has_void_only));
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current = Vec::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    for (index, token) in tokens.iter().enumerate().take(close).skip(open + 1) {
+        let text = token.text(source);
+        match text {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => bracket += 1,
+            "]" => bracket -= 1,
+            "{" => brace += 1,
+            "}" => brace -= 1,
+            "<" => angle += 1,
+            ">" if angle > 0 => angle -= 1,
+            "," if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                groups.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(index);
+    }
+    groups.push(current);
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        let (attributes, remaining) = split_attributes(source, tokens, &group)?;
+        if remaining.len() == 1
+            && tokens[remaining[0]].kind == TokenKind::Ident
+            && tokens[remaining[0]].text(source) == "void"
+        {
+            has_void_only = true;
+            continue;
+        }
+        let Some(&name_index) = remaining.iter().rev().find(|token_index| {
+            let token = tokens[**token_index];
+            token.kind == TokenKind::Ident && !is_qualifier(token.text(source))
+        }) else {
+            continue;
+        };
+        let name = tokens[name_index].text(source).to_owned();
+        let type_indices: Vec<usize> = remaining
+            .into_iter()
+            .filter(|index| *index != name_index)
+            .collect();
+        params.push(Param {
+            name,
+            attributes,
+            type_indices,
+        });
+    }
+    Ok((params, has_void_only))
+}
+
+struct FoundFunction {
+    param_close: usize,
+    body_open: usize,
+    body_close: usize,
+    params: Vec<Param>,
+    has_void_only: bool,
+}
+
+fn stage_for_keyword(text: &str) -> Option<TraceStage> {
+    match text {
+        "vertex" => Some(TraceStage::Vertex),
+        "fragment" => Some(TraceStage::Fragment),
+        "kernel" => Some(TraceStage::Compute),
+        _ => None,
+    }
+}
+
+fn find_function(
+    source: &str,
+    tokens: &[Token],
+    function: &str,
+    stage: TraceStage,
+) -> Result<FoundFunction> {
+    let mut index = 0usize;
+    let mut wrong_stage = None;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token.kind == TokenKind::Ident
+            && matches!(token.text(source), "struct" | "class" | "union" | "enum")
+        {
+            let mut cursor = index + 1;
+            while cursor < tokens.len() {
+                match tokens[cursor].text(source) {
+                    "{" => {
+                        if let Some(close) = find_matching(source, tokens, cursor, "{", "}") {
+                            cursor = close + 1;
+                        }
+                        break;
+                    }
+                    ";" => {
+                        cursor += 1;
+                        break;
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            index = cursor;
+            continue;
+        }
+        if token.text(source) == "{"
+            && let Some(close) = find_matching(source, tokens, index, "{", "}")
+        {
+            index = close + 1;
+            continue;
+        }
+        let mut detected: Option<TraceStage> = None;
+        if token.kind == TokenKind::Ident {
+            detected = stage_for_keyword(token.text(source));
+        }
+        let mut after = index;
+        if let Some((attributes, next)) = try_attribute(source, tokens, index) {
+            for attribute in attributes {
+                if let Some(stage) = stage_for_keyword(&attribute.name) {
+                    detected = Some(stage);
+                }
+            }
+            after = next;
+        } else if detected.is_some() {
+            after = index + 1;
+        }
+        if detected.is_none() {
+            index = after.max(index + 1);
+            continue;
+        }
+        let Some(function_stage) = detected else {
+            index = after + 1;
+            continue;
+        };
+        let mut cursor = after;
+        let mut param_open = None;
+        while cursor < tokens.len() {
+            let text = tokens[cursor].text(source);
+            if text == "(" {
+                param_open = Some(cursor);
+                break;
+            }
+            if text == ";" || text == "{" || text == "}" {
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(param_open) = param_open else {
+            index = after;
+            continue;
+        };
+        let Some(name_index) = param_open.checked_sub(1) else {
+            index = param_open + 1;
+            continue;
+        };
+        if tokens[name_index].kind != TokenKind::Ident {
+            index = param_open + 1;
+            continue;
+        }
+        let name = tokens[name_index].text(source);
+        let Some(param_close) = find_matching(source, tokens, param_open, "(", ")") else {
+            return Err(Error::MslMalformed("unterminated parameter list"));
+        };
+        let mut tail = param_close + 1;
+        let mut body_open = None;
+        let mut is_prototype = false;
+        while tail < tokens.len() {
+            if let Some((_, next)) = try_attribute(source, tokens, tail) {
+                tail = next;
+                continue;
+            }
+            let text = tokens[tail].text(source);
+            if text == "{" {
+                body_open = Some(tail);
+                break;
+            }
+            if text == ";" {
+                is_prototype = true;
+                break;
+            }
+            if text == "(" {
+                let close = find_matching(source, tokens, tail, "(", ")")
+                    .ok_or(Error::MslMalformed("unterminated declaration attribute"))?;
+                tail = close + 1;
+                continue;
+            }
+            if text == "}" {
+                break;
+            }
+            tail += 1;
+        }
+        let Some(body_open) = body_open else {
+            index = if is_prototype {
+                tail + 1
+            } else {
+                param_close + 1
+            };
+            continue;
+        };
+        let body_close = find_matching(source, tokens, body_open, "{", "}")
+            .ok_or(Error::MslMalformed("unterminated function body"))?;
+        if name == function {
+            if function_stage != stage {
+                wrong_stage = Some(function_stage);
+                index = body_close + 1;
+                continue;
+            }
+            let (params, has_void_only) = parse_params(source, tokens, param_open, param_close)?;
+            return Ok(FoundFunction {
+                param_close,
+                body_open,
+                body_close,
+                params,
+                has_void_only,
+            });
+        }
+        index = body_close + 1;
+    }
+    if let Some(actual) = wrong_stage {
+        return Err(Error::MslUnsupported(format!(
+            "function {function} is a {} shader, not {}",
+            actual.name(),
+            stage.name()
+        )));
+    }
+    Err(Error::MslUnsupported(format!(
+        "shader source has no {} entry function {function}",
+        stage.name()
+    )))
+}
+
+fn choose_buffer_index(used: &BTreeSet<u32>) -> Result<u32> {
+    (0..=MAX_BUFFER_INDEX)
+        .find(|candidate| !used.contains(candidate))
+        .ok_or_else(|| {
+            Error::MslUnsupported("no free buffer binding index for shader trace".to_owned())
+        })
+}
+
+fn param_has<'a>(param: &'a Param, name: &str) -> Option<&'a Attribute> {
+    param
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == name)
+}
+
+fn param_expression(param: &Param) -> String {
+    param.name.clone()
+}
+
+fn parse_builtin_components(source: &str, tokens: &[Token], param: &Param) -> u32 {
+    let mut components = 3;
+    for index in param.type_indices.iter().rev() {
+        let token = tokens[*index];
+        if token.kind != TokenKind::Ident {
+            continue;
+        }
+        let text = token.text(source);
+        if let Some(value) = scalar_and_components(text) {
+            components = value.components;
+            break;
+        }
+        if let Some(last) = text.chars().next_back()
+            && let Some(digit) = last.to_digit(10)
+            && (1..=4).contains(&digit)
+        {
+            components = digit;
+            break;
+        }
+        components = 1;
+        break;
+    }
+    components
+}
+
+fn float_literal(value: f32) -> String {
+    format!("{value:?}f")
+}
+
+#[derive(Clone, Debug)]
+struct PendingPoint {
+    offset: usize,
+    point_index: u32,
+    variable_type: ValueType,
+    variable: String,
+}
+
+struct Instrumenter<'a> {
+    source: &'a str,
+    tokens: &'a [Token],
+    current_instruction: String,
+    current_offset: usize,
+    scopes: Vec<BTreeMap<String, Option<ValueType>>>,
+    points: Vec<TracePoint>,
+    pending: Vec<PendingPoint>,
+}
+
+impl<'a> Instrumenter<'a> {
+    fn text(&self, index: usize) -> &'a str {
+        self.tokens[index].text(self.source)
+    }
+
+    fn lookup(&self, name: &str) -> Option<Option<ValueType>> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(value) = scope.get(name) {
+                return Some(*value);
+            }
+        }
+        None
+    }
+
+    fn insert_symbol(&mut self, name: String, value: Option<ValueType>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, value);
+        }
+    }
+
+    fn add_point(&mut self, name: &str, value: ValueType) {
+        let point_index = self.points.len() as u32;
+        self.points.push(TracePoint {
+            result_id: point_index,
+            instruction: self.current_instruction.clone(),
+            kind: value.kind(),
+            components: value.components,
+        });
+        self.pending.push(PendingPoint {
+            offset: self.current_offset,
+            point_index,
+            variable_type: value,
+            variable: name.to_owned(),
+        });
+    }
+
+    fn parse_block(&mut self, start: usize, end: usize) -> Result<()> {
+        self.scopes.push(BTreeMap::new());
+        self.parse_range(start, end)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn parse_range(&mut self, start: usize, end: usize) -> Result<()> {
+        let mut index = start;
+        while index < end {
+            let text = self.text(index);
+            if text == "case" || text == "default" {
+                let mut cursor = index + 1;
+                while cursor < end && self.text(cursor) != ":" {
+                    cursor += 1;
+                }
+                index = (cursor + 1).min(end);
+                continue;
+            }
+            if self.tokens[index].kind == TokenKind::Ident
+                && index + 1 < end
+                && self.text(index + 1) == ":"
+            {
+                index += 2;
+                continue;
+            }
+            let next = self.parse_statement(index, end, true)?;
+            if next <= index {
+                return Err(Error::MslMalformed("statement parser did not advance"));
+            }
+            index = next;
+        }
+        Ok(())
+    }
+
+    fn statement_end(&self, start: usize, end: usize) -> Result<usize> {
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut index = start;
+        while index < end {
+            match self.text(index) {
+                "(" => paren += 1,
+                ")" => paren -= 1,
+                "[" => bracket += 1,
+                "]" => bracket -= 1,
+                "{" => brace += 1,
+                "}" => {
+                    if brace == 0 && paren == 0 && bracket == 0 {
+                        return Err(Error::MslMalformed("statement misses a semicolon"));
+                    }
+                    brace -= 1;
+                }
+                ";" if paren == 0 && bracket == 0 && brace == 0 => return Ok(index),
+                _ => {}
+            }
+            index += 1;
+        }
+        Err(Error::MslMalformed("statement misses a semicolon"))
+    }
+
+    fn parse_statement(&mut self, start: usize, end: usize, trace_insert: bool) -> Result<usize> {
+        if start >= end {
+            return Ok(end);
+        }
+        let text = self.text(start);
+        if text == "{" {
+            let close = find_matching(self.source, self.tokens, start, "{", "}")
+                .ok_or(Error::MslMalformed("unterminated block"))?;
+            if close > end {
+                return Err(Error::MslMalformed("block extends past its parent"));
+            }
+            self.parse_block(start + 1, close)?;
+            return Ok(close + 1);
+        }
+        if text == ";" {
+            return Ok(start + 1);
+        }
+        if text == "if" {
+            let open = start + 1;
+            if open >= end || self.text(open) != "(" {
+                return Err(Error::MslMalformed("if statement misses its condition"));
+            }
+            let close = find_matching(self.source, self.tokens, open, "(", ")")
+                .ok_or(Error::MslMalformed("unterminated if condition"))?;
+            let mut next = self.parse_substatement(close + 1, end)?;
+            if next < end && self.text(next) == "else" {
+                next = self.parse_substatement(next + 1, end)?;
+            }
+            return Ok(next);
+        }
+        if text == "while" || text == "switch" {
+            let open = start + 1;
+            if open >= end || self.text(open) != "(" {
+                return Err(Error::MslMalformed(
+                    "control statement misses its condition",
+                ));
+            }
+            let close = find_matching(self.source, self.tokens, open, "(", ")")
+                .ok_or(Error::MslMalformed("unterminated control condition"))?;
+            return self.parse_substatement(close + 1, end);
+        }
+        if text == "for" {
+            let open = start + 1;
+            if open >= end || self.text(open) != "(" {
+                return Err(Error::MslMalformed("for statement misses its header"));
+            }
+            let close = find_matching(self.source, self.tokens, open, "(", ")")
+                .ok_or(Error::MslMalformed("unterminated for header"))?;
+            self.scopes.push(BTreeMap::new());
+            let header_end = self.find_top_level_semicolon(open + 1, close);
+            if let Some(first_semicolon) = header_end {
+                let init: Vec<usize> = (open + 1..first_semicolon).collect();
+                if !init.is_empty() {
+                    let _ = self.analyze_declaration(&init, false)?;
+                }
+            }
+            let next = self.parse_substatement(close + 1, end);
+            self.scopes.pop();
+            return next;
+        }
+        if text == "do" {
+            let mut next = self.parse_substatement(start + 1, end)?;
+            if next >= end || self.text(next) != "while" {
+                return Err(Error::MslMalformed("do statement misses while"));
+            }
+            next += 1;
+            if next >= end || self.text(next) != "(" {
+                return Err(Error::MslMalformed("do statement misses condition"));
+            }
+            let close = find_matching(self.source, self.tokens, next, "(", ")")
+                .ok_or(Error::MslMalformed("unterminated do condition"))?;
+            let mut cursor = close + 1;
+            if cursor < end && self.text(cursor) == ";" {
+                cursor += 1;
+            }
+            return Ok(cursor);
+        }
+        if text == "return" {
+            let semicolon = self.statement_end(start, end)?;
+            return Ok(semicolon + 1);
+        }
+        let semicolon = self.statement_end(start, end)?;
+        let indices: Vec<usize> = (start..semicolon).collect();
+        self.analyze_statement(&indices, semicolon, trace_insert)?;
+        Ok(semicolon + 1)
+    }
+
+    fn find_top_level_semicolon(&self, start: usize, end: usize) -> Option<usize> {
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut angle = 0i32;
+        for index in start..end {
+            match self.text(index) {
+                "(" => paren += 1,
+                ")" => paren -= 1,
+                "[" => bracket += 1,
+                "]" => bracket -= 1,
+                "{" => brace += 1,
+                "}" => brace -= 1,
+                "<" => angle += 1,
+                ">" if angle > 0 => angle -= 1,
+                ";" if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                    return Some(index);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn parse_substatement(&mut self, start: usize, end: usize) -> Result<usize> {
+        if start >= end {
+            return Ok(end);
+        }
+        if self.text(start) == "{" {
+            return self.parse_statement(start, end, false);
+        }
+        self.scopes.push(BTreeMap::new());
+        let next = self.parse_statement(start, end, false);
+        self.scopes.pop();
+        next
+    }
+
+    fn analyze_statement(
+        &mut self,
+        indices: &[usize],
+        semicolon: usize,
+        trace_insert: bool,
+    ) -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        self.current_instruction = normalize_statement(
+            self.source,
+            self.tokens[indices[0]].start,
+            self.tokens[semicolon].end,
+        );
+        self.current_offset = self.tokens[semicolon].end;
+        let declaration = self.analyze_declaration(indices, trace_insert)?;
+        if declaration {
+            return Ok(());
+        }
+        if let Some((name, value)) = self.analyze_assignment(indices)
+            && trace_insert
+        {
+            self.add_point(&name, value);
+        }
+        Ok(())
+    }
+
+    fn analyze_assignment(&self, indices: &[usize]) -> Option<(String, ValueType)> {
+        let texts: Vec<&str> = indices.iter().map(|index| self.text(*index)).collect();
+        if texts.len() >= 2
+            && matches!(texts[0], "++" | "--")
+            && self.tokens[indices[1]].kind == TokenKind::Ident
+        {
+            let name = texts[1];
+            if let Some(Some(value)) = self.lookup(name) {
+                return Some((name.to_owned(), value));
+            }
+        }
+        if texts.len() == 2
+            && matches!(texts[1], "++" | "--")
+            && self.tokens[indices[0]].kind == TokenKind::Ident
+        {
+            let name = texts[0];
+            if let Some(Some(value)) = self.lookup(name) {
+                return Some((name.to_owned(), value));
+            }
+        }
+        if self.tokens[indices[0]].kind != TokenKind::Ident {
+            return None;
+        }
+        let name = texts[0];
+        let Some(Some(value)) = self.lookup(name) else {
+            return None;
+        };
+        if indices.len() < 3 {
+            return None;
+        }
+        let direct = matches!(
+            texts[1],
+            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+        );
+        if direct && indices.len() > 2 {
+            return Some((name.to_owned(), value));
+        }
+        if texts[1] == "."
+            && indices.len() >= 5
+            && self.tokens[indices[2]].kind == TokenKind::Ident
+            && !texts[2].is_empty()
+            && (texts[2]
+                .chars()
+                .all(|ch| matches!(ch, 'x' | 'y' | 'z' | 'w'))
+                || texts[2]
+                    .chars()
+                    .all(|ch| matches!(ch, 'r' | 'g' | 'b' | 'a')))
+            && matches!(
+                texts[3],
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+            )
+        {
+            return Some((name.to_owned(), value));
+        }
+        None
+    }
+
+    fn analyze_declaration(&mut self, indices: &[usize], trace_insert: bool) -> Result<bool> {
+        let start = indices[0];
+        let end = *indices.last().expect("indices are not empty") + 1;
+        let Some((value, mut cursor)) = parse_type(self.source, self.tokens, start, end) else {
+            return Ok(false);
+        };
+        let mut pointer = false;
+        while cursor < end {
+            let text = self.text(cursor);
+            if matches!(text, "*" | "&" | "&&") {
+                pointer = true;
+                cursor += 1;
+                continue;
+            }
+            if is_qualifier(text) {
+                cursor += 1;
+                continue;
+            }
+            break;
+        }
+        if cursor >= end || self.tokens[cursor].kind != TokenKind::Ident {
+            return Ok(false);
+        }
+        let mut parsed: Vec<(String, Option<ValueType>)> = Vec::new();
+        let mut candidates: Vec<(String, ValueType)> = Vec::new();
+        loop {
+            if cursor >= end {
+                break;
+            }
+            if self.tokens[cursor].kind != TokenKind::Ident {
+                return Ok(false);
+            }
+            let name = self.text(cursor).to_owned();
+            cursor += 1;
+            let mut declarator_pointer = pointer;
+            let mut is_array = false;
+            while cursor < end {
+                let text = self.text(cursor);
+                if text == "*" || text == "&" || text == "&&" {
+                    declarator_pointer = true;
+                    cursor += 1;
+                    continue;
+                }
+                if text == "[" {
+                    is_array = true;
+                    let mut depth = 0i32;
+                    while cursor < end {
+                        match self.text(cursor) {
+                            "[" => depth += 1,
+                            "]" => {
+                                depth -= 1;
+                                cursor += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        cursor += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            let mut has_init = false;
+            if cursor < end {
+                let text = self.text(cursor);
+                if text == "=" {
+                    has_init = true;
+                    cursor += 1;
+                    let mut paren = 0i32;
+                    let mut bracket = 0i32;
+                    let mut brace = 0i32;
+                    while cursor < end {
+                        match self.text(cursor) {
+                            "(" => paren += 1,
+                            ")" => paren -= 1,
+                            "[" => bracket += 1,
+                            "]" => bracket -= 1,
+                            "{" => brace += 1,
+                            "}" => brace -= 1,
+                            "," if paren == 0 && bracket == 0 && brace == 0 => break,
+                            _ => {}
+                        }
+                        cursor += 1;
+                    }
+                } else if text == "{" {
+                    has_init = true;
+                    let mut depth = 0i32;
+                    while cursor < end {
+                        match self.text(cursor) {
+                            "{" => depth += 1,
+                            "}" => {
+                                depth -= 1;
+                                cursor += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        cursor += 1;
+                    }
+                } else if text == "(" {
+                    let mut depth = 0i32;
+                    while cursor < end {
+                        match self.text(cursor) {
+                            "(" => depth += 1,
+                            ")" => {
+                                depth -= 1;
+                                cursor += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+            let traceable = !declarator_pointer && !is_array;
+            parsed.push((name.clone(), traceable.then_some(value)));
+            if has_init && traceable {
+                candidates.push((name, value));
+            }
+            if cursor < end {
+                if self.text(cursor) != "," {
+                    return Ok(false);
+                }
+                cursor += 1;
+                if cursor >= end || self.tokens[cursor].kind != TokenKind::Ident {
+                    return Ok(false);
+                }
+            }
+        }
+        for (name, value) in &parsed {
+            self.insert_symbol(name.clone(), *value);
+        }
+        if trace_insert {
+            for (name, value) in candidates {
+                self.add_point(&name, value);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn emit_store(out: &mut String, base_index: u32, expression: &str) {
+    let _ = writeln!(
+        out,
+        "  __lampas_trace_buffer[__lampas_trace_base + {base_index}u] = {expression};"
+    );
+}
+
+fn emit_point_code(
+    out: &mut String,
+    point_index: usize,
+    variable: &str,
+    value_type: ValueType,
+    capacity: u32,
+) -> Result<()> {
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "  if (__lampas_trace_match && __lampas_trace_count <= {capacity}u) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    metal::uint __lampas_trace_slot = __lampas_trace_count < {capacity}u ? __lampas_trace_count : {capacity}u;"
+    );
+    let _ = writeln!(
+        out,
+        "    metal::uint __lampas_trace_base = __lampas_trace_slot * {}u;",
+        RECORD_WORDS
+    );
+    emit_store(out, 0, &format!("{point_index}u"));
+    let letters = ["x", "y", "z", "w"];
+    let mut word = PAYLOAD_WORD;
+    for component in 0..value_type.components {
+        let expression = if value_type.components == 1 {
+            variable.to_owned()
+        } else {
+            format!("{variable}.{}", letters[component as usize])
+        };
+        match value_type.scalar {
+            SourceScalar::Bool => {
+                emit_store(out, word, &format!("(({expression}) ? 1u : 0u)"));
+                word += 1;
+            }
+            SourceScalar::UnsignedInt => {
+                emit_store(out, word, &format!("metal::uint({expression})"));
+                word += 1;
+            }
+            SourceScalar::SignedInt => {
+                emit_store(
+                    out,
+                    word,
+                    &format!("as_type<metal::uint>(int({expression}))"),
+                );
+                word += 1;
+            }
+            SourceScalar::Float | SourceScalar::Half => {
+                emit_store(
+                    out,
+                    word,
+                    &format!("as_type<metal::uint>(float({expression}))"),
+                );
+                word += 1;
+            }
+            SourceScalar::Long | SourceScalar::Ulong => {
+                let temp = format!("__lampas_trace_bits_{point_index}_{component}");
+                let _ = writeln!(out, "    metal::ulong {temp} = metal::ulong({expression});");
+                emit_store(out, word, &format!("metal::uint({temp})"));
+                emit_store(out, word + 1, &format!("metal::uint({temp} >> 32u)"));
+                word += 2;
+            }
+        }
+    }
+    let _ = writeln!(out, "    __lampas_trace_count = __lampas_trace_count + 1u;");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "}}");
+    Ok(())
+}
+
+fn expect_stage_invocation(stage: TraceStage, invocation: Invocation) -> Result<()> {
+    let matches_stage = matches!(
+        (stage, invocation),
+        (TraceStage::Vertex, Invocation::Vertex { .. })
+            | (TraceStage::Fragment, Invocation::Fragment { .. })
+            | (TraceStage::Compute, Invocation::Compute { .. })
+    );
+    if matches_stage {
+        Ok(())
+    } else {
+        Err(Error::MslUnsupported(
+            "shader trace invocation does not match its shader stage".to_owned(),
+        ))
+    }
+}
+
+pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
+    if config.capacity == 0 || config.capacity > MAX_CAPACITY {
+        return Err(Error::TraceCapacity {
+            capacity: config.capacity,
+            max: MAX_CAPACITY,
+        });
+    }
+    if !matches!(
+        config.stage,
+        TraceStage::Vertex | TraceStage::Fragment | TraceStage::Compute
+    ) {
+        return Err(Error::MslUnsupported(format!(
+            "Metal shader trace does not support {} shaders",
+            config.stage.name()
+        )));
+    }
+    expect_stage_invocation(config.stage, config.invocation)?;
+    let tokens = lex(source)?;
+    let structs = collect_structs(source, &tokens)?;
+    let found = find_function(source, &tokens, &config.function, config.stage)?;
+    if found.has_void_only {
+        return Err(Error::MslUnsupported(
+            "entry function has a void parameter list".to_owned(),
+        ));
+    }
+    let mut used = BTreeSet::new();
+    for param in &found.params {
+        for attribute in &param.attributes {
+            if attribute.name == "buffer"
+                && let Some(value) = attribute.numbers.first()
+            {
+                used.insert(*value);
+            }
+        }
+    }
+    used.extend(config.reserved_buffers.iter().copied());
+    let buffer_index = choose_buffer_index(&used)?;
+    let mut added_params = vec![format!(
+        "device metal::uint* __lampas_trace_buffer [[buffer({buffer_index})]]"
+    )];
+    let guard = match (&config.invocation, config.stage) {
+        (Invocation::Vertex { vertex, instance }, TraceStage::Vertex) => {
+            let vertex_param = found
+                .params
+                .iter()
+                .find(|param| param_has(param, "vertex_id").is_some());
+            let instance_param = found
+                .params
+                .iter()
+                .find(|param| param_has(param, "instance_id").is_some());
+            let vertex_expr = match vertex_param {
+                Some(param) => param_expression(param),
+                None => {
+                    let name = "__lampas_trace_vertex_id".to_owned();
+                    added_params.push(format!("metal::uint {name} [[vertex_id]]"));
+                    name
+                }
+            };
+            let instance_expr = match instance_param {
+                Some(param) => param_expression(param),
+                None => {
+                    let name = "__lampas_trace_instance_id".to_owned();
+                    added_params.push(format!("metal::uint {name} [[instance_id]]"));
+                    name
+                }
+            };
+            format!(
+                "(metal::uint({vertex_expr}) == {vertex}u && metal::uint({instance_expr}) == {instance}u)"
+            )
+        }
+        (Invocation::Fragment { x, y }, TraceStage::Fragment) => {
+            let mut position_expr = None;
+            for param in &found.params {
+                if param_has(param, "position").is_some() {
+                    position_expr = Some(param_expression(param));
+                    break;
+                }
+                if param_has(param, "stage_in").is_some() {
+                    let type_name = param
+                        .type_indices
+                        .iter()
+                        .rev()
+                        .filter_map(|index| {
+                            let token = tokens[*index];
+                            (token.kind == TokenKind::Ident && !is_qualifier(token.text(source)))
+                                .then(|| token.text(source))
+                        })
+                        .find(|name| *name != "metal");
+                    if let Some(type_name) = type_name
+                        && let Some(definition) = structs.get(type_name)
+                        && let Some((field, _)) =
+                            definition.fields.iter().find(|(_, attributes)| {
+                                attributes
+                                    .iter()
+                                    .any(|attribute| attribute.name == "position")
+                            })
+                    {
+                        position_expr = Some(format!("{}.{field}", param.name));
+                        break;
+                    }
+                }
+            }
+            let position_expr = match position_expr {
+                Some(expression) => expression,
+                None => {
+                    let name = "__lampas_trace_position".to_owned();
+                    added_params.push(format!("metal::float4 {name} [[position]]"));
+                    name
+                }
+            };
+            let x0 = float_literal(*x as f32);
+            let x1 = float_literal(*x as f32 + 1.0);
+            let y0 = float_literal(*y as f32);
+            let y1 = float_literal(*y as f32 + 1.0);
+            format!(
+                "((({position_expr}).x >= {x0} && ({position_expr}).x < {x1}) && (({position_expr}).y >= {y0} && ({position_expr}).y < {y1}))"
+            )
+        }
+        (Invocation::Compute { x, y, z }, TraceStage::Compute) => {
+            let target = [*x, *y, *z];
+            let (expr, components) = if let Some(param) = found
+                .params
+                .iter()
+                .find(|param| param_has(param, "thread_position_in_grid").is_some())
+            {
+                (
+                    param_expression(param),
+                    parse_builtin_components(source, &tokens, param),
+                )
+            } else {
+                let name = "__lampas_trace_gid".to_owned();
+                added_params.push(format!("metal::uint3 {name} [[thread_position_in_grid]]"));
+                (name, 3)
+            };
+            let letters = ["x", "y", "z"];
+            let mut conditions = Vec::new();
+            for (component, value) in target.iter().enumerate() {
+                if (component as u32) < components {
+                    let reference = if components == 1 {
+                        expr.clone()
+                    } else {
+                        format!("({expr}).{}", letters[component])
+                    };
+                    conditions.push(format!("metal::uint({reference}) == {value}u"));
+                } else if *value != 0 {
+                    conditions.push("(1u == 0u)".to_owned());
+                }
+            }
+            format!("({})", conditions.join(" && "))
+        }
+        _ => {
+            return Err(Error::MslUnsupported(
+                "shader trace invocation does not match its shader stage".to_owned(),
+            ));
+        }
+    };
+
+    let params_empty = found.params.is_empty();
+    let param_insertion = if params_empty {
+        added_params.join(", ")
+    } else {
+        format!(", {}", added_params.join(", "))
+    };
+    let mut token_edits: Vec<(usize, String)> = Vec::new();
+    token_edits.push((0, "#include <metal_stdlib>\n".to_owned()));
+    token_edits.push((tokens[found.param_close].start, param_insertion));
+    token_edits.push((
+        tokens[found.body_open].end,
+        format!("\nmetal::uint __lampas_trace_count = 0u;\nbool __lampas_trace_match = {guard};\n"),
+    ));
+
+    let mut instrumenter = Instrumenter {
+        source,
+        tokens: &tokens,
+        current_instruction: String::new(),
+        current_offset: 0,
+        scopes: vec![BTreeMap::new()],
+        points: Vec::new(),
+        pending: Vec::new(),
+    };
+    for param in &found.params {
+        instrumenter.insert_symbol(param.name.clone(), None);
+    }
+    instrumenter.parse_range(found.body_open + 1, found.body_close)?;
+    if instrumenter.points.is_empty() {
+        return Err(Error::MslUnsupported(format!(
+            "shader function {} has no traceable scalar values",
+            config.function
+        )));
+    }
+    let points = instrumenter.points;
+    let mut point_edits: Vec<(usize, u32, String)> = Vec::new();
+    for pending in &instrumenter.pending {
+        let mut code = String::new();
+        emit_point_code(
+            &mut code,
+            pending.point_index as usize,
+            &pending.variable,
+            pending.variable_type,
+            config.capacity,
+        )?;
+        point_edits.push((pending.offset, pending.point_index, code));
+    }
+    point_edits.sort_by_key(|(offset, point_index, _)| (*offset, *point_index));
+    token_edits.extend(
+        point_edits
+            .into_iter()
+            .map(|(offset, _, code)| (offset, code)),
+    );
+    token_edits.sort_by_key(|(offset, _)| *offset);
+    let mut output = String::with_capacity(
+        source.len()
+            + token_edits
+                .iter()
+                .map(|(_, text)| text.len())
+                .sum::<usize>(),
+    );
+    let mut cursor = 0usize;
+    for (offset, text) in token_edits {
+        if offset < cursor {
+            return Err(Error::MslMalformed("overlapping instrumentation edits"));
+        }
+        output.push_str(&source[cursor..offset]);
+        output.push_str(&text);
+        cursor = offset;
+    }
+    output.push_str(&source[cursor..]);
+    Ok(Instrumented {
+        source: output,
+        points,
+        buffer_index,
+        capacity: config.capacity,
+    })
+}

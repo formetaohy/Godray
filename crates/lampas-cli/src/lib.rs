@@ -46,8 +46,6 @@ pub enum Error {
     Direct3DUnsupported { command: &'static str },
     #[error("Direct3D 11 captures do not support {command} yet")]
     Direct3D11Unsupported { command: &'static str },
-    #[error("Metal captures do not support {command} yet")]
-    MetalUnsupported { command: &'static str },
     #[error("replay raised {count} Metal validation error(s):\n{messages}")]
     MetalValidation { count: usize, messages: String },
     #[error("io: {0}")]

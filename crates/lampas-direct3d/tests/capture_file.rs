@@ -101,6 +101,7 @@ fn sample_records() -> Vec<md::Record> {
                     sample_quality: 0,
                     layout: 0,
                     layout_guid: None,
+                    sampler_feedback_mip_region: [0, 0, 0],
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -350,6 +351,7 @@ fn direct3d12_overrides_validate_and_replace_shaders_and_event_content() {
             sample_quality: 0,
             layout: 0,
             layout_guid: None,
+            sampler_feedback_mip_region: [0, 0, 0],
         }),
         placement: md::ResourcePlacement::Committed,
     };

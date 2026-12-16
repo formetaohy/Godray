@@ -918,6 +918,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
                     sample_quality: 0,
                     layout: 0,
                     layout_guid: None,
+                    sampler_feedback_mip_region: [1, 1, 1],
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -1019,6 +1020,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
         &reply,
         "resource 3 kind texture2d extent 2x2x1 mips 1 format 0x1c",
     );
+    assert_success(&reply, "resource 3 sampler-feedback-mip-region 1x1x1");
     assert_success(&reply, "resources 1");
     let reply = run_command(format!("resources {quoted_capture} --kind buffer"));
     assert_success(&reply, "resources 0");
@@ -1132,6 +1134,7 @@ fn direct3d_content_recombines_multiplanar_planes() {
                     sample_quality: 0,
                     layout: 0,
                     layout_guid: None,
+                    sampler_feedback_mip_region: [0, 0, 0],
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -1757,6 +1760,7 @@ fn direct3d_reports_guid_texture_layout_resources() {
                     sample_quality: 0,
                     layout: md::TEXTURE_LAYOUT_GUID,
                     layout_guid: Some(guid),
+                    sampler_feedback_mip_region: [0, 0, 0],
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -1849,6 +1853,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
                     sample_quality: 0,
                     layout: 0,
                     layout_guid: None,
+                    sampler_feedback_mip_region: [0, 0, 0],
                 }),
                 placement: md::ResourcePlacement::Committed,
             },
@@ -2166,6 +2171,7 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
                 sample_quality: 0,
                 layout: 0,
                 layout_guid: None,
+                sampler_feedback_mip_region: [0, 0, 0],
             }),
             placement: md::ResourcePlacement::Committed,
         },

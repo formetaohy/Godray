@@ -993,6 +993,16 @@ fn resources_text(
                         guid_text(guid)
                     );
                 }
+                if let Some(region) = texture.mip_region() {
+                    let _ = writeln!(
+                        out,
+                        "resource {} sampler-feedback-mip-region {}x{}x{}",
+                        resource.id.raw(),
+                        region[0],
+                        region[1],
+                        region[2]
+                    );
+                }
             }
         }
         count += 1;

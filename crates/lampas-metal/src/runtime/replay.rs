@@ -8,6 +8,7 @@ use std::time::Instant;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
+use lampas_shader::trace::{RECORD_BYTES, TraceStage};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSRange, NSString, NSURL};
@@ -491,6 +492,17 @@ struct ReplayMtl4 {
     compute: Option<ObjectId>,
 }
 
+struct TraceState {
+    event: u32,
+    stage: TraceStage,
+    buffer_index: usize,
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    function: Retained<ProtocolObject<dyn MTLFunction>>,
+    render_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    compute_pipeline: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+}
+
 struct Replay {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -506,6 +518,7 @@ struct Replay {
     depth_stencil_states: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     samplers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLSamplerState>>>,
     mtl4: RefCell<ReplayMtl4>,
+    trace: RefCell<Option<TraceState>>,
 }
 
 impl Replay {
@@ -529,6 +542,7 @@ impl Replay {
             depth_stencil_states: BTreeMap::new(),
             samplers: BTreeMap::new(),
             mtl4: RefCell::new(ReplayMtl4::default()),
+            trace: RefCell::new(None),
         };
         let device = replay.device.clone();
         for (&id, library) in &capture.libraries {
@@ -685,76 +699,7 @@ impl Replay {
             }
         }
         for (&id, pipeline) in &capture.render_pipelines {
-            let descriptor = MTLRenderPipelineDescriptor::new();
-            let vertex = replay
-                .functions
-                .get(&pipeline.vertex_function)
-                .ok_or_else(|| {
-                    metal(format!(
-                        "Metal render pipeline {} references missing vertex function {}",
-                        id.raw(),
-                        pipeline.vertex_function.raw()
-                    ))
-                })?;
-            descriptor.setVertexFunction(Some(vertex));
-            if let Some(fragment) = pipeline.fragment_function {
-                let fragment = replay.functions.get(&fragment).ok_or_else(|| {
-                    metal(format!(
-                        "Metal render pipeline {} references a missing fragment function",
-                        id.raw()
-                    ))
-                })?;
-                descriptor.setFragmentFunction(Some(fragment));
-            }
-            if let Some(vertex_descriptor) = &pipeline.vertex_descriptor {
-                let vertex_descriptor = build_vertex_descriptor(vertex_descriptor)?;
-                descriptor.setVertexDescriptor(Some(&vertex_descriptor));
-            }
-            let attachments = descriptor.colorAttachments();
-            for (index, attachment) in pipeline.color_attachments.iter().enumerate() {
-                if let Some(attachment) = attachment {
-                    let descriptor_attachment =
-                        unsafe { attachments.objectAtIndexedSubscript(index) };
-                    descriptor_attachment
-                        .setPixelFormat(MTLPixelFormat(attachment.pixel_format as usize));
-                    descriptor_attachment.setBlendingEnabled(attachment.blending_enabled);
-                    descriptor_attachment.setSourceRGBBlendFactor(MTLBlendFactor(
-                        attachment.source_rgb_blend_factor as usize,
-                    ));
-                    descriptor_attachment.setDestinationRGBBlendFactor(MTLBlendFactor(
-                        attachment.destination_rgb_blend_factor as usize,
-                    ));
-                    descriptor_attachment.setRgbBlendOperation(MTLBlendOperation(
-                        attachment.rgb_blend_operation as usize,
-                    ));
-                    descriptor_attachment.setSourceAlphaBlendFactor(MTLBlendFactor(
-                        attachment.source_alpha_blend_factor as usize,
-                    ));
-                    descriptor_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor(
-                        attachment.destination_alpha_blend_factor as usize,
-                    ));
-                    descriptor_attachment.setAlphaBlendOperation(MTLBlendOperation(
-                        attachment.alpha_blend_operation as usize,
-                    ));
-                    descriptor_attachment
-                        .setWriteMask(MTLColorWriteMask(attachment.write_mask as usize));
-                }
-            }
-            if let Some(format) = pipeline.depth_attachment_format {
-                descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format as usize));
-            }
-            if let Some(format) = pipeline.stencil_attachment_format {
-                descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat(format as usize));
-            }
-            unsafe {
-                descriptor.setRasterSampleCount(pipeline.sample_count.max(1) as usize);
-                descriptor.setInputPrimitiveTopology(MTLPrimitiveTopologyClass(
-                    pipeline.input_primitive_topology as usize,
-                ));
-            }
-            descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
-            descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
-            descriptor.setSupportIndirectCommandBuffers(pipeline.support_indirect_command_buffers);
+            let descriptor = replay.build_render_pipeline_descriptor(id, pipeline, None)?;
             let created = device
                 .newRenderPipelineStateWithDescriptor_error(&descriptor)
                 .map_err(|error| {
@@ -830,6 +775,269 @@ impl Replay {
             replay.samplers.insert(id, created);
         }
         Ok(replay)
+    }
+
+    fn build_render_pipeline_descriptor(
+        &self,
+        id: ObjectId,
+        pipeline: &md::RenderPipelineDesc,
+        override_function: Option<(TraceStage, &ProtocolObject<dyn MTLFunction>)>,
+    ) -> Result<Retained<MTLRenderPipelineDescriptor>, file::Error> {
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        match override_function {
+            Some((TraceStage::Vertex, function)) => {
+                descriptor.setVertexFunction(Some(function));
+            }
+            _ => {
+                let vertex = self
+                    .functions
+                    .get(&pipeline.vertex_function)
+                    .ok_or_else(|| {
+                        metal(format!(
+                            "Metal render pipeline {} references missing vertex function {}",
+                            id.raw(),
+                            pipeline.vertex_function.raw()
+                        ))
+                    })?;
+                descriptor.setVertexFunction(Some(&**vertex));
+            }
+        }
+        match override_function {
+            Some((TraceStage::Fragment, function)) => {
+                descriptor.setFragmentFunction(Some(function));
+            }
+            _ => {
+                if let Some(fragment) = pipeline.fragment_function {
+                    let fragment = self.functions.get(&fragment).ok_or_else(|| {
+                        metal(format!(
+                            "Metal render pipeline {} references a missing fragment function",
+                            id.raw()
+                        ))
+                    })?;
+                    descriptor.setFragmentFunction(Some(&**fragment));
+                }
+            }
+        }
+        if let Some(vertex_descriptor) = &pipeline.vertex_descriptor {
+            let vertex_descriptor = build_vertex_descriptor(vertex_descriptor)?;
+            descriptor.setVertexDescriptor(Some(&vertex_descriptor));
+        }
+        let attachments = descriptor.colorAttachments();
+        for (index, attachment) in pipeline.color_attachments.iter().enumerate() {
+            if let Some(attachment) = attachment {
+                let descriptor_attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+                descriptor_attachment
+                    .setPixelFormat(MTLPixelFormat(attachment.pixel_format as usize));
+                descriptor_attachment.setBlendingEnabled(attachment.blending_enabled);
+                descriptor_attachment.setSourceRGBBlendFactor(MTLBlendFactor(
+                    attachment.source_rgb_blend_factor as usize,
+                ));
+                descriptor_attachment.setDestinationRGBBlendFactor(MTLBlendFactor(
+                    attachment.destination_rgb_blend_factor as usize,
+                ));
+                descriptor_attachment.setRgbBlendOperation(MTLBlendOperation(
+                    attachment.rgb_blend_operation as usize,
+                ));
+                descriptor_attachment.setSourceAlphaBlendFactor(MTLBlendFactor(
+                    attachment.source_alpha_blend_factor as usize,
+                ));
+                descriptor_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor(
+                    attachment.destination_alpha_blend_factor as usize,
+                ));
+                descriptor_attachment.setAlphaBlendOperation(MTLBlendOperation(
+                    attachment.alpha_blend_operation as usize,
+                ));
+                descriptor_attachment
+                    .setWriteMask(MTLColorWriteMask(attachment.write_mask as usize));
+            }
+        }
+        if let Some(format) = pipeline.depth_attachment_format {
+            descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format as usize));
+        }
+        if let Some(format) = pipeline.stencil_attachment_format {
+            descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat(format as usize));
+        }
+        unsafe {
+            descriptor.setRasterSampleCount(pipeline.sample_count.max(1) as usize);
+            descriptor.setInputPrimitiveTopology(MTLPrimitiveTopologyClass(
+                pipeline.input_primitive_topology as usize,
+            ));
+        }
+        descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
+        descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
+        descriptor.setSupportIndirectCommandBuffers(pipeline.support_indirect_command_buffers);
+        Ok(descriptor)
+    }
+
+    fn prepare_trace(
+        &self,
+        capture: &file::Capture,
+        plan: &crate::trace::TracePlan,
+    ) -> Result<(), file::Error> {
+        let source = NSString::from_str(&plan.instrumented_source);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&source, None)
+            .map_err(|error| {
+                metal(format!(
+                    "Metal shader trace compilation failed: {}",
+                    ns_error(&error)
+                ))
+            })?;
+        let function = capture.functions.get(&plan.shader).ok_or_else(|| {
+            metal(format!(
+                "Metal shader trace references missing function {}",
+                plan.shader.raw()
+            ))
+        })?;
+        let name = NSString::from_str(&function.name);
+        let function = library.newFunctionWithName(&name).ok_or_else(|| {
+            metal(format!(
+                "Metal shader trace library has no function {:?}",
+                function.name
+            ))
+        })?;
+        let (render_pipeline, compute_pipeline) = match plan.stage {
+            TraceStage::Vertex | TraceStage::Fragment => {
+                let pipeline_desc =
+                    capture
+                        .render_pipelines
+                        .get(&plan.pipeline)
+                        .ok_or_else(|| {
+                            metal(format!(
+                                "Metal shader trace references missing render pipeline {}",
+                                plan.pipeline.raw()
+                            ))
+                        })?;
+                let descriptor = self.build_render_pipeline_descriptor(
+                    plan.pipeline,
+                    pipeline_desc,
+                    Some((plan.stage, &*function)),
+                )?;
+                let pipeline = self
+                    .device
+                    .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal shader trace pipeline {} could not be recreated: {}",
+                            plan.pipeline.raw(),
+                            ns_error(&error)
+                        ))
+                    })?;
+                (Some(pipeline), None)
+            }
+            TraceStage::Compute => {
+                let pipeline = self
+                    .device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal shader trace pipeline {} could not be recreated: {}",
+                            plan.pipeline.raw(),
+                            ns_error(&error)
+                        ))
+                    })?;
+                (None, Some(pipeline))
+            }
+            _ => {
+                return Err(metal(format!(
+                    "Metal shader trace does not support {} shaders",
+                    plan.stage.name()
+                )));
+            }
+        };
+        let capacity = usize::try_from(plan.capacity)
+            .map_err(|_| metal("Metal shader trace capacity exceeds addressable memory"))?;
+        let length = capacity
+            .checked_add(1)
+            .and_then(|slots| slots.checked_mul(RECORD_BYTES as usize))
+            .ok_or_else(|| metal("Metal shader trace buffer size overflows address space"))?;
+        let buffer = self
+            .device
+            .newBufferWithLength_options(length, MTLResourceOptions(0))
+            .ok_or_else(|| metal("Metal shader trace could not allocate its output buffer"))?;
+        let pointer = buffer.contents().as_ptr() as *mut u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal shader trace output buffer has no CPU contents",
+            ));
+        }
+        unsafe {
+            std::ptr::write_bytes(pointer, 0xFF, length);
+        }
+        *self.trace.borrow_mut() = Some(TraceState {
+            event: plan.event,
+            stage: plan.stage,
+            buffer_index: plan.buffer_index as usize,
+            buffer,
+            library,
+            function,
+            render_pipeline,
+            compute_pipeline,
+        });
+        Ok(())
+    }
+
+    fn apply_trace(
+        &self,
+        encoder: &ReplayEncoder,
+        event: u32,
+        _command: &md::Command,
+    ) -> Result<(), file::Error> {
+        let trace = self.trace.borrow();
+        let Some(trace) = trace.as_ref() else {
+            return Ok(());
+        };
+        if trace.event != event {
+            return Ok(());
+        }
+        match (encoder, trace.stage) {
+            (ReplayEncoder::Render(encoder), TraceStage::Vertex) => {
+                let pipeline = trace
+                    .render_pipeline
+                    .as_ref()
+                    .ok_or_else(|| metal("Metal shader trace vertex pipeline is missing"))?;
+                encoder.setRenderPipelineState(&**pipeline);
+                unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(
+                        Some(&*trace.buffer),
+                        0,
+                        trace.buffer_index,
+                    );
+                }
+            }
+            (ReplayEncoder::Render(encoder), TraceStage::Fragment) => {
+                let pipeline = trace
+                    .render_pipeline
+                    .as_ref()
+                    .ok_or_else(|| metal("Metal shader trace fragment pipeline is missing"))?;
+                encoder.setRenderPipelineState(&**pipeline);
+                unsafe {
+                    encoder.setFragmentBuffer_offset_atIndex(
+                        Some(&*trace.buffer),
+                        0,
+                        trace.buffer_index,
+                    );
+                }
+            }
+            (ReplayEncoder::Compute(encoder), TraceStage::Compute) => {
+                let pipeline = trace
+                    .compute_pipeline
+                    .as_ref()
+                    .ok_or_else(|| metal("Metal shader trace compute pipeline is missing"))?;
+                encoder.setComputePipelineState(&**pipeline);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(&*trace.buffer), 0, trace.buffer_index);
+                }
+            }
+            _ => {
+                return Err(metal(format!(
+                    "Metal shader trace {} pipeline does not match its command encoder",
+                    trace.stage.name()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn buffer(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLBuffer>, file::Error> {
@@ -1714,6 +1922,7 @@ impl Replay {
         &self,
         encoder: &ReplayEncoder,
         command: &md::Command,
+        event: Option<u32>,
     ) -> Result<(), file::Error> {
         match command {
             md::Command::SetArgumentTableState { table, state } => {
@@ -1757,6 +1966,9 @@ impl Replay {
                 ReplayEncoder::Compute(encoder) => self.bind_compute_argument_table(encoder)?,
                 ReplayEncoder::Blit(_) | ReplayEncoder::Acceleration(_) => {}
             }
+        }
+        if let Some(event) = event {
+            self.apply_trace(encoder, event, command)?;
         }
         match (encoder, command) {
             (ReplayEncoder::Render(encoder), md::Command::SetRenderPipelineState(Some(id))) => {
@@ -2687,7 +2899,11 @@ impl Replay {
                                     metal("Metal replay could not resume a render encoder")
                                 })?;
                             for setup in history {
-                                self.apply_command(&ReplayEncoder::Render(encoder.clone()), setup)?;
+                                self.apply_command(
+                                    &ReplayEncoder::Render(encoder.clone()),
+                                    setup,
+                                    None,
+                                )?;
                             }
                             current = Some(ReplayEncoder::Render(encoder));
                         }
@@ -2700,6 +2916,7 @@ impl Replay {
                                 self.apply_command(
                                     &ReplayEncoder::Compute(encoder.clone()),
                                     setup,
+                                    None,
                                 )?;
                             }
                             current = Some(ReplayEncoder::Compute(encoder));
@@ -2809,14 +3026,18 @@ impl Replay {
                     .ok_or_else(|| {
                         metal("Metal replay could not create an acceleration structure encoder")
                     })?;
-                self.apply_command(&ReplayEncoder::Acceleration(acceleration.clone()), command)?;
+                self.apply_command(
+                    &ReplayEncoder::Acceleration(acceleration.clone()),
+                    command,
+                    None,
+                )?;
                 acceleration.endEncoding();
                 let encoder = command_buffer
                     .computeCommandEncoder()
                     .ok_or_else(|| metal("Metal replay could not resume a compute encoder"))?;
                 if let Some((_, history, _)) = context.as_ref() {
                     for setup in history {
-                        self.apply_command(&ReplayEncoder::Compute(encoder.clone()), setup)?;
+                        self.apply_command(&ReplayEncoder::Compute(encoder.clone()), setup, None)?;
                     }
                 }
                 current = Some(ReplayEncoder::Compute(encoder));
@@ -2826,7 +3047,7 @@ impl Replay {
             let Some(encoder) = current.as_ref() else {
                 return Err(metal("Metal replay saw a command outside an encoder"));
             };
-            self.apply_command(encoder, command)?;
+            self.apply_command(encoder, command, Some(event))?;
             dirty = true;
             if is_encoder_setup(command)
                 && let Some((_, history, _)) = context.as_mut()
@@ -2988,6 +3209,42 @@ pub fn replay(
         image,
         target: image_target,
     })
+}
+
+pub fn shader_trace(
+    capture: &file::Capture,
+    frame: u32,
+    plan: &crate::trace::TracePlan,
+) -> Result<Vec<u8>, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let replay = Replay::create(capture)?;
+    replay.prepare_trace(capture, plan)?;
+    replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
+    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+    let trace = replay.trace.borrow();
+    let state = trace
+        .as_ref()
+        .ok_or_else(|| metal("Metal shader trace buffer was not prepared"))?;
+    let _keepalive = (&state.library, &state.function);
+    let capacity = usize::try_from(plan.capacity)
+        .map_err(|_| metal("Metal shader trace capacity exceeds addressable memory"))?;
+    let length = capacity
+        .checked_add(1)
+        .and_then(|slots| slots.checked_mul(RECORD_BYTES as usize))
+        .ok_or_else(|| metal("Metal shader trace buffer size overflows address space"))?;
+    let pointer = state.buffer.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err(metal(
+            "Metal shader trace output buffer has no CPU contents",
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec();
+    Ok(bytes)
 }
 
 pub fn profile(

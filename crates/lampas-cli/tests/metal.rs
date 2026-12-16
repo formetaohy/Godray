@@ -702,6 +702,253 @@ fn metal_capture_reports_multisample_textures_and_indirect_commands() {
     assert!(bad.text.contains("has no sample 4"));
 }
 
+fn write_trace_capture(path: &Path) {
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs() {
+    return float4(0.0, 0.0, 0.0, 1.0);
+}
+fragment float4 fs(float4 p [[position]]) {
+    float x = p.x;
+    return float4(x);
+}
+"#;
+    let records = vec![
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 4,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: source.as_bytes().to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "fs".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(5),
+            function: md::Function {
+                library: id(3),
+                name: "vs".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(6),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(5),
+                fragment_function: Some(id(4)),
+                vertex_descriptor: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(2),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 0,
+                    render_target_height: 0,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(6))),
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 1,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![0; 4],
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: vec![0; 16],
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
+    let dir = TempDir::new("trace");
+    let capture = dir.path().join("metal.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let stage = run_command(format!(
+        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0 --stage geometry"
+    ));
+    assert_ne!(stage.code, 0);
+    let unsupported = run_command(format!("shader-trace {quoted_capture} 4 --stage geometry"));
+    assert_eq!(unsupported.code, 1);
+    assert!(
+        unsupported
+            .text
+            .contains("supports only vertex, fragment and compute"),
+        "{}",
+        unsupported.text
+    );
+    let export = run_command(format!(
+        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0 --export main"
+    ));
+    assert_eq!(export.code, 1);
+    assert!(
+        export
+            .text
+            .contains("--export is only supported for Direct3D 12 ray tracing"),
+        "{}",
+        export.text
+    );
+    let records = run_command(format!(
+        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0 --records 0"
+    ));
+    assert_eq!(records.code, 1);
+    let missing_event = run_command(format!(
+        "shader-trace {quoted_capture} 0 --stage fragment --pixel 0 0"
+    ));
+    assert_eq!(missing_event.code, 1);
+    assert!(
+        missing_event.text.contains("has no event 0"),
+        "{}",
+        missing_event.text
+    );
+    let missing_pixel = run_command(format!("shader-trace {quoted_capture} 4 --stage fragment"));
+    assert_eq!(missing_pixel.code, 1);
+    assert!(
+        missing_pixel.text.contains("requires --pixel X Y"),
+        "{}",
+        missing_pixel.text
+    );
+    let no_fragment = run_command(format!(
+        "shader-trace {quoted_capture} 4 --stage fragment --pixel 0 0"
+    ));
+    assert_eq!(no_fragment.code, 1);
+    assert!(
+        no_fragment.text.contains("has no fragment function"),
+        "{}",
+        no_fragment.text
+    );
+
+    let valid = dir.path().join("valid.lcap");
+    write_trace_capture(&valid);
+    let quoted_valid = quoted(&valid);
+    let bad_source = run_command(format!(
+        "shader-trace {quoted_valid} 3 --stage vertex --vertex 0 --instance 0"
+    ));
+    assert_eq!(bad_source.code, 1, "{}", bad_source.text);
+    assert!(
+        bad_source
+            .text
+            .contains("Metal shader trace instrumentation"),
+        "{}",
+        bad_source.text
+    );
+    assert!(
+        bad_source.text.contains("no traceable scalar values"),
+        "{}",
+        bad_source.text
+    );
+    let missing = run_command(format!(
+        "shader-trace {quoted_valid} 9 --stage fragment --pixel 0 0"
+    ));
+    assert_eq!(missing.code, 1);
+    assert!(missing.text.contains("has no event 9"), "{}", missing.text);
+    if !cfg!(target_os = "macos") {
+        let trace = run_command(format!(
+            "shader-trace {quoted_valid} 3 --stage fragment --pixel 0 0"
+        ));
+        assert_eq!(trace.code, 1, "{}", trace.text);
+        assert!(
+            trace.text.contains("only available on macOS"),
+            "{}",
+            trace.text
+        );
+    }
+}
+
 #[test]
 fn metal_replay_and_unsupported_commands_report_clearly() {
     let dir = TempDir::new("replay");

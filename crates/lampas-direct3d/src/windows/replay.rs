@@ -1562,6 +1562,10 @@ fn create_resource(
     }
     let windows_desc = resource::resource_to_windows(&effective);
     let windows_desc1 = resource::resource_to_windows1(&effective);
+    let has_mip_region = matches!(
+        &effective.kind,
+        md::ResourceKind::Texture(texture) if texture.mip_region().is_some()
+    );
     let clear = effective.clear.map(resource::clear_to_windows);
     let clear_pointer = clear.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let vtable = device_vtable(&state.device);
@@ -1702,6 +1706,50 @@ fn create_resource(
                     &mut raw,
                 )
             },
+        }
+    } else if has_mip_region {
+        let vtable8 = unsafe { &**(raw_device as *const *const ID3D12Device8_Vtbl) };
+        match effective.placement {
+            md::ResourcePlacement::Committed => {
+                let properties = resource::heap_properties(effective.heap);
+                unsafe {
+                    (vtable8.CreateCommittedResource2)(
+                        raw_device,
+                        &properties,
+                        D3D12_HEAP_FLAGS(effective.heap_flags as i32),
+                        &windows_desc1,
+                        initial_state,
+                        clear_pointer,
+                        session_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Placed { heap, offset } => {
+                let heap_ref = state
+                    .memory_heaps
+                    .get(&heap)
+                    .ok_or(Error::MissingHeap { heap: heap.raw() })?;
+                unsafe {
+                    (vtable8.CreatePlacedResource1)(
+                        raw_device,
+                        Interface::as_raw(heap_ref),
+                        offset,
+                        &windows_desc1,
+                        initial_state,
+                        clear_pointer,
+                        &ID3D12Resource::IID,
+                        &mut raw,
+                    )
+                }
+            }
+            md::ResourcePlacement::Reserved => {
+                return Err(Error::Windows(
+                    "Direct3D 12 resource with a sampler feedback mip region cannot be recreated as a reserved resource"
+                        .to_owned(),
+                ));
+            }
         }
     } else {
         match effective.placement {

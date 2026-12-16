@@ -6,6 +6,7 @@ use lampas_image::{ImageAspect, PixelFormat};
 
 pub mod file;
 pub mod layout;
+pub mod trace;
 
 #[cfg(target_os = "macos")]
 mod runtime;

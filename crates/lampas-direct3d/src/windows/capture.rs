@@ -3865,10 +3865,6 @@ unsafe extern "system" fn device_create_committed_resource3(
     if raw.is_null() {
         return result;
     }
-    let base = match desc1_to_desc(unsafe { &*desc }) {
-        Ok(base) => base,
-        Err(message) => abort_capture(&message),
-    };
     let layout = initial_layout.0 as u32;
     let castable_formats = match read_castable_formats(castable_count, castable_formats) {
         Ok(formats) => formats,
@@ -3876,8 +3872,8 @@ unsafe extern "system" fn device_create_committed_resource3(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
-    let parsed = resource::resource_from_windows(
-        &base,
+    let parsed = resource::resource_from_windows1(
+        unsafe { &*desc },
         unsafe { &*heap_properties },
         heap_flags,
         D3D12_RESOURCE_STATES(legacy_state as i32),
@@ -4142,13 +4138,6 @@ unsafe extern "system" fn device_create_placed_resource2(
     };
     let heap_desc = heap.desc;
     let protected = heap.protected_session.is_some();
-    let base = match desc1_to_desc(unsafe { &*desc }) {
-        Ok(base) => base,
-        Err(message) => {
-            drop(guard);
-            abort_capture(&message);
-        }
-    };
     let layout = initial_layout.0 as u32;
     let castable_formats = match read_castable_formats(castable_count, castable_formats) {
         Ok(formats) => formats,
@@ -4159,8 +4148,8 @@ unsafe extern "system" fn device_create_placed_resource2(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
-    let parsed = resource::resource_from_heap_placement(
-        &base,
+    let parsed = resource::resource_from_heap_placement1(
+        unsafe { &*desc },
         &heap_desc,
         D3D12_HEAP_FLAGS(0),
         D3D12_RESOURCE_STATES(legacy_state as i32),
@@ -5801,28 +5790,6 @@ unsafe extern "system" fn device_create_reserved_resource(
     result
 }
 
-fn desc1_to_desc(desc: &D3D12_RESOURCE_DESC1) -> Result<D3D12_RESOURCE_DESC, String> {
-    let region = desc.SamplerFeedbackMipRegion;
-    if region.Width != 0 || region.Height != 0 || region.Depth != 0 {
-        return Err(
-            "Direct3D 12 resource with a sampler feedback mip region is not captured yet"
-                .to_owned(),
-        );
-    }
-    Ok(D3D12_RESOURCE_DESC {
-        Dimension: desc.Dimension,
-        Alignment: desc.Alignment,
-        Width: desc.Width,
-        Height: desc.Height,
-        DepthOrArraySize: desc.DepthOrArraySize,
-        MipLevels: desc.MipLevels,
-        Format: desc.Format,
-        SampleDesc: desc.SampleDesc,
-        Layout: desc.Layout,
-        Flags: desc.Flags,
-    })
-}
-
 unsafe fn finish_committed_resource(
     guard: &mut State,
     raw: *mut c_void,
@@ -5857,23 +5824,57 @@ unsafe fn finish_committed_resource(
     wrapped
 }
 
-unsafe fn finish_placed_resource(
+unsafe fn finish_committed_resource1(
     guard: &mut State,
     raw: *mut c_void,
-    desc: &D3D12_RESOURCE_DESC,
+    desc: &D3D12_RESOURCE_DESC1,
+    heap_properties: &D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    initial_state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    protected_session: Option<ObjectId>,
+) -> *mut c_void {
+    let model_desc = match resource::resource_from_windows1(
+        desc,
+        heap_properties,
+        heap_flags,
+        initial_state,
+        clear,
+        md::ResourcePlacement::Committed,
+    ) {
+        Ok(desc) => desc,
+        Err(message) => abort_capture(&message),
+    };
+    let (_, wrapped) = unsafe {
+        register_resource(
+            guard,
+            raw,
+            model_desc,
+            false,
+            protected_session.is_some(),
+            protected_session,
+        )
+    };
+    wrapped
+}
+
+unsafe fn finish_placed_resource1(
+    guard: &mut State,
+    raw: *mut c_void,
+    desc: &D3D12_RESOURCE_DESC1,
     heap_id: ObjectId,
     offset: u64,
     initial_state: D3D12_RESOURCE_STATES,
     clear: Option<&D3D12_CLEAR_VALUE>,
 ) -> *mut c_void {
     let Some(heap_desc) = guard.heaps.get(&heap_id.raw()).map(|entry| entry.desc) else {
-        abort_capture("Direct3D 12 CreatePlacedResource referenced an unknown heap");
+        abort_capture("Direct3D 12 CreatePlacedResource1 referenced an unknown heap");
     };
     let protected = guard
         .heaps
         .get(&heap_id.raw())
         .is_some_and(|entry| entry.protected_session.is_some());
-    let model_desc = match resource::resource_from_heap_placement(
+    let model_desc = match resource::resource_from_heap_placement1(
         desc,
         &heap_desc,
         D3D12_HEAP_FLAGS(0),
@@ -6161,15 +6162,11 @@ unsafe extern "system" fn device_create_committed_resource2(
         unsafe { *output = wrapped };
         return result;
     }
-    let desc = match desc1_to_desc(unsafe { &*desc }) {
-        Ok(desc) => desc,
-        Err(message) => abort_capture(&message),
-    };
     let wrapped = unsafe {
-        finish_committed_resource(
+        finish_committed_resource1(
             &mut guard,
             raw,
-            &desc,
+            &*desc,
             &*heap_properties,
             heap_flags,
             initial_state,
@@ -6224,15 +6221,11 @@ unsafe extern "system" fn device_create_placed_resource1(
         unsafe { *output = wrapped };
         return result;
     }
-    let desc = match desc1_to_desc(unsafe { &*desc }) {
-        Ok(desc) => desc,
-        Err(message) => abort_capture(&message),
-    };
     let wrapped = unsafe {
-        finish_placed_resource(
+        finish_placed_resource1(
             &mut guard,
             raw,
-            &desc,
+            &*desc,
             heap_id,
             offset,
             initial_state,

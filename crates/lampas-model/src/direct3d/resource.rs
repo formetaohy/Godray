@@ -87,6 +87,7 @@ pub struct TextureDesc {
     pub sample_quality: u32,
     pub layout: u32,
     pub layout_guid: Option<[u8; 16]>,
+    pub sampler_feedback_mip_region: [u32; 3],
 }
 
 impl TextureDesc {
@@ -94,6 +95,10 @@ impl TextureDesc {
         (self.layout == TEXTURE_LAYOUT_GUID)
             .then_some(self.layout_guid)
             .flatten()
+    }
+
+    pub fn mip_region(&self) -> Option<[u32; 3]> {
+        (self.sampler_feedback_mip_region != [0, 0, 0]).then_some(self.sampler_feedback_mip_region)
     }
 
     fn encode(&self, writer: &mut Writer) {
@@ -114,6 +119,9 @@ impl TextureDesc {
                 }
             }
             None => writer.bool(false),
+        }
+        for component in self.sampler_feedback_mip_region {
+            writer.u32(component);
         }
     }
 
@@ -151,6 +159,7 @@ impl TextureDesc {
             sample_quality,
             layout,
             layout_guid,
+            sampler_feedback_mip_region: [reader.u32()?, reader.u32()?, reader.u32()?],
         })
     }
 }

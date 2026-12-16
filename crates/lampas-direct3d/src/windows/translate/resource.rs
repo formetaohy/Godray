@@ -106,6 +106,44 @@ pub fn resource_from_windows(
     )
 }
 
+pub fn resource_from_windows1(
+    desc: &D3D12_RESOURCE_DESC1,
+    properties: &D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    initial_state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    placement: ResourcePlacement,
+) -> Result<ResourceDesc, String> {
+    let region = desc.SamplerFeedbackMipRegion;
+    let desc2 = crate::windows::agility::ResourceDesc2 {
+        dimension: desc.Dimension.0,
+        alignment: desc.Alignment,
+        width: desc.Width,
+        height: desc.Height,
+        depth_or_array_size: desc.DepthOrArraySize,
+        mip_levels: desc.MipLevels,
+        format: desc.Format.0,
+        sample_count: desc.SampleDesc.Count,
+        sample_quality: desc.SampleDesc.Quality,
+        layout: desc.Layout.0,
+        flags: desc.Flags.0,
+        sampler_feedback_mip_region: crate::windows::agility::MipRegion {
+            width: region.Width,
+            height: region.Height,
+            depth: region.Depth,
+        },
+        layout_guid: windows::core::GUID::default(),
+    };
+    resource_from_windows2(
+        &desc2,
+        properties,
+        heap_flags,
+        initial_state,
+        clear,
+        placement,
+    )
+}
+
 pub fn resource_from_windows2(
     desc: &crate::windows::agility::ResourceDesc2,
     properties: &D3D12_HEAP_PROPERTIES,
@@ -114,15 +152,6 @@ pub fn resource_from_windows2(
     clear: Option<&D3D12_CLEAR_VALUE>,
     placement: ResourcePlacement,
 ) -> Result<ResourceDesc, String> {
-    if desc.sampler_feedback_mip_region.width != 0
-        || desc.sampler_feedback_mip_region.height != 0
-        || desc.sampler_feedback_mip_region.depth != 0
-    {
-        return Err(
-            "Direct3D 12 resource with a sampler feedback mip region is not captured yet"
-                .to_owned(),
-        );
-    }
     let windows = crate::windows::agility::resource_desc2_to_windows(desc);
     let heap = heap_from_windows(properties.Type)?;
     let kind = if windows.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -188,6 +217,11 @@ pub fn resource_from_windows2(
             sample_quality: windows.SampleDesc.Quality,
             layout,
             layout_guid,
+            sampler_feedback_mip_region: [
+                desc.sampler_feedback_mip_region.width,
+                desc.sampler_feedback_mip_region.height,
+                desc.sampler_feedback_mip_region.depth,
+            ],
         })
     };
     let clear = clear.map(clear_from_windows);
@@ -221,6 +255,25 @@ pub fn resource_from_heap_placement(
 ) -> Result<ResourceDesc, String> {
     let properties = heap_properties_from_desc(heap);
     resource_from_windows(
+        desc,
+        &properties,
+        heap_flags,
+        initial_state,
+        clear,
+        placement,
+    )
+}
+
+pub fn resource_from_heap_placement1(
+    desc: &D3D12_RESOURCE_DESC1,
+    heap: &HeapDesc,
+    heap_flags: D3D12_HEAP_FLAGS,
+    initial_state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    placement: ResourcePlacement,
+) -> Result<ResourceDesc, String> {
+    let properties = heap_properties_from_desc(heap);
+    resource_from_windows1(
         desc,
         &properties,
         heap_flags,
@@ -290,6 +343,10 @@ pub fn resource_to_windows(desc: &ResourceDesc) -> D3D12_RESOURCE_DESC {
 
 pub fn resource_to_windows1(desc: &ResourceDesc) -> D3D12_RESOURCE_DESC1 {
     let base = resource_to_windows(desc);
+    let region = match &desc.kind {
+        ResourceKind::Texture(texture) => texture.sampler_feedback_mip_region,
+        ResourceKind::Buffer { .. } => [0, 0, 0],
+    };
     D3D12_RESOURCE_DESC1 {
         Dimension: base.Dimension,
         Alignment: base.Alignment,
@@ -301,7 +358,11 @@ pub fn resource_to_windows1(desc: &ResourceDesc) -> D3D12_RESOURCE_DESC1 {
         SampleDesc: base.SampleDesc,
         Layout: base.Layout,
         Flags: base.Flags,
-        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+            Width: region[0],
+            Height: region[1],
+            Depth: region[2],
+        },
     }
 }
 
@@ -313,6 +374,10 @@ pub fn resource_to_windows2(desc: &ResourceDesc) -> crate::windows::agility::Res
             .map(crate::windows::agility::guid_from_model)
             .unwrap_or_default(),
         ResourceKind::Buffer { .. } => windows::core::GUID::default(),
+    };
+    let region = match &desc.kind {
+        ResourceKind::Texture(texture) => texture.sampler_feedback_mip_region,
+        ResourceKind::Buffer { .. } => [0, 0, 0],
     };
     crate::windows::agility::ResourceDesc2 {
         dimension: base.Dimension.0,
@@ -326,7 +391,11 @@ pub fn resource_to_windows2(desc: &ResourceDesc) -> crate::windows::agility::Res
         sample_quality: base.SampleDesc.Quality,
         layout: base.Layout.0,
         flags: base.Flags.0,
-        sampler_feedback_mip_region: crate::windows::agility::MipRegion::default(),
+        sampler_feedback_mip_region: crate::windows::agility::MipRegion {
+            width: region[0],
+            height: region[1],
+            depth: region[2],
+        },
         layout_guid,
     }
 }
@@ -369,5 +438,84 @@ pub fn clear_to_windows(clear: ResourceClear) -> D3D12_CLEAR_VALUE {
                 },
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texture_desc(region: [u32; 3]) -> ResourceDesc {
+        ResourceDesc {
+            name: String::new(),
+            heap: HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: ResourceKind::Texture(TextureDesc {
+                dimension: TextureDimension::Texture2D,
+                width: 64,
+                height: 32,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                layout_guid: None,
+                sampler_feedback_mip_region: region,
+            }),
+            placement: ResourcePlacement::Committed,
+        }
+    }
+
+    #[test]
+    fn sampler_feedback_mip_region_survives_windows_descriptor_conversions() {
+        let desc = texture_desc([2, 4, 1]);
+        let desc1 = resource_to_windows1(&desc);
+        assert_eq!(desc1.SamplerFeedbackMipRegion.Width, 2);
+        assert_eq!(desc1.SamplerFeedbackMipRegion.Height, 4);
+        assert_eq!(desc1.SamplerFeedbackMipRegion.Depth, 1);
+        let properties = heap_properties(HeapType::Default);
+        let parsed = resource_from_windows1(
+            &desc1,
+            &properties,
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed, desc);
+        let desc2 = resource_to_windows2(&desc);
+        assert_eq!(desc2.sampler_feedback_mip_region.width, 2);
+        assert_eq!(desc2.sampler_feedback_mip_region.height, 4);
+        assert_eq!(desc2.sampler_feedback_mip_region.depth, 1);
+        let parsed2 = resource_from_windows2(
+            &desc2,
+            &properties,
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed2, desc);
+        let legacy = texture_desc([0, 0, 0]);
+        let legacy_windows = resource_to_windows(&legacy);
+        let legacy_parsed = resource_from_windows(
+            &legacy_windows,
+            &properties,
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(legacy_parsed, legacy);
     }
 }

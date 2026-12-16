@@ -162,6 +162,7 @@ pub(crate) fn plan(texture: &md::Texture2DDesc) -> Result<MsaaPlan, String> {
             sample_quality: texture.sample_quality,
             layout: 0,
             layout_guid: None,
+            sampler_feedback_mip_region: [0, 0, 0],
         }),
         placement: md12::ResourcePlacement::Committed,
     };

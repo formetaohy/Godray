@@ -690,6 +690,7 @@ dependencies = [
  "lampas-format",
  "lampas-image",
  "lampas-model",
+ "lampas-shader",
  "libc",
  "objc2",
  "objc2-foundation",

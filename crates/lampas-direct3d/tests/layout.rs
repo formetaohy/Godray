@@ -32,6 +32,7 @@ fn texture(
             sample_quality: 0,
             layout: 0,
             layout_guid: None,
+            sampler_feedback_mip_region: [0, 0, 0],
         }),
         placement: md::ResourcePlacement::Committed,
     }
