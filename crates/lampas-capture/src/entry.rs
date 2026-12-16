@@ -49,6 +49,9 @@ unsafe extern "system" fn layer_get_physical_device_proc_addr(
         return None;
     }
     let next = state::instance_next(instance)?;
+    if let Some(entry) = instance_entry(name) {
+        return Some(entry);
+    }
     let next_physical_device = next.get_physical_device_proc_addr?;
     unsafe { next_physical_device(instance, name) }
 }
@@ -113,6 +116,9 @@ fn instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateDevice" => as_entry(create_device as *const ()),
         b"vkGetDeviceProcAddr" => as_entry(get_device_proc_addr as *const ()),
         b"vkGetInstanceProcAddr" => as_entry(get_instance_proc_addr as *const ()),
+        b"vkGetPhysicalDeviceInternalHandleNV" => {
+            as_entry(crate::internal_handle::get_physical_device_internal_handle_nv as *const ())
+        }
         _ => None,
     }
 }
@@ -803,10 +809,7 @@ pub unsafe extern "system" fn create_device(
     if needs_resolve_modes {
         probe_resolve_modes(physical_device, &instance);
     }
-    let families = crate::translate::device_queues(
-        unsafe { &*create_info },
-        state::physical_device_data(physical_device).as_ref(),
-    );
+    let families = crate::translate::device_queues(unsafe { &*create_info });
     let mut features = crate::translate::device_features(unsafe { &*original_info });
     if let Some(data) = state::physical_device_data(physical_device) {
         features.depth_resolve_modes = data.depth_resolve_modes;
@@ -892,13 +895,32 @@ fn register_device_queues(
         )
     };
     let device_handle = device.as_raw() as usize;
+    let mut next_index: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
     for create in creates {
         let available = queue_count_of(create.queue_family_index);
-        for index in 0..create.queue_count.min(available) {
+        let base = *next_index.entry(create.queue_family_index).or_insert(0);
+        for local in 0..create.queue_count {
+            let index = base.saturating_add(local);
+            if index >= available {
+                break;
+            }
             let mut queue = vk::Queue::null();
-            unsafe {
-                (next.get_device_queue)(device, create.queue_family_index, index, &mut queue)
-            };
+            if create.flags.as_raw() == 0 {
+                unsafe {
+                    (next.get_device_queue)(device, create.queue_family_index, index, &mut queue)
+                };
+            } else {
+                let Some(get_queue2) =
+                    state::next_function(next.get_device_queue2, "vkGetDeviceQueue2")
+                else {
+                    return;
+                };
+                let info = vk::DeviceQueueInfo2::default()
+                    .flags(create.flags)
+                    .queue_family_index(create.queue_family_index)
+                    .queue_index(index);
+                unsafe { get_queue2(device, &info, &mut queue) };
+            }
             if queue.is_null() {
                 continue;
             }
@@ -910,6 +932,10 @@ fn register_device_queues(
                 device_handle,
             );
         }
+        next_index.insert(
+            create.queue_family_index,
+            base.saturating_add(create.queue_count),
+        );
     }
 }
 

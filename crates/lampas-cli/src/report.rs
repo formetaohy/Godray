@@ -160,15 +160,25 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             String::new()
         };
         for family in &device.queue_families {
-            fact(
-                "family",
-                format!(
-                    "{prefix}{} queues={} {}",
-                    family.index,
-                    family.queue_count(),
-                    names::queue_flag(family.flags)
-                ),
+            let flags = capture
+                .physical_devices
+                .get(device.physical_device as usize)
+                .and_then(|physical| physical.queue_families.get(family.index as usize))
+                .map(|entry| entry.flags)
+                .unwrap_or(0);
+            let mut detail = format!(
+                "{prefix}{} queues={} {}",
+                family.index,
+                family.queue_count(),
+                names::queue_flag(flags)
             );
+            if family.flags != 0 {
+                detail.push_str(&format!(
+                    " create={}",
+                    names::queue_create_flag(family.flags)
+                ));
+            }
+            fact("family", detail);
         }
         fact(
             "features",
@@ -196,6 +206,19 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 queue.id, queue.device, queue.family, queue.index
             ),
         );
+    }
+    for (target, handle) in &capture.internal_handles {
+        let label = match target {
+            lampas_model::vulkan::InternalHandleTarget::PhysicalDevice(index) => {
+                format!("physical={index}")
+            }
+            lampas_model::vulkan::InternalHandleTarget::Device(index) => format!("device={index}"),
+            lampas_model::vulkan::InternalHandleTarget::Queue(id) => format!("queue={id}"),
+            lampas_model::vulkan::InternalHandleTarget::CommandBuffer(id) => {
+                format!("commandBuffer={id}")
+            }
+        };
+        fact("internalHandle", format!("{label} {handle:#x}"));
     }
     let mut indices = capture.frames.clone();
     indices.dedup();

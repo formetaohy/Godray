@@ -35,6 +35,7 @@ mod hostwrite;
 mod indirect;
 mod indirect_acceleration;
 mod instance;
+mod internal_handle;
 mod io;
 mod memory;
 mod object;

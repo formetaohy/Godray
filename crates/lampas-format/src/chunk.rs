@@ -54,6 +54,7 @@ pub mod ids {
     pub const IMAGE_VIEW_HANDLE: ChunkId = chunk_id(b"IVHK");
     pub const IMAGE_VIEW_ADDRESS: ChunkId = chunk_id(b"IVAD");
     pub const COMBINED_IMAGE_SAMPLER_INDEX: ChunkId = chunk_id(b"IVCI");
+    pub const INTERNAL_HANDLE: ChunkId = chunk_id(b"IHNV");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const DESCRIPTOR_BUFFER_SET: ChunkId = chunk_id(b"DSBF");
     pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
@@ -185,7 +186,7 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
 
-    pub const KNOWN: [ChunkId; 142] = [
+    pub const KNOWN: [ChunkId; 143] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -199,6 +200,7 @@ pub mod ids {
         IMAGE_VIEW_HANDLE,
         IMAGE_VIEW_ADDRESS,
         COMBINED_IMAGE_SAMPLER_INDEX,
+        INTERNAL_HANDLE,
         DESCRIPTOR_WRITE,
         DESCRIPTOR_BUFFER_SET,
         IMAGE_STATE,

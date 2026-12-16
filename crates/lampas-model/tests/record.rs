@@ -768,6 +768,52 @@ fn nvx_image_view_handle_records_round_trip() {
     assert_eq!(decoded.image_view_index, 2);
     assert_eq!(decoded.sampler_index, 3);
     assert_eq!(decoded.index, 0x0000_0003_0000_0002);
+
+    for (target, handle, tag) in [
+        (
+            lampas_model::vulkan::InternalHandleTarget::PhysicalDevice(0),
+            0x1000_u64,
+            0_u8,
+        ),
+        (
+            lampas_model::vulkan::InternalHandleTarget::Device(1),
+            0x2000,
+            1,
+        ),
+        (
+            lampas_model::vulkan::InternalHandleTarget::Queue(9),
+            0x3000,
+            2,
+        ),
+        (
+            lampas_model::vulkan::InternalHandleTarget::CommandBuffer(ObjectId::from_raw(12)),
+            0x4000,
+            3,
+        ),
+    ] {
+        let record =
+            Record::InternalHandle(lampas_model::vulkan::InternalHandle { target, handle });
+        assert_eq!(record.chunk_id(), ids::INTERNAL_HANDLE);
+        assert_eq!(record.category(), Category::Metadata);
+        let Record::InternalHandle(decoded) = round_trip(&record) else {
+            panic!("expected internal handle");
+        };
+        assert_eq!(decoded.target, target);
+        assert_eq!(decoded.handle, handle);
+        let bytes = record.encode().unwrap();
+        assert_eq!(bytes[0], tag);
+    }
+    let mut bad = Writer::new();
+    bad.u8(9);
+    bad.u32(1);
+    bad.u64(2);
+    assert!(matches!(
+        Record::decode(ids::INTERNAL_HANDLE, &bad.finish()),
+        Err(Error::UnknownTag {
+            kind: "internal handle target",
+            value: 9
+        })
+    ));
 }
 
 mod vk_descriptor_type {

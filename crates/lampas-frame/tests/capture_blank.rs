@@ -59,6 +59,64 @@ fn capture_loads_application_driver_state_records() {
 }
 
 #[test]
+fn capture_loads_internal_handle_records() {
+    use lampas_model::vulkan::{InternalHandle, InternalHandleTarget};
+    let directory = std::env::temp_dir().join(format!(
+        "lampas-frame-internal-handle-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let handles = [
+        InternalHandle {
+            target: InternalHandleTarget::PhysicalDevice(0),
+            handle: 0x1000,
+        },
+        InternalHandle {
+            target: InternalHandleTarget::Device(0),
+            handle: 0x2000,
+        },
+        InternalHandle {
+            target: InternalHandleTarget::Queue(1),
+            handle: 0x3000,
+        },
+        InternalHandle {
+            target: InternalHandleTarget::CommandBuffer(id(4)),
+            handle: 0x4000,
+        },
+    ];
+    for handle in handles {
+        let record = Record::InternalHandle(handle);
+        objects
+            .push(
+                record.chunk_id(),
+                Category::Metadata,
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    let capture = Capture::load_metadata(&path).unwrap();
+    for handle in handles {
+        assert_eq!(
+            capture.internal_handles.get(&handle.target),
+            Some(&handle.handle)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn capture_loads_nvx_image_view_handle_records() {
     use lampas_model::vulkan::{
         CombinedImageSamplerIndex, ImageViewAddress, ImageViewHandle, ImageViewHandleKey,

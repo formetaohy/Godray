@@ -242,6 +242,7 @@ pub enum Record {
     ImageViewHandle(crate::vulkan::ImageViewHandle),
     ImageViewAddress(crate::vulkan::ImageViewAddress),
     CombinedImageSamplerIndex(crate::vulkan::CombinedImageSamplerIndex),
+    InternalHandle(crate::vulkan::InternalHandle),
     DescriptorSetSnapshot {
         set: ObjectId,
         sequence: u64,
@@ -364,6 +365,7 @@ impl Record {
             Self::ImageViewHandle(_) => ids::IMAGE_VIEW_HANDLE,
             Self::ImageViewAddress(_) => ids::IMAGE_VIEW_ADDRESS,
             Self::CombinedImageSamplerIndex(_) => ids::COMBINED_IMAGE_SAMPLER_INDEX,
+            Self::InternalHandle(_) => ids::INTERNAL_HANDLE,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::DescriptorBufferSet { .. } => ids::DESCRIPTOR_BUFFER_SET,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
@@ -451,6 +453,7 @@ impl Record {
             Self::ImageViewHandle(handle) => handle.encode(&mut writer),
             Self::ImageViewAddress(address) => address.encode(&mut writer),
             Self::CombinedImageSamplerIndex(index) => index.encode(&mut writer),
+            Self::InternalHandle(handle) => handle.encode(&mut writer)?,
             Self::DescriptorSetSnapshot {
                 set,
                 sequence,
@@ -663,6 +666,8 @@ impl Record {
             Self::CombinedImageSamplerIndex(crate::vulkan::CombinedImageSamplerIndex::decode(
                 &mut reader,
             )?)
+        } else if id == ids::INTERNAL_HANDLE {
+            Self::InternalHandle(crate::vulkan::InternalHandle::decode(&mut reader)?)
         } else if id == ids::DESCRIPTOR_WRITE {
             Self::DescriptorSetSnapshot {
                 set: ObjectId::from_raw(reader.u32()?),

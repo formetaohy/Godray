@@ -99,7 +99,7 @@ pub struct SectionDirectory {
 
 impl SectionDirectory {
     pub fn new(mut entries: Vec<SectionEntry>) -> Result<Self, Error> {
-        entries.sort_by_key(|entry| entry.offset);
+        entries.sort_by_key(|entry| (entry.offset, entry.length != 0));
         for (index, entry) in entries.iter().enumerate() {
             if entries[index + 1..]
                 .iter()

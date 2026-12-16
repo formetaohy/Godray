@@ -106,6 +106,7 @@ impl Realm {
         let mut create_infos: Vec<vk::DeviceQueueCreateInfo<'_>> =
             Vec::with_capacity(profile.queues().len());
         let mut families: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut queue_flags: BTreeMap<(u32, u32), u32> = BTreeMap::new();
         for queue in profile.queues() {
             let available = family_properties
                 .get(queue.index as usize)
@@ -113,18 +114,26 @@ impl Realm {
             let Some(available) = available else {
                 return Err(Error::MissingQueueFamily(queue.index));
             };
-            if queue.queue_count() > available {
+            let previous = families.get(&queue.index).copied().unwrap_or(0);
+            let total = previous
+                .checked_add(queue.queue_count())
+                .ok_or(Error::MissingQueueFamily(queue.index))?;
+            if total > available {
                 return Err(Error::MissingQueueFamily(queue.index));
+            }
+            for local in 0..queue.queue_count() {
+                queue_flags.insert((queue.index, previous + local), queue.flags);
             }
             let mut create = vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue.index)
+                .flags(vk::DeviceQueueCreateFlags::from_raw(queue.flags))
                 .queue_priorities(&queue.priorities);
             create.queue_count = queue.queue_count();
             if queue.priorities.is_empty() {
                 create.p_queue_priorities = std::ptr::null();
             }
             create_infos.push(create);
-            families.insert(queue.index, queue.queue_count());
+            families.insert(queue.index, total);
         }
         for info in &plan.queues {
             if families
@@ -219,6 +228,7 @@ impl Realm {
             &family_properties,
             &profile,
             &families,
+            &queue_flags,
             upload_family,
             name,
             host_pointer_alignment,
@@ -240,6 +250,7 @@ impl Realm {
         family_properties: &[vk::QueueFamilyProperties],
         profile: &Profile,
         families: &BTreeMap<u32, u32>,
+        queue_flags: &BTreeMap<(u32, u32), u32>,
         upload_family: Option<u32>,
         name: String,
         host_pointer_alignment: Option<u64>,
@@ -262,7 +273,19 @@ impl Realm {
         let mut family_queues = BTreeMap::new();
         for (family, count) in families {
             for index in 0..*count {
-                let queue = unsafe { device.get_device_queue(*family, index) };
+                let flags = queue_flags.get(&(*family, index)).copied().unwrap_or(0);
+                let queue = unsafe {
+                    if flags == 0 {
+                        device.get_device_queue(*family, index)
+                    } else {
+                        device.get_device_queue2(
+                            &vk::DeviceQueueInfo2::default()
+                                .flags(vk::DeviceQueueCreateFlags::from_raw(flags))
+                                .queue_family_index(*family)
+                                .queue_index(index),
+                        )
+                    }
+                };
                 family_queues.entry(*family).or_insert(queue);
                 if let Some(id) = plan
                     .queues

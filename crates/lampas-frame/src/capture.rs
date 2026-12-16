@@ -370,6 +370,7 @@ pub struct Capture {
     pub image_view_handles: BTreeMap<ImageViewHandleKey, u64>,
     pub image_view_addresses: BTreeMap<ObjectId, ImageViewAddress>,
     pub combined_image_sampler_indices: BTreeMap<(u32, u64, u64), u64>,
+    pub internal_handles: BTreeMap<lampas_model::vulkan::InternalHandleTarget, u64>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
     pub border_color_events: Vec<CustomBorderColorEvent>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
@@ -726,6 +727,7 @@ impl Capture {
             image_view_handles: BTreeMap::new(),
             image_view_addresses: BTreeMap::new(),
             combined_image_sampler_indices: BTreeMap::new(),
+            internal_handles: BTreeMap::new(),
             host_descriptor_writes: Vec::new(),
             border_color_events: Vec::new(),
             indirect2_layouts: BTreeMap::new(),
@@ -1186,6 +1188,11 @@ impl Capture {
                     capture
                         .combined_image_sampler_indices
                         .insert((device, image_view_index, sampler_index), index);
+                }
+                Record::InternalHandle(handle) => {
+                    capture
+                        .internal_handles
+                        .insert(handle.target, handle.handle);
                 }
                 Record::Indirect2Layout {
                     recording,

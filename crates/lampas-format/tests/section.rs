@@ -56,6 +56,19 @@ fn section_directory_round_trips_and_locates_entries() {
 }
 
 #[test]
+fn section_directory_orders_empty_sections_before_shared_offset_neighbors() {
+    let directory = SectionDirectory::new(vec![
+        entry(SectionKind::Objects, 100, 50, 2),
+        entry(SectionKind::Contents, 100, 0, 0),
+        entry(SectionKind::Recordings, 150, 20, 1),
+    ])
+    .unwrap();
+    assert_eq!(directory.entries()[0].kind, SectionKind::Contents);
+    assert_eq!(directory.entries()[1].kind, SectionKind::Objects);
+    directory.require_layout(100).unwrap();
+}
+
+#[test]
 fn section_directory_rejects_duplicates_overlaps_gaps_and_malformed_encoding() {
     assert!(matches!(
         SectionDirectory::new(vec![

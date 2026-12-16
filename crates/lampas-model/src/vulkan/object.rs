@@ -854,6 +854,64 @@ impl CombinedImageSamplerIndex {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InternalHandleTarget {
+    PhysicalDevice(u32),
+    Device(u32),
+    Queue(u32),
+    CommandBuffer(ObjectId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternalHandle {
+    pub target: InternalHandleTarget,
+    pub handle: u64,
+}
+
+impl InternalHandle {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self.target {
+            InternalHandleTarget::PhysicalDevice(index) => {
+                writer.u8(0);
+                writer.u32(index);
+            }
+            InternalHandleTarget::Device(index) => {
+                writer.u8(1);
+                writer.u32(index);
+            }
+            InternalHandleTarget::Queue(id) => {
+                writer.u8(2);
+                writer.u32(id);
+            }
+            InternalHandleTarget::CommandBuffer(id) => {
+                writer.u8(3);
+                writer.u32(id.raw());
+            }
+        }
+        writer.u64(self.handle);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let target = match reader.u8()? {
+            0 => InternalHandleTarget::PhysicalDevice(reader.u32()?),
+            1 => InternalHandleTarget::Device(reader.u32()?),
+            2 => InternalHandleTarget::Queue(reader.u32()?),
+            3 => InternalHandleTarget::CommandBuffer(ObjectId::from_raw(reader.u32()?)),
+            value => {
+                return Err(Error::UnknownTag {
+                    kind: "internal handle target",
+                    value: u32::from(value),
+                });
+            }
+        };
+        Ok(Self {
+            target,
+            handle: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SamplerYcbcrConversion {
     pub format: u32,

@@ -367,6 +367,15 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetDeviceCombinedImageSamplerIndexNVX" => {
             entry(crate::object::get_device_combined_image_sampler_index_nvx as *const ())
         }
+        b"vkGetDeviceInternalHandleNV" => {
+            entry(crate::internal_handle::get_device_internal_handle_nv as *const ())
+        }
+        b"vkGetQueueInternalHandleNV" => {
+            entry(crate::internal_handle::get_queue_internal_handle_nv as *const ())
+        }
+        b"vkGetCommandBufferInternalHandleNV" => {
+            entry(crate::internal_handle::get_command_buffer_internal_handle_nv as *const ())
+        }
         b"vkBuildAccelerationStructuresKHR" => {
             entry(crate::object::build_acceleration_structures as *const ())
         }

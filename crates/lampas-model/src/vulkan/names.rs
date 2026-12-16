@@ -661,6 +661,13 @@ pub fn cull_mode(value: u32) -> String {
     .to_owned()
 }
 
+pub fn queue_create_flag(value: u32) -> String {
+    combine(
+        &[(1, "PROTECTED"), (4, "INTERNALLY_SYNCHRONIZED_BIT_KHR")],
+        value,
+    )
+}
+
 pub fn queue_flag(value: u32) -> String {
     combine(
         &[

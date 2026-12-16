@@ -3078,10 +3078,7 @@ pub fn memory_types(properties: &vk::PhysicalDeviceMemoryProperties) -> Vec<Memo
         .collect()
 }
 
-pub fn device_queues(
-    info: &vk::DeviceCreateInfo<'_>,
-    physical_device: Option<&crate::state::PhysicalDeviceData>,
-) -> Vec<DeviceQueue> {
+pub fn device_queues(info: &vk::DeviceCreateInfo<'_>) -> Vec<DeviceQueue> {
     if info.p_queue_create_infos.is_null() {
         return Vec::new();
     }
@@ -3093,21 +3090,11 @@ pub fn device_queues(
     };
     queues
         .iter()
-        .map(|queue| {
-            let flags = physical_device
-                .and_then(|data| {
-                    data.queue_families
-                        .iter()
-                        .find(|family| family.index == queue.queue_family_index)
-                })
-                .map(|family| family.flags)
-                .unwrap_or(0);
-            DeviceQueue {
-                index: queue.queue_family_index,
-                flags,
-                count: queue.queue_count,
-                priorities: queue_priorities(queue),
-            }
+        .map(|queue| DeviceQueue {
+            index: queue.queue_family_index,
+            flags: queue.flags.as_raw(),
+            count: queue.queue_count,
+            priorities: queue_priorities(queue),
         })
         .collect()
 }
@@ -3533,13 +3520,15 @@ mod tests {
             null,
             vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(4)
-                .queue_priorities(&[0.5, 1.0]),
+                .queue_priorities(&[0.5, 1.0])
+                .flags(vk::DeviceQueueCreateFlags::from_raw(4)),
         ];
         let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
-        let parsed = device_queues(&info, None);
+        let parsed = device_queues(&info);
         assert_eq!(parsed[0].queue_count(), 2);
         assert!(parsed[0].priorities.is_empty());
         assert_eq!(parsed[1].queue_count(), 2);
         assert_eq!(parsed[1].priorities, vec![0.5, 1.0]);
+        assert_eq!(parsed[1].flags, 4);
     }
 }

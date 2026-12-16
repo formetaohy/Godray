@@ -285,6 +285,7 @@ pub struct InstanceNext {
     pub get_physical_device_image_format_properties2:
         Option<FnGetPhysicalDeviceImageFormatProperties2>,
     pub get_application_driver_state_data: Option<FnGetApplicationDriverStateData>,
+    pub get_physical_device_internal_handle_nv: Option<FnGetPhysicalDeviceInternalHandleNv>,
     pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
     pub get_physical_device_calibrateable_time_domains:
         Option<FnGetPhysicalDeviceCalibrateableTimeDomains>,
@@ -375,6 +376,11 @@ impl InstanceNext {
                     get_instance_proc_addr,
                     instance,
                     c"vkGetApplicationDriverStateDataNV",
+                ),
+                get_physical_device_internal_handle_nv: instance_function_optional(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceInternalHandleNV",
                 ),
                 get_physical_device_surface_capabilities: load_alias!(
                     c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
@@ -1095,6 +1101,12 @@ pub type FnGetPhysicalDeviceCalibrateableTimeDomains =
 
 pub type FnGetApplicationDriverStateData =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut usize, *mut c_void) -> vk::Result;
+pub type FnGetPhysicalDeviceInternalHandleNv =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut *mut c_void);
+pub type FnGetDeviceInternalHandleNv = unsafe extern "system" fn(vk::Device, *mut *mut c_void);
+pub type FnGetQueueInternalHandleNv = unsafe extern "system" fn(vk::Queue, *mut *mut c_void);
+pub type FnGetCommandBufferInternalHandleNv =
+    unsafe extern "system" fn(vk::CommandBuffer, *mut *mut c_void);
 pub type FnGetImageSubresourceLayout = unsafe extern "system" fn(
     vk::Device,
     vk::Image,
@@ -1941,6 +1953,9 @@ pub struct DeviceNext {
     pub get_image_view_address_nvx: Option<FnGetImageViewAddressNvx>,
     pub get_device_combined_image_sampler_index_nvx:
         Option<FnGetDeviceCombinedImageSamplerIndexNvx>,
+    pub get_device_internal_handle_nv: Option<FnGetDeviceInternalHandleNv>,
+    pub get_queue_internal_handle_nv: Option<FnGetQueueInternalHandleNv>,
+    pub get_command_buffer_internal_handle_nv: Option<FnGetCommandBufferInternalHandleNv>,
     pub create_ray_tracing_pipelines: Option<FnCreateRayTracingPipelines>,
     pub get_ray_tracing_shader_group_handles: Option<FnGetRayTracingShaderGroupHandles>,
     pub get_ray_tracing_capture_replay_shader_group_handles:
@@ -2595,6 +2610,11 @@ impl DeviceNext {
                 get_image_view_address_nvx: load_optional!(c"vkGetImageViewAddressNVX"),
                 get_device_combined_image_sampler_index_nvx: load_optional!(
                     c"vkGetDeviceCombinedImageSamplerIndexNVX"
+                ),
+                get_device_internal_handle_nv: load_optional!(c"vkGetDeviceInternalHandleNV"),
+                get_queue_internal_handle_nv: load_optional!(c"vkGetQueueInternalHandleNV"),
+                get_command_buffer_internal_handle_nv: load_optional!(
+                    c"vkGetCommandBufferInternalHandleNV"
                 ),
                 create_ray_tracing_pipelines: load_optional!(c"vkCreateRayTracingPipelinesKHR"),
                 get_ray_tracing_shader_group_handles: load_optional!(
