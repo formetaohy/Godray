@@ -2544,3 +2544,308 @@ fn direct3d_state_object_graphics_subobjects_round_trip_and_reject_pipeline_only
     };
     assert!(matches!(invalid.encode(), Err(Error::UnknownTag { .. })));
 }
+
+#[test]
+fn direct3d_video_objects_and_commands_round_trip() {
+    let decode_config = md::VideoDecodeConfiguration {
+        decode_profile: [3; 16],
+        bitstream_encryption: 0,
+        interlace_type: 0,
+    };
+    let objects = vec![
+        md::VideoObject::Decoder {
+            desc: md::VideoDecoderDesc {
+                node_mask: 1,
+                configuration: decode_config,
+            },
+            protected_session: None,
+        },
+        md::VideoObject::DecoderHeap {
+            desc: md::VideoDecoderHeapDesc {
+                node_mask: 0,
+                configuration: decode_config,
+                decode_width: 1920,
+                decode_height: 1080,
+                format: 103,
+                frame_rate: md::VideoRational {
+                    numerator: 60,
+                    denominator: 1,
+                },
+                bit_rate: 20_000_000,
+                max_decode_picture_buffer_count: 8,
+            },
+            protected_session: Some(id(90)),
+        },
+        md::VideoObject::Processor {
+            node_mask: 0,
+            protected_session: None,
+            output: md::VideoProcessOutputStreamDesc {
+                format: 103,
+                color_space: 210,
+                alpha_fill_mode: 1,
+                alpha_fill_mode_source_stream_index: 0,
+                background_color: [0.1, 0.2, 0.3, 1.0],
+                frame_rate: md::VideoRational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                enable_stereo: false,
+            },
+            inputs: vec![md::VideoProcessInputStreamDesc {
+                format: 87,
+                color_space: 209,
+                source_aspect_ratio: md::VideoRational {
+                    numerator: 16,
+                    denominator: 9,
+                },
+                destination_aspect_ratio: md::VideoRational {
+                    numerator: 16,
+                    denominator: 9,
+                },
+                frame_rate: md::VideoRational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                source_size_range: md::VideoSizeRange {
+                    max_width: 3840,
+                    max_height: 2160,
+                    min_width: 16,
+                    min_height: 16,
+                },
+                destination_size_range: md::VideoSizeRange {
+                    max_width: 3840,
+                    max_height: 2160,
+                    min_width: 16,
+                    min_height: 16,
+                },
+                enable_orientation: true,
+                filter_flags: 0x4,
+                stereo_format: 1,
+                field_type: 0,
+                deinterlace_mode: 0,
+                enable_alpha_blending: false,
+                luma_key: md::VideoLumaKey {
+                    enable: true,
+                    lower: 0.1,
+                    upper: 0.9,
+                },
+                num_past_frames: 1,
+                num_future_frames: 0,
+                enable_auto_processing: false,
+                configuration_lut: md::VideoLutTransformConfiguration {
+                    config_flags: 1,
+                    upsampled_chroma_input: 210,
+                    format_1dlut: 10,
+                    format_3dlut: 10,
+                    color_space_3dlut_output: 210,
+                    interpolation_3dlut: 1,
+                    dimension_3dlut: 3,
+                },
+            }],
+            lut: true,
+        },
+        md::VideoObject::MotionEstimator {
+            desc: md::VideoMotionEstimatorDesc {
+                node_mask: 0,
+                input_format: 87,
+                block_size: 1,
+                precision: 0,
+                size_range: md::VideoSizeRange {
+                    max_width: 1920,
+                    max_height: 1080,
+                    min_width: 64,
+                    min_height: 64,
+                },
+            },
+            protected_session: None,
+        },
+        md::VideoObject::MotionVectorHeap {
+            desc: md::VideoMotionEstimatorDesc {
+                node_mask: 0,
+                input_format: 87,
+                block_size: 0,
+                precision: 0,
+                size_range: md::VideoSizeRange {
+                    max_width: 1920,
+                    max_height: 1080,
+                    min_width: 64,
+                    min_height: 64,
+                },
+            },
+            protected_session: Some(id(91)),
+        },
+    ];
+    for (index, object) in objects.into_iter().enumerate() {
+        round_trip(md::Record::Video {
+            id: id(70 + index as u32),
+            object,
+        });
+    }
+    let decode = md::VideoDecodeInputArguments {
+        frame_arguments: vec![md::VideoDecodeFrameArgument {
+            argument_type: 0,
+            data: vec![1, 2, 3, 4],
+        }],
+        reference_frames: vec![md::VideoDecodeReferenceFrame {
+            texture: Some(id(1)),
+            subresource: 2,
+        }],
+        reference_heaps: Some(vec![Some(id(70))]),
+        compressed_bitstream: md::VideoDecodeCompressedBitstream {
+            buffer: Some(id(2)),
+            offset: 16,
+            size: 32,
+        },
+        heap: Some(id(71)),
+    };
+    let decode_output = md::VideoDecodeOutputArguments {
+        texture: Some(id(3)),
+        subresource: 0,
+        conversion: md::VideoDecodeConversion {
+            enable: true,
+            reference_texture: Some(id(4)),
+            reference_subresource: 1,
+            output_color_space: 210,
+            decode_color_space: 209,
+            output_width: 1280,
+            output_height: 720,
+        },
+        histograms: Some(vec![
+            md::VideoDecodeHistogram {
+                offset: 64,
+                buffer: Some(id(5)),
+            },
+            md::VideoDecodeHistogram {
+                offset: 128,
+                buffer: None,
+            },
+        ]),
+    };
+    let lut = md::VideoLutTransform {
+        configuration: md::VideoLutTransformConfiguration {
+            config_flags: 1,
+            upsampled_chroma_input: 210,
+            format_1dlut: 10,
+            format_3dlut: 10,
+            color_space_3dlut_output: 210,
+            interpolation_3dlut: 1,
+            dimension_3dlut: 3,
+        },
+        update_flags: 0xf,
+        csc_matrix: [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.1, 0.2, 0.3],
+        ],
+        transform_1dlut: Some(id(6)),
+        subresource_1dlut: 0,
+        input_spacing_1dlut: Some(id(7)),
+        subresource_input_spacing_1dlut: 1,
+        transform_3dlut: Some(id(8)),
+    };
+    let stream = md::VideoProcessInputStream {
+        texture: Some(id(1)),
+        subresource: 0,
+        past_frames: vec![md::VideoProcessSubresource {
+            texture: Some(id(9)),
+            subresource: 1,
+        }],
+        future_frames: Vec::new(),
+    };
+    let commands = vec![
+        md::Command::VideoDecodeFrame {
+            decoder: id(72),
+            output: decode_output,
+            input: decode,
+        },
+        md::Command::VideoProcessFrames {
+            processor: id(72),
+            output: md::VideoProcessOutputArguments {
+                streams: [
+                    md::VideoProcessSubresource {
+                        texture: Some(id(2)),
+                        subresource: 0,
+                    },
+                    md::VideoProcessSubresource {
+                        texture: None,
+                        subresource: 0,
+                    },
+                ],
+                target_rectangle: md::Rect {
+                    left: 1,
+                    top: 2,
+                    right: 3,
+                    bottom: 4,
+                },
+            },
+            inputs: vec![md::VideoProcessInputArguments {
+                streams: [stream.clone(), stream],
+                transform: md::VideoProcessTransform {
+                    source_rectangle: md::Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16,
+                    },
+                    destination_rectangle: md::Rect {
+                        left: 0,
+                        top: 0,
+                        right: 32,
+                        bottom: 32,
+                    },
+                    orientation: 0,
+                },
+                flags: 1,
+                rate: md::VideoProcessInputRate {
+                    output_index: 0,
+                    input_frame_or_field: 1,
+                },
+                filter_levels: std::array::from_fn(|index| index as i32),
+                alpha_blending: md::VideoProcessAlphaBlending {
+                    enable: true,
+                    alpha: 0.5,
+                },
+                field_type: 0,
+                lut: Some(lut),
+            }],
+        },
+        md::Command::VideoEstimateMotion {
+            estimator: id(73),
+            output: md::VideoMotionEstimatorOutput {
+                motion_vector_heap: Some(id(74)),
+            },
+            input: md::VideoMotionEstimatorInput {
+                input_texture: Some(id(1)),
+                input_subresource: 0,
+                reference_texture: Some(id(2)),
+                reference_subresource: 0,
+                hint_heap: Some(id(74)),
+            },
+        },
+        md::Command::VideoResolveMotionVectorHeap {
+            output: md::VideoResolveMotionVectorHeapOutput {
+                motion_vector_texture: Some(id(3)),
+                coordinate: md::VideoResourceCoordinate {
+                    x: 4,
+                    y: 5,
+                    z: 6,
+                    subresource: 7,
+                },
+            },
+            input: md::VideoResolveMotionVectorHeapInput {
+                motion_vector_heap: Some(id(74)),
+                pixel_width: 64,
+                pixel_height: 32,
+            },
+        },
+    ];
+    for command in commands {
+        let mut writer = Writer::new();
+        command.encode(&mut writer).unwrap();
+        let mut reader = lampas_core::binary::Reader::new(writer.as_slice());
+        let decoded = md::Command::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded, command);
+    }
+}

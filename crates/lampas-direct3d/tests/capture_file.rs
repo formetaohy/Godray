@@ -2155,3 +2155,157 @@ fn direct3d_preview_rtas_gpu_copy_descriptors_mlir_and_partial_programs_validate
         Err(Error::MissingResource { resource: 2 })
     ));
 }
+
+#[test]
+fn capture_file_round_trips_video_objects_and_commands() {
+    let scratch = Scratch::new("video");
+    let resource = |id_raw: u32, name: &str| md::Record::Resource {
+        id: id(id_raw),
+        created: 1,
+        resource: buffer_resource(name, 64, md::HeapType::Default),
+    };
+    let processor = md::Record::Video {
+        id: id(30),
+        object: md::VideoObject::Processor {
+            node_mask: 0,
+            protected_session: None,
+            output: md::VideoProcessOutputStreamDesc {
+                format: 103,
+                color_space: 0,
+                alpha_fill_mode: 0,
+                alpha_fill_mode_source_stream_index: 0,
+                background_color: [0.0, 0.0, 0.0, 1.0],
+                frame_rate: md::VideoRational {
+                    numerator: 30,
+                    denominator: 1,
+                },
+                enable_stereo: false,
+            },
+            inputs: vec![md::VideoProcessInputStreamDesc::default()],
+            lut: true,
+        },
+    };
+    let stream = md::VideoProcessInputStream {
+        texture: Some(id(1)),
+        subresource: 0,
+        past_frames: Vec::new(),
+        future_frames: Vec::new(),
+    };
+    let lut = md::VideoLutTransform {
+        configuration: md::VideoLutTransformConfiguration {
+            config_flags: 1,
+            upsampled_chroma_input: 0,
+            format_1dlut: 10,
+            format_3dlut: 10,
+            color_space_3dlut_output: 0,
+            interpolation_3dlut: 0,
+            dimension_3dlut: 1,
+        },
+        update_flags: 1,
+        csc_matrix: [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+        ],
+        transform_1dlut: Some(id(3)),
+        subresource_1dlut: 0,
+        input_spacing_1dlut: None,
+        subresource_input_spacing_1dlut: 0,
+        transform_3dlut: Some(id(3)),
+    };
+    let process = md::Command::VideoProcessFrames {
+        processor: id(30),
+        output: md::VideoProcessOutputArguments {
+            streams: [
+                md::VideoProcessSubresource {
+                    texture: Some(id(2)),
+                    subresource: 0,
+                },
+                md::VideoProcessSubresource {
+                    texture: None,
+                    subresource: 0,
+                },
+            ],
+            target_rectangle: md::Rect::default(),
+        },
+        inputs: vec![md::VideoProcessInputArguments {
+            streams: [stream.clone(), stream],
+            transform: md::VideoProcessTransform::default(),
+            flags: 0,
+            rate: md::VideoProcessInputRate::default(),
+            filter_levels: [0; 32],
+            alpha_blending: md::VideoProcessAlphaBlending::default(),
+            field_type: 0,
+            lut: Some(lut),
+        }],
+    };
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        resource(1, "input"),
+        resource(2, "output"),
+        resource(3, "lut"),
+        md::Record::Video {
+            id: id(31),
+            object: md::VideoObject::Decoder {
+                desc: md::VideoDecoderDesc::default(),
+                protected_session: None,
+            },
+        },
+        md::Record::Video {
+            id: id(32),
+            object: md::VideoObject::DecoderHeap {
+                desc: md::VideoDecoderHeapDesc::default(),
+                protected_session: None,
+            },
+        },
+        processor,
+        md::Record::Queue {
+            id: id(20),
+            queue: md::QueueDesc {
+                queue_type: 5,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands: vec![process],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    let capture = load_records(&scratch.dir, "video", &records).unwrap();
+    assert_eq!(capture.video_objects.len(), 3);
+    assert!(summary(&capture).contains("video 3"));
+    assert!(validate_text(&capture).contains("video 3"));
+    let mut missing = records.clone();
+    missing.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Video { id: object, .. } if *object == id(30)
+        )
+    });
+    assert!(matches!(
+        load_records(&scratch.dir, "video-missing", &missing),
+        Err(Error::MissingVideoObject {
+            kind: "video processor",
+            object: 30
+        })
+    ));
+}

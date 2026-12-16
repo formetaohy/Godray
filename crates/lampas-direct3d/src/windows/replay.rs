@@ -15,6 +15,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, Interface, PCWSTR};
 
 use crate::file::{Capture, Error, Frame};
+mod video;
 use crate::windows::agility::{self, BuiltSessionDesc1};
 use crate::windows::barrier as barrier_state;
 use crate::windows::multisample::{
@@ -387,6 +388,11 @@ struct TraceState {
     size: u64,
 }
 
+enum ReplayCommandList {
+    Graphics(ID3D12GraphicsCommandList),
+    Video(video::VideoList),
+}
+
 struct ReplayState {
     device: ID3D12Device,
     internal: Internal,
@@ -394,6 +400,7 @@ struct ReplayState {
     idle: BTreeMap<ObjectId, IdleFence>,
     fences: BTreeMap<ObjectId, ID3D12Fence>,
     protected_sessions: BTreeMap<ObjectId, ID3D12ProtectedResourceSession>,
+    video: video::VideoState,
     resources: BTreeMap<ObjectId, ReplayResource>,
     roots: BTreeMap<ObjectId, ID3D12RootSignature>,
     pipelines: BTreeMap<ObjectId, ID3D12PipelineState>,
@@ -412,7 +419,7 @@ struct ReplayState {
     meta_commands: BTreeMap<ObjectId, ID3D12MetaCommand>,
     shader_cache_sessions: BTreeMap<ObjectId, ID3D12ShaderCacheSession>,
     applied_psdb: Option<md::PsdbBinding>,
-    in_flight: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    in_flight: Vec<(ID3D12CommandAllocator, ReplayCommandList)>,
     keep_alive: Vec<Box<dyn Any>>,
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
@@ -847,6 +854,7 @@ impl ReplayState {
             idle: BTreeMap::new(),
             fences: BTreeMap::new(),
             protected_sessions: BTreeMap::new(),
+            video: video::VideoState::default(),
             resources: BTreeMap::new(),
             roots: BTreeMap::new(),
             pipelines: BTreeMap::new(),
@@ -959,6 +967,7 @@ impl ReplayState {
                 .protected_sessions
                 .insert(id, unsafe { ID3D12ProtectedResourceSession::from_raw(raw) });
         }
+        video::create_objects(&mut state, capture)?;
         for (&id, heap_desc) in &capture.heaps {
             let desc = resource::heap_desc_to_windows(heap_desc);
             let raw_device = Interface::as_raw(&state.device);
@@ -1414,6 +1423,16 @@ impl ReplayState {
                 return Err(Error::Windows(
                     "Direct3D 12 replay queue wait failed".to_owned(),
                 ));
+            }
+        }
+        for (_, list) in &self.in_flight {
+            match list {
+                ReplayCommandList::Graphics(list) => {
+                    let _ = Interface::as_raw(list);
+                }
+                ReplayCommandList::Video(list) => {
+                    let _ = list.raw();
+                }
             }
         }
         self.in_flight.clear();
@@ -6098,6 +6117,15 @@ fn record_command(
                 )?;
             }
         }
+        md::Command::VideoDecodeFrame { .. }
+        | md::Command::VideoProcessFrames { .. }
+        | md::Command::VideoEstimateMotion { .. }
+        | md::Command::VideoResolveMotionVectorHeap { .. } => {
+            return Err(Error::Windows(
+                "Direct3D 12 replay encountered a video command on a graphics command list"
+                    .to_owned(),
+            ));
+        }
         md::Command::LinearAlgebraMatrixConversion { conversions } => {
             let raw = list_raw_with_interface(
                 list,
@@ -6696,6 +6724,45 @@ fn run_commands_until(
                 let allocator: ID3D12CommandAllocator =
                     unsafe { state.device.CreateCommandAllocator(list_type) }
                         .map_err(windows_error("CreateCommandAllocator"))?;
+                if video::list_kind(list_type).is_some() {
+                    let list = video::VideoList::create(
+                        &state.device,
+                        list_type,
+                        Interface::as_raw(&allocator),
+                    )?;
+                    for command in commands.iter().take(allowed) {
+                        event += 1;
+                        if capture
+                            .event_edits
+                            .keys()
+                            .any(|(edit_frame, edit_event, _)| {
+                                *edit_frame == frame && *edit_event == event
+                            })
+                        {
+                            return Err(Error::Windows(
+                                "content edits by event are not supported on Direct3D 12 video command lists"
+                                    .to_owned(),
+                            ));
+                        }
+                        if state
+                            .trace
+                            .as_ref()
+                            .is_some_and(|trace| trace.event == event)
+                        {
+                            return Err(Error::Windows(
+                                "shader trace cannot target a Direct3D 12 video command".to_owned(),
+                            ));
+                        }
+                        video::apply_command(&mut *state, &list, command)?;
+                    }
+                    list.close()?;
+                    let raw = list.raw();
+                    unsafe { execute_lists(&queue_object, &[raw]) };
+                    state
+                        .in_flight
+                        .push((allocator, ReplayCommandList::Video(list)));
+                    continue;
+                }
                 let list: ID3D12GraphicsCommandList = unsafe {
                     state.device.CreateCommandList(
                         0,
@@ -6731,7 +6798,9 @@ fn run_commands_until(
                 unsafe { list.Close() }.map_err(windows_error("Close"))?;
                 let raw = Interface::as_raw(&list);
                 unsafe { execute_lists(&queue_object, &[raw]) };
-                state.in_flight.push((allocator, list));
+                state
+                    .in_flight
+                    .push((allocator, ReplayCommandList::Graphics(list)));
             }
             md::Submission::Signal {
                 queue,

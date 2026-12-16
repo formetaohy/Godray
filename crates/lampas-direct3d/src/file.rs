@@ -93,6 +93,10 @@ pub enum Error {
     DuplicateShaderCacheSession { session: u32 },
     #[error("direct3d capture shader cache session {session} is missing")]
     MissingShaderCacheSession { session: u32 },
+    #[error("direct3d capture duplicates video object {object}")]
+    DuplicateVideoObject { object: u32 },
+    #[error("direct3d capture {kind} {object} is missing")]
+    MissingVideoObject { kind: &'static str, object: u32 },
     #[error("direct3d capture duplicates PSDB binding for object {object}")]
     DuplicatePsdbBinding { object: u32 },
     #[error("direct3d capture frame {frame} duplicates its {part}")]
@@ -378,6 +382,7 @@ pub struct Capture {
     pub protected_sessions: BTreeMap<ObjectId, md::ProtectedSessionDesc>,
     pub protected_objects: BTreeMap<ObjectId, ObjectId>,
     pub shader_cache_sessions: BTreeMap<ObjectId, md::ShaderCacheSessionDesc>,
+    pub video_objects: BTreeMap<ObjectId, md::VideoObject>,
     pub psdb_bindings: BTreeMap<ObjectId, Option<md::PsdbBinding>>,
     pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
@@ -428,6 +433,7 @@ impl Capture {
             protected_sessions: BTreeMap::new(),
             protected_objects: BTreeMap::new(),
             shader_cache_sessions: BTreeMap::new(),
+            video_objects: BTreeMap::new(),
             psdb_bindings: BTreeMap::new(),
             state_object_identifiers: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
@@ -605,6 +611,11 @@ impl Capture {
                 md::Record::ShaderCacheSession { id, desc } => {
                     if capture.shader_cache_sessions.insert(id, desc).is_some() {
                         return Err(Error::DuplicateShaderCacheSession { session: id.raw() });
+                    }
+                }
+                md::Record::Video { id, object } => {
+                    if capture.video_objects.insert(id, object).is_some() {
+                        return Err(Error::DuplicateVideoObject { object: id.raw() });
                     }
                 }
                 md::Record::PsdbBinding { object, binding } => {
@@ -810,6 +821,17 @@ impl Capture {
             for subobject in &entry.desc.subobjects {
                 capture.validate_subobject(state_object, subobject)?;
             }
+        }
+        for (&object, video) in &capture.video_objects {
+            if let Some(session) = video.protected_session()
+                && !capture.protected_sessions.contains_key(&session)
+            {
+                return Err(Error::MissingObject {
+                    kind: "protected session",
+                    id: session.raw(),
+                });
+            }
+            let _ = object;
         }
         for (&pipeline, desc) in &capture.pipelines {
             if let md::PipelineDesc::Stream(stream) = desc {
@@ -1489,8 +1511,143 @@ impl Capture {
                     }
                 }
             }
+            md::Command::VideoDecodeFrame {
+                decoder,
+                output,
+                input,
+            } => {
+                self.require_video_object(*decoder, "video decoder")?;
+                if input.frame_arguments.len() > 10 {
+                    return Err(Error::Windows(format!(
+                        "direct3d decode command carries {} frame arguments, expected at most 10",
+                        input.frame_arguments.len()
+                    )));
+                }
+                for frame in &input.reference_frames {
+                    if let Some(texture) = frame.texture {
+                        self.require_resource(texture)?;
+                    }
+                }
+                if let Some(heaps) = &input.reference_heaps {
+                    if heaps.len() != input.reference_frames.len() {
+                        return Err(Error::Windows(format!(
+                            "direct3d decode command has {} reference heaps for {} reference frames",
+                            heaps.len(),
+                            input.reference_frames.len()
+                        )));
+                    }
+                    for heap in heaps.iter().flatten() {
+                        self.require_video_object(*heap, "video decoder heap")?;
+                    }
+                }
+                if let Some(heap) = input.heap {
+                    self.require_video_object(heap, "video decoder heap")?;
+                }
+                if let Some(buffer) = input.compressed_bitstream.buffer {
+                    self.require_resource(buffer)?;
+                }
+                if let Some(texture) = output.texture {
+                    self.require_resource(texture)?;
+                }
+                if let Some(texture) = output.conversion.reference_texture {
+                    self.require_resource(texture)?;
+                }
+                if let Some(histograms) = &output.histograms {
+                    if histograms.len() > 4 {
+                        return Err(Error::Windows(format!(
+                            "direct3d decode command carries {} histograms, expected at most 4",
+                            histograms.len()
+                        )));
+                    }
+                    for histogram in histograms {
+                        if let Some(buffer) = histogram.buffer {
+                            self.require_resource(buffer)?;
+                        }
+                    }
+                }
+            }
+            md::Command::VideoProcessFrames {
+                processor,
+                output,
+                inputs,
+            } => {
+                let Some(md::VideoObject::Processor { .. }) = self.video_objects.get(processor)
+                else {
+                    return Err(Error::MissingVideoObject {
+                        kind: "video processor",
+                        object: processor.raw(),
+                    });
+                };
+                for stream in &output.streams {
+                    if let Some(texture) = stream.texture {
+                        self.require_resource(texture)?;
+                    }
+                }
+                for input in inputs {
+                    for stream in &input.streams {
+                        if let Some(texture) = stream.texture {
+                            self.require_resource(texture)?;
+                        }
+                        for frame in stream.past_frames.iter().chain(stream.future_frames.iter()) {
+                            if let Some(texture) = frame.texture {
+                                self.require_resource(texture)?;
+                            }
+                        }
+                    }
+                    if let Some(lut) = &input.lut {
+                        for texture in [
+                            lut.transform_1dlut,
+                            lut.input_spacing_1dlut,
+                            lut.transform_3dlut,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            self.require_resource(texture)?;
+                        }
+                    }
+                }
+            }
+            md::Command::VideoEstimateMotion {
+                estimator,
+                output,
+                input,
+            } => {
+                self.require_video_object(*estimator, "video motion estimator")?;
+                if let Some(texture) = input.input_texture {
+                    self.require_resource(texture)?;
+                }
+                if let Some(texture) = input.reference_texture {
+                    self.require_resource(texture)?;
+                }
+                if let Some(heap) = input.hint_heap {
+                    self.require_video_object(heap, "video motion vector heap")?;
+                }
+                if let Some(heap) = output.motion_vector_heap {
+                    self.require_video_object(heap, "video motion vector heap")?;
+                }
+            }
+            md::Command::VideoResolveMotionVectorHeap { output, input } => {
+                if let Some(heap) = input.motion_vector_heap {
+                    self.require_video_object(heap, "video motion vector heap")?;
+                }
+                if let Some(texture) = output.motion_vector_texture {
+                    self.require_resource(texture)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn require_video_object(&self, object: ObjectId, kind: &'static str) -> Result<(), Error> {
+        if self.video_objects.contains_key(&object) {
+            Ok(())
+        } else {
+            Err(Error::MissingVideoObject {
+                kind,
+                object: object.raw(),
+            })
+        }
     }
 
     fn validate_meta_payload(
@@ -2097,6 +2254,7 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
     let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
+    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(
         out,
         "shaderCacheSessions {}\n",
@@ -2164,6 +2322,7 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
     let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
+    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(
         out,
         "shaderCacheSessions {}\n",

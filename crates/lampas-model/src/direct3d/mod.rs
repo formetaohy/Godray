@@ -16,6 +16,7 @@ pub mod raytracing;
 pub mod resource;
 pub mod state_object;
 pub mod swapchain;
+pub mod video;
 pub mod workgraph;
 
 pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
@@ -67,6 +68,18 @@ pub use state_object::{
     StateObject, StateObjectDesc, StateObjectIdentifier, StateSubobject, WorkGraphNode,
 };
 pub use swapchain::{Present, SwapchainDesc};
+pub use video::{
+    VideoDecodeCompressedBitstream, VideoDecodeConfiguration, VideoDecodeConversion,
+    VideoDecodeFrameArgument, VideoDecodeHistogram, VideoDecodeInputArguments,
+    VideoDecodeOutputArguments, VideoDecodeReferenceFrame, VideoDecoderDesc, VideoDecoderHeapDesc,
+    VideoLumaKey, VideoLutTransform, VideoLutTransformConfiguration, VideoMotionEstimatorDesc,
+    VideoMotionEstimatorInput, VideoMotionEstimatorOutput, VideoMotionVectorHeapDesc, VideoObject,
+    VideoProcessAlphaBlending, VideoProcessInputArguments, VideoProcessInputRate,
+    VideoProcessInputStream, VideoProcessInputStreamDesc, VideoProcessOutputArguments,
+    VideoProcessOutputStreamDesc, VideoProcessSubresource, VideoProcessTransform, VideoRational,
+    VideoResolveMotionVectorHeapInput, VideoResolveMotionVectorHeapOutput, VideoResourceCoordinate,
+    VideoSizeRange,
+};
 pub use workgraph::{
     DispatchGraphInput, MlirProgramBinding, MlirProgramBindingValue, NodeCpuInput,
     ProgramIdentifier, SetProgram,
@@ -287,6 +300,10 @@ pub enum Record {
         id: ObjectId,
         desc: ShaderCacheSessionDesc,
     },
+    Video {
+        id: ObjectId,
+        object: VideoObject,
+    },
     PsdbBinding {
         object: ObjectId,
         binding: Option<PsdbBinding>,
@@ -349,6 +366,7 @@ impl Record {
             Self::ProtectedSession { .. } => ids::D3D_PROTECTED_SESSION,
             Self::ProtectedObject { .. } => ids::D3D_PROTECTED_OBJECT,
             Self::ShaderCacheSession { .. } => ids::D3D_SHADER_CACHE_SESSION,
+            Self::Video { .. } => ids::D3D_VIDEO,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
@@ -537,6 +555,10 @@ impl Record {
             Self::ShaderCacheSession { id, desc } => {
                 writer.u32(id.raw());
                 desc.encode(&mut writer)?;
+            }
+            Self::Video { id, object } => {
+                writer.u32(id.raw());
+                video::encode_object(object, &mut writer)?;
             }
             Self::PsdbBinding { object, binding } => {
                 writer.u32(object.raw());
@@ -755,6 +777,11 @@ impl Record {
             Self::ShaderCacheSession {
                 id: ObjectId::from_raw(reader.u32()?),
                 desc: ShaderCacheSessionDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::D3D_VIDEO {
+            Self::Video {
+                id: ObjectId::from_raw(reader.u32()?),
+                object: video::decode_object(&mut reader)?,
             }
         } else if id == ids::D3D_PSDB_BINDING {
             let object = ObjectId::from_raw(reader.u32()?);

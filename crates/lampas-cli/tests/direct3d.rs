@@ -2942,3 +2942,184 @@ fn direct3d_state_object_generic_program_geometry_and_draw_resolution() {
         draw.text
     );
 }
+
+#[test]
+fn direct3d_video_commands_report_events_resources_and_summary() {
+    let dir = TempDir::new("video");
+    let capture = dir.path().join("video.lcap");
+    let resource = |id_raw: u32, name: &str| md::Record::Resource {
+        id: ObjectId::from_raw(id_raw),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: name.to_owned(),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Buffer { size: 64 },
+            placement: md::ResourcePlacement::Committed,
+        },
+    };
+    let stream = md::VideoProcessInputStream {
+        texture: Some(ObjectId::from_raw(1)),
+        subresource: 0,
+        past_frames: Vec::new(),
+        future_frames: Vec::new(),
+    };
+    let lut = md::VideoLutTransform {
+        configuration: md::VideoLutTransformConfiguration {
+            config_flags: 1,
+            upsampled_chroma_input: 0,
+            format_1dlut: 10,
+            format_3dlut: 10,
+            color_space_3dlut_output: 0,
+            interpolation_3dlut: 0,
+            dimension_3dlut: 1,
+        },
+        update_flags: 1,
+        csc_matrix: [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+        ],
+        transform_1dlut: Some(ObjectId::from_raw(3)),
+        subresource_1dlut: 0,
+        input_spacing_1dlut: None,
+        subresource_input_spacing_1dlut: 0,
+        transform_3dlut: Some(ObjectId::from_raw(3)),
+    };
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        resource(1, "input"),
+        resource(2, "output"),
+        resource(3, "lut"),
+        resource(4, "bitstream"),
+        md::Record::Video {
+            id: ObjectId::from_raw(30),
+            object: md::VideoObject::Processor {
+                node_mask: 0,
+                protected_session: None,
+                output: md::VideoProcessOutputStreamDesc::default(),
+                inputs: vec![md::VideoProcessInputStreamDesc::default()],
+                lut: true,
+            },
+        },
+        md::Record::Video {
+            id: ObjectId::from_raw(31),
+            object: md::VideoObject::Decoder {
+                desc: md::VideoDecoderDesc::default(),
+                protected_session: None,
+            },
+        },
+        md::Record::Video {
+            id: ObjectId::from_raw(32),
+            object: md::VideoObject::DecoderHeap {
+                desc: md::VideoDecoderHeapDesc::default(),
+                protected_session: None,
+            },
+        },
+        md::Record::Queue {
+            id: ObjectId::from_raw(20),
+            queue: md::QueueDesc {
+                queue_type: 5,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(20),
+                commands: vec![
+                    md::Command::VideoDecodeFrame {
+                        decoder: ObjectId::from_raw(31),
+                        output: md::VideoDecodeOutputArguments {
+                            texture: Some(ObjectId::from_raw(2)),
+                            subresource: 0,
+                            conversion: md::VideoDecodeConversion::default(),
+                            histograms: None,
+                        },
+                        input: md::VideoDecodeInputArguments {
+                            frame_arguments: Vec::new(),
+                            reference_frames: vec![md::VideoDecodeReferenceFrame {
+                                texture: Some(ObjectId::from_raw(1)),
+                                subresource: 0,
+                            }],
+                            reference_heaps: Some(vec![Some(ObjectId::from_raw(32))]),
+                            compressed_bitstream: md::VideoDecodeCompressedBitstream {
+                                buffer: Some(ObjectId::from_raw(4)),
+                                offset: 0,
+                                size: 32,
+                            },
+                            heap: Some(ObjectId::from_raw(32)),
+                        },
+                    },
+                    md::Command::VideoProcessFrames {
+                        processor: ObjectId::from_raw(30),
+                        output: md::VideoProcessOutputArguments {
+                            streams: [
+                                md::VideoProcessSubresource {
+                                    texture: Some(ObjectId::from_raw(2)),
+                                    subresource: 0,
+                                },
+                                md::VideoProcessSubresource {
+                                    texture: None,
+                                    subresource: 0,
+                                },
+                            ],
+                            target_rectangle: md::Rect::default(),
+                        },
+                        inputs: vec![md::VideoProcessInputArguments {
+                            streams: [stream.clone(), stream],
+                            transform: md::VideoProcessTransform::default(),
+                            flags: 0,
+                            rate: md::VideoProcessInputRate::default(),
+                            filter_levels: [0; 32],
+                            alpha_blending: md::VideoProcessAlphaBlending::default(),
+                            field_type: 0,
+                            lut: Some(lut),
+                        }],
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_success(
+        &events,
+        "event 1 video-decode decoder 31 output 2#0 refs 1 heaps 1 arguments 0 histograms 0",
+    );
+    assert_success(
+        &events,
+        "event 2 video-process processor 30 inputs 1 output 2#0 lut true field false",
+    );
+    let used = run_command(format!("resources {quoted_capture} --used-by 2"));
+    assert_success(&used, "resource 1 kind buffer");
+    assert_success(&used, "resource 3 kind buffer");
+    assert_success(&used, "resources 3");
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_success(&summary, "video 3");
+    let validated = run_command(format!("validate {quoted_capture}"));
+    assert_success(&validated, "video 3");
+}

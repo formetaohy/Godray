@@ -567,7 +567,7 @@ impl Viewport {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -1749,6 +1749,25 @@ pub enum Command {
         operations: Vec<RtAsOperationDesc>,
         flags: u32,
     },
+    VideoDecodeFrame {
+        decoder: ObjectId,
+        output: super::VideoDecodeOutputArguments,
+        input: super::VideoDecodeInputArguments,
+    },
+    VideoProcessFrames {
+        processor: ObjectId,
+        output: super::VideoProcessOutputArguments,
+        inputs: Vec<super::VideoProcessInputArguments>,
+    },
+    VideoEstimateMotion {
+        estimator: ObjectId,
+        output: super::VideoMotionEstimatorOutput,
+        input: super::VideoMotionEstimatorInput,
+    },
+    VideoResolveMotionVectorHeap {
+        output: super::VideoResolveMotionVectorHeapOutput,
+        input: super::VideoResolveMotionVectorHeapInput,
+    },
 }
 
 impl Command {
@@ -2532,6 +2551,44 @@ impl Command {
                 }
                 writer.u32(*flags);
             }
+            Self::VideoDecodeFrame {
+                decoder,
+                output,
+                input,
+            } => {
+                writer.u8(81);
+                writer.u32(decoder.raw());
+                super::video::encode_decode_output(output, writer)?;
+                super::video::encode_decode_input(input, writer)?;
+            }
+            Self::VideoProcessFrames {
+                processor,
+                output,
+                inputs,
+            } => {
+                writer.u8(82);
+                writer.u32(processor.raw());
+                super::video::encode_process_output(output, writer)?;
+                writer.count(inputs.len())?;
+                for input in inputs {
+                    super::video::encode_process_input(input, writer)?;
+                }
+            }
+            Self::VideoEstimateMotion {
+                estimator,
+                output,
+                input,
+            } => {
+                writer.u8(83);
+                writer.u32(estimator.raw());
+                super::video::encode_motion_output(output, writer);
+                super::video::encode_motion_input(input, writer);
+            }
+            Self::VideoResolveMotionVectorHeap { output, input } => {
+                writer.u8(84);
+                super::video::encode_resolve_motion_output(output, writer);
+                super::video::encode_resolve_motion_input(input, writer);
+            }
         }
         Ok(())
     }
@@ -3137,6 +3194,34 @@ impl Command {
                     flags: reader.u32()?,
                 })
             }
+            81 => Ok(Self::VideoDecodeFrame {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                output: super::video::decode_decode_output(reader)?,
+                input: super::video::decode_decode_input(reader)?,
+            }),
+            82 => {
+                let processor = ObjectId::from_raw(reader.u32()?);
+                let output = super::video::decode_process_output(reader)?;
+                let count = reader.count()?;
+                let mut inputs = Vec::with_capacity(count.min(8));
+                for _ in 0..count {
+                    inputs.push(super::video::decode_process_input(reader)?);
+                }
+                Ok(Self::VideoProcessFrames {
+                    processor,
+                    output,
+                    inputs,
+                })
+            }
+            83 => Ok(Self::VideoEstimateMotion {
+                estimator: ObjectId::from_raw(reader.u32()?),
+                output: super::video::decode_motion_output(reader)?,
+                input: super::video::decode_motion_input(reader)?,
+            }),
+            84 => Ok(Self::VideoResolveMotionVectorHeap {
+                output: super::video::decode_resolve_motion_output(reader)?,
+                input: super::video::decode_resolve_motion_input(reader)?,
+            }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",
                 value: u32::from(value),

@@ -605,6 +605,73 @@ fn command_accesses(
                 out.push((conversion.destination.resource, Access::Write));
             }
         }
+        md::Command::VideoDecodeFrame { output, input, .. } => {
+            for frame in &input.reference_frames {
+                if let Some(texture) = frame.texture {
+                    out.push((texture, Access::Read));
+                }
+            }
+            if let Some(buffer) = input.compressed_bitstream.buffer {
+                out.push((buffer, Access::Read));
+            }
+            if let Some(texture) = output.conversion.reference_texture {
+                out.push((texture, Access::Read));
+            }
+            if let Some(histograms) = &output.histograms {
+                for histogram in histograms {
+                    if let Some(buffer) = histogram.buffer {
+                        out.push((buffer, Access::Write));
+                    }
+                }
+            }
+            if let Some(texture) = output.texture {
+                out.push((texture, Access::Write));
+            }
+        }
+        md::Command::VideoProcessFrames { output, inputs, .. } => {
+            for input in inputs {
+                for stream in &input.streams {
+                    if let Some(texture) = stream.texture {
+                        out.push((texture, Access::Read));
+                    }
+                    for frame in stream.past_frames.iter().chain(stream.future_frames.iter()) {
+                        if let Some(texture) = frame.texture {
+                            out.push((texture, Access::Read));
+                        }
+                    }
+                }
+                if let Some(lut) = &input.lut {
+                    for texture in [
+                        lut.transform_1dlut,
+                        lut.input_spacing_1dlut,
+                        lut.transform_3dlut,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        out.push((texture, Access::Read));
+                    }
+                }
+            }
+            for stream in &output.streams {
+                if let Some(texture) = stream.texture {
+                    out.push((texture, Access::Write));
+                }
+            }
+        }
+        md::Command::VideoEstimateMotion { input, .. } => {
+            if let Some(texture) = input.input_texture {
+                out.push((texture, Access::Read));
+            }
+            if let Some(texture) = input.reference_texture {
+                out.push((texture, Access::Read));
+            }
+        }
+        md::Command::VideoResolveMotionVectorHeap { output, .. } => {
+            if let Some(texture) = output.motion_vector_texture {
+                out.push((texture, Access::Write));
+            }
+        }
         md::Command::CopyDescriptors { .. } => {}
         md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
             for operation in operations {

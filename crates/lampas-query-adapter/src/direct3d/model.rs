@@ -397,6 +397,69 @@ pub fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -
                 out.push(conversion.destination.resource);
             }
         }
+        md::Command::VideoDecodeFrame { output, input, .. } => {
+            out.extend(
+                input
+                    .reference_frames
+                    .iter()
+                    .filter_map(|frame| frame.texture),
+            );
+            if let Some(buffer) = input.compressed_bitstream.buffer {
+                out.push(buffer);
+            }
+            if let Some(texture) = output.texture {
+                out.push(texture);
+            }
+            if let Some(texture) = output.conversion.reference_texture {
+                out.push(texture);
+            }
+            if let Some(histograms) = &output.histograms {
+                out.extend(histograms.iter().filter_map(|histogram| histogram.buffer));
+            }
+        }
+        md::Command::VideoProcessFrames { output, inputs, .. } => {
+            for input in inputs {
+                for stream in &input.streams {
+                    if let Some(texture) = stream.texture {
+                        out.push(texture);
+                    }
+                    for frame in stream.past_frames.iter().chain(stream.future_frames.iter()) {
+                        if let Some(texture) = frame.texture {
+                            out.push(texture);
+                        }
+                    }
+                }
+                if let Some(lut) = &input.lut {
+                    out.extend(
+                        [
+                            lut.transform_1dlut,
+                            lut.input_spacing_1dlut,
+                            lut.transform_3dlut,
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    );
+                }
+            }
+            for stream in &output.streams {
+                if let Some(texture) = stream.texture {
+                    out.push(texture);
+                }
+            }
+        }
+        md::Command::VideoEstimateMotion { input, .. } => {
+            if let Some(texture) = input.input_texture {
+                out.push(texture);
+            }
+            if let Some(texture) = input.reference_texture {
+                out.push(texture);
+            }
+        }
+        md::Command::VideoResolveMotionVectorHeap { output, .. } => {
+            if let Some(texture) = output.motion_vector_texture {
+                out.push(texture);
+            }
+        }
         md::Command::CopyDescriptors { .. } => {}
         md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
@@ -1180,6 +1243,71 @@ pub fn command_description(command: &md::Command) -> String {
                 || "none".to_owned(),
                 |operation| format!("{:#x}", operation.inputs.operation_type())
             )
+        ),
+        md::Command::VideoDecodeFrame {
+            decoder,
+            output,
+            input,
+        } => format!(
+            "video-decode decoder {} output {}#{} refs {} heaps {} arguments {} histograms {}",
+            decoder.raw(),
+            output
+                .texture
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.subresource,
+            input.reference_frames.len(),
+            input.reference_heaps.as_ref().map_or(0, Vec::len),
+            input.frame_arguments.len(),
+            output.histograms.as_ref().map_or(0, Vec::len)
+        ),
+        md::Command::VideoProcessFrames {
+            processor,
+            output,
+            inputs,
+        } => format!(
+            "video-process processor {} inputs {} output {}#{} lut {} field {}",
+            processor.raw(),
+            inputs.len(),
+            output.streams[0]
+                .texture
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.streams[0].subresource,
+            inputs.iter().any(|input| input.lut.is_some()),
+            inputs.iter().any(|input| input.field_type != 0)
+        ),
+        md::Command::VideoEstimateMotion {
+            estimator,
+            output,
+            input,
+        } => format!(
+            "video-estimate-motion estimator {} input {}#{} reference {}#{} -> heap {}",
+            estimator.raw(),
+            input
+                .input_texture
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            input.input_subresource,
+            input
+                .reference_texture
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            input.reference_subresource,
+            output
+                .motion_vector_heap
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+        ),
+        md::Command::VideoResolveMotionVectorHeap { output, input } => format!(
+            "video-resolve-motion heap {} {}x{} -> {}@{},{},{}#{}",
+            input
+                .motion_vector_heap
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            input.pixel_width,
+            input.pixel_height,
+            output
+                .motion_vector_texture
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.coordinate.x,
+            output.coordinate.y,
+            output.coordinate.z,
+            output.coordinate.subresource
         ),
     }
 }

@@ -1,4 +1,5 @@
 mod dxgi;
+mod video;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, c_void};
@@ -15,6 +16,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -102,6 +104,14 @@ enum Kind {
     DeviceTools,
     DeviceDumpFile,
     Debug,
+    VideoDecoder,
+    VideoDecoderHeap,
+    VideoProcessor,
+    VideoMotionEstimator,
+    VideoMotionVectorHeap,
+    VideoDecodeCommandList,
+    VideoProcessCommandList,
+    VideoEncodeCommandList,
 }
 
 impl Kind {
@@ -142,6 +152,14 @@ impl Kind {
             Self::DeviceTools => "device tools",
             Self::DeviceDumpFile => "device dump file",
             Self::Debug => "debug",
+            Self::VideoDecoder => "video decoder",
+            Self::VideoDecoderHeap => "video decoder heap",
+            Self::VideoProcessor => "video processor",
+            Self::VideoMotionEstimator => "video motion estimator",
+            Self::VideoMotionVectorHeap => "video motion vector heap",
+            Self::VideoDecodeCommandList => "video decode command list",
+            Self::VideoProcessCommandList => "video process command list",
+            Self::VideoEncodeCommandList => "video encode command list",
         }
     }
 }
@@ -172,6 +190,7 @@ enum ProxyKind {
     DeviceRaytracing2,
     CommandListRaytracing2,
     CommandListGpuCopyDescriptors,
+    VideoDevice,
 }
 
 impl ProxyKind {
@@ -180,10 +199,14 @@ impl ProxyKind {
             Self::DeviceRaytracing2 => agility::IID_DEVICE_RAYTRACING2,
             Self::CommandListRaytracing2 => agility::IID_COMMAND_LIST_RAYTRACING2,
             Self::CommandListGpuCopyDescriptors => agility::IID_COMMAND_LIST_GPU_COPY_DESCRIPTORS,
+            Self::VideoDevice => ID3D12VideoDevice::IID,
         }
     }
 
     fn table(self) -> Vec<usize> {
+        if self == Self::VideoDevice {
+            return video::video_device_table();
+        }
         let method = match self {
             Self::DeviceRaytracing2 => proxy_device_raytracing2_prebuild_info as *const () as usize,
             Self::CommandListRaytracing2 => {
@@ -192,6 +215,7 @@ impl ProxyKind {
             Self::CommandListGpuCopyDescriptors => {
                 proxy_command_list_gpu_copy_descriptors_copy as *const () as usize
             }
+            Self::VideoDevice => unreachable!(),
         };
         vec![
             proxy_query_interface as *const () as usize,
@@ -1484,6 +1508,56 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             candidates.truncate(1);
             candidates.extend(agility::DEBUG_INTERFACES);
         }
+        Kind::VideoDecoder => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoDecoder::IID);
+            candidates.push(ID3D12VideoDecoder1::IID);
+        }
+        Kind::VideoDecoderHeap => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoDecoderHeap::IID);
+            candidates.push(ID3D12VideoDecoderHeap1::IID);
+        }
+        Kind::VideoProcessor => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoProcessor::IID);
+            candidates.push(ID3D12VideoProcessor1::IID);
+            candidates.push(crate::windows::video::IID_VIDEO_PROCESSOR2);
+        }
+        Kind::VideoMotionEstimator => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoMotionEstimator::IID);
+        }
+        Kind::VideoMotionVectorHeap => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoMotionVectorHeap::IID);
+        }
+        Kind::VideoDecodeCommandList => {
+            candidates.push(ID3D12CommandList::IID);
+            candidates.push(ID3D12VideoDecodeCommandList::IID);
+            candidates.push(ID3D12VideoDecodeCommandList1::IID);
+            candidates.push(ID3D12VideoDecodeCommandList2::IID);
+            candidates.push(ID3D12VideoDecodeCommandList3::IID);
+            candidates.push(crate::windows::video::IID_VIDEO_DECODE_COMMAND_LIST4);
+        }
+        Kind::VideoProcessCommandList => {
+            candidates.push(ID3D12CommandList::IID);
+            candidates.push(ID3D12VideoProcessCommandList::IID);
+            candidates.push(ID3D12VideoProcessCommandList1::IID);
+            candidates.push(ID3D12VideoProcessCommandList2::IID);
+            candidates.push(ID3D12VideoProcessCommandList3::IID);
+            candidates.push(crate::windows::video::IID_VIDEO_PROCESS_COMMAND_LIST4);
+            candidates.push(crate::windows::video::IID_VIDEO_PROCESS_COMMAND_LIST5);
+        }
+        Kind::VideoEncodeCommandList => {
+            candidates.push(ID3D12CommandList::IID);
+            candidates.push(ID3D12VideoEncodeCommandList::IID);
+            candidates.push(ID3D12VideoEncodeCommandList1::IID);
+            candidates.push(ID3D12VideoEncodeCommandList2::IID);
+            candidates.push(ID3D12VideoEncodeCommandList3::IID);
+            candidates.push(crate::windows::video::IID_VIDEO_ENCODE_COMMAND_LIST4);
+            candidates.push(crate::windows::video::IID_VIDEO_ENCODE_COMMAND_LIST5);
+        }
     }
     candidates
 }
@@ -1827,6 +1901,24 @@ unsafe extern "system" fn wrapper_query_interface(
     }
     let wrapper = unsafe { wrapper_from(this) };
     let iid = unsafe { &*riid };
+    if wrapper.kind == Kind::Device
+        && (*iid == ID3D12VideoDevice::IID
+            || *iid == ID3D12VideoDevice1::IID
+            || *iid == ID3D12VideoDevice2::IID
+            || *iid == ID3D12VideoDevice3::IID
+            || *iid == crate::windows::video::IID_VIDEO_DEVICE4
+            || *iid == crate::windows::video::IID_VIDEO_DEVICE5)
+    {
+        if !unsafe { raw_query_interface(wrapper.inner, iid) } {
+            return HRESULT(-2147467262);
+        }
+        if let Some(proxy) = unsafe { ensure_proxy(wrapper, ProxyKind::VideoDevice) } {
+            wrapper.refs.fetch_add(1, Ordering::AcqRel);
+            unsafe { *output = proxy };
+            return HRESULT(0);
+        }
+        return HRESULT(-2147467262);
+    }
     if wrapper.kind == Kind::Device {
         let proxy = if *iid == agility::IID_DEVICE_TOOLS2 || *iid == agility::IID_DEVICE_DUMP_FILE {
             unsafe { raw_query_interface_object(wrapper.inner, iid) }.map(|raw| {
@@ -2778,9 +2870,13 @@ unsafe extern "system" fn device_create_command_list(
     if raw.is_null() {
         return result;
     }
-    let table = command_list_table();
-    let wrapped = unsafe { wrap_object(raw, Kind::CommandList, 0, table) };
+    let wrapped = unsafe { wrap_command_list_by_type(raw, list_type.0) };
     if let Some(pipeline) = initial_id {
+        if unsafe { wrapper_from(wrapped) }.kind != Kind::CommandList {
+            abort_capture(
+                "Direct3D 12 CreateCommandList created a video command list with an initial pipeline state",
+            );
+        }
         let wrapper_ref = unsafe { wrapper_from(wrapped) };
         let stack = state().capture_stack();
         wrapper_ref
@@ -2820,10 +2916,26 @@ unsafe extern "system" fn device_create_command_list1(
     if raw.is_null() {
         return result;
     }
-    let table = command_list_table();
-    let wrapped = unsafe { wrap_object(raw, Kind::CommandList, 0, table) };
+    let wrapped = unsafe { wrap_command_list_by_type(raw, list_type.0) };
     unsafe { *output = wrapped };
     result
+}
+
+unsafe fn wrap_command_list_by_type(raw: *mut c_void, list_type: i32) -> *mut c_void {
+    if let Some(kind) = crate::windows::video::command_list_type_for_kind(list_type) {
+        let model_kind = match kind {
+            crate::windows::video::VideoListKind::Decode => Kind::VideoDecodeCommandList,
+            crate::windows::video::VideoListKind::Process => Kind::VideoProcessCommandList,
+        };
+        let table = video::command_list_table(model_kind);
+        return unsafe { wrap_object(raw, model_kind, 0, table) };
+    }
+    if list_type == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE.0 {
+        let table = video::command_list_table(Kind::VideoEncodeCommandList);
+        return unsafe { wrap_object(raw, Kind::VideoEncodeCommandList, 0, table) };
+    }
+    let table = command_list_table();
+    unsafe { wrap_object(raw, Kind::CommandList, 0, table) }
 }
 
 macro_rules! list_slots {
@@ -7245,14 +7357,15 @@ unsafe extern "system" fn command_list_set_pipeline_state(
     });
 }
 
-unsafe extern "system" fn command_list_resource_barrier(
-    this: *mut c_void,
-    count: u32,
+fn parse_resource_barriers(
     barriers: *const windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER,
+    count: u32,
+) -> (
+    Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
+    Vec<md::ResourceBarrier>,
 ) {
-    let wrapper = unsafe { wrapper_from(this) };
     if barriers.is_null() || count == 0 {
-        return;
+        return (Vec::new(), Vec::new());
     }
     let source = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
     let mut patched = Vec::with_capacity(source.len());
@@ -7334,6 +7447,19 @@ unsafe extern "system" fn command_list_resource_barrier(
         }
         patched.push(barrier);
     }
+    (patched, model_barriers)
+}
+
+unsafe extern "system" fn command_list_resource_barrier(
+    this: *mut c_void,
+    count: u32,
+    barriers: *const windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if barriers.is_null() || count == 0 {
+        return;
+    }
+    let (patched, model_barriers) = parse_resource_barriers(barriers, count);
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.ResourceBarrier)(wrapper.inner, patched.len() as u32, patched.as_ptr()) };
     let stack = {
@@ -10600,7 +10726,13 @@ unsafe extern "system" fn queue_execute_command_lists(
             continue;
         }
         let list = unsafe { &*(*pointer as *const Wrapper) };
-        if list.kind != Kind::CommandList {
+        if !matches!(
+            list.kind,
+            Kind::CommandList
+                | Kind::VideoDecodeCommandList
+                | Kind::VideoProcessCommandList
+                | Kind::VideoEncodeCommandList
+        ) {
             abort_capture("ExecuteCommandLists received an untracked Direct3D 12 command list");
         }
         real_lists.push(list.inner);
