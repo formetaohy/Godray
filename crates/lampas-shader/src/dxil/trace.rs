@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::trace::{Invocation, MAX_CAPACITY, ScalarKind, TracePoint};
+use crate::trace::{Invocation, MAX_CAPACITY, ScalarKind, TracePoint, TraceStage};
 
 pub const RECORD_BYTES: u32 = 64;
 const PAYLOAD_WORD: u32 = 2;
 const MAX_UAV_SLOTS: u32 = 8;
 const MAX_PAYLOAD_WORDS: u32 = RECORD_BYTES / 4 - PAYLOAD_WORD;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instrumented {
     pub ir: String,
     pub points: Vec<TracePoint>,
@@ -17,8 +18,81 @@ pub struct Instrumented {
     pub counter_offset: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryExport {
+    pub name: String,
+    pub stage: TraceStage,
+}
+
+fn module_start(lines: &[&str]) -> Result<usize> {
+    lines
+        .iter()
+        .position(|line| line.starts_with("target datalayout"))
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.starts_with("target triple"))
+        })
+        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))
+}
+
+pub fn library_exports(ir: &str) -> Result<Vec<LibraryExport>> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let start = module_start(&lines)?;
+    let module = ModuleText::parse(&lines[start..])?;
+    let mut exports = Vec::new();
+    for node in module.entry_node_ids()? {
+        let Some(entry) = module.entry_point_from_node(node)? else {
+            continue;
+        };
+        let Some(stage) = module.entry_stage(&entry)? else {
+            continue;
+        };
+        exports.push(LibraryExport {
+            name: entry.export_name,
+            stage,
+        });
+    }
+    Ok(exports)
+}
+
 pub fn instrument(
     ir: &str,
+    invocation: Invocation,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<Instrumented> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let start = module_start(&lines)?;
+    let module = ModuleText::parse(&lines[start..])?;
+    let entry = module
+        .entry_node_ids()?
+        .into_iter()
+        .next()
+        .ok_or(Error::DxilMalformed("missing entry point metadata"))?;
+    let entry = module
+        .entry_point_from_node(entry)?
+        .ok_or(Error::DxilMalformed("missing entry point function"))?;
+    instrument_module(module, entry, invocation, capacity, reserved_uav_slots)
+}
+
+pub fn instrument_library(
+    ir: &str,
+    export: &str,
+    invocation: Invocation,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<Instrumented> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let start = module_start(&lines)?;
+    let module = ModuleText::parse(&lines[start..])?;
+    let entry = module.library_entry(export, invocation.stage())?;
+    instrument_module(module, entry, invocation, capacity, reserved_uav_slots)
+}
+
+fn instrument_module(
+    mut module: ModuleText,
+    entry: EntryPoint,
     invocation: Invocation,
     capacity: u32,
     reserved_uav_slots: u32,
@@ -29,50 +103,22 @@ pub fn instrument(
             max: MAX_CAPACITY,
         });
     }
-    let lines: Vec<&str> = ir.lines().collect();
-    let start = lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))?;
-    let mut module = ModuleText::parse(&lines[start..])?;
     let (major, minor) = module.shader_model();
-    let entry = module.entry_point()?;
-    let (slot, range_id) = module.add_trace_uav(reserved_uav_slots)?;
-    module.ensure_shader_flags(invocation)?;
+    let library = module.is_library();
+    let entry_node = entry.node;
+    let entry_symbol = entry.symbol;
+    let resource_node = module
+        .entry_node_ids()?
+        .into_iter()
+        .next()
+        .ok_or(Error::DxilMalformed("missing entry point metadata"))?;
+    let trace_resource = module.add_trace_uav(resource_node, reserved_uav_slots, library)?;
+    module.ensure_shader_flags(entry_node, invocation)?;
     module.ensure_type("%dx.types.Handle = type { i8* }");
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
     let binding = major > 6 || (major == 6 && minor >= 6);
-    if binding {
-        module.ensure_type("%dx.types.ResBind = type { i32, i32, i32, i8 }");
-        module.ensure_type("%dx.types.ResourceProperties = type { i32, i32 }");
-        module.ensure_declaration(
-            "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1)",
-            "nounwind readnone",
-        );
-        module.ensure_declaration(
-            "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)",
-            "nounwind readnone",
-        );
-    } else {
-        module.ensure_declaration(
-            "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)",
-            "nounwind readonly",
-        );
-    }
-    module.ensure_declaration(
-        "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
-        "nounwind",
-    );
-    module.ensure_declaration(
-        "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
-        "nounwind",
-    );
-    let guard = module.build_guard(invocation)?;
+    let handle_lines = module.handle_access(&trace_resource, binding, library)?;
+    let guard = module.build_guard(entry_node, invocation)?;
     let type_defs = parse_type_defs(&module.body);
     let mut emitter = Emitter {
         points: Vec::new(),
@@ -80,13 +126,23 @@ pub fn instrument(
         counter_address: (capacity + 1) * RECORD_BYTES,
         type_defs: &type_defs,
     };
-    module.transform_function(&entry.symbol, slot, range_id, binding, &guard, &mut emitter)?;
+    module.transform_function(&entry_symbol, &handle_lines, &guard, &mut emitter)?;
     let points = emitter.points;
+    if !points.is_empty() {
+        module.ensure_declaration(
+            "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
+            "nounwind",
+        );
+        module.ensure_declaration(
+            "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
+            "nounwind",
+        );
+    }
     let ir = module.finish();
     Ok(Instrumented {
         ir,
         points,
-        uav_slot: slot,
+        uav_slot: trace_resource.slot,
         capacity,
         buffer_bytes: u64::from(capacity + 2) * u64::from(RECORD_BYTES),
         counter_offset: u64::from(capacity + 1) * u64::from(RECORD_BYTES),
@@ -138,9 +194,16 @@ enum TypeDef {
     Unknown,
 }
 
+struct TraceResource {
+    slot: u32,
+    range_id: u32,
+    library_symbol: Option<String>,
+}
+
 struct EntryPoint {
     node: u32,
     symbol: String,
+    export_name: String,
 }
 
 struct ModuleText {
@@ -151,6 +214,7 @@ struct ModuleText {
     next_attribute: u32,
     new_declarations: Vec<String>,
     new_attributes: Vec<String>,
+    new_globals: Vec<String>,
     type_insert: usize,
 }
 
@@ -200,6 +264,7 @@ impl ModuleText {
             next_attribute,
             new_declarations: Vec::new(),
             new_attributes: Vec::new(),
+            new_globals: Vec::new(),
             type_insert,
         })
     }
@@ -242,19 +307,92 @@ impl ModuleText {
         }
     }
 
-    fn entry_point(&self) -> Result<EntryPoint> {
+    fn entry_node_ids(&self) -> Result<Vec<u32>> {
         let value = self
             .named_value("dx.entryPoints")
             .ok_or(Error::DxilMalformed("missing dx.entryPoints metadata"))?;
         let entries = tuple_operands(value)?;
-        let node = entries
-            .first()
-            .and_then(|token| reference_id(token))
-            .ok_or(Error::DxilMalformed("missing entry point metadata node"))?;
-        let fields = tuple_operands(self.node(node)?)?;
-        let symbol = function_symbol(fields.first().map(String::as_str).unwrap_or(""))
+        let mut nodes = Vec::with_capacity(entries.len());
+        for token in &entries {
+            nodes.push(
+                reference_id(token)
+                    .ok_or(Error::DxilMalformed("missing entry point metadata node"))?,
+            );
+        }
+        Ok(nodes)
+    }
+
+    fn entry_point_from_node(&self, node: u32) -> Result<Option<EntryPoint>> {
+        let fields = self.entry_fields(node)?;
+        let function = fields.first().map(String::as_str).unwrap_or("null").trim();
+        if function == "null" {
+            return Ok(None);
+        }
+        let symbol = function_symbol(function)
             .ok_or(Error::DxilMalformed("entry point has no function symbol"))?;
-        Ok(EntryPoint { node, symbol })
+        let export_name = fields
+            .get(1)
+            .and_then(|token| metadata_string(token))
+            .map(entry_export_name)
+            .unwrap_or_default();
+        Ok(Some(EntryPoint {
+            node,
+            symbol,
+            export_name,
+        }))
+    }
+
+    fn entry_stage(&self, entry: &EntryPoint) -> Result<Option<TraceStage>> {
+        let fields = self.entry_fields(entry.node)?;
+        let Some(properties) = fields.get(4).and_then(|token| reference_id(token)) else {
+            return Ok(None);
+        };
+        let operands = tuple_operands(self.node(properties)?)?;
+        let mut index = 0;
+        while index + 1 < operands.len() {
+            let Some(tag) = parse_tagged_u32(&operands[index]) else {
+                index += 1;
+                continue;
+            };
+            if tag == 8 {
+                let kind = parse_tagged_u32(&operands[index + 1])
+                    .ok_or(Error::DxilMalformed("shader kind value"))?;
+                return Ok(shader_kind_stage(kind));
+            }
+            index += 2;
+        }
+        Ok(None)
+    }
+
+    fn library_entry(&self, export: &str, stage: TraceStage) -> Result<EntryPoint> {
+        let mut mismatch = None;
+        let mut seen = Vec::new();
+        for node in self.entry_node_ids()? {
+            let Some(entry) = self.entry_point_from_node(node)? else {
+                continue;
+            };
+            seen.push(entry.export_name.clone());
+            if entry.export_name != export {
+                continue;
+            }
+            match self.entry_stage(&entry)? {
+                Some(actual) if actual == stage => return Ok(entry),
+                Some(actual) => mismatch = Some(actual),
+                None => mismatch = None,
+            }
+        }
+        if let Some(actual) = mismatch {
+            return Err(Error::DxilUnsupported(format!(
+                "export {export:?} is a {} shader, not {}",
+                actual.name(),
+                stage.name()
+            )));
+        }
+        Err(Error::DxilUnsupported(format!(
+            "DXIL library has no export {export:?} for {} (available: {})",
+            stage.name(),
+            seen.join(", ")
+        )))
     }
 
     fn entry_fields(&self, node: u32) -> Result<Vec<String>> {
@@ -333,11 +471,8 @@ impl ModuleText {
         self.new_declarations.push(format!("{prototype} #{group}"));
     }
 
-    fn signature_elements(
-        &self,
-        entry: &EntryPoint,
-    ) -> Result<(Option<u32>, Vec<SignatureElement>)> {
-        let fields = self.entry_fields(entry.node)?;
+    fn signature_elements(&self, entry_node: u32) -> Result<(Option<u32>, Vec<SignatureElement>)> {
+        let fields = self.entry_fields(entry_node)?;
         let signature = fields.get(2).and_then(|token| reference_id(token));
         let Some(signature_id) = signature else {
             return Ok((None, Vec::new()));
@@ -376,12 +511,12 @@ impl ModuleText {
 
     fn ensure_signature_element(
         &mut self,
-        entry: &EntryPoint,
+        entry_node: u32,
         semantic: &str,
         template: &[&str],
         required_mask: u32,
     ) -> Result<u32> {
-        let (signature_id, elements) = self.signature_elements(entry)?;
+        let (signature_id, elements) = self.signature_elements(entry_node)?;
         if let Some(element) = elements.iter().find(|element| element.name == semantic) {
             let sig_id = element.sig_id;
             let usage_token = element
@@ -462,7 +597,7 @@ impl ModuleText {
                     "null".to_owned(),
                     "null".to_owned(),
                 ]));
-                self.set_entry_field(entry.node, 2, format!("!{signature}"))?;
+                self.set_entry_field(entry_node, 2, format!("!{signature}"))?;
                 return Ok(sig_id);
             }
         };
@@ -485,15 +620,52 @@ impl ModuleText {
         Ok(sig_id)
     }
 
-    fn add_trace_uav(&mut self, reserved_uav_slots: u32) -> Result<(u32, u32)> {
-        let entry = self.entry_point()?;
-        let fields = self.entry_fields(entry.node)?;
-        let resource_id = match fields.get(3).and_then(|token| reference_id(token)) {
-            Some(id) => id,
-            None => {
-                let id = self.add_node("!{null, null, null, null}".to_owned());
-                self.set_entry_field(entry.node, 3, format!("!{id}"))?;
-                id
+    fn profile_name(&self) -> Option<String> {
+        let model = self.named_value("dx.shaderModel")?;
+        let mut operands = tuple_operands(model).ok()?;
+        if operands.len() < 3
+            && let Some(id) = operands.first().and_then(|token| reference_id(token))
+        {
+            operands = tuple_operands(self.node(id).ok()?).ok()?;
+        }
+        operands
+            .first()
+            .and_then(|token| metadata_string(token))
+            .map(str::to_owned)
+    }
+
+    fn is_library(&self) -> bool {
+        self.profile_name().as_deref() == Some("lib")
+    }
+
+    fn add_trace_uav(
+        &mut self,
+        entry_node: u32,
+        reserved_uav_slots: u32,
+        library: bool,
+    ) -> Result<TraceResource> {
+        let (major, minor) = self.shader_model();
+        let binding = major > 6 || (major == 6 && minor >= 6);
+        let resource_id = if library {
+            let resources = self
+                .named_value("dx.resources")
+                .ok_or(Error::DxilMalformed(
+                    "DXIL library has no dx.resources metadata",
+                ))?;
+            let entries = tuple_operands(resources)?;
+            entries
+                .first()
+                .and_then(|token| reference_id(token))
+                .ok_or(Error::DxilMalformed("DXIL library has no resource table"))?
+        } else {
+            let fields = self.entry_fields(entry_node)?;
+            match fields.get(3).and_then(|token| reference_id(token)) {
+                Some(id) => id,
+                None => {
+                    let id = self.add_node("!{null, null, null, null}".to_owned());
+                    self.set_entry_field(entry_node, 3, format!("!{id}"))?;
+                    id
+                }
             }
         };
         let mut resource_fields = tuple_operands(self.node(resource_id)?)?;
@@ -539,8 +711,29 @@ impl ModuleText {
                 Error::DxilUnsupported("shader uses every UAV register slot".to_owned())
             })?;
         let range_id = records.len() as u32;
+        let library_symbol = library.then(|| {
+            let symbol = "@lampas.trace".to_owned();
+            if binding {
+                self.new_globals
+                    .push("@lampas.trace = external constant %dx.types.Handle, align 4".to_owned());
+            } else {
+                self.new_globals.push(
+                    "@lampas.trace = external constant %struct.RWByteAddressBuffer, align 4"
+                        .to_owned(),
+                );
+            }
+            symbol
+        });
+        let type_pointer = match (&library_symbol, binding) {
+            (Some(_), true) => {
+                "%struct.RWByteAddressBuffer* bitcast (%dx.types.Handle* @lampas.trace to %struct.RWByteAddressBuffer*)"
+                    .to_owned()
+            }
+            (Some(_), false) => "%struct.RWByteAddressBuffer* @lampas.trace".to_owned(),
+            (None, _) => "%struct.RWByteAddressBuffer* undef".to_owned(),
+        };
         let record_id = self.add_node(format!(
-            "!{{i32 {range_id}, %struct.RWByteAddressBuffer* undef, !\"\", i32 0, i32 {slot}, i32 1, i32 11, i1 false, i1 false, i1 false, null}}"
+            "!{{i32 {range_id}, {type_pointer}, !\"\", i32 0, i32 {slot}, i32 1, i32 11, i1 false, i1 false, i1 false, null}}"
         ));
         match list_id {
             Some(id) => {
@@ -555,7 +748,91 @@ impl ModuleText {
             }
         }
         self.set_named("dx.resources", format!("!{{!{resource_id}}}"));
-        Ok((slot, range_id))
+        Ok(TraceResource {
+            slot,
+            range_id,
+            library_symbol,
+        })
+    }
+
+    fn handle_access(
+        &mut self,
+        resource: &TraceResource,
+        binding: bool,
+        library: bool,
+    ) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        if library {
+            let symbol = resource
+                .library_symbol
+                .as_deref()
+                .ok_or(Error::DxilMalformed(
+                    "DXIL library trace resource has no handle global",
+                ))?;
+            if binding {
+                self.ensure_type("%dx.types.ResourceProperties = type { i32, i32 }");
+                self.ensure_declaration(
+                    "declare %dx.types.Handle @dx.op.createHandleForLib.dx.types.Handle(i32, %dx.types.Handle)",
+                    "nounwind readonly",
+                );
+                self.ensure_declaration(
+                    "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)",
+                    "nounwind readnone",
+                );
+                lines.push(format!(
+                    "  %tr.raw = load %dx.types.Handle, %dx.types.Handle* {symbol}, align 4"
+                ));
+                lines.push(
+                    "  %tr.lib = call %dx.types.Handle @dx.op.createHandleForLib.dx.types.Handle(i32 160, %dx.types.Handle %tr.raw)"
+                        .to_owned(),
+                );
+                lines.push(
+                    "  %tr.h = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %tr.lib, %dx.types.ResourceProperties { i32 4107, i32 0 })"
+                        .to_owned(),
+                );
+            } else {
+                self.ensure_declaration(
+                    "declare %dx.types.Handle @dx.op.createHandleForLib.struct.RWByteAddressBuffer(i32, %struct.RWByteAddressBuffer)",
+                    "nounwind readonly",
+                );
+                lines.push(format!(
+                    "  %tr.raw = load %struct.RWByteAddressBuffer, %struct.RWByteAddressBuffer* {symbol}, align 4"
+                ));
+                lines.push(
+                    "  %tr.h = call %dx.types.Handle @dx.op.createHandleForLib.struct.RWByteAddressBuffer(i32 160, %struct.RWByteAddressBuffer %tr.raw)"
+                        .to_owned(),
+                );
+            }
+        } else if binding {
+            self.ensure_type("%dx.types.ResBind = type { i32, i32, i32, i8 }");
+            self.ensure_type("%dx.types.ResourceProperties = type { i32, i32 }");
+            self.ensure_declaration(
+                "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1)",
+                "nounwind readnone",
+            );
+            self.ensure_declaration(
+                "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)",
+                "nounwind readnone",
+            );
+            lines.push(format!(
+                "  %tr.raw = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind {{ i32 {slot}, i32 {slot}, i32 0, i8 1 }}, i32 {slot}, i1 false)",
+                slot = resource.slot
+            ));
+            lines.push(
+                "  %tr.h = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %tr.raw, %dx.types.ResourceProperties { i32 4107, i32 0 })"
+                    .to_owned(),
+            );
+        } else {
+            self.ensure_declaration(
+                "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)",
+                "nounwind readonly",
+            );
+            lines.push(format!(
+                "  %tr.h = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 {}, i32 {}, i1 false)",
+                resource.range_id, resource.slot
+            ));
+        }
+        Ok(lines)
     }
 
     fn shader_model(&self) -> (u32, u32) {
@@ -584,8 +861,7 @@ impl ModuleText {
         (major, minor)
     }
 
-    fn ensure_shader_flags(&mut self, invocation: Invocation) -> Result<()> {
-        let entry = self.entry_point()?;
+    fn ensure_shader_flags(&mut self, entry_node: u32, invocation: Invocation) -> Result<()> {
         let mut required = 1u64 << 4;
         if matches!(
             invocation,
@@ -600,11 +876,11 @@ impl ModuleText {
         if major > 6 || (major == 6 && minor >= 7) {
             required |= 1u64 << 33;
         }
-        let fields = self.entry_fields(entry.node)?;
+        let fields = self.entry_fields(entry_node)?;
         let properties = fields.get(4).cloned().unwrap_or_else(|| "null".to_owned());
         if properties == "null" {
             let node = self.add_node(format!("!{{i32 0, i64 {required}}}"));
-            self.set_entry_field(entry.node, 4, format!("!{node}"))?;
+            self.set_entry_field(entry_node, 4, format!("!{node}"))?;
             return Ok(());
         }
         let Some(node) = reference_id(&properties) else {
@@ -634,8 +910,7 @@ impl ModuleText {
         Ok(())
     }
 
-    fn build_guard(&mut self, invocation: Invocation) -> Result<Vec<String>> {
-        let entry = self.entry_point()?;
+    fn build_guard(&mut self, entry_node: u32, invocation: Invocation) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         let mut conditions = Vec::new();
         match invocation {
@@ -662,7 +937,7 @@ impl ModuleText {
                     "nounwind readnone",
                 );
                 let sig = self.ensure_signature_element(
-                    &entry,
+                    entry_node,
                     "SV_Position",
                     &[
                         "i32 {id}",
@@ -701,7 +976,7 @@ impl ModuleText {
                     "nounwind readnone",
                 );
                 let vertex_sig = self.ensure_signature_element(
-                    &entry,
+                    entry_node,
                     "SV_VertexID",
                     &[
                         "i32 {id}",
@@ -719,7 +994,7 @@ impl ModuleText {
                     1,
                 )?;
                 let instance_sig = self.ensure_signature_element(
-                    &entry,
+                    entry_node,
                     "SV_InstanceID",
                     &[
                         "i32 {id}",
@@ -814,7 +1089,21 @@ impl ModuleText {
                     conditions.push(match_name);
                 }
             }
-            Invocation::Task { .. } | Invocation::Mesh { .. } | Invocation::Ray { .. } => {
+            Invocation::Ray { x, y, z, .. } => {
+                self.ensure_declaration(
+                    "declare i32 @dx.op.dispatchRaysIndex.i32(i32, i8)",
+                    "nounwind readnone",
+                );
+                for (component, target) in [x, y, z].into_iter().enumerate() {
+                    lines.push(format!(
+                        "  %tr.r{component} = call i32 @dx.op.dispatchRaysIndex.i32(i32 145, i8 {component})"
+                    ));
+                    let name = format!("%tr.c{component}");
+                    lines.push(format!("  {name} = icmp eq i32 %tr.r{component}, {target}"));
+                    conditions.push(name);
+                }
+            }
+            Invocation::Task { .. } | Invocation::Mesh { .. } => {
                 return Err(Error::DxilUnsupported(format!(
                     "stage {} cannot be traced through DXIL",
                     invocation.stage().name()
@@ -846,9 +1135,7 @@ impl ModuleText {
     fn transform_function(
         &mut self,
         symbol: &str,
-        slot: u32,
-        range_id: u32,
-        binding: bool,
+        handle: &[String],
         guard: &[String],
         emitter: &mut Emitter<'_>,
     ) -> Result<()> {
@@ -874,26 +1161,27 @@ impl ModuleText {
             .ok_or(Error::DxilMalformed("unterminated function definition"))?;
         let original: Vec<String> = self.body[start + 1..end].to_vec();
         let mut body = Vec::new();
-        if binding {
-            body.push(format!(
-                "  %tr.raw = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind {{ i32 {slot}, i32 {slot}, i32 0, i8 1 }}, i32 {slot}, i1 false)"
-            ));
-            body.push(
-                "  %tr.h = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %tr.raw, %dx.types.ResourceProperties { i32 4107, i32 0 })"
-                    .to_owned(),
-            );
-        } else {
-            body.push(format!(
-                "  %tr.h = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 {range_id}, i32 {slot}, i1 false)"
-            ));
+        let mut code = Vec::new();
+        for line in original {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('%')
+                && trimmed
+                    .split_once(" = ")
+                    .is_some_and(|(_, rest)| rest.starts_with("alloca "))
+            {
+                body.push(line);
+            } else {
+                code.push(line);
+            }
         }
+        body.extend(handle.iter().cloned());
         body.extend(guard.iter().cloned());
         body.push("  br i1 %tr.gm, label %tr.body, label %tr.reject".to_owned());
         body.push("tr.reject:".to_owned());
         body.push("  ret void".to_owned());
         body.push("tr.body:".to_owned());
         let mut phi_code = Vec::new();
-        for line in original {
+        for line in code {
             let is_phi = line.trim_start().starts_with('%')
                 && line
                     .split_once(" = ")
@@ -919,6 +1207,31 @@ impl ModuleText {
         if !phi_code.is_empty() {
             body.append(&mut phi_code);
         }
+        let mut mapping = BTreeMap::new();
+        let mut next = 1u32;
+        for line in &body {
+            let trimmed = line.trim_start();
+            if let Some((result, _)) = parse_assignment(trimmed)
+                && let Some(number) = result.strip_prefix('%')
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(number) = number.parse::<u32>()
+            {
+                mapping.entry(number).or_insert_with(|| {
+                    let assigned = next;
+                    next += 1;
+                    assigned
+                });
+            }
+        }
+        if mapping.iter().any(|(old, new)| old != new) {
+            for line in &mut body {
+                *line = renumber_numbers(line, &mapping);
+            }
+            for point in &mut emitter.points {
+                point.instruction = renumber_numbers(&point.instruction, &mapping);
+            }
+        }
         self.body.splice(start + 1..end, body);
         Ok(())
     }
@@ -931,6 +1244,14 @@ impl ModuleText {
             .unwrap_or(self.body.len());
         for (offset, line) in self.new_declarations.into_iter().enumerate() {
             self.body.insert(insert + offset, line);
+        }
+        let define = self
+            .body
+            .iter()
+            .position(|line| line.starts_with("define "))
+            .unwrap_or(self.body.len());
+        for (offset, line) in self.new_globals.into_iter().enumerate() {
+            self.body.insert(define + offset, line);
         }
         self.body.extend(self.new_attributes);
         let mut out = String::new();
@@ -1326,6 +1647,37 @@ impl Emitter<'_> {
     }
 }
 
+fn renumber_numbers(text: &str, mapping: &BTreeMap<u32, u32>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(number) = text[start..end].parse::<u32>()
+                && let Some(assigned) = mapping.get(&number)
+            {
+                out.push('%');
+                out.push_str(&assigned.to_string());
+                index = end;
+                continue;
+            }
+        }
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("valid character boundary");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
 fn metadata_string(token: &str) -> Option<&str> {
     let inner = token.strip_prefix("!\"")?.strip_suffix('"')?;
     Some(inner)
@@ -1333,6 +1685,39 @@ fn metadata_string(token: &str) -> Option<&str> {
 
 fn parse_tagged_u32(token: &str) -> Option<u32> {
     token.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn entry_export_name(raw: &str) -> String {
+    let text = raw
+        .strip_prefix('\u{1}')
+        .or_else(|| raw.strip_prefix("\\01"))
+        .unwrap_or(raw);
+    if let Some(rest) = text.strip_prefix('?') {
+        let end = rest.find("@@").unwrap_or(rest.len());
+        let segment = rest[..end].split('@').next().unwrap_or(&rest[..end]);
+        return segment.to_owned();
+    }
+    text.to_owned()
+}
+
+fn shader_kind_stage(kind: u32) -> Option<TraceStage> {
+    Some(match kind {
+        0 => TraceStage::Fragment,
+        1 => TraceStage::Vertex,
+        2 => TraceStage::Geometry,
+        3 => TraceStage::TessellationControl,
+        4 => TraceStage::TessellationEvaluation,
+        5 => TraceStage::Compute,
+        7 => TraceStage::RayGeneration,
+        8 => TraceStage::Intersection,
+        9 => TraceStage::AnyHit,
+        10 => TraceStage::ClosestHit,
+        11 => TraceStage::Miss,
+        12 => TraceStage::Callable,
+        13 => TraceStage::Mesh,
+        14 => TraceStage::Task,
+        _ => return None,
+    })
 }
 
 fn reference_id(token: &str) -> Option<u32> {
@@ -1765,5 +2150,181 @@ define void @main() {
         assert_eq!(parse_type("i32*").unwrap().0, IrType::Pointer);
         assert_eq!(parse_type("i64").unwrap().0, IrType::Int(64));
         assert_eq!(float_literal(0.5), "0x3FE0000000000000");
+    }
+
+    const LIBRARY_IR: &str = r#"target datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+target triple = "dxil-ms-dx"
+
+%dx.types.Handle = type { i8* }
+%struct.Payload = type { i32 }
+%struct.RWByteAddressBuffer = type { i32 }
+%"class.RWStructuredBuffer<unsigned int>" = type { i32 }
+
+@"\01?Out@@3V?$RWStructuredBuffer@I@@A" = external constant %dx.types.Handle, align 4
+
+define void @"\01?RayGen@@YAXXZ"() {
+  %1 = load %dx.types.Handle, %dx.types.Handle* @"\01?Out@@3V?$RWStructuredBuffer@I@@A", align 4
+  %2 = alloca %struct.Payload, align 8
+  %3 = getelementptr inbounds %struct.Payload, %struct.Payload* %2, i32 0, i32 0
+  store i32 0, i32* %3, align 8
+  %4 = call i32 @dx.op.dispatchRaysIndex.i32(i32 145, i8 0)
+  %5 = mul i32 %4, 3
+  %6 = add i32 %5, 7
+  store i32 %6, i32* %3, align 4
+  ret void
+}
+
+define void @"\01?Miss@@YAXUPayload@@@Z"(%struct.Payload* %payload) {
+  ret void
+}
+
+declare i32 @dx.op.dispatchRaysIndex.i32(i32, i8) #0
+
+attributes #0 = { nounwind readnone }
+
+!dx.version = !{!0}
+!dx.shaderModel = !{!1}
+!dx.resources = !{!2}
+!dx.entryPoints = !{!5, !7, !9}
+!0 = !{i32 1, i32 6}
+!1 = !{!"lib", i32 6, i32 6}
+!2 = !{!3}
+!3 = !{null, !4, null, null}
+!4 = !{!10}
+!10 = !{i32 0, %"class.RWStructuredBuffer<unsigned int>"* bitcast (%dx.types.Handle* @"\01?Out@@3V?$RWStructuredBuffer@I@@A" to %"class.RWStructuredBuffer<unsigned int>"*), !"Out", i32 0, i32 0, i32 1, i32 12, i1 false, i1 false, i1 false, !11}
+!11 = !{i32 1, i32 4}
+!5 = !{null, !"", null, !2, null}
+!6 = !{i32 0}
+!7 = !{void (%struct.Payload*)* @"\01?Miss@@YAXUPayload@@@Z", !"\01?Miss@@YAXUPayload@@@Z", null, null, !8}
+!8 = !{i32 8, i32 11, i32 6, i32 4, i32 5, !6}
+!9 = !{void ()* @"\01?RayGen@@YAXXZ", !"\01?RayGen@@YAXXZ", null, null, !12}
+!12 = !{i32 8, i32 7, i32 5, !6}
+"#;
+
+    #[test]
+    fn lists_library_exports_with_demangled_names_and_stages() {
+        let exports = library_exports(LIBRARY_IR).expect("exports");
+        assert_eq!(
+            exports,
+            vec![
+                LibraryExport {
+                    name: "Miss".to_owned(),
+                    stage: TraceStage::Miss,
+                },
+                LibraryExport {
+                    name: "RayGen".to_owned(),
+                    stage: TraceStage::RayGeneration,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn instruments_sm66_library_export_with_global_handle_and_hoists_allocas() {
+        let invocation = Invocation::Ray {
+            stage: TraceStage::RayGeneration,
+            x: 1,
+            y: 0,
+            z: 0,
+        };
+        let result = instrument_library(LIBRARY_IR, "RayGen", invocation, 8, 0)
+            .expect("instrumented library");
+        assert_eq!(result.uav_slot, 7);
+        assert_eq!(result.points.len(), 3);
+        assert!(
+            result
+                .ir
+                .contains("@lampas.trace = external constant %dx.types.Handle, align 4")
+        );
+        assert!(result.ir.contains(
+            "%tr.lib = call %dx.types.Handle @dx.op.createHandleForLib.dx.types.Handle(i32 160, %dx.types.Handle %tr.raw)"
+        ));
+        assert!(result.ir.contains(
+            "%tr.h = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %tr.lib, %dx.types.ResourceProperties { i32 4107, i32 0 })"
+        ));
+        assert!(result.ir.contains("%tr.gc0 = icmp eq i32 %tr.gr0, 1"));
+        assert!(result.ir.contains("%tr.gc1 = icmp eq i32 %tr.gr1, 0"));
+        assert!(
+            result
+                .ir
+                .contains("%struct.RWByteAddressBuffer* bitcast (%dx.types.Handle* @lampas.trace to %struct.RWByteAddressBuffer*)")
+        );
+        let alloc_index = result.ir.find("%1 = alloca %struct.Payload").unwrap();
+        let guard_index = result.ir.find("%tr.gr0 =").unwrap();
+        assert!(alloc_index < guard_index);
+        assert!(result.ir.contains("%2 = load %dx.types.Handle"));
+        assert_eq!(
+            result.points[0].instruction,
+            "%4 = call i32 @dx.op.dispatchRaysIndex.i32(i32 145, i8 0)"
+        );
+        assert_eq!(result.points[1].instruction, "%5 = mul i32 %4, 3");
+        assert!(result.ir.contains("dx.op.bufferStore.i32"));
+        assert!(result.ir.contains("dx.op.atomicBinOp.i32"));
+        let global_index = result.ir.find("@lampas.trace =").unwrap();
+        let define_index = result.ir.find("define void").unwrap();
+        assert!(global_index < define_index);
+    }
+
+    #[test]
+    fn instruments_sm63_library_with_typed_handle_and_skips_unused_trace_declarations() {
+        let old_library =
+            LIBRARY_IR.replace("!{!\"lib\", i32 6, i32 6}", "!{!\"lib\", i32 6, i32 3}");
+        let invocation = Invocation::Ray {
+            stage: TraceStage::RayGeneration,
+            x: 0,
+            y: 0,
+            z: 0,
+        };
+        let result = instrument_library(&old_library, "RayGen", invocation, 8, 0)
+            .expect("instrumented old library");
+        assert!(
+            result
+                .ir
+                .contains("@lampas.trace = external constant %struct.RWByteAddressBuffer, align 4")
+        );
+        assert!(result.ir.contains(
+            "%tr.raw = load %struct.RWByteAddressBuffer, %struct.RWByteAddressBuffer* @lampas.trace, align 4"
+        ));
+        assert!(result.ir.contains(
+            "%tr.h = call %dx.types.Handle @dx.op.createHandleForLib.struct.RWByteAddressBuffer(i32 160, %struct.RWByteAddressBuffer %tr.raw)"
+        ));
+        assert!(
+            result
+                .ir
+                .contains("%struct.RWByteAddressBuffer* @lampas.trace, !\"\"")
+        );
+        let miss = instrument_library(
+            &old_library,
+            "Miss",
+            Invocation::Ray {
+                stage: TraceStage::Miss,
+                x: 0,
+                y: 0,
+                z: 0,
+            },
+            8,
+            0,
+        )
+        .expect("instrumented empty library export");
+        assert!(miss.points.is_empty());
+        assert!(!miss.ir.contains("dx.op.bufferStore"));
+        assert!(!miss.ir.contains("dx.op.atomicBinOp"));
+    }
+
+    #[test]
+    fn rejects_missing_or_mismatched_library_exports() {
+        let invocation = Invocation::Ray {
+            stage: TraceStage::Callable,
+            x: 0,
+            y: 0,
+            z: 0,
+        };
+        let error = instrument_library(LIBRARY_IR, "RayGen", invocation, 8, 0).unwrap_err();
+        assert!(matches!(error, Error::DxilUnsupported(_)));
+        let error = instrument_library(LIBRARY_IR, "Missing", invocation, 8, 0).unwrap_err();
+        assert!(matches!(error, Error::DxilUnsupported(_)));
+        assert_eq!(entry_export_name("\\01?RayGen@@YAXXZ"), "RayGen");
+        assert_eq!(entry_export_name("\u{1}?Miss@@YAXUPayload@@@Z"), "Miss");
+        assert_eq!(entry_export_name("main"), "main");
     }
 }

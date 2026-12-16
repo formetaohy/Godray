@@ -7,13 +7,13 @@ use lampas_model::vulkan::{MemoryBinding, Object};
 use lampas_shader::Reflection;
 
 use crate::format::{bytes, decimal, duration, flag, quote, short};
-use lampas_query_adapter::vulkan::report::stage_summary;
-pub use lampas_query_adapter::vulkan::report::{
+use lampas_query::adapter::vulkan::report::stage_summary;
+pub use lampas_query::adapter::vulkan::report::{
     event, label, pipelines, pixel_name, queue_text, submissions, usage,
 };
 
 pub fn timing(capture: &Capture, frame: &Frame) -> String {
-    lampas_query_adapter::vulkan::timing_text(capture, frame)
+    lampas_query::adapter::vulkan::timing_text(capture, frame)
 }
 
 fn identified(name: &str, fallback: &str) -> String {
@@ -1356,7 +1356,11 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     out
 }
 
-pub fn diff(left_path: &Path, right_path: &Path, difference: &lampas_diff::Difference) -> String {
+pub fn diff(
+    left_path: &Path,
+    right_path: &Path,
+    difference: &lampas_frame::diff::Difference,
+) -> String {
     let mut out = format!(
         "left {}\nright {}\n",
         left_path.display(),

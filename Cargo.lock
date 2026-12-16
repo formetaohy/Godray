@@ -596,7 +596,6 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-multisample",
- "lampas-stack",
  "libc",
  "thiserror",
  "windows-sys 0.61.2",
@@ -608,10 +607,8 @@ name = "lampas-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "flate2",
  "lampas-capture",
  "lampas-core",
- "lampas-diff",
  "lampas-direct3d",
  "lampas-format",
  "lampas-frame",
@@ -620,15 +617,11 @@ dependencies = [
  "lampas-minimize",
  "lampas-model",
  "lampas-query",
- "lampas-query-adapter",
  "lampas-replay",
  "lampas-shader",
- "semver",
- "sha2",
- "tar",
+ "lampas-update",
  "thiserror",
  "time",
- "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -636,17 +629,9 @@ dependencies = [
 name = "lampas-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
-]
-
-[[package]]
-name = "lampas-diff"
-version = "0.1.0"
-dependencies = [
- "lampas-core",
- "lampas-image",
- "lampas-model",
- "xxhash-rust",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -658,7 +643,6 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-shader",
- "lampas-stack",
  "thiserror",
  "windows",
 ]
@@ -678,12 +662,12 @@ name = "lampas-frame"
 version = "0.1.0"
 dependencies = [
  "lampas-core",
- "lampas-diff",
  "lampas-format",
  "lampas-image",
  "lampas-model",
  "lampas-shader",
  "thiserror",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -706,7 +690,6 @@ dependencies = [
  "lampas-format",
  "lampas-image",
  "lampas-model",
- "lampas-stack",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -726,7 +709,6 @@ dependencies = [
  "lampas-metal",
  "lampas-model",
  "lampas-query",
- "lampas-query-adapter",
  "thiserror",
 ]
 
@@ -754,21 +736,11 @@ name = "lampas-query"
 version = "0.1.0"
 dependencies = [
  "lampas-core",
- "lampas-image",
- "thiserror",
-]
-
-[[package]]
-name = "lampas-query-adapter"
-version = "0.1.0"
-dependencies = [
- "lampas-core",
  "lampas-direct3d",
  "lampas-frame",
  "lampas-image",
  "lampas-metal",
  "lampas-model",
- "lampas-query",
  "lampas-replay",
  "thiserror",
 ]
@@ -798,12 +770,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-stack"
+name = "lampas-update"
 version = "0.1.0"
 dependencies = [
- "lampas-core",
- "libc",
- "windows-sys 0.61.2",
+ "flate2",
+ "lampas-capture",
+ "lampas-direct3d",
+ "lampas-metal",
+ "semver",
+ "sha2",
+ "tar",
+ "thiserror",
+ "ureq",
 ]
 
 [[package]]

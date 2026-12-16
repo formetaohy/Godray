@@ -55,7 +55,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
         .frames
         .get(&selected)
         .ok_or(lampas_direct3d::file::Error::MissingFrame { frame: selected })?;
-    let query = lampas_query_adapter::direct3d::query_frame(&capture, selected);
+    let query = lampas_query::adapter::direct3d::query_frame(&capture, selected);
     let total_commands: usize = entry.commands().count();
     if query.events.len() != total_commands {
         return Err(Error::Model(lampas_model::Error::UnknownTag {

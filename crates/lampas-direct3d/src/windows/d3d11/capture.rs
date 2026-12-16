@@ -287,7 +287,7 @@ struct State {
 
 impl State {
     fn capture_stack(&mut self) -> u32 {
-        let stack = lampas_stack::capture(0);
+        let stack = lampas_core::capture(0);
         if stack.is_empty() {
             return 0;
         }

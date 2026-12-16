@@ -10,7 +10,7 @@ use lampas_model::metal as md;
 
 use crate::content::{AspectChoice, Exported};
 use crate::{Command, ContentStageArg, Error};
-use lampas_query_adapter::metal::command_description;
+use lampas_query::adapter::metal::command_description;
 
 fn is_metal(path: &Path) -> Result<bool, Error> {
     let file = lampas_format::RawFile::open(path)?;
@@ -612,7 +612,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::metal::draw_text(
+            Ok(Some(lampas_query::adapter::metal::draw_text(
                 &data, index, *event,
             )?))
         }
@@ -626,7 +626,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::metal::usage_text(
+            Ok(Some(lampas_query::adapter::metal::usage_text(
                 &data,
                 index,
                 ObjectId::from_raw(*resource),
@@ -647,7 +647,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::metal::geometry_text(
+            Ok(Some(lampas_query::adapter::metal::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
@@ -668,7 +668,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::metal::history_text(
+            Ok(Some(lampas_query::adapter::metal::history_text(
                 &data,
                 index,
                 *x,
@@ -686,7 +686,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            Ok(Some(lampas_query_adapter::metal::pipelines_text(&data)))
+            Ok(Some(lampas_query::adapter::metal::pipelines_text(&data)))
         }
         Command::Submissions { capture, frame } => {
             if !is_metal(capture)? {
@@ -694,7 +694,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::metal::submissions_text(
+            Ok(Some(lampas_query::adapter::metal::submissions_text(
                 &data, index,
             )))
         }
@@ -704,7 +704,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let _ = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::metal::timing_text()))
+            Ok(Some(lampas_query::adapter::metal::timing_text()))
         }
         Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
         Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
@@ -902,7 +902,7 @@ fn resources_text(
             if event == 0 {
                 return None;
             }
-            let query = lampas_query_adapter::metal::query_frame(capture, frame);
+            let query = lampas_query::adapter::metal::query_frame(capture, frame);
             query
                 .events
                 .iter()

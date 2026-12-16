@@ -13,7 +13,7 @@ pub enum Error {
     #[error("metal: {0}")]
     Metal(#[from] lampas_metal::file::Error),
     #[error("query: {0}")]
-    Query(#[from] lampas_query_adapter::Error),
+    Query(#[from] lampas_query::adapter::Error),
     #[error("capture names graphics API {actual}, expected {expected}")]
     UnexpectedApi {
         actual: lampas_core::GraphicsApi,

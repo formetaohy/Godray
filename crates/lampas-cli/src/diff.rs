@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use lampas_core::{GraphicsApi, ObjectId};
-use lampas_diff::{
+use lampas_format::Verification;
+use lampas_frame::diff::{
     Catalog, ContentDigest, ContentSlot, EventDigest, FrameDigest, Limits, ResourceDigest,
     ResourceKey, content_digest,
 };
-use lampas_format::Verification;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as d3d12;
 
@@ -30,7 +30,7 @@ enum Source<'a> {
     Vulkan(&'a lampas_frame::Capture),
 }
 
-impl lampas_diff::ContentSource for Source<'_> {
+impl lampas_frame::diff::ContentSource for Source<'_> {
     fn segment_bytes(
         &self,
         resource: ObjectId,
@@ -51,9 +51,9 @@ impl lampas_diff::ContentSource for Source<'_> {
                 .contents
                 .get(&(frame, resource, stage))
                 .map(Vec::as_slice),
-            Self::Vulkan(capture) => {
-                lampas_diff::ContentSource::segment_bytes(*capture, resource, frame, stage, slot)
-            }
+            Self::Vulkan(capture) => lampas_frame::diff::ContentSource::segment_bytes(
+                *capture, resource, frame, stage, slot,
+            ),
         }
     }
 }
@@ -128,7 +128,7 @@ pub(crate) fn run(
     let right_side = Side::load(right, frame, content)?;
     let left_source = left_side.source();
     let right_source = right_side.source();
-    let difference = lampas_diff::compare(
+    let difference = lampas_frame::diff::compare(
         &left_side.digest,
         &right_side.digest,
         &left_source,
@@ -466,7 +466,7 @@ fn d3d12_digest(capture: &lampas_direct3d::file::Capture, frame: u32) -> FrameDi
                             ("bytes".to_owned(), data.len().to_string()),
                             (
                                 "hash".to_owned(),
-                                format!("{:016x}", lampas_diff::hash(data)),
+                                format!("{:016x}", lampas_frame::diff::hash(data)),
                             ),
                         ],
                     });
@@ -558,7 +558,7 @@ fn d3d11_digest(capture: &lampas_direct3d::d3d11::Capture, frame: u32) -> FrameD
         let id = resource_entry.id;
         let kind = resource_entry.resource.kind.kind_name();
         let initial = match &resource_entry.resource.initial {
-            Some(bytes) => format!("{}:{:016x}", bytes.len(), lampas_diff::hash(bytes)),
+            Some(bytes) => format!("{}:{:016x}", bytes.len(), lampas_frame::diff::hash(bytes)),
             None => "none".to_owned(),
         };
         let fields = vec![
@@ -751,7 +751,7 @@ fn metal_digest(capture: &lampas_metal::file::Capture, frame: u32) -> FrameDiges
                 ("bytes".to_owned(), library.data.len().to_string()),
                 (
                     "hash".to_owned(),
-                    format!("{:016x}", lampas_diff::hash(&library.data)),
+                    format!("{:016x}", lampas_frame::diff::hash(&library.data)),
                 ),
             ],
             Vec::new(),

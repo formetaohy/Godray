@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use lampas_core::ObjectId;
@@ -26,11 +27,43 @@ pub(super) struct TracePlan {
     pub event: u32,
     pub stage: TraceStage,
     pub pipeline: ObjectId,
-    pub root_signature: ObjectId,
     pub invocation: Invocation,
     pub capacity: u32,
     pub instrumented: TracedShader,
-    pub root_parameter: u32,
+    pub target: TraceTarget,
+}
+
+pub(super) enum TraceTarget {
+    Pipeline {
+        pipeline: ObjectId,
+        root_signature: ObjectId,
+        root_parameter: u32,
+    },
+    Raytracing {
+        state_object: ObjectId,
+        export: String,
+        patches: BTreeMap<ObjectId, StateObjectPatch>,
+        root_blob: Vec<u8>,
+        root_node_mask: u32,
+        root_parameter: u32,
+        captured_identifier: Vec<u8>,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct StateObjectPatch {
+    pub library: Option<LibraryPatch>,
+    pub root: Option<RootSignaturePatch>,
+}
+
+pub(super) struct LibraryPatch {
+    pub subobject: usize,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) enum RootSignaturePatch {
+    Reference { root_signature: ObjectId },
+    Serialized { subobject: usize, blob: Vec<u8> },
 }
 
 fn supports_dxbc_stage(stage: TraceStage) -> bool {
@@ -42,6 +75,18 @@ fn supports_dxbc_stage(stage: TraceStage) -> bool {
             | TraceStage::Geometry
             | TraceStage::Fragment
             | TraceStage::Compute
+    )
+}
+
+fn supports_ray_stage(stage: TraceStage) -> bool {
+    matches!(
+        stage,
+        TraceStage::RayGeneration
+            | TraceStage::Intersection
+            | TraceStage::AnyHit
+            | TraceStage::ClosestHit
+            | TraceStage::Miss
+            | TraceStage::Callable
     )
 }
 
@@ -168,19 +213,401 @@ fn scan_binding(
     Ok((pipeline, root_signature))
 }
 
+#[derive(Clone)]
+struct ExportCandidate {
+    export_name: String,
+    original_name: String,
+    stage: TraceStage,
+    owner: ObjectId,
+    subobject: usize,
+}
+
+enum RootLocation {
+    Reference {
+        owner: ObjectId,
+        root_signature: ObjectId,
+    },
+    Serialized {
+        owner: ObjectId,
+        subobject: usize,
+        blob: Vec<u8>,
+    },
+}
+
+fn library_exports(
+    owner: ObjectId,
+    subobject: usize,
+    library: &[u8],
+    cache: &mut BTreeMap<(ObjectId, usize), Vec<lampas_shader::dxil::trace::LibraryExport>>,
+) -> Result<Vec<lampas_shader::dxil::trace::LibraryExport>, Error> {
+    let key = (owner, subobject);
+    if let Some(exports) = cache.get(&key) {
+        return Ok(exports.clone());
+    }
+    let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
+    let exports = lampas_shader::dxil::trace::library_exports(&ir)
+        .map_err(|error| windows_error(format!("Direct3D 12 DXIL library exports: {error}")))?;
+    cache.insert(key, exports.clone());
+    Ok(exports)
+}
+
+fn collect_exports(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    depth: usize,
+    cache: &mut BTreeMap<(ObjectId, usize), Vec<lampas_shader::dxil::trace::LibraryExport>>,
+) -> Result<Vec<ExportCandidate>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader trace",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    let mut candidates = Vec::new();
+    if let Some(base) = object.base {
+        candidates.extend(collect_exports(capture, base, depth + 1, cache)?);
+    }
+    for (index, subobject) in object.desc.subobjects.iter().enumerate() {
+        match subobject {
+            md::StateSubobject::DxilLibrary { library, exports } => {
+                let entries = library_exports(state_object, index, library, cache)?;
+                if exports.is_empty() {
+                    for entry in entries {
+                        candidates.push(ExportCandidate {
+                            export_name: entry.name.clone(),
+                            original_name: entry.name,
+                            stage: entry.stage,
+                            owner: state_object,
+                            subobject: index,
+                        });
+                    }
+                } else {
+                    for export in exports {
+                        let original = export.rename.as_deref().unwrap_or(&export.name);
+                        let entry = entries
+                            .iter()
+                            .find(|entry| entry.name == original)
+                            .ok_or_else(|| {
+                                windows_error(format!(
+                                    "Direct3D 12 state object {} DXIL library {index} has no export {original:?}",
+                                    state_object.raw()
+                                ))
+                            })?;
+                        candidates.push(ExportCandidate {
+                            export_name: export.name.clone(),
+                            original_name: original.to_owned(),
+                            stage: entry.stage,
+                            owner: state_object,
+                            subobject: index,
+                        });
+                    }
+                }
+            }
+            md::StateSubobject::ExistingCollection {
+                collection: Some(collection),
+                exports,
+            } => {
+                let nested = collect_exports(capture, *collection, depth + 1, cache)?;
+                if exports.is_empty() {
+                    candidates.extend(nested);
+                } else {
+                    for export in exports {
+                        let original = export.rename.as_deref().unwrap_or(&export.name);
+                        let found = nested
+                            .iter()
+                            .find(|candidate| candidate.export_name == original)
+                            .cloned()
+                            .ok_or_else(|| {
+                                windows_error(format!(
+                                    "Direct3D 12 state object {} collection {} has no export {original:?}",
+                                    state_object.raw(),
+                                    collection.raw()
+                                ))
+                            })?;
+                        candidates.push(ExportCandidate {
+                            export_name: export.name.clone(),
+                            ..found
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(candidates)
+}
+
+fn scan_state_object(
+    capture: &crate::file::Capture,
+    commands: &[&md::Command],
+    index: usize,
+) -> Result<ObjectId, Error> {
+    let mut bound = None;
+    let mut program = None;
+    for command in &commands[..index] {
+        match command {
+            md::Command::SetStateObject { state_object } => bound = *state_object,
+            md::Command::ClearState { .. } => {
+                bound = None;
+                program = None;
+            }
+            md::Command::SetProgram {
+                program: md::SetProgram::RaytracingPipeline { program_identifier },
+            } => program = Some(*program_identifier),
+            _ => {}
+        }
+    }
+    if let Some(state_object) = bound {
+        return Ok(state_object);
+    }
+    if let Some(identifier) = program {
+        let mut bytes = Vec::with_capacity(32);
+        for word in identifier.opaque_data {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for ((state_object, kind, _), data) in &capture.state_object_identifiers {
+            if *kind == md::IdentifierKind::Program
+                && data.as_slice() == bytes.as_slice()
+                && capture
+                    .state_objects
+                    .get(state_object)
+                    .is_some_and(|object| object.desc.object_type == 3)
+            {
+                return Ok(*state_object);
+            }
+        }
+    }
+    Err(windows_error(
+        "Direct3D 12 ray tracing shader trace requires a bound raytracing state object",
+    ))
+}
+
+fn raygen_export_name(
+    capture: &crate::file::Capture,
+    frame: u32,
+    state_object: ObjectId,
+    desc: &md::DispatchRaysDesc,
+) -> Result<String, Error> {
+    let range = desc.ray_generation.ok_or_else(|| {
+        windows_error("Direct3D 12 DispatchRays has no ray generation shader record")
+    })?;
+    let content = capture
+        .content(
+            frame,
+            range.address.resource,
+            lampas_model::ContentStage::End,
+        )
+        .or_else(|| {
+            capture.content(
+                frame,
+                range.address.resource,
+                lampas_model::ContentStage::Start,
+            )
+        })
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 capture has no content for ray generation shader table buffer {}",
+                range.address.resource.raw()
+            ))
+        })?;
+    let offset = usize::try_from(range.address.offset).map_err(|_| {
+        windows_error("Direct3D 12 ray generation shader record offset does not fit this host")
+    })?;
+    let end = offset
+        .checked_add(32)
+        .ok_or_else(|| windows_error("Direct3D 12 ray generation shader record offset overflow"))?;
+    let bytes = content.get(offset..end).ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 12 ray generation shader record lies outside buffer {} content",
+            range.address.resource.raw()
+        ))
+    })?;
+    capture
+        .state_object_identifiers
+        .iter()
+        .find_map(|((object, kind, name), data)| {
+            (*object == state_object
+                && *kind == md::IdentifierKind::Shader
+                && data.as_slice() == bytes)
+                .then(|| name.clone())
+        })
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 ray generation shader identifier does not match any export of state object {}",
+                state_object.raw()
+            ))
+        })
+}
+
+fn select_export(
+    capture: &crate::file::Capture,
+    frame: u32,
+    state_object: ObjectId,
+    command: &md::DispatchRaysDesc,
+    candidates: &[ExportCandidate],
+    stage: TraceStage,
+    export: Option<&str>,
+) -> Result<ExportCandidate, Error> {
+    if let Some(name) = export {
+        let matching: Vec<&ExportCandidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.export_name == name)
+            .collect();
+        return match matching.as_slice() {
+            [candidate] => {
+                if candidate.stage != stage {
+                    Err(windows_error(format!(
+                        "Direct3D 12 state object {} export {name:?} is a {} shader, not {}",
+                        state_object.raw(),
+                        candidate.stage.name(),
+                        stage.name()
+                    )))
+                } else {
+                    Ok((*candidate).clone())
+                }
+            }
+            [] => Err(windows_error(format!(
+                "Direct3D 12 state object {} has no export {name:?}",
+                state_object.raw()
+            ))),
+            _ => Err(windows_error(format!(
+                "Direct3D 12 state object {} exports {name:?} more than once",
+                state_object.raw()
+            ))),
+        };
+    }
+    if stage == TraceStage::RayGeneration {
+        let name = raygen_export_name(capture, frame, state_object, command)?;
+        let matching: Vec<&ExportCandidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.export_name == name)
+            .collect();
+        return match matching.as_slice() {
+            [candidate] if candidate.stage == TraceStage::RayGeneration => Ok((*candidate).clone()),
+            [candidate] => Err(windows_error(format!(
+                "Direct3D 12 ray generation export {name:?} is a {} shader",
+                candidate.stage.name()
+            ))),
+            [] => Err(windows_error(format!(
+                "Direct3D 12 state object {} shader identifier for {name:?} has no matching export",
+                state_object.raw()
+            ))),
+            _ => Err(windows_error(format!(
+                "Direct3D 12 state object {} exports {name:?} more than once",
+                state_object.raw()
+            ))),
+        };
+    }
+    let matching: Vec<&ExportCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.stage == stage)
+        .collect();
+    match matching.as_slice() {
+        [candidate] => Ok((*candidate).clone()),
+        [] => Err(windows_error(format!(
+            "Direct3D 12 state object {} has no {} shader export",
+            state_object.raw(),
+            stage.name()
+        ))),
+        _ => {
+            let names = matching
+                .iter()
+                .map(|candidate| candidate.export_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(windows_error(format!(
+                "Direct3D 12 state object {} has multiple {} shader exports ({names}); pass --export NAME to select one",
+                state_object.raw(),
+                stage.name()
+            )))
+        }
+    }
+}
+
+fn find_global_root_signature(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    depth: usize,
+) -> Result<Option<RootLocation>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader trace",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for (index, subobject) in object.desc.subobjects.iter().enumerate() {
+        match subobject {
+            md::StateSubobject::GlobalRootSignature { root_signature } => {
+                let root_signature = root_signature.ok_or_else(|| {
+                    windows_error(format!(
+                        "Direct3D 12 state object {} has a null global root signature",
+                        state_object.raw()
+                    ))
+                })?;
+                return Ok(Some(RootLocation::Reference {
+                    owner: state_object,
+                    root_signature,
+                }));
+            }
+            md::StateSubobject::GlobalSerializedRootSignature { blob } => {
+                return Ok(Some(RootLocation::Serialized {
+                    owner: state_object,
+                    subobject: index,
+                    blob: blob.clone(),
+                }));
+            }
+            _ => {}
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(root) = find_global_root_signature(capture, base, depth + 1)?
+    {
+        return Ok(Some(root));
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(root) = find_global_root_signature(capture, *collection, depth + 1)?
+        {
+            return Ok(Some(root));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn plan_trace(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
     stage: TraceStage,
     invocation: Invocation,
+    export: Option<&str>,
     capacity: u32,
 ) -> Result<TracePlan, Error> {
-    if !supports_dxbc_stage(stage) {
+    if !supports_dxbc_stage(stage) && !supports_ray_stage(stage) {
         return Err(windows_error(format!(
-            "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages, not {}",
+            "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute and ray tracing stages, not {}",
             stage.name()
         )));
+    }
+    if export.is_some() && !supports_ray_stage(stage) {
+        return Err(windows_error(
+            "--export is only supported for Direct3D 12 ray tracing",
+        ));
     }
     if invocation.stage() != stage {
         return Err(windows_error(
@@ -199,6 +626,25 @@ pub(super) fn plan_trace(
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
     let command = commands[index];
+    if supports_ray_stage(stage) {
+        let md::Command::DispatchRays { desc } = command else {
+            return Err(windows_error(format!(
+                "Direct3D 12 ray tracing shader trace requires a DispatchRays event, but event {event} is not DispatchRays"
+            )));
+        };
+        return plan_raytracing_trace(
+            capture,
+            frame,
+            event,
+            commands.as_slice(),
+            index,
+            stage,
+            invocation,
+            export,
+            capacity,
+            desc,
+        );
+    }
     match stage {
         TraceStage::Compute
             if !matches!(
@@ -279,11 +725,187 @@ pub(super) fn plan_trace(
         event,
         stage,
         pipeline,
-        root_signature,
         invocation,
         capacity,
         instrumented,
-        root_parameter,
+        target: TraceTarget::Pipeline {
+            pipeline,
+            root_signature,
+            root_parameter,
+        },
+    })
+}
+
+fn plan_raytracing_trace(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    commands: &[&md::Command],
+    index: usize,
+    stage: TraceStage,
+    invocation: Invocation,
+    export: Option<&str>,
+    capacity: u32,
+    desc: &md::DispatchRaysDesc,
+) -> Result<TracePlan, Error> {
+    let state_object = scan_state_object(capture, commands, index)?;
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    if object.desc.object_type != 3 {
+        return Err(windows_error(format!(
+            "Direct3D 12 DispatchRays requires a raytracing pipeline state object, got state object {}",
+            state_object.raw()
+        )));
+    }
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let candidate = select_export(
+        capture,
+        frame,
+        state_object,
+        desc,
+        &candidates,
+        stage,
+        export,
+    )?;
+    let location = find_global_root_signature(capture, state_object, 0)?;
+    let (blob, node_mask, root_patch) = match location {
+        Some(RootLocation::Reference {
+            owner,
+            root_signature,
+        }) => {
+            let root = capture.root_signatures.get(&root_signature).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature.raw(),
+                },
+            )?;
+            if root.library.is_some() {
+                return Err(windows_error(format!(
+                    "Direct3D 12 root signature {} is created from a library and cannot be extended for shader trace",
+                    root_signature.raw()
+                )));
+            }
+            (
+                root.blob.clone(),
+                root.node_mask,
+                (owner, RootSignaturePatch::Reference { root_signature }),
+            )
+        }
+        Some(RootLocation::Serialized {
+            owner,
+            subobject,
+            blob,
+        }) => (
+            blob,
+            0,
+            (
+                owner,
+                RootSignaturePatch::Serialized {
+                    subobject,
+                    blob: Vec::new(),
+                },
+            ),
+        ),
+        None => {
+            return Err(windows_error(format!(
+                "Direct3D 12 state object {} has no global root signature to extend for shader trace",
+                state_object.raw()
+            )));
+        }
+    };
+    let (root_parameter, occupied) = inspect_root_signature(&blob)?;
+    let library = capture
+        .state_objects
+        .get(&candidate.owner)
+        .and_then(|object| object.desc.subobjects.get(candidate.subobject))
+        .and_then(|subobject| match subobject {
+            md::StateSubobject::DxilLibrary { library, .. } => Some(library.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 state object {} library subobject {} is missing",
+                candidate.owner.raw(),
+                candidate.subobject
+            ))
+        })?;
+    let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
+    let instrumented = lampas_shader::dxil::trace::instrument_library(
+        &ir,
+        &candidate.original_name,
+        invocation,
+        capacity,
+        occupied,
+    )
+    .map_err(|error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")))?;
+    let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+    let extended_blob = materialize_root_signature(&blob, instrumented.uav_slot)?;
+    let root_patch = match root_patch {
+        (owner, RootSignaturePatch::Serialized { subobject, .. }) => (
+            owner,
+            RootSignaturePatch::Serialized {
+                subobject,
+                blob: extended_blob.clone(),
+            },
+        ),
+        (owner, patch) => (owner, patch),
+    };
+    let mut patches: BTreeMap<ObjectId, StateObjectPatch> = BTreeMap::new();
+    patches.entry(candidate.owner).or_default().library = Some(LibraryPatch {
+        subobject: candidate.subobject,
+        bytes: assembled,
+    });
+    patches.entry(root_patch.0).or_default().root = Some(root_patch.1);
+    let captured_identifier = capture
+        .state_object_identifiers
+        .iter()
+        .find_map(|((object, kind, name), data)| {
+            (*object == state_object
+                && *kind == md::IdentifierKind::Shader
+                && *name == candidate.export_name)
+                .then(|| data.clone())
+        })
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 capture did not record shader identifier for state object {} export {:?}",
+                state_object.raw(),
+                candidate.export_name
+            ))
+        })?;
+    if captured_identifier.len() != 32 {
+        return Err(windows_error(format!(
+            "Direct3D 12 shader identifier for export {:?} has {} bytes, expected 32",
+            candidate.export_name,
+            captured_identifier.len()
+        )));
+    }
+    let shader = TracedShader {
+        bytecode: Vec::new(),
+        points: instrumented.points,
+        uav_slot: instrumented.uav_slot,
+        buffer_bytes: instrumented.buffer_bytes,
+        counter_offset: Some(instrumented.counter_offset),
+    };
+    Ok(TracePlan {
+        event,
+        stage,
+        pipeline: state_object,
+        invocation,
+        capacity,
+        instrumented: shader,
+        target: TraceTarget::Raytracing {
+            state_object,
+            export: candidate.export_name,
+            patches,
+            root_blob: extended_blob,
+            root_node_mask: node_mask,
+            root_parameter,
+            captured_identifier,
+        },
     })
 }
 
@@ -775,6 +1397,18 @@ pub(super) fn create_traced_root_signature(
     }
     let blob = materialize_root_signature(&root.blob, slot)?;
     unsafe { device.CreateRootSignature(root.node_mask, &blob) }.map_err(|error| {
+        windows_error(format!(
+            "Direct3D 12 CreateRootSignature for traced shader failed: {error}"
+        ))
+    })
+}
+
+pub(super) fn create_root_signature_from_blob(
+    device: &ID3D12Device,
+    node_mask: u32,
+    blob: &[u8],
+) -> Result<ID3D12RootSignature, Error> {
+    unsafe { device.CreateRootSignature(node_mask, blob) }.map_err(|error| {
         windows_error(format!(
             "Direct3D 12 CreateRootSignature for traced shader failed: {error}"
         ))

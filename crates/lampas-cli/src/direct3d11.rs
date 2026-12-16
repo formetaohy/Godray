@@ -10,7 +10,7 @@ use lampas_model::direct3d11 as md;
 
 use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use crate::{Command, ContentStageArg, Error};
-use lampas_query_adapter::direct3d11::command_description;
+use lampas_query::adapter::direct3d11::command_description;
 
 fn is_direct3d11(path: &Path) -> Result<bool, Error> {
     let file = lampas_format::RawFile::open(path)?;
@@ -241,7 +241,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            let query = lampas_query_adapter::direct3d11::query_frame(&data, index);
+            let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
             let boundary = match event {
                 Some(event) => {
                     if query.event(*event).is_none() {
@@ -423,7 +423,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
             let profile = lampas_direct3d::windows::profile_d3d11(&data, index, *validate)?;
-            let text = lampas_query_adapter::direct3d::profile_text(&profile);
+            let text = lampas_query::adapter::direct3d::profile_text(&profile);
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
             {
@@ -461,7 +461,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::direct3d11::draw_text(
+            Ok(Some(lampas_query::adapter::direct3d11::draw_text(
                 &data, index, *event,
             )?))
         }
@@ -475,7 +475,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::direct3d11::usage_text(
+            Ok(Some(lampas_query::adapter::direct3d11::usage_text(
                 &data,
                 index,
                 ObjectId::from_raw(*resource),
@@ -498,7 +498,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::direct3d11::history_text(
+            Ok(Some(lampas_query::adapter::direct3d11::history_text(
                 &data,
                 index,
                 *x,
@@ -526,7 +526,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::direct3d11::geometry_text(
+            Ok(Some(lampas_query::adapter::direct3d11::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
@@ -535,7 +535,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 return Ok(None);
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
-            Ok(Some(lampas_query_adapter::direct3d11::pipelines_text(
+            Ok(Some(lampas_query::adapter::direct3d11::pipelines_text(
                 &data,
             )))
         }
@@ -545,7 +545,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::direct3d11::submissions_text(
+            Ok(Some(lampas_query::adapter::direct3d11::submissions_text(
                 &data, index,
             )))
         }
@@ -555,7 +555,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
             let _ = data.select_frame(*frame)?;
-            Ok(Some(lampas_query_adapter::direct3d11::timing_text()))
+            Ok(Some(lampas_query::adapter::direct3d11::timing_text()))
         }
         Command::Acceleration { capture, .. } => {
             if !is_direct3d11(capture)? {
@@ -577,12 +577,18 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             primitive,
             invocation_index,
             tess_coord,
+            export,
             records,
             validate,
             frame,
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
+            }
+            if export.is_some() {
+                return Err(d3d_error(
+                    "--export is only supported for Direct3D 12 ray tracing",
+                ));
             }
             let shader_stage = match stage {
                 crate::ShaderTraceArg::Fragment => md::ShaderStage::Pixel,
@@ -776,7 +782,7 @@ fn resources_text(
             if event == 0 {
                 return None;
             }
-            let query = lampas_query_adapter::direct3d11::query_frame(capture, frame);
+            let query = lampas_query::adapter::direct3d11::query_frame(capture, frame);
             query
                 .events
                 .iter()

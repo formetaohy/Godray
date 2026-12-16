@@ -1635,7 +1635,7 @@ impl Tables {
         if !self.capturing() {
             return 0;
         }
-        let stack = lampas_stack::capture(0);
+        let stack = lampas_core::capture(0);
         if stack.is_empty() {
             return 0;
         }

@@ -2494,7 +2494,7 @@ fn shader_trace_rejects_unsupported_direct3d_stage() {
     ));
     assert_failure(
         &reply,
-        "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages",
+        "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute and ray tracing stages",
     );
     let reply = run_command(format!("shader-trace {quoted_capture} 1 --stage vertex"));
     assert_failure(&reply, "vertex tracing requires --vertex");

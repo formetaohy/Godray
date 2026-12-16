@@ -232,6 +232,7 @@ pub fn shader_trace(
     _event: u32,
     _stage: lampas_shader::trace::TraceStage,
     _invocation: lampas_shader::trace::Invocation,
+    _export: Option<&str>,
     _validate: bool,
     _capacity: u32,
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {

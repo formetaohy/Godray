@@ -6,7 +6,7 @@ use lampas_model::vulkan::{Content, ContentStage, Object};
 use crate::capture::Capture;
 use crate::frame::{DrawCall, EventAttachment, EventKind, Frame, ResourceEdge};
 
-pub use lampas_diff::{
+pub use crate::diff::{
     ContentDigest, ContentDivergence, ContentSegment, ContentSlot, Difference, EventDigest,
     EventDivergence, FieldDifference, FrameDigest, Limits, ResourceDigest, ResourceDivergence,
     ResourceKey,
@@ -29,7 +29,7 @@ fn strip_timing(label: &str) -> &str {
 struct Builder<'a> {
     capture: &'a Capture,
     frame: u32,
-    catalog: lampas_diff::Catalog,
+    catalog: crate::diff::Catalog,
     operation_index: BTreeMap<u64, usize>,
     states: BTreeMap<usize, String>,
     referenced: BTreeSet<ObjectId>,
@@ -54,7 +54,7 @@ pub fn build(capture: &Capture, frame: &Frame) -> FrameDigest {
     let mut builder = Builder {
         capture,
         frame: frame.frame,
-        catalog: lampas_diff::Catalog::build(entries, capture.presented_image(frame.frame)),
+        catalog: crate::diff::Catalog::build(entries, capture.presented_image(frame.frame)),
         operation_index,
         states: BTreeMap::new(),
         referenced: BTreeSet::new(),
@@ -413,14 +413,14 @@ impl Builder<'_> {
                 fields.insert("code.words".to_owned(), shader.code.len().to_string());
                 fields.insert(
                     "code.hash".to_owned(),
-                    format!("{:016x}", lampas_diff::hash(&bytes)),
+                    format!("{:016x}", crate::diff::hash(&bytes)),
                 );
             }
             Object::ShaderObject(shader) => {
                 fields.insert("code.bytes".to_owned(), shader.code.len().to_string());
                 fields.insert(
                     "code.hash".to_owned(),
-                    format!("{:016x}", lampas_diff::hash(&shader.code)),
+                    format!("{:016x}", crate::diff::hash(&shader.code)),
                 );
                 let mut rest = shader.clone();
                 rest.code.clear();
@@ -491,7 +491,7 @@ impl Builder<'_> {
                 Content::Buffer { data, .. } => segments.push(ContentSegment {
                     slot: ContentSlot::Buffer,
                     bytes: data.len() as u64,
-                    hash: lampas_diff::hash(data),
+                    hash: crate::diff::hash(data),
                 }),
                 Content::Image { layers, .. } => {
                     for layer in layers {
@@ -503,7 +503,7 @@ impl Builder<'_> {
                                 sample: layer.sample,
                             },
                             bytes: layer.data.len() as u64,
-                            hash: lampas_diff::hash(&layer.data),
+                            hash: crate::diff::hash(&layer.data),
                         });
                     }
                 }
@@ -514,7 +514,7 @@ impl Builder<'_> {
                                 offset: range.offset,
                             },
                             bytes: range.data.len() as u64,
-                            hash: lampas_diff::hash(&range.data),
+                            hash: crate::diff::hash(&range.data),
                         });
                     }
                 }
@@ -538,10 +538,10 @@ pub fn compare(
     right_capture: &Capture,
     limits: Limits,
 ) -> Difference {
-    lampas_diff::compare(left, right, left_capture, right_capture, limits)
+    crate::diff::compare(left, right, left_capture, right_capture, limits)
 }
 
-impl lampas_diff::ContentSource for Capture {
+impl crate::diff::ContentSource for Capture {
     fn segment_bytes(
         &self,
         resource: ObjectId,

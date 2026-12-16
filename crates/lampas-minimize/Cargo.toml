@@ -14,7 +14,6 @@ lampas-frame = { workspace = true }
 lampas-metal = { workspace = true }
 lampas-model = { workspace = true }
 lampas-query = { workspace = true }
-lampas-query-adapter = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

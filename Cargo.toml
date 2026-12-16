@@ -32,7 +32,6 @@ lampas-capture = { version = "0.1.0", path = "crates/lampas-capture" }
 lampas-core = { version = "0.1.0", path = "crates/lampas-core" }
 lampas-format = { version = "0.1.0", path = "crates/lampas-format" }
 lampas-direct3d = { version = "0.1.0", path = "crates/lampas-direct3d" }
-lampas-diff = { version = "0.1.0", path = "crates/lampas-diff" }
 lampas-frame = { version = "0.1.0", path = "crates/lampas-frame" }
 lampas-image = { version = "0.1.0", path = "crates/lampas-image" }
 lampas-model = { version = "0.1.0", path = "crates/lampas-model" }
@@ -40,10 +39,9 @@ lampas-metal = { version = "0.1.0", path = "crates/lampas-metal" }
 lampas-multisample = { version = "0.1.0", path = "crates/lampas-multisample" }
 lampas-minimize = { version = "0.1.0", path = "crates/lampas-minimize" }
 lampas-query = { version = "0.1.0", path = "crates/lampas-query" }
-lampas-query-adapter = { version = "0.1.0", path = "crates/lampas-query-adapter" }
 lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
-lampas-stack = { version = "0.1.0", path = "crates/lampas-stack" }
+lampas-update = { version = "0.1.0", path = "crates/lampas-update" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

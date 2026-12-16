@@ -1,0 +1,276 @@
+use std::fmt::Write as _;
+use std::path::Path;
+
+use crate::acceleration::{BufferSlice, Geometry, Scene, Structure, StructureKind};
+
+use crate::adapter::Error;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Selection {
+    pub event: Option<u32>,
+    pub id: Option<u32>,
+}
+
+impl Selection {
+    fn matches(self, structure: &Structure) -> bool {
+        self.event.is_none_or(|event| structure.event == event)
+            && self.id.is_none_or(|id| structure.key.id.raw() == id)
+    }
+}
+
+fn slice(slice: Option<BufferSlice>) -> String {
+    match slice {
+        Some(slice) => format!("{}@{}", slice.buffer.raw(), slice.offset),
+        None => "-".to_owned(),
+    }
+}
+
+fn triangle_count(structure: &Structure) -> u64 {
+    structure
+        .geometries
+        .iter()
+        .map(Geometry::primitive_count)
+        .sum()
+}
+
+pub fn report(scene: &Scene, selection: Selection) -> String {
+    let selected: Vec<&Structure> = scene
+        .structures
+        .iter()
+        .filter(|structure| selection.matches(structure))
+        .collect();
+    let mut out = format!("frame {} structures {}\n", scene.frame, selected.len());
+    for structure in selected {
+        let _ = writeln!(
+            out,
+            "structure {} offset {} kind {} flags {} event {} geometries {} instances {} primitives {}",
+            structure.key.id.raw(),
+            structure.key.offset,
+            structure.kind.name(),
+            structure.flags,
+            structure.event,
+            structure.geometries.len(),
+            structure.instances.len(),
+            triangle_count(structure),
+        );
+        if let Some(source) = structure.source {
+            let _ = writeln!(out, "source {}@{}", source.id.raw(), source.offset);
+        }
+        for (index, geometry) in structure.geometries.iter().enumerate() {
+            match geometry {
+                Geometry::Triangles(triangles) => {
+                    let vertices = triangles.vertex.map_or_else(
+                        || "-".to_owned(),
+                        |vertex| format!("{}@{}", vertex.buffer.raw(), vertex.offset),
+                    );
+                    let stride = triangles.vertex.map_or(0, |vertex| vertex.stride);
+                    let (indices, index_format) = match triangles.index {
+                        Some(index) => (
+                            format!("{}@{}", index.slice.buffer.raw(), index.slice.offset),
+                            index.format.name(),
+                        ),
+                        None => ("-".to_owned(), "-"),
+                    };
+                    let transform = match triangles.transform {
+                        Some(mut transform) => {
+                            transform.offset = transform
+                                .offset
+                                .saturating_add(u64::from(triangles.transform_offset));
+                            slice(Some(transform))
+                        }
+                        None => "-".to_owned(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "geometry {index} triangles flags {} primitives {} vertices {vertices} format {} stride {stride} indices {indices} index-format {index_format} primitive-offset {} first-vertex {} transform {transform} indirect {}",
+                        triangles.flags,
+                        triangles.primitive_count,
+                        triangles.vertex_format.bare_name(),
+                        triangles.primitive_offset,
+                        triangles.first_vertex,
+                        u8::from(triangles.indirect),
+                    );
+                }
+                Geometry::Aabbs(aabbs) => {
+                    let bounds = aabbs.aabbs.map_or_else(
+                        || "-".to_owned(),
+                        |bounds| format!("{}@{}", bounds.buffer.raw(), bounds.offset),
+                    );
+                    let stride = aabbs.aabbs.map_or(0, |bounds| bounds.stride);
+                    let _ = writeln!(
+                        out,
+                        "geometry {index} aabbs flags {} primitives {} bounds {bounds} stride {stride} primitive-offset {} indirect {}",
+                        aabbs.flags,
+                        aabbs.primitive_count,
+                        aabbs.primitive_offset,
+                        u8::from(aabbs.indirect),
+                    );
+                }
+            }
+        }
+        for (index, instance) in structure.instances.iter().enumerate() {
+            let reference = match instance.structure {
+                Some(key) => format!("{}@{}", key.id.raw(), key.offset),
+                None => format!("unresolved:0x{:x}", instance.reference),
+            };
+            let transform: Vec<String> = instance
+                .transform
+                .iter()
+                .flatten()
+                .map(|value| value.to_string())
+                .collect();
+            let _ = writeln!(
+                out,
+                "instance {index} blas {reference} transform {} mask {} custom {} sbt {} flags {}",
+                transform.join(","),
+                instance.mask,
+                instance.custom_index,
+                instance.sbt_offset,
+                instance.flags,
+            );
+        }
+    }
+    out
+}
+
+fn decimal(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_owned()
+    } else {
+        crate::adapter::format::decimal(value, 6)
+    }
+}
+
+fn world(matrix: &[[f32; 4]; 3], point: [f32; 3]) -> [f64; 3] {
+    let x = f64::from(point[0]);
+    let y = f64::from(point[1]);
+    let z = f64::from(point[2]);
+    let apply = |row: [f32; 4]| {
+        f64::from(row[0]) * x + f64::from(row[1]) * y + f64::from(row[2]) * z + f64::from(row[3])
+    };
+    [apply(matrix[0]), apply(matrix[1]), apply(matrix[2])]
+}
+
+fn write_triangle(
+    out: &mut String,
+    first: usize,
+    triangle: [[f32; 3]; 3],
+    transform: Option<&[[f32; 4]; 3]>,
+) {
+    for vertex in triangle {
+        let position = match transform {
+            Some(matrix) => world(matrix, vertex),
+            None => [
+                f64::from(vertex[0]),
+                f64::from(vertex[1]),
+                f64::from(vertex[2]),
+            ],
+        };
+        let _ = writeln!(
+            out,
+            "v {} {} {}",
+            decimal(position[0]),
+            decimal(position[1]),
+            decimal(position[2])
+        );
+    }
+    let _ = writeln!(out, "f {} {} {}", first, first + 1, first + 2);
+}
+
+pub fn write_obj(
+    scene: &Scene,
+    selection: Selection,
+    path: &Path,
+    force: bool,
+) -> Result<u64, Error> {
+    let selected: Vec<&Structure> = scene
+        .structures
+        .iter()
+        .filter(|structure| selection.matches(structure))
+        .collect();
+    let top_level: Vec<&Structure> = selected
+        .iter()
+        .copied()
+        .filter(|structure| structure.kind == StructureKind::TopLevel)
+        .collect();
+    let mut out = String::new();
+    let mut first = 1usize;
+    if top_level.is_empty() {
+        for structure in selected {
+            for (geometry_index, geometry) in structure.geometries.iter().enumerate() {
+                if geometry.triangles().is_empty() {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "o structure_{}_{}_geometry_{geometry_index}",
+                    structure.key.id.raw(),
+                    structure.key.offset
+                );
+                for triangle in geometry.triangles() {
+                    write_triangle(&mut out, first, triangle.vertices, None);
+                    first += 3;
+                }
+            }
+        }
+    } else {
+        for structure in top_level {
+            for (instance_index, instance) in structure.instances.iter().enumerate() {
+                let Some(key) = instance.structure else {
+                    return Err(Error::AccelerationInstanceReference {
+                        reference: instance.reference,
+                    });
+                };
+                let Some(reference) = scene
+                    .structure(key)
+                    .filter(|candidate| candidate.kind == StructureKind::BottomLevel)
+                else {
+                    return Err(Error::AccelerationReferencedStructure {
+                        id: key.id.raw(),
+                        offset: key.offset,
+                    });
+                };
+                let _ = writeln!(
+                    out,
+                    "o structure_{}_{}_instance_{instance_index}_blas_{}_{}",
+                    structure.key.id.raw(),
+                    structure.key.offset,
+                    key.id.raw(),
+                    key.offset
+                );
+                for geometry in &reference.geometries {
+                    for triangle in geometry.triangles() {
+                        write_triangle(
+                            &mut out,
+                            first,
+                            triangle.vertices,
+                            Some(&instance.transform),
+                        );
+                        first += 3;
+                    }
+                }
+            }
+        }
+    }
+    crate::adapter::io::write_file(path, out.as_bytes(), force)?;
+    Ok(out.len() as u64)
+}
+
+pub fn finish(
+    scene: &Scene,
+    selection: Selection,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    let mut text = report(scene, selection);
+    if let Some(path) = out {
+        let bytes = write_obj(scene, selection, path, force)?;
+        let _ = writeln!(
+            text,
+            "wrote {} {} obj",
+            path.display(),
+            crate::adapter::format::bytes(bytes)
+        );
+    }
+    Ok(text)
+}

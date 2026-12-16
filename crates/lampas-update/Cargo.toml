@@ -1,0 +1,21 @@
+[package]
+name = "lampas-update"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+lampas-capture = { workspace = true }
+lampas-direct3d = { workspace = true }
+lampas-metal = { workspace = true }
+semver = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+ureq = { workspace = true }
+
+[lints]
+workspace = true

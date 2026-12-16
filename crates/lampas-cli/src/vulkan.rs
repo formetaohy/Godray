@@ -69,7 +69,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let model = session.frame(capture, index)?;
             let data = entry.borrow();
             crate::report::issues(&model);
-            let output = lampas_query_adapter::vulkan::draw_text(&data, &model, *event)
+            let output = lampas_query::adapter::vulkan::draw_text(&data, &model, *event)
                 .ok_or_else(|| Error::MissingEvent {
                     path: capture.clone(),
                     event: *event,
@@ -89,7 +89,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let model = session.frame(capture, index)?;
             let data = entry.borrow();
             crate::report::issues(&model);
-            Ok(Some(lampas_query_adapter::vulkan::usage_text(
+            Ok(Some(lampas_query::adapter::vulkan::usage_text(
                 &data,
                 capture,
                 &model,
@@ -113,7 +113,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let index = select_frame(&entry.borrow(), capture, *frame)?;
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(lampas_query_adapter::vulkan::geometry_text(
+            Ok(Some(lampas_query::adapter::vulkan::geometry_text(
                 &mut data, capture, &model, index, *event, *validate, *instance, *sub, *first,
                 *count,
             )?))
@@ -133,7 +133,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let index = select_frame(&entry.borrow(), capture, *frame)?;
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(lampas_query_adapter::vulkan::acceleration_text(
+            Ok(Some(lampas_query::adapter::vulkan::acceleration_text(
                 &mut data,
                 capture,
                 &model,
@@ -161,7 +161,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, *frame)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(lampas_query_adapter::vulkan::history_text(
+            Ok(Some(lampas_query::adapter::vulkan::history_text(
                 &mut data,
                 capture,
                 index,
@@ -184,7 +184,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let model = session.frame(capture, index)?;
             let data = entry.borrow();
             crate::report::issues(&model);
-            Ok(Some(lampas_query_adapter::vulkan::timing_text(
+            Ok(Some(lampas_query::adapter::vulkan::timing_text(
                 &data, &model,
             )))
         }
@@ -194,7 +194,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(Some(lampas_query_adapter::vulkan::pipelines_text(&data)))
+            Ok(Some(lampas_query::adapter::vulkan::pipelines_text(&data)))
         }
         Command::Submissions { capture, frame } => {
             if !is_vulkan(capture)? {
@@ -203,7 +203,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, *frame)?;
             let data = entry.borrow();
-            Ok(Some(lampas_query_adapter::vulkan::submissions_text(
+            Ok(Some(lampas_query::adapter::vulkan::submissions_text(
                 &data, index,
             )))
         }

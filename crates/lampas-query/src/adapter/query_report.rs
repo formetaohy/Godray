@@ -1,0 +1,591 @@
+use std::fmt::Write as _;
+
+use crate::geometry;
+use crate::{DrawReport, History, PipelineInfo, SubmissionInfo, TimingInfo, Usage};
+use lampas_image::ImageAspect;
+
+use crate::adapter::format::{decimal, flag, quote, short};
+
+pub(crate) fn usage_text(usage: &Usage) -> String {
+    let name = if usage.resource.name.is_empty() {
+        "-".to_owned()
+    } else {
+        quote(&usage.resource.name)
+    };
+    let mut out = format!(
+        "resource {} {} {}\n",
+        usage.resource.id.raw(),
+        usage.resource.kind,
+        name
+    );
+    out.push_str("event access command\n");
+    for row in &usage.rows {
+        let _ = writeln!(out, "{} {} {}", row.event, row.access.name(), row.command);
+    }
+    if usage.rows.is_empty() {
+        out.push_str("uses 0\n");
+    }
+    out
+}
+
+pub(crate) fn draw_text(report: &DrawReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "frame {} event {}", report.frame, report.event);
+    let _ = writeln!(out, "command {}", report.command);
+    let _ = writeln!(
+        out,
+        "pipeline {}",
+        report
+            .pipeline
+            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+    );
+    if let Some(kind) = &report.pipeline_kind {
+        let _ = writeln!(
+            out,
+            "{kind} {}",
+            report.pipeline_detail.as_deref().unwrap_or("")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "state-object {}",
+        report
+            .state_object
+            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+    );
+    for fact in &report.facts {
+        out.push_str(fact);
+        out.push('\n');
+    }
+    let targets: Vec<&str> = report
+        .render_targets
+        .iter()
+        .map(|target| target.label.as_str())
+        .collect();
+    let depth = report
+        .depth
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), |depth| depth.label.clone());
+    let _ = writeln!(out, "render-targets {} depth {depth}", targets.join(","));
+    let _ = writeln!(
+        out,
+        "topology {} vertex-buffers {} index-buffer {} viewports {} scissors {} stencil-ref {}",
+        report
+            .topology
+            .map_or_else(|| "none".to_owned(), |value| value.to_string()),
+        report.vertex_buffers.len(),
+        report.index_buffer.map_or_else(
+            || "none".to_owned(),
+            |index| format!(
+                "{}@{} format {}",
+                index.resource.raw(),
+                index.offset,
+                index.format
+            )
+        ),
+        report.viewports,
+        report.scissors,
+        report.stencil_ref
+    );
+    if let Some(factor) = report.blend_factor {
+        let _ = writeln!(
+            out,
+            "blend-factor {} {} {} {}",
+            factor[0], factor[1], factor[2], factor[3]
+        );
+    }
+    for binding in &report.vertex_buffers {
+        let _ = match binding.size {
+            Some(size) => writeln!(
+                out,
+                "vertex-buffer {} resource {} offset {} size {size} stride {}",
+                binding.binding,
+                binding.resource.raw(),
+                binding.offset,
+                binding.stride
+            ),
+            None => writeln!(
+                out,
+                "vertex-buffer {} resource {} offset {} stride {}",
+                binding.binding,
+                binding.resource.raw(),
+                binding.offset,
+                binding.stride
+            ),
+        };
+    }
+    for line in &report.extra {
+        out.push_str(line);
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "event-resources {}",
+        report
+            .resources
+            .iter()
+            .map(|resource| resource.raw().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    out
+}
+
+fn pixel_text(value: Option<[f32; 4]>, aspect: ImageAspect) -> String {
+    let Some(value) = value else {
+        return "unknown".to_owned();
+    };
+    let short_component = |component: f32| short(f64::from(component));
+    match aspect {
+        ImageAspect::Color => format!(
+            "({},{},{},{})",
+            short_component(value[0]),
+            short_component(value[1]),
+            short_component(value[2]),
+            short_component(value[3])
+        ),
+        ImageAspect::Depth => short_component(value[0]),
+        ImageAspect::Stencil => format!("{}", value[0].round() as u32),
+        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => {
+            format!(
+                "({},{})",
+                short_component(value[0]),
+                short_component(value[1])
+            )
+        }
+    }
+}
+
+fn history_value(reading: Option<&crate::HistoryReading>, aspect: ImageAspect) -> String {
+    let Some(reading) = reading else {
+        return "unknown".to_owned();
+    };
+    let value = reading.value();
+    match aspect {
+        ImageAspect::Color => format!(
+            "({},{},{},{})",
+            short(value[0]),
+            short(value[1]),
+            short(value[2]),
+            short(value[3])
+        ),
+        ImageAspect::Depth => short(value[0]),
+        ImageAspect::Stencil => format!("{}", value[0].round() as u32),
+        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => {
+            let channels = usize::from(reading.channels()).max(1);
+            let parts: Vec<String> = value[..channels.min(4)]
+                .iter()
+                .map(|channel| short(*channel))
+                .collect();
+            format!("({})", parts.join(","))
+        }
+    }
+}
+
+fn snapshot_value(snapshot: &crate::HistorySnapshot, aspect: ImageAspect) -> String {
+    history_value(snapshot.value.as_ref(), aspect)
+}
+
+fn history_mask(before: &[crate::HistoryReading], after: &[crate::HistoryReading]) -> Option<u64> {
+    if before.is_empty() || after.is_empty() {
+        return None;
+    }
+    let mut mask = 0u64;
+    for (index, (left, right)) in before.iter().zip(after.iter()).enumerate() {
+        if index >= 64 {
+            break;
+        }
+        if left.bytes() != right.bytes() {
+            mask |= 1u64 << index;
+        }
+    }
+    Some(mask)
+}
+
+fn history_samples(snapshot: &crate::HistorySnapshot, aspect: ImageAspect) -> String {
+    snapshot
+        .samples
+        .iter()
+        .map(|sample| history_value(Some(sample), aspect))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn history_tests(tests: &crate::HistoryTests) -> String {
+    let compare = lampas_model::vulkan::names::compare_op(tests.depth_compare).unwrap_or("?");
+    let cull = lampas_model::vulkan::names::cull_mode(tests.cull_mode);
+    let topology = lampas_model::vulkan::names::primitive_topology(tests.topology).unwrap_or("?");
+    let mask = tests
+        .color_write_mask
+        .map(|mask| format!("{mask:#x}"))
+        .unwrap_or_else(|| "-".to_owned());
+    let write_enable = tests
+        .color_write_enable
+        .map(|enable| if enable { "on" } else { "off" })
+        .unwrap_or("-");
+    let logic = match tests.logic_op_enable {
+        true => lampas_model::vulkan::names::logic_op(tests.logic_op).unwrap_or("?"),
+        false => "off",
+    };
+    let mut text = format!(
+        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} writeEnable={write_enable} blend={} logicOp={logic} channels={:#x} rasterizerDiscard={} sampleMask={:#x}/{:#x} depthReadOnly={} stencilReadOnly={} discardRectangles={} exclusiveScissors={}",
+        flag(tests.depth_test),
+        flag(tests.depth_write),
+        flag(tests.stencil_test),
+        flag(tests.blend),
+        tests.channels,
+        flag(tests.rasterizer_discard),
+        tests.sample_mask[0],
+        tests.sample_mask[1],
+        flag(tests.depth_read_only),
+        flag(tests.stencil_read_only),
+        match tests.discard_rectangles {
+            Some((mode, count)) => format!(
+                "{}:{count}",
+                match mode {
+                    0 => "inclusive",
+                    _ => "exclusive",
+                }
+            ),
+            None => "-".to_owned(),
+        },
+        tests.exclusive_scissors,
+    );
+    if !tests.viewport_known || !tests.scissor_known {
+        text.push_str(&format!(
+            " viewportKnown={} scissorKnown={}",
+            flag(tests.viewport_known),
+            flag(tests.scissor_known)
+        ));
+    }
+    text
+}
+
+fn history_window_text(out: &mut String, window: &lampas_image::TexelWindow) {
+    if window.is_plane() {
+        out.push_str(&format!(
+            " element={},{} elementBytes={}",
+            window.element[0], window.element[1], window.element_bytes
+        ));
+    } else if window.is_block() {
+        out.push_str(&format!(
+            " block={},{} texel={},{} blockBytes={}",
+            window.offset[0],
+            window.offset[1],
+            window.local[0],
+            window.local[1],
+            window.element_bytes
+        ));
+    }
+}
+
+pub(crate) fn history_text(history: &History) -> String {
+    let aspect = history.aspect;
+    let mut out = format!(
+        "image {} {} {}x{} pixel {},{}\n",
+        history.image.raw(),
+        history.format,
+        history.extent[0],
+        history.extent[1],
+        history.x,
+        history.y
+    );
+    out.push_str(&format!(
+        "mip={} layer={} aspect={} samples={} writers={}",
+        history.mip_level,
+        history.array_layer,
+        aspect.name(),
+        history.samples,
+        history.writers.len()
+    ));
+    if let Some(window) = history.window.as_ref() {
+        history_window_text(&mut out, window);
+    }
+    out.push('\n');
+    if let Some(initial) = &history.initial_snapshot {
+        out.push_str(&format!("initial {}\n", snapshot_value(initial, aspect)));
+    } else if let Some(value) = history.initial {
+        out.push_str(&format!("initial {}\n", pixel_text(Some(value), aspect)));
+    } else {
+        out.push_str(&format!("initial {}\n", pixel_text(None, aspect)));
+    }
+    for entry in &history.entries {
+        out.push_str(&format!(
+            "event {} {} {}",
+            entry.writer.event,
+            entry.writer.kind,
+            quote(&entry.writer.command)
+        ));
+        if entry.carries_value {
+            if !entry.probed {
+                out.push_str(&format!(
+                    " {} changed=-",
+                    snapshot_value(&entry.after, aspect)
+                ));
+            } else if entry.changed {
+                out.push_str(&format!(
+                    " {}>{} changed=1",
+                    snapshot_value(&entry.before, aspect),
+                    snapshot_value(&entry.after, aspect)
+                ));
+            } else {
+                out.push_str(&format!(
+                    " {} changed=0",
+                    snapshot_value(&entry.after, aspect)
+                ));
+            }
+        } else {
+            out.push_str(&format!(" changed=- resolution={:?}", entry.resolution));
+        }
+        if history.samples > 1
+            && let Some(mask) = entry.change.written_mask()
+        {
+            out.push_str(&format!(
+                " sampleChangedMask={mask:#x} sampleChangeComplete={}",
+                flag(entry.change.complete)
+            ));
+        }
+        if !entry.after.samples.is_empty() {
+            out.push_str(&format!(
+                " samples={}",
+                history_samples(&entry.after, aspect)
+            ));
+        }
+        if let Some(mask) = history_mask(&entry.before.depth, &entry.after.depth) {
+            out.push_str(&format!(" depthChangedMask={mask:#x}"));
+        }
+        if let Some(mask) = history_mask(&entry.before.stencil, &entry.after.stencil) {
+            out.push_str(&format!(" stencilChangedMask={mask:#x}"));
+        }
+        if entry.carries_value {
+            out.push_str(&format!(" outcome={}", entry.outcome.name()));
+        }
+        if !entry.blockers.is_empty() {
+            out.push_str(&format!(" blockedBy={}", entry.blockers.join("+")));
+        }
+        if let Some(clear) = entry.clear
+            && entry.changed
+        {
+            out.push_str(&format!(" clear={}", clear.summary()));
+        }
+        if let Some(tests) = &entry.tests
+            && !entry.changed
+            && entry.probed
+        {
+            out.push_str(&format!(" tests=({})", history_tests(tests)));
+            if !entry.variants.is_empty() {
+                let tried: Vec<String> = entry
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        format!(
+                            "{}={}",
+                            variant.name,
+                            match variant.wrote {
+                                true => "wrote",
+                                false => "blocked",
+                            }
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!(" variants=({})", tried.join(",")));
+                out.push_str(&format!(
+                    " blockedBy={}",
+                    match entry.blocked_by.is_empty() {
+                        true => "none".to_owned(),
+                        false => entry.blocked_by.join("+"),
+                    }
+                ));
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(end) = history.end {
+        out.push_str(&format!("end {}\n", pixel_text(Some(end), aspect)));
+    }
+    match history.first_change {
+        Some(index) => out.push_str(&format!("firstChange {index}\n")),
+        None => out.push_str("firstChange -\n"),
+    }
+    if history.truncated {
+        out.push_str("truncated 1\n");
+    }
+    for note in &history.notes {
+        out.push_str(&format!("note {}\n", quote(note)));
+    }
+    out
+}
+
+pub(crate) fn pipelines_text(pipelines: &[PipelineInfo]) -> String {
+    let mut out = String::from("id kind stages detail\n");
+    for pipeline in pipelines {
+        out.push_str(&format!("{} {}", pipeline.id.raw(), pipeline.kind));
+        for (key, value) in &pipeline.fields {
+            out.push_str(&format!(" {key}={value}"));
+        }
+        out.push('\n');
+    }
+    if pipelines.is_empty() {
+        out.push_str("pipelines 0\n");
+    }
+    out
+}
+
+pub(crate) fn submissions_text(submissions: &[SubmissionInfo]) -> String {
+    let mut out = String::from("seq kind queue detail\n");
+    for submission in submissions {
+        let _ = writeln!(
+            out,
+            "{} {} {} {}",
+            submission.sequence, submission.kind, submission.queue, submission.detail
+        );
+    }
+    if submissions.is_empty() {
+        out.push_str("submissions 0\n");
+    }
+    out
+}
+
+pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
+    let Some(timing) = timing else {
+        return "timing 0\n".to_owned();
+    };
+    let mut out = format!("timestamp-frequency {}\n", timing.timestamp_frequency);
+    if !timing.samples.is_empty() {
+        out.push_str("event heap query ticks ns\n");
+        for sample in &timing.samples {
+            let _ = writeln!(
+                out,
+                "{} {} {} {} {}",
+                sample.event,
+                sample.heap.raw(),
+                sample.query,
+                sample.ticks,
+                decimal(sample.nanoseconds, 3)
+            );
+        }
+    }
+    let _ = writeln!(out, "timestamps {}", timing.samples.len());
+    let _ = writeln!(out, "queries {}", timing.queries.len());
+    for query in &timing.queries {
+        let _ = writeln!(
+            out,
+            "query {} type {} counters {} values {}",
+            query.heap.raw(),
+            query.query_type,
+            query.counters,
+            query
+                .values
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    out
+}
+
+pub(crate) fn geometry_text(geometry: &geometry::Geometry) -> String {
+    let draw = geometry.draw;
+    let mut out = format!(
+        "event {} draw {}\nsub={} of {} {} elements={} instances={} firstInstance={} firstElement={} vertexOffset={} instance={} shown={} skipped={}\n",
+        geometry.event,
+        quote(&geometry.label),
+        draw.sub,
+        geometry.draws,
+        match geometry.indexed {
+            true => "indices",
+            false => "vertices",
+        },
+        draw.elements(),
+        draw.instance_count,
+        draw.first_instance,
+        match geometry.indexed {
+            true => draw.first_index,
+            false => draw.first_vertex,
+        },
+        draw.vertex_offset,
+        geometry.instance,
+        geometry.rows.len(),
+        geometry.skipped
+    );
+    for column in &geometry.columns {
+        out.push_str(&format!(
+            "column location={} binding={} format={} components={}\n",
+            column.location, column.binding, column.format, column.components
+        ));
+    }
+    out.push_str("index vertex");
+    for column in &geometry.columns {
+        out.push_str(&format!(" a{}", column.location));
+    }
+    out.push('\n');
+    for row in &geometry.rows {
+        out.push_str(&match row.index {
+            Some(index) => index.to_string(),
+            None => "-".to_owned(),
+        });
+        out.push(' ');
+        if row.restart {
+            out.push_str("restart");
+        } else {
+            out.push_str(
+                &row.vertex
+                    .map(|vertex| vertex.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+            );
+        }
+        for (column, values) in geometry.columns.iter().zip(row.values.iter()) {
+            out.push(' ');
+            let shown = usize::from(column.components).max(1);
+            let parts: Vec<String> = values[..shown.min(values.len())]
+                .iter()
+                .map(|value| short(*value))
+                .collect();
+            out.push_str(&parts.join(","));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub(crate) fn geometry_draws_text(list: &geometry::DrawList) -> String {
+    let mut out = format!(
+        "event {} draw {} ({})\n",
+        list.event,
+        quote(&list.label),
+        match list.indirect {
+            true => "indirect",
+            false => "direct",
+        }
+    );
+    let _ = writeln!(
+        out,
+        "draws={} indexed={} columns: sub vertexCount indexCount instanceCount firstVertex firstIndex vertexOffset firstInstance instances",
+        list.draws.len(),
+        list.indexed
+    );
+    for draw in &list.draws {
+        let _ = writeln!(
+            out,
+            "{} {} {} {} {} {} {} {} {}",
+            draw.sub,
+            draw.vertex_count,
+            draw.index_count,
+            draw.instance_count,
+            draw.first_vertex,
+            draw.first_index,
+            draw.vertex_offset,
+            draw.first_instance,
+            match draw.instance_count {
+                0 => "none".to_owned(),
+                count => format!(
+                    "{}..{}",
+                    draw.first_instance,
+                    draw.first_instance.saturating_add(count)
+                ),
+            }
+        );
+    }
+    out
+}

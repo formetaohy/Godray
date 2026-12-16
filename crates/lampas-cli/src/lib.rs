@@ -20,7 +20,6 @@ pub mod report;
 pub mod session;
 pub mod shader;
 pub mod stack;
-pub mod update;
 mod vulkan;
 
 #[derive(Debug, Error)]
@@ -28,7 +27,7 @@ pub enum Error {
     #[error("{0}")]
     Frame(#[from] lampas_frame::Error),
     #[error("{0}")]
-    Adapter(#[from] lampas_query_adapter::Error),
+    Adapter(#[from] lampas_query::adapter::Error),
     #[error("{0}")]
     Geometry(#[from] lampas_frame::geometry::Error),
     #[error("{0}")]
@@ -163,7 +162,7 @@ pub enum Error {
     #[error("{0}")]
     Session(String),
     #[error("{0}")]
-    Update(#[from] update::Error),
+    Update(#[from] lampas_update::Error),
 }
 
 impl Error {
@@ -663,6 +662,11 @@ enum Command {
             help = "Tessellation evaluation vertex coordinates to trace"
         )]
         tess_coord: Option<Vec<f32>>,
+        #[arg(
+            long,
+            help = "Ray tracing shader export name to trace within a Direct3D 12 state object"
+        )]
+        export: Option<String>,
         #[arg(
             long,
             default_value_t = 4096,
@@ -1267,10 +1271,16 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             primitive,
             invocation_index,
             tess_coord,
+            export,
             records,
             validate,
             frame,
         } => {
+            if export.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "--export is only supported for Direct3D 12 ray tracing",
+                ));
+            }
             let invocation = trace_invocation(
                 stage,
                 pixel.as_deref(),
@@ -1385,7 +1395,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             }
         },
         Command::Session { .. } => unreachable!("lampas session dispatches before execute"),
-        Command::Update => update::run()?,
+        Command::Update => lampas_update::run()?,
     };
     Ok(output)
 }

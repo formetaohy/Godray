@@ -118,6 +118,26 @@ impl Relocation {
         Ok(())
     }
 
+    fn redirect_identifier(&mut self, captured: &[u8], replay: &[u8]) -> Result<(), Error> {
+        if captured.len() != 32 || replay.len() != 32 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 replay identifier has {}/{} bytes, expected 32",
+                captured.len(),
+                replay.len()
+            )));
+        }
+        let captured: [u8; 32] = captured.try_into().expect("checked identifier length");
+        let replay: [u8; 32] = replay.try_into().expect("checked identifier length");
+        if let Some(previous) = self.identifiers.insert(captured, replay)
+            && previous != replay
+            && self.inverse_identifiers.get(&previous) == Some(&captured)
+        {
+            self.inverse_identifiers.remove(&previous);
+        }
+        self.inverse_identifiers.insert(replay, captured);
+        Ok(())
+    }
+
     fn rewrite(
         data: &mut [u8],
         base_offset: u64,
@@ -377,15 +397,25 @@ struct ComputeState {
     root_arguments: Vec<RootArgument>,
 }
 
+enum TraceBinding {
+    Pipeline {
+        pipeline: ID3D12PipelineState,
+        compute: bool,
+    },
+    Raytracing {
+        state_object: ID3D12StateObject,
+        _keep_alive: Vec<ID3D12StateObject>,
+    },
+}
+
 struct TraceState {
     event: u32,
-    compute: bool,
     root_parameter: u32,
-    pipeline: ID3D12PipelineState,
     root_signature: ID3D12RootSignature,
     buffer: ID3D12Resource,
     upload: ID3D12Resource,
     size: u64,
+    binding: TraceBinding,
 }
 
 enum ReplayCommandList {
@@ -1440,6 +1470,22 @@ impl ReplayState {
     }
 }
 
+fn object_shader_identifier(object: &ID3D12StateObject, name: &str) -> Result<Vec<u8>, Error> {
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    let wide_name = windows::core::PCWSTR(wide.as_ptr());
+    let properties: ID3D12StateObjectProperties = object.cast().map_err(|error| {
+        Error::Windows(format!("state object has no shader properties: {error}"))
+    })?;
+    let pointer = unsafe { properties.GetShaderIdentifier(wide_name) };
+    if pointer.is_null() {
+        return Err(Error::Windows(format!(
+            "state object has no shader identifier for export {name:?}"
+        )));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 32) }.to_vec())
+}
+
 fn replay_identifier(
     state: &ReplayState,
     state_object: ObjectId,
@@ -1449,24 +1495,9 @@ fn replay_identifier(
     let object = state.state_object(state_object)?;
     let mut wide: Vec<u16> = name.encode_utf16().collect();
     wide.push(0);
-    let name = windows::core::PCWSTR(wide.as_ptr());
+    let wide_name = windows::core::PCWSTR(wide.as_ptr());
     match kind {
-        md::IdentifierKind::Shader => {
-            let properties: ID3D12StateObjectProperties = object.cast().map_err(|error| {
-                Error::Windows(format!(
-                    "replay state object {} has no shader properties: {error}",
-                    state_object.raw()
-                ))
-            })?;
-            let pointer = unsafe { properties.GetShaderIdentifier(name) };
-            if pointer.is_null() {
-                return Err(Error::Windows(format!(
-                    "replay state object {} has no shader identifier for export {name:?}",
-                    state_object.raw()
-                )));
-            }
-            Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 32) }.to_vec())
-        }
+        md::IdentifierKind::Shader => object_shader_identifier(object, name),
         md::IdentifierKind::Program => {
             let properties: ID3D12StateObjectProperties1 = object.cast().map_err(|error| {
                 Error::Windows(format!(
@@ -1474,7 +1505,7 @@ fn replay_identifier(
                     state_object.raw()
                 ))
             })?;
-            let identifier = unsafe { properties.GetProgramIdentifier(name) };
+            let identifier = unsafe { properties.GetProgramIdentifier(wide_name) };
             let mut data = Vec::with_capacity(32);
             for word in identifier.OpaqueData {
                 data.extend_from_slice(&word.to_le_bytes());
@@ -3475,7 +3506,11 @@ fn apply_compute_root_arguments(list: &ID3D12GraphicsCommandList, arguments: &[R
     }
 }
 
-fn apply_trace(state: &ReplayState, list: &ID3D12GraphicsCommandList, trace: &TraceState) {
+fn apply_trace(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    trace: &TraceState,
+) -> Result<(), Error> {
     let raw = Interface::as_raw(&trace.buffer);
     unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, trace.size) };
     let barrier = transition_barrier(
@@ -3487,15 +3522,254 @@ fn apply_trace(state: &ReplayState, list: &ID3D12GraphicsCommandList, trace: &Tr
     );
     unsafe { list.ResourceBarrier(&[barrier]) };
     let address = unsafe { trace.buffer.GetGPUVirtualAddress() };
-    unsafe { list.SetPipelineState(&trace.pipeline) };
-    if trace.compute {
-        unsafe { list.SetComputeRootSignature(&trace.root_signature) };
-        apply_compute_root_arguments(list, &state.compute.root_arguments);
-        unsafe { list.SetComputeRootUnorderedAccessView(trace.root_parameter, address) };
-    } else {
-        unsafe { list.SetGraphicsRootSignature(&trace.root_signature) };
-        apply_graphics_root_arguments(list, &state.graphics.root_arguments);
-        unsafe { list.SetGraphicsRootUnorderedAccessView(trace.root_parameter, address) };
+    match &trace.binding {
+        TraceBinding::Pipeline { pipeline, compute } => {
+            unsafe { list.SetPipelineState(pipeline) };
+            if *compute {
+                unsafe { list.SetComputeRootSignature(&trace.root_signature) };
+                apply_compute_root_arguments(list, &state.compute.root_arguments);
+                unsafe { list.SetComputeRootUnorderedAccessView(trace.root_parameter, address) };
+            } else {
+                unsafe { list.SetGraphicsRootSignature(&trace.root_signature) };
+                apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+                unsafe { list.SetGraphicsRootUnorderedAccessView(trace.root_parameter, address) };
+            }
+        }
+        TraceBinding::Raytracing { state_object, .. } => {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            unsafe {
+                list4.SetPipelineState1(state_object);
+                list.SetComputeRootSignature(&trace.root_signature);
+                apply_compute_root_arguments(list, &state.compute.root_arguments);
+                list.SetComputeRootUnorderedAccessView(trace.root_parameter, address);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn state_object_dependencies(capture: &Capture, id: ObjectId) -> Vec<ObjectId> {
+    let mut dependencies = Vec::new();
+    let Some(object) = capture.state_objects.get(&id) else {
+        return dependencies;
+    };
+    if let Some(base) = object.base {
+        dependencies.push(base);
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+        {
+            dependencies.push(*collection);
+        }
+    }
+    dependencies
+}
+
+fn affected_state_objects(
+    capture: &Capture,
+    patches: &BTreeMap<ObjectId, d3d_trace::StateObjectPatch>,
+) -> BTreeSet<ObjectId> {
+    let mut affected: BTreeSet<ObjectId> = patches.keys().copied().collect();
+    loop {
+        let mut changed = false;
+        for id in capture.state_objects.keys() {
+            if affected.contains(id) {
+                continue;
+            }
+            if state_object_dependencies(capture, *id)
+                .iter()
+                .any(|dependency| affected.contains(dependency))
+            {
+                affected.insert(*id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    affected
+}
+
+struct TracedStateObjectBuilder<'a> {
+    state: &'a ReplayState,
+    capture: &'a Capture,
+    patches: &'a BTreeMap<ObjectId, d3d_trace::StateObjectPatch>,
+    affected: BTreeSet<ObjectId>,
+    traced_root: Option<(ObjectId, *mut c_void)>,
+    cache: BTreeMap<ObjectId, ID3D12StateObject>,
+}
+
+impl TracedStateObjectBuilder<'_> {
+    fn build(&mut self, id: ObjectId, depth: usize) -> Result<(), Error> {
+        if self.cache.contains_key(&id) {
+            return Ok(());
+        }
+        if depth > 16 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 state object {} nests dependencies too deeply for shader trace",
+                id.raw()
+            )));
+        }
+        let model = self
+            .capture
+            .state_objects
+            .get(&id)
+            .ok_or(Error::MissingStateObject {
+                state_object: id.raw(),
+            })?
+            .clone();
+        if let Some(base) = model.base
+            && self.affected.contains(&base)
+        {
+            self.build(base, depth + 1)?;
+        }
+        for subobject in &model.desc.subobjects {
+            if let md::StateSubobject::ExistingCollection {
+                collection: Some(collection),
+                ..
+            } = subobject
+                && self.affected.contains(collection)
+            {
+                self.build(*collection, depth + 1)?;
+            }
+        }
+        let mut desc = model.desc;
+        if let Some(patch) = self.patches.get(&id) {
+            if let Some(library) = &patch.library {
+                let subobject = desc.subobjects.get_mut(library.subobject).ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 state object {} has no subobject {} for shader trace",
+                        id.raw(),
+                        library.subobject
+                    ))
+                })?;
+                match subobject {
+                    md::StateSubobject::DxilLibrary { library: bytes, .. } => {
+                        *bytes = library.bytes.clone();
+                    }
+                    _ => {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 state object {} subobject {} is not a DXIL library",
+                            id.raw(),
+                            library.subobject
+                        )));
+                    }
+                }
+            }
+            if let Some(d3d_trace::RootSignaturePatch::Serialized { subobject, blob }) = &patch.root
+            {
+                let target = desc.subobjects.get_mut(*subobject).ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 state object {} has no global root signature subobject {}",
+                        id.raw(),
+                        subobject
+                    ))
+                })?;
+                match target {
+                    md::StateSubobject::GlobalSerializedRootSignature { blob: current } => {
+                        *current = blob.clone();
+                    }
+                    _ => {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 state object {} subobject {} is not a serialized global root signature",
+                            id.raw(),
+                            subobject
+                        )));
+                    }
+                }
+            }
+        }
+        let base_raw = match model.base {
+            Some(base) if self.affected.contains(&base) => self
+                .cache
+                .get(&base)
+                .map_or(std::ptr::null_mut(), Interface::as_raw),
+            Some(base) => self
+                .state
+                .state_objects
+                .get(&base)
+                .map_or(std::ptr::null_mut(), Interface::as_raw),
+            None => std::ptr::null_mut(),
+        };
+        let built = {
+            let mut resolve_root = |root: ObjectId| -> *mut c_void {
+                if let Some((traced_id, raw)) = self.traced_root
+                    && root == traced_id
+                {
+                    raw
+                } else {
+                    self.state
+                        .roots
+                        .get(&root)
+                        .map_or(std::ptr::null_mut(), Interface::as_raw)
+                }
+            };
+            let mut resolve_collection = |collection: ObjectId| -> *mut c_void {
+                if self.affected.contains(&collection) {
+                    self.cache
+                        .get(&collection)
+                        .map_or(std::ptr::null_mut(), Interface::as_raw)
+                } else {
+                    self.state
+                        .state_objects
+                        .get(&collection)
+                        .map_or(std::ptr::null_mut(), Interface::as_raw)
+                }
+            };
+            let mut resolve_session = |session: ObjectId| -> *mut c_void {
+                self.state
+                    .shader_cache_sessions
+                    .get(&session)
+                    .map_or(std::ptr::null_mut(), Interface::as_raw)
+            };
+            state_object::BuiltStateObject::build(
+                &desc,
+                &mut resolve_root,
+                &mut resolve_collection,
+                &mut resolve_session,
+            )
+            .map_err(Error::Windows)?
+        };
+        let raw_device = Interface::as_raw(&self.state.device);
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let result = if base_raw.is_null() {
+            let vtable = unsafe { &**(raw_device as *const *const ID3D12Device5_Vtbl) };
+            unsafe {
+                (vtable.CreateStateObject)(
+                    raw_device,
+                    built.desc(),
+                    &ID3D12StateObject::IID,
+                    &mut raw,
+                )
+            }
+        } else {
+            let vtable = unsafe { &**(raw_device as *const *const ID3D12Device7_Vtbl) };
+            unsafe {
+                (vtable.AddToStateObject)(
+                    raw_device,
+                    built.desc(),
+                    base_raw,
+                    &ID3D12StateObject::IID,
+                    &mut raw,
+                )
+            }
+        };
+        if result.0 < 0 || raw.is_null() {
+            return Err(Error::Windows(format!(
+                "CreateStateObject for traced state object {} failed: 0x{:08x}",
+                id.raw(),
+                result.0
+            )));
+        }
+        self.cache
+            .insert(id, unsafe { ID3D12StateObject::from_raw(raw) });
+        Ok(())
     }
 }
 
@@ -3504,174 +3778,256 @@ fn prepare_trace(
     capture: &Capture,
     plan: &d3d_trace::TracePlan,
 ) -> Result<(), Error> {
-    let root =
-        capture
-            .root_signatures
-            .get(&plan.root_signature)
-            .ok_or(Error::MissingRootSignature {
-                root_signature: plan.root_signature.raw(),
-            })?;
-    let root_signature =
-        d3d_trace::create_traced_root_signature(&state.device, root, plan.instrumented.uav_slot)?;
-    apply_default_psdb(
-        state,
-        capture.psdb_bindings.get(&plan.pipeline).copied().flatten(),
-    )?;
-    let description = capture
-        .pipelines
-        .get(&plan.pipeline)
-        .ok_or(Error::MissingPipeline {
-            pipeline: plan.pipeline.raw(),
-        })?;
-    let (traced, compute) = match (plan.stage, description) {
-        (stage, md::PipelineDesc::Graphics(graphics)) if stage != TraceStage::Compute => {
-            let mut traced = graphics.as_ref().clone();
-            match stage {
-                TraceStage::Vertex => traced.vs = plan.instrumented.bytecode.clone(),
-                TraceStage::TessellationControl => traced.hs = plan.instrumented.bytecode.clone(),
-                TraceStage::TessellationEvaluation => {
-                    traced.ds = plan.instrumented.bytecode.clone();
+    let (root_parameter, root_signature, binding) = match &plan.target {
+        d3d_trace::TraceTarget::Pipeline {
+            pipeline,
+            root_signature,
+            root_parameter,
+        } => {
+            let root =
+                capture
+                    .root_signatures
+                    .get(root_signature)
+                    .ok_or(Error::MissingRootSignature {
+                        root_signature: root_signature.raw(),
+                    })?;
+            let root_signature = d3d_trace::create_traced_root_signature(
+                &state.device,
+                root,
+                plan.instrumented.uav_slot,
+            )?;
+            apply_default_psdb(
+                state,
+                capture.psdb_bindings.get(pipeline).copied().flatten(),
+            )?;
+            let description = capture
+                .pipelines
+                .get(pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let (traced, compute) = match (plan.stage, description) {
+                (stage, md::PipelineDesc::Graphics(graphics)) if stage != TraceStage::Compute => {
+                    let mut traced = graphics.as_ref().clone();
+                    match stage {
+                        TraceStage::Vertex => traced.vs = plan.instrumented.bytecode.clone(),
+                        TraceStage::TessellationControl => {
+                            traced.hs = plan.instrumented.bytecode.clone();
+                        }
+                        TraceStage::TessellationEvaluation => {
+                            traced.ds = plan.instrumented.bytecode.clone();
+                        }
+                        TraceStage::Geometry => traced.gs = plan.instrumented.bytecode.clone(),
+                        TraceStage::Fragment => traced.ps = plan.instrumented.bytecode.clone(),
+                        _ => unreachable!("validated graphics trace stage"),
+                    }
+                    traced.cached_pso.clear();
+                    (md::PipelineDesc::Graphics(Box::new(traced)), false)
                 }
-                TraceStage::Geometry => traced.gs = plan.instrumented.bytecode.clone(),
-                TraceStage::Fragment => traced.ps = plan.instrumented.bytecode.clone(),
-                _ => unreachable!("validated graphics trace stage"),
-            }
-            traced.cached_pso.clear();
-            (md::PipelineDesc::Graphics(Box::new(traced)), false)
-        }
-        (TraceStage::Compute, md::PipelineDesc::Compute(compute)) => {
-            let mut traced = compute.as_ref().clone();
-            traced.cs = plan.instrumented.bytecode.clone();
-            traced.cached_pso.clear();
-            (md::PipelineDesc::Compute(Box::new(traced)), true)
-        }
-        (stage, md::PipelineDesc::Stream(stream)) => {
-            let mut traced = stream.as_ref().clone();
-            let mut replaced = false;
-            let mut has_root = false;
-            traced.subobjects.retain_mut(|subobject| match subobject {
-                md::PipelineSubobject::CachedPso(_) => false,
-                md::PipelineSubobject::RootSignature { .. } => {
-                    has_root = true;
-                    true
+                (TraceStage::Compute, md::PipelineDesc::Compute(compute)) => {
+                    let mut traced = compute.as_ref().clone();
+                    traced.cs = plan.instrumented.bytecode.clone();
+                    traced.cached_pso.clear();
+                    (md::PipelineDesc::Compute(Box::new(traced)), true)
                 }
-                md::PipelineSubobject::VertexShader(bytes) if stage == TraceStage::Vertex => {
-                    *bytes = plan.instrumented.bytecode.clone();
-                    replaced = true;
-                    true
+                (stage, md::PipelineDesc::Stream(stream)) => {
+                    let mut traced = stream.as_ref().clone();
+                    let mut replaced = false;
+                    let mut has_root = false;
+                    traced.subobjects.retain_mut(|subobject| match subobject {
+                        md::PipelineSubobject::CachedPso(_) => false,
+                        md::PipelineSubobject::RootSignature { .. } => {
+                            has_root = true;
+                            true
+                        }
+                        md::PipelineSubobject::VertexShader(bytes)
+                            if stage == TraceStage::Vertex =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        md::PipelineSubobject::HullShader(bytes)
+                            if stage == TraceStage::TessellationControl =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        md::PipelineSubobject::DomainShader(bytes)
+                            if stage == TraceStage::TessellationEvaluation =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        md::PipelineSubobject::GeometryShader(bytes)
+                            if stage == TraceStage::Geometry =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        md::PipelineSubobject::PixelShader(bytes)
+                            if stage == TraceStage::Fragment =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        md::PipelineSubobject::ComputeShader(bytes)
+                            if stage == TraceStage::Compute =>
+                        {
+                            *bytes = plan.instrumented.bytecode.clone();
+                            replaced = true;
+                            true
+                        }
+                        _ => true,
+                    });
+                    if !replaced {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 pipeline state stream {} has no {} shader subobject to replace",
+                            pipeline.raw(),
+                            stage.name()
+                        )));
+                    }
+                    if !has_root {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 pipeline state stream {} has no root signature subobject to extend for shader trace",
+                            pipeline.raw()
+                        )));
+                    }
+                    (
+                        md::PipelineDesc::Stream(Box::new(traced)),
+                        stage == TraceStage::Compute,
+                    )
                 }
-                md::PipelineSubobject::HullShader(bytes)
-                    if stage == TraceStage::TessellationControl =>
-                {
-                    *bytes = plan.instrumented.bytecode.clone();
-                    replaced = true;
-                    true
+                (stage, _) => {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 12 pipeline {} cannot run a {} shader trace",
+                        pipeline.raw(),
+                        stage.name()
+                    )));
                 }
-                md::PipelineSubobject::DomainShader(bytes)
-                    if stage == TraceStage::TessellationEvaluation =>
-                {
-                    *bytes = plan.instrumented.bytecode.clone();
-                    replaced = true;
-                    true
+            };
+            let root_raw = Interface::as_raw(&root_signature);
+            let pipeline_state = match (&traced, compute) {
+                (md::PipelineDesc::Compute(_), true) => {
+                    let built = pipeline::BuiltComputePipeline::build(&traced, root_raw)
+                        .map_err(Error::Windows)?;
+                    unsafe { state.device.CreateComputePipelineState(&built.desc) }
+                        .map_err(windows_error("CreateComputePipelineState"))?
                 }
-                md::PipelineSubobject::GeometryShader(bytes) if stage == TraceStage::Geometry => {
-                    *bytes = plan.instrumented.bytecode.clone();
-                    replaced = true;
-                    true
+                (md::PipelineDesc::Graphics(_), false) => {
+                    let built = pipeline::BuiltGraphicsPipeline::build(&traced, root_raw)
+                        .map_err(Error::Windows)?;
+                    unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
+                        .map_err(windows_error("CreateGraphicsPipelineState"))?
                 }
-                md::PipelineSubobject::PixelShader(bytes) if stage == TraceStage::Fragment => {
-                    *bytes = plan.instrumented.bytecode.clone();
-                    replaced = true;
-                    true
+                (md::PipelineDesc::Stream(_), _) => {
+                    let mut resolve_root = |root: ObjectId| -> *mut c_void {
+                        state
+                            .roots
+                            .get(&root)
+                            .map_or(std::ptr::null_mut(), Interface::as_raw)
+                    };
+                    let mut resolve_session = |session: ObjectId| -> *mut c_void {
+                        state
+                            .shader_cache_sessions
+                            .get(&session)
+                            .map_or(std::ptr::null_mut(), Interface::as_raw)
+                    };
+                    let built = pipeline::BuiltStreamPipeline::build_with_root(
+                        &traced,
+                        root_raw,
+                        &mut resolve_root,
+                        &mut resolve_session,
+                    )
+                    .map_err(Error::Windows)?;
+                    let raw_device = Interface::as_raw(&state.device);
+                    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device2_Vtbl) };
+                    let mut raw: *mut c_void = std::ptr::null_mut();
+                    let result = unsafe {
+                        (vtable.CreatePipelineState)(
+                            raw_device,
+                            &built.desc,
+                            &ID3D12PipelineState::IID,
+                            &mut raw,
+                        )
+                    };
+                    if result.0 < 0 || raw.is_null() {
+                        return Err(Error::Windows(format!(
+                            "CreatePipelineState for traced pipeline {} failed: 0x{:08x}",
+                            pipeline.raw(),
+                            result.0
+                        )));
+                    }
+                    unsafe { ID3D12PipelineState::from_raw(raw) }
                 }
-                md::PipelineSubobject::ComputeShader(bytes) if stage == TraceStage::Compute => {
-                    *bytes = plan.instrumented.bytecode.clone();
-                    replaced = true;
-                    true
-                }
-                _ => true,
-            });
-            if !replaced {
-                return Err(Error::Windows(format!(
-                    "Direct3D 12 pipeline state stream {} has no {} shader subobject to replace",
-                    plan.pipeline.raw(),
-                    stage.name()
-                )));
-            }
-            if !has_root {
-                return Err(Error::Windows(format!(
-                    "Direct3D 12 pipeline state stream {} has no root signature subobject to extend for shader trace",
-                    plan.pipeline.raw()
-                )));
-            }
+                _ => unreachable!("traced pipeline kind matches its trace stage"),
+            };
             (
-                md::PipelineDesc::Stream(Box::new(traced)),
-                stage == TraceStage::Compute,
+                *root_parameter,
+                root_signature,
+                TraceBinding::Pipeline {
+                    pipeline: pipeline_state,
+                    compute,
+                },
             )
         }
-        (stage, _) => {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 pipeline {} cannot run a {} shader trace",
-                plan.pipeline.raw(),
-                stage.name()
-            )));
-        }
-    };
-    let root_raw = Interface::as_raw(&root_signature);
-    let pipeline = match (&traced, compute) {
-        (md::PipelineDesc::Compute(_), true) => {
-            let built =
-                pipeline::BuiltComputePipeline::build(&traced, root_raw).map_err(Error::Windows)?;
-            unsafe { state.device.CreateComputePipelineState(&built.desc) }
-                .map_err(windows_error("CreateComputePipelineState"))?
-        }
-        (md::PipelineDesc::Graphics(_), false) => {
-            let built = pipeline::BuiltGraphicsPipeline::build(&traced, root_raw)
-                .map_err(Error::Windows)?;
-            unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
-                .map_err(windows_error("CreateGraphicsPipelineState"))?
-        }
-        (md::PipelineDesc::Stream(_), _) => {
-            let mut resolve_root = |root: ObjectId| -> *mut c_void {
-                state
-                    .roots
-                    .get(&root)
-                    .map_or(std::ptr::null_mut(), Interface::as_raw)
+        d3d_trace::TraceTarget::Raytracing {
+            state_object,
+            export,
+            patches,
+            root_blob,
+            root_node_mask,
+            root_parameter,
+            captured_identifier,
+        } => {
+            let root_signature = d3d_trace::create_root_signature_from_blob(
+                &state.device,
+                *root_node_mask,
+                root_blob,
+            )?;
+            let root_reference = patches.values().find_map(|patch| match &patch.root {
+                Some(d3d_trace::RootSignaturePatch::Reference { root_signature }) => {
+                    Some(*root_signature)
+                }
+                _ => None,
+            });
+            let affected = affected_state_objects(capture, patches);
+            let mut builder = TracedStateObjectBuilder {
+                state,
+                capture,
+                patches,
+                affected,
+                traced_root: root_reference.map(|id| (id, Interface::as_raw(&root_signature))),
+                cache: BTreeMap::new(),
             };
-            let mut resolve_session = |session: ObjectId| -> *mut c_void {
-                state
-                    .shader_cache_sessions
-                    .get(&session)
-                    .map_or(std::ptr::null_mut(), Interface::as_raw)
+            builder.build(*state_object, 0)?;
+            let (bound, traced_identifier) = {
+                let target = builder.cache.get(state_object).ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 traced state object {} was not created",
+                        state_object.raw()
+                    ))
+                })?;
+                (target.clone(), object_shader_identifier(target, export)?)
             };
-            let built = pipeline::BuiltStreamPipeline::build_with_root(
-                &traced,
-                root_raw,
-                &mut resolve_root,
-                &mut resolve_session,
+            let keep_alive = std::mem::take(&mut builder.cache).into_values().collect();
+            drop(builder);
+            state
+                .relocation
+                .redirect_identifier(captured_identifier, &traced_identifier)?;
+            (
+                *root_parameter,
+                root_signature,
+                TraceBinding::Raytracing {
+                    state_object: bound,
+                    _keep_alive: keep_alive,
+                },
             )
-            .map_err(Error::Windows)?;
-            let raw_device = Interface::as_raw(&state.device);
-            let vtable = unsafe { &**(raw_device as *const *const ID3D12Device2_Vtbl) };
-            let mut raw: *mut c_void = std::ptr::null_mut();
-            let result = unsafe {
-                (vtable.CreatePipelineState)(
-                    raw_device,
-                    &built.desc,
-                    &ID3D12PipelineState::IID,
-                    &mut raw,
-                )
-            };
-            if result.0 < 0 || raw.is_null() {
-                return Err(Error::Windows(format!(
-                    "CreatePipelineState for traced pipeline {} failed: 0x{:08x}",
-                    plan.pipeline.raw(),
-                    result.0
-                )));
-            }
-            unsafe { ID3D12PipelineState::from_raw(raw) }
         }
-        _ => unreachable!("traced pipeline kind matches its trace stage"),
     };
     let size = plan.instrumented.buffer_bytes;
     let properties = resource::heap_properties(md::HeapType::Default);
@@ -3727,13 +4083,12 @@ fn prepare_trace(
     map_write(&upload, &initial)?;
     state.trace = Some(TraceState {
         event: plan.event,
-        compute,
-        root_parameter: plan.root_parameter,
-        pipeline,
+        root_parameter,
         root_signature,
         buffer,
         upload,
         size,
+        binding,
     });
     Ok(())
 }
@@ -6797,7 +7152,7 @@ fn run_commands_until(
                         .is_some_and(|trace| trace.event == event)
                     {
                         let trace = state.trace.take().expect("checked trace event");
-                        apply_trace(state, &list, &trace);
+                        apply_trace(state, &list, &trace)?;
                         state.trace = Some(trace);
                     }
                     apply_event_edits(state, capture, frame, event, &list)?;
@@ -7357,16 +7712,17 @@ pub fn shader_trace(
     event: u32,
     stage: TraceStage,
     invocation: Invocation,
+    export: Option<&str>,
     validate: bool,
     capacity: u32,
 ) -> Result<lampas_shader::trace::Trace, Error> {
-    let plan = d3d_trace::plan_trace(capture, frame, event, stage, invocation, capacity)?;
+    let plan = d3d_trace::plan_trace(capture, frame, event, stage, invocation, export, capacity)?;
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, validate)?;
     apply_initial_tile_mappings(&state, capture, frame)?;
     sync_frame_states(&mut state, capture, frame)?;
-    upload_start(&mut state, capture, frame)?;
     prepare_trace(&mut state, capture, &plan)?;
+    upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
     let bytes = read_trace(&mut state)?;
     if let Some(info) = &state.info_queue {

@@ -8,7 +8,7 @@ use lampas_model::direct3d as md;
 
 use crate::Error;
 use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
-use lampas_query_adapter::direct3d::sampling::{TextureSlice, select_slice, texture_slices};
+use lampas_query::adapter::direct3d::sampling::{TextureSlice, select_slice, texture_slices};
 
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(file::Error::Windows(message.into()))

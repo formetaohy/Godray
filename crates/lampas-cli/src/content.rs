@@ -8,7 +8,7 @@ use lampas_model::vulkan::{Content, ContentLayer, ContentStage, Object};
 
 use crate::Error;
 
-pub use lampas_query_adapter::{AspectChoice, Selection};
+pub use lampas_query::adapter::{AspectChoice, Selection};
 
 pub struct Exported {
     pub bytes: u64,

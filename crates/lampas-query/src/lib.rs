@@ -1,9 +1,11 @@
 pub mod acceleration;
+pub mod adapter;
 pub mod frame;
 pub mod geometry;
 pub mod history;
 pub mod timing;
 
+pub use adapter::{AspectChoice, Selection};
 pub use frame::{
     Access, AttachmentReport, DrawParameters, DrawReport, Event, EventKind, Frame, IndexStream,
     PipelineInfo, PixelInfo, ResourceAccess, ResourceInfo, SubmissionInfo, Usage, UsageRow,

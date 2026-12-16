@@ -1,0 +1,231 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::acceleration::{
+    AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents, GeometryInput,
+    IndexBuffer, IndexFormat, Input, InstancesInput, Scene, StructureInput, StructureKey,
+    StructureKind, TriangleGeometryInput,
+};
+use lampas_core::ObjectId;
+use lampas_direct3d::file::Capture;
+use lampas_image::PixelFormat;
+use lampas_model::ContentStage;
+use lampas_model::direct3d as md;
+
+use crate::adapter::Error;
+use crate::adapter::acceleration::Selection;
+
+const ELEMENTS_LAYOUT_ARRAY_OF_POINTERS: u32 = 1;
+const DXGI_FORMAT_R32_UINT: u32 = 42;
+const DXGI_FORMAT_R16_UINT: u32 = 57;
+
+struct FrameContents<'a> {
+    capture: &'a Capture,
+    frame: u32,
+}
+
+impl Contents for FrameContents<'_> {
+    fn buffer(&self, buffer: ObjectId) -> Option<&[u8]> {
+        self.capture
+            .content(self.frame, buffer, ContentStage::End)
+            .or_else(|| {
+                self.capture
+                    .content(self.frame, buffer, ContentStage::Start)
+            })
+    }
+}
+
+fn index_format(format: u32) -> Result<IndexFormat, Error> {
+    match format {
+        DXGI_FORMAT_R16_UINT => Ok(IndexFormat::U16),
+        DXGI_FORMAT_R32_UINT => Ok(IndexFormat::U32),
+        other => Err(Error::AccelerationQuery(
+            crate::acceleration::Error::UnsupportedIndexFormat { format: other },
+        )),
+    }
+}
+
+fn geometry_input(geometry: &md::AccelerationStructureGeometry) -> Result<GeometryInput, Error> {
+    match geometry {
+        md::AccelerationStructureGeometry::Triangles { flags, triangles } => {
+            let vertex_format =
+                PixelFormat::from_dxgi_resource_code(triangles.vertex_format, false).ok_or(
+                    Error::AccelerationQuery(crate::acceleration::Error::UnknownVertexFormat {
+                        format: triangles.vertex_format,
+                    }),
+                )?;
+            let index = match triangles.index_buffer {
+                Some(address) => Some(IndexBuffer {
+                    slice: BufferSlice {
+                        buffer: address.resource,
+                        offset: address.offset,
+                    },
+                    format: index_format(triangles.index_format)?,
+                }),
+                None => None,
+            };
+            let primitive_count = if index.is_some() {
+                triangles.index_count / 3
+            } else {
+                triangles.vertex_count / 3
+            };
+            Ok(GeometryInput::Triangles(TriangleGeometryInput {
+                flags: *flags,
+                vertex: triangles.vertex_buffer.map(|buffer| BufferStride {
+                    buffer: buffer.address.resource,
+                    offset: buffer.address.offset,
+                    stride: buffer.stride,
+                }),
+                vertex_format,
+                index,
+                transform: triangles.transform.map(|address| BufferSlice {
+                    buffer: address.resource,
+                    offset: address.offset,
+                }),
+                primitive_count,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+                indirect: false,
+            }))
+        }
+        md::AccelerationStructureGeometry::Aabbs { flags, aabbs } => {
+            Ok(GeometryInput::Aabbs(AabbGeometryInput {
+                flags: *flags,
+                aabbs: aabbs.aabbs.map(|buffer| BufferStride {
+                    buffer: buffer.address.resource,
+                    offset: buffer.address.offset,
+                    stride: buffer.stride,
+                }),
+                primitive_count: aabbs.count,
+                primitive_offset: 0,
+                indirect: false,
+            }))
+        }
+    }
+}
+
+fn structure_input(
+    event: u32,
+    key: StructureKey,
+    build: &md::AccelerationStructureBuild,
+) -> Result<StructureInput, Error> {
+    let source = build.source.map(|address| StructureKey {
+        id: address.resource,
+        offset: address.offset,
+    });
+    match &build.inputs {
+        md::AccelerationStructureInputs::TopLevel {
+            flags,
+            descs_layout,
+            num_descs,
+            instance_descs,
+        } => {
+            let data = match instance_descs {
+                Some(address) => BufferSlice {
+                    buffer: address.resource,
+                    offset: address.offset,
+                },
+                None => BufferSlice {
+                    buffer: ObjectId::NONE,
+                    offset: 0,
+                },
+            };
+            Ok(StructureInput {
+                event,
+                key,
+                kind: StructureKind::TopLevel,
+                flags: *flags,
+                geometries: Vec::new(),
+                instances: Some(InstancesInput {
+                    data,
+                    count: *num_descs,
+                    primitive_offset: 0,
+                    array_of_pointers: *descs_layout == ELEMENTS_LAYOUT_ARRAY_OF_POINTERS,
+                    indirect: false,
+                }),
+                source,
+            })
+        }
+        md::AccelerationStructureInputs::BottomLevel {
+            flags, geometries, ..
+        } => {
+            let mut converted = Vec::with_capacity(geometries.len());
+            for geometry in geometries {
+                converted.push(geometry_input(geometry)?);
+            }
+            Ok(StructureInput {
+                event,
+                key,
+                kind: StructureKind::BottomLevel,
+                flags: *flags,
+                geometries: converted,
+                instances: None,
+                source,
+            })
+        }
+    }
+}
+
+fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
+    let mut input = Input {
+        frame,
+        ..Input::default()
+    };
+    for (id, resource) in &capture.resources {
+        if let md::ResourceKind::Buffer { size } = resource.resource.kind
+            && let Some(&base) = capture.buffer_addresses.get(id)
+            && size > 0
+        {
+            input.address_space.push(AddressRange {
+                base,
+                size,
+                resource: *id,
+            });
+        }
+    }
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Ok(input);
+    };
+    let mut structures: BTreeMap<StructureKey, Vec<StructureInput>> = BTreeMap::new();
+    for (index, command) in entry.commands().enumerate() {
+        let md::Command::BuildRaytracingAccelerationStructure { build } = command else {
+            continue;
+        };
+        let key = StructureKey {
+            id: build.destination.resource,
+            offset: build.destination.offset,
+        };
+        if let Some(base) = capture.buffer_addresses.get(&key.id)
+            && let Some(address) = base.checked_add(key.offset)
+        {
+            input.references.insert(address, key);
+        }
+        let event = u32::try_from(index + 1)
+            .map_err(|_| Error::AccelerationQuery(crate::acceleration::Error::OffsetOverflow))?;
+        structures
+            .entry(key)
+            .or_default()
+            .push(structure_input(event, key, build)?);
+    }
+    input.structures = structures.into_values().flatten().collect();
+    Ok(input)
+}
+
+pub fn scene(capture: &Capture, frame: u32) -> Result<Scene, Error> {
+    let input = scene_input(capture, frame)?;
+    let contents = FrameContents { capture, frame };
+    Ok(input.decode(&contents)?)
+}
+
+pub fn acceleration_text(
+    capture: &Capture,
+    frame: u32,
+    event: Option<u32>,
+    id: Option<u32>,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    let scene = scene(capture, frame)?;
+    crate::adapter::acceleration::finish(&scene, Selection { event, id }, out, force)
+}

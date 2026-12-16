@@ -1,0 +1,203 @@
+use lampas_core::ObjectId;
+use lampas_model::metal as md;
+
+fn option_id(value: Option<ObjectId>) -> String {
+    value.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+}
+
+pub fn command_description(command: &md::Command) -> String {
+    match command {
+        md::Command::BeginRenderPass(desc) => {
+            let colors = desc.color_attachments.len();
+            let depth = option_id(desc.depth_attachment.as_ref().map(|a| a.texture));
+            let stencil = option_id(desc.stencil_attachment.as_ref().map(|a| a.texture));
+            format!("begin-render-pass colors {colors} depth {depth} stencil {stencil}")
+        }
+        md::Command::BeginCompute => "begin-compute".to_owned(),
+        md::Command::BeginBlit => "begin-blit".to_owned(),
+        md::Command::EndEncoding => "end-encoding".to_owned(),
+        md::Command::SetRenderPipelineState(pipeline) => {
+            format!("render-pipeline {}", option_id(*pipeline))
+        }
+        md::Command::SetComputePipelineState(pipeline) => {
+            format!("compute-pipeline {}", option_id(*pipeline))
+        }
+        md::Command::SetVertexBuffer {
+            index,
+            resource,
+            offset,
+        } => format!("vertex-buffer {index} {}@{offset}", option_id(*resource)),
+        md::Command::SetFragmentBuffer {
+            index,
+            resource,
+            offset,
+        } => format!("fragment-buffer {index} {}@{offset}", option_id(*resource)),
+        md::Command::SetVertexBytes { index, data } => {
+            format!("vertex-bytes {index} bytes {}", data.len())
+        }
+        md::Command::SetFragmentBytes { index, data } => {
+            format!("fragment-bytes {index} bytes {}", data.len())
+        }
+        md::Command::SetVertexTexture { index, texture } => {
+            format!("vertex-texture {index} {}", option_id(*texture))
+        }
+        md::Command::SetFragmentTexture { index, texture } => {
+            format!("fragment-texture {index} {}", option_id(*texture))
+        }
+        md::Command::SetVertexSampler { index, sampler } => {
+            format!("vertex-sampler {index} {}", option_id(*sampler))
+        }
+        md::Command::SetFragmentSampler { index, sampler } => {
+            format!("fragment-sampler {index} {}", option_id(*sampler))
+        }
+        md::Command::SetComputeBuffer {
+            index,
+            resource,
+            offset,
+        } => format!("compute-buffer {index} {}@{offset}", option_id(*resource)),
+        md::Command::SetComputeBytes { index, data } => {
+            format!("compute-bytes {index} bytes {}", data.len())
+        }
+        md::Command::SetComputeTexture { index, texture } => {
+            format!("compute-texture {index} {}", option_id(*texture))
+        }
+        md::Command::SetComputeSampler { index, sampler } => {
+            format!("compute-sampler {index} {}", option_id(*sampler))
+        }
+        md::Command::SetViewport(viewport) => format!(
+            "viewport {}x{}+{}+{}",
+            crate::adapter::format::short(viewport.width),
+            crate::adapter::format::short(viewport.height),
+            crate::adapter::format::short(viewport.origin_x),
+            crate::adapter::format::short(viewport.origin_y)
+        ),
+        md::Command::SetScissorRect(rect) => {
+            format!(
+                "scissor-rect {}x{}+{}+{}",
+                rect.width, rect.height, rect.x, rect.y
+            )
+        }
+        md::Command::SetDepthStencilState(state) => {
+            format!("depth-stencil-state {}", option_id(*state))
+        }
+        md::Command::SetBlendColor(color) => format!(
+            "blend-color {} {} {} {}",
+            crate::adapter::format::short(f64::from(color[0])),
+            crate::adapter::format::short(f64::from(color[1])),
+            crate::adapter::format::short(f64::from(color[2])),
+            crate::adapter::format::short(f64::from(color[3]))
+        ),
+        md::Command::SetCullMode(mode) => format!("cull-mode {mode}"),
+        md::Command::SetFrontFacingWinding(winding) => format!("front-facing-winding {winding}"),
+        md::Command::SetTriangleFillMode(mode) => format!("triangle-fill-mode {mode}"),
+        md::Command::DrawPrimitives(draw) => format!(
+            "draw primitives {} vertex {}..{} instances {} base {}",
+            draw.primitive_type,
+            draw.vertex_start,
+            draw.vertex_start.saturating_add(draw.vertex_count),
+            draw.instance_count,
+            draw.base_instance
+        ),
+        md::Command::DrawIndexedPrimitives(draw) => format!(
+            "draw-indexed primitives {} count {} type {} buffer {}@{offset} instances {} baseVertex {} base {}",
+            draw.primitive_type,
+            draw.index_count,
+            draw.index_type,
+            option_id(draw.index_buffer),
+            draw.instance_count,
+            draw.base_vertex,
+            draw.base_instance,
+            offset = draw.index_buffer_offset
+        ),
+        md::Command::DispatchThreadgroups {
+            groups,
+            threads_per_threadgroup,
+        } => format!(
+            "dispatch-threadgroups {}x{}x{} threadgroup {}x{}x{}",
+            groups[0],
+            groups[1],
+            groups[2],
+            threads_per_threadgroup[0],
+            threads_per_threadgroup[1],
+            threads_per_threadgroup[2]
+        ),
+        md::Command::DispatchThreads {
+            threads,
+            threads_per_threadgroup,
+        } => format!(
+            "dispatch-threads {}x{}x{} threadgroup {}x{}x{}",
+            threads[0],
+            threads[1],
+            threads[2],
+            threads_per_threadgroup[0],
+            threads_per_threadgroup[1],
+            threads_per_threadgroup[2]
+        ),
+        md::Command::CopyBufferToBuffer {
+            source,
+            source_offset,
+            destination,
+            destination_offset,
+            size,
+        } => format!(
+            "copy-buffer {}@{source_offset} -> {}@{destination_offset} size {size}",
+            source.raw(),
+            destination.raw()
+        ),
+        md::Command::FillBuffer {
+            buffer,
+            location,
+            length,
+            value,
+        } => format!(
+            "fill-buffer {}@{location} size {length} value {value}",
+            buffer.raw()
+        ),
+        md::Command::DrawPrimitivesIndirect {
+            primitive_type,
+            indirect_buffer,
+            indirect_buffer_offset,
+        } => format!(
+            "draw primitives-indirect {primitive_type} indirect {}@{indirect_buffer_offset}",
+            indirect_buffer.raw()
+        ),
+        md::Command::DrawIndexedPrimitivesIndirect {
+            primitive_type,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            indirect_buffer,
+            indirect_buffer_offset,
+        } => format!(
+            "draw-indexed primitives-indirect {primitive_type} type {index_type} buffer {}@{index_buffer_offset} indirect {}@{indirect_buffer_offset}",
+            option_id(*index_buffer),
+            indirect_buffer.raw()
+        ),
+        md::Command::DispatchThreadgroupsIndirect {
+            indirect_buffer,
+            indirect_buffer_offset,
+            threads_per_threadgroup,
+        } => format!(
+            "dispatch-threadgroups-indirect {}@{indirect_buffer_offset} threadgroup {}x{}x{}",
+            indirect_buffer.raw(),
+            threads_per_threadgroup[0],
+            threads_per_threadgroup[1],
+            threads_per_threadgroup[2]
+        ),
+        md::Command::ExecuteIndirect { buffer, range } => match range {
+            md::IndirectRange::Range { location, length } => format!(
+                "execute-indirect {} commands {location}..{}",
+                buffer.raw(),
+                location.saturating_add(*length)
+            ),
+            md::IndirectRange::Buffer {
+                buffer: range_buffer,
+                offset,
+            } => format!(
+                "execute-indirect {} range-buffer {}@{offset}",
+                buffer.raw(),
+                range_buffer.raw()
+            ),
+        },
+    }
+}

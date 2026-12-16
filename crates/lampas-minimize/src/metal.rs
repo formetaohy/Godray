@@ -55,7 +55,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<MetalPlan, Error> {
         .frames
         .get(&selected)
         .ok_or(lampas_metal::file::Error::MissingFrame { frame: selected })?;
-    let query = lampas_query_adapter::metal::query_frame(&capture, selected);
+    let query = lampas_query::adapter::metal::query_frame(&capture, selected);
     if query.events.len() != entry.commands.len() {
         return Err(Error::Model(lampas_model::Error::UnknownTag {
             kind: "metal query event count",
