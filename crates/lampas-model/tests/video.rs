@@ -7,16 +7,17 @@ use lampas_model::vulkan::video::{
     VideoH264ParametersCreate, VideoH265ParametersAdd, VideoH265ParametersCreate,
 };
 use lampas_model::vulkan::{
-    Buffer, Command, HostEvent, HostEventKind, Image, MemoryBinding, Object, QueryKind, QueryPool,
-    StdBlob, StdPointer, VideoBeginCoding, VideoCodecProfile, VideoCodingControl, VideoDecode,
-    VideoDecodeAv1Picture, VideoDecodeH264Picture, VideoDecodeH265Picture, VideoDecodePicture,
-    VideoDecodeVp9Picture, VideoDownsampledPictures, VideoDpbSlot, VideoEncode,
-    VideoEncodeAv1Picture, VideoEncodeH264Picture, VideoEncodeH265Picture, VideoEncodePicture,
-    VideoEncodeRateControl, VideoGopRemaining, VideoInlineQuery, VideoInlineSessionParameters,
-    VideoLevel, VideoPictureResource, VideoProfile, VideoProfileUsage, VideoQuantizationMap,
-    VideoRateControl, VideoRateControlLayer, VideoRateControlLayerBounds,
-    VideoRateControlLayerCodec, VideoRateControlState, VideoReferenceSlot, VideoRgbConversion,
-    VideoSession, VideoSessionParameters, VideoSessionParametersUpdate, VideoStdHeader,
+    Buffer, Command, HostEvent, HostEventKind, Image, MemoryBinding, Object, QueryKind,
+    QueryOrigin, QueryPool, QueryResult, StdBlob, StdPointer, VideoBeginCoding, VideoCodecProfile,
+    VideoCodingControl, VideoDecode, VideoDecodeAv1Picture, VideoDecodeH264Picture,
+    VideoDecodeH265Picture, VideoDecodePicture, VideoDecodeVp9Picture, VideoDownsampledPictures,
+    VideoDpbSlot, VideoEncode, VideoEncodeAv1Picture, VideoEncodeH264Picture,
+    VideoEncodeH265Picture, VideoEncodePicture, VideoEncodeRateControl, VideoGopRemaining,
+    VideoInlineQuery, VideoInlineSessionParameters, VideoLevel, VideoPictureResource, VideoProfile,
+    VideoProfileUsage, VideoQuantizationMap, VideoRateControl, VideoRateControlLayer,
+    VideoRateControlLayerBounds, VideoRateControlLayerCodec, VideoRateControlState,
+    VideoReferenceSlot, VideoRgbConversion, VideoSession, VideoSessionParameters,
+    VideoSessionParametersUpdate, VideoStdHeader,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -773,6 +774,29 @@ fn query_pool_video_encode_feedback_round_trips() {
             "picture partition count",
         ]
     );
+    assert_eq!(pool.partition_capacity(), 12);
+    assert_eq!(pool.result_counters(), 16);
+    assert_eq!(
+        pool.per_partition_counter_names(),
+        vec![
+            "status",
+            "bitstream buffer offset",
+            "bitstream bytes written",
+        ]
+    );
+    assert_eq!(pool.picture_partition_count_counter(), Some(3));
+    let layout = pool.result_layout(true, true);
+    assert_eq!(layout.width, 8);
+    assert_eq!(layout.primary, 4);
+    assert_eq!(layout.counters, 16);
+    assert!(layout.availability);
+    assert_eq!(layout.slot(), 136);
+    assert_eq!(layout.extent(2, 200), 336);
+    assert_eq!(layout.raw_value_index(0), 0);
+    assert_eq!(layout.raw_value_index(3), 3);
+    assert_eq!(layout.raw_value_index(4), 5);
+    assert_eq!(layout.raw_value_index(15), 16);
+    assert_eq!(pool.result_layout(false, false).raw_value_index(4), 4);
     let Object::QueryPool(decoded) = round_trip_object(Object::QueryPool(pool.clone())) else {
         panic!("expected query pool");
     };
@@ -786,7 +810,33 @@ fn query_pool_video_encode_feedback_round_trips() {
         Some((4, 0x1 | 0x2 | 0x4))
     );
     assert_eq!(decoded.counters(), 4);
+    assert_eq!(decoded.result_counters(), pool.result_counters());
     assert_eq!(decoded.counter_names(), pool.counter_names());
+    let result = QueryResult::new(
+        id(1),
+        0,
+        0,
+        0,
+        1,
+        decoded.result_counters(),
+        1.0,
+        64,
+        QueryOrigin::Application,
+        (0..u64::from(decoded.result_counters())).collect(),
+        Some(vec![true]),
+        9,
+    )
+    .unwrap();
+    assert_eq!(result.row(0).unwrap().len(), 16);
+    assert_eq!(result.value(0, 15), Some(15));
+    let mut writer = Writer::new();
+    result.encode(&mut writer).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let decoded_result = QueryResult::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded_result.counters, 16);
+    assert_eq!(decoded_result.values, result.values);
 }
 
 #[test]

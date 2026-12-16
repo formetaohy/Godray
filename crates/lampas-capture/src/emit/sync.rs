@@ -415,25 +415,19 @@ fn execute_query_transfer_writes(
     stride: u64,
     flags: vk::QueryResultFlags,
 ) -> u64 {
-    let width = if flags.contains(vk::QueryResultFlags::TYPE_64) {
-        8u64
-    } else {
-        4u64
-    };
-    let counters = match crate::state::object_clone_of(pool) {
-        Some(lampas_model::vulkan::Object::QueryPool(pool)) => Some(u64::from(pool.counters())),
-        _ => None,
-    };
-    match counters {
-        Some(counters) if counters != 0 => {
+    let layout = match crate::state::object_clone_of(pool) {
+        Some(lampas_model::vulkan::Object::QueryPool(pool)) if pool.result_counters() != 0 => {
             let availability = flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR)
                 || flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
-            let slot = width * counters + if availability { width } else { 0 };
-            u64::from(count.saturating_sub(1))
-                .saturating_mul(stride)
-                .saturating_add(slot)
+            Some(pool.result_layout(flags.contains(vk::QueryResultFlags::TYPE_64), availability))
         }
-        _ => u64::from(count.saturating_sub(1))
+        _ => None,
+    };
+    match layout {
+        Some(layout) => u64::from(count.saturating_sub(1))
+            .saturating_mul(stride)
+            .saturating_add(layout.slot()),
+        None => u64::from(count.saturating_sub(1))
             .saturating_mul(stride)
             .saturating_add(8),
     }

@@ -51,7 +51,7 @@ pub fn timing(capture: &Capture, frame: &Frame) -> Option<TimingInfo> {
                 statistics: counter
                     .statistics
                     .iter()
-                    .map(|(name, value)| ((*name).to_owned(), *value))
+                    .map(|(name, value)| (name.clone(), *value))
                     .collect(),
             })
             .collect(),

@@ -42,7 +42,7 @@ pub struct Counter {
     pub pool: ObjectId,
     pub query: u32,
     pub depth: u32,
-    pub statistics: Vec<(&'static str, u64)>,
+    pub statistics: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -309,22 +309,54 @@ fn marker_at(point: &Point) -> Marker {
     }
 }
 
-fn statistics(
-    capture: &Capture,
-    result: &QueryResult,
-    query: u32,
-) -> Option<Vec<(&'static str, u64)>> {
-    let names = capture
-        .objects
-        .get(result.pool)
-        .and_then(|entry| match &entry.object {
-            lampas_model::vulkan::Object::QueryPool(pool) => Some(pool.counter_names()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let mut values = Vec::with_capacity(names.len());
-    for (counter, name) in names.into_iter().enumerate() {
-        values.push((name, result.value(query, counter as u32)?));
+fn statistics(capture: &Capture, result: &QueryResult, query: u32) -> Option<Vec<(String, u64)>> {
+    let lampas_model::vulkan::Object::QueryPool(pool) = &capture.objects.get(result.pool)?.object
+    else {
+        return None;
+    };
+    let mut values = Vec::new();
+    for (counter, name) in pool.counter_names().into_iter().enumerate() {
+        values.push((name.to_owned(), result.value(query, counter as u32)?));
+    }
+    let partition_names = pool.per_partition_counter_names();
+    let primary = pool.counters() as usize;
+    if !partition_names.is_empty() && result.counters as usize > primary {
+        let field_count = partition_names.len();
+        let stored_partitions = (result.counters as usize - primary) / field_count;
+        let encoded_partitions = pool
+            .video_encode_per_partition_feedback
+            .map_or(0, |(entries, _)| (entries as usize).min(stored_partitions));
+        let partitions = match pool
+            .picture_partition_count_counter()
+            .and_then(|counter| result.value(query, counter))
+            .and_then(|count| usize::try_from(count).ok())
+        {
+            Some(count) => count.min(encoded_partitions),
+            None => partition_names
+                .iter()
+                .position(|name| *name == "status")
+                .map_or(encoded_partitions, |status_field| {
+                    (0..encoded_partitions)
+                        .take_while(|partition| {
+                            result
+                                .value(
+                                    query,
+                                    (primary + partition * field_count + status_field) as u32,
+                                )
+                                .is_some_and(|status| status != 0)
+                        })
+                        .count()
+                }),
+        };
+        for partition in 0..partitions {
+            for (field, name) in partition_names.iter().enumerate() {
+                let counter = (primary + partition * field_count + field) as u32;
+                values.push((
+                    format!("partition {partition} {name}"),
+                    result.value(query, counter)?,
+                ));
+            }
+        }
     }
     (!values.is_empty()).then_some(values)
 }

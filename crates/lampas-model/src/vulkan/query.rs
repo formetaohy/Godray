@@ -77,6 +77,12 @@ const VIDEO_ENCODE_FEEDBACK_NAMES: [&str; 10] = [
     "picture partition count",
 ];
 
+const VIDEO_ENCODE_PER_PARTITION_FEEDBACK_NAMES: [&str; 3] = [
+    "status",
+    "bitstream buffer offset",
+    "bitstream bytes written",
+];
+
 pub const INPUT_ASSEMBLY_VERTICES: u32 = 0x0000_0001;
 pub const INPUT_ASSEMBLY_PRIMITIVES: u32 = 0x0000_0002;
 pub const VERTEX_SHADER_INVOCATIONS: u32 = 0x0000_0004;
@@ -141,6 +147,47 @@ impl QueryPool {
             | QueryKind::Performance
             | QueryKind::Other => self.kind.counters(self.statistics),
         }
+    }
+
+    pub fn partition_capacity(&self) -> u32 {
+        self.video_encode_per_partition_feedback
+            .map_or(0, |(entries, flags)| {
+                entries.saturating_mul(flags.count_ones())
+            })
+    }
+
+    pub fn result_counters(&self) -> u32 {
+        self.counters().saturating_add(self.partition_capacity())
+    }
+
+    pub fn result_layout(&self, wide: bool, availability: bool) -> QueryResultLayout {
+        QueryResultLayout {
+            width: if wide { 8 } else { 4 },
+            primary: self.counters(),
+            counters: self.result_counters(),
+            availability,
+        }
+    }
+
+    pub fn per_partition_counter_names(&self) -> Vec<&'static str> {
+        let flags = self
+            .video_encode_per_partition_feedback
+            .map_or(0, |(_, flags)| flags);
+        let mut names = Vec::new();
+        for (bit, name) in VIDEO_ENCODE_PER_PARTITION_FEEDBACK_NAMES
+            .into_iter()
+            .enumerate()
+        {
+            if flags & (1 << bit) != 0 {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    pub fn picture_partition_count_counter(&self) -> Option<u32> {
+        let flags = self.video_encode_feedback?;
+        (flags & (1 << 9) != 0).then(|| (flags & ((1 << 9) - 1)).count_ones())
     }
 
     pub fn counter_names(&self) -> Vec<&'static str> {
@@ -220,6 +267,34 @@ impl QueryPool {
                 None
             },
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct QueryResultLayout {
+    pub width: u64,
+    pub primary: u32,
+    pub counters: u32,
+    pub availability: bool,
+}
+
+impl QueryResultLayout {
+    pub const fn slot(&self) -> u64 {
+        self.width * (self.counters as u64 + if self.availability { 1 } else { 0 })
+    }
+
+    pub fn extent(&self, count: u32, stride: u64) -> u64 {
+        u64::from(count.saturating_sub(1))
+            .saturating_mul(stride)
+            .saturating_add(self.slot())
+    }
+
+    pub const fn raw_value_index(&self, value: u32) -> u32 {
+        if value < self.primary {
+            value
+        } else {
+            self.primary + if self.availability { 1 } else { 0 } + (value - self.primary)
+        }
     }
 }
 

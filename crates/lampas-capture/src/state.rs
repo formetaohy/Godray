@@ -3363,6 +3363,49 @@ pub struct Layer {
     pub host_written: BTreeSet<ObjectId>,
 }
 
+fn decode_query_results(
+    layout: lampas_model::vulkan::QueryResultLayout,
+    count: u32,
+    stride: u64,
+    statuses: bool,
+    data: *const std::ffi::c_void,
+) -> (Vec<u64>, Option<Vec<bool>>) {
+    let base = data.cast::<u8>();
+    let read = |offset: u64| -> u64 {
+        unsafe {
+            if layout.width == 8 {
+                std::ptr::read_unaligned(base.add(offset as usize).cast::<u64>())
+            } else {
+                u64::from(std::ptr::read_unaligned(
+                    base.add(offset as usize).cast::<u32>(),
+                ))
+            }
+        }
+    };
+    let mut values = Vec::with_capacity(count as usize * layout.counters as usize);
+    let mut available = layout
+        .availability
+        .then(|| Vec::with_capacity(count as usize));
+    for position in 0..count {
+        let offset = u64::from(position) * stride;
+        for value in 0..layout.counters {
+            values.push(read(
+                offset + layout.width * u64::from(layout.raw_value_index(value)),
+            ));
+        }
+        if let Some(entries) = available.as_mut() {
+            let raw = read(offset + layout.width * u64::from(layout.primary));
+            let signed = if layout.width == 8 {
+                raw as i64
+            } else {
+                i64::from((raw as u32) as i32)
+            };
+            entries.push(if statuses { signed > 0 } else { raw != 0 });
+        }
+    }
+    (values, available)
+}
+
 impl Layer {
     fn new() -> Self {
         let request = match CaptureRequest::from_environment() {
@@ -3680,8 +3723,8 @@ impl Layer {
             ));
             return;
         };
-        let counters = query_pool.counters();
-        if counters == 0 {
+        let primary = query_pool.counters();
+        if primary == 0 {
             self.warning(format!(
                 "query results of pool #{} were not recorded because the pool stores no counters",
                 pool.raw()
@@ -3701,22 +3744,12 @@ impl Layer {
                 .map(|data| data.index)
                 .unwrap_or(0)
         };
-        let width = if flags.contains(vk::QueryResultFlags::TYPE_64) {
-            8u64
-        } else {
-            4u64
-        };
         let statuses = flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
         let availability = statuses || flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
-        let slot = width * u64::from(counters) + if availability { width } else { 0 };
-        let extent = if count == 1 {
-            slot
-        } else {
-            (u64::from(count) - 1)
-                .checked_mul(stride)
-                .and_then(|span| span.checked_add(slot))
-                .unwrap_or(u64::MAX)
-        };
+        let layout =
+            query_pool.result_layout(flags.contains(vk::QueryResultFlags::TYPE_64), availability);
+        let slot = layout.slot();
+        let extent = layout.extent(count, stride);
         if stride < slot && count > 1 {
             self.warning(format!(
                 "query results of pool #{} for {count} queries were not recorded because a stride of {stride} bytes cannot hold a {slot} byte slot",
@@ -3731,35 +3764,7 @@ impl Layer {
             ));
             return;
         }
-        let base = data.cast::<u8>();
-        let read = |offset: u64| -> u64 {
-            unsafe {
-                if width == 8 {
-                    std::ptr::read_unaligned(base.add(offset as usize).cast::<u64>())
-                } else {
-                    u64::from(std::ptr::read_unaligned(
-                        base.add(offset as usize).cast::<u32>(),
-                    ))
-                }
-            }
-        };
-        let mut values = Vec::with_capacity(count as usize * counters as usize);
-        let mut available = Vec::with_capacity(count as usize);
-        for position in 0..count {
-            let offset = u64::from(position) * stride;
-            for counter in 0..counters {
-                values.push(read(offset + width * u64::from(counter)));
-            }
-            if availability {
-                let raw = read(offset + width * u64::from(counters));
-                let signed = if width == 8 {
-                    raw as i64
-                } else {
-                    i64::from((raw as u32) as i32)
-                };
-                available.push(if statuses { signed >= 0 } else { raw != 0 });
-            }
-        }
+        let (values, available) = decode_query_results(layout, count, stride, statuses, data);
         let origin = QueryOrigin::Application;
         let sequence = self.reserve_sequence();
         let result = match QueryResult::new(
@@ -3768,12 +3773,12 @@ impl Layer {
             self.frame_index,
             first,
             count,
-            counters,
+            layout.counters,
             self.query_period(index),
             self.query_valid_bits(index),
             origin,
             values,
-            availability.then_some(available),
+            available,
             sequence,
         ) {
             Ok(result) => result,
@@ -5790,6 +5795,45 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn query_result_decoding_places_availability_before_partition_values() {
+        let layout = lampas_model::vulkan::QueryResultLayout {
+            width: 4,
+            primary: 2,
+            counters: 6,
+            availability: true,
+        };
+        let mut data = Vec::new();
+        data.extend([10u32, 20, 1, 30, 40, 50, 60, 0xdead]);
+        data.extend([11u32, 21, u32::MAX, 31, 41, 51, 61, 0xbeef]);
+        let (values, available) = decode_query_results(layout, 2, 32, true, data.as_ptr().cast());
+        assert_eq!(values, vec![10, 20, 30, 40, 50, 60, 11, 21, 31, 41, 51, 61]);
+        assert_eq!(available, Some(vec![true, false]));
+        let (values, available) = decode_query_results(layout, 2, 32, false, data.as_ptr().cast());
+        assert_eq!(values.len(), 12);
+        assert_eq!(available, Some(vec![true, true]));
+        let layout = lampas_model::vulkan::QueryResultLayout {
+            width: 8,
+            primary: 1,
+            counters: 3,
+            availability: true,
+        };
+        let data = [100u64, 1, 200, 300];
+        let (values, available) = decode_query_results(layout, 1, 32, false, data.as_ptr().cast());
+        assert_eq!(values, vec![100, 200, 300]);
+        assert_eq!(available, Some(vec![true]));
+        let layout = lampas_model::vulkan::QueryResultLayout {
+            width: 4,
+            primary: 2,
+            counters: 4,
+            availability: false,
+        };
+        let data = [1u32, 2, 3, 4];
+        let (values, available) = decode_query_results(layout, 1, 16, false, data.as_ptr().cast());
+        assert_eq!(values, vec![1, 2, 3, 4]);
+        assert_eq!(available, None);
     }
 
     #[test]

@@ -4171,17 +4171,81 @@ pub unsafe extern "system" fn get_query_pool_results(
         return result;
     }
     let id = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
-    let mut layer = state::layer();
-    layer.record_query_results(
-        id,
-        device.as_raw() as usize,
-        first,
-        count,
-        data_size,
-        data,
-        stride,
-        flags,
-    );
+    let partition_layout = match state::object_clone_of(id) {
+        Some(Object::QueryPool(pool)) if pool.partition_capacity() != 0 => {
+            let availability = flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY)
+                || flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
+            Some(pool.result_layout(flags.contains(vk::QueryResultFlags::TYPE_64), availability))
+        }
+        _ => None,
+    };
+    if let Some(layout) = partition_layout {
+        let Some((bytes, words)) = u64::from(count)
+            .checked_mul(layout.slot())
+            .and_then(|total| usize::try_from(total).ok())
+            .and_then(|bytes| bytes.checked_add(7).map(|rounded| (bytes, rounded / 8)))
+        else {
+            state::warning_now(format!(
+                "vkGetQueryPoolResults of query pool 0x{:x} could not be re-read into a clean buffer for per-partition feedback because the result size does not fit the host address space, so the results of queries {first}..{} were not recorded",
+                query_pool.as_raw(),
+                first.saturating_add(count)
+            ));
+            return result;
+        };
+        let mut scratch = Vec::new();
+        if scratch.try_reserve_exact(words).is_err() {
+            state::warning_now(format!(
+                "vkGetQueryPoolResults of query pool 0x{:x} could not be re-read into a clean buffer for per-partition feedback because the host could not allocate {bytes} bytes, so the results of queries {first}..{} were not recorded",
+                query_pool.as_raw(),
+                first.saturating_add(count)
+            ));
+            return result;
+        }
+        scratch.resize(words, 0u64);
+        let scratch_result = unsafe {
+            (next.get_query_pool_results)(
+                device,
+                query_pool,
+                first,
+                count,
+                bytes,
+                scratch.as_mut_ptr().cast(),
+                layout.slot(),
+                flags,
+            )
+        };
+        if !matches!(scratch_result, vk::Result::SUCCESS | vk::Result::NOT_READY) {
+            state::warning_now(format!(
+                "vkGetQueryPoolResults of query pool 0x{:x} returned {scratch_result:?} when re-reading per-partition feedback into a clean buffer, so the results of queries {first}..{} were not recorded",
+                query_pool.as_raw(),
+                first.saturating_add(count)
+            ));
+            return result;
+        }
+        let mut layer = state::layer();
+        layer.record_query_results(
+            id,
+            device.as_raw() as usize,
+            first,
+            count,
+            bytes,
+            scratch.as_mut_ptr().cast(),
+            layout.slot(),
+            flags,
+        );
+    } else {
+        let mut layer = state::layer();
+        layer.record_query_results(
+            id,
+            device.as_raw() as usize,
+            first,
+            count,
+            data_size,
+            data,
+            stride,
+            flags,
+        );
+    }
     result
 }
 

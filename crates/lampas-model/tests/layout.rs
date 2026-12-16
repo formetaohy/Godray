@@ -148,6 +148,58 @@ fn subresource_layouts_track_runs_transitions_and_reject_oversized_tables() {
 }
 
 #[test]
+fn multiplanar_color_scopes_apply_to_every_plane() {
+    let planes = aspect_mask(PixelFormat::G8B8R82Plane420Unorm);
+    let mut layouts = SubresourceLayouts::new(1, 1, planes, 0, false).unwrap();
+    let transitions = layouts.transitions(&color_range(), 5).unwrap();
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(
+        transitions
+            .iter()
+            .map(|transition| transition.range.aspect)
+            .collect::<Vec<_>>(),
+        vec![ASPECT_PLANE_0, ASPECT_PLANE_0 << 1]
+    );
+    layouts.set(&color_range(), 7);
+    let runs = layouts.runs(
+        ASPECT_COLOR,
+        0,
+        REMAINING_MIP_LEVELS,
+        0,
+        REMAINING_ARRAY_LAYERS,
+    );
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.layout == 7));
+    assert_eq!(
+        layouts
+            .runs(
+                ASPECT_PLANE_0,
+                0,
+                REMAINING_MIP_LEVELS,
+                0,
+                REMAINING_ARRAY_LAYERS
+            )
+            .len(),
+        1
+    );
+    let plane_one = SubresourceRange {
+        aspect: ASPECT_PLANE_0 << 1,
+        ..color_range()
+    };
+    layouts.set(&plane_one, 9);
+    let runs = layouts.runs(
+        ASPECT_COLOR,
+        0,
+        REMAINING_MIP_LEVELS,
+        0,
+        REMAINING_ARRAY_LAYERS,
+    );
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().any(|run| run.layout == 7));
+    assert!(runs.iter().any(|run| run.layout == 9));
+}
+
+#[test]
 fn depth_stencil_joint_transitions_merge_or_reject_single_aspect_layouts() {
     let scope = SubresourceRange {
         aspect: ASPECT_DEPTH_STENCIL,

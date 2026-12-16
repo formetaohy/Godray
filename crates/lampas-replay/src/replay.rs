@@ -9543,8 +9543,9 @@ impl Replayer {
             true => 8,
             false => 4,
         };
-        let counters = u64::from(query_pool.counters().max(1));
-        let availability = result.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
+        let counters = u64::from(query_pool.result_counters().max(1));
+        let availability = result.contains(vk::QueryResultFlags::WITH_AVAILABILITY)
+            || result.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
         let packed = counters
             .saturating_add(u64::from(availability))
             .saturating_mul(element);

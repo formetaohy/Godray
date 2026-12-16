@@ -93,7 +93,7 @@ pub use object::{
 };
 pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
-    QueryRange, QueryResult, TimeDomain, statistics_names,
+    QueryRange, QueryResult, QueryResultLayout, TimeDomain, statistics_names,
 };
 pub use sparse::{SparseBufferMemory, SparseImageAspect, SparseImageMemory};
 pub use state::{

@@ -305,8 +305,18 @@ impl SubresourceLayouts {
         }
     }
 
+    fn scope_aspects(&self, aspects: u32) -> u32 {
+        let aspects = if aspects & ASPECT_COLOR != 0 && self.aspects & ASPECT_COLOR == 0 {
+            (aspects & !ASPECT_COLOR) | (self.aspects & ASPECT_PLANES)
+        } else {
+            aspects
+        };
+        aspects & self.aspects
+    }
+
     fn widened(&self, scope: &SubresourceRange) -> SubresourceRange {
         let mut scope = *scope;
+        scope.aspect = self.scope_aspects(scope.aspect);
         if self.joint_depth_stencil && scope.aspect & ASPECT_DEPTH_STENCIL != 0 {
             scope.aspect |= ASPECT_DEPTH_STENCIL;
         }
@@ -422,7 +432,7 @@ impl SubresourceLayouts {
         layer_count: u32,
         populated: bool,
     ) -> Vec<LayoutRange> {
-        let aspects = aspects & self.aspects;
+        let aspects = self.scope_aspects(aspects);
         if aspects == 0 {
             return Vec::new();
         }
