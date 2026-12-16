@@ -48,12 +48,12 @@ pub use d3d11::{
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
-pub use mesh::{MeshExtraction, MeshPlan};
+pub use mesh::{MeshExtraction, MeshPlan, MeshShaderExtraction, MeshShaderPlan};
 #[cfg(windows)]
 pub use reflection::reflect_shader as reflect_d3d12_shader;
 pub use replay::{
-    Comparison, Profile, ProfilePhase, ValidationReport, mesh_capture, profile, replay,
-    shader_trace,
+    Comparison, Profile, ProfilePhase, ValidationReport, mesh_capture, mesh_shader_capture,
+    profile, replay, shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;

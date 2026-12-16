@@ -14,6 +14,8 @@ pub enum Error {
     UnsupportedTopology(u32),
     #[error("the vertex shader exposes no position output to export")]
     MissingPosition,
+    #[error("the mesh extraction output ended before meshlet {meshlet} completed")]
+    MeshMirrorTruncated { meshlet: u64 },
 }
 
 #[derive(Clone, Debug)]

@@ -4598,6 +4598,279 @@ fn read_mesh_mirror(state: &mut ReplayState) -> Result<Vec<u8>, Error> {
     map_read(&readback, mirror.size)
 }
 
+fn build_mirror_stream_pipeline(
+    state: &ReplayState,
+    description: &md::StreamPipeline,
+    mesh_bytecode: Option<&[u8]>,
+    task_bytecode: Option<&[u8]>,
+    serialized_root: Option<usize>,
+    extended_blob: &[u8],
+    root_raw: *mut c_void,
+) -> Result<ID3D12PipelineState, Error> {
+    let mut traced = description.clone();
+    let mut serialized = false;
+    traced.subobjects.retain_mut(|subobject| match subobject {
+        md::PipelineSubobject::CachedPso(_) | md::PipelineSubobject::RootSignature { .. } => false,
+        md::PipelineSubobject::SerializedRootSignature(blob) => {
+            *blob = extended_blob.to_vec();
+            serialized = true;
+            true
+        }
+        md::PipelineSubobject::MeshShader(bytes) if mesh_bytecode.is_some() => {
+            *bytes = mesh_bytecode.expect("checked mesh bytecode").to_vec();
+            true
+        }
+        md::PipelineSubobject::AmplificationShader(bytes) if task_bytecode.is_some() => {
+            *bytes = task_bytecode.expect("checked task bytecode").to_vec();
+            true
+        }
+        _ => true,
+    });
+    let _ = serialized_root;
+    if !serialized {
+        traced
+            .subobjects
+            .push(md::PipelineSubobject::SerializedRootSignature(
+                extended_blob.to_vec(),
+            ));
+    }
+    let desc = md::PipelineDesc::Stream(Box::new(traced));
+    let mut resolve_root = |root: ObjectId| -> *mut c_void {
+        state
+            .roots
+            .get(&root)
+            .map_or(std::ptr::null_mut(), Interface::as_raw)
+    };
+    let mut resolve_session = |session: ObjectId| -> *mut c_void {
+        state
+            .shader_cache_sessions
+            .get(&session)
+            .map_or(std::ptr::null_mut(), Interface::as_raw)
+    };
+    let built = pipeline::BuiltStreamPipeline::build_with_root(
+        &desc,
+        root_raw,
+        &mut resolve_root,
+        &mut resolve_session,
+    )
+    .map_err(Error::Windows)?;
+    let raw_device = Interface::as_raw(&state.device);
+    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device2_Vtbl) };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let result = unsafe {
+        (vtable.CreatePipelineState)(raw_device, &built.desc, &ID3D12PipelineState::IID, &mut raw)
+    };
+    if result.0 < 0 || raw.is_null() {
+        return Err(Error::Windows(format!(
+            "CreatePipelineState for mesh capture mirror failed: 0x{:08x}",
+            result.0
+        )));
+    }
+    Ok(unsafe { ID3D12PipelineState::from_raw(raw) })
+}
+
+fn prepare_mesh_shader_mirror(
+    state: &mut ReplayState,
+    capture: &Capture,
+    plan: &crate::windows::mesh::MeshShaderPlan,
+    mesh_pass: bool,
+    buffer_bytes: u64,
+) -> Result<(), Error> {
+    let description = capture
+        .pipelines
+        .get(&plan.pipeline)
+        .ok_or(Error::MissingPipeline {
+            pipeline: plan.pipeline.raw(),
+        })?;
+    let md::PipelineDesc::Stream(stream) = description else {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 pipeline {} is not a pipeline state stream for mesh capture",
+            plan.pipeline.raw()
+        )));
+    };
+    let uav_slot = if mesh_pass {
+        plan.mesh_instrumented.uav_slot
+    } else {
+        plan.task_instrumented
+            .as_ref()
+            .ok_or_else(|| {
+                Error::Windows(
+                    "Direct3D 12 mesh capture amplification pass has no instrumented shader"
+                        .to_owned(),
+                )
+            })?
+            .uav_slot
+    };
+    let extended_blob = d3d_trace::materialize_root_signature(&plan.root_blob, uav_slot)?;
+    let root =
+        capture
+            .root_signatures
+            .get(&plan.root_signature)
+            .ok_or(Error::MissingRootSignature {
+                root_signature: plan.root_signature.raw(),
+            })?;
+    let root_signature =
+        d3d_trace::create_root_signature_from_blob(&state.device, root.node_mask, &extended_blob)?;
+    let root_raw = Interface::as_raw(&root_signature);
+    let pipeline_state = build_mirror_stream_pipeline(
+        state,
+        stream,
+        mesh_pass.then_some(plan.mesh_bytecode.as_slice()),
+        (!mesh_pass)
+            .then_some(plan.task_bytecode.as_deref())
+            .flatten(),
+        plan.serialized_root,
+        &extended_blob,
+        root_raw,
+    )?;
+    let size = buffer_bytes.max(1);
+    let properties = resource::heap_properties(md::HeapType::Default);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    unsafe {
+        state.device.CreateCommittedResource(
+            &properties,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut buffer,
+        )
+    }
+    .map_err(windows_error("CreateCommittedResource"))?;
+    let buffer = buffer.ok_or_else(|| {
+        Error::Windows("Direct3D 12 mesh mirror buffer creation returned no resource".to_owned())
+    })?;
+    let upload = create_buffer(
+        &state.device,
+        md::HeapType::Upload,
+        size,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    let length = usize::try_from(size).map_err(|_| {
+        Error::Windows("Direct3D 12 mesh mirror size does not fit this host".to_owned())
+    })?;
+    map_write(&upload, &vec![0u8; length])?;
+    state.mesh = Some(MirrorState {
+        event: plan.event,
+        root_parameter: plan.root_parameter,
+        root_signature,
+        pipeline: pipeline_state,
+        buffer,
+        upload,
+        size,
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn mesh_shader_capture(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+) -> Result<crate::windows::mesh::MeshShaderExtraction, Error> {
+    let frame_ref = capture.check_replayable(frame)?;
+    let scan = crate::windows::mesh::scan_mesh_shader_draw(capture, frame, event)?;
+    let plan = crate::windows::mesh::plan_mesh_shader_capture(capture, frame, event, &scan)?;
+    let meshlets = if plan.has_task {
+        let mut first = ReplayState::create(capture, frame, validate)?;
+        apply_initial_tile_mappings(&first, capture, frame)?;
+        sync_frame_states(&mut first, capture, frame)?;
+        prepare_mesh_shader_mirror(&mut first, capture, &plan, false, plan.task_buffer_bytes)?;
+        upload_start(&mut first, capture, frame)?;
+        run_commands_until(&mut first, capture, frame, frame_ref, Some(event), None)?;
+        let bytes = read_mesh_mirror(&mut first)?;
+        if let Some(info) = &first.info_queue {
+            let report = collect_validation(info)?;
+            if report.errors > 0 {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 amplification mesh capture raised {} validation error(s): {}",
+                    report.errors,
+                    report.messages.join("\n")
+                )));
+            }
+        }
+        let slot_stride = u64::from(
+            plan.task_instrumented
+                .as_ref()
+                .expect("checked amplification plan")
+                .slot_stride,
+        );
+        let mut total = 0u64;
+        for slot in 0..plan.task_slots {
+            let base = usize::try_from(slot.saturating_mul(slot_stride)).map_err(|_| {
+                Error::Windows("Direct3D 12 amplification slot overflow".to_owned())
+            })?;
+            let counts = bytes.get(base..base + 12).ok_or_else(|| {
+                Error::Windows("Direct3D 12 amplification mirror output is truncated".to_owned())
+            })?;
+            let read = |index: usize| {
+                u32::from_le_bytes(
+                    counts[index * 4..index * 4 + 4]
+                        .try_into()
+                        .expect("four bytes"),
+                )
+            };
+            total = total.saturating_add(
+                u64::from(read(0))
+                    .saturating_mul(u64::from(read(1)))
+                    .saturating_mul(u64::from(read(2))),
+            );
+        }
+        total
+    } else {
+        scan.meshlets()
+    };
+    if meshlets == 0 {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 mesh capture of event {event} produced no mesh workgroups"
+        )));
+    }
+    let mesh_buffer_bytes = meshlets
+        .checked_mul(u64::from(plan.mesh_instrumented.layout.meshlet_stride))
+        .and_then(|bytes| {
+            bytes.checked_add(u64::from(lampas_shader::dxil::msout::TICKET_BYTES) + 256)
+        })
+        .ok_or_else(|| Error::Windows("Direct3D 12 mesh mirror buffer size overflow".to_owned()))?;
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    prepare_mesh_shader_mirror(&mut state, capture, &plan, true, mesh_buffer_bytes)?;
+    upload_start(&mut state, capture, frame)?;
+    run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+    let bytes = read_mesh_mirror(&mut state)?;
+    if let Some(info) = &state.info_queue {
+        let report = collect_validation(info)?;
+        if report.errors > 0 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 mesh capture raised {} validation error(s): {}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
+    Ok(crate::windows::mesh::MeshShaderExtraction {
+        plan,
+        meshlets,
+        bytes,
+    })
+}
+
 #[cfg(windows)]
 pub fn mesh_capture(
     capture: &Capture,

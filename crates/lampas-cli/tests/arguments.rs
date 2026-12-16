@@ -403,6 +403,14 @@ fn accepts_each_command_with_key_option_combinations() {
         &[
             "lampas", "launch", "--name", "app", "--log", "out.log", "--", "program", "-x",
         ],
+        &["lampas", "launch", "--apis", "vulkan", "--", "program"],
+        &[
+            "lampas",
+            "launch",
+            "--apis",
+            "vulkan,direct3d,metal",
+            "program",
+        ],
         &["lampas", "launch", "program", "--flag", "-x"],
         &[
             "lampas",

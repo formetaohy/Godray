@@ -332,3 +332,226 @@ pub fn plan_mesh_capture(
         buffer_bytes,
     })
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeshShaderScan {
+    pub dims: [u32; 3],
+}
+
+impl MeshShaderScan {
+    pub fn meshlets(&self) -> u64 {
+        u64::from(self.dims[0])
+            .saturating_mul(u64::from(self.dims[1]))
+            .saturating_mul(u64::from(self.dims[2]))
+    }
+}
+
+pub fn scan_mesh_shader_draw(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+) -> Result<MeshShaderScan, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(windows_error(
+            "Direct3D 12 mesh capture event ids start at 1",
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    match commands[index] {
+        md::Command::DispatchMesh { x, y, z } => Ok(MeshShaderScan { dims: [*x, *y, *z] }),
+        md::Command::ExecuteIndirect { .. } => Err(windows_error(format!(
+            "Direct3D 12 mesh capture of indirect mesh event {event} is not supported; capture a direct DispatchMesh"
+        ))),
+        _ => Err(windows_error(format!(
+            "Direct3D 12 mesh pipeline capture requires a DispatchMesh event, but event {event} is not one"
+        ))),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshShaderPlan {
+    pub event: u32,
+    pub pipeline: ObjectId,
+    pub root_signature: ObjectId,
+    pub root_parameter: u32,
+    pub root_blob: Vec<u8>,
+    pub serialized_root: Option<usize>,
+    pub dims: [u32; 3],
+    pub has_task: bool,
+    pub mesh_instrumented: lampas_shader::dxil::msout::InstrumentedMesh,
+    pub mesh_bytecode: Vec<u8>,
+    pub task_instrumented: Option<lampas_shader::dxil::msout::InstrumentedTask>,
+    pub task_bytecode: Option<Vec<u8>>,
+    pub task_slots: u64,
+    pub task_buffer_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshShaderExtraction {
+    pub plan: MeshShaderPlan,
+    pub meshlets: u64,
+    pub bytes: Vec<u8>,
+}
+
+fn stream_shader(stream: &md::StreamPipeline, mesh: bool) -> Option<&[u8]> {
+    stream
+        .subobjects
+        .iter()
+        .find_map(|subobject| match (mesh, subobject) {
+            (true, md::PipelineSubobject::MeshShader(bytes)) => Some(bytes.as_slice()),
+            (false, md::PipelineSubobject::AmplificationShader(bytes)) => Some(bytes.as_slice()),
+            _ => None,
+        })
+}
+
+pub fn plan_mesh_shader_capture(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    scan: &MeshShaderScan,
+) -> Result<MeshShaderPlan, Error> {
+    if scan.meshlets() == 0 {
+        return Err(windows_error(format!(
+            "Direct3D 12 mesh capture of event {event} dispatches no mesh workgroups"
+        )));
+    }
+    let frame_entry = capture.check_replayable(frame)?;
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    let (pipeline, root_signature) = match d3d_trace::scan_binding(
+        capture,
+        &commands,
+        index,
+        lampas_shader::trace::TraceStage::Mesh,
+    )? {
+        ShaderBinding::Pipeline {
+            pipeline,
+            root_signature,
+        } => (pipeline, root_signature),
+        ShaderBinding::GenericProgram { .. } => {
+            return Err(windows_error(
+                "Direct3D 12 mesh capture does not support generic programs; capture a pipeline-state DispatchMesh",
+            ));
+        }
+    };
+    let description = capture
+        .pipelines
+        .get(&pipeline)
+        .ok_or(Error::MissingPipeline {
+            pipeline: pipeline.raw(),
+        })?;
+    let md::PipelineDesc::Stream(stream) = description else {
+        return Err(windows_error(format!(
+            "Direct3D 12 mesh capture of event {event} requires a pipeline state stream with a mesh shader"
+        )));
+    };
+    let mesh_code = stream_shader(stream, true).ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 12 pipeline {} has no mesh shader for mesh capture",
+            pipeline.raw()
+        ))
+    })?;
+    if !lampas_shader::dxil::is_dxil_container(mesh_code) {
+        return Err(windows_error(format!(
+            "Direct3D 12 pipeline {} mesh shader is not a DXIL container and cannot be instrumented",
+            pipeline.raw()
+        )));
+    }
+    let task_code = stream_shader(stream, false);
+    let has_task = task_code.is_some();
+    let root = capture
+        .root_signatures
+        .get(&root_signature)
+        .ok_or(Error::MissingRootSignature {
+            root_signature: root_signature.raw(),
+        })?;
+    if root.library.is_some() {
+        return Err(windows_error(format!(
+            "Direct3D 12 root signature {} is created from a library and cannot be extended for mesh capture",
+            root_signature.raw()
+        )));
+    }
+    let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
+    let serialized_root = stream.subobjects.iter().position(|subobject| {
+        matches!(subobject, md::PipelineSubobject::SerializedRootSignature(_))
+    });
+    let root_blob = match serialized_root {
+        Some(index) => match &stream.subobjects[index] {
+            md::PipelineSubobject::SerializedRootSignature(blob) => blob.clone(),
+            _ => unreachable!("serialized root signature index"),
+        },
+        None => root.blob.clone(),
+    };
+    let addressing = if has_task {
+        lampas_shader::dxil::msout::MeshAddressing::Ticket
+    } else {
+        lampas_shader::dxil::msout::MeshAddressing::Linear { dims: scan.dims }
+    };
+    let mesh_ir = super::dxc::disassemble_ir(mesh_code).map_err(windows_error)?;
+    let mesh_instrumented = lampas_shader::dxil::msout::instrument_mesh(
+        &mesh_ir, addressing, occupied,
+    )
+    .map_err(|error| {
+        windows_error(format!(
+            "Direct3D 12 mesh shader capture instrumentation: {error}"
+        ))
+    })?;
+    let mesh_bytecode =
+        super::dxc::assemble_container(&mesh_instrumented.ir).map_err(windows_error)?;
+    let (task_instrumented, task_bytecode) = match task_code {
+        Some(code) => {
+            if !lampas_shader::dxil::is_dxil_container(code) {
+                return Err(windows_error(format!(
+                    "Direct3D 12 pipeline {} amplification shader is not a DXIL container and cannot be instrumented",
+                    pipeline.raw()
+                )));
+            }
+            let task_ir = super::dxc::disassemble_ir(code).map_err(windows_error)?;
+            let instrumented =
+                lampas_shader::dxil::msout::instrument_task(&task_ir, scan.dims, occupied)
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 12 amplification shader capture instrumentation: {error}"
+                        ))
+                    })?;
+            let bytecode =
+                super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+            (Some(instrumented), Some(bytecode))
+        }
+        None => (None, None),
+    };
+    let task_slots = scan.meshlets();
+    let task_buffer_bytes = task_slots
+        .checked_mul(u64::from(
+            task_instrumented
+                .as_ref()
+                .map(|instrumented| instrumented.slot_stride)
+                .unwrap_or(16),
+        ))
+        .and_then(|bytes| bytes.checked_add(256))
+        .ok_or_else(|| windows_error("Direct3D 12 amplification mirror size overflow"))?;
+    Ok(MeshShaderPlan {
+        event,
+        pipeline,
+        root_signature,
+        root_parameter,
+        root_blob,
+        serialized_root,
+        dims: scan.dims,
+        has_task,
+        mesh_instrumented,
+        mesh_bytecode,
+        task_instrumented,
+        task_bytecode,
+        task_slots,
+        task_buffer_bytes,
+    })
+}

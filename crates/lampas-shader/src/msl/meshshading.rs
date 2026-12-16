@@ -381,7 +381,7 @@ struct FieldSlot {
 fn struct_slots(
     type_name: &str,
     access_prefix: &str,
-    structs: &BTreeMap<String, Vec<super::ReflectionField>>,
+    structs: &BTreeMap<String, Vec<super::StructField>>,
 ) -> Result<Vec<FieldSlot>> {
     let fields = structs.get(type_name).ok_or_else(|| {
         Error::MslUnsupported(format!(
@@ -625,7 +625,7 @@ pub fn instrument_mesh_output(
     let tokens = lex(source)?;
     let aliases = collect_mesh_aliases(source, &tokens)?;
     let structs = collect_structs(source, &tokens)?;
-    let reflection_structs: BTreeMap<String, Vec<super::ReflectionField>> = structs
+    let reflection_structs: BTreeMap<String, Vec<super::StructField>> = structs
         .iter()
         .map(|(name, def)| (name.clone(), def.fields.clone()))
         .collect();
@@ -1040,7 +1040,7 @@ pub fn instrument_object_output(
 ) -> Result<InstrumentedObjectOutput> {
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;
-    let reflection_structs: BTreeMap<String, Vec<super::ReflectionField>> = structs
+    let reflection_structs: BTreeMap<String, Vec<super::StructField>> = structs
         .iter()
         .map(|(name, def)| (name.clone(), def.fields.clone()))
         .collect();

@@ -8,8 +8,16 @@ use lampas_control::{TargetRecord, TargetState, Trigger};
 
 use crate::Error;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Api {
+    Vulkan,
+    Direct3d,
+    Metal,
+}
+
 pub struct LaunchArgs {
     pub name: Option<String>,
+    pub apis: Vec<Api>,
     pub log: Option<PathBuf>,
     pub program: Vec<OsString>,
 }
@@ -200,10 +208,13 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     command.stdin(Stdio::null());
     command.stdout(Stdio::from(log_file));
     command.stderr(Stdio::from(stderr_file));
-    for (key, value) in lampas_capture::live_environment(&layer_directory, &directory) {
+    let vulkan = args.apis.contains(&Api::Vulkan);
+    for (key, value) in lampas_capture::live_environment(&layer_directory, &directory, vulkan) {
         command.env(key, value);
     }
-    if let Err(error) = lampas_metal::apply_injection_environment(&mut command, &executable_dir) {
+    if args.apis.contains(&Api::Metal)
+        && let Err(error) = lampas_metal::apply_injection_environment(&mut command, &executable_dir)
+    {
         cleanup(&directory);
         return Err(error.into());
     }
@@ -213,7 +224,8 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         command.process_group(0);
     }
     let d3d_library = match crate::launcher::direct3d_library(&executable_dir) {
-        Ok(library) => library,
+        Ok(library) if args.apis.contains(&Api::Direct3d) => library,
+        Ok(_) => None,
         Err(error) => {
             cleanup(&directory);
             return Err(error);
