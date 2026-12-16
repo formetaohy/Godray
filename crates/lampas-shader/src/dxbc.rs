@@ -1,4 +1,5 @@
 pub mod reflect;
+pub mod signature;
 pub mod trace;
 
 mod checksum;

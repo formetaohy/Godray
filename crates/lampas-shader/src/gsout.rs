@@ -219,6 +219,10 @@ impl<'a> Emitter<'a> {
         self.edit.type_int(64, false)
     }
 
+    fn boolean(&mut self) -> Word {
+        self.edit.type_bool()
+    }
+
     fn store_raw(
         &mut self,
         out: &mut Vec<Instruction>,
@@ -596,21 +600,22 @@ fn emit_record_write(
     emit_counter: Word,
     cut: bool,
     record_bytes: u32,
+    primitives_per_instance: u32,
 ) -> Result<Vec<Instruction>> {
     let mut out = Vec::new();
     let uint = emitter.uint();
     let ulong = emitter.ulong();
-    let ordinal = counter_increment(emitter, &mut out, emit_counter);
     let ordinal = if cut {
+        let advanced = counter_increment(emitter, &mut out, emit_counter);
         let bit = emitter.c32(CUT_BIT);
         emitter.append(
             &mut out,
             Op::BitwiseOr,
             uint,
-            vec![Operand::IdRef(ordinal), Operand::IdRef(bit)],
+            vec![Operand::IdRef(advanced), Operand::IdRef(bit)],
         )
     } else {
-        ordinal
+        counter_increment(emitter, &mut out, emit_counter)
     };
     let ptr_u32 = emitter
         .edit
@@ -645,11 +650,17 @@ fn emit_record_write(
         ptr_u32,
         vec![Operand::IdRef(capacity_addr)],
     );
-    let capacity = emitter.append(&mut out, Op::Load, uint, vec![Operand::IdRef(capacity_pointer)]);
+    let capacity = emitter.append(
+        &mut out,
+        Op::Load,
+        uint,
+        vec![Operand::IdRef(capacity_pointer)],
+    );
+    let boolean = emitter.boolean();
     let fits = emitter.append(
         &mut out,
         Op::ULessThan,
-        emitter.boolean(),
+        boolean,
         vec![Operand::IdRef(record_index), Operand::IdRef(capacity)],
     );
     let zero = emitter.c32(0);
@@ -695,6 +706,22 @@ fn emit_record_write(
         Op::Load,
         uint,
         vec![Operand::IdRef(primitive_input)],
+    );
+    let per_instance_constant = emitter.c32(primitives_per_instance.max(1));
+    let accumulated = emitter.append(
+        &mut out,
+        Op::IMul,
+        uint,
+        vec![
+            Operand::IdRef(instance_value),
+            Operand::IdRef(per_instance_constant),
+        ],
+    );
+    let primitive = emitter.append(
+        &mut out,
+        Op::ISub,
+        uint,
+        vec![Operand::IdRef(primitive), Operand::IdRef(accumulated)],
     );
     let primitive_byte = emitter.c64(u64::from(RECORD_PRIMITIVE_OFFSET));
     let primitive_addr = emitter.iadd_u64(&mut out, record_addr, primitive_byte);
@@ -760,6 +787,7 @@ pub fn instrument_geometry(
     words: &[u32],
     instance_location: Option<u32>,
     spec_id: Option<u32>,
+    primitives_per_instance: u32,
 ) -> Result<InstrumentedGeometry> {
     let mut edit = EditModule::parse(words)?;
     let entries = entries_of(&edit, ExecutionModel::Geometry);
@@ -826,6 +854,7 @@ pub fn instrument_geometry(
     )?;
     let mut emit_sites = Vec::new();
     let mut end_sites = Vec::new();
+    let mut return_sites = Vec::new();
     let mut entry_function_index = None;
     for (function_index, function) in edit.module.functions.iter().enumerate() {
         let Some(function_id) = function.def_id() else {
@@ -855,7 +884,7 @@ pub fn instrument_geometry(
                     }
                     Op::Return => {
                         if entries.contains(&function_id) {
-                            end_sites.push((function_index, block_index, instruction_index));
+                            return_sites.push((function_index, block_index, instruction_index));
                         }
                     }
                     Op::EmitStreamVertex | Op::EndStreamPrimitive => {
@@ -946,6 +975,30 @@ pub fn instrument_geometry(
             emit_counter,
             true,
             record_bytes,
+            primitives_per_instance,
+        )?);
+        insertions.before(function, block_index, instruction, instructions);
+    }
+    for site in return_sites {
+        let (function, block_index, instruction) = shift(site);
+        let mut emitter = Emitter { edit: &mut edit };
+        let mut prefix = Vec::new();
+        let uint = emitter.uint();
+        let instance_value = load_instance(&mut emitter, &mut prefix, forward_variable, uint);
+        let mut instructions = prefix;
+        instructions.extend(emit_record_write(
+            &mut emitter,
+            &types,
+            &slots,
+            &leaf_types,
+            base_addr,
+            instance_value,
+            primitive_input,
+            invocation_input,
+            emit_counter,
+            true,
+            record_bytes,
+            primitives_per_instance,
         )?);
         insertions.before(function, block_index, instruction, instructions);
     }
@@ -968,6 +1021,7 @@ pub fn instrument_geometry(
             emit_counter,
             false,
             record_bytes,
+            primitives_per_instance,
         )?);
         insertions.before(function, block_index, instruction, instructions);
     }

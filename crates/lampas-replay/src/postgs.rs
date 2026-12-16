@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, DrawCall};
 use lampas_model::vulkan::{DynamicKind, DynamicState, Object};
-use lampas_shader::gsout::{InputPrimitive, RECORD_BASE_OFFSET};
+use lampas_shader::gsout::{CAPACITY_OFFSET, InputPrimitive, RECORD_BASE_OFFSET};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
@@ -323,20 +323,18 @@ pub fn extract_geometry(
             "geometry extraction found no draw to capture".to_owned(),
         ));
     }
-    let instance_base = subs
-        .iter()
-        .map(|sub| sub.first_instance)
-        .min()
-        .unwrap_or(0);
+    let instance_base = subs.iter().map(|sub| sub.first_instance).min().unwrap_or(0);
     let mut modules = Vec::new();
     let mut instance_location = None;
     if let Some((producer_module, producer_stage)) = plan.producer_module {
         let producer_code = shader_code(capture, producer_module)?;
-        if let Some(forwarded) = lampas_shader::gsout::forward_instance(&producer_code, instance_base)
-            .map_err(|error| {
-                Error::UnsupportedCapture(format!("instance forwarding instrumentation: {error}"))
-            })?
-        {
+        if let Some(forwarded) = lampas_shader::gsout::forward_instance(
+            &producer_code,
+            instance_base,
+        )
+        .map_err(|error| {
+            Error::UnsupportedCapture(format!("instance forwarding instrumentation: {error}"))
+        })? {
             instance_location = Some(forwarded.location);
             modules.push(InstrumentedModule {
                 pipeline: plan.pipeline,
@@ -349,9 +347,8 @@ pub fn extract_geometry(
             });
         }
     }
-    let output = lampas_shader::gsout::instrument_geometry(&code, instance_location, None)
-        .map_err(|error| Error::UnsupportedCapture(format!("geometry instrumentation: {error}")))?;
     let mut total_primitives = 0u64;
+    let mut primitives_per_instance = 0u64;
     for sub in &subs {
         let stream_len = if sub.indexed {
             sub.stream.len() as u32
@@ -368,6 +365,7 @@ pub fn extract_geometry(
             &stream,
             plan.restart.is_some() && sub.indexed,
         );
+        primitives_per_instance = primitives_per_instance.max(per_instance);
         total_primitives += per_instance.saturating_mul(u64::from(sub.instance_count.max(1)));
     }
     if subs.len() > 1 {
@@ -381,6 +379,23 @@ pub fn extract_geometry(
             "geometry extraction found no complete input primitive in the draw".to_owned(),
         ));
     }
+    let instanced = subs
+        .iter()
+        .any(|sub| sub.instance_count.max(1) > 1 || sub.first_instance != 0);
+    if instanced && instance_location.is_none() {
+        return Err(Error::UnsupportedCapture(
+            "geometry extraction of an instanced draw without vertex shader instance forwarding"
+                .to_owned(),
+        ));
+    }
+    let primitives_per_instance32 = u32::try_from(primitives_per_instance).unwrap_or(u32::MAX);
+    let output = lampas_shader::gsout::instrument_geometry(
+        &code,
+        instance_location,
+        None,
+        primitives_per_instance32,
+    )
+    .map_err(|error| Error::UnsupportedCapture(format!("geometry instrumentation: {error}")))?;
     let invocations = u64::from(output.mode.invocations.max(1));
     let max_vertices = u64::from(output.mode.max_vertices.max(1));
     let capacity = total_primitives
@@ -391,6 +406,11 @@ pub fn extract_geometry(
             "geometry extraction record count exceeds memory bounds".to_owned(),
         ));
     }
+    let capacity32 = u32::try_from(capacity).map_err(|_| {
+        Error::UnsupportedCapture(
+            "geometry extraction capacity exceeds addressable records".to_owned(),
+        )
+    })?;
     let size = RECORD_BASE_OFFSET
         .checked_add(
             capacity
@@ -414,10 +434,10 @@ pub fn extract_geometry(
         size: size.max(1),
         mesh_output: None,
         task_output: None,
-        slots: capacity,
+        slots: 0,
         prefixes: Vec::new(),
         fill: Some(0),
-        prefill: Vec::new(),
+        prefill: vec![(CAPACITY_OFFSET, capacity32.to_le_bytes().to_vec())],
     };
     let bytes = crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
     Ok(GeometryExtraction {

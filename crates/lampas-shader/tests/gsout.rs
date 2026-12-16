@@ -107,7 +107,7 @@ fn vertex_module() -> Vec<u32> {
 #[test]
 fn instrument_rejects_vertex_modules() {
     let words = vertex_module();
-    let error = instrument_geometry(&words, None, None).expect_err("vertex rejected");
+    let error = instrument_geometry(&words, None, None, 1).expect_err("vertex rejected");
     assert!(matches!(
         error,
         lampas_shader::Error::NoStageEntry { stage: "geometry" }
@@ -129,7 +129,7 @@ fn instrument_rejects_shader_without_emit() {
         cursor += word_count;
     }
     words = rewritten;
-    let error = instrument_geometry(&words, None, None).expect_err("no emit rejected");
+    let error = instrument_geometry(&words, None, None, 1).expect_err("no emit rejected");
     assert!(matches!(error, lampas_shader::Error::GeometryNoEmit));
 }
 
@@ -150,14 +150,14 @@ fn instrument_rejects_stream_variants() {
         cursor += word_count;
     }
     words = rewritten;
-    let error = instrument_geometry(&words, None, None).expect_err("stream rejected");
+    let error = instrument_geometry(&words, None, None, 1).expect_err("stream rejected");
     assert!(matches!(error, lampas_shader::Error::GeometryStream));
 }
 
 #[test]
 fn instrument_assigns_packed_layout_with_record_header() {
     let words = geometry_module();
-    let instrumented = instrument_geometry(&words, None, None).expect("instrumented");
+    let instrumented = instrument_geometry(&words, None, None, 1).expect("instrumented");
     assert_eq!(instrumented.slot.len(), 2);
     let texcoord = instrumented
         .slot
@@ -183,7 +183,7 @@ fn instrument_assigns_packed_layout_with_record_header() {
 #[test]
 fn instrumented_module_writes_atomic_records_and_injects_inputs() {
     let words = geometry_module();
-    let instrumented = instrument_geometry(&words, None, None).expect("instrumented");
+    let instrumented = instrument_geometry(&words, None, None, 1).expect("instrumented");
     let loaded = load_module(&instrumented.spirv).expect("instrumented module parses");
     let capabilities: Vec<Capability> = loaded
         .capabilities
@@ -263,7 +263,7 @@ fn geometry_modes_decode_execution_modes() {
 #[test]
 fn forward_instance_injects_named_output() {
     let words = vertex_module();
-    let forwarded = forward_instance(&words)
+    let forwarded = forward_instance(&words, 0)
         .expect("forwarded")
         .expect("some forwarding");
     assert_eq!(forwarded.location, 0);
@@ -284,7 +284,7 @@ fn forward_instance_injects_named_output() {
 #[test]
 fn instrument_with_instance_location_injects_array_input() {
     let words = geometry_module();
-    let instrumented = instrument_geometry(&words, Some(3), None).expect("instrumented");
+    let instrumented = instrument_geometry(&words, Some(3), None, 1).expect("instrumented");
     let loaded = load_module(&instrumented.spirv).expect("instrumented module parses");
     let mut forward_input = 0usize;
     for variable in loaded
