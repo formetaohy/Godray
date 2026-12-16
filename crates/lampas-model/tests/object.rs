@@ -38,6 +38,7 @@ fn sample_image() -> Image {
             components: [0, 1, 2, 3],
         }),
         migration_format: Some(37),
+        migration_sampled: true,
         mip_levels: 2,
         array_layers: 3,
         samples: 4,
@@ -86,6 +87,7 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
         })
     );
     assert_eq!(decoded.migration_format, Some(37));
+    assert!(decoded.migration_sampled);
     assert_eq!(decoded.mip_levels, 2);
     assert_eq!(decoded.array_layers, 3);
     assert_eq!(decoded.samples, 4);

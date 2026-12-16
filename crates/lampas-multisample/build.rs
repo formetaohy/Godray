@@ -61,6 +61,13 @@ fn main() {
     compile(
         &root,
         &out,
+        "sample_external.comp",
+        "sample_external.spv",
+        naga::ShaderStage::Compute,
+    );
+    compile(
+        &root,
+        &out,
         "restore_color.frag",
         "restore_color_frag.spv",
         naga::ShaderStage::Fragment,

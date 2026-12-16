@@ -6,11 +6,13 @@ use lampas_format::ids;
 use crate::error::{Error, Result};
 use crate::stage::ContentStage;
 
+pub mod argument;
 pub mod command;
 pub mod indirect;
 pub mod pipeline;
 pub mod resource;
 
+pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
     Command, DrawArguments, DrawIndexedArguments, IndirectRange, RenderPassAttachment,
     RenderPassDesc, ScissorRect, Viewport,
@@ -21,7 +23,7 @@ pub use pipeline::{
     StencilDesc, VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc,
 };
 pub use resource::{
-    BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
+    ArgumentTableDesc, BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
     INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, Library, ResourceDesc,
     ResourceKind, TextureDesc,
 };
@@ -111,6 +113,10 @@ pub enum Record {
         id: ObjectId,
         desc: SamplerDesc,
     },
+    ArgumentTable {
+        id: ObjectId,
+        desc: ArgumentTableDesc,
+    },
     FrameBegin(u32),
     Commands {
         frame: u32,
@@ -162,6 +168,7 @@ impl Record {
             Self::ComputePipeline { .. } => ids::METAL_COMPUTE_PIPELINE,
             Self::DepthStencilState { .. } => ids::METAL_DEPTH_STENCIL,
             Self::Sampler { .. } => ids::METAL_SAMPLER,
+            Self::ArgumentTable { .. } => ids::METAL_ARGUMENT_TABLE,
             Self::FrameBegin(_) => ids::METAL_FRAME_BEGIN,
             Self::FrameEnd(_) => ids::METAL_FRAME_END,
             Self::Commands { .. } => ids::METAL_COMMANDS,
@@ -225,6 +232,10 @@ impl Record {
                 desc.encode(&mut writer);
             }
             Self::Sampler { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::ArgumentTable { id, desc } => {
                 writer.u32(id.raw());
                 desc.encode(&mut writer);
             }
@@ -329,6 +340,11 @@ impl Record {
             Self::Sampler {
                 id: ObjectId::from_raw(reader.u32()?),
                 desc: SamplerDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_ARGUMENT_TABLE {
+            Self::ArgumentTable {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: ArgumentTableDesc::decode(&mut reader)?,
             }
         } else if id == ids::METAL_FRAME_BEGIN {
             Self::FrameBegin(reader.u32()?)

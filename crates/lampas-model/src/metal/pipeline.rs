@@ -174,6 +174,7 @@ pub struct RenderPipelineDesc {
     pub alpha_to_coverage_enabled: bool,
     pub rasterization_enabled: bool,
     pub input_primitive_topology: u32,
+    pub support_indirect_command_buffers: bool,
 }
 
 impl RenderPipelineDesc {
@@ -203,6 +204,7 @@ impl RenderPipelineDesc {
         writer.bool(self.alpha_to_coverage_enabled);
         writer.bool(self.rasterization_enabled);
         writer.u32(self.input_primitive_topology);
+        writer.bool(self.support_indirect_command_buffers);
         Ok(())
     }
 
@@ -234,6 +236,7 @@ impl RenderPipelineDesc {
             alpha_to_coverage_enabled: reader.bool()?,
             rasterization_enabled: reader.bool()?,
             input_primitive_topology: reader.u32()?,
+            support_indirect_command_buffers: reader.bool()?,
         })
     }
 }

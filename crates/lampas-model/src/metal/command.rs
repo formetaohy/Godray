@@ -4,6 +4,7 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
 
+use super::argument::ArgumentTableState;
 use super::pipeline::{decode_option_object, encode_option_object, unknown_tag};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,6 +128,8 @@ pub struct RenderPassDesc {
     pub stencil_attachment: Option<RenderPassAttachment>,
     pub render_target_width: u32,
     pub render_target_height: u32,
+    pub render_target_array_length: u32,
+    pub default_raster_sample_count: u32,
 }
 
 impl RenderPassDesc {
@@ -157,6 +160,8 @@ impl RenderPassDesc {
         }
         writer.u32(self.render_target_width);
         writer.u32(self.render_target_height);
+        writer.u32(self.render_target_array_length);
+        writer.u32(self.default_raster_sample_count);
         Ok(())
     }
 
@@ -186,6 +191,8 @@ impl RenderPassDesc {
             stencil_attachment,
             render_target_width: reader.u32()?,
             render_target_height: reader.u32()?,
+            render_target_array_length: reader.u32()?,
+            default_raster_sample_count: reader.u32()?,
         })
     }
 }
@@ -358,6 +365,57 @@ pub enum Command {
     ExecuteIndirect {
         buffer: ObjectId,
         range: IndirectRange,
+    },
+    SetRenderArgumentTable {
+        stages: u32,
+        table: ObjectId,
+    },
+    SetComputeArgumentTable(Option<ObjectId>),
+    SetArgumentTableState {
+        table: ObjectId,
+        state: ArgumentTableState,
+    },
+    SetDepthBias {
+        depth_bias: f32,
+        slope_scale: f32,
+        clamp: f32,
+    },
+    SetDepthClipMode(u32),
+    SetStencilReferenceValue(u32),
+    SetStencilFrontBackReferenceValue {
+        front: u32,
+        back: u32,
+    },
+    SetVisibilityResultMode {
+        mode: u32,
+        offset: u64,
+    },
+    DrawMeshThreadgroups {
+        threadgroups: [u32; 3],
+        threads_per_object: [u32; 3],
+        threads_per_mesh: [u32; 3],
+    },
+    DrawMeshThreads {
+        threads: [u32; 3],
+        threads_per_object: [u32; 3],
+        threads_per_mesh: [u32; 3],
+    },
+    DrawMeshThreadgroupsIndirect {
+        indirect_buffer: ObjectId,
+        indirect_buffer_offset: u64,
+        threads_per_object: [u32; 3],
+        threads_per_mesh: [u32; 3],
+    },
+    DispatchThreadsPerTile {
+        threads_per_tile: [u32; 3],
+    },
+    DispatchThreadsIndirect {
+        indirect_buffer: ObjectId,
+        indirect_buffer_offset: u64,
+    },
+    SetThreadgroupMemoryLength {
+        length: u64,
+        index: u32,
     },
 }
 
@@ -602,6 +660,106 @@ impl Command {
                 writer.u32(buffer.raw());
                 range.encode(writer);
             }
+            Self::SetRenderArgumentTable { stages, table } => {
+                writer.u8(35);
+                writer.u32(*stages);
+                writer.u32(table.raw());
+            }
+            Self::SetComputeArgumentTable(table) => {
+                writer.u8(36);
+                encode_option_object(writer, *table);
+            }
+            Self::SetArgumentTableState { table, state } => {
+                writer.u8(37);
+                writer.u32(table.raw());
+                state.encode(writer)?;
+            }
+            Self::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            } => {
+                writer.u8(38);
+                writer.f32(*depth_bias);
+                writer.f32(*slope_scale);
+                writer.f32(*clamp);
+            }
+            Self::SetDepthClipMode(mode) => {
+                writer.u8(39);
+                writer.u32(*mode);
+            }
+            Self::SetStencilReferenceValue(value) => {
+                writer.u8(40);
+                writer.u32(*value);
+            }
+            Self::SetStencilFrontBackReferenceValue { front, back } => {
+                writer.u8(41);
+                writer.u32(*front);
+                writer.u32(*back);
+            }
+            Self::SetVisibilityResultMode { mode, offset } => {
+                writer.u8(42);
+                writer.u32(*mode);
+                writer.u64(*offset);
+            }
+            Self::DrawMeshThreadgroups {
+                threadgroups,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                writer.u8(43);
+                for values in [threadgroups, threads_per_object, threads_per_mesh] {
+                    for value in values {
+                        writer.u32(*value);
+                    }
+                }
+            }
+            Self::DrawMeshThreads {
+                threads,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                writer.u8(44);
+                for values in [threads, threads_per_object, threads_per_mesh] {
+                    for value in values {
+                        writer.u32(*value);
+                    }
+                }
+            }
+            Self::DrawMeshThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                writer.u8(45);
+                writer.u32(indirect_buffer.raw());
+                writer.u64(*indirect_buffer_offset);
+                for values in [threads_per_object, threads_per_mesh] {
+                    for value in values {
+                        writer.u32(*value);
+                    }
+                }
+            }
+            Self::DispatchThreadsPerTile { threads_per_tile } => {
+                writer.u8(46);
+                for value in threads_per_tile {
+                    writer.u32(*value);
+                }
+            }
+            Self::DispatchThreadsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                writer.u8(47);
+                writer.u32(indirect_buffer.raw());
+                writer.u64(*indirect_buffer_offset);
+            }
+            Self::SetThreadgroupMemoryLength { length, index } => {
+                writer.u8(48);
+                writer.u64(*length);
+                writer.u32(*index);
+            }
         }
         Ok(())
     }
@@ -732,6 +890,57 @@ impl Command {
             34 => Self::ExecuteIndirect {
                 buffer: ObjectId::from_raw(reader.u32()?),
                 range: IndirectRange::decode(reader)?,
+            },
+            35 => Self::SetRenderArgumentTable {
+                stages: reader.u32()?,
+                table: ObjectId::from_raw(reader.u32()?),
+            },
+            36 => Self::SetComputeArgumentTable(decode_option_object(reader)?),
+            37 => Self::SetArgumentTableState {
+                table: ObjectId::from_raw(reader.u32()?),
+                state: ArgumentTableState::decode(reader)?,
+            },
+            38 => Self::SetDepthBias {
+                depth_bias: reader.f32()?,
+                slope_scale: reader.f32()?,
+                clamp: reader.f32()?,
+            },
+            39 => Self::SetDepthClipMode(reader.u32()?),
+            40 => Self::SetStencilReferenceValue(reader.u32()?),
+            41 => Self::SetStencilFrontBackReferenceValue {
+                front: reader.u32()?,
+                back: reader.u32()?,
+            },
+            42 => Self::SetVisibilityResultMode {
+                mode: reader.u32()?,
+                offset: reader.u64()?,
+            },
+            43 => Self::DrawMeshThreadgroups {
+                threadgroups: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_object: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_mesh: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            44 => Self::DrawMeshThreads {
+                threads: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_object: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_mesh: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            45 => Self::DrawMeshThreadgroupsIndirect {
+                indirect_buffer: ObjectId::from_raw(reader.u32()?),
+                indirect_buffer_offset: reader.u64()?,
+                threads_per_object: [reader.u32()?, reader.u32()?, reader.u32()?],
+                threads_per_mesh: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            46 => Self::DispatchThreadsPerTile {
+                threads_per_tile: [reader.u32()?, reader.u32()?, reader.u32()?],
+            },
+            47 => Self::DispatchThreadsIndirect {
+                indirect_buffer: ObjectId::from_raw(reader.u32()?),
+                indirect_buffer_offset: reader.u64()?,
+            },
+            48 => Self::SetThreadgroupMemoryLength {
+                length: reader.u64()?,
+                index: reader.u32()?,
             },
             value => return Err(unknown_tag("metal command", value)),
         };

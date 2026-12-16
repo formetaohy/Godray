@@ -70,6 +70,7 @@ pub struct Capture {
     pub compute_pipelines: BTreeMap<ObjectId, md::ComputePipelineDesc>,
     pub depth_stencil_states: BTreeMap<ObjectId, md::DepthStencilDesc>,
     pub samplers: BTreeMap<ObjectId, md::SamplerDesc>,
+    pub argument_tables: BTreeMap<ObjectId, md::ArgumentTableDesc>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub shader_overrides: BTreeSet<ObjectId>,
@@ -103,6 +104,7 @@ impl Capture {
             compute_pipelines: BTreeMap::new(),
             depth_stencil_states: BTreeMap::new(),
             samplers: BTreeMap::new(),
+            argument_tables: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
@@ -200,6 +202,14 @@ impl Capture {
                     if capture.samplers.insert(id, desc).is_some() {
                         return Err(Error::DuplicateObject {
                             kind: "sampler",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::ArgumentTable { id, desc } => {
+                    if capture.argument_tables.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "argument table",
                             id: id.raw(),
                         });
                     }
@@ -305,6 +315,17 @@ impl Capture {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        for (&id, table) in &self.argument_tables {
+            if table.max_buffer_bind_count > 31
+                || table.max_texture_bind_count > 128
+                || table.max_sampler_state_bind_count > 16
+            {
+                return Err(Error::Metal(format!(
+                    "metal argument table {} exceeds Metal 4 binding slot limits",
+                    id.raw()
+                )));
+            }
+        }
         for function in self.functions.values() {
             if !self.libraries.contains_key(&function.library) {
                 return Err(Error::MissingObject {
@@ -753,8 +774,131 @@ impl Capture {
                     }
                 }
             }
+            md::Command::SetRenderArgumentTable { table, .. } => {
+                if !self.argument_tables.contains_key(table) {
+                    return Err(Error::MissingObject {
+                        kind: "argument table",
+                        id: table.raw(),
+                    });
+                }
+            }
+            md::Command::SetComputeArgumentTable(Some(table)) => {
+                if !self.argument_tables.contains_key(table) {
+                    return Err(Error::MissingObject {
+                        kind: "argument table",
+                        id: table.raw(),
+                    });
+                }
+            }
+            md::Command::SetArgumentTableState { table, state } => {
+                let desc = self
+                    .argument_tables
+                    .get(table)
+                    .ok_or(Error::MissingObject {
+                        kind: "argument table",
+                        id: table.raw(),
+                    })?;
+                for (index, binding) in &state.buffers {
+                    if *index >= desc.max_buffer_bind_count {
+                        return Err(Error::Metal(format!(
+                            "metal argument table {} binds buffer slot {index} beyond its {} slots",
+                            table.raw(),
+                            desc.max_buffer_bind_count
+                        )));
+                    }
+                    match binding {
+                        md::ArgumentBufferBinding::Cleared => {}
+                        md::ArgumentBufferBinding::Resource { buffer } => {
+                            let length = self.buffer_length(*buffer)?;
+                            if length == 0 {
+                                return Err(Error::Metal(format!(
+                                    "metal argument table {} binds empty buffer {}",
+                                    table.raw(),
+                                    buffer.raw()
+                                )));
+                            }
+                        }
+                        md::ArgumentBufferBinding::Address {
+                            buffer,
+                            offset,
+                            attribute_stride,
+                        } => {
+                            let length = self.buffer_length(*buffer)?;
+                            if *offset > length {
+                                return Err(Error::Metal(format!(
+                                    "metal argument table {} binds buffer {} at offset {offset} beyond its {length}-byte length",
+                                    table.raw(),
+                                    buffer.raw()
+                                )));
+                            }
+                            if attribute_stride.is_some() && !desc.support_attribute_strides {
+                                return Err(Error::Metal(format!(
+                                    "metal argument table {} binds an attribute stride but its descriptor disables attribute strides",
+                                    table.raw()
+                                )));
+                            }
+                        }
+                    }
+                }
+                for (index, texture) in &state.textures {
+                    if *index >= desc.max_texture_bind_count {
+                        return Err(Error::Metal(format!(
+                            "metal argument table {} binds texture slot {index} beyond its {} slots",
+                            table.raw(),
+                            desc.max_texture_bind_count
+                        )));
+                    }
+                    if let Some(texture) = texture {
+                        self.require_texture(*texture)?;
+                    }
+                }
+                for (index, sampler) in &state.samplers {
+                    if *index >= desc.max_sampler_state_bind_count {
+                        return Err(Error::Metal(format!(
+                            "metal argument table {} binds sampler slot {index} beyond its {} slots",
+                            table.raw(),
+                            desc.max_sampler_state_bind_count
+                        )));
+                    }
+                    if let Some(sampler) = sampler
+                        && !self.samplers.contains_key(sampler)
+                    {
+                        return Err(Error::MissingObject {
+                            kind: "sampler",
+                            id: sampler.raw(),
+                        });
+                    }
+                }
+            }
+            md::Command::DrawMeshThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                ..
+            }
+            | md::Command::DispatchThreadsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                let length = self.buffer_length(*indirect_buffer)?;
+                if *indirect_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} indirect dispatch reads buffer {} at offset {indirect_buffer_offset} beyond its {length}-byte length",
+                        indirect_buffer.raw()
+                    )));
+                }
+            }
             md::Command::SetRenderPipelineState(None)
             | md::Command::SetComputePipelineState(None)
+            | md::Command::SetComputeArgumentTable(None)
+            | md::Command::SetDepthBias { .. }
+            | md::Command::SetDepthClipMode(_)
+            | md::Command::SetStencilReferenceValue(_)
+            | md::Command::SetStencilFrontBackReferenceValue { .. }
+            | md::Command::SetVisibilityResultMode { .. }
+            | md::Command::DrawMeshThreadgroups { .. }
+            | md::Command::DrawMeshThreads { .. }
+            | md::Command::DispatchThreadsPerTile { .. }
+            | md::Command::SetThreadgroupMemoryLength { .. }
             | md::Command::SetVertexBuffer { resource: None, .. }
             | md::Command::SetFragmentBuffer { resource: None, .. }
             | md::Command::SetComputeBuffer { resource: None, .. }
@@ -1067,6 +1211,7 @@ pub fn summary(capture: &Capture) -> String {
         capture.depth_stencil_states.len()
     );
     let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
+    let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     for (&frame, entry) in &capture.frames {
         let _ = writeln!(out, "frame {frame} commands {}\n", entry.commands.len());
@@ -1110,6 +1255,7 @@ pub fn validate_text(capture: &Capture) -> String {
         capture.compute_pipelines.len()
     );
     let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
+    let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     if !capture.blockers.is_empty() {
         let _ = writeln!(out, "blockers {}\n", capture.blockers.len());

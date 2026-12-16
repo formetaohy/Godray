@@ -80,6 +80,8 @@ fn record(properties: &vk::AndroidHardwareBufferPropertiesANDROID<'_>) {
         .insert(format.external_format, entry);
 }
 
+pub const SAMPLED_MIGRATION_FORMAT: u32 = vk::Format::R32G32B32A32_SFLOAT.as_raw() as u32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationRoute {
     Copy { format: u32 },
@@ -101,7 +103,7 @@ pub fn migration_route(external_format: u64, usage: u32) -> MigrationRoute {
         }
     } else if usage.contains(vk::ImageUsageFlags::SAMPLED) {
         MigrationRoute::Sampled {
-            format: format.format,
+            format: SAMPLED_MIGRATION_FORMAT,
         }
     } else {
         MigrationRoute::Unavailable
@@ -511,7 +513,7 @@ mod tests {
         assert_eq!(
             migration_route(external_format, vk::ImageUsageFlags::SAMPLED.as_raw()),
             MigrationRoute::Sampled {
-                format: vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32
+                format: SAMPLED_MIGRATION_FORMAT
             }
         );
         assert_eq!(
@@ -522,6 +524,10 @@ mod tests {
         assert_eq!(
             converted.format,
             vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32
+        );
+        assert!(
+            lampas_image::PixelFormat::from_vulkan_raw(SAMPLED_MIGRATION_FORMAT).is_some(),
+            "sampled migration target format has a pixel decoder"
         );
         assert_eq!(converted.ycbcr_model, 2);
         assert_eq!(converted.ycbcr_range, 1);

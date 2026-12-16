@@ -508,6 +508,7 @@ pub struct Image {
     pub external_format: Option<u64>,
     pub external_properties: Option<ExternalFormatProperties>,
     pub migration_format: Option<u32>,
+    pub migration_sampled: bool,
     pub mip_levels: u32,
     pub array_layers: u32,
     pub samples: u32,
@@ -560,6 +561,7 @@ impl Image {
             None => writer.u8(0),
         }
         put_option_u64(writer, self.migration_format.map(u64::from));
+        writer.bool(self.migration_sampled);
         writer.u32(self.mip_levels);
         writer.u32(self.array_layers);
         writer.u32(self.samples);
@@ -614,6 +616,7 @@ impl Image {
                 })
             })
             .transpose()?;
+        let migration_sampled = reader.bool()?;
         let mip_levels = dimension(reader.u32()?, "mip level count")?;
         let array_layers = dimension(reader.u32()?, "array layer count")?;
         let subresources = u64::from(mip_levels) * u64::from(array_layers);
@@ -630,6 +633,7 @@ impl Image {
             external_format,
             external_properties,
             migration_format,
+            migration_sampled,
             mip_levels,
             array_layers,
             samples: reader.u32()?,

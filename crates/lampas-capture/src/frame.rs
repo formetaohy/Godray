@@ -1120,6 +1120,7 @@ impl Layer {
                     sampled,
                     mutable,
                     android,
+                    sampled_migration,
                     ..
                 }) => {
                     if sparse {
@@ -1158,7 +1159,7 @@ impl Layer {
                                 && samples == 1
                                 && extent[2] == 1
                         });
-                    if !readable && android_route.is_none() {
+                    if !readable && android_route.is_none() && sampled_migration.is_none() {
                         warnings.push(format!(
                             "image #{id} has no transfer support on this device and was captured without content"
                         ));
@@ -1180,7 +1181,17 @@ impl Layer {
                         let mut device = Vec::new();
                         let mut host = Vec::new();
                         let mut host_unreachable = false;
-                        if android_route.is_some() {
+                        if sampled_migration.is_some() {
+                            for range in layouts.runs(
+                                aspect_flag(aspect),
+                                0,
+                                REMAINING_MIP_LEVELS,
+                                0,
+                                REMAINING_ARRAY_LAYERS,
+                            ) {
+                                device.push(range);
+                            }
+                        } else if android_route.is_some() {
                             for range in layouts.runs(
                                 aspect_flag(aspect),
                                 0,
@@ -1244,6 +1255,7 @@ impl Layer {
                             host,
                             memory: host_memory,
                             android: android_route,
+                            sampled_migration,
                             subresources: tables()
                                 .linear_memory
                                 .read()

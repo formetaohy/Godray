@@ -831,10 +831,15 @@ fn is_draw(command: &md::Command) -> bool {
             | md::Command::DrawIndexedPrimitives(_)
             | md::Command::DrawPrimitivesIndirect { .. }
             | md::Command::DrawIndexedPrimitivesIndirect { .. }
+            | md::Command::DrawMeshThreadgroups { .. }
+            | md::Command::DrawMeshThreads { .. }
+            | md::Command::DrawMeshThreadgroupsIndirect { .. }
             | md::Command::ExecuteIndirect { .. }
             | md::Command::DispatchThreadgroups { .. }
             | md::Command::DispatchThreadgroupsIndirect { .. }
             | md::Command::DispatchThreads { .. }
+            | md::Command::DispatchThreadsIndirect { .. }
+            | md::Command::DispatchThreadsPerTile { .. }
     )
 }
 

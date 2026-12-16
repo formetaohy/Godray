@@ -46,6 +46,8 @@ fn sample_command(index: usize) -> md::Command {
             stencil_attachment: None,
             render_target_width: 2,
             render_target_height: 3,
+            render_target_array_length: 0,
+            default_raster_sample_count: 0,
         }),
         1 => md::Command::BeginCompute,
         2 => md::Command::BeginBlit,
@@ -173,18 +175,82 @@ fn sample_command(index: usize) -> md::Command {
             indirect_buffer: id(31),
             indirect_buffer_offset: 24,
         },
-        _ => md::Command::ExecuteIndirect {
+        33 => md::Command::ExecuteIndirect {
             buffer: id(33),
             range: md::IndirectRange::Buffer {
                 buffer: id(30),
                 offset: 24,
             },
         },
+        34 => md::Command::SetRenderArgumentTable {
+            stages: 3,
+            table: id(60),
+        },
+        35 => md::Command::SetComputeArgumentTable(Some(id(60))),
+        36 => md::Command::SetComputeArgumentTable(None),
+        37 => md::Command::SetArgumentTableState {
+            table: id(60),
+            state: md::ArgumentTableState {
+                buffers: vec![
+                    (0, md::ArgumentBufferBinding::Cleared),
+                    (1, md::ArgumentBufferBinding::Resource { buffer: id(30) }),
+                    (
+                        2,
+                        md::ArgumentBufferBinding::Address {
+                            buffer: id(30),
+                            offset: 16,
+                            attribute_stride: Some(32),
+                        },
+                    ),
+                ],
+                textures: vec![(0, Some(id(10))), (1, None)],
+                samplers: vec![(0, Some(id(40)))],
+            },
+        },
+        38 => md::Command::SetDepthBias {
+            depth_bias: 0.5,
+            slope_scale: 1.5,
+            clamp: 2.5,
+        },
+        39 => md::Command::SetDepthClipMode(1),
+        40 => md::Command::SetStencilReferenceValue(7),
+        41 => md::Command::SetStencilFrontBackReferenceValue { front: 1, back: 2 },
+        42 => md::Command::SetVisibilityResultMode {
+            mode: 1,
+            offset: 16,
+        },
+        43 => md::Command::DrawMeshThreadgroups {
+            threadgroups: [1, 2, 3],
+            threads_per_object: [4, 5, 6],
+            threads_per_mesh: [7, 8, 9],
+        },
+        44 => md::Command::DrawMeshThreads {
+            threads: [1, 2, 3],
+            threads_per_object: [4, 5, 6],
+            threads_per_mesh: [7, 8, 9],
+        },
+        45 => md::Command::DrawMeshThreadgroupsIndirect {
+            indirect_buffer: id(30),
+            indirect_buffer_offset: 8,
+            threads_per_object: [4, 5, 6],
+            threads_per_mesh: [7, 8, 9],
+        },
+        46 => md::Command::DispatchThreadsPerTile {
+            threads_per_tile: [8, 8, 1],
+        },
+        47 => md::Command::DispatchThreadsIndirect {
+            indirect_buffer: id(30),
+            indirect_buffer_offset: 12,
+        },
+        _ => md::Command::SetThreadgroupMemoryLength {
+            length: 256,
+            index: 1,
+        },
     }
 }
 
 fn records() -> Vec<md::Record> {
-    let commands = (0..35).map(sample_command).collect();
+    let commands = (0..49).map(sample_command).collect();
     vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -292,6 +358,7 @@ fn records() -> Vec<md::Record> {
                 alpha_to_coverage_enabled: false,
                 rasterization_enabled: true,
                 input_primitive_topology: 1,
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::ComputePipeline {
@@ -340,6 +407,16 @@ fn records() -> Vec<md::Record> {
                 lod_bias: -0.5,
                 compare_function: 2,
                 support_argument_buffers: true,
+            },
+        },
+        md::Record::ArgumentTable {
+            id: id(60),
+            desc: md::ArgumentTableDesc {
+                max_buffer_bind_count: 8,
+                max_texture_bind_count: 16,
+                max_sampler_state_bind_count: 4,
+                initialize_bindings: true,
+                support_attribute_strides: true,
             },
         },
         md::Record::FrameBegin(1),
@@ -410,7 +487,7 @@ fn metal_chunk_ids_are_registered() {
 
 #[test]
 fn metal_record_rejects_unknown_tags() {
-    let payload = vec![35];
+    let payload = vec![250];
     let error = md::Command::decode(&mut lampas_core::binary::Reader::new(&payload)).unwrap_err();
     assert!(matches!(error, lampas_model::Error::UnknownTag { .. }));
 }

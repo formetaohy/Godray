@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_multisample::{
     EXTRACT_COLOR_SPIRV, EXTRACT_DEPTH_SPIRV, EXTRACT_STENCIL_SPIRV, RESTORE_COLOR_FRAG_SPIRV,
-    RESTORE_DEPTH_FRAG_SPIRV, RESTORE_DEPTH_VERT_SPIRV,
+    RESTORE_DEPTH_FRAG_SPIRV, RESTORE_DEPTH_VERT_SPIRV, SAMPLE_EXTERNAL_SPIRV,
 };
 
 const OP_ENTRY_POINT: u32 = 15;
@@ -150,10 +150,11 @@ fn push_constant_bytes(instructions: &[(u32, Vec<u32>)]) -> Option<u32> {
 
 #[test]
 fn spirv_modules_have_valid_headers_stages_and_entry_points() {
-    let modules: [(&[u8], u32, bool); 6] = [
+    let modules: [(&[u8], u32, bool); 7] = [
         (EXTRACT_COLOR_SPIRV, 5, true),
         (EXTRACT_DEPTH_SPIRV, 5, true),
         (EXTRACT_STENCIL_SPIRV, 5, true),
+        (SAMPLE_EXTERNAL_SPIRV, 5, true),
         (RESTORE_COLOR_FRAG_SPIRV, 4, false),
         (RESTORE_DEPTH_VERT_SPIRV, 0, false),
         (RESTORE_DEPTH_FRAG_SPIRV, 4, false),
@@ -168,7 +169,8 @@ fn spirv_modules_have_valid_headers_stages_and_entry_points() {
             assert!(
                 execution_modes(&instructions)
                     .iter()
-                    .any(|(_, mode, operands)| *mode == 17 && operands == &[256, 1, 1])
+                    .any(|(_, mode, operands)| *mode == 17
+                        && (operands == &[256, 1, 1] || operands == &[64, 1, 1]))
             );
         }
     }
@@ -181,10 +183,15 @@ fn spirv_modules_have_valid_headers_stages_and_entry_points() {
 
 #[test]
 fn spirv_interfaces_declare_descriptor_bindings_and_push_constant_offsets() {
-    let cases: [ModuleCase; 6] = [
+    let cases: [ModuleCase; 7] = [
         (EXTRACT_COLOR_SPIRV, vec![(0, 0), (0, 1)], Some(32)),
         (EXTRACT_DEPTH_SPIRV, vec![(0, 0), (0, 1)], Some(32)),
         (EXTRACT_STENCIL_SPIRV, vec![(0, 0), (0, 1)], Some(32)),
+        (
+            SAMPLE_EXTERNAL_SPIRV,
+            vec![(0, 0), (0, 1), (0, 2)],
+            Some(32),
+        ),
         (RESTORE_COLOR_FRAG_SPIRV, vec![(0, 0)], Some(24)),
         (RESTORE_DEPTH_VERT_SPIRV, vec![], None),
         (RESTORE_DEPTH_FRAG_SPIRV, vec![(0, 0)], Some(24)),

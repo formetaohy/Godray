@@ -39,7 +39,7 @@ fn object_class(pointer: *mut AnyObject) -> usize {
     object.class() as *const AnyClass as usize
 }
 
-pub fn original_imp(name: &'static str, this: *mut AnyObject) -> usize {
+pub(super) fn original_imp(name: &'static str, this: *mut AnyObject) -> usize {
     let class = object_class(this);
     let originals = originals()
         .lock()
@@ -72,7 +72,29 @@ fn note_missing_hook(selector: &'static str) {
     });
 }
 
-fn install(pointer: *mut AnyObject, selector: &'static str, sel: Sel, replacement: usize) -> bool {
+pub(super) fn install_optional(
+    pointer: *mut AnyObject,
+    selector: &'static str,
+    sel: Sel,
+    replacement: usize,
+) -> bool {
+    if pointer.is_null() {
+        return false;
+    }
+    let class_pointer = object_class(pointer);
+    let class = unsafe { &*(class_pointer as *const AnyClass) };
+    if class.instance_method(sel).is_none() {
+        return false;
+    }
+    install(pointer, selector, sel, replacement)
+}
+
+pub(super) fn install(
+    pointer: *mut AnyObject,
+    selector: &'static str,
+    sel: Sel,
+    replacement: usize,
+) -> bool {
     if pointer.is_null() {
         return false;
     }
@@ -186,6 +208,7 @@ fn install_device(device: *mut AnyObject) {
         sel!(newSamplerStateWithDescriptor:),
         replacement_new_sampler as *const () as usize,
     );
+    super::mtl4::install_device(device);
 }
 
 pub(super) fn install_label(pointer: *mut AnyObject) {
@@ -227,7 +250,7 @@ unsafe extern "C-unwind" fn replacement_set_label(
     });
 }
 
-fn install_queue(queue: *mut AnyObject) {
+pub(super) fn install_queue(queue: *mut AnyObject) {
     let _ = install(
         queue,
         "commandBuffer",
@@ -248,7 +271,7 @@ fn install_queue(queue: *mut AnyObject) {
     );
 }
 
-fn install_library(library: *mut AnyObject) {
+pub(super) fn install_library(library: *mut AnyObject) {
     let _ = install(
         library,
         "newFunctionWithName:",
@@ -767,7 +790,7 @@ fn install_indirect_compute_command(command: *mut AnyObject) {
     );
 }
 
-fn push_encoder_command(capturer: &mut Capturer, owner: usize, command: md::Command) {
+pub(super) fn push_encoder_command(capturer: &mut Capturer, owner: usize, command: md::Command) {
     let stack = capturer.capture_stack();
     if let Some(pending) = capturer.pending.get_mut(&owner) {
         pending.commands.push(command);
@@ -775,7 +798,7 @@ fn push_encoder_command(capturer: &mut Capturer, owner: usize, command: md::Comm
     }
 }
 
-fn with_encoder(encoder: *mut AnyObject, action: impl FnOnce(&mut Capturer, usize)) {
+pub(super) fn with_encoder(encoder: *mut AnyObject, action: impl FnOnce(&mut Capturer, usize)) {
     state::observe(|capturer| {
         let Some(owner) = capturer.encoder_owner.get(&(encoder as usize)).copied() else {
             return;
@@ -784,7 +807,7 @@ fn with_encoder(encoder: *mut AnyObject, action: impl FnOnce(&mut Capturer, usiz
     });
 }
 
-fn resource_option(
+pub(super) fn resource_option(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
     kind: ObjectKind,
@@ -802,7 +825,10 @@ fn resource_option(
     id
 }
 
-fn collect_resource_ids(command: &md::Command, out: &mut BTreeSet<lampas_core::ObjectId>) {
+pub(super) fn collect_resource_ids(
+    command: &md::Command,
+    out: &mut BTreeSet<lampas_core::ObjectId>,
+) {
     match command {
         md::Command::BeginRenderPass(desc) => {
             for attachment in desc.color_attachments.iter().flatten() {
@@ -898,11 +924,35 @@ fn collect_resource_ids(command: &md::Command, out: &mut BTreeSet<lampas_core::O
                 out.insert(*range_buffer);
             }
         }
+        md::Command::SetArgumentTableState { state, .. } => {
+            for (_, binding) in &state.buffers {
+                match binding {
+                    md::ArgumentBufferBinding::Cleared => {}
+                    md::ArgumentBufferBinding::Resource { buffer }
+                    | md::ArgumentBufferBinding::Address { buffer, .. } => {
+                        out.insert(*buffer);
+                    }
+                }
+            }
+            for (_, texture) in &state.textures {
+                if let Some(texture) = texture {
+                    out.insert(*texture);
+                }
+            }
+        }
+        md::Command::DrawMeshThreadgroupsIndirect {
+            indirect_buffer, ..
+        }
+        | md::Command::DispatchThreadsIndirect {
+            indirect_buffer, ..
+        } => {
+            out.insert(*indirect_buffer);
+        }
         _ => {}
     }
 }
 
-fn collect_indirect_resources(
+pub(super) fn collect_indirect_resources(
     command: &md::IndirectCommand,
     out: &mut BTreeSet<lampas_core::ObjectId>,
 ) {

@@ -151,12 +151,18 @@ fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
 
 fn event_kind(command: &md::Command) -> EventKind {
     match command {
-        md::Command::DrawPrimitives(_) | md::Command::DrawIndexedPrimitives(_) => EventKind::Draw,
+        md::Command::DrawPrimitives(_)
+        | md::Command::DrawIndexedPrimitives(_)
+        | md::Command::DrawMeshThreadgroups { .. }
+        | md::Command::DrawMeshThreads { .. }
+        | md::Command::DrawMeshThreadgroupsIndirect { .. } => EventKind::Draw,
         md::Command::DrawPrimitivesIndirect { .. }
         | md::Command::DrawIndexedPrimitivesIndirect { .. } => EventKind::ExecuteIndirect,
         md::Command::DispatchThreadgroups { .. }
         | md::Command::DispatchThreads { .. }
-        | md::Command::DispatchThreadgroupsIndirect { .. } => EventKind::Dispatch,
+        | md::Command::DispatchThreadgroupsIndirect { .. }
+        | md::Command::DispatchThreadsIndirect { .. }
+        | md::Command::DispatchThreadsPerTile { .. } => EventKind::Dispatch,
         md::Command::ExecuteIndirect { .. } => EventKind::ExecuteIndirect,
         md::Command::CopyBufferToBuffer { .. } => EventKind::Copy,
         md::Command::FillBuffer { .. } => EventKind::Clear,
@@ -324,7 +330,29 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
         }
         md::Command::DispatchThreadgroupsIndirect {
             indirect_buffer, ..
+        }
+        | md::Command::DrawMeshThreadgroupsIndirect {
+            indirect_buffer, ..
+        }
+        | md::Command::DispatchThreadsIndirect {
+            indirect_buffer, ..
         } => push_access(&mut out, *indirect_buffer, Access::Read),
+        md::Command::SetArgumentTableState { state, .. } => {
+            for (_, binding) in &state.buffers {
+                match binding {
+                    md::ArgumentBufferBinding::Cleared => {}
+                    md::ArgumentBufferBinding::Resource { buffer }
+                    | md::ArgumentBufferBinding::Address { buffer, .. } => {
+                        push_access(&mut out, *buffer, Access::Read);
+                    }
+                }
+            }
+            for (_, texture) in &state.textures {
+                if let Some(texture) = texture {
+                    push_access(&mut out, *texture, Access::Read);
+                }
+            }
+        }
         md::Command::ExecuteIndirect { buffer, range } => {
             push_access(&mut out, *buffer, Access::Read);
             let slots = capture
@@ -403,6 +431,54 @@ struct MetalState {
     cull_mode: Option<u32>,
     winding: Option<u32>,
     fill_mode: Option<u32>,
+    argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
+    render_arguments: [Option<ObjectId>; 5],
+    compute_argument: Option<ObjectId>,
+}
+
+impl MetalState {
+    fn refresh_argument_buffers(&mut self) {
+        self.vertex_buffers.clear();
+        self.fragment_buffers.clear();
+        self.compute_buffers.clear();
+        for (stage, slot) in self.render_arguments.iter().enumerate() {
+            let Some(table) = slot else {
+                continue;
+            };
+            let Some(state) = self.argument_states.get(table) else {
+                continue;
+            };
+            let target = match stage {
+                0 => &mut self.vertex_buffers,
+                1 => &mut self.fragment_buffers,
+                _ => continue,
+            };
+            for (index, binding) in &state.buffers {
+                let entry = match binding {
+                    md::ArgumentBufferBinding::Cleared => (None, 0),
+                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
+                        (Some(*buffer), *offset)
+                    }
+                };
+                target.insert(*index, entry);
+            }
+        }
+        if let Some(table) = self.compute_argument
+            && let Some(state) = self.argument_states.get(&table)
+        {
+            for (index, binding) in &state.buffers {
+                let entry = match binding {
+                    md::ArgumentBufferBinding::Cleared => (None, 0),
+                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
+                        (Some(*buffer), *offset)
+                    }
+                };
+                self.compute_buffers.insert(*index, entry);
+            }
+        }
+    }
 }
 
 fn metal_state(
@@ -440,6 +516,9 @@ fn metal_state(
         cull_mode: None,
         winding: None,
         fill_mode: None,
+        argument_states: BTreeMap::new(),
+        render_arguments: [None; 5],
+        compute_argument: None,
     };
     for command in commands.iter().take(event as usize) {
         match command {
@@ -468,16 +547,42 @@ fn metal_state(
                 state.cull_mode = None;
                 state.winding = None;
                 state.fill_mode = None;
+                state.render_arguments = [None; 5];
+                state.refresh_argument_buffers();
             }
             md::Command::BeginCompute => {
                 state.compute_pipeline = None;
                 state.compute_buffers.clear();
                 state.compute_bytes.clear();
+                state.compute_argument = None;
+                state.refresh_argument_buffers();
             }
-            md::Command::BeginBlit => {}
+            md::Command::BeginBlit => {
+                state.compute_argument = None;
+                state.refresh_argument_buffers();
+            }
             md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
             md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
             md::Command::SetDepthStencilState(value) => state.depth_stencil_state = *value,
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                for (bit, slot) in state.render_arguments.iter_mut().enumerate() {
+                    if stages & (1 << bit) != 0 {
+                        *slot = Some(*table);
+                    }
+                }
+                state.refresh_argument_buffers();
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                state.compute_argument = *table;
+                state.refresh_argument_buffers();
+            }
+            md::Command::SetArgumentTableState {
+                table,
+                state: contents,
+            } => {
+                state.argument_states.insert(*table, contents.clone());
+                state.refresh_argument_buffers();
+            }
             md::Command::SetVertexBuffer {
                 index,
                 resource,
@@ -532,6 +637,8 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         md::Command::DispatchThreadgroups { .. }
             | md::Command::DispatchThreads { .. }
             | md::Command::DispatchThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadsIndirect { .. }
+            | md::Command::DispatchThreadsPerTile { .. }
             | md::Command::ExecuteIndirect { .. }
     ) && state.compute_pipeline.is_some()
         && state.render_pipeline.is_none();
@@ -599,6 +706,9 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         | md::Command::DrawIndexedPrimitivesIndirect { primitive_type, .. } => {
             Some(*primitive_type)
         }
+        md::Command::DrawMeshThreadgroups { .. }
+        | md::Command::DrawMeshThreads { .. }
+        | md::Command::DrawMeshThreadgroupsIndirect { .. } => None,
         _ => state
             .render_pipeline
             .and_then(|id| capture.render_pipelines.get(&id))

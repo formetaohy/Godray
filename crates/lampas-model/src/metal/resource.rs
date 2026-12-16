@@ -153,6 +153,35 @@ impl IndirectCommandBufferDesc {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArgumentTableDesc {
+    pub max_buffer_bind_count: u32,
+    pub max_texture_bind_count: u32,
+    pub max_sampler_state_bind_count: u32,
+    pub initialize_bindings: bool,
+    pub support_attribute_strides: bool,
+}
+
+impl ArgumentTableDesc {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.max_buffer_bind_count);
+        writer.u32(self.max_texture_bind_count);
+        writer.u32(self.max_sampler_state_bind_count);
+        writer.bool(self.initialize_bindings);
+        writer.bool(self.support_attribute_strides);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            max_buffer_bind_count: reader.u32()?,
+            max_texture_bind_count: reader.u32()?,
+            max_sampler_state_bind_count: reader.u32()?,
+            initialize_bindings: reader.bool()?,
+            support_attribute_strides: reader.bool()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Buffer(BufferDesc),

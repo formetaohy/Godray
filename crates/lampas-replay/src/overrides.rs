@@ -411,6 +411,7 @@ mod tests {
             external_format: None,
             external_properties: None,
             migration_format: None,
+            migration_sampled: false,
             mip_levels: 2,
             array_layers: 1,
             samples: 1,

@@ -713,9 +713,8 @@ impl Writes {
                     };
                     let sampler = match sampler {
                         Some(_) if !descriptor.immutable_samplers.is_empty() => vk::Sampler::null(),
-                        Some(sampler) => *scene
-                            .samplers
-                            .get(sampler)
+                        Some(sampler) => scene
+                            .sampler_for_view(*sampler, Some(*view))
                             .ok_or(Error::MissingObject(sampler.raw()))?,
                         None => vk::Sampler::null(),
                     };

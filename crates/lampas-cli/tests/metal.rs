@@ -161,6 +161,7 @@ fn write_capture(path: &Path) {
                 alpha_to_coverage_enabled: false,
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::FrameBegin(1),
@@ -187,6 +188,8 @@ fn write_capture(path: &Path) {
                     stencil_attachment: None,
                     render_target_width: 0,
                     render_target_height: 0,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetFragmentBuffer {
@@ -530,6 +533,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                 alpha_to_coverage_enabled: false,
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::FrameBegin(1),
@@ -556,6 +560,8 @@ fn write_msaa_indirect_capture(path: &Path) {
                     stencil_attachment: None,
                     render_target_width: 2,
                     render_target_height: 2,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(7))),
                 md::Command::SetFragmentBuffer {
@@ -937,6 +943,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                 alpha_to_coverage_enabled: false,
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::FrameBegin(1),
@@ -963,6 +970,8 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                     stencil_attachment: None,
                     render_target_width: 2,
                     render_target_height: 2,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::SetVertexBuffer {
@@ -1195,5 +1204,265 @@ fn metal_stack_reports_event_and_resource_module_offsets() {
             .contains("no call stack recorded for resource 2"),
         "{}",
         missing.text
+    );
+}
+
+fn write_mtl4_capture(path: &Path) {
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 16,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: b"source".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "main".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(5),
+            pipeline: md::RenderPipelineDesc {
+                vertex_function: id(4),
+                fragment_function: None,
+                vertex_descriptor: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+                support_indirect_command_buffers: true,
+            },
+        },
+        md::Record::ComputePipeline {
+            id: id(6),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::ArgumentTable {
+            id: id(10),
+            desc: md::ArgumentTableDesc {
+                max_buffer_bind_count: 4,
+                max_texture_bind_count: 4,
+                max_sampler_state_bind_count: 2,
+                initialize_bindings: true,
+                support_attribute_strides: false,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(2),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 2,
+                    render_target_height: 2,
+                    render_target_array_length: 1,
+                    default_raster_sample_count: 1,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(5))),
+                md::Command::SetRenderArgumentTable {
+                    stages: 1,
+                    table: id(10),
+                },
+                md::Command::SetArgumentTableState {
+                    table: id(10),
+                    state: md::ArgumentTableState {
+                        buffers: vec![(
+                            0,
+                            md::ArgumentBufferBinding::Address {
+                                buffer: id(1),
+                                offset: 4,
+                                attribute_stride: None,
+                            },
+                        )],
+                        textures: vec![(0, Some(id(2)))],
+                        samplers: Vec::new(),
+                    },
+                },
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+                md::Command::BeginCompute,
+                md::Command::SetComputePipelineState(Some(id(6))),
+                md::Command::SetComputeArgumentTable(Some(id(10))),
+                md::Command::SetArgumentTableState {
+                    table: id(10),
+                    state: md::ArgumentTableState {
+                        buffers: vec![(0, md::ArgumentBufferBinding::Resource { buffer: id(1) })],
+                        textures: Vec::new(),
+                        samplers: Vec::new(),
+                    },
+                },
+                md::Command::DispatchThreadgroups {
+                    groups: [1, 1, 1],
+                    threads_per_threadgroup: [1, 1, 1],
+                },
+                md::Command::SetThreadgroupMemoryLength {
+                    length: 256,
+                    index: 0,
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(2),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: vec![1; 16],
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: vec![2; 16],
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal4_argument_table_capture_reports_state_and_validation() {
+    let dir = TempDir::new("mtl4");
+    let capture = dir.path().join("metal4.lcap");
+    write_mtl4_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(
+        summary.text.contains("argumentTables 1"),
+        "{}",
+        summary.text
+    );
+    assert!(
+        summary.text.contains("frame 1 commands 13"),
+        "{}",
+        summary.text
+    );
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    assert!(
+        events.text.contains("render-argument-table 10 stages 0x1"),
+        "{}",
+        events.text
+    );
+    assert!(
+        events
+            .text
+            .contains("argument-table-state 10 buffers 1 textures 1 samplers 0"),
+        "{}",
+        events.text
+    );
+    assert!(
+        events.text.contains("threadgroup-memory 0 length 256"),
+        "{}",
+        events.text
+    );
+    let draws = run_command(format!("events {quoted_capture} --draws"));
+    assert!(
+        draws.text.contains("event 5 draw primitives 3"),
+        "{}",
+        draws.text
+    );
+    assert!(
+        draws.text.contains("event 11 dispatch-threadgroups"),
+        "{}",
+        draws.text
+    );
+    let draw = run_command(format!("draw {quoted_capture} 5"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    assert!(draw.text.contains("pipeline-render"), "{}", draw.text);
+    assert!(
+        draw.text.contains("vertex-buffer 0 resource 1 offset 4"),
+        "{}",
+        draw.text
+    );
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(
+        validate.text.contains("argumentTables 1"),
+        "{}",
+        validate.text
     );
 }

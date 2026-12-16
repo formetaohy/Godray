@@ -1,6 +1,7 @@
 pub mod format;
 pub mod gpu;
 pub mod restore;
+pub mod sample;
 
 pub use format::{
     DEPTH_KIND16, DEPTH_KIND24, DEPTH_KIND32F, NO_STENCIL_BIT, SamplePacking, WORKGROUP_SIZE,
@@ -12,3 +13,4 @@ pub use gpu::{
     extract_descriptor_writes,
 };
 pub use restore::{PassKind, Restorer};
+pub use sample::{SAMPLE_EXTERNAL_SPIRV, SampledExtractor, sample_descriptor_writes};

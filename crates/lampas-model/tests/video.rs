@@ -119,6 +119,7 @@ fn sample_image() -> Image {
         external_format: None,
         external_properties: None,
         migration_format: None,
+        migration_sampled: false,
         mip_levels: 1,
         array_layers: 1,
         samples: 1,

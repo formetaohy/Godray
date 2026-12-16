@@ -86,6 +86,7 @@ pub struct ImageRequest {
     pub host: Vec<LayoutRange>,
     pub memory: Option<HostMemory>,
     pub android: Option<usize>,
+    pub sampled_migration: Option<u64>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
     pub host_unreachable: bool,
 }
@@ -234,6 +235,8 @@ struct Slot {
     commands: Option<CommandSlot>,
     pending_views: Vec<vk::ImageView>,
     pending_buffers: Vec<vk::Buffer>,
+    pending_samplers: Vec<vk::Sampler>,
+    pending_conversions: Vec<vk::SamplerYcbcrConversion>,
     state: SlotState,
     poisoned: bool,
 }
@@ -521,12 +524,25 @@ pub fn shutdown() {
 pub struct Pool {
     slots: Vec<Slot>,
     extractor: Option<Result<lampas_multisample::Extractor, ()>>,
+    sampled_extractor: Option<Result<lampas_multisample::SampledExtractor, ()>>,
 }
 
 impl Pool {
     fn extractor(&mut self, device: &ash::Device) -> Option<&lampas_multisample::Extractor> {
         self.extractor
             .get_or_insert_with(|| lampas_multisample::Extractor::create(device).map_err(|_| ()))
+            .as_ref()
+            .ok()
+    }
+
+    fn sampled_extractor(
+        &mut self,
+        device: &ash::Device,
+    ) -> Option<&lampas_multisample::SampledExtractor> {
+        self.sampled_extractor
+            .get_or_insert_with(|| {
+                lampas_multisample::SampledExtractor::create(device).map_err(|_| ())
+            })
             .as_ref()
             .ok()
     }
@@ -583,6 +599,8 @@ impl Pool {
                     commands: None,
                     pending_views: Vec::new(),
                     pending_buffers: Vec::new(),
+                    pending_samplers: Vec::new(),
+                    pending_conversions: Vec::new(),
                     state: Arc::new(std::sync::atomic::AtomicU8::new(SLOT_FREE)),
                     poisoned: false,
                 },
@@ -606,6 +624,9 @@ impl Pool {
         if let Some(Ok(extractor)) = &self.extractor {
             extractor.destroy(device);
         }
+        if let Some(Ok(extractor)) = &self.sampled_extractor {
+            extractor.destroy(device);
+        }
         for slot in self.slots {
             if slot.poisoned {
                 continue;
@@ -621,6 +642,12 @@ impl Pool {
             }
             for buffer in slot.pending_buffers {
                 unsafe { device.destroy_buffer(buffer, None) };
+            }
+            for sampler in slot.pending_samplers {
+                unsafe { device.destroy_sampler(sampler, None) };
+            }
+            for conversion in slot.pending_conversions {
+                unsafe { device.destroy_sampler_ycbcr_conversion(conversion, None) };
             }
             if let Some(commands) = slot.commands {
                 unsafe {
@@ -1960,6 +1987,28 @@ impl Snapshot {
                 }
             }
         }
+        let needs_sampling = group_items
+            .values()
+            .any(|(_, group)| group.request.sampled_migration.is_some() && group.has_device());
+        let sampled_created = if needs_sampling {
+            pool.sampled_extractor(device).is_some()
+        } else {
+            false
+        };
+        if needs_sampling && !sampled_created {
+            warnings.push(format!(
+                "external format sampling migration pipelines could not be created on vk device 0x{:x}, so external format content was not captured",
+                self.device.as_raw()
+            ));
+            for (first, group) in group_items.values() {
+                if group.request.sampled_migration.is_some()
+                    && group.has_device()
+                    && let Some(Some(item)) = items.get_mut(*first)
+                {
+                    item.push_gap(lampas_model::vulkan::ContentGap::ExtractorUnavailable);
+                }
+            }
+        }
         let start_generations: Vec<(ObjectId, u64, u64)> =
             if stage == ContentStage::Start && index.is_some() {
                 buffers
@@ -1981,33 +2030,31 @@ impl Snapshot {
                 Vec::new()
             };
         let recorded = index.map(|index| {
-            if needs_extraction {
-                let extractor = pool
-                    .extractor
+            let extractor = if needs_extraction {
+                pool.extractor
                     .as_ref()
-                    .and_then(|entry| entry.as_ref().ok());
-                self.record_device(
-                    device,
-                    extractor,
-                    &mut pool.slots[index],
-                    &buffers,
-                    &memories,
-                    &group_items,
-                    &extractable,
-                    warnings,
-                )
+                    .and_then(|entry| entry.as_ref().ok())
             } else {
-                self.record_device(
-                    device,
-                    None,
-                    &mut pool.slots[index],
-                    &buffers,
-                    &memories,
-                    &group_items,
-                    &extractable,
-                    warnings,
-                )
-            }
+                None
+            };
+            let sampled = if needs_sampling {
+                pool.sampled_extractor
+                    .as_ref()
+                    .and_then(|entry| entry.as_ref().ok())
+            } else {
+                None
+            };
+            self.record_device(
+                device,
+                extractor,
+                sampled,
+                &mut pool.slots[index],
+                &buffers,
+                &memories,
+                &group_items,
+                &extractable,
+                warnings,
+            )
         });
         let recorded = recorded.flatten();
         if recorded.is_some() {
@@ -2396,6 +2443,12 @@ impl Snapshot {
         for buffer in slot.pending_buffers {
             unsafe { self.ash.destroy_buffer(buffer, None) };
         }
+        for sampler in slot.pending_samplers {
+            unsafe { self.ash.destroy_sampler(sampler, None) };
+        }
+        for conversion in slot.pending_conversions {
+            unsafe { self.ash.destroy_sampler_ycbcr_conversion(conversion, None) };
+        }
         if let Some(commands) = slot.commands {
             unsafe {
                 self.ash.destroy_fence(commands.fence, None);
@@ -2445,6 +2498,8 @@ impl Snapshot {
             commands: Some(commands),
             pending_views: Vec::new(),
             pending_buffers: Vec::new(),
+            pending_samplers: Vec::new(),
+            pending_conversions: Vec::new(),
             state: Arc::new(std::sync::atomic::AtomicU8::new(SLOT_RECORDING)),
             poisoned: false,
         });
@@ -2496,6 +2551,10 @@ impl Snapshot {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 256,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
                 descriptor_count: 256,
             },
         ];
@@ -2693,6 +2752,7 @@ impl Snapshot {
         &self,
         device: &ash::Device,
         extractor: Option<&lampas_multisample::Extractor>,
+        sampled_extractor: Option<&lampas_multisample::SampledExtractor>,
         slot: &mut Slot,
         buffers: &[Placement<BufferRequest>],
         memories: &[Placement<MemoryChunk>],
@@ -2725,6 +2785,12 @@ impl Snapshot {
         }
         for buffer in std::mem::take(&mut slot.pending_buffers) {
             unsafe { device.destroy_buffer(buffer, None) };
+        }
+        for sampler in std::mem::take(&mut slot.pending_samplers) {
+            unsafe { device.destroy_sampler(sampler, None) };
+        }
+        for conversion in std::mem::take(&mut slot.pending_conversions) {
+            unsafe { device.destroy_sampler_ycbcr_conversion(conversion, None) };
         }
         if !self.adopt_dispatch(command_buffer, warnings) {
             return None;
@@ -2816,7 +2882,23 @@ impl Snapshot {
             if !group.has_device() {
                 continue;
             }
-            let positions = if group.request.samples <= 1 {
+            let positions = if let Some(external_format) = group.request.sampled_migration {
+                if let Some(sampler) = sampled_extractor {
+                    let (positions, mut gaps) = self.record_sampled_migration(
+                        device,
+                        sampler,
+                        command_buffer,
+                        slot,
+                        group,
+                        external_format,
+                        warnings,
+                    );
+                    extraction_gaps.append(&mut gaps);
+                    positions
+                } else {
+                    BTreeSet::new()
+                }
+            } else if group.request.samples <= 1 {
                 self.record_single_sample(device, command_buffer, slot, group);
                 Self::device_positions(group).collect()
             } else if extractable.get(id).copied().unwrap_or(false) {
@@ -3191,6 +3273,239 @@ impl Snapshot {
                 }
             }
             slot.pending_views.push(view);
+        }
+        self.record_group_layouts(
+            device,
+            command_buffer,
+            group,
+            read_layout,
+            vk::AccessFlags::SHADER_READ,
+            false,
+        );
+        (recorded, gaps)
+    }
+
+    fn record_sampled_migration(
+        &self,
+        device: &ash::Device,
+        extractor: &lampas_multisample::SampledExtractor,
+        command_buffer: vk::CommandBuffer,
+        slot: &mut Slot,
+        group: &ImageGroup<'_>,
+        external_format: u64,
+        warnings: &mut Vec<String>,
+    ) -> (
+        BTreeSet<usize>,
+        Vec<(ObjectId, lampas_model::vulkan::ContentGap)>,
+    ) {
+        let request = group.request;
+        let Some(properties) = crate::android::resolve(external_format) else {
+            warnings.push(format!(
+                "image #{} uses external format {external_format} whose Android hardware buffer properties were never queried, so its content was not sampled",
+                request.id
+            ));
+            return (
+                BTreeSet::new(),
+                vec![(
+                    request.id,
+                    lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                )],
+            );
+        };
+        let read_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        self.record_group_layouts(
+            device,
+            command_buffer,
+            group,
+            read_layout,
+            vk::AccessFlags::SHADER_READ,
+            true,
+        );
+        let external = vk::ExternalFormatANDROID::default().external_format(external_format);
+        let mut conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(vk::Format::UNDEFINED)
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::from_raw(
+                properties.ycbcr_model as i32,
+            ))
+            .ycbcr_range(vk::SamplerYcbcrRange::from_raw(
+                properties.ycbcr_range as i32,
+            ))
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::from_raw(properties.components[0] as i32),
+                g: vk::ComponentSwizzle::from_raw(properties.components[1] as i32),
+                b: vk::ComponentSwizzle::from_raw(properties.components[2] as i32),
+                a: vk::ComponentSwizzle::from_raw(properties.components[3] as i32),
+            })
+            .x_chroma_offset(vk::ChromaLocation::from_raw(
+                properties.x_chroma_offset as i32,
+            ))
+            .y_chroma_offset(vk::ChromaLocation::from_raw(
+                properties.y_chroma_offset as i32,
+            ))
+            .chroma_filter(vk::Filter::LINEAR)
+            .force_explicit_reconstruction(false);
+        conversion_info.p_next =
+            (&external as *const vk::ExternalFormatANDROID).cast::<std::ffi::c_void>();
+        let conversion = match unsafe {
+            device.create_sampler_ycbcr_conversion(&conversion_info, None)
+        } {
+            Ok(conversion) => conversion,
+            Err(error) => {
+                warnings.push(format!(
+                    "image #{} external format sampler YCbCr conversion failed: {error}, so its content was not sampled",
+                    request.id
+                ));
+                return (
+                    BTreeSet::new(),
+                    vec![(
+                        request.id,
+                        lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                    )],
+                );
+            }
+        };
+        let ycbcr_info = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
+        let mut sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .min_lod(0.0)
+            .max_lod(0.0);
+        sampler_info.p_next =
+            (&ycbcr_info as *const vk::SamplerYcbcrConversionInfo).cast::<std::ffi::c_void>();
+        let sampler = match unsafe { device.create_sampler(&sampler_info, None) } {
+            Ok(sampler) => {
+                slot.pending_samplers.push(sampler);
+                slot.pending_conversions.push(conversion);
+                sampler
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "image #{} external format sampler creation failed: {error}, so its content was not sampled",
+                    request.id
+                ));
+                unsafe { device.destroy_sampler_ycbcr_conversion(conversion, None) };
+                return (
+                    BTreeSet::new(),
+                    vec![(
+                        request.id,
+                        lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                    )],
+                );
+            }
+        };
+        let _ = external;
+        let mut recorded = BTreeSet::new();
+        let mut gaps = Vec::new();
+        for position in Self::device_positions(group) {
+            let placement = group.placements[position];
+            let extent = request
+                .layout
+                .pixel_level_extent(request.extent, placement.mip_level);
+            let mut view_info = vk::ImageViewCreateInfo::default()
+                .image(request.image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::UNDEFINED)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(placement.mip_level)
+                        .level_count(1)
+                        .base_array_layer(placement.array_layer)
+                        .layer_count(1),
+                );
+            view_info.p_next =
+                (&ycbcr_info as *const vk::SamplerYcbcrConversionInfo).cast::<std::ffi::c_void>();
+            let view = match unsafe { device.create_image_view(&view_info, None) } {
+                Ok(view) => view,
+                Err(error) => {
+                    warnings.push(format!(
+                        "image #{} external format view creation failed: {error}, so its content was not sampled",
+                        request.id
+                    ));
+                    gaps.push((
+                        request.id,
+                        lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                    ));
+                    continue;
+                }
+            };
+            slot.pending_views.push(view);
+            let set_layouts = [extractor.set_layout()];
+            let allocate = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(
+                    slot.commands
+                        .as_ref()
+                        .map_or(vk::DescriptorPool::null(), |commands| commands.descriptors),
+                )
+                .set_layouts(&set_layouts);
+            let sets = match unsafe { device.allocate_descriptor_sets(&allocate) } {
+                Ok(sets) => sets,
+                Err(error) => {
+                    warnings.push(format!(
+                        "image #{} external format descriptor allocation failed: {error}, so its content was not sampled",
+                        request.id
+                    ));
+                    gaps.push((
+                        request.id,
+                        lampas_model::vulkan::ContentGap::DescriptorExhausted,
+                    ));
+                    break;
+                }
+            };
+            let Some(offset_vec4) = u32::try_from(placement.block_offset / 16).ok() else {
+                warnings.push(format!(
+                    "image #{} external format staging offset exceeds the compute shader range",
+                    request.id
+                ));
+                gaps.push((
+                    request.id,
+                    lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                ));
+                continue;
+            };
+            let set = sets[0];
+            let mut image_info = vk::DescriptorImageInfo::default();
+            let mut sampler_info = vk::DescriptorImageInfo::default();
+            let mut buffer_info = vk::DescriptorBufferInfo::default();
+            let writes = lampas_multisample::sample_descriptor_writes(
+                set,
+                view,
+                sampler,
+                read_layout,
+                slot.stagings[placement.block].buffer,
+                &mut image_info,
+                &mut sampler_info,
+                &mut buffer_info,
+            );
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+            match extractor.record(
+                device,
+                command_buffer,
+                set,
+                [0, 0],
+                extent[0],
+                extent[1],
+                [request.extent[0], request.extent[1]],
+                offset_vec4,
+            ) {
+                Ok(()) => {
+                    recorded.insert(position);
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "image #{} external format sampling failed: {error}, so its content was not sampled",
+                        request.id
+                    ));
+                    gaps.push((
+                        request.id,
+                        lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                    ));
+                }
+            }
         }
         self.record_group_layouts(
             device,

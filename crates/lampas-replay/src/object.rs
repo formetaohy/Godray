@@ -490,6 +490,7 @@ pub struct Scene {
     external_reconstructed_warned: bool,
     android_migration_warned: bool,
     migrated_formats: HashMap<ObjectId, u32>,
+    migration_sampled_images: HashSet<ObjectId>,
     owners: HashMap<ObjectId, usize>,
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
@@ -551,6 +552,7 @@ pub struct Scene {
     pub view_images: HashMap<ObjectId, ObjectId>,
     pub view_ranges: HashMap<ObjectId, SubresourceRange>,
     pub samplers: HashMap<ObjectId, vk::Sampler>,
+    pub plain_samplers: HashMap<ObjectId, vk::Sampler>,
     pub ycbcr_conversions: HashMap<ObjectId, vk::SamplerYcbcrConversion>,
     pub shaders: HashMap<ObjectId, vk::ShaderModule>,
     pub render_passes: HashMap<ObjectId, vk::RenderPass>,
@@ -651,6 +653,7 @@ impl Scene {
             external_reconstructed_warned: false,
             android_migration_warned: false,
             migrated_formats: HashMap::new(),
+            migration_sampled_images: HashSet::new(),
             owners: HashMap::new(),
             capture_devices,
             shader_object_destroys: federation
@@ -765,6 +768,7 @@ impl Scene {
             view_images: HashMap::new(),
             view_ranges: HashMap::new(),
             samplers: HashMap::new(),
+            plain_samplers: HashMap::new(),
             ycbcr_conversions: HashMap::new(),
             shaders: HashMap::new(),
             render_passes: HashMap::new(),
@@ -3391,6 +3395,9 @@ impl Scene {
         if let Some(format) = migrated {
             self.migrated_formats.insert(id, format.as_raw() as u32);
         }
+        if image.migration_sampled {
+            self.migration_sampled_images.insert(id);
+        }
         self.image_samples
             .insert(id, vk::SampleCountFlags::from_raw(image.samples));
         if sharing == vk::SharingMode::CONCURRENT {
@@ -3462,15 +3469,20 @@ impl Scene {
                 .slice_offset(slice[0])
                 .slice_count(slice[1])
         });
-        let mut ycbcr = match view.ycbcr_conversion {
-            Some(conversion) => {
-                let handle = *self
-                    .ycbcr_conversions
-                    .get(&conversion)
-                    .ok_or(Error::MissingObject(conversion.raw()))?;
-                Some(vk::SamplerYcbcrConversionInfo::default().conversion(handle))
+        let sampled_migration = self.migration_sampled_images.contains(&view.image);
+        let mut ycbcr = if sampled_migration {
+            None
+        } else {
+            match view.ycbcr_conversion {
+                Some(conversion) => {
+                    let handle = *self
+                        .ycbcr_conversions
+                        .get(&conversion)
+                        .ok_or(Error::MissingObject(conversion.raw()))?;
+                    Some(vk::SamplerYcbcrConversionInfo::default().conversion(handle))
+                }
+                None => None,
             }
-            None => None,
         };
         let mut info = vk::ImageViewCreateInfo::default()
             .flags(vk::ImageViewCreateFlags::from_raw(view.flags))
@@ -3539,7 +3551,32 @@ impl Scene {
             context.device.create_sampler(build.info(), None)
         })?;
         self.samplers.insert(id, handle);
+        if sampler.ycbcr_conversion.is_some() {
+            let mut plain = sampler.clone();
+            plain.ycbcr_conversion = None;
+            let plain_build =
+                crate::sampler::SamplerBuild::build(&plain, |_| None, implicit_index)?;
+            let plain_handle = check("vkCreateSampler", unsafe {
+                context.device.create_sampler(plain_build.info(), None)
+            })?;
+            self.plain_samplers.insert(id, plain_handle);
+        }
         Ok(())
+    }
+
+    pub fn sampler_for_view(
+        &self,
+        sampler: ObjectId,
+        view: Option<ObjectId>,
+    ) -> Option<vk::Sampler> {
+        if let Some(view) = view
+            && let Some(image) = self.view_images.get(&view)
+            && self.migration_sampled_images.contains(image)
+            && let Some(plain) = self.plain_samplers.get(&sampler)
+        {
+            return Some(*plain);
+        }
+        self.samplers.get(&sampler).copied()
     }
 
     fn create_ycbcr_conversion(
@@ -5204,6 +5241,9 @@ impl Scene {
                 device_of(id).destroy_image_view(view, None);
             }
             for (id, sampler) in std::mem::take(&mut self.samplers) {
+                device_of(id).destroy_sampler(sampler, None);
+            }
+            for (id, sampler) in std::mem::take(&mut self.plain_samplers) {
                 device_of(id).destroy_sampler(sampler, None);
             }
             for (id, conversion) in std::mem::take(&mut self.ycbcr_conversions) {

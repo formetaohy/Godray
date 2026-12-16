@@ -426,6 +426,7 @@ pub enum ResourceEntry {
         mutable: bool,
         owner: Ownership,
         android: Option<crate::android::AndroidImport>,
+        sampled_migration: Option<u64>,
     },
     View {
         image: ObjectId,

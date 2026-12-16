@@ -173,6 +173,7 @@ pub mod ids {
     pub const METAL_COMPUTE_PIPELINE: ChunkId = chunk_id(b"MTCP");
     pub const METAL_DEPTH_STENCIL: ChunkId = chunk_id(b"MTDS");
     pub const METAL_SAMPLER: ChunkId = chunk_id(b"MTSP");
+    pub const METAL_ARGUMENT_TABLE: ChunkId = chunk_id(b"MTAT");
     pub const METAL_FRAME_BEGIN: ChunkId = chunk_id(b"MTFB");
     pub const METAL_FRAME_END: ChunkId = chunk_id(b"MTFE");
     pub const METAL_COMMANDS: ChunkId = chunk_id(b"MTCM");
@@ -186,7 +187,7 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
 
-    pub const KNOWN: [ChunkId; 143] = [
+    pub const KNOWN: [ChunkId; 144] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -318,6 +319,7 @@ pub mod ids {
         METAL_COMPUTE_PIPELINE,
         METAL_DEPTH_STENCIL,
         METAL_SAMPLER,
+        METAL_ARGUMENT_TABLE,
         METAL_FRAME_BEGIN,
         METAL_FRAME_END,
         METAL_COMMANDS,

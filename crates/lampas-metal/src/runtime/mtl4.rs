@@ -1,0 +1,2962 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+
+use lampas_core::ObjectId;
+use lampas_model::ContentStage;
+use lampas_model::metal as md;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::sel;
+use objc2_foundation::NSRange;
+use objc2_metal::{
+    MTL4CommandQueue, MTL4RenderEncoderOptions, MTLDevice, MTLEvent, MTLResourceID, MTLScissorRect,
+    MTLSharedEvent, MTLSize, MTLViewport,
+};
+use objc2_quartz_core::CAMetalDrawable;
+
+use super::hook;
+use super::metadata;
+use super::snapshot;
+use super::state::{self, Capturer, FrameCapture, Mtl4EncoderBindings, ObjectKind, Pending};
+
+macro_rules! orig {
+    ($name:literal, $this:expr, $ty:ty) => {{
+        let imp = hook::original_imp($name, $this);
+        let call: $ty = unsafe { std::mem::transmute(imp) };
+        call
+    }};
+}
+
+pub(super) fn install_device(device: *mut AnyObject) {
+    let _ = hook::install_optional(
+        device,
+        "newMTL4CommandQueue",
+        sel!(newMTL4CommandQueue),
+        replacement_new_mtl4_queue as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        device,
+        "newMTL4CommandQueueWithDescriptor:error:",
+        sel!(newMTL4CommandQueueWithDescriptor:error:),
+        replacement_new_mtl4_queue_descriptor as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        device,
+        "newCommandBuffer",
+        sel!(newCommandBuffer),
+        replacement_new_command_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        device,
+        "newArgumentTableWithDescriptor:error:",
+        sel!(newArgumentTableWithDescriptor:error:),
+        replacement_new_argument_table as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        device,
+        "newCompilerWithDescriptor:error:",
+        sel!(newCompilerWithDescriptor:error:),
+        replacement_new_compiler as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_new_mtl4_queue(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newMTL4CommandQueue",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        install_queue(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_mtl4_queue_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newMTL4CommandQueueWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        install_queue(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_command_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newCommandBuffer",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            capturer.pending.insert(result as usize, Pending::default());
+        });
+        hook::install_label(result);
+        install_command_buffer(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_argument_table(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newArgumentTableWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let desc = metadata::argument_table_desc(descriptor);
+            metadata::register_argument_table(capturer, result, desc);
+        });
+        install_argument_table(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_compiler(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newCompilerWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        install_compiler(result);
+    }
+    result
+}
+
+fn install_queue(queue: *mut AnyObject) {
+    let _ = hook::install_optional(
+        queue,
+        "commit:count:",
+        sel!(commit:count:),
+        replacement_mtl4_commit as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        queue,
+        "commit:count:options:",
+        sel!(commit:count:options:),
+        replacement_mtl4_commit_options as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        queue,
+        "signalDrawable:",
+        sel!(signalDrawable:),
+        replacement_mtl4_signal_drawable as *const () as usize,
+    );
+}
+
+fn install_command_buffer(command_buffer: *mut AnyObject) {
+    let _ = hook::install_optional(
+        command_buffer,
+        "beginCommandBufferWithAllocator:",
+        sel!(beginCommandBufferWithAllocator:),
+        replacement_begin_command_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        command_buffer,
+        "beginCommandBufferWithAllocator:options:",
+        sel!(beginCommandBufferWithAllocator:options:),
+        replacement_begin_command_buffer_options as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        command_buffer,
+        "endCommandBuffer",
+        sel!(endCommandBuffer),
+        replacement_end_command_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        command_buffer,
+        "renderCommandEncoderWithDescriptor:",
+        sel!(renderCommandEncoderWithDescriptor:),
+        replacement_mtl4_render_encoder as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        command_buffer,
+        "renderCommandEncoderWithDescriptor:options:",
+        sel!(renderCommandEncoderWithDescriptor:options:),
+        replacement_mtl4_render_encoder_options as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        command_buffer,
+        "computeCommandEncoder",
+        sel!(computeCommandEncoder),
+        replacement_mtl4_compute_encoder as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_begin_command_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    allocator: *mut AnyObject,
+) {
+    let call = orig!(
+        "beginCommandBufferWithAllocator:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, allocator) };
+    state::observe(|capturer| {
+        capturer.pending.insert(this as usize, Pending::default());
+        capturer
+            .mtl4_bindings
+            .retain(|key, _| capturer.encoder_owner.get(key) != Some(&(this as usize)));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_begin_command_buffer_options(
+    this: *mut AnyObject,
+    sel: Sel,
+    allocator: *mut AnyObject,
+    options: *mut AnyObject,
+) {
+    let call = orig!(
+        "beginCommandBufferWithAllocator:options:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
+    );
+    unsafe { call(this, sel, allocator, options) };
+    state::observe(|capturer| {
+        capturer.pending.insert(this as usize, Pending::default());
+        capturer
+            .mtl4_bindings
+            .retain(|key, _| capturer.encoder_owner.get(key) != Some(&(this as usize)));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_end_command_buffer(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "endCommandBuffer",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_render_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "renderCommandEncoderWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                let pass = metadata::mtl4_render_pass_desc(capturer, descriptor);
+                hook::push_encoder_command(
+                    capturer,
+                    this as usize,
+                    md::Command::BeginRenderPass(pass),
+                );
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+                capturer
+                    .mtl4_bindings
+                    .insert(result as usize, Mtl4EncoderBindings::default());
+            } else {
+                capturer
+                    .note_blocker("Metal 4 command buffer was not created through a captured call");
+            }
+        });
+        install_mtl4_render_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_render_encoder_options(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    options: MTL4RenderEncoderOptions,
+) -> *mut AnyObject {
+    let call = orig!(
+        "renderCommandEncoderWithDescriptor:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            MTL4RenderEncoderOptions,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, options) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if options.0 != 0 {
+                capturer.note_blocker(
+                    "Metal 4 suspending or resuming render passes are not captured yet",
+                );
+            }
+            if capturer.pending.contains_key(&(this as usize)) {
+                let pass = metadata::mtl4_render_pass_desc(capturer, descriptor);
+                hook::push_encoder_command(
+                    capturer,
+                    this as usize,
+                    md::Command::BeginRenderPass(pass),
+                );
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+                capturer
+                    .mtl4_bindings
+                    .insert(result as usize, Mtl4EncoderBindings::default());
+            } else {
+                capturer
+                    .note_blocker("Metal 4 command buffer was not created through a captured call");
+            }
+        });
+        install_mtl4_render_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_compute_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = orig!(
+        "computeCommandEncoder",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                hook::push_encoder_command(capturer, this as usize, md::Command::BeginCompute);
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+                capturer
+                    .mtl4_bindings
+                    .insert(result as usize, Mtl4EncoderBindings::default());
+            } else {
+                capturer
+                    .note_blocker("Metal 4 command buffer was not created through a captured call");
+            }
+        });
+        install_mtl4_compute_encoder(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_end_encoding(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "endEncoding",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        if let Some(owner) = capturer.encoder_owner.remove(&(this as usize)) {
+            hook::push_encoder_command(capturer, owner, md::Command::EndEncoding);
+        }
+        capturer.mtl4_bindings.remove(&(this as usize));
+    });
+}
+
+fn install_argument_table(table: *mut AnyObject) {
+    let _ = hook::install_optional(
+        table,
+        "setResource:atBufferIndex:",
+        sel!(setResource:atBufferIndex:),
+        replacement_argument_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        table,
+        "setAddress:atIndex:",
+        sel!(setAddress:atIndex:),
+        replacement_argument_address as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        table,
+        "setAddress:attributeStride:atIndex:",
+        sel!(setAddress:attributeStride:atIndex:),
+        replacement_argument_address_stride as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        table,
+        "setTexture:atIndex:",
+        sel!(setTexture:atIndex:),
+        replacement_argument_texture as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        table,
+        "setSamplerState:atIndex:",
+        sel!(setSamplerState:atIndex:),
+        replacement_argument_sampler as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_argument_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    resource_id: MTLResourceID,
+    index: usize,
+) {
+    let call = orig!(
+        "setResource:atBufferIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLResourceID, usize)
+    );
+    unsafe { call(this, sel, resource_id, index) };
+    let raw = metadata::resource_id_raw(resource_id);
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::ArgumentTable) else {
+            capturer.note_blocker("Metal 4 argument table was not created through a captured call");
+            return;
+        };
+        let binding = if raw == 0 {
+            md::ArgumentBufferBinding::Cleared
+        } else {
+            match metadata::resolve_resource_id(capturer, raw) {
+                Some((buffer, ObjectKind::Buffer)) => {
+                    md::ArgumentBufferBinding::Resource { buffer }
+                }
+                Some(_) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound resource 0x{raw:x} which is not a buffer"
+                    ));
+                    md::ArgumentBufferBinding::Cleared
+                }
+                None => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound uncaptured resource id 0x{raw:x}"
+                    ));
+                    md::ArgumentBufferBinding::Cleared
+                }
+            }
+        };
+        if let Ok(index) = u32::try_from(index)
+            && let Some(runtime) = capturer.argument_table_runtime.get_mut(&table)
+        {
+            runtime.buffers.insert(index, binding);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_argument_address(
+    this: *mut AnyObject,
+    sel: Sel,
+    address: u64,
+    index: usize,
+) {
+    let call = orig!(
+        "setAddress:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u64, usize)
+    );
+    unsafe { call(this, sel, address, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::ArgumentTable) else {
+            capturer.note_blocker("Metal 4 argument table was not created through a captured call");
+            return;
+        };
+        let binding = if address == 0 {
+            md::ArgumentBufferBinding::Cleared
+        } else {
+            match metadata::resolve_buffer_address(capturer, address) {
+                Some((buffer, offset)) => md::ArgumentBufferBinding::Address {
+                    buffer,
+                    offset,
+                    attribute_stride: None,
+                },
+                None => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound GPU address 0x{address:x} outside captured buffers"
+                    ));
+                    md::ArgumentBufferBinding::Cleared
+                }
+            }
+        };
+        if let Ok(index) = u32::try_from(index)
+            && let Some(runtime) = capturer.argument_table_runtime.get_mut(&table)
+        {
+            runtime.buffers.insert(index, binding);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_argument_address_stride(
+    this: *mut AnyObject,
+    sel: Sel,
+    address: u64,
+    stride: usize,
+    index: usize,
+) {
+    let call = orig!(
+        "setAddress:attributeStride:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u64, usize, usize)
+    );
+    unsafe { call(this, sel, address, stride, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::ArgumentTable) else {
+            capturer.note_blocker("Metal 4 argument table was not created through a captured call");
+            return;
+        };
+        let binding = if address == 0 {
+            md::ArgumentBufferBinding::Cleared
+        } else {
+            match metadata::resolve_buffer_address(capturer, address) {
+                Some((buffer, offset)) => md::ArgumentBufferBinding::Address {
+                    buffer,
+                    offset,
+                    attribute_stride: Some(stride as u64),
+                },
+                None => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound GPU address 0x{address:x} outside captured buffers"
+                    ));
+                    md::ArgumentBufferBinding::Cleared
+                }
+            }
+        };
+        if let Ok(index) = u32::try_from(index)
+            && let Some(runtime) = capturer.argument_table_runtime.get_mut(&table)
+        {
+            runtime.buffers.insert(index, binding);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_argument_texture(
+    this: *mut AnyObject,
+    sel: Sel,
+    resource_id: MTLResourceID,
+    index: usize,
+) {
+    let call = orig!(
+        "setTexture:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLResourceID, usize)
+    );
+    unsafe { call(this, sel, resource_id, index) };
+    let raw = metadata::resource_id_raw(resource_id);
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::ArgumentTable) else {
+            capturer.note_blocker("Metal 4 argument table was not created through a captured call");
+            return;
+        };
+        let texture = if raw == 0 {
+            None
+        } else {
+            match metadata::resolve_resource_id(capturer, raw) {
+                Some((texture, ObjectKind::Texture)) => Some(texture),
+                Some(_) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound texture id 0x{raw:x} which is not a texture"
+                    ));
+                    None
+                }
+                None => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound uncaptured texture id 0x{raw:x}"
+                    ));
+                    None
+                }
+            }
+        };
+        if let Ok(index) = u32::try_from(index)
+            && let Some(runtime) = capturer.argument_table_runtime.get_mut(&table)
+        {
+            runtime.textures.insert(index, texture);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_argument_sampler(
+    this: *mut AnyObject,
+    sel: Sel,
+    resource_id: MTLResourceID,
+    index: usize,
+) {
+    let call = orig!(
+        "setSamplerState:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLResourceID, usize)
+    );
+    unsafe { call(this, sel, resource_id, index) };
+    let raw = metadata::resource_id_raw(resource_id);
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::ArgumentTable) else {
+            capturer.note_blocker("Metal 4 argument table was not created through a captured call");
+            return;
+        };
+        let sampler = if raw == 0 {
+            None
+        } else {
+            match metadata::resolve_resource_id(capturer, raw) {
+                Some((sampler, ObjectKind::Sampler)) => Some(sampler),
+                Some(_) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound sampler id 0x{raw:x} which is not a sampler"
+                    ));
+                    None
+                }
+                None => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 argument table #{table} bound uncaptured sampler id 0x{raw:x}"
+                    ));
+                    None
+                }
+            }
+        };
+        if let Ok(index) = u32::try_from(index)
+            && let Some(runtime) = capturer.argument_table_runtime.get_mut(&table)
+        {
+            runtime.samplers.insert(index, sampler);
+        }
+    });
+}
+
+fn install_compiler(compiler: *mut AnyObject) {
+    let _ = hook::install_optional(
+        compiler,
+        "newLibraryWithDescriptor:error:",
+        sel!(newLibraryWithDescriptor:error:),
+        replacement_compiler_library as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:",
+        sel!(newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:),
+        replacement_compiler_render_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newRenderPipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:",
+        sel!(newRenderPipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:),
+        replacement_compiler_render_pipeline_linking as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newComputePipelineStateWithDescriptor:compilerTaskOptions:error:",
+        sel!(newComputePipelineStateWithDescriptor:compilerTaskOptions:error:),
+        replacement_compiler_compute_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:",
+        sel!(newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:),
+        replacement_compiler_compute_pipeline_linking as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newRenderPipelineStateBySpecializationWithDescriptor:pipeline:error:",
+        sel!(newRenderPipelineStateBySpecializationWithDescriptor:pipeline:error:),
+        replacement_compiler_specialized_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newLibraryWithDescriptor:completionHandler:",
+        sel!(newLibraryWithDescriptor:completionHandler:),
+        replacement_compiler_library_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newRenderPipelineStateWithDescriptor:compilerTaskOptions:completionHandler:",
+        sel!(newRenderPipelineStateWithDescriptor:compilerTaskOptions:completionHandler:),
+        replacement_compiler_render_pipeline_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newComputePipelineStateWithDescriptor:compilerTaskOptions:completionHandler:",
+        sel!(newComputePipelineStateWithDescriptor:compilerTaskOptions:completionHandler:),
+        replacement_compiler_compute_pipeline_async as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_library(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newLibraryWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        let source = metadata::mtl4_library_source(descriptor);
+        state::observe(|capturer| {
+            match source {
+            Some(data) => {
+                metadata::register_library(capturer, result, true, data);
+            }
+            None => capturer.note_blocker(
+                "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
+            ),
+        }
+        });
+        hook::install_library(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    task_options: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, task_options, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::mtl4_render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    metadata::register_render_pipeline(capturer, result, desc);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 render pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_linking(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+    task_options: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, linking, task_options, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if !linking.is_null() {
+                capturer.note_blocker(
+                    "Metal 4 render pipeline dynamic linking descriptors are not captured yet",
+                );
+            }
+            match metadata::mtl4_render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    metadata::register_render_pipeline(capturer, result, desc);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 render pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    task_options: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newComputePipelineStateWithDescriptor:compilerTaskOptions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, task_options, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::mtl4_compute_pipeline_function(capturer, descriptor) {
+                Ok(function) => {
+                    metadata::register_compute_pipeline(capturer, result, function);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 compute pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_linking(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+    task_options: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, linking, task_options, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if !linking.is_null() {
+                capturer.note_blocker(
+                    "Metal 4 compute pipeline dynamic linking descriptors are not captured yet",
+                );
+            }
+            match metadata::mtl4_compute_pipeline_function(capturer, descriptor) {
+                Ok(function) => {
+                    metadata::register_compute_pipeline(capturer, result, function);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 compute pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    pipeline: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateBySpecializationWithDescriptor:pipeline:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, pipeline, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::mtl4_render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    metadata::register_render_pipeline(capturer, result, desc);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal 4 specialized render pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_library_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newLibraryWithDescriptor:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    state::observe(|capturer| {
+        capturer.note_blocker("Metal 4 asynchronous library compilation is not captured yet");
+    });
+    unsafe { call(this, sel, descriptor, completion) }
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    task_options: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateWithDescriptor:compilerTaskOptions:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    state::observe(|capturer| {
+        capturer
+            .note_blocker("Metal 4 asynchronous render pipeline compilation is not captured yet");
+    });
+    unsafe { call(this, sel, descriptor, task_options, completion) }
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    task_options: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newComputePipelineStateWithDescriptor:compilerTaskOptions:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    state::observe(|capturer| {
+        capturer
+            .note_blocker("Metal 4 asynchronous compute pipeline compilation is not captured yet");
+    });
+    unsafe { call(this, sel, descriptor, task_options, completion) }
+}
+
+fn flush_argument_tables(capturer: &mut Capturer, owner: usize, encoder: usize) {
+    let Some(bindings) = capturer.mtl4_bindings.get(&encoder).copied() else {
+        return;
+    };
+    let mut seen = BTreeSet::new();
+    let mut tables = Vec::new();
+    for table in bindings
+        .render
+        .into_iter()
+        .flatten()
+        .chain(bindings.compute)
+    {
+        if seen.insert(table) {
+            tables.push(table);
+        }
+    }
+    for table in tables {
+        if let Some(state) = capturer.argument_table_state(table) {
+            hook::push_encoder_command(
+                capturer,
+                owner,
+                md::Command::SetArgumentTableState { table, state },
+            );
+        }
+    }
+}
+
+fn resolve_index_buffer(capturer: &mut Capturer, address: u64) -> (Option<ObjectId>, u64) {
+    if address == 0 {
+        return (None, 0);
+    }
+    match metadata::resolve_buffer_address(capturer, address) {
+        Some((buffer, offset)) => (Some(buffer), offset),
+        None => {
+            capturer.note_blocker(format!(
+                "Metal 4 indexed draw used GPU address 0x{address:x} outside captured buffers"
+            ));
+            (None, 0)
+        }
+    }
+}
+
+fn resolve_indirect_buffer(
+    capturer: &mut Capturer,
+    address: u64,
+    label: &str,
+) -> Option<(ObjectId, u64)> {
+    if address == 0 {
+        capturer.note_blocker(format!(
+            "Metal 4 {label} used a null indirect buffer address"
+        ));
+        return None;
+    }
+    match metadata::resolve_buffer_address(capturer, address) {
+        Some(resolved) => Some(resolved),
+        None => {
+            capturer.note_blocker(format!(
+                "Metal 4 {label} used GPU address 0x{address:x} outside captured buffers"
+            ));
+            None
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_commit(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffers: *const *mut AnyObject,
+    count: usize,
+) {
+    let call = orig!(
+        "commit:count:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
+    );
+    mtl4_commit(
+        this,
+        sel,
+        buffers,
+        count,
+        None,
+        |this, sel, buffers, count, _| unsafe { call(this, sel, buffers, count) },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_commit_options(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffers: *const *mut AnyObject,
+    count: usize,
+    options: *mut AnyObject,
+) {
+    let call = orig!(
+        "commit:count:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *const *mut AnyObject,
+            usize,
+            *mut AnyObject,
+        )
+    );
+    mtl4_commit(
+        this,
+        sel,
+        buffers,
+        count,
+        Some(options),
+        |this, sel, buffers, count, options| unsafe {
+            call(
+                this,
+                sel,
+                buffers,
+                count,
+                options.unwrap_or(std::ptr::null_mut()),
+            )
+        },
+    );
+}
+
+type FinishFrame = (u32, usize, Vec<(ObjectId, md::ResourceKind, usize)>);
+
+struct CommitPlan {
+    frame: u32,
+    device: usize,
+    commands: Vec<md::Command>,
+    command_stacks: Vec<u32>,
+    indirect_commands: Vec<(ObjectId, Vec<Vec<md::IndirectCommand>>)>,
+    new_resources: Vec<(ObjectId, md::ResourceKind, usize)>,
+}
+
+fn mtl4_commit(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffers: *const *mut AnyObject,
+    count: usize,
+    options: Option<*mut AnyObject>,
+    call: impl FnOnce(*mut AnyObject, Sel, *const *mut AnyObject, usize, Option<*mut AnyObject>),
+) {
+    let pointers: Vec<usize> = if buffers.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(buffers, count) }
+            .iter()
+            .map(|pointer| *pointer as usize)
+            .collect()
+    };
+    let mut plan: Option<CommitPlan> = None;
+    state::observe(|capturer| {
+        if pointers.is_empty() {
+            return;
+        }
+        let mut commands = Vec::new();
+        let mut command_stacks = Vec::new();
+        let mut saw_pending = false;
+        for pointer in &pointers {
+            if let Some(pending) = capturer.pending.get(pointer).cloned() {
+                saw_pending = true;
+                commands.extend(pending.commands);
+                command_stacks.extend(pending.command_stacks);
+            }
+        }
+        if !saw_pending || commands.is_empty() {
+            return;
+        }
+        let frame = capturer.frames_presented.saturating_add(1);
+        if frame < capturer.first_frame || frame > capturer.last_frame {
+            return;
+        }
+        let mut ids = BTreeSet::new();
+        for command in &commands {
+            hook::collect_resource_ids(command, &mut ids);
+        }
+        let mut indirect_commands = Vec::new();
+        for command in &commands {
+            let md::Command::ExecuteIndirect { buffer, .. } = command else {
+                continue;
+            };
+            if indirect_commands
+                .iter()
+                .any(|(id, _): &(ObjectId, Vec<Vec<md::IndirectCommand>>)| id == buffer)
+            {
+                continue;
+            }
+            let slots = capturer
+                .indirect_commands
+                .get(buffer)
+                .map(|commands| {
+                    let max_slot = commands.keys().next_back().copied();
+                    let mut slots = max_slot
+                        .map(|max| vec![Vec::new(); max as usize + 1])
+                        .unwrap_or_default();
+                    for (slot, commands) in commands {
+                        for command in commands {
+                            hook::collect_indirect_resources(command, &mut ids);
+                        }
+                        if let Some(entry) = slots.get_mut(*slot as usize) {
+                            *entry = commands.clone();
+                        }
+                    }
+                    slots
+                })
+                .unwrap_or_default();
+            indirect_commands.push((*buffer, slots));
+        }
+        let mut new_resources = Vec::new();
+        for id in ids {
+            let (Some(kind), Some(pointer)) = (
+                capturer.resource_kinds.get(&id).cloned(),
+                capturer.resource_ptrs.get(&id).copied(),
+            ) else {
+                continue;
+            };
+            let already = capturer
+                .frame_capture
+                .as_ref()
+                .is_some_and(|active| active.resource_ids.contains(&id));
+            if !already {
+                new_resources.push((id, kind, pointer));
+            }
+        }
+        plan = Some(CommitPlan {
+            frame,
+            device: capturer.device_ptr,
+            commands,
+            command_stacks,
+            indirect_commands,
+            new_resources,
+        });
+    });
+    let mut start_snapshot: Option<snapshot::Snapshot> = None;
+    let mut start_failed = false;
+    if let Some(plan_ref) = plan.as_ref()
+        && !plan_ref.new_resources.is_empty()
+    {
+        let queue = snapshot_queue();
+        if queue.is_null() {
+            state::fail_all(
+                "Metal 4 capture could not create a legacy snapshot queue on this device",
+            );
+            start_failed = true;
+        } else {
+            match snapshot::snapshot(
+                plan_ref.device as *mut AnyObject,
+                queue,
+                &plan_ref.new_resources,
+            ) {
+                Ok(snapshot) => start_snapshot = Some(snapshot),
+                Err(message) => {
+                    state::fail_all(&format!("Metal capture start snapshot failed: {message}"));
+                    start_failed = true;
+                }
+            }
+        }
+    }
+    call(this, sel, buffers, count, options);
+    if let Some(plan_ref) = plan.as_ref()
+        && !start_failed
+    {
+        if let Err(message) = wait_queue_completion(this, plan_ref.device) {
+            state::fail_all(&format!("Metal 4 capture wait failed: {message}"));
+        }
+        let snapshot = start_snapshot.take();
+        let commands = plan_ref.commands.clone();
+        let command_stacks = plan_ref.command_stacks.clone();
+        let indirect_commands = plan_ref.indirect_commands.clone();
+        let new_resources = plan_ref.new_resources.clone();
+        let frame = plan_ref.frame;
+        state::observe(|capturer| {
+            let (blockers, contents) = match snapshot {
+                Some(snapshot) => (snapshot.blockers, snapshot.contents),
+                None => (Vec::new(), BTreeMap::new()),
+            };
+            for blocker in blockers {
+                capturer.note_blocker(blocker);
+            }
+            let existing_frame = capturer.frame_capture.as_ref().map(|active| active.frame);
+            if let Some(existing_frame) = existing_frame
+                && existing_frame != frame
+            {
+                capturer.fail(format!(
+                    "Metal capture mixed command buffers of frame {existing_frame} into frame {frame}"
+                ));
+                return;
+            }
+            let mut changed = Vec::new();
+            let active = capturer.frame_capture.get_or_insert_with(|| FrameCapture {
+                frame,
+                ..FrameCapture::default()
+            });
+            active.commands.extend(commands);
+            active.command_stacks.extend(command_stacks);
+            active.start_contents.extend(contents);
+            for entry in new_resources {
+                active.resource_ids.insert(entry.0);
+                active.resources.push(entry);
+            }
+            for (buffer, slots) in indirect_commands {
+                if active
+                    .indirect_commands
+                    .get(&buffer)
+                    .is_some_and(|existing| *existing != slots)
+                {
+                    changed.push(buffer);
+                }
+                active.indirect_commands.insert(buffer, slots);
+            }
+            for buffer in changed {
+                capturer.note_blocker(format!(
+                    "Metal indirect command buffer {} changed between command buffers of frame {frame}; replay uses the last encoded contents",
+                    buffer.raw()
+                ));
+            }
+        });
+    }
+    state::observe(|capturer| {
+        for pointer in &pointers {
+            capturer.pending.remove(pointer);
+        }
+    });
+}
+
+fn snapshot_queue() -> *mut AnyObject {
+    let mut queue = 0usize;
+    state::observe(|capturer| {
+        if capturer.snapshot_queue == 0 && capturer.device_ptr != 0 {
+            let device = capturer.device_ptr as *mut AnyObject;
+            let imp = hook::original_imp("newCommandQueue", device);
+            let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject =
+                unsafe { std::mem::transmute(imp) };
+            let created = unsafe { call(device, sel!(newCommandQueue)) };
+            if !created.is_null() {
+                hook::install_queue(created);
+                metadata::retain(capturer, created);
+                capturer.snapshot_queue = created as usize;
+            }
+        }
+        queue = capturer.snapshot_queue;
+    });
+    queue as *mut AnyObject
+}
+
+fn wait_queue_completion(queue: *mut AnyObject, device: usize) -> Result<(), String> {
+    if device == 0 {
+        return Err("Metal 4 capture has no device pointer".to_owned());
+    }
+    let device = unsafe { &*(device as *const ProtocolObject<dyn objc2_metal::MTLDevice>) };
+    let event = device
+        .newSharedEvent()
+        .ok_or_else(|| "Metal 4 capture could not create a shared event".to_owned())?;
+    let queue = unsafe { &*(queue as *const ProtocolObject<dyn MTL4CommandQueue>) };
+    let event_ref: &ProtocolObject<dyn MTLEvent> = event.as_ref();
+    queue.signalEvent_value(event_ref, 1);
+    if !event.waitUntilSignaledValue_timeoutMS(1, 60_000) {
+        return Err("Metal 4 queue completion timed out".to_owned());
+    }
+    Ok(())
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
+    this: *mut AnyObject,
+    sel: Sel,
+    drawable: *mut AnyObject,
+) {
+    let call = orig!(
+        "signalDrawable:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, drawable) };
+    let mut needs_finish = false;
+    state::observe(|capturer| {
+        if drawable.is_null() {
+            return;
+        }
+        let frame = capturer.frames_presented.saturating_add(1);
+        if frame < capturer.first_frame || frame > capturer.last_frame {
+            capturer.frames_presented = frame;
+            return;
+        }
+        let drawable_object = unsafe { &*(drawable as *const ProtocolObject<dyn CAMetalDrawable>) };
+        let texture = drawable_object.texture();
+        let texture_pointer = metadata::raw_pointer(&*texture);
+        let texture_id = metadata::register_texture(capturer, texture_pointer);
+        if capturer
+            .frame_capture
+            .as_ref()
+            .is_some_and(|active| active.frame != frame)
+        {
+            let found = capturer
+                .frame_capture
+                .as_ref()
+                .map(|active| active.frame)
+                .unwrap_or(frame);
+            capturer.fail(format!(
+                "Metal 4 capture expected frame {frame} but found frame {found}"
+            ));
+            return;
+        }
+        let active = capturer.frame_capture.get_or_insert_with(|| FrameCapture {
+            frame,
+            ..FrameCapture::default()
+        });
+        active.present_texture = Some(texture_id);
+        needs_finish = true;
+    });
+    if !needs_finish {
+        return;
+    }
+    let mut finish: Option<FinishFrame> = None;
+    state::observe(|capturer| {
+        if let Some(active) = capturer.frame_capture.as_ref()
+            && active.present_texture.is_some()
+        {
+            finish = Some((active.frame, capturer.device_ptr, active.resources.clone()));
+        }
+    });
+    let Some((frame, device, resources)) = finish else {
+        state::fail_all("Metal 4 capture lost the active frame before its end snapshot");
+        return;
+    };
+    let queue = snapshot_queue();
+    if queue.is_null() {
+        state::fail_all("Metal 4 capture could not create a snapshot queue");
+        return;
+    }
+    match snapshot::snapshot(device as *mut AnyObject, queue, &resources) {
+        Ok(end_snapshot) => {
+            state::observe(|capturer| {
+                for blocker in &end_snapshot.blockers {
+                    capturer.note_blocker(blocker.clone());
+                }
+                let Some(active) = capturer.frame_capture.take() else {
+                    capturer.fail("Metal 4 capture lost the active frame while emitting it");
+                    return;
+                };
+                let Some(present) = active.present_texture else {
+                    capturer.fail("Metal 4 capture frame has no presented texture");
+                    return;
+                };
+                capturer.record(md::Record::FrameBegin(frame));
+                capturer.record(md::Record::Commands {
+                    frame,
+                    commands: active.commands,
+                });
+                if active.command_stacks.iter().any(|stack| *stack != 0) {
+                    capturer.record(md::Record::EventStacks {
+                        frame,
+                        first: 1,
+                        stacks: active.command_stacks,
+                    });
+                }
+                for (buffer, slots) in active.indirect_commands {
+                    capturer.record(md::Record::IndirectCommands {
+                        frame,
+                        buffer,
+                        slots,
+                    });
+                }
+                capturer.record(md::Record::Present {
+                    frame,
+                    texture: present,
+                });
+                for (resource, data) in &active.start_contents {
+                    if !data.is_empty() {
+                        capturer.record(md::Record::Content {
+                            frame,
+                            stage: ContentStage::Start,
+                            resource: *resource,
+                            data: data.clone(),
+                        });
+                    }
+                }
+                for (resource, data) in &end_snapshot.contents {
+                    if !data.is_empty() {
+                        capturer.record(md::Record::Content {
+                            frame,
+                            stage: ContentStage::End,
+                            resource: *resource,
+                            data: data.clone(),
+                        });
+                    }
+                }
+                capturer.record(md::Record::FrameEnd(frame));
+                capturer.frames_presented = frame;
+                if frame == capturer.last_frame {
+                    let _ = capturer.flush();
+                }
+            });
+        }
+        Err(message) => {
+            state::fail_all(&format!("Metal 4 capture end snapshot failed: {message}"));
+        }
+    }
+}
+
+fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
+    let _ = hook::install_optional(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_mtl4_end_encoding as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setRenderPipelineState:",
+        sel!(setRenderPipelineState:),
+        replacement_mtl4_set_render_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setViewport:",
+        sel!(setViewport:),
+        replacement_mtl4_set_viewport as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setScissorRect:",
+        sel!(setScissorRect:),
+        replacement_mtl4_set_scissor as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setDepthStencilState:",
+        sel!(setDepthStencilState:),
+        replacement_mtl4_set_depth_stencil as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setBlendColorRed:green:blue:alpha:",
+        sel!(setBlendColorRed:green:blue:alpha:),
+        replacement_mtl4_set_blend_color as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setCullMode:",
+        sel!(setCullMode:),
+        replacement_mtl4_set_cull_mode as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setFrontFacingWinding:",
+        sel!(setFrontFacingWinding:),
+        replacement_mtl4_set_winding as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setTriangleFillMode:",
+        sel!(setTriangleFillMode:),
+        replacement_mtl4_set_fill_mode as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setDepthClipMode:",
+        sel!(setDepthClipMode:),
+        replacement_mtl4_set_depth_clip as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setDepthBias:slopeScale:clamp:",
+        sel!(setDepthBias:slopeScale:clamp:),
+        replacement_mtl4_set_depth_bias as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setStencilReferenceValue:",
+        sel!(setStencilReferenceValue:),
+        replacement_mtl4_set_stencil_reference as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setStencilFrontReferenceValue:backReferenceValue:",
+        sel!(setStencilFrontReferenceValue:backReferenceValue:),
+        replacement_mtl4_set_stencil_front_back as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setVisibilityResultMode:offset:",
+        sel!(setVisibilityResultMode:offset:),
+        replacement_mtl4_set_visibility as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setArgumentTable:atStages:",
+        sel!(setArgumentTable:atStages:),
+        replacement_mtl4_render_argument_table as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawPrimitives:vertexStart:vertexCount:",
+        sel!(drawPrimitives:vertexStart:vertexCount:),
+        replacement_mtl4_draw as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+        sel!(drawPrimitives:vertexStart:vertexCount:instanceCount:),
+        replacement_mtl4_draw_instanced as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+        sel!(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:),
+        replacement_mtl4_draw_base as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:",
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:),
+        replacement_mtl4_draw_indexed as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:",
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:),
+        replacement_mtl4_draw_indexed_instanced as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:",
+        sel!(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:),
+        replacement_mtl4_draw_indexed_base as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawPrimitives:indirectBuffer:",
+        sel!(drawPrimitives:indirectBuffer:),
+        replacement_mtl4_draw_indirect as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:",
+        sel!(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:),
+        replacement_mtl4_draw_indexed_indirect as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        sel!(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        replacement_mtl4_draw_mesh_threadgroups as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        sel!(drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        replacement_mtl4_draw_mesh_threads as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        sel!(drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        replacement_mtl4_draw_mesh_indirect as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "dispatchThreadsPerTile:",
+        sel!(dispatchThreadsPerTile:),
+        replacement_mtl4_dispatch_tile as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "executeCommandsInBuffer:withRange:",
+        sel!(executeCommandsInBuffer:withRange:),
+        replacement_mtl4_execute_range as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "executeCommandsInBuffer:indirectBuffer:",
+        sel!(executeCommandsInBuffer:indirectBuffer:),
+        replacement_mtl4_execute_buffer as *const () as usize,
+    );
+}
+
+fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
+    let _ = hook::install_optional(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_mtl4_end_encoding as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setComputePipelineState:",
+        sel!(setComputePipelineState:),
+        replacement_mtl4_set_compute_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setArgumentTable:",
+        sel!(setArgumentTable:),
+        replacement_mtl4_compute_argument_table as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setThreadgroupMemoryLength:atIndex:",
+        sel!(setThreadgroupMemoryLength:atIndex:),
+        replacement_mtl4_threadgroup_memory as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "dispatchThreadgroups:threadsPerThreadgroup:",
+        sel!(dispatchThreadgroups:threadsPerThreadgroup:),
+        replacement_mtl4_dispatch_threadgroups as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "dispatchThreads:threadsPerThreadgroup:",
+        sel!(dispatchThreads:threadsPerThreadgroup:),
+        replacement_mtl4_dispatch_threads as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:",
+        sel!(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:),
+        replacement_mtl4_dispatch_threadgroups_indirect as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "dispatchThreadsWithIndirectBuffer:",
+        sel!(dispatchThreadsWithIndirectBuffer:),
+        replacement_mtl4_dispatch_threads_indirect as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+        sel!(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:),
+        replacement_mtl4_copy_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "fillBuffer:range:value:",
+        sel!(fillBuffer:range:value:),
+        replacement_mtl4_fill_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "executeCommandsInBuffer:withRange:",
+        sel!(executeCommandsInBuffer:withRange:),
+        replacement_mtl4_execute_range as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "executeCommandsInBuffer:indirectBuffer:",
+        sel!(executeCommandsInBuffer:indirectBuffer:),
+        replacement_mtl4_execute_buffer as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = orig!(
+        "setRenderPipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    hook::with_encoder(this, |capturer, owner| {
+        let resource = hook::resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::RenderPipeline,
+            "render pipeline state",
+        );
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetRenderPipelineState(resource),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_compute_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = orig!(
+        "setComputePipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    hook::with_encoder(this, |capturer, owner| {
+        let resource = hook::resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::ComputePipeline,
+            "compute pipeline state",
+        );
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetComputePipelineState(resource),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_viewport(
+    this: *mut AnyObject,
+    sel: Sel,
+    viewport: MTLViewport,
+) {
+    let call = orig!(
+        "setViewport:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLViewport)
+    );
+    unsafe { call(this, sel, viewport) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetViewport(md::Viewport {
+                origin_x: viewport.originX,
+                origin_y: viewport.originY,
+                width: viewport.width,
+                height: viewport.height,
+                znear: viewport.znear,
+                zfar: viewport.zfar,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_scissor(
+    this: *mut AnyObject,
+    sel: Sel,
+    rect: MTLScissorRect,
+) {
+    let call = orig!(
+        "setScissorRect:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLScissorRect)
+    );
+    unsafe { call(this, sel, rect) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetScissorRect(md::ScissorRect {
+                x: rect.x as u64,
+                y: rect.y as u64,
+                width: rect.width as u64,
+                height: rect.height as u64,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_depth_stencil(
+    this: *mut AnyObject,
+    sel: Sel,
+    state: *mut AnyObject,
+) {
+    let call = orig!(
+        "setDepthStencilState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, state) };
+    hook::with_encoder(this, |capturer, owner| {
+        let id = hook::resource_option(
+            capturer,
+            state,
+            ObjectKind::DepthStencilState,
+            "depth stencil state",
+        );
+        hook::push_encoder_command(capturer, owner, md::Command::SetDepthStencilState(id));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_blend_color(
+    this: *mut AnyObject,
+    sel: Sel,
+    red: f32,
+    green: f32,
+    blue: f32,
+    alpha: f32,
+) {
+    let call = orig!(
+        "setBlendColorRed:green:blue:alpha:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32, f32, f32, f32)
+    );
+    unsafe { call(this, sel, red, green, blue, alpha) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetBlendColor([red, green, blue, alpha]),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_cull_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = orig!(
+        "setCullMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(capturer, owner, md::Command::SetCullMode(mode as u32));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_winding(
+    this: *mut AnyObject,
+    sel: Sel,
+    winding: usize,
+) {
+    let call = orig!(
+        "setFrontFacingWinding:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, winding) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetFrontFacingWinding(winding as u32),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_fill_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = orig!(
+        "setTriangleFillMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetTriangleFillMode(mode as u32),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_depth_clip(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = orig!(
+        "setDepthClipMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(capturer, owner, md::Command::SetDepthClipMode(mode as u32));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_depth_bias(
+    this: *mut AnyObject,
+    sel: Sel,
+    depth_bias: f32,
+    slope_scale: f32,
+    clamp: f32,
+) {
+    let call = orig!(
+        "setDepthBias:slopeScale:clamp:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32, f32, f32)
+    );
+    unsafe { call(this, sel, depth_bias, slope_scale, clamp) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_stencil_reference(
+    this: *mut AnyObject,
+    sel: Sel,
+    value: u32,
+) {
+    let call = orig!(
+        "setStencilReferenceValue:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u32)
+    );
+    unsafe { call(this, sel, value) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetStencilReferenceValue(value),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_stencil_front_back(
+    this: *mut AnyObject,
+    sel: Sel,
+    front: u32,
+    back: u32,
+) {
+    let call = orig!(
+        "setStencilFrontReferenceValue:backReferenceValue:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u32, u32)
+    );
+    unsafe { call(this, sel, front, back) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetStencilFrontBackReferenceValue { front, back },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_set_visibility(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+    offset: usize,
+) {
+    let call = orig!(
+        "setVisibilityResultMode:offset:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, mode, offset) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetVisibilityResultMode {
+                mode: mode as u32,
+                offset: offset as u64,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_render_argument_table(
+    this: *mut AnyObject,
+    sel: Sel,
+    table: *mut AnyObject,
+    stages: usize,
+) {
+    let call = orig!(
+        "setArgumentTable:atStages:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, table, stages) };
+    hook::with_encoder(this, |capturer, owner| {
+        let table_id = hook::resource_option(
+            capturer,
+            table,
+            ObjectKind::ArgumentTable,
+            "render argument table",
+        );
+        let Some(table_id) = table_id else {
+            return;
+        };
+        if let Some(bindings) = capturer.mtl4_bindings.get_mut(&(this as usize)) {
+            for bit in 0..5usize {
+                if stages & (1 << bit) != 0 {
+                    bindings.render[bit] = Some(table_id);
+                }
+            }
+        }
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetRenderArgumentTable {
+                stages: stages as u32,
+                table: table_id,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_compute_argument_table(
+    this: *mut AnyObject,
+    sel: Sel,
+    table: *mut AnyObject,
+) {
+    let call = orig!(
+        "setArgumentTable:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, table) };
+    hook::with_encoder(this, |capturer, owner| {
+        let table_id = if table.is_null() {
+            None
+        } else {
+            hook::resource_option(
+                capturer,
+                table,
+                ObjectKind::ArgumentTable,
+                "compute argument table",
+            )
+        };
+        if let Some(bindings) = capturer.mtl4_bindings.get_mut(&(this as usize)) {
+            bindings.compute = table_id;
+        }
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetComputeArgumentTable(table_id),
+        );
+    });
+}
+
+fn push_draw(this: *mut AnyObject, command: md::Command) {
+    hook::with_encoder(this, |capturer, owner| {
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(capturer, owner, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+) {
+    let call = orig!(
+        "drawPrimitives:vertexStart:vertexCount:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, primitive_type, vertex_start, vertex_count) };
+    push_draw(
+        this,
+        md::Command::DrawPrimitives(md::DrawArguments {
+            primitive_type: primitive_type as u32,
+            vertex_start: vertex_start as u32,
+            vertex_count: vertex_count as u32,
+            instance_count: 1,
+            base_instance: 0,
+        }),
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_instanced(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+    instance_count: usize,
+) {
+    let call = orig!(
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+        )
+    };
+    push_draw(
+        this,
+        md::Command::DrawPrimitives(md::DrawArguments {
+            primitive_type: primitive_type as u32,
+            vertex_start: vertex_start as u32,
+            vertex_count: vertex_count as u32,
+            instance_count: instance_count as u32,
+            base_instance: 0,
+        }),
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_base(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    vertex_start: usize,
+    vertex_count: usize,
+    instance_count: usize,
+    base_instance: usize,
+) {
+    let call = orig!(
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, usize, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
+        )
+    };
+    push_draw(
+        this,
+        md::Command::DrawPrimitives(md::DrawArguments {
+            primitive_type: primitive_type as u32,
+            vertex_start: vertex_start as u32,
+            vertex_count: vertex_count as u32,
+            instance_count: instance_count as u32,
+            base_instance: base_instance as u32,
+        }),
+    );
+}
+
+fn draw_indexed_command(
+    capturer: &mut Capturer,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: u64,
+    instance_count: usize,
+    base_vertex: isize,
+    base_instance: usize,
+) -> md::Command {
+    let (index_buffer, index_buffer_offset) = resolve_index_buffer(capturer, index_buffer);
+    md::Command::DrawIndexedPrimitives(md::DrawIndexedArguments {
+        primitive_type: primitive_type as u32,
+        index_count: index_count as u32,
+        index_type: index_type as u32,
+        index_buffer,
+        index_buffer_offset,
+        instance_count: instance_count as u32,
+        base_vertex: base_vertex as i32,
+        base_instance: base_instance as u32,
+    })
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_indexed(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: u64,
+    index_buffer_length: usize,
+) {
+    let call = orig!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, u64, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_length,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let command = draw_indexed_command(
+            capturer,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            1,
+            0,
+            0,
+        );
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(capturer, owner, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_indexed_instanced(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: u64,
+    index_buffer_length: usize,
+    instance_count: usize,
+) {
+    let call = orig!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize, u64, usize, usize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_length,
+            instance_count,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let command = draw_indexed_command(
+            capturer,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            instance_count,
+            0,
+            0,
+        );
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(capturer, owner, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_indexed_base(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_count: usize,
+    index_type: usize,
+    index_buffer: u64,
+    index_buffer_length: usize,
+    instance_count: usize,
+    base_vertex: isize,
+    base_instance: usize,
+) {
+    let call = orig!(
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            u64,
+            usize,
+            usize,
+            isize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_length,
+            instance_count,
+            base_vertex,
+            base_instance,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let command = draw_indexed_command(
+            capturer,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            instance_count,
+            base_vertex,
+            base_instance,
+        );
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(capturer, owner, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    indirect_buffer: u64,
+) {
+    let call = orig!(
+        "drawPrimitives:indirectBuffer:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, u64)
+    );
+    unsafe { call(this, sel, primitive_type, indirect_buffer) };
+    hook::with_encoder(this, |capturer, owner| {
+        let Some((indirect_buffer, indirect_buffer_offset)) =
+            resolve_indirect_buffer(capturer, indirect_buffer, "indirect draw")
+        else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawPrimitivesIndirect {
+                primitive_type: primitive_type as u32,
+                indirect_buffer,
+                indirect_buffer_offset,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_indexed_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    primitive_type: usize,
+    index_type: usize,
+    index_buffer: u64,
+    index_buffer_length: usize,
+    indirect_buffer: u64,
+) {
+    let call = orig!(
+        "drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, u64, usize, u64)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            primitive_type,
+            index_type,
+            index_buffer,
+            index_buffer_length,
+            indirect_buffer,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let (index_buffer, index_buffer_offset) = resolve_index_buffer(capturer, index_buffer);
+        let Some((indirect_buffer, indirect_buffer_offset)) =
+            resolve_indirect_buffer(capturer, indirect_buffer, "indirect indexed draw")
+        else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawIndexedPrimitivesIndirect {
+                primitive_type: primitive_type as u32,
+                index_type: index_type as u32,
+                index_buffer,
+                index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_mesh_threadgroups(
+    this: *mut AnyObject,
+    sel: Sel,
+    threadgroups: MTLSize,
+    threads_per_object: MTLSize,
+    threads_per_mesh: MTLSize,
+) {
+    let call = orig!(
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLSize, MTLSize, MTLSize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            threadgroups,
+            threads_per_object,
+            threads_per_mesh,
+        )
+    };
+    push_draw(
+        this,
+        md::Command::DrawMeshThreadgroups {
+            threadgroups: [
+                threadgroups.width as u32,
+                threadgroups.height as u32,
+                threadgroups.depth as u32,
+            ],
+            threads_per_object: [
+                threads_per_object.width as u32,
+                threads_per_object.height as u32,
+                threads_per_object.depth as u32,
+            ],
+            threads_per_mesh: [
+                threads_per_mesh.width as u32,
+                threads_per_mesh.height as u32,
+                threads_per_mesh.depth as u32,
+            ],
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_mesh_threads(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads: MTLSize,
+    threads_per_object: MTLSize,
+    threads_per_mesh: MTLSize,
+) {
+    let call = orig!(
+        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLSize, MTLSize, MTLSize)
+    );
+    unsafe { call(this, sel, threads, threads_per_object, threads_per_mesh) };
+    push_draw(
+        this,
+        md::Command::DrawMeshThreads {
+            threads: [
+                threads.width as u32,
+                threads.height as u32,
+                threads.depth as u32,
+            ],
+            threads_per_object: [
+                threads_per_object.width as u32,
+                threads_per_object.height as u32,
+                threads_per_object.depth as u32,
+            ],
+            threads_per_mesh: [
+                threads_per_mesh.width as u32,
+                threads_per_mesh.height as u32,
+                threads_per_mesh.depth as u32,
+            ],
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_draw_mesh_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    indirect_buffer: u64,
+    threads_per_object: MTLSize,
+    threads_per_mesh: MTLSize,
+) {
+    let call = orig!(
+        "drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u64, MTLSize, MTLSize)
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            indirect_buffer,
+            threads_per_object,
+            threads_per_mesh,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let Some((indirect_buffer, indirect_buffer_offset)) =
+            resolve_indirect_buffer(capturer, indirect_buffer, "indirect mesh draw")
+        else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawMeshThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                threads_per_object: [
+                    threads_per_object.width as u32,
+                    threads_per_object.height as u32,
+                    threads_per_object.depth as u32,
+                ],
+                threads_per_mesh: [
+                    threads_per_mesh.width as u32,
+                    threads_per_mesh.height as u32,
+                    threads_per_mesh.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_dispatch_tile(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads_per_tile: MTLSize,
+) {
+    let call = orig!(
+        "dispatchThreadsPerTile:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLSize)
+    );
+    unsafe { call(this, sel, threads_per_tile) };
+    push_draw(
+        this,
+        md::Command::DispatchThreadsPerTile {
+            threads_per_tile: [
+                threads_per_tile.width as u32,
+                threads_per_tile.height as u32,
+                threads_per_tile.depth as u32,
+            ],
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_threadgroup_memory(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    index: usize,
+) {
+    let call = orig!(
+        "setThreadgroupMemoryLength:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, length, index) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetThreadgroupMemoryLength {
+                length: length as u64,
+                index: index as u32,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_dispatch_threadgroups(
+    this: *mut AnyObject,
+    sel: Sel,
+    groups: MTLSize,
+    threads: MTLSize,
+) {
+    let call = orig!(
+        "dispatchThreadgroups:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLSize, MTLSize)
+    );
+    unsafe { call(this, sel, groups, threads) };
+    push_draw(
+        this,
+        md::Command::DispatchThreadgroups {
+            groups: [
+                groups.width as u32,
+                groups.height as u32,
+                groups.depth as u32,
+            ],
+            threads_per_threadgroup: [
+                threads.width as u32,
+                threads.height as u32,
+                threads.depth as u32,
+            ],
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_dispatch_threads(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads: MTLSize,
+    threads_per_threadgroup: MTLSize,
+) {
+    let call = orig!(
+        "dispatchThreads:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLSize, MTLSize)
+    );
+    unsafe { call(this, sel, threads, threads_per_threadgroup) };
+    push_draw(
+        this,
+        md::Command::DispatchThreads {
+            threads: [
+                threads.width as u32,
+                threads.height as u32,
+                threads.depth as u32,
+            ],
+            threads_per_threadgroup: [
+                threads_per_threadgroup.width as u32,
+                threads_per_threadgroup.height as u32,
+                threads_per_threadgroup.depth as u32,
+            ],
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_dispatch_threadgroups_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    indirect_buffer: u64,
+    threads: MTLSize,
+) {
+    let call = orig!(
+        "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u64, MTLSize)
+    );
+    unsafe { call(this, sel, indirect_buffer, threads) };
+    hook::with_encoder(this, |capturer, owner| {
+        let Some((indirect_buffer, indirect_buffer_offset)) =
+            resolve_indirect_buffer(capturer, indirect_buffer, "indirect dispatch")
+        else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DispatchThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                threads_per_threadgroup: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_dispatch_threads_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    indirect_buffer: u64,
+) {
+    let call = orig!(
+        "dispatchThreadsWithIndirectBuffer:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u64)
+    );
+    unsafe { call(this, sel, indirect_buffer) };
+    hook::with_encoder(this, |capturer, owner| {
+        let Some((indirect_buffer, indirect_buffer_offset)) =
+            resolve_indirect_buffer(capturer, indirect_buffer, "indirect dispatch")
+        else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DispatchThreadsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_copy_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_offset: usize,
+    destination: *mut AnyObject,
+    destination_offset: usize,
+    size: usize,
+) {
+    let call = orig!(
+        "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_offset,
+            destination,
+            destination_offset,
+            size,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let source_id =
+            hook::resource_option(capturer, source, ObjectKind::Buffer, "copy source buffer");
+        let destination_id = hook::resource_option(
+            capturer,
+            destination,
+            ObjectKind::Buffer,
+            "copy destination buffer",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            hook::push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyBufferToBuffer {
+                    source,
+                    source_offset: source_offset as u64,
+                    destination,
+                    destination_offset: destination_offset as u64,
+                    size: size as u64,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_fill_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    range: NSRange,
+    value: u8,
+) {
+    let call = orig!(
+        "fillBuffer:range:value:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, NSRange, u8)
+    );
+    unsafe { call(this, sel, buffer, range, value) };
+    hook::with_encoder(this, |capturer, owner| {
+        if let Some(buffer_id) =
+            hook::resource_option(capturer, buffer, ObjectKind::Buffer, "fill buffer")
+        {
+            hook::push_encoder_command(
+                capturer,
+                owner,
+                md::Command::FillBuffer {
+                    buffer: buffer_id,
+                    location: range.location as u64,
+                    length: range.length as u64,
+                    value,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_execute_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    range: NSRange,
+) {
+    let call = orig!(
+        "executeCommandsInBuffer:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, NSRange)
+    );
+    unsafe { call(this, sel, buffer, range) };
+    hook::with_encoder(this, |capturer, owner| {
+        let buffer_id = hook::resource_option(
+            capturer,
+            buffer,
+            ObjectKind::IndirectCommandBuffer,
+            "indirect command buffer",
+        );
+        if let Some(buffer) = buffer_id {
+            flush_argument_tables(capturer, owner, this as usize);
+            hook::push_encoder_command(
+                capturer,
+                owner,
+                md::Command::ExecuteIndirect {
+                    buffer,
+                    range: md::IndirectRange::Range {
+                        location: u32::try_from(range.location).unwrap_or(u32::MAX),
+                        length: u32::try_from(range.length).unwrap_or(u32::MAX),
+                    },
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_execute_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    range_buffer: u64,
+) {
+    let call = orig!(
+        "executeCommandsInBuffer:indirectBuffer:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, u64)
+    );
+    unsafe { call(this, sel, buffer, range_buffer) };
+    hook::with_encoder(this, |capturer, owner| {
+        let buffer_id = hook::resource_option(
+            capturer,
+            buffer,
+            ObjectKind::IndirectCommandBuffer,
+            "indirect command buffer",
+        );
+        let Some(buffer) = buffer_id else {
+            return;
+        };
+        let Some((range_buffer, offset)) =
+            resolve_indirect_buffer(capturer, range_buffer, "indirect command range")
+        else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::ExecuteIndirect {
+                buffer,
+                range: md::IndirectRange::Buffer {
+                    buffer: range_buffer,
+                    offset,
+                },
+            },
+        );
+    });
+}

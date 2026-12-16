@@ -277,14 +277,14 @@ pub unsafe extern "system" fn create_image(
     }
     let created = unsafe { *image };
     let external_format = translate::image_external_format(&used);
-    let migration_format =
-        external_format.and_then(|external| {
-            match crate::android::migration_route(external, used.usage.as_raw()) {
-                crate::android::MigrationRoute::Copy { format }
-                | crate::android::MigrationRoute::Sampled { format } => Some(format),
-                crate::android::MigrationRoute::Unavailable => None,
-            }
-        });
+    let route = external_format
+        .map(|external| crate::android::migration_route(external, used.usage.as_raw()));
+    let migration_sampled = matches!(route, Some(crate::android::MigrationRoute::Sampled { .. }));
+    let migration_format = match route {
+        Some(crate::android::MigrationRoute::Copy { format })
+        | Some(crate::android::MigrationRoute::Sampled { format }) => Some(format),
+        _ => None,
+    };
     if let Some(format) = external_format
         && migration_format.is_none()
     {
@@ -327,10 +327,16 @@ pub unsafe extern "system" fn create_image(
         mutable: used.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
         owner: crate::state::Ownership::of(used.sharing_mode),
         android: None,
+        sampled_migration: if migration_sampled {
+            external_format
+        } else {
+            None
+        },
     };
     let mut image = translate::image(&used);
     image.external_properties = external_format.and_then(crate::android::properties);
     image.migration_format = migration_format;
+    image.migration_sampled = migration_sampled;
     state::register_object_shared(
         device,
         ObjectKind::Image,
@@ -3067,6 +3073,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             external_format: None,
             external_properties: None,
             migration_format: None,
+            migration_sampled: false,
             mip_levels: 1,
             array_layers: template.array_layers,
             samples: 1,
@@ -3117,6 +3124,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             mutable: false,
             owner: crate::state::Ownership::Unused,
             android: None,
+            sampled_migration: None,
         };
         let id = state::register_object_shared(device, ObjectKind::Image, handle, object, entry);
         state::register_swapchain_image_shared(swapchain, id);
@@ -3720,6 +3728,9 @@ fn audit_android_image(image: ObjectId, android: Option<crate::android::AndroidI
     let Some(Object::Image(model)) = state::object_clone_of(image) else {
         return;
     };
+    if model.migration_sampled {
+        return;
+    }
     if let Some(external) = model.external_format
         && model.migration_format.is_some()
     {

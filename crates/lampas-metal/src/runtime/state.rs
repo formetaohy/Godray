@@ -36,6 +36,42 @@ pub enum ObjectKind {
     ComputePipeline,
     DepthStencilState,
     Sampler,
+    ArgumentTable,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArgumentTableRuntime {
+    pub buffers: BTreeMap<u32, md::ArgumentBufferBinding>,
+    pub textures: BTreeMap<u32, Option<ObjectId>>,
+    pub samplers: BTreeMap<u32, Option<ObjectId>>,
+}
+
+impl ArgumentTableRuntime {
+    pub fn snapshot(&self) -> md::ArgumentTableState {
+        md::ArgumentTableState {
+            buffers: self
+                .buffers
+                .iter()
+                .map(|(index, binding)| (*index, *binding))
+                .collect(),
+            textures: self
+                .textures
+                .iter()
+                .map(|(index, texture)| (*index, *texture))
+                .collect(),
+            samplers: self
+                .samplers
+                .iter()
+                .map(|(index, sampler)| (*index, *sampler))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mtl4EncoderBindings {
+    pub render: [Option<ObjectId>; 5],
+    pub compute: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +123,9 @@ pub struct Capturer {
     pub failure: Option<String>,
     pub retained: Vec<RetainedObject>,
     pub stacks: BTreeMap<CallStack, u32>,
+    pub argument_table_runtime: BTreeMap<ObjectId, ArgumentTableRuntime>,
+    pub mtl4_bindings: BTreeMap<usize, Mtl4EncoderBindings>,
+    pub snapshot_queue: usize,
 }
 
 fn parse_frame_range(value: &str) -> Option<(u32, u32)> {
@@ -167,6 +206,9 @@ impl Capturer {
             failure: None,
             retained: Vec::new(),
             stacks: BTreeMap::new(),
+            argument_table_runtime: BTreeMap::new(),
+            mtl4_bindings: BTreeMap::new(),
+            snapshot_queue: 0,
         }))
     }
 
@@ -207,6 +249,12 @@ impl Capturer {
     pub fn lookup(&self, pointer: usize, kind: ObjectKind) -> Option<ObjectId> {
         let (id, existing) = self.objects.get(&pointer)?;
         (*existing == kind).then_some(*id)
+    }
+
+    pub fn argument_table_state(&self, table: ObjectId) -> Option<md::ArgumentTableState> {
+        self.argument_table_runtime
+            .get(&table)
+            .map(ArgumentTableRuntime::snapshot)
     }
 
     pub fn note_blocker(&mut self, message: impl Into<String>) {

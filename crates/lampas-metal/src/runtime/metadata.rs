@@ -3,13 +3,18 @@ use std::collections::BTreeMap;
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::sel;
 use objc2_foundation::{NSBundle, NSString, NSURL};
 use objc2_metal::{
-    MTLBuffer, MTLDepthStencilDescriptor, MTLDevice, MTLIndirectCommandBufferDescriptor,
+    MTL4ArgumentTableDescriptor, MTL4BlendState, MTL4ComputePipelineDescriptor,
+    MTL4IndirectCommandBufferSupportState, MTL4LibraryDescriptor, MTL4LibraryFunctionDescriptor,
+    MTL4RenderPassDescriptor, MTL4RenderPipelineDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
+    MTLDevice, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
     MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineDescriptor,
-    MTLResource, MTLSamplerDescriptor, MTLStencilDescriptor, MTLTexture, MTLVertexDescriptor,
+    MTLResource, MTLResourceID, MTLSamplerDescriptor, MTLSamplerState, MTLStencilDescriptor,
+    MTLTexture, MTLVertexDescriptor,
 };
 
 use super::hook;
@@ -527,6 +532,7 @@ pub fn render_pipeline_desc(
         alpha_to_coverage_enabled: descriptor.isAlphaToCoverageEnabled(),
         rasterization_enabled: descriptor.isRasterizationEnabled(),
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
+        support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
     })
 }
 
@@ -612,7 +618,28 @@ fn stencil_attachment(
 
 pub fn render_pass_desc(capturer: &mut Capturer, pointer: *mut AnyObject) -> md::RenderPassDesc {
     let descriptor = unsafe { render_pass_descriptor(pointer) };
-    let array = descriptor.colorAttachments();
+    pass_attachments(
+        capturer,
+        &descriptor.colorAttachments(),
+        &descriptor.depthAttachment(),
+        &descriptor.stencilAttachment(),
+        descriptor.renderTargetWidth() as u32,
+        descriptor.renderTargetHeight() as u32,
+        0,
+        0,
+    )
+}
+
+fn pass_attachments(
+    capturer: &mut Capturer,
+    array: &objc2_metal::MTLRenderPassColorAttachmentDescriptorArray,
+    depth: &MTLRenderPassDepthAttachmentDescriptor,
+    stencil: &MTLRenderPassStencilAttachmentDescriptor,
+    render_target_width: u32,
+    render_target_height: u32,
+    render_target_array_length: u32,
+    default_raster_sample_count: u32,
+) -> md::RenderPassDesc {
     let mut color_attachments = Vec::with_capacity(8);
     for index in 0..8usize {
         let attachment = unsafe { array.objectAtIndexedSubscript(index) };
@@ -621,15 +648,262 @@ pub fn render_pass_desc(capturer: &mut Capturer, pointer: *mut AnyObject) -> md:
     while matches!(color_attachments.last(), Some(None)) {
         color_attachments.pop();
     }
-    let depth = descriptor.depthAttachment();
-    let depth_attachment = depth_attachment(capturer, &depth);
-    let stencil = descriptor.stencilAttachment();
-    let stencil_attachment = stencil_attachment(capturer, &stencil);
+    let depth_attachment = depth_attachment(capturer, depth);
+    let stencil_attachment = stencil_attachment(capturer, stencil);
     md::RenderPassDesc {
         color_attachments,
         depth_attachment,
         stencil_attachment,
-        render_target_width: descriptor.renderTargetWidth() as u32,
-        render_target_height: descriptor.renderTargetHeight() as u32,
+        render_target_width,
+        render_target_height,
+        render_target_array_length,
+        default_raster_sample_count,
     }
+}
+
+pub fn mtl4_render_pass_desc(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> md::RenderPassDesc {
+    let descriptor = unsafe { &*(pointer as *const MTL4RenderPassDescriptor) };
+    let array = descriptor.colorAttachments();
+    let depth = descriptor.depthAttachment();
+    let stencil = descriptor.stencilAttachment();
+    pass_attachments(
+        capturer,
+        &array,
+        &depth,
+        &stencil,
+        descriptor.renderTargetWidth() as u32,
+        descriptor.renderTargetHeight() as u32,
+        descriptor.renderTargetArrayLength() as u32,
+        descriptor.defaultRasterSampleCount() as u32,
+    )
+}
+
+pub fn argument_table_desc(pointer: *mut AnyObject) -> md::ArgumentTableDesc {
+    let descriptor = unsafe { &*(pointer as *const MTL4ArgumentTableDescriptor) };
+    md::ArgumentTableDesc {
+        max_buffer_bind_count: descriptor.maxBufferBindCount() as u32,
+        max_texture_bind_count: descriptor.maxTextureBindCount() as u32,
+        max_sampler_state_bind_count: descriptor.maxSamplerStateBindCount() as u32,
+        initialize_bindings: descriptor.initializeBindings(),
+        support_attribute_strides: descriptor.supportAttributeStrides(),
+    }
+}
+
+pub fn register_argument_table(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::ArgumentTableDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::ArgumentTable) {
+        return id;
+    }
+    let id = capturer.register_object(raw, ObjectKind::ArgumentTable);
+    retain(capturer, pointer);
+    hook::install_label(pointer);
+    capturer.record(md::Record::ArgumentTable { id, desc });
+    capturer.argument_table_runtime.insert(
+        id,
+        super::state::ArgumentTableRuntime {
+            buffers: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+        },
+    );
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn resource_id_raw(id: MTLResourceID) -> u64 {
+    unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
+}
+
+pub fn buffer_resource_id(pointer: *mut AnyObject) -> u64 {
+    call_return_usize(pointer, sel!(gpuResourceID)).unwrap_or(0) as u64
+}
+
+pub fn texture_resource_id(pointer: *mut AnyObject) -> u64 {
+    let id = unsafe { texture(pointer) }.gpuResourceID();
+    resource_id_raw(id)
+}
+
+pub fn sampler_resource_id(pointer: *mut AnyObject) -> u64 {
+    let sampler = unsafe { &*(pointer as *const ProtocolObject<dyn MTLSamplerState>) };
+    resource_id_raw(sampler.gpuResourceID())
+}
+
+pub fn indirect_resource_id(pointer: *mut AnyObject) -> u64 {
+    let buffer =
+        unsafe { &*(pointer as *const ProtocolObject<dyn objc2_metal::MTLIndirectCommandBuffer>) };
+    resource_id_raw(buffer.gpuResourceID())
+}
+
+pub fn buffer_address(pointer: *mut AnyObject) -> u64 {
+    unsafe { buffer(pointer) }.gpuAddress()
+}
+
+pub fn resolve_resource_id(capturer: &Capturer, raw: u64) -> Option<(ObjectId, ObjectKind)> {
+    for (&pointer, &(id, kind)) in &capturer.objects {
+        let value = match kind {
+            ObjectKind::Buffer => buffer_resource_id(pointer as *mut AnyObject),
+            ObjectKind::Texture => texture_resource_id(pointer as *mut AnyObject),
+            ObjectKind::Sampler => sampler_resource_id(pointer as *mut AnyObject),
+            ObjectKind::IndirectCommandBuffer => indirect_resource_id(pointer as *mut AnyObject),
+            _ => continue,
+        };
+        if value == raw {
+            return Some((id, kind));
+        }
+    }
+    None
+}
+
+pub fn resolve_buffer_address(capturer: &Capturer, address: u64) -> Option<(ObjectId, u64)> {
+    for (&id, &pointer) in &capturer.resource_ptrs {
+        let Some(md::ResourceKind::Buffer(desc)) = capturer.resource_kinds.get(&id) else {
+            continue;
+        };
+        let base = buffer_address(pointer as *mut AnyObject);
+        if address >= base && address - base <= desc.length {
+            return Some((id, address - base));
+        }
+    }
+    None
+}
+
+pub fn mtl4_library_source(pointer: *mut AnyObject) -> Option<Vec<u8>> {
+    let descriptor = unsafe { &*(pointer as *const MTL4LibraryDescriptor) };
+    descriptor
+        .source()
+        .map(|source| source.to_string().into_bytes())
+}
+
+pub fn has_selector(pointer: *mut AnyObject, _name: &'static str, sel: Sel) -> bool {
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    object.class().instance_method(sel).is_some()
+}
+
+pub fn call_return_usize(pointer: *mut AnyObject, sel: Sel) -> Option<usize> {
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    let method = object.class().instance_method(sel)?;
+    let imp = method.implementation();
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize =
+        unsafe { std::mem::transmute(imp) };
+    Some(unsafe { call(pointer, sel) })
+}
+
+pub fn mtl4_function_id(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> Result<ObjectId, String> {
+    if pointer.is_null() {
+        return Err("MTL4 function descriptor is null".to_owned());
+    }
+    if !has_selector(pointer, "library", sel!(library))
+        || !has_selector(pointer, "name", sel!(name))
+    {
+        return Err(
+            "MTL4 function descriptor is not a library function descriptor, which lampas cannot capture yet"
+                .to_owned(),
+        );
+    }
+    let descriptor = unsafe { &*(pointer as *const MTL4LibraryFunctionDescriptor) };
+    let library = descriptor
+        .library()
+        .ok_or_else(|| "MTL4 library function descriptor has no library".to_owned())?;
+    let library_pointer = raw_pointer(&*library);
+    let library_id = capturer
+        .lookup(library_pointer as usize, ObjectKind::Library)
+        .ok_or_else(|| "MTL4 function library was not captured".to_owned())?;
+    let name = descriptor
+        .name()
+        .ok_or_else(|| "MTL4 library function descriptor has no name".to_owned())?
+        .to_string();
+    if let Some(id) = capturer.lookup(pointer as usize, ObjectKind::Function) {
+        return Ok(id);
+    }
+    Ok(register_function(capturer, pointer, library_id, name))
+}
+
+pub fn mtl4_render_pipeline_desc(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderPipelineDesc, String> {
+    let descriptor = unsafe { &*(pointer as *const MTL4RenderPipelineDescriptor) };
+    let vertex = descriptor
+        .vertexFunctionDescriptor()
+        .ok_or_else(|| "MTL4 render pipeline has no vertex function".to_owned())?;
+    let vertex_function = mtl4_function_id(capturer, raw_pointer(&*vertex))?;
+    let fragment_function = match descriptor.fragmentFunctionDescriptor() {
+        Some(fragment) => Some(mtl4_function_id(capturer, raw_pointer(&*fragment))?),
+        None => None,
+    };
+    let vertex_descriptor = descriptor
+        .vertexDescriptor()
+        .map(|descriptor| vertex_descriptor_desc(&descriptor));
+    let attachments = descriptor.colorAttachments();
+    let mut color_attachments = Vec::with_capacity(8);
+    for index in 0..8usize {
+        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+        let pixel_format = attachment.pixelFormat().0 as u32;
+        if pixel_format == 0 {
+            color_attachments.push(None);
+            continue;
+        }
+        color_attachments.push(Some(md::ColorAttachmentDesc {
+            pixel_format,
+            blending_enabled: attachment.blendingState() == MTL4BlendState::Enabled,
+            source_rgb_blend_factor: attachment.sourceRGBBlendFactor().0 as u32,
+            destination_rgb_blend_factor: attachment.destinationRGBBlendFactor().0 as u32,
+            rgb_blend_operation: attachment.rgbBlendOperation().0 as u32,
+            source_alpha_blend_factor: attachment.sourceAlphaBlendFactor().0 as u32,
+            destination_alpha_blend_factor: attachment.destinationAlphaBlendFactor().0 as u32,
+            alpha_blend_operation: attachment.alphaBlendOperation().0 as u32,
+            write_mask: attachment.writeMask().0 as u64,
+        }));
+    }
+    while matches!(color_attachments.last(), Some(None)) {
+        color_attachments.pop();
+    }
+    let depth_format = call_return_usize(pointer, sel!(depthAttachmentPixelFormat))
+        .map(|value| value as u32)
+        .filter(|value| *value != 0);
+    let stencil_format = call_return_usize(pointer, sel!(stencilAttachmentPixelFormat))
+        .map(|value| value as u32)
+        .filter(|value| *value != 0);
+    Ok(md::RenderPipelineDesc {
+        vertex_function,
+        fragment_function,
+        vertex_descriptor,
+        color_attachments,
+        depth_attachment_format: depth_format,
+        stencil_attachment_format: stencil_format,
+        sample_count: descriptor.rasterSampleCount() as u32,
+        alpha_to_coverage_enabled: descriptor.alphaToCoverageState()
+            == objc2_metal::MTL4AlphaToCoverageState::Enabled,
+        rasterization_enabled: descriptor.isRasterizationEnabled(),
+        input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
+        support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers()
+            == MTL4IndirectCommandBufferSupportState::Enabled,
+    })
+}
+
+pub fn mtl4_compute_pipeline_function(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> Result<ObjectId, String> {
+    let descriptor = unsafe { &*(pointer as *const MTL4ComputePipelineDescriptor) };
+    let function = descriptor
+        .computeFunctionDescriptor()
+        .ok_or_else(|| "MTL4 compute pipeline has no compute function".to_owned())?;
+    mtl4_function_id(capturer, raw_pointer(&*function))
 }

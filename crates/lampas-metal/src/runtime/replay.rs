@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -24,7 +25,7 @@ use objc2_metal::{
     MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLTriangleFillMode,
     MTLVertexAttributeDescriptor, MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor,
-    MTLVertexFormat, MTLVertexStepFunction, MTLViewport, MTLWinding,
+    MTLVertexFormat, MTLVertexStepFunction, MTLViewport, MTLVisibilityResultMode, MTLWinding,
 };
 
 use crate::file;
@@ -440,7 +441,23 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetCullMode(_)
             | md::Command::SetFrontFacingWinding(_)
             | md::Command::SetTriangleFillMode(_)
+            | md::Command::SetRenderArgumentTable { .. }
+            | md::Command::SetComputeArgumentTable(_)
+            | md::Command::SetArgumentTableState { .. }
+            | md::Command::SetDepthBias { .. }
+            | md::Command::SetDepthClipMode(_)
+            | md::Command::SetStencilReferenceValue(_)
+            | md::Command::SetStencilFrontBackReferenceValue { .. }
+            | md::Command::SetVisibilityResultMode { .. }
+            | md::Command::SetThreadgroupMemoryLength { .. }
     )
+}
+
+#[derive(Default)]
+struct ReplayMtl4 {
+    states: BTreeMap<ObjectId, md::ArgumentTableState>,
+    render: [Option<ObjectId>; 5],
+    compute: Option<ObjectId>,
 }
 
 struct Replay {
@@ -455,6 +472,7 @@ struct Replay {
     compute_pipelines: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     depth_stencil_states: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     samplers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    mtl4: RefCell<ReplayMtl4>,
 }
 
 impl Replay {
@@ -476,6 +494,7 @@ impl Replay {
             compute_pipelines: BTreeMap::new(),
             depth_stencil_states: BTreeMap::new(),
             samplers: BTreeMap::new(),
+            mtl4: RefCell::new(ReplayMtl4::default()),
         };
         let device = replay.device.clone();
         for (&id, library) in &capture.libraries {
@@ -679,6 +698,7 @@ impl Replay {
             }
             descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
             descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
+            descriptor.setSupportIndirectCommandBuffers(pipeline.support_indirect_command_buffers);
             let created = device
                 .newRenderPipelineStateWithDescriptor_error(&descriptor)
                 .map_err(|error| {
@@ -1304,7 +1324,134 @@ impl Replay {
         if pass.render_target_height > 0 {
             descriptor.setRenderTargetHeight(pass.render_target_height as usize);
         }
+        if pass.render_target_array_length > 0 {
+            descriptor.setRenderTargetArrayLength(pass.render_target_array_length as usize);
+        }
         Ok(descriptor)
+    }
+
+    fn argument_table_state(&self, table: ObjectId) -> Option<md::ArgumentTableState> {
+        self.mtl4.borrow().states.get(&table).cloned()
+    }
+
+    fn bind_render_argument_tables(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) -> Result<(), file::Error> {
+        let render = self.mtl4.borrow().render;
+        for (bit, table) in render.into_iter().enumerate() {
+            let Some(table) = table else {
+                continue;
+            };
+            let Some(state) = self.argument_table_state(table) else {
+                continue;
+            };
+            for (index, binding) in &state.buffers {
+                let (buffer, offset) = match binding {
+                    md::ArgumentBufferBinding::Cleared => (None, 0),
+                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
+                        (Some(*buffer), *offset)
+                    }
+                };
+                let buffer = match buffer {
+                    Some(id) => Some(self.buffer(id)?),
+                    None => None,
+                };
+                let index = *index as usize;
+                let offset = offset as usize;
+                unsafe {
+                    match bit {
+                        0 => encoder.setVertexBuffer_offset_atIndex(buffer, offset, index),
+                        1 => encoder.setFragmentBuffer_offset_atIndex(buffer, offset, index),
+                        3 => encoder.setObjectBuffer_offset_atIndex(buffer, offset, index),
+                        4 => encoder.setMeshBuffer_offset_atIndex(buffer, offset, index),
+                        _ => {}
+                    }
+                }
+            }
+            for (index, texture) in &state.textures {
+                let texture = match texture {
+                    Some(id) => Some(self.texture(*id)?),
+                    None => None,
+                };
+                let index = *index as usize;
+                unsafe {
+                    match bit {
+                        0 => encoder.setVertexTexture_atIndex(texture, index),
+                        1 => encoder.setFragmentTexture_atIndex(texture, index),
+                        3 => encoder.setObjectTexture_atIndex(texture, index),
+                        4 => encoder.setMeshTexture_atIndex(texture, index),
+                        _ => {}
+                    }
+                }
+            }
+            for (index, sampler) in &state.samplers {
+                let sampler = match sampler {
+                    Some(id) => Some(self.sampler(*id)?),
+                    None => None,
+                };
+                let index = *index as usize;
+                unsafe {
+                    match bit {
+                        0 => encoder.setVertexSamplerState_atIndex(sampler, index),
+                        1 => encoder.setFragmentSamplerState_atIndex(sampler, index),
+                        3 => encoder.setObjectSamplerState_atIndex(sampler, index),
+                        4 => encoder.setMeshSamplerState_atIndex(sampler, index),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_compute_argument_table(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    ) -> Result<(), file::Error> {
+        let table = self.mtl4.borrow().compute;
+        let Some(table) = table else {
+            return Ok(());
+        };
+        let Some(state) = self.argument_table_state(table) else {
+            return Ok(());
+        };
+        for (index, binding) in &state.buffers {
+            let (buffer, offset) = match binding {
+                md::ArgumentBufferBinding::Cleared => (None, 0),
+                md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
+                    (Some(*buffer), *offset)
+                }
+            };
+            let buffer = match buffer {
+                Some(id) => Some(self.buffer(id)?),
+                None => None,
+            };
+            unsafe {
+                encoder.setBuffer_offset_atIndex(buffer, offset as usize, *index as usize);
+            }
+        }
+        for (index, texture) in &state.textures {
+            let texture = match texture {
+                Some(id) => Some(self.texture(*id)?),
+                None => None,
+            };
+            unsafe {
+                encoder.setTexture_atIndex(texture, *index as usize);
+            }
+        }
+        for (index, sampler) in &state.samplers {
+            let sampler = match sampler {
+                Some(id) => Some(self.sampler(*id)?),
+                None => None,
+            };
+            unsafe {
+                encoder.setSamplerState_atIndex(sampler, *index as usize);
+            }
+        }
+        Ok(())
     }
 
     fn apply_command(
@@ -1312,6 +1459,49 @@ impl Replay {
         encoder: &ReplayEncoder,
         command: &md::Command,
     ) -> Result<(), file::Error> {
+        match command {
+            md::Command::SetArgumentTableState { table, state } => {
+                self.mtl4.borrow_mut().states.insert(*table, state.clone());
+                return Ok(());
+            }
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                let mut mtl4 = self.mtl4.borrow_mut();
+                for bit in 0..5usize {
+                    if stages & (1 << bit) != 0 {
+                        mtl4.render[bit] = Some(*table);
+                    }
+                }
+                return Ok(());
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                self.mtl4.borrow_mut().compute = *table;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let consumes_arguments = matches!(
+            command,
+            md::Command::DrawPrimitives(_)
+                | md::Command::DrawIndexedPrimitives(_)
+                | md::Command::DrawPrimitivesIndirect { .. }
+                | md::Command::DrawIndexedPrimitivesIndirect { .. }
+                | md::Command::DrawMeshThreadgroups { .. }
+                | md::Command::DrawMeshThreads { .. }
+                | md::Command::DrawMeshThreadgroupsIndirect { .. }
+                | md::Command::DispatchThreadgroups { .. }
+                | md::Command::DispatchThreads { .. }
+                | md::Command::DispatchThreadgroupsIndirect { .. }
+                | md::Command::DispatchThreadsIndirect { .. }
+                | md::Command::DispatchThreadsPerTile { .. }
+                | md::Command::ExecuteIndirect { .. }
+        );
+        if consumes_arguments {
+            match encoder {
+                ReplayEncoder::Render(encoder) => self.bind_render_argument_tables(encoder)?,
+                ReplayEncoder::Compute(encoder) => self.bind_compute_argument_table(encoder)?,
+                ReplayEncoder::Blit(_) => {}
+            }
+        }
         match (encoder, command) {
             (ReplayEncoder::Render(encoder), md::Command::SetRenderPipelineState(Some(id))) => {
                 encoder.setRenderPipelineState(self.render_pipeline(*id)?);
@@ -1453,6 +1643,125 @@ impl Replay {
             }
             (ReplayEncoder::Render(encoder), md::Command::SetTriangleFillMode(mode)) => {
                 encoder.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetDepthBias {
+                    depth_bias,
+                    slope_scale,
+                    clamp,
+                },
+            ) => encoder.setDepthBias_slopeScale_clamp(*depth_bias, *slope_scale, *clamp),
+            (ReplayEncoder::Render(encoder), md::Command::SetDepthClipMode(mode)) => {
+                encoder.setDepthClipMode(MTLDepthClipMode(*mode as usize));
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetStencilReferenceValue(value)) => {
+                encoder.setStencilReferenceValue(*value);
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetStencilFrontBackReferenceValue { front, back },
+            ) => {
+                encoder.setStencilFrontReferenceValue_backReferenceValue(*front, *back);
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetVisibilityResultMode { mode, offset },
+            ) => {
+                encoder.setVisibilityResultMode_offset(
+                    MTLVisibilityResultMode(*mode as usize),
+                    *offset as usize,
+                );
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::DrawMeshThreadgroups {
+                    threadgroups,
+                    threads_per_object,
+                    threads_per_mesh,
+                },
+            ) => {
+                encoder.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    MTLSize {
+                        width: threadgroups[0] as usize,
+                        height: threadgroups[1] as usize,
+                        depth: threadgroups[2] as usize,
+                    },
+                    MTLSize {
+                        width: threads_per_object[0] as usize,
+                        height: threads_per_object[1] as usize,
+                        depth: threads_per_object[2] as usize,
+                    },
+                    MTLSize {
+                        width: threads_per_mesh[0] as usize,
+                        height: threads_per_mesh[1] as usize,
+                        depth: threads_per_mesh[2] as usize,
+                    },
+                );
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::DrawMeshThreads {
+                    threads,
+                    threads_per_object,
+                    threads_per_mesh,
+                },
+            ) => {
+                encoder.drawMeshThreads_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    MTLSize {
+                        width: threads[0] as usize,
+                        height: threads[1] as usize,
+                        depth: threads[2] as usize,
+                    },
+                    MTLSize {
+                        width: threads_per_object[0] as usize,
+                        height: threads_per_object[1] as usize,
+                        depth: threads_per_object[2] as usize,
+                    },
+                    MTLSize {
+                        width: threads_per_mesh[0] as usize,
+                        height: threads_per_mesh[1] as usize,
+                        depth: threads_per_mesh[2] as usize,
+                    },
+                );
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::DrawMeshThreadgroupsIndirect {
+                    indirect_buffer,
+                    indirect_buffer_offset,
+                    threads_per_object,
+                    threads_per_mesh,
+                },
+            ) => {
+                let buffer = self.buffer(*indirect_buffer)?;
+                unsafe {
+                    encoder
+                        .drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            buffer,
+                            *indirect_buffer_offset as usize,
+                            MTLSize {
+                                width: threads_per_object[0] as usize,
+                                height: threads_per_object[1] as usize,
+                                depth: threads_per_object[2] as usize,
+                            },
+                            MTLSize {
+                                width: threads_per_mesh[0] as usize,
+                                height: threads_per_mesh[1] as usize,
+                                depth: threads_per_mesh[2] as usize,
+                            },
+                        );
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::DispatchThreadsPerTile { threads_per_tile },
+            ) => {
+                encoder.dispatchThreadsPerTile(MTLSize {
+                    width: threads_per_tile[0] as usize,
+                    height: threads_per_tile[1] as usize,
+                    depth: threads_per_tile[2] as usize,
+                });
             }
             (ReplayEncoder::Render(encoder), md::Command::DrawPrimitives(draw)) => unsafe {
                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -1635,6 +1944,23 @@ impl Replay {
                 unsafe {
                     encoder.setSamplerState_atIndex(sampler, *index as usize);
                 }
+            }
+            (
+                ReplayEncoder::Compute(encoder),
+                md::Command::SetThreadgroupMemoryLength { length, index },
+            ) => unsafe {
+                encoder.setThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
+            },
+            (ReplayEncoder::Compute(_), md::Command::DispatchThreadsIndirect { .. }) => {
+                return Err(metal(
+                    "Metal replay cannot replay an indirect threads dispatch through a legacy compute encoder",
+                ));
+            }
+            (ReplayEncoder::Compute(_), md::Command::CopyBufferToBuffer { .. })
+            | (ReplayEncoder::Compute(_), md::Command::FillBuffer { .. }) => {
+                return Err(metal(
+                    "Metal replay cannot replay a copy or fill inside a compute encoder",
+                ));
             }
             (
                 ReplayEncoder::Compute(encoder),

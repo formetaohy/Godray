@@ -153,6 +153,7 @@ fn records() -> Vec<md::Record> {
                 alpha_to_coverage_enabled: false,
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::Sampler {
@@ -200,6 +201,8 @@ fn records() -> Vec<md::Record> {
                     stencil_attachment: None,
                     render_target_width: 0,
                     render_target_height: 0,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetVertexBytes {
@@ -543,6 +546,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                 alpha_to_coverage_enabled: false,
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::FrameBegin(1),
@@ -569,6 +573,8 @@ fn indirect_capture_records() -> Vec<md::Record> {
                     stencil_attachment: None,
                     render_target_width: 2,
                     render_target_height: 2,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
                 }),
                 md::Command::ExecuteIndirect {
                     buffer: id(2),

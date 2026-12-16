@@ -470,6 +470,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         external_format: external_format(info.p_next),
         external_properties: None,
         migration_format: None,
+        migration_sampled: false,
         mip_levels: info.mip_levels,
         array_layers: info.array_layers,
         samples: info.samples.as_raw(),

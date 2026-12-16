@@ -199,5 +199,92 @@ pub fn command_description(command: &md::Command) -> String {
                 range_buffer.raw()
             ),
         },
+        md::Command::SetRenderArgumentTable { stages, table } => {
+            format!("render-argument-table {} stages 0x{stages:x}", table.raw())
+        }
+        md::Command::SetComputeArgumentTable(table) => {
+            format!("compute-argument-table {}", option_id(*table))
+        }
+        md::Command::SetArgumentTableState { table, state } => format!(
+            "argument-table-state {} buffers {} textures {} samplers {}",
+            table.raw(),
+            state.buffers.len(),
+            state.textures.len(),
+            state.samplers.len()
+        ),
+        md::Command::SetDepthBias {
+            depth_bias,
+            slope_scale,
+            clamp,
+        } => format!("depth-bias {depth_bias} {slope_scale} {clamp}"),
+        md::Command::SetDepthClipMode(mode) => format!("depth-clip-mode {mode}"),
+        md::Command::SetStencilReferenceValue(value) => format!("stencil-reference {value}"),
+        md::Command::SetStencilFrontBackReferenceValue { front, back } => {
+            format!("stencil-reference front {front} back {back}")
+        }
+        md::Command::SetVisibilityResultMode { mode, offset } => {
+            format!("visibility-result mode {mode} offset {offset}")
+        }
+        md::Command::DrawMeshThreadgroups {
+            threadgroups,
+            threads_per_object,
+            threads_per_mesh,
+        } => format!(
+            "draw-mesh-threadgroups {}x{}x{} object {}x{}x{} mesh {}x{}x{}",
+            threadgroups[0],
+            threadgroups[1],
+            threadgroups[2],
+            threads_per_object[0],
+            threads_per_object[1],
+            threads_per_object[2],
+            threads_per_mesh[0],
+            threads_per_mesh[1],
+            threads_per_mesh[2]
+        ),
+        md::Command::DrawMeshThreads {
+            threads,
+            threads_per_object,
+            threads_per_mesh,
+        } => format!(
+            "draw-mesh-threads {}x{}x{} object {}x{}x{} mesh {}x{}x{}",
+            threads[0],
+            threads[1],
+            threads[2],
+            threads_per_object[0],
+            threads_per_object[1],
+            threads_per_object[2],
+            threads_per_mesh[0],
+            threads_per_mesh[1],
+            threads_per_mesh[2]
+        ),
+        md::Command::DrawMeshThreadgroupsIndirect {
+            indirect_buffer,
+            indirect_buffer_offset,
+            threads_per_object,
+            threads_per_mesh,
+        } => format!(
+            "draw-mesh-threadgroups-indirect {}@{indirect_buffer_offset} object {}x{}x{} mesh {}x{}x{}",
+            indirect_buffer.raw(),
+            threads_per_object[0],
+            threads_per_object[1],
+            threads_per_object[2],
+            threads_per_mesh[0],
+            threads_per_mesh[1],
+            threads_per_mesh[2]
+        ),
+        md::Command::DispatchThreadsPerTile { threads_per_tile } => format!(
+            "dispatch-threads-per-tile {}x{}x{}",
+            threads_per_tile[0], threads_per_tile[1], threads_per_tile[2]
+        ),
+        md::Command::DispatchThreadsIndirect {
+            indirect_buffer,
+            indirect_buffer_offset,
+        } => format!(
+            "dispatch-threads-indirect {}@{indirect_buffer_offset}",
+            indirect_buffer.raw()
+        ),
+        md::Command::SetThreadgroupMemoryLength { length, index } => {
+            format!("threadgroup-memory {index} length {length}")
+        }
     }
 }
