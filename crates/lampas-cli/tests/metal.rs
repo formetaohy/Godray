@@ -1542,10 +1542,10 @@ fn write_acceleration_capture(path: &Path) {
             primitive_data_stride: 0,
             primitive_data_element_size: 0,
             geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
-                vertex_buffer: Some(md::BufferSlice {
+                vertex_buffers: vec![md::BufferSlice {
                     buffer: id(1),
                     offset: 0,
-                }),
+                }],
                 vertex_stride: 12,
                 vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
                 index_buffer: Some(md::BufferSlice {
@@ -1562,14 +1562,17 @@ fn write_acceleration_capture(path: &Path) {
     let instance_descriptor =
         md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
             usage: 0,
+            form: md::InstanceDescriptorForm::Instance,
             instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_DEFAULT,
             instance_descriptor_buffer: Some(md::BufferSlice {
                 buffer: id(4),
                 offset: 0,
             }),
             instance_descriptor_stride: 64,
-            instance_count: 1,
+            count: md::InstanceCount::Direct { count: 1 },
             instanced_acceleration_structures: vec![id(5)],
+            resource_structures: Default::default(),
+            motion_transforms: None,
             transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
         });
     let records = vec![
@@ -1802,6 +1805,329 @@ fn metal_acceleration_command_inspects_and_exports_scene() {
         content.text.contains("acceleration structure"),
         "{}",
         content.text
+    );
+}
+
+fn write_motion_acceleration_capture(path: &Path) {
+    let keyframe0: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let keyframe1: Vec<u8> = [5.0f32, 0.0, 0.0, 6.0, 0.0, 0.0, 5.0, 1.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut instance_descriptor = Vec::new();
+    for value in [
+        1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0,
+    ] {
+        instance_descriptor.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in [0u32, 255, 0, 3] {
+        instance_descriptor.extend_from_slice(&value.to_le_bytes());
+    }
+    instance_descriptor.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(instance_descriptor.len(), 72);
+    let mut indirect_motion_descriptor = Vec::new();
+    for value in [0u32, 255, 0, 5] {
+        indirect_motion_descriptor.extend_from_slice(&value.to_le_bytes());
+    }
+    indirect_motion_descriptor.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    for value in [0u32, 2, 0, 1] {
+        indirect_motion_descriptor.extend_from_slice(&value.to_le_bytes());
+    }
+    indirect_motion_descriptor.extend_from_slice(&0.0f32.to_le_bytes());
+    indirect_motion_descriptor.extend_from_slice(&1.0f32.to_le_bytes());
+    assert_eq!(indirect_motion_descriptor.len(), 48);
+    let mut motion_transforms = Vec::new();
+    for translation in [[0.0f32, 0.0, 0.0], [1.0, 2.0, 3.0]] {
+        for value in [
+            1.0f32,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            translation[0],
+            translation[1],
+            translation[2],
+        ] {
+            motion_transforms.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    assert_eq!(motion_transforms.len(), 96);
+    let primitive = md::AccelerationStructureDescriptor::Primitive(md::PrimitiveDescriptor {
+        usage: 1,
+        motion_start_border_mode: 0,
+        motion_end_border_mode: 1,
+        motion_start_time_bits: 0.0f32.to_bits(),
+        motion_end_time_bits: 1.0f32.to_bits(),
+        motion_keyframe_count: 2,
+        geometries: vec![md::GeometryDescriptor {
+            intersection_function_table_offset: 0,
+            opaque: false,
+            allow_duplicate_intersection_function_invocation: true,
+            primitive_data_buffer: None,
+            primitive_data_stride: 0,
+            primitive_data_element_size: 0,
+            geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                vertex_buffers: vec![
+                    md::BufferSlice {
+                        buffer: id(1),
+                        offset: 0,
+                    },
+                    md::BufferSlice {
+                        buffer: id(2),
+                        offset: 0,
+                    },
+                ],
+                vertex_stride: 12,
+                vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
+                index_buffer: None,
+                index_type: md::acceleration::INDEX_TYPE_UINT16,
+                triangle_count: 1,
+                transformation_matrix: None,
+                transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+            }),
+        }],
+    });
+    let indirect_instance = md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
+        usage: 0,
+        form: md::InstanceDescriptorForm::Instance,
+        instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_INDIRECT,
+        instance_descriptor_buffer: Some(md::BufferSlice {
+            buffer: id(4),
+            offset: 0,
+        }),
+        instance_descriptor_stride: 72,
+        count: md::InstanceCount::Direct { count: 1 },
+        instanced_acceleration_structures: vec![id(5)],
+        resource_structures: [(0x1122_3344_5566_7788u64, id(5))].into_iter().collect(),
+        motion_transforms: None,
+        transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+    });
+    let indirect_motion_instance =
+        md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
+            usage: 0,
+            form: md::InstanceDescriptorForm::IndirectInstance,
+            instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_INDIRECT_MOTION,
+            instance_descriptor_buffer: Some(md::BufferSlice {
+                buffer: id(11),
+                offset: 0,
+            }),
+            instance_descriptor_stride: 48,
+            count: md::InstanceCount::Indirect {
+                max_count: 2,
+                buffer: Some(md::BufferSlice {
+                    buffer: id(7),
+                    offset: 0,
+                }),
+            },
+            instanced_acceleration_structures: Vec::new(),
+            resource_structures: [(0x1122_3344_5566_7788u64, id(5))].into_iter().collect(),
+            motion_transforms: Some(md::MotionTransformDescriptor {
+                buffer: Some(md::BufferSlice {
+                    buffer: id(8),
+                    offset: 0,
+                }),
+                count: 2,
+                transform_type: md::acceleration::MOTION_TRANSFORM_PACKED_FLOAT4X3,
+                stride: 48,
+                count_buffer: Some(md::BufferSlice {
+                    buffer: id(9),
+                    offset: 0,
+                }),
+            }),
+            transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+        });
+    let resource = |id: u32, name: &str, kind: md::ResourceKind| md::Record::Resource {
+        id: ObjectId::from_raw(id),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: name.to_owned(),
+            kind,
+        },
+    };
+    let buffer = |length: u64| md::ResourceKind::Buffer(md::BufferDesc { length, options: 0 });
+    let content = |resource: u32, data: Vec<u8>| md::Record::Content {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: ObjectId::from_raw(resource),
+        data,
+    };
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        resource(1, "keyframe0", buffer(keyframe0.len() as u64)),
+        resource(2, "keyframe1", buffer(keyframe1.len() as u64)),
+        resource(3, "scratch", buffer(256)),
+        resource(4, "instances", buffer(72)),
+        resource(
+            5,
+            "blas-motion",
+            md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                size: 1024,
+                descriptor: Some(primitive.clone()),
+            }),
+        ),
+        resource(
+            6,
+            "tlas-indirect",
+            md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                size: 2048,
+                descriptor: Some(indirect_instance.clone()),
+            }),
+        ),
+        resource(7, "instance-count", buffer(4)),
+        resource(8, "motion-transforms", buffer(96)),
+        resource(9, "motion-transform-count", buffer(4)),
+        resource(
+            10,
+            "tlas-indirect-motion",
+            md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                size: 2048,
+                descriptor: Some(indirect_motion_instance.clone()),
+            }),
+        ),
+        resource(11, "motion-instances", buffer(48)),
+        resource(12, "tlas-scratch", buffer(512)),
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginAccelerationStructure,
+                md::Command::BuildAccelerationStructure {
+                    destination: id(5),
+                    descriptor: primitive,
+                    scratch_buffer: id(3),
+                    scratch_offset: 0,
+                },
+                md::Command::BuildAccelerationStructure {
+                    destination: id(6),
+                    descriptor: indirect_instance,
+                    scratch_buffer: id(12),
+                    scratch_offset: 0,
+                },
+                md::Command::BuildAccelerationStructure {
+                    destination: id(10),
+                    descriptor: indirect_motion_instance,
+                    scratch_buffer: id(12),
+                    scratch_offset: 256,
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+        content(1, keyframe0),
+        content(2, keyframe1),
+        content(4, instance_descriptor),
+        content(7, 1u32.to_le_bytes().to_vec()),
+        content(8, motion_transforms),
+        content(9, 2u32.to_le_bytes().to_vec()),
+        content(11, indirect_motion_descriptor),
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_motion_and_indirect_acceleration_capture_reports_and_exports() {
+    let dir = TempDir::new("motion-acceleration");
+    let capture = dir.path().join("motion.lcap");
+    write_motion_acceleration_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    let report = run_command(format!("acceleration {quoted_capture}"));
+    assert_eq!(report.code, 0, "{}", report.text);
+    assert!(
+        report.text.contains("frame 1 structures 3"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains(
+            "geometry 0 triangles flags 0 primitives 1 vertices 1@0,2@0 format R32G32B32_SFLOAT stride 12"
+        ),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains("keyframes 2"), "{}", report.text);
+    assert!(
+        report.text.contains(
+            "instance 0 blas 5@0 transform 1,0,0,10,0,1,0,20,0,0,1,30 mask 255 custom 3 sbt 0 flags 0"
+        ),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains(
+            "instance 0 blas 5@0 transform 1,0,0,0,0,1,0,0,0,0,1,0 mask 255 custom 5 sbt 0 flags 0 motion-keyframes 2 motion-range 0 1 0 1"
+        ),
+        "{}",
+        report.text
+    );
+    let resources = run_command(format!(
+        "resources {quoted_capture} --kind acceleration-structure"
+    ));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    assert!(
+        resources
+            .text
+            .contains("resource 5 kind acceleration-structure size 1KiB descriptor primitive geometries 1 triangles 1 boxes 0 keyframes 2 name blas-motion"),
+        "{}",
+        resources.text
+    );
+    assert!(
+        resources
+            .text
+            .contains("resource 10 kind acceleration-structure size 2KiB descriptor instance instances max 2 structures 1 motion 2 name tlas-indirect-motion"),
+        "{}",
+        resources.text
+    );
+    let obj = dir.path().join("motion.obj");
+    let exported = run_command(format!(
+        "acceleration {quoted_capture} --out {}",
+        quoted(&obj)
+    ));
+    assert_eq!(exported.code, 0, "{}", exported.text);
+    let text = std::fs::read_to_string(&obj).unwrap();
+    assert!(
+        text.contains("o structure_6_0_instance_0_blas_5_0_geometry_0_keyframe_0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("o structure_6_0_instance_0_blas_5_0_geometry_0_keyframe_1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("o structure_10_0_instance_0_blas_5_0_motion_0_geometry_0_keyframe_0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("o structure_10_0_instance_0_blas_5_0_motion_1_geometry_0_keyframe_1"),
+        "{text}"
+    );
+    assert!(text.contains("v 10 20 30"), "{text}");
+    assert!(text.contains("v 15 20 30"), "{text}");
+    assert!(text.contains("v 6 2 3"), "{text}");
+    let filtered = run_command(format!("acceleration {quoted_capture} --id 10"));
+    assert_eq!(filtered.code, 0, "{}", filtered.text);
+    assert!(filtered.text.contains("structures 1"), "{}", filtered.text);
+    assert!(
+        filtered.text.contains("motion-keyframes 2"),
+        "{}",
+        filtered.text
     );
 }
 

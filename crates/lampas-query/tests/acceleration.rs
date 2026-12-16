@@ -4,8 +4,9 @@ use lampas_core::ObjectId;
 use lampas_image::PixelFormat;
 use lampas_query::acceleration::{
     AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Error, GeometryInput, IndexBuffer,
-    IndexFormat, Input, InstanceLayout, InstancesInput, StructureInput, StructureKey,
-    StructureKind, TransformLayout, TriangleGeometryInput,
+    IndexFormat, Input, InstanceLayout, InstancesInput, MotionTransformLayout,
+    MotionTransformsInput, StructureInput, StructureKey, StructureKind, TransformLayout,
+    TriangleGeometryInput,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -77,11 +78,11 @@ fn decodes_indexed_triangles_with_range_semantics_and_transform() {
             flags: 3,
             geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
                 flags: 1,
-                vertex: Some(BufferStride {
+                vertices: vec![BufferStride {
                     buffer: id(1),
                     offset: 0,
                     stride: 12,
-                }),
+                }],
                 vertex_format: PixelFormat::R32G32B32Sfloat,
                 index: Some(IndexBuffer {
                     slice: BufferSlice {
@@ -117,8 +118,8 @@ fn decodes_indexed_triangles_with_range_semantics_and_transform() {
     else {
         panic!("expected triangles");
     };
-    assert_eq!(triangles.triangles.len(), 1);
-    let vertices = triangles.triangles[0].vertices;
+    assert_eq!(triangles.keyframes.len(), 1);
+    let vertices = triangles.keyframes[0][0].vertices;
     assert_eq!(vertices[0], [12.0, 20.0, 30.0]);
     assert_eq!(vertices[1], [10.0, 22.0, 30.0]);
     assert_eq!(vertices[2], [12.0, 22.0, 30.0]);
@@ -143,11 +144,11 @@ fn decodes_two_component_and_normalized_vertex_formats() {
             geometries: vec![
                 GeometryInput::Triangles(TriangleGeometryInput {
                     flags: 0,
-                    vertex: Some(BufferStride {
+                    vertices: vec![BufferStride {
                         buffer: id(1),
                         offset: 0,
                         stride: 4,
-                    }),
+                    }],
                     vertex_format: PixelFormat::R16G16Sfloat,
                     index: None,
                     transform: None,
@@ -160,11 +161,11 @@ fn decodes_two_component_and_normalized_vertex_formats() {
                 }),
                 GeometryInput::Triangles(TriangleGeometryInput {
                     flags: 0,
-                    vertex: Some(BufferStride {
+                    vertices: vec![BufferStride {
                         buffer: id(2),
                         offset: 0,
                         stride: 3,
-                    }),
+                    }],
                     vertex_format: PixelFormat::R8G8B8A8Unorm,
                     index: None,
                     transform: None,
@@ -187,7 +188,7 @@ fn decodes_two_component_and_normalized_vertex_formats() {
         panic!("expected triangles");
     };
     assert_eq!(
-        half.triangles[0].vertices,
+        half.keyframes[0][0].vertices,
         [[1.0, 2.0, 0.0], [3.0, 4.0, 0.0], [5.0, 6.0, 0.0]]
     );
     let lampas_query::acceleration::Geometry::Triangles(unorm) = &scene.structures[0].geometries[1]
@@ -195,7 +196,7 @@ fn decodes_two_component_and_normalized_vertex_formats() {
         panic!("expected triangles");
     };
     assert_eq!(
-        unorm.triangles[0].vertices,
+        unorm.keyframes[0][0].vertices,
         [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
     );
 }
@@ -224,11 +225,11 @@ fn decodes_aabbs_with_stride_and_offset() {
             flags: 0,
             geometries: vec![GeometryInput::Aabbs(AabbGeometryInput {
                 flags: 2,
-                aabbs: Some(BufferStride {
+                aabbs: vec![BufferStride {
                     buffer: id(4),
                     offset: 0,
                     stride: 32,
-                }),
+                }],
                 primitive_count: 2,
                 primitive_offset: 4,
                 indirect: false,
@@ -243,11 +244,11 @@ fn decodes_aabbs_with_stride_and_offset() {
     else {
         panic!("expected aabbs");
     };
-    assert_eq!(aabbs.bounds.len(), 2);
-    assert_eq!(aabbs.bounds[0].min, [-2.0, -3.0, 4.0]);
-    assert_eq!(aabbs.bounds[0].max, [5.0, 6.0, 0.0]);
-    assert_eq!(aabbs.bounds[1].min, [1.0, 2.0, 3.0]);
-    assert_eq!(aabbs.bounds[1].max, [4.0, 5.0, 6.0]);
+    assert_eq!(aabbs.keyframes[0].len(), 2);
+    assert_eq!(aabbs.keyframes[0][0].min, [-2.0, -3.0, 4.0]);
+    assert_eq!(aabbs.keyframes[0][0].max, [5.0, 6.0, 0.0]);
+    assert_eq!(aabbs.keyframes[0][1].min, [1.0, 2.0, 3.0]);
+    assert_eq!(aabbs.keyframes[0][1].max, [4.0, 5.0, 6.0]);
 }
 
 #[test]
@@ -305,6 +306,7 @@ fn decodes_direct_and_reference_resolved_instances() {
                 count: 3,
                 primitive_offset: 0,
                 layout: InstanceLayout::Vulkan,
+                motion: None,
                 indirect: false,
             }),
             source: None,
@@ -383,6 +385,7 @@ fn decodes_instance_pointer_arrays_and_offset_instances() {
                 count: 2,
                 primitive_offset: 0,
                 layout: InstanceLayout::ArrayOfPointers,
+                motion: None,
                 indirect: false,
             }),
             source: None,
@@ -460,11 +463,11 @@ fn decodes_mid_level_instances_and_flattens_transforms_in_obj() {
                 flags: 0,
                 geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
                     flags: 0,
-                    vertex: Some(BufferStride {
+                    vertices: vec![BufferStride {
                         buffer: id(10),
                         offset: 0,
                         stride: 12,
-                    }),
+                    }],
                     vertex_format: PixelFormat::R32G32B32Sfloat,
                     index: None,
                     transform: None,
@@ -492,6 +495,7 @@ fn decodes_mid_level_instances_and_flattens_transforms_in_obj() {
                     count: 1,
                     primitive_offset: 0,
                     layout: InstanceLayout::Vulkan,
+                    motion: None,
                     indirect: false,
                 }),
                 source: None,
@@ -510,6 +514,7 @@ fn decodes_mid_level_instances_and_flattens_transforms_in_obj() {
                     count: 1,
                     primitive_offset: 0,
                     layout: InstanceLayout::Vulkan,
+                    motion: None,
                     indirect: false,
                 }),
                 source: None,
@@ -555,11 +560,11 @@ fn decodes_update_builds_and_selects_latest_structure() {
     let geometry = |first_vertex: u32| {
         GeometryInput::Triangles(TriangleGeometryInput {
             flags: 1,
-            vertex: Some(BufferStride {
+            vertices: vec![BufferStride {
                 buffer: id(1),
                 offset: 0,
                 stride: 12,
-            }),
+            }],
             vertex_format: PixelFormat::R32G32B32Sfloat,
             index: None,
             transform: None,
@@ -615,11 +620,11 @@ fn reports_missing_content_bounds_stride_and_format_errors() {
             flags: 0,
             geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
                 flags: 0,
-                vertex: Some(BufferStride {
+                vertices: vec![BufferStride {
                     buffer: id(1),
                     offset: 0,
                     stride: 12,
-                }),
+                }],
                 vertex_format: PixelFormat::R32G32B32Sfloat,
                 index: None,
                 transform: None,
@@ -655,11 +660,11 @@ fn reports_missing_content_bounds_stride_and_format_errors() {
     contents.insert(id(1), vec![0u8; 36]);
     let mut narrow = base.clone();
     if let GeometryInput::Triangles(triangles) = &mut narrow.structures[0].geometries[0] {
-        triangles.vertex = Some(BufferStride {
+        triangles.vertices = vec![BufferStride {
             buffer: id(1),
             offset: 0,
             stride: 8,
-        });
+        }];
     }
     assert_eq!(
         narrow.decode(&contents),
@@ -678,4 +683,136 @@ fn reports_missing_content_bounds_stride_and_format_errors() {
             format: "D32_SFLOAT"
         })
     );
+}
+
+#[test]
+fn decodes_metal_motion_keyframes_and_component_instance_motion() {
+    let mut contents = BTreeMap::new();
+    contents.insert(
+        id(1),
+        floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    );
+    contents.insert(
+        id(2),
+        floats(&[5.0, 0.0, 0.0, 6.0, 0.0, 0.0, 5.0, 1.0, 0.0]),
+    );
+    let mut component = Vec::new();
+    for translation in [[0.0f32, 0.0, 0.0], [1.0, 2.0, 3.0]] {
+        component.extend(floats(&[1.0, 1.0, 1.0]));
+        component.extend(floats(&[0.0, 0.0, 0.0]));
+        component.extend(floats(&[0.0, 0.0, 0.0]));
+        component.extend(floats(&[0.0, 0.0, 0.0, 1.0]));
+        component.extend(floats(&translation));
+    }
+    assert_eq!(component.len(), 128);
+    contents.insert(id(3), component);
+    let mut descriptor = Vec::new();
+    for value in [0u32, 255, 1, 0, 9] {
+        descriptor.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in [0u32, 2, 1, 0] {
+        descriptor.extend_from_slice(&value.to_le_bytes());
+    }
+    descriptor.extend_from_slice(&0.0f32.to_le_bytes());
+    descriptor.extend_from_slice(&2.0f32.to_le_bytes());
+    assert_eq!(descriptor.len(), 44);
+    contents.insert(id(4), descriptor);
+    let input = Input {
+        frame: 1,
+        structures: vec![
+            StructureInput {
+                event: 1,
+                key: key(10, 0),
+                kind: StructureKind::BottomLevel,
+                flags: 1,
+                geometries: vec![GeometryInput::Triangles(TriangleGeometryInput {
+                    flags: 0,
+                    vertices: vec![
+                        BufferStride {
+                            buffer: id(1),
+                            offset: 0,
+                            stride: 12,
+                        },
+                        BufferStride {
+                            buffer: id(2),
+                            offset: 0,
+                            stride: 12,
+                        },
+                    ],
+                    vertex_format: PixelFormat::R32G32B32Sfloat,
+                    index: None,
+                    transform: None,
+                    transform_layout: TransformLayout::RowMajor,
+                    primitive_count: 1,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                    indirect: false,
+                })],
+                instances: None,
+                source: None,
+            },
+            StructureInput {
+                event: 2,
+                key: key(20, 0),
+                kind: StructureKind::TopLevel,
+                flags: 0,
+                geometries: Vec::new(),
+                instances: Some(InstancesInput {
+                    data: BufferSlice {
+                        buffer: id(4),
+                        offset: 0,
+                    },
+                    count: 1,
+                    primitive_offset: 0,
+                    layout: InstanceLayout::Metal {
+                        descriptor_type: 2,
+                        stride: 44,
+                        transform_layout: TransformLayout::ColumnMajor,
+                        structures: vec![id(10)],
+                        resource_structures: BTreeMap::new(),
+                    },
+                    motion: Some(MotionTransformsInput {
+                        buffer: Some(BufferSlice {
+                            buffer: id(3),
+                            offset: 0,
+                        }),
+                        stride: 64,
+                        layout: MotionTransformLayout::Component,
+                        count: 2,
+                    }),
+                    indirect: false,
+                }),
+                source: None,
+            },
+        ],
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    let lampas_query::acceleration::Geometry::Triangles(triangles) =
+        &scene.structures[0].geometries[0]
+    else {
+        panic!("expected triangles");
+    };
+    assert_eq!(triangles.keyframes.len(), 2);
+    assert_eq!(triangles.vertices.len(), 2);
+    assert_eq!(triangles.keyframes[0][0].vertices[1], [1.0, 0.0, 0.0]);
+    assert_eq!(triangles.keyframes[1][0].vertices[0], [5.0, 0.0, 0.0]);
+    let instance = &scene.structures[1].instances[0];
+    assert_eq!(instance.structure, Some(key(10, 0)));
+    assert_eq!(instance.reference, 0);
+    assert_eq!(instance.custom_index, 9);
+    assert_eq!(instance.mask, 255);
+    assert_eq!(instance.sbt_offset, 1);
+    let motion = instance.motion.as_ref().unwrap();
+    assert_eq!(motion.transforms.len(), 2);
+    assert_eq!(motion.start_border_mode, 1);
+    assert_eq!(motion.end_border_mode, 0);
+    assert_eq!(motion.start_time, 0.0);
+    assert_eq!(motion.end_time, 2.0);
+    assert_eq!(instance.transform, motion.transforms[0]);
+    assert_eq!(motion.transforms[0][0][3], 0.0);
+    assert_eq!(motion.transforms[1][0][3], 1.0);
+    assert_eq!(motion.transforms[1][1][3], 2.0);
+    assert_eq!(motion.transforms[1][2][3], 3.0);
 }

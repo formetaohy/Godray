@@ -485,6 +485,11 @@ impl Capture {
                             offset,
                             ..
                         }
+                        | md::IndirectRenderCommand::SetVertexBufferStride {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        }
                         | md::IndirectRenderCommand::SetFragmentBuffer {
                             resource: Some(resource),
                             offset,
@@ -507,6 +512,34 @@ impl Capture {
                                 self.validate_buffer_offset(buffer, draw.index_buffer_offset)?;
                             }
                         }
+                        md::IndirectRenderCommand::DrawPatches(draw) => {
+                            if let Some(buffer) = draw.patch_index_buffer {
+                                self.validate_buffer_offset(
+                                    buffer,
+                                    draw.patch_index_buffer_offset,
+                                )?;
+                            }
+                            self.validate_buffer_offset(
+                                draw.tessellation_factor_buffer,
+                                draw.tessellation_factor_buffer_offset,
+                            )?;
+                        }
+                        md::IndirectRenderCommand::DrawIndexedPatches(draw) => {
+                            if let Some(buffer) = draw.patch_index_buffer {
+                                self.validate_buffer_offset(
+                                    buffer,
+                                    draw.patch_index_buffer_offset,
+                                )?;
+                            }
+                            self.validate_buffer_offset(
+                                draw.control_point_index_buffer,
+                                draw.control_point_index_buffer_offset,
+                            )?;
+                            self.validate_buffer_offset(
+                                draw.tessellation_factor_buffer,
+                                draw.tessellation_factor_buffer_offset,
+                            )?;
+                        }
                         md::IndirectRenderCommand::SetDepthStencilState(Some(state))
                             if !self.depth_stencil_states.contains_key(state) =>
                         {
@@ -527,6 +560,11 @@ impl Capture {
                             });
                         }
                         md::IndirectComputeCommand::SetKernelBuffer {
+                            resource: Some(resource),
+                            offset,
+                            ..
+                        }
+                        | md::IndirectComputeCommand::SetKernelBufferStride {
                             resource: Some(resource),
                             offset,
                             ..
@@ -1046,26 +1084,40 @@ impl Capture {
     ) -> Result<(), Error> {
         match descriptor {
             md::AccelerationStructureDescriptor::Primitive(primitive) => {
-                if primitive.motion_keyframe_count != 1 {
-                    return Err(Error::Metal(format!(
-                        "metal primitive acceleration structure uses {} motion keyframes, which lampas does not support",
-                        primitive.motion_keyframe_count
-                    )));
+                if primitive.motion_keyframe_count == 0 {
+                    return Err(Error::Metal(
+                        "metal primitive acceleration structure declares zero motion keyframes"
+                            .to_owned(),
+                    ));
                 }
+                let keyframe_count = primitive.motion_keyframe_count as usize;
                 for geometry in &primitive.geometries {
                     if let Some(slice) = geometry.primitive_data_buffer {
                         self.validate_buffer_slice(slice, "primitive data buffer")?;
                     }
                     match &geometry.geometry {
                         md::GeometryKind::Triangles(triangles) => {
-                            if triangles.triangle_count > 0 && triangles.vertex_buffer.is_none() {
+                            if triangles.triangle_count > 0 && triangles.vertex_buffers.is_empty() {
                                 return Err(Error::Metal(
                                     "metal triangle geometry has triangles but no vertex buffer"
                                         .to_owned(),
                                 ));
                             }
-                            if let Some(slice) = triangles.vertex_buffer {
-                                self.validate_buffer_slice(slice, "vertex buffer")?;
+                            if primitive.motion_keyframe_count > 1 {
+                                if triangles.vertex_buffers.len() != keyframe_count {
+                                    return Err(Error::Metal(format!(
+                                        "metal triangle geometry has {} vertex buffers but its primitive acceleration structure declares {keyframe_count} motion keyframes",
+                                        triangles.vertex_buffers.len()
+                                    )));
+                                }
+                            } else if triangles.vertex_buffers.len() > 1 {
+                                return Err(Error::Metal(format!(
+                                    "metal triangle geometry has {} vertex buffers but its primitive acceleration structure declares one motion keyframe",
+                                    triangles.vertex_buffers.len()
+                                )));
+                            }
+                            for slice in &triangles.vertex_buffers {
+                                self.validate_buffer_slice(*slice, "vertex buffer")?;
                             }
                             if let Some(slice) = triangles.index_buffer {
                                 self.validate_buffer_slice(slice, "index buffer")?;
@@ -1095,14 +1147,27 @@ impl Capture {
                             }
                         }
                         md::GeometryKind::BoundingBoxes(boxes) => {
-                            if boxes.count > 0 && boxes.bounding_box_buffer.is_none() {
+                            if boxes.count > 0 && boxes.bounding_box_buffers.is_empty() {
                                 return Err(Error::Metal(
                                     "metal bounding box geometry has boxes but no bounding box buffer"
                                         .to_owned(),
                                 ));
                             }
-                            if let Some(slice) = boxes.bounding_box_buffer {
-                                self.validate_buffer_slice(slice, "bounding box buffer")?;
+                            if primitive.motion_keyframe_count > 1 {
+                                if boxes.bounding_box_buffers.len() != keyframe_count {
+                                    return Err(Error::Metal(format!(
+                                        "metal bounding box geometry has {} bounding box buffers but its primitive acceleration structure declares {keyframe_count} motion keyframes",
+                                        boxes.bounding_box_buffers.len()
+                                    )));
+                                }
+                            } else if boxes.bounding_box_buffers.len() > 1 {
+                                return Err(Error::Metal(format!(
+                                    "metal bounding box geometry has {} bounding box buffers but its primitive acceleration structure declares one motion keyframe",
+                                    boxes.bounding_box_buffers.len()
+                                )));
+                            }
+                            for slice in &boxes.bounding_box_buffers {
+                                self.validate_buffer_slice(*slice, "bounding box buffer")?;
                             }
                             if boxes.stride < 24 {
                                 return Err(Error::Metal(format!(
@@ -1115,16 +1180,54 @@ impl Capture {
                 }
             }
             md::AccelerationStructureDescriptor::Instance(instance) => {
-                let descriptor_size = match instance.instance_descriptor_type {
-                    md::acceleration::INSTANCE_DESCRIPTOR_DEFAULT => 64,
-                    md::acceleration::INSTANCE_DESCRIPTOR_USER_ID => 68,
-                    other => {
+                let descriptor_size = md::acceleration::instance_descriptor_size(
+                    instance.instance_descriptor_type,
+                )
+                .ok_or_else(|| {
+                    Error::Metal(format!(
+                        "metal instance acceleration structure has unsupported instance descriptor type {}",
+                        instance.instance_descriptor_type
+                    ))
+                })?;
+                let indirect_type = md::acceleration::instance_descriptor_uses_resource_id(
+                    instance.instance_descriptor_type,
+                );
+                match (instance.form, &instance.count) {
+                    (md::InstanceDescriptorForm::Instance, md::InstanceCount::Direct { .. }) => {}
+                    (
+                        md::InstanceDescriptorForm::IndirectInstance,
+                        md::InstanceCount::Indirect { .. },
+                    ) if indirect_type => {}
+                    (md::InstanceDescriptorForm::Instance, md::InstanceCount::Indirect { .. }) => {
+                        return Err(Error::Metal(
+                            "metal instance acceleration structure uses an indirect instance count on a direct descriptor"
+                                .to_owned(),
+                        ));
+                    }
+                    (
+                        md::InstanceDescriptorForm::IndirectInstance,
+                        md::InstanceCount::Direct { .. },
+                    ) => {
+                        return Err(Error::Metal(
+                            "metal indirect instance acceleration structure uses a direct instance count"
+                                .to_owned(),
+                        ));
+                    }
+                    (
+                        md::InstanceDescriptorForm::IndirectInstance,
+                        md::InstanceCount::Indirect { .. },
+                    ) => {
                         return Err(Error::Metal(format!(
-                            "metal instance acceleration structure has unsupported instance descriptor type {other}"
+                            "metal indirect instance acceleration structure has unsupported instance descriptor type {}",
+                            instance.instance_descriptor_type
                         )));
                     }
+                }
+                let instance_capacity = match instance.count {
+                    md::InstanceCount::Direct { count } => count,
+                    md::InstanceCount::Indirect { max_count, .. } => max_count,
                 };
-                if instance.instance_count > 0 && instance.instance_descriptor_buffer.is_none() {
+                if instance_capacity > 0 && instance.instance_descriptor_buffer.is_none() {
                     return Err(Error::Metal(
                         "metal instance acceleration structure has instances but no instance descriptor buffer"
                             .to_owned(),
@@ -1132,6 +1235,16 @@ impl Capture {
                 }
                 if let Some(slice) = instance.instance_descriptor_buffer {
                     self.validate_buffer_slice(slice, "instance descriptor buffer")?;
+                }
+                if let md::InstanceCount::Indirect { max_count, buffer } = &instance.count {
+                    if let Some(slice) = buffer {
+                        self.validate_buffer_slice(*slice, "instance count buffer")?;
+                    } else if *max_count > 0 {
+                        return Err(Error::Metal(
+                            "metal indirect instance acceleration structure has instances but no instance count buffer"
+                                .to_owned(),
+                        ));
+                    }
                 }
                 if instance.instance_descriptor_stride < descriptor_size {
                     return Err(Error::Metal(format!(
@@ -1141,6 +1254,58 @@ impl Capture {
                 }
                 for structure in &instance.instanced_acceleration_structures {
                     self.require_acceleration_structure(*structure)?;
+                }
+                for structure in instance.resource_structures.values() {
+                    self.require_acceleration_structure(*structure)?;
+                }
+                if md::acceleration::instance_descriptor_has_motion(
+                    instance.instance_descriptor_type,
+                ) {
+                    let motion = instance.motion_transforms.as_ref().ok_or_else(|| {
+                        Error::Metal(
+                            "metal motion instance acceleration structure has no motion transforms"
+                                .to_owned(),
+                        )
+                    })?;
+                    let transform_size =
+                        md::acceleration::motion_transform_size(motion.transform_type).ok_or_else(
+                            || {
+                                Error::Metal(format!(
+                                    "metal motion instance acceleration structure has unsupported motion transform type {}",
+                                    motion.transform_type
+                                ))
+                            },
+                        )?;
+                    if motion.count > 0 && motion.buffer.is_none() {
+                        return Err(Error::Metal(
+                            "metal motion instance acceleration structure has motion transforms but no motion transform buffer"
+                                .to_owned(),
+                        ));
+                    }
+                    if let Some(slice) = motion.buffer {
+                        self.validate_buffer_slice(slice, "motion transform buffer")?;
+                    }
+                    if let Some(slice) = motion.count_buffer {
+                        self.validate_buffer_slice(slice, "motion transform count buffer")?;
+                    } else if matches!(instance.form, md::InstanceDescriptorForm::IndirectInstance)
+                        && motion.count > 0
+                        && indirect_type
+                    {
+                        return Err(Error::Metal(
+                            "metal indirect motion instance acceleration structure has motion transforms but no motion transform count buffer"
+                                .to_owned(),
+                        ));
+                    }
+                    if motion.stride < transform_size {
+                        return Err(Error::Metal(format!(
+                            "metal motion instance acceleration structure motion transform stride {} is shorter than {transform_size} bytes",
+                            motion.stride
+                        )));
+                    }
+                } else if let Some(motion) = &instance.motion_transforms
+                    && let Some(slice) = motion.buffer
+                {
+                    self.validate_buffer_slice(slice, "motion transform buffer")?;
                 }
                 if !matches!(
                     instance.transformation_matrix_layout,

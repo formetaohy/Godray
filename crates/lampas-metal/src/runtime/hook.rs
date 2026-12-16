@@ -775,27 +775,27 @@ fn install_indirect_render_command(command: *mut AnyObject) {
     hook_sel!(
         sel!(setVertexBuffer:offset:attributeStride:atIndex:),
         "setVertexBuffer:offset:attributeStride:atIndex:",
-        replacement_indirect_unsupported_attribute_stride
+        replacement_indirect_set_vertex_buffer_stride
     );
     hook_sel!(
         sel!(drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:),
         "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:",
-        replacement_indirect_unsupported_patches
+        replacement_indirect_draw_patches
     );
     hook_sel!(
         sel!(drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:),
         "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:",
-        replacement_indirect_unsupported_indexed_patches
+        replacement_indirect_draw_indexed_patches
     );
     hook_sel!(
         sel!(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
         "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-        replacement_indirect_unsupported_mesh_groups
+        replacement_indirect_draw_mesh_threadgroups
     );
     hook_sel!(
         sel!(drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
         "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-        replacement_indirect_unsupported_mesh_threads
+        replacement_indirect_draw_mesh_threads
     );
 }
 
@@ -858,13 +858,13 @@ fn install_indirect_compute_command(command: *mut AnyObject) {
         command,
         "setKernelBuffer:offset:attributeStride:atIndex:",
         sel!(setKernelBuffer:offset:attributeStride:atIndex:),
-        replacement_indirect_compute_unsupported_attribute_stride as *const () as usize,
+        replacement_indirect_compute_set_kernel_buffer_stride as *const () as usize,
     );
     let _ = install(
         command,
         "setStageInRegion:",
         sel!(setStageInRegion:),
-        replacement_indirect_unsupported_stage_region as *const () as usize,
+        replacement_indirect_set_stage_region as *const () as usize,
     );
 }
 
@@ -935,19 +935,18 @@ pub(super) fn collect_descriptor_resources(
                 }
                 match &geometry.geometry {
                     md::GeometryKind::Triangles(triangles) => {
-                        for slice in [
-                            triangles.vertex_buffer,
-                            triangles.index_buffer,
-                            triangles.transformation_matrix,
-                        ]
-                        .into_iter()
-                        .flatten()
+                        for slice in &triangles.vertex_buffers {
+                            out.insert(slice.buffer);
+                        }
+                        for slice in [triangles.index_buffer, triangles.transformation_matrix]
+                            .into_iter()
+                            .flatten()
                         {
                             out.insert(slice.buffer);
                         }
                     }
                     md::GeometryKind::BoundingBoxes(boxes) => {
-                        if let Some(slice) = boxes.bounding_box_buffer {
+                        for slice in &boxes.bounding_box_buffers {
                             out.insert(slice.buffer);
                         }
                     }
@@ -958,7 +957,25 @@ pub(super) fn collect_descriptor_resources(
             if let Some(slice) = instance.instance_descriptor_buffer {
                 out.insert(slice.buffer);
             }
+            if let md::InstanceCount::Indirect {
+                buffer: Some(slice),
+                ..
+            } = &instance.count
+            {
+                out.insert(slice.buffer);
+            }
+            if let Some(motion) = &instance.motion_transforms {
+                if let Some(slice) = motion.buffer {
+                    out.insert(slice.buffer);
+                }
+                if let Some(slice) = motion.count_buffer {
+                    out.insert(slice.buffer);
+                }
+            }
             for structure in &instance.instanced_acceleration_structures {
+                out.insert(*structure);
+            }
+            for structure in instance.resource_structures.values() {
                 out.insert(*structure);
             }
         }
@@ -4384,7 +4401,7 @@ unsafe extern "C-unwind" fn replacement_indirect_set_imageblock(
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_unsupported_attribute_stride(
+unsafe extern "C-unwind" fn replacement_indirect_set_vertex_buffer_stride(
     this: *mut AnyObject,
     sel: Sel,
     buffer: *mut AnyObject,
@@ -4399,13 +4416,26 @@ unsafe extern "C-unwind" fn replacement_indirect_unsupported_attribute_stride(
     );
     unsafe { call(this, sel, buffer, offset, stride, index) };
     state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal indirect command attribute-stride buffer binding is not captured yet",
+        let resource = resource_option(
+            capturer,
+            buffer,
+            ObjectKind::Buffer,
+            "indirect vertex buffer",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::SetVertexBufferStride {
+                index: index as u32,
+                resource,
+                offset: offset as u64,
+                attribute_stride: stride as u64,
+            }),
         );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_compute_unsupported_attribute_stride(
+unsafe extern "C-unwind" fn replacement_indirect_compute_set_kernel_buffer_stride(
     this: *mut AnyObject,
     sel: Sel,
     buffer: *mut AnyObject,
@@ -4420,13 +4450,26 @@ unsafe extern "C-unwind" fn replacement_indirect_compute_unsupported_attribute_s
     );
     unsafe { call(this, sel, buffer, offset, stride, index) };
     state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal indirect command attribute-stride buffer binding is not captured yet",
+        let resource = resource_option(
+            capturer,
+            buffer,
+            ObjectKind::Buffer,
+            "indirect kernel buffer",
+        );
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetKernelBufferStride {
+                index: index as u32,
+                resource,
+                offset: offset as u64,
+                attribute_stride: stride as u64,
+            }),
         );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_unsupported_patches(
+unsafe extern "C-unwind" fn replacement_indirect_draw_patches(
     this: *mut AnyObject,
     sel: Sel,
     control_points: usize,
@@ -4475,11 +4518,41 @@ unsafe extern "C-unwind" fn replacement_indirect_unsupported_patches(
         )
     };
     state::observe(|capturer| {
-        capturer.note_blocker("Metal indirect patch draws are not captured yet");
+        let patch_index_buffer = resource_option(
+            capturer,
+            patch_index_buffer,
+            ObjectKind::Buffer,
+            "indirect patch index buffer",
+        );
+        let factor_buffer = resource_option(
+            capturer,
+            factor_buffer,
+            ObjectKind::Buffer,
+            "indirect tessellation factor buffer",
+        )
+        .unwrap_or(lampas_core::ObjectId::NONE);
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPatches(
+                md::PatchDrawArguments {
+                    control_points: control_points as u32,
+                    patch_start: patch_start as u32,
+                    patch_count: patch_count as u32,
+                    patch_index_buffer,
+                    patch_index_buffer_offset: patch_index_buffer_offset as u64,
+                    instance_count: instance_count as u32,
+                    base_instance: base_instance as u32,
+                    tessellation_factor_buffer: factor_buffer,
+                    tessellation_factor_buffer_offset: factor_offset as u64,
+                    tessellation_factor_buffer_instance_stride: factor_stride as u64,
+                },
+            )),
+        );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_unsupported_indexed_patches(
+unsafe extern "C-unwind" fn replacement_indirect_draw_indexed_patches(
     this: *mut AnyObject,
     sel: Sel,
     control_points: usize,
@@ -4534,11 +4607,50 @@ unsafe extern "C-unwind" fn replacement_indirect_unsupported_indexed_patches(
         )
     };
     state::observe(|capturer| {
-        capturer.note_blocker("Metal indirect indexed patch draws are not captured yet");
+        let patch_index_buffer = resource_option(
+            capturer,
+            patch_index_buffer,
+            ObjectKind::Buffer,
+            "indirect patch index buffer",
+        );
+        let control_point_index_buffer = resource_option(
+            capturer,
+            control_point_index_buffer,
+            ObjectKind::Buffer,
+            "indirect control point index buffer",
+        )
+        .unwrap_or(lampas_core::ObjectId::NONE);
+        let factor_buffer = resource_option(
+            capturer,
+            factor_buffer,
+            ObjectKind::Buffer,
+            "indirect tessellation factor buffer",
+        )
+        .unwrap_or(lampas_core::ObjectId::NONE);
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::DrawIndexedPatches(
+                md::IndexedPatchDrawArguments {
+                    control_points: control_points as u32,
+                    patch_start: patch_start as u32,
+                    patch_count: patch_count as u32,
+                    patch_index_buffer,
+                    patch_index_buffer_offset: patch_index_buffer_offset as u64,
+                    control_point_index_buffer,
+                    control_point_index_buffer_offset: control_point_index_buffer_offset as u64,
+                    instance_count: instance_count as u32,
+                    base_instance: base_instance as u32,
+                    tessellation_factor_buffer: factor_buffer,
+                    tessellation_factor_buffer_offset: factor_offset as u64,
+                    tessellation_factor_buffer_instance_stride: factor_stride as u64,
+                },
+            )),
+        );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_unsupported_mesh_groups(
+unsafe extern "C-unwind" fn replacement_indirect_draw_mesh_threadgroups(
     this: *mut AnyObject,
     sel: Sel,
     groups: objc2_metal::MTLSize,
@@ -4558,11 +4670,31 @@ unsafe extern "C-unwind" fn replacement_indirect_unsupported_mesh_groups(
     );
     unsafe { call(this, sel, groups, object_threads, mesh_threads) };
     state::observe(|capturer| {
-        capturer.note_blocker("Metal indirect mesh draws are not captured yet");
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::DrawMeshThreadgroups {
+                threadgroups: [
+                    groups.width as u32,
+                    groups.height as u32,
+                    groups.depth as u32,
+                ],
+                threads_per_object: [
+                    object_threads.width as u32,
+                    object_threads.height as u32,
+                    object_threads.depth as u32,
+                ],
+                threads_per_mesh: [
+                    mesh_threads.width as u32,
+                    mesh_threads.height as u32,
+                    mesh_threads.depth as u32,
+                ],
+            }),
+        );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_unsupported_mesh_threads(
+unsafe extern "C-unwind" fn replacement_indirect_draw_mesh_threads(
     this: *mut AnyObject,
     sel: Sel,
     threads: objc2_metal::MTLSize,
@@ -4582,11 +4714,31 @@ unsafe extern "C-unwind" fn replacement_indirect_unsupported_mesh_threads(
     );
     unsafe { call(this, sel, threads, object_threads, mesh_threads) };
     state::observe(|capturer| {
-        capturer.note_blocker("Metal indirect mesh draws are not captured yet");
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Render(md::IndirectRenderCommand::DrawMeshThreads {
+                threads: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+                threads_per_object: [
+                    object_threads.width as u32,
+                    object_threads.height as u32,
+                    object_threads.depth as u32,
+                ],
+                threads_per_mesh: [
+                    mesh_threads.width as u32,
+                    mesh_threads.height as u32,
+                    mesh_threads.depth as u32,
+                ],
+            }),
+        );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_indirect_unsupported_stage_region(
+unsafe extern "C-unwind" fn replacement_indirect_set_stage_region(
     this: *mut AnyObject,
     sel: Sel,
     region: MTLRegion,
@@ -4598,7 +4750,22 @@ unsafe extern "C-unwind" fn replacement_indirect_unsupported_stage_region(
     );
     unsafe { call(this, sel, region) };
     state::observe(|capturer| {
-        capturer.note_blocker("Metal indirect stage-in-region commands are not captured yet");
+        push_indirect_command(
+            capturer,
+            this,
+            md::IndirectCommand::Compute(md::IndirectComputeCommand::SetStageInRegion {
+                origin: [
+                    region.origin.x as u64,
+                    region.origin.y as u64,
+                    region.origin.z as u64,
+                ],
+                size: [
+                    region.size.width as u64,
+                    region.size.height as u64,
+                    region.size.depth as u64,
+                ],
+            }),
+        );
     });
 }
 

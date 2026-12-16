@@ -6,6 +6,56 @@ use crate::error::{Error, Result};
 use super::command::{DrawArguments, DrawIndexedArguments};
 use super::pipeline::{decode_option_object, encode_option_object, unknown_tag};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatchDrawArguments {
+    pub control_points: u32,
+    pub patch_start: u32,
+    pub patch_count: u32,
+    pub patch_index_buffer: Option<ObjectId>,
+    pub patch_index_buffer_offset: u64,
+    pub instance_count: u32,
+    pub base_instance: u32,
+    pub tessellation_factor_buffer: ObjectId,
+    pub tessellation_factor_buffer_offset: u64,
+    pub tessellation_factor_buffer_instance_stride: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedPatchDrawArguments {
+    pub control_points: u32,
+    pub patch_start: u32,
+    pub patch_count: u32,
+    pub patch_index_buffer: Option<ObjectId>,
+    pub patch_index_buffer_offset: u64,
+    pub control_point_index_buffer: ObjectId,
+    pub control_point_index_buffer_offset: u64,
+    pub instance_count: u32,
+    pub base_instance: u32,
+    pub tessellation_factor_buffer: ObjectId,
+    pub tessellation_factor_buffer_offset: u64,
+    pub tessellation_factor_buffer_instance_stride: u64,
+}
+
+fn encode_vec3(writer: &mut Writer, values: [u32; 3]) {
+    for value in values {
+        writer.u32(value);
+    }
+}
+
+fn decode_vec3(reader: &mut Reader<'_>) -> Result<[u32; 3]> {
+    Ok([reader.u32()?, reader.u32()?, reader.u32()?])
+}
+
+fn encode_u64_vec3(writer: &mut Writer, values: [u64; 3]) {
+    for value in values {
+        writer.u64(value);
+    }
+}
+
+fn decode_u64_vec3(reader: &mut Reader<'_>) -> Result<[u64; 3]> {
+    Ok([reader.u64()?, reader.u64()?, reader.u64()?])
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum IndirectRenderCommand {
     SetRenderPipelineState(Option<ObjectId>),
@@ -13,6 +63,12 @@ pub enum IndirectRenderCommand {
         index: u32,
         resource: Option<ObjectId>,
         offset: u64,
+    },
+    SetVertexBufferStride {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+        attribute_stride: u64,
     },
     SetFragmentBuffer {
         index: u32,
@@ -35,6 +91,18 @@ pub enum IndirectRenderCommand {
     },
     DrawPrimitives(DrawArguments),
     DrawIndexedPrimitives(DrawIndexedArguments),
+    DrawPatches(PatchDrawArguments),
+    DrawIndexedPatches(IndexedPatchDrawArguments),
+    DrawMeshThreadgroups {
+        threadgroups: [u32; 3],
+        threads_per_object: [u32; 3],
+        threads_per_mesh: [u32; 3],
+    },
+    DrawMeshThreads {
+        threads: [u32; 3],
+        threads_per_object: [u32; 3],
+        threads_per_mesh: [u32; 3],
+    },
     SetBarrier,
     ClearBarrier,
     SetDepthStencilState(Option<ObjectId>),
@@ -154,6 +222,66 @@ impl IndirectRenderCommand {
                 writer.u32(*mode);
             }
             Self::Reset => writer.u8(16),
+            Self::SetVertexBufferStride {
+                index,
+                resource,
+                offset,
+                attribute_stride,
+            } => {
+                writer.u8(17);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+                writer.u64(*attribute_stride);
+            }
+            Self::DrawPatches(draw) => {
+                writer.u8(18);
+                writer.u32(draw.control_points);
+                writer.u32(draw.patch_start);
+                writer.u32(draw.patch_count);
+                encode_option_object(writer, draw.patch_index_buffer);
+                writer.u64(draw.patch_index_buffer_offset);
+                writer.u32(draw.instance_count);
+                writer.u32(draw.base_instance);
+                writer.u32(draw.tessellation_factor_buffer.raw());
+                writer.u64(draw.tessellation_factor_buffer_offset);
+                writer.u64(draw.tessellation_factor_buffer_instance_stride);
+            }
+            Self::DrawIndexedPatches(draw) => {
+                writer.u8(19);
+                writer.u32(draw.control_points);
+                writer.u32(draw.patch_start);
+                writer.u32(draw.patch_count);
+                encode_option_object(writer, draw.patch_index_buffer);
+                writer.u64(draw.patch_index_buffer_offset);
+                writer.u32(draw.control_point_index_buffer.raw());
+                writer.u64(draw.control_point_index_buffer_offset);
+                writer.u32(draw.instance_count);
+                writer.u32(draw.base_instance);
+                writer.u32(draw.tessellation_factor_buffer.raw());
+                writer.u64(draw.tessellation_factor_buffer_offset);
+                writer.u64(draw.tessellation_factor_buffer_instance_stride);
+            }
+            Self::DrawMeshThreadgroups {
+                threadgroups,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                writer.u8(20);
+                encode_vec3(writer, *threadgroups);
+                encode_vec3(writer, *threads_per_object);
+                encode_vec3(writer, *threads_per_mesh);
+            }
+            Self::DrawMeshThreads {
+                threads,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                writer.u8(21);
+                encode_vec3(writer, *threads);
+                encode_vec3(writer, *threads_per_object);
+                encode_vec3(writer, *threads_per_mesh);
+            }
         }
     }
 
@@ -215,6 +343,48 @@ impl IndirectRenderCommand {
             14 => Self::SetFrontFacingWinding(reader.u32()?),
             15 => Self::SetTriangleFillMode(reader.u32()?),
             16 => Self::Reset,
+            17 => Self::SetVertexBufferStride {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+                attribute_stride: reader.u64()?,
+            },
+            18 => Self::DrawPatches(PatchDrawArguments {
+                control_points: reader.u32()?,
+                patch_start: reader.u32()?,
+                patch_count: reader.u32()?,
+                patch_index_buffer: decode_option_object(reader)?,
+                patch_index_buffer_offset: reader.u64()?,
+                instance_count: reader.u32()?,
+                base_instance: reader.u32()?,
+                tessellation_factor_buffer: ObjectId::from_raw(reader.u32()?),
+                tessellation_factor_buffer_offset: reader.u64()?,
+                tessellation_factor_buffer_instance_stride: reader.u64()?,
+            }),
+            19 => Self::DrawIndexedPatches(IndexedPatchDrawArguments {
+                control_points: reader.u32()?,
+                patch_start: reader.u32()?,
+                patch_count: reader.u32()?,
+                patch_index_buffer: decode_option_object(reader)?,
+                patch_index_buffer_offset: reader.u64()?,
+                control_point_index_buffer: ObjectId::from_raw(reader.u32()?),
+                control_point_index_buffer_offset: reader.u64()?,
+                instance_count: reader.u32()?,
+                base_instance: reader.u32()?,
+                tessellation_factor_buffer: ObjectId::from_raw(reader.u32()?),
+                tessellation_factor_buffer_offset: reader.u64()?,
+                tessellation_factor_buffer_instance_stride: reader.u64()?,
+            }),
+            20 => Self::DrawMeshThreadgroups {
+                threadgroups: decode_vec3(reader)?,
+                threads_per_object: decode_vec3(reader)?,
+                threads_per_mesh: decode_vec3(reader)?,
+            },
+            21 => Self::DrawMeshThreads {
+                threads: decode_vec3(reader)?,
+                threads_per_object: decode_vec3(reader)?,
+                threads_per_mesh: decode_vec3(reader)?,
+            },
             value => return Err(unknown_tag("metal indirect render command", value)),
         };
         Ok(command)
@@ -246,6 +416,16 @@ pub enum IndirectComputeCommand {
     SetImageblockWidthHeight {
         width: u32,
         height: u32,
+    },
+    SetKernelBufferStride {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+        attribute_stride: u64,
+    },
+    SetStageInRegion {
+        origin: [u64; 3],
+        size: [u64; 3],
     },
     Reset,
 }
@@ -304,6 +484,23 @@ impl IndirectComputeCommand {
                 writer.u32(*height);
             }
             Self::Reset => writer.u8(8),
+            Self::SetKernelBufferStride {
+                index,
+                resource,
+                offset,
+                attribute_stride,
+            } => {
+                writer.u8(9);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+                writer.u64(*attribute_stride);
+            }
+            Self::SetStageInRegion { origin, size } => {
+                writer.u8(10);
+                encode_u64_vec3(writer, *origin);
+                encode_u64_vec3(writer, *size);
+            }
         }
     }
 
@@ -335,6 +532,16 @@ impl IndirectComputeCommand {
                 height: reader.u32()?,
             },
             8 => Self::Reset,
+            9 => Self::SetKernelBufferStride {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+                attribute_stride: reader.u64()?,
+            },
+            10 => Self::SetStageInRegion {
+                origin: decode_u64_vec3(reader)?,
+                size: decode_u64_vec3(reader)?,
+            },
             value => return Err(unknown_tag("metal indirect compute command", value)),
         };
         Ok(command)

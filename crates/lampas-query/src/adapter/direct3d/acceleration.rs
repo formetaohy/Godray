@@ -71,11 +71,15 @@ fn geometry_input(geometry: &md::AccelerationStructureGeometry) -> Result<Geomet
             };
             Ok(GeometryInput::Triangles(TriangleGeometryInput {
                 flags: *flags,
-                vertex: triangles.vertex_buffer.map(|buffer| BufferStride {
-                    buffer: buffer.address.resource,
-                    offset: buffer.address.offset,
-                    stride: buffer.stride,
-                }),
+                vertices: triangles
+                    .vertex_buffer
+                    .map(|buffer| BufferStride {
+                        buffer: buffer.address.resource,
+                        offset: buffer.address.offset,
+                        stride: buffer.stride,
+                    })
+                    .into_iter()
+                    .collect(),
                 vertex_format,
                 index,
                 transform: triangles.transform.map(|address| BufferSlice {
@@ -93,11 +97,15 @@ fn geometry_input(geometry: &md::AccelerationStructureGeometry) -> Result<Geomet
         md::AccelerationStructureGeometry::Aabbs { flags, aabbs } => {
             Ok(GeometryInput::Aabbs(AabbGeometryInput {
                 flags: *flags,
-                aabbs: aabbs.aabbs.map(|buffer| BufferStride {
-                    buffer: buffer.address.resource,
-                    offset: buffer.address.offset,
-                    stride: buffer.stride,
-                }),
+                aabbs: aabbs
+                    .aabbs
+                    .map(|buffer| BufferStride {
+                        buffer: buffer.address.resource,
+                        offset: buffer.address.offset,
+                        stride: buffer.stride,
+                    })
+                    .into_iter()
+                    .collect(),
                 primitive_count: aabbs.count,
                 primitive_offset: 0,
                 indirect: false,
@@ -147,6 +155,7 @@ fn structure_input(
                     } else {
                         InstanceLayout::Vulkan
                     },
+                    motion: None,
                     indirect: false,
                 }),
                 source,

@@ -1172,7 +1172,7 @@ fn resources_text(
                     Some(md::AccelerationStructureDescriptor::Primitive(primitive)) => (
                         "primitive",
                         format!(
-                            "geometries {} triangles {} boxes {}",
+                            "geometries {} triangles {} boxes {}{}",
                             primitive.geometries.len(),
                             primitive
                                 .geometries
@@ -1191,14 +1191,31 @@ fn resources_text(
                                     md::GeometryKind::Triangles(_) => None,
                                 })
                                 .sum::<u64>(),
+                            if primitive.motion_keyframe_count > 1 {
+                                format!(" keyframes {}", primitive.motion_keyframe_count)
+                            } else {
+                                String::new()
+                            },
                         ),
                     ),
                     Some(md::AccelerationStructureDescriptor::Instance(instance)) => (
                         "instance",
                         format!(
-                            "instances {} structures {}",
-                            instance.instance_count,
-                            instance.instanced_acceleration_structures.len()
+                            "instances {} structures {}{}",
+                            match instance.count {
+                                md::InstanceCount::Direct { count } => count.to_string(),
+                                md::InstanceCount::Indirect { max_count, .. } =>
+                                    format!("max {max_count}"),
+                            },
+                            instance
+                                .instanced_acceleration_structures
+                                .len()
+                                .max(instance.resource_structures.len()),
+                            if let Some(motion) = &instance.motion_transforms {
+                                format!(" motion {}", motion.count)
+                            } else {
+                                String::new()
+                            },
                         ),
                     ),
                     None => ("size", String::new()),

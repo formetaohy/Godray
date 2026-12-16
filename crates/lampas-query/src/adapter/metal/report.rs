@@ -235,6 +235,10 @@ fn indirect_command_accesses(
                         resource: Some(resource),
                         ..
                     }
+                    | md::IndirectRenderCommand::SetVertexBufferStride {
+                        resource: Some(resource),
+                        ..
+                    }
                     | md::IndirectRenderCommand::SetFragmentBuffer {
                         resource: Some(resource),
                         ..
@@ -252,10 +256,27 @@ fn indirect_command_accesses(
                             push_access(out, buffer, Access::Read);
                         }
                     }
+                    md::IndirectRenderCommand::DrawPatches(draw) => {
+                        if let Some(buffer) = draw.patch_index_buffer {
+                            push_access(out, buffer, Access::Read);
+                        }
+                        push_access(out, draw.tessellation_factor_buffer, Access::Read);
+                    }
+                    md::IndirectRenderCommand::DrawIndexedPatches(draw) => {
+                        if let Some(buffer) = draw.patch_index_buffer {
+                            push_access(out, buffer, Access::Read);
+                        }
+                        push_access(out, draw.control_point_index_buffer, Access::Read);
+                        push_access(out, draw.tessellation_factor_buffer, Access::Read);
+                    }
                     _ => {}
                 },
                 md::IndirectCommand::Compute(command) => {
                     if let md::IndirectComputeCommand::SetKernelBuffer {
+                        resource: Some(resource),
+                        ..
+                    }
+                    | md::IndirectComputeCommand::SetKernelBufferStride {
                         resource: Some(resource),
                         ..
                     } = command
@@ -280,19 +301,18 @@ fn acceleration_descriptor_accesses(
                 }
                 match &geometry.geometry {
                     md::GeometryKind::Triangles(triangles) => {
-                        for slice in [
-                            triangles.vertex_buffer,
-                            triangles.index_buffer,
-                            triangles.transformation_matrix,
-                        ]
-                        .into_iter()
-                        .flatten()
+                        for slice in &triangles.vertex_buffers {
+                            push_access(out, slice.buffer, Access::Read);
+                        }
+                        for slice in [triangles.index_buffer, triangles.transformation_matrix]
+                            .into_iter()
+                            .flatten()
                         {
                             push_access(out, slice.buffer, Access::Read);
                         }
                     }
                     md::GeometryKind::BoundingBoxes(boxes) => {
-                        if let Some(slice) = boxes.bounding_box_buffer {
+                        for slice in &boxes.bounding_box_buffers {
                             push_access(out, slice.buffer, Access::Read);
                         }
                     }
@@ -303,7 +323,25 @@ fn acceleration_descriptor_accesses(
             if let Some(slice) = instance.instance_descriptor_buffer {
                 push_access(out, slice.buffer, Access::Read);
             }
+            if let md::InstanceCount::Indirect {
+                buffer: Some(slice),
+                ..
+            } = &instance.count
+            {
+                push_access(out, slice.buffer, Access::Read);
+            }
+            if let Some(motion) = &instance.motion_transforms {
+                if let Some(slice) = motion.buffer {
+                    push_access(out, slice.buffer, Access::Read);
+                }
+                if let Some(slice) = motion.count_buffer {
+                    push_access(out, slice.buffer, Access::Read);
+                }
+            }
             for structure in &instance.instanced_acceleration_structures {
+                push_access(out, *structure, Access::Read);
+            }
+            for structure in instance.resource_structures.values() {
                 push_access(out, *structure, Access::Read);
             }
         }
@@ -1539,6 +1577,14 @@ fn geometry_input(
                                     index,
                                     resource,
                                     offset,
+                                },
+                            )
+                            | md::IndirectCommand::Render(
+                                md::IndirectRenderCommand::SetVertexBufferStride {
+                                    index,
+                                    resource,
+                                    offset,
+                                    ..
                                 },
                             ) => {
                                 local_buffers.insert(*index, (*resource, *offset));

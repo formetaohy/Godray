@@ -88,7 +88,7 @@ pub enum TransformLayout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriangleGeometryInput {
     pub flags: u32,
-    pub vertex: Option<BufferStride>,
+    pub vertices: Vec<BufferStride>,
     pub vertex_format: PixelFormat,
     pub index: Option<IndexBuffer>,
     pub transform: Option<BufferSlice>,
@@ -103,7 +103,7 @@ pub struct TriangleGeometryInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AabbGeometryInput {
     pub flags: u32,
-    pub aabbs: Option<BufferStride>,
+    pub aabbs: Vec<BufferStride>,
     pub primitive_count: u64,
     pub primitive_offset: u32,
     pub indirect: bool,
@@ -128,7 +128,22 @@ pub enum InstanceLayout {
         stride: u64,
         transform_layout: TransformLayout,
         structures: Vec<ObjectId>,
+        resource_structures: BTreeMap<u64, ObjectId>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionTransformLayout {
+    PackedFloat4x3,
+    Component,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionTransformsInput {
+    pub buffer: Option<BufferSlice>,
+    pub stride: u64,
+    pub layout: MotionTransformLayout,
+    pub count: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +152,7 @@ pub struct InstancesInput {
     pub count: u32,
     pub primitive_offset: u32,
     pub layout: InstanceLayout,
+    pub motion: Option<MotionTransformsInput>,
     pub indirect: bool,
 }
 
@@ -196,7 +212,7 @@ pub struct Aabb {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Triangles {
     pub flags: u32,
-    pub vertex: Option<BufferStride>,
+    pub vertices: Vec<BufferStride>,
     pub vertex_format: PixelFormat,
     pub index: Option<IndexBuffer>,
     pub transform: Option<BufferSlice>,
@@ -206,17 +222,29 @@ pub struct Triangles {
     pub first_vertex: u32,
     pub transform_offset: u32,
     pub indirect: bool,
-    pub triangles: Vec<Triangle>,
+    pub keyframes: Vec<Vec<Triangle>>,
+}
+
+impl Triangles {
+    pub fn triangles(&self) -> &[Triangle] {
+        self.keyframes.first().map(Vec::as_slice).unwrap_or(&[])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aabbs {
     pub flags: u32,
-    pub aabbs: Option<BufferStride>,
+    pub aabbs: Vec<BufferStride>,
     pub primitive_count: u64,
     pub primitive_offset: u32,
     pub indirect: bool,
-    pub bounds: Vec<Aabb>,
+    pub keyframes: Vec<Vec<Aabb>>,
+}
+
+impl Aabbs {
+    pub fn bounds(&self) -> &[Aabb] {
+        self.keyframes.first().map(Vec::as_slice).unwrap_or(&[])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,10 +270,26 @@ impl Geometry {
 
     pub fn triangles(&self) -> &[Triangle] {
         match self {
-            Self::Triangles(triangles) => &triangles.triangles,
+            Self::Triangles(triangles) => triangles.triangles(),
             Self::Aabbs(_) | Self::Unsupported { .. } => &[],
         }
     }
+
+    pub fn triangle_keyframes(&self) -> &[Vec<Triangle>] {
+        match self {
+            Self::Triangles(triangles) => &triangles.keyframes,
+            Self::Aabbs(_) | Self::Unsupported { .. } => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstanceMotion {
+    pub transforms: Vec<[[f32; 4]; 3]>,
+    pub start_border_mode: u32,
+    pub end_border_mode: u32,
+    pub start_time: f32,
+    pub end_time: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,6 +301,7 @@ pub struct Instance {
     pub flags: u32,
     pub reference: u64,
     pub structure: Option<StructureKey>,
+    pub motion: Option<InstanceMotion>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -347,6 +392,26 @@ pub enum Error {
     MissingInstanceBuffer { id: ObjectId, offset: u64 },
     #[error("instance pointer 0x{address:x} resolves to no captured buffer")]
     UnresolvedPointer { address: u64 },
+    #[error("instance descriptor type {descriptor_type} is not supported")]
+    UnsupportedInstanceDescriptorType { descriptor_type: u32 },
+    #[error("motion transform type code 0x{layout:x} is not supported")]
+    UnsupportedMotionTransformLayout { layout: u32 },
+    #[error(
+        "instance motion transforms [{start}..{end}) exceed the {count} motion transform(s) of acceleration structure {id}@{offset}"
+    )]
+    MotionTransformRange {
+        id: ObjectId,
+        offset: u64,
+        start: u32,
+        end: u64,
+        count: u64,
+    },
+    #[error(
+        "acceleration structure {id}@{offset} has motion instances but no motion transform buffer"
+    )]
+    MissingMotionTransformBuffer { id: ObjectId, offset: u64 },
+    #[error("instance count {count} exceeds the descriptor's maximum {max}")]
+    InstanceCountExceedsMax { count: u32, max: u64 },
 }
 
 impl Input {
@@ -525,7 +590,7 @@ impl<C: Contents> Decoder<'_, C> {
                         id: input.key.id,
                         offset: input.key.offset,
                     })?;
-                instances = self.instances(source)?;
+                instances = self.instances(input.key, source)?;
             }
             StructureKind::BottomLevel => {
                 for (index, geometry) in input.geometries.iter().enumerate() {
@@ -572,18 +637,22 @@ impl<C: Contents> Decoder<'_, C> {
         input: &TriangleGeometryInput,
     ) -> Result<Triangles, Error> {
         let format = position_format(input.vertex_format)?;
-        let mut triangles = Vec::new();
+        let mut keyframes = Vec::new();
         if input.primitive_count > 0 {
-            let vertex = input.vertex.ok_or(Error::MissingVertexBuffer {
-                id: key.id,
-                offset: key.offset,
-                geometry: index,
-            })?;
-            if vertex.stride < u64::from(format.bytes) {
-                return Err(Error::ShortStride {
-                    stride: vertex.stride,
-                    size: u64::from(format.bytes),
+            if input.vertices.is_empty() {
+                return Err(Error::MissingVertexBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
                 });
+            }
+            for vertex in &input.vertices {
+                if vertex.stride < u64::from(format.bytes) {
+                    return Err(Error::ShortStride {
+                        stride: vertex.stride,
+                        size: u64::from(format.bytes),
+                    });
+                }
             }
             let matrix = match input.transform {
                 Some(slice) => {
@@ -623,65 +692,69 @@ impl<C: Contents> Decoder<'_, C> {
                 }
                 None => None,
             };
-            for primitive in 0..input.primitive_count {
-                let local = if let Some(indices) = &indices {
-                    let base = primitive as usize * 3;
-                    let mut vertices = [[0f32; 3]; 3];
-                    for (corner, slot) in vertices.iter_mut().enumerate() {
-                        let raw = u64::from(indices[base + corner])
-                            .checked_add(u64::from(input.first_vertex))
-                            .ok_or(Error::OffsetOverflow)?;
-                        let offset = vertex
+            for vertex in &input.vertices {
+                let mut frame = Vec::with_capacity(input.primitive_count as usize);
+                for primitive in 0..input.primitive_count {
+                    let local = if let Some(indices) = &indices {
+                        let base = primitive as usize * 3;
+                        let mut vertices = [[0f32; 3]; 3];
+                        for (corner, slot) in vertices.iter_mut().enumerate() {
+                            let raw = u64::from(indices[base + corner])
+                                .checked_add(u64::from(input.first_vertex))
+                                .ok_or(Error::OffsetOverflow)?;
+                            let offset = vertex
+                                .offset
+                                .checked_add(
+                                    raw.checked_mul(vertex.stride)
+                                        .ok_or(Error::OffsetOverflow)?,
+                                )
+                                .ok_or(Error::OffsetOverflow)?;
+                            *slot = self.position(vertex.buffer, offset, &format)?;
+                        }
+                        vertices
+                    } else {
+                        let first = vertex
                             .offset
+                            .checked_add(u64::from(input.primitive_offset))
+                            .ok_or(Error::OffsetOverflow)?
                             .checked_add(
-                                raw.checked_mul(vertex.stride)
+                                vertex
+                                    .stride
+                                    .checked_mul(u64::from(input.first_vertex))
                                     .ok_or(Error::OffsetOverflow)?,
                             )
                             .ok_or(Error::OffsetOverflow)?;
-                        *slot = self.position(vertex.buffer, offset, &format)?;
-                    }
-                    vertices
-                } else {
-                    let first = vertex
-                        .offset
-                        .checked_add(u64::from(input.primitive_offset))
-                        .ok_or(Error::OffsetOverflow)?
-                        .checked_add(
-                            vertex
-                                .stride
-                                .checked_mul(u64::from(input.first_vertex))
-                                .ok_or(Error::OffsetOverflow)?,
-                        )
-                        .ok_or(Error::OffsetOverflow)?;
-                    let step = u64::from(primitive)
-                        .checked_mul(3)
-                        .and_then(|value| value.checked_mul(vertex.stride))
-                        .ok_or(Error::OffsetOverflow)?;
-                    let first = first.checked_add(step).ok_or(Error::OffsetOverflow)?;
-                    let mut vertices = [[0f32; 3]; 3];
-                    for (corner, slot) in vertices.iter_mut().enumerate() {
-                        let offset = first
-                            .checked_add(
-                                u64::try_from(corner)
-                                    .ok()
-                                    .and_then(|value| value.checked_mul(vertex.stride))
-                                    .ok_or(Error::OffsetOverflow)?,
-                            )
+                        let step = u64::from(primitive)
+                            .checked_mul(3)
+                            .and_then(|value| value.checked_mul(vertex.stride))
                             .ok_or(Error::OffsetOverflow)?;
-                        *slot = self.position(vertex.buffer, offset, &format)?;
-                    }
-                    vertices
-                };
-                let vertices = match &matrix {
-                    Some(matrix) => local.map(|point| apply_transform(matrix, point)),
-                    None => local,
-                };
-                triangles.push(Triangle { vertices });
+                        let first = first.checked_add(step).ok_or(Error::OffsetOverflow)?;
+                        let mut vertices = [[0f32; 3]; 3];
+                        for (corner, slot) in vertices.iter_mut().enumerate() {
+                            let offset = first
+                                .checked_add(
+                                    u64::try_from(corner)
+                                        .ok()
+                                        .and_then(|value| value.checked_mul(vertex.stride))
+                                        .ok_or(Error::OffsetOverflow)?,
+                                )
+                                .ok_or(Error::OffsetOverflow)?;
+                            *slot = self.position(vertex.buffer, offset, &format)?;
+                        }
+                        vertices
+                    };
+                    let vertices = match &matrix {
+                        Some(matrix) => local.map(|point| apply_transform(matrix, point)),
+                        None => local,
+                    };
+                    frame.push(Triangle { vertices });
+                }
+                keyframes.push(frame);
             }
         }
         Ok(Triangles {
             flags: input.flags,
-            vertex: input.vertex,
+            vertices: input.vertices.clone(),
             vertex_format: input.vertex_format,
             index: input.index,
             transform: input.transform,
@@ -691,7 +764,7 @@ impl<C: Contents> Decoder<'_, C> {
             first_vertex: input.first_vertex,
             transform_offset: input.transform_offset,
             indirect: input.indirect,
-            triangles,
+            keyframes,
         })
     }
 
@@ -711,49 +784,123 @@ impl<C: Contents> Decoder<'_, C> {
         index: usize,
         input: &AabbGeometryInput,
     ) -> Result<Aabbs, Error> {
-        let mut bounds = Vec::new();
+        let mut keyframes = Vec::new();
         if input.primitive_count > 0 {
-            let aabbs = input.aabbs.ok_or(Error::MissingAabbBuffer {
-                id: key.id,
-                offset: key.offset,
-                geometry: index,
-            })?;
-            if aabbs.stride < 24 {
-                return Err(Error::ShortStride {
-                    stride: aabbs.stride,
-                    size: 24,
+            if input.aabbs.is_empty() {
+                return Err(Error::MissingAabbBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
                 });
             }
-            let base = aabbs
-                .offset
-                .checked_add(u64::from(input.primitive_offset))
-                .ok_or(Error::OffsetOverflow)?;
-            for primitive in 0..input.primitive_count {
-                let offset = base
-                    .checked_add(
-                        primitive
-                            .checked_mul(aabbs.stride)
-                            .ok_or(Error::OffsetOverflow)?,
-                    )
+            for aabbs in &input.aabbs {
+                if aabbs.stride < 24 {
+                    return Err(Error::ShortStride {
+                        stride: aabbs.stride,
+                        size: 24,
+                    });
+                }
+            }
+            for aabbs in &input.aabbs {
+                let mut bounds = Vec::with_capacity(input.primitive_count as usize);
+                let base = aabbs
+                    .offset
+                    .checked_add(u64::from(input.primitive_offset))
                     .ok_or(Error::OffsetOverflow)?;
-                let bytes = self.region(aabbs.buffer, offset, 24)?;
-                bounds.push(Aabb {
-                    min: [float(bytes, 0), float(bytes, 4), float(bytes, 8)],
-                    max: [float(bytes, 12), float(bytes, 16), float(bytes, 20)],
-                });
+                for primitive in 0..input.primitive_count {
+                    let offset = base
+                        .checked_add(
+                            primitive
+                                .checked_mul(aabbs.stride)
+                                .ok_or(Error::OffsetOverflow)?,
+                        )
+                        .ok_or(Error::OffsetOverflow)?;
+                    let bytes = self.region(aabbs.buffer, offset, 24)?;
+                    bounds.push(Aabb {
+                        min: [float(bytes, 0), float(bytes, 4), float(bytes, 8)],
+                        max: [float(bytes, 12), float(bytes, 16), float(bytes, 20)],
+                    });
+                }
+                keyframes.push(bounds);
             }
         }
         Ok(Aabbs {
             flags: input.flags,
-            aabbs: input.aabbs,
+            aabbs: input.aabbs.clone(),
             primitive_count: input.primitive_count,
             primitive_offset: input.primitive_offset,
             indirect: input.indirect,
-            bounds,
+            keyframes,
         })
     }
 
-    fn instances(&self, source: &InstancesInput) -> Result<Vec<Instance>, Error> {
+    fn motion_transforms(
+        &self,
+        key: StructureKey,
+        source: &InstancesInput,
+        start: u32,
+        count: u32,
+        transform_layout: TransformLayout,
+    ) -> Result<Vec<[[f32; 4]; 3]>, Error> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let motion = source.motion.ok_or(Error::MissingMotionTransformBuffer {
+            id: key.id,
+            offset: key.offset,
+        })?;
+        let buffer = motion.buffer.ok_or(Error::MissingMotionTransformBuffer {
+            id: key.id,
+            offset: key.offset,
+        })?;
+        let end = u64::from(start)
+            .checked_add(u64::from(count))
+            .ok_or(Error::OffsetOverflow)?;
+        if end > motion.count {
+            return Err(Error::MotionTransformRange {
+                id: key.id,
+                offset: key.offset,
+                start,
+                end,
+                count: motion.count,
+            });
+        }
+        let size = match motion.layout {
+            MotionTransformLayout::PackedFloat4x3 => 48u64,
+            MotionTransformLayout::Component => 64u64,
+        };
+        if motion.stride < size {
+            return Err(Error::ShortStride {
+                stride: motion.stride,
+                size,
+            });
+        }
+        let mut transforms = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let element = u64::from(start) + u64::from(index);
+            let offset = buffer
+                .offset
+                .checked_add(
+                    element
+                        .checked_mul(motion.stride)
+                        .ok_or(Error::OffsetOverflow)?,
+                )
+                .ok_or(Error::OffsetOverflow)?;
+            let bytes = self.region(buffer.buffer, offset, size)?;
+            let matrix = match motion.layout {
+                MotionTransformLayout::PackedFloat4x3 => transform3x4(bytes, transform_layout),
+                MotionTransformLayout::Component => component_transform(bytes),
+            };
+            transforms.push(matrix);
+        }
+        Ok(transforms)
+    }
+
+    fn instances(
+        &self,
+        key: StructureKey,
+        source: &InstancesInput,
+    ) -> Result<Vec<Instance>, Error> {
         if source.count == 0 {
             return Ok(Vec::new());
         }
@@ -806,6 +953,7 @@ impl<C: Contents> Decoder<'_, C> {
                         flags: word2 >> 24,
                         reference,
                         structure: self.resolve_reference(reference),
+                        motion: None,
                     });
                 }
             }
@@ -814,8 +962,20 @@ impl<C: Contents> Decoder<'_, C> {
                 stride,
                 transform_layout,
                 structures,
+                resource_structures,
             } => {
-                let size = if *descriptor_type == 1 { 68u64 } else { 64u64 };
+                let size = match descriptor_type {
+                    0 => 64u64,
+                    1 => 68,
+                    2 => 44,
+                    3 => 72,
+                    4 => 48,
+                    other => {
+                        return Err(Error::UnsupportedInstanceDescriptorType {
+                            descriptor_type: *other,
+                        });
+                    }
+                };
                 if *stride < size {
                     return Err(Error::ShortStride {
                         stride: *stride,
@@ -831,33 +991,260 @@ impl<C: Contents> Decoder<'_, C> {
                         )
                         .ok_or(Error::OffsetOverflow)?;
                     let bytes = self.region(source.data.buffer, offset, size)?;
-                    let transform = transform3x4(&bytes[..48], *transform_layout);
-                    let options = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
-                    let mask = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
-                    let table_offset =
-                        u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]);
-                    let structure_index =
-                        u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
-                    let user_id = if *descriptor_type == 1 {
-                        u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]])
-                    } else {
-                        0
+                    let instance = match *descriptor_type {
+                        0 | 1 => {
+                            let transform = transform3x4(&bytes[..48], *transform_layout);
+                            let options =
+                                u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
+                            let mask =
+                                u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
+                            let table_offset =
+                                u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]);
+                            let structure_index =
+                                u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+                            let user_id = if *descriptor_type == 1 {
+                                u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]])
+                            } else {
+                                0
+                            };
+                            let structure = structures
+                                .get(structure_index as usize)
+                                .map(|id| StructureKey { id: *id, offset: 0 });
+                            Instance {
+                                transform,
+                                custom_index: user_id,
+                                mask,
+                                sbt_offset: table_offset,
+                                flags: options,
+                                reference: u64::from(structure_index),
+                                structure,
+                                motion: None,
+                            }
+                        }
+                        2 => {
+                            let options =
+                                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                            let table_offset =
+                                u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                            let structure_index =
+                                u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                            let user_id =
+                                u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                            let start_index =
+                                u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                            let count =
+                                u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+                            let start_border =
+                                u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+                            let end_border =
+                                u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+                            let start_time = float(&bytes[36..40], 0);
+                            let end_time = float(&bytes[40..44], 0);
+                            let transforms = self.motion_transforms(
+                                key,
+                                source,
+                                start_index,
+                                count,
+                                *transform_layout,
+                            )?;
+                            let transform =
+                                transforms.first().copied().unwrap_or(identity_transform());
+                            let structure = structures
+                                .get(structure_index as usize)
+                                .map(|id| StructureKey { id: *id, offset: 0 });
+                            Instance {
+                                transform,
+                                custom_index: user_id,
+                                mask,
+                                sbt_offset: table_offset,
+                                flags: options,
+                                reference: u64::from(structure_index),
+                                structure,
+                                motion: Some(InstanceMotion {
+                                    transforms,
+                                    start_border_mode: start_border,
+                                    end_border_mode: end_border,
+                                    start_time,
+                                    end_time,
+                                }),
+                            }
+                        }
+                        3 => {
+                            let transform = transform3x4(&bytes[..48], *transform_layout);
+                            let options =
+                                u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
+                            let mask =
+                                u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
+                            let table_offset =
+                                u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]);
+                            let user_id =
+                                u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+                            let resource_id = u64::from_le_bytes([
+                                bytes[64], bytes[65], bytes[66], bytes[67], bytes[68], bytes[69],
+                                bytes[70], bytes[71],
+                            ]);
+                            Instance {
+                                transform,
+                                custom_index: user_id,
+                                mask,
+                                sbt_offset: table_offset,
+                                flags: options,
+                                reference: resource_id,
+                                structure: resource_structures
+                                    .get(&resource_id)
+                                    .map(|id| StructureKey { id: *id, offset: 0 }),
+                                motion: None,
+                            }
+                        }
+                        4 => {
+                            let options =
+                                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                            let table_offset =
+                                u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                            let user_id =
+                                u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                            let resource_id = u64::from_le_bytes([
+                                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21],
+                                bytes[22], bytes[23],
+                            ]);
+                            let start_index =
+                                u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+                            let count =
+                                u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+                            let start_border =
+                                u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+                            let end_border =
+                                u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+                            let start_time = float(&bytes[40..44], 0);
+                            let end_time = float(&bytes[44..48], 0);
+                            let transforms = self.motion_transforms(
+                                key,
+                                source,
+                                start_index,
+                                count,
+                                *transform_layout,
+                            )?;
+                            let transform =
+                                transforms.first().copied().unwrap_or(identity_transform());
+                            Instance {
+                                transform,
+                                custom_index: user_id,
+                                mask,
+                                sbt_offset: table_offset,
+                                flags: options,
+                                reference: resource_id,
+                                structure: resource_structures
+                                    .get(&resource_id)
+                                    .map(|id| StructureKey { id: *id, offset: 0 }),
+                                motion: Some(InstanceMotion {
+                                    transforms,
+                                    start_border_mode: start_border,
+                                    end_border_mode: end_border,
+                                    start_time,
+                                    end_time,
+                                }),
+                            }
+                        }
+                        _ => unreachable!("descriptor type checked above"),
                     };
-                    let structure = structures
-                        .get(structure_index as usize)
-                        .map(|id| StructureKey { id: *id, offset: 0 });
-                    instances.push(Instance {
-                        transform,
-                        custom_index: user_id,
-                        mask,
-                        sbt_offset: table_offset,
-                        flags: options,
-                        reference: u64::from(structure_index),
-                        structure,
-                    });
+                    instances.push(instance);
                 }
             }
         }
         Ok(instances)
     }
+}
+
+fn identity_transform() -> [[f32; 4]; 3] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ]
+}
+
+fn component_transform(data: &[u8]) -> [[f32; 4]; 3] {
+    let scale = [float(data, 0), float(data, 4), float(data, 8)];
+    let shear = [float(data, 12), float(data, 16), float(data, 20)];
+    let pivot = [float(data, 24), float(data, 28), float(data, 32)];
+    let quaternion = [
+        float(data, 36),
+        float(data, 40),
+        float(data, 44),
+        float(data, 48),
+    ];
+    let translation = [float(data, 52), float(data, 56), float(data, 60)];
+    let apply = |point: [f32; 3]| -> [f32; 3] {
+        let scaled = [
+            point[0] * scale[0],
+            point[1] * scale[1],
+            point[2] * scale[2],
+        ];
+        let sheared = [
+            scaled[0] + shear[0] * scaled[1] + shear[1] * scaled[2],
+            scaled[1] + shear[2] * scaled[2],
+            scaled[2],
+        ];
+        let pivot_applied = [
+            sheared[0] + pivot[0],
+            sheared[1] + pivot[1],
+            sheared[2] + pivot[2],
+        ];
+        let norm = (quaternion[0] * quaternion[0]
+            + quaternion[1] * quaternion[1]
+            + quaternion[2] * quaternion[2]
+            + quaternion[3] * quaternion[3])
+            .sqrt();
+        let (x, y, z, w) = if norm > 0.0 {
+            (
+                quaternion[0] / norm,
+                quaternion[1] / norm,
+                quaternion[2] / norm,
+                quaternion[3] / norm,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 1.0)
+        };
+        let [px, py, pz] = pivot_applied;
+        let ix = w * px + y * pz - z * py;
+        let iy = w * py + z * px - x * pz;
+        let iz = w * pz + x * py - y * px;
+        let iw = -x * px - y * py - z * pz;
+        let rotated = [
+            ix * w + iw * -x + iy * -z - iz * -y,
+            iy * w + iw * -y + iz * -x - ix * -z,
+            iz * w + iw * -z + ix * -y - iy * -x,
+        ];
+        [
+            rotated[0] + translation[0],
+            rotated[1] + translation[1],
+            rotated[2] + translation[2],
+        ]
+    };
+    let origin = apply([0.0, 0.0, 0.0]);
+    let x_axis = apply([1.0, 0.0, 0.0]);
+    let y_axis = apply([0.0, 1.0, 0.0]);
+    let z_axis = apply([0.0, 0.0, 1.0]);
+    [
+        [
+            x_axis[0] - origin[0],
+            y_axis[0] - origin[0],
+            z_axis[0] - origin[0],
+            origin[0],
+        ],
+        [
+            x_axis[1] - origin[1],
+            y_axis[1] - origin[1],
+            z_axis[1] - origin[1],
+            origin[1],
+        ],
+        [
+            x_axis[2] - origin[2],
+            y_axis[2] - origin[2],
+            z_axis[2] - origin[2],
+            origin[2],
+        ],
+    ]
 }

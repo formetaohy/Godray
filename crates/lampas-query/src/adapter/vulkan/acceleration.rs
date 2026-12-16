@@ -200,11 +200,15 @@ fn structure_input(
                 };
                 geometries.push(GeometryInput::Triangles(TriangleGeometryInput {
                     flags: *flags,
-                    vertex: (!vertex.buffer.is_none()).then_some(BufferStride {
-                        buffer: vertex.buffer,
-                        offset: vertex.offset,
-                        stride: *vertex_stride,
-                    }),
+                    vertices: if vertex.buffer.is_none() {
+                        Vec::new()
+                    } else {
+                        vec![BufferStride {
+                            buffer: vertex.buffer,
+                            offset: vertex.offset,
+                            stride: *vertex_stride,
+                        }]
+                    },
                     vertex_format: format,
                     index,
                     transform: transform.map(buffer_slice),
@@ -223,11 +227,15 @@ fn structure_input(
             } if kind == StructureKind::BottomLevel => {
                 geometries.push(GeometryInput::Aabbs(AabbGeometryInput {
                     flags: *flags,
-                    aabbs: (!aabbs.buffer.is_none()).then_some(BufferStride {
-                        buffer: aabbs.buffer,
-                        offset: aabbs.offset,
-                        stride: *stride,
-                    }),
+                    aabbs: if aabbs.buffer.is_none() {
+                        Vec::new()
+                    } else {
+                        vec![BufferStride {
+                            buffer: aabbs.buffer,
+                            offset: aabbs.offset,
+                            stride: *stride,
+                        }]
+                    },
                     primitive_count: u64::from(range.primitive_count),
                     primitive_offset: range.primitive_offset,
                     indirect: range.indirect,
@@ -247,6 +255,7 @@ fn structure_input(
                     } else {
                         InstanceLayout::Vulkan
                     },
+                    motion: None,
                     indirect: range.indirect,
                 });
             }

@@ -646,10 +646,10 @@ fn acceleration_records() -> Vec<md::Record> {
             primitive_data_stride: 0,
             primitive_data_element_size: 0,
             geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
-                vertex_buffer: Some(md::BufferSlice {
+                vertex_buffers: vec![md::BufferSlice {
                     buffer: id(1),
                     offset: 0,
-                }),
+                }],
                 vertex_stride: 12,
                 vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
                 index_buffer: Some(md::BufferSlice {
@@ -800,6 +800,95 @@ fn metal_acceleration_structure_capture_validates_and_rejects_corruption() {
 }
 
 #[test]
+fn metal_capture_rejects_invalid_motion_and_indirect_acceleration_descriptors() {
+    let dir = TempDir::new("acceleration-invalid");
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+    let mut keyframe_mismatch = acceleration_records();
+    if let Some(md::Record::Resource {
+        resource: md::ResourceDesc {
+            kind: md::ResourceKind::AccelerationStructure(acceleration),
+            ..
+        },
+        ..
+    }) = keyframe_mismatch
+        .iter_mut()
+        .find(|record| matches!(record, md::Record::Resource { id: resource_id, .. } if *resource_id == id(4)))
+        && let Some(md::AccelerationStructureDescriptor::Primitive(primitive)) =
+            acceleration.descriptor.as_mut()
+    {
+        primitive.motion_keyframe_count = 2;
+    }
+    let error = write_and_load("keyframes.lcap", keyframe_mismatch);
+    assert!(error.to_string().contains("motion keyframes"), "{error}");
+
+    let mut missing_motion = acceleration_records();
+    for record in &mut missing_motion {
+        match record {
+            md::Record::Resource {
+                resource:
+                    md::ResourceDesc {
+                        kind: md::ResourceKind::AccelerationStructure(acceleration),
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(md::AccelerationStructureDescriptor::Primitive(primitive)) =
+                    acceleration.descriptor.as_mut()
+                {
+                    primitive.motion_keyframe_count = 1;
+                }
+            }
+            md::Record::Commands { commands, .. } => {
+                for command in commands {
+                    if let md::Command::BuildAccelerationStructure { descriptor, .. } = command
+                        && let md::AccelerationStructureDescriptor::Primitive(primitive) =
+                            descriptor
+                    {
+                        primitive.motion_keyframe_count = 2;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let error = write_and_load("missing-buffer.lcap", missing_motion);
+    assert!(error.to_string().contains("vertex buffers"), "{error}");
+
+    let mut bad_stride = acceleration_records();
+    for record in &mut bad_stride {
+        if let md::Record::Commands { commands, .. } = record {
+            for command in commands {
+                if let md::Command::BuildAccelerationStructure { descriptor, .. } = command {
+                    *descriptor =
+                        md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
+                            usage: 0,
+                            form: md::InstanceDescriptorForm::Instance,
+                            instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_MOTION,
+                            instance_descriptor_buffer: None,
+                            instance_descriptor_stride: 44,
+                            count: md::InstanceCount::Direct { count: 0 },
+                            instanced_acceleration_structures: Vec::new(),
+                            resource_structures: Default::default(),
+                            motion_transforms: None,
+                            transformation_matrix_layout:
+                                md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+                        });
+                }
+            }
+        }
+    }
+    let error = write_and_load("missing-motion.lcap", bad_stride);
+    assert!(
+        error.to_string().contains("no motion transforms"),
+        "{error}"
+    );
+}
+
+#[test]
 fn metal_mtl4_acceleration_commands_validate_inside_compute_encoder() {
     let dir = TempDir::new("mtl4-acceleration");
     let path = dir.path().join("metal.lcap");
@@ -907,6 +996,96 @@ fn metal_capture_validates_indirect_command_buffers() {
     file::write(&path, &outside).unwrap();
     let error = Capture::load(&path, Verification::Complete).unwrap_err();
     assert!(error.to_string().contains("indirect command buffer"));
+}
+
+#[test]
+fn metal_capture_validates_patch_and_mesh_indirect_commands() {
+    let dir = TempDir::new("indirect-patches");
+    let path = dir.path().join("capture.lcap");
+    let mut records = indirect_capture_records();
+    for record in &mut records {
+        if let md::Record::IndirectCommands { slots, .. } = record {
+            slots[0].extend([
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetVertexBufferStride {
+                    index: 0,
+                    resource: Some(id(1)),
+                    offset: 0,
+                    attribute_stride: 16,
+                }),
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPatches(
+                    md::PatchDrawArguments {
+                        control_points: 3,
+                        patch_start: 0,
+                        patch_count: 1,
+                        patch_index_buffer: Some(id(4)),
+                        patch_index_buffer_offset: 0,
+                        instance_count: 1,
+                        base_instance: 0,
+                        tessellation_factor_buffer: id(1),
+                        tessellation_factor_buffer_offset: 0,
+                        tessellation_factor_buffer_instance_stride: 16,
+                    },
+                )),
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawIndexedPatches(
+                    md::IndexedPatchDrawArguments {
+                        control_points: 3,
+                        patch_start: 0,
+                        patch_count: 1,
+                        patch_index_buffer: None,
+                        patch_index_buffer_offset: 0,
+                        control_point_index_buffer: id(1),
+                        control_point_index_buffer_offset: 0,
+                        instance_count: 1,
+                        base_instance: 0,
+                        tessellation_factor_buffer: id(1),
+                        tessellation_factor_buffer_offset: 0,
+                        tessellation_factor_buffer_instance_stride: 16,
+                    },
+                )),
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawMeshThreadgroups {
+                    threadgroups: [1, 1, 1],
+                    threads_per_object: [1, 1, 1],
+                    threads_per_mesh: [1, 1, 1],
+                }),
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawMeshThreads {
+                    threads: [1, 1, 1],
+                    threads_per_object: [1, 1, 1],
+                    threads_per_mesh: [1, 1, 1],
+                }),
+            ]);
+            break;
+        }
+    }
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.frames[&1].indirect_commands[&id(2)][0].len(), 8);
+    let mut bad = records;
+    for record in &mut bad {
+        if let md::Record::IndirectCommands { slots, .. } = record {
+            slots[0][4] = md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPatches(
+                md::PatchDrawArguments {
+                    control_points: 3,
+                    patch_start: 0,
+                    patch_count: 1,
+                    patch_index_buffer: None,
+                    patch_index_buffer_offset: 0,
+                    instance_count: 1,
+                    base_instance: 0,
+                    tessellation_factor_buffer: id(1),
+                    tessellation_factor_buffer_offset: 65,
+                    tessellation_factor_buffer_instance_stride: 16,
+                },
+            ));
+            break;
+        }
+    }
+    let path = dir.path().join("bad.lcap");
+    file::write(&path, &bad).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(
+        error.to_string().contains("beyond its 64-byte length"),
+        "{error}"
+    );
 }
 
 #[test]

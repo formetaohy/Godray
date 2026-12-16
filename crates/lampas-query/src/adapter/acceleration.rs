@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::acceleration::{BufferSlice, Geometry, Scene, Structure, StructureKind};
+use crate::acceleration::{BufferSlice, Geometry, Instance, Scene, Structure, StructureKind};
 
 use crate::adapter::Error;
 
@@ -59,11 +59,17 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
         for (index, geometry) in structure.geometries.iter().enumerate() {
             match geometry {
                 Geometry::Triangles(triangles) => {
-                    let vertices = triangles.vertex.map_or_else(
-                        || "-".to_owned(),
-                        |vertex| format!("{}@{}", vertex.buffer.raw(), vertex.offset),
-                    );
-                    let stride = triangles.vertex.map_or(0, |vertex| vertex.stride);
+                    let vertices = if triangles.vertices.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        triangles
+                            .vertices
+                            .iter()
+                            .map(|vertex| format!("{}@{}", vertex.buffer.raw(), vertex.offset))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let stride = triangles.vertices.first().map_or(0, |vertex| vertex.stride);
                     let (indices, index_format) = match triangles.index {
                         Some(index) => (
                             format!("{}@{}", index.slice.buffer.raw(), index.slice.offset),
@@ -82,28 +88,36 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                     };
                     let _ = writeln!(
                         out,
-                        "geometry {index} triangles flags {} primitives {} vertices {vertices} format {} stride {stride} indices {indices} index-format {index_format} primitive-offset {} first-vertex {} transform {transform} indirect {}",
+                        "geometry {index} triangles flags {} primitives {} vertices {vertices} format {} stride {stride} indices {indices} index-format {index_format} primitive-offset {} first-vertex {} transform {transform} indirect {} keyframes {}",
                         triangles.flags,
                         triangles.primitive_count,
                         triangles.vertex_format.bare_name(),
                         triangles.primitive_offset,
                         triangles.first_vertex,
                         u8::from(triangles.indirect),
+                        triangles.keyframes.len(),
                     );
                 }
                 Geometry::Aabbs(aabbs) => {
-                    let bounds = aabbs.aabbs.map_or_else(
-                        || "-".to_owned(),
-                        |bounds| format!("{}@{}", bounds.buffer.raw(), bounds.offset),
-                    );
-                    let stride = aabbs.aabbs.map_or(0, |bounds| bounds.stride);
+                    let bounds = if aabbs.aabbs.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        aabbs
+                            .aabbs
+                            .iter()
+                            .map(|bounds| format!("{}@{}", bounds.buffer.raw(), bounds.offset))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let stride = aabbs.aabbs.first().map_or(0, |bounds| bounds.stride);
                     let _ = writeln!(
                         out,
-                        "geometry {index} aabbs flags {} primitives {} bounds {bounds} stride {stride} primitive-offset {} indirect {}",
+                        "geometry {index} aabbs flags {} primitives {} bounds {bounds} stride {stride} primitive-offset {} indirect {} keyframes {}",
                         aabbs.flags,
                         aabbs.primitive_count,
                         aabbs.primitive_offset,
                         u8::from(aabbs.indirect),
+                        aabbs.keyframes.len(),
                     );
                 }
                 Geometry::Unsupported {
@@ -128,8 +142,7 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                 .flatten()
                 .map(|value| value.to_string())
                 .collect();
-            let _ = writeln!(
-                out,
+            let mut line = format!(
                 "instance {index} blas {reference} transform {} mask {} custom {} sbt {} flags {}",
                 transform.join(","),
                 instance.mask,
@@ -137,6 +150,18 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                 instance.sbt_offset,
                 instance.flags,
             );
+            if let Some(motion) = &instance.motion {
+                let _ = write!(
+                    line,
+                    " motion-keyframes {} motion-range {} {} {} {}",
+                    motion.transforms.len(),
+                    motion.start_time,
+                    motion.end_time,
+                    motion.start_border_mode,
+                    motion.end_border_mode,
+                );
+            }
+            let _ = writeln!(out, "{line}");
         }
     }
     out
@@ -217,6 +242,15 @@ fn write_triangle(
     let _ = writeln!(out, "f {} {} {}", first, first + 1, first + 2);
 }
 
+fn instance_transforms(instance: &Instance) -> Vec<Matrix> {
+    match &instance.motion {
+        Some(motion) if !motion.transforms.is_empty() => {
+            motion.transforms.iter().map(to_matrix).collect()
+        }
+        _ => vec![to_matrix(&instance.transform)],
+    }
+}
+
 fn write_instances(
     scene: &Scene,
     out: &mut String,
@@ -238,41 +272,62 @@ fn write_instances(
                 offset: key.offset,
             });
         };
-        let combined = compose(transform, &to_matrix(&instance.transform));
-        match reference.kind {
-            StructureKind::BottomLevel => {
-                let _ = writeln!(
-                    out,
-                    "o {path}_instance_{instance_index}_blas_{}_{}",
-                    key.id.raw(),
-                    key.offset
-                );
-                for geometry in &reference.geometries {
-                    for triangle in geometry.triangles() {
-                        write_triangle(out, *first, triangle.vertices, Some(&combined));
-                        *first += 3;
+        let transforms = instance_transforms(instance);
+        for (transform_index, instance_transform) in transforms.iter().enumerate() {
+            let combined = compose(transform, instance_transform);
+            let suffix = if transforms.len() > 1 {
+                format!("_motion_{transform_index}")
+            } else {
+                String::new()
+            };
+            match reference.kind {
+                StructureKind::BottomLevel => {
+                    let inner_path = format!(
+                        "{path}_instance_{instance_index}_blas_{}_{}{suffix}",
+                        key.id.raw(),
+                        key.offset
+                    );
+                    for (geometry_index, geometry) in reference.geometries.iter().enumerate() {
+                        let keyframes = geometry.triangle_keyframes();
+                        if keyframes.is_empty() {
+                            continue;
+                        }
+                        for (keyframe_index, triangles) in keyframes.iter().enumerate() {
+                            let _ = if keyframes.len() > 1 {
+                                writeln!(
+                                    out,
+                                    "o {inner_path}_geometry_{geometry_index}_keyframe_{keyframe_index}"
+                                )
+                            } else {
+                                writeln!(out, "o {inner_path}_geometry_{geometry_index}")
+                            };
+                            for triangle in triangles {
+                                write_triangle(out, *first, triangle.vertices, Some(&combined));
+                                *first += 3;
+                            }
+                        }
                     }
                 }
-            }
-            StructureKind::MidLevel => {
-                if depth >= 2 {
-                    return Err(Error::AccelerationInstanceDepth {
+                StructureKind::MidLevel => {
+                    if depth >= 2 {
+                        return Err(Error::AccelerationInstanceDepth {
+                            id: key.id.raw(),
+                            offset: key.offset,
+                        });
+                    }
+                    let nested = format!(
+                        "{path}_instance_{instance_index}_mid_{}_{}{suffix}",
+                        key.id.raw(),
+                        key.offset
+                    );
+                    write_instances(scene, out, reference, &combined, &nested, depth + 1, first)?;
+                }
+                StructureKind::TopLevel => {
+                    return Err(Error::AccelerationReferencedStructure {
                         id: key.id.raw(),
                         offset: key.offset,
                     });
                 }
-                let nested = format!(
-                    "{path}_instance_{instance_index}_mid_{}_{}",
-                    key.id.raw(),
-                    key.offset
-                );
-                write_instances(scene, out, reference, &combined, &nested, depth + 1, first)?;
-            }
-            StructureKind::TopLevel => {
-                return Err(Error::AccelerationReferencedStructure {
-                    id: key.id.raw(),
-                    offset: key.offset,
-                });
             }
         }
     }
@@ -307,13 +362,23 @@ pub fn write_obj(
             match structure.kind {
                 StructureKind::BottomLevel => {
                     for (geometry_index, geometry) in structure.geometries.iter().enumerate() {
-                        if geometry.triangles().is_empty() {
+                        let keyframes = geometry.triangle_keyframes();
+                        if keyframes.is_empty() {
                             continue;
                         }
-                        let _ = writeln!(out, "o {root}_geometry_{geometry_index}");
-                        for triangle in geometry.triangles() {
-                            write_triangle(&mut out, first, triangle.vertices, None);
-                            first += 3;
+                        for (keyframe_index, triangles) in keyframes.iter().enumerate() {
+                            if keyframes.len() > 1 {
+                                let _ = writeln!(
+                                    out,
+                                    "o {root}_geometry_{geometry_index}_keyframe_{keyframe_index}"
+                                );
+                            } else {
+                                let _ = writeln!(out, "o {root}_geometry_{geometry_index}");
+                            }
+                            for triangle in triangles {
+                                write_triangle(&mut out, first, triangle.vertices, None);
+                                first += 3;
+                            }
                         }
                     }
                 }

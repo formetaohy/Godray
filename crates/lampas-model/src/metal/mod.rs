@@ -15,14 +15,18 @@ pub mod resource;
 
 pub use acceleration::{
     AccelerationStructureDesc, AccelerationStructureDescriptor, BoundingBoxGeometry, BufferSlice,
-    GeometryDescriptor, GeometryKind, InstanceDescriptor, PrimitiveDescriptor, TriangleGeometry,
+    GeometryDescriptor, GeometryKind, InstanceCount, InstanceDescriptor, InstanceDescriptorForm,
+    MotionTransformDescriptor, PrimitiveDescriptor, TriangleGeometry,
 };
 pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
     Command, DrawArguments, DrawIndexedArguments, IndirectRange, RenderPassAttachment,
     RenderPassDesc, ScissorRect, Viewport,
 };
-pub use indirect::{IndirectCommand, IndirectComputeCommand, IndirectRenderCommand};
+pub use indirect::{
+    IndexedPatchDrawArguments, IndirectCommand, IndirectComputeCommand, IndirectRenderCommand,
+    PatchDrawArguments,
+};
 pub use pipeline::{
     ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, RenderPipelineDesc, SamplerDesc,
     StencilDesc, VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc,

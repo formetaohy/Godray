@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
@@ -8,6 +10,11 @@ use super::pipeline::unknown_tag;
 
 pub const INSTANCE_DESCRIPTOR_DEFAULT: u32 = 0;
 pub const INSTANCE_DESCRIPTOR_USER_ID: u32 = 1;
+pub const INSTANCE_DESCRIPTOR_MOTION: u32 = 2;
+pub const INSTANCE_DESCRIPTOR_INDIRECT: u32 = 3;
+pub const INSTANCE_DESCRIPTOR_INDIRECT_MOTION: u32 = 4;
+pub const MOTION_TRANSFORM_PACKED_FLOAT4X3: u32 = 0;
+pub const MOTION_TRANSFORM_COMPONENT: u32 = 1;
 pub const MATRIX_LAYOUT_COLUMN_MAJOR: u32 = 0;
 pub const MATRIX_LAYOUT_ROW_MAJOR: u32 = 1;
 pub const INDEX_TYPE_UINT16: u32 = 0;
@@ -43,6 +50,39 @@ pub fn vertex_format_size(code: u32) -> Option<u64> {
         54..=55 => Some(4),
         _ => None,
     }
+}
+
+pub const fn instance_descriptor_size(descriptor_type: u32) -> Option<u64> {
+    match descriptor_type {
+        INSTANCE_DESCRIPTOR_DEFAULT => Some(64),
+        INSTANCE_DESCRIPTOR_USER_ID => Some(68),
+        INSTANCE_DESCRIPTOR_MOTION => Some(44),
+        INSTANCE_DESCRIPTOR_INDIRECT => Some(72),
+        INSTANCE_DESCRIPTOR_INDIRECT_MOTION => Some(48),
+        _ => None,
+    }
+}
+
+pub const fn motion_transform_size(transform_type: u32) -> Option<u64> {
+    match transform_type {
+        MOTION_TRANSFORM_PACKED_FLOAT4X3 => Some(48),
+        MOTION_TRANSFORM_COMPONENT => Some(64),
+        _ => None,
+    }
+}
+
+pub const fn instance_descriptor_has_motion(descriptor_type: u32) -> bool {
+    matches!(
+        descriptor_type,
+        INSTANCE_DESCRIPTOR_MOTION | INSTANCE_DESCRIPTOR_INDIRECT_MOTION
+    )
+}
+
+pub const fn instance_descriptor_uses_resource_id(descriptor_type: u32) -> bool {
+    matches!(
+        descriptor_type,
+        INSTANCE_DESCRIPTOR_INDIRECT | INSTANCE_DESCRIPTOR_INDIRECT_MOTION
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,9 +123,20 @@ fn get_option_slice(reader: &mut Reader<'_>) -> Result<Option<BufferSlice>> {
     })
 }
 
+fn put_slices(writer: &mut Writer, slices: &[BufferSlice]) -> Result<()> {
+    put_vec(writer, slices, |writer, slice| {
+        slice.encode(writer);
+        Ok(())
+    })
+}
+
+fn get_slices(reader: &mut Reader<'_>) -> Result<Vec<BufferSlice>> {
+    get_vec(reader, BufferSlice::decode)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriangleGeometry {
-    pub vertex_buffer: Option<BufferSlice>,
+    pub vertex_buffers: Vec<BufferSlice>,
     pub vertex_stride: u64,
     pub vertex_format: u32,
     pub index_buffer: Option<BufferSlice>,
@@ -96,8 +147,8 @@ pub struct TriangleGeometry {
 }
 
 impl TriangleGeometry {
-    fn encode(&self, writer: &mut Writer) {
-        put_option_slice(writer, self.vertex_buffer);
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_slices(writer, &self.vertex_buffers)?;
         writer.u64(self.vertex_stride);
         writer.u32(self.vertex_format);
         put_option_slice(writer, self.index_buffer);
@@ -105,11 +156,12 @@ impl TriangleGeometry {
         writer.u64(self.triangle_count);
         put_option_slice(writer, self.transformation_matrix);
         writer.u32(self.transformation_matrix_layout);
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            vertex_buffer: get_option_slice(reader)?,
+            vertex_buffers: get_slices(reader)?,
             vertex_stride: reader.u64()?,
             vertex_format: reader.u32()?,
             index_buffer: get_option_slice(reader)?,
@@ -123,21 +175,22 @@ impl TriangleGeometry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundingBoxGeometry {
-    pub bounding_box_buffer: Option<BufferSlice>,
+    pub bounding_box_buffers: Vec<BufferSlice>,
     pub stride: u64,
     pub count: u64,
 }
 
 impl BoundingBoxGeometry {
-    fn encode(&self, writer: &mut Writer) {
-        put_option_slice(writer, self.bounding_box_buffer);
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_slices(writer, &self.bounding_box_buffers)?;
         writer.u64(self.stride);
         writer.u64(self.count);
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            bounding_box_buffer: get_option_slice(reader)?,
+            bounding_box_buffers: get_slices(reader)?,
             stride: reader.u64()?,
             count: reader.u64()?,
         })
@@ -162,7 +215,7 @@ pub struct GeometryDescriptor {
 }
 
 impl GeometryDescriptor {
-    fn encode(&self, writer: &mut Writer) {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.intersection_function_table_offset);
         writer.bool(self.opaque);
         writer.bool(self.allow_duplicate_intersection_function_invocation);
@@ -172,13 +225,14 @@ impl GeometryDescriptor {
         match &self.geometry {
             GeometryKind::Triangles(triangles) => {
                 writer.u8(0);
-                triangles.encode(writer);
+                triangles.encode(writer)?;
             }
             GeometryKind::BoundingBoxes(boxes) => {
                 writer.u8(1);
-                boxes.encode(writer);
+                boxes.encode(writer)?;
             }
         }
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -225,8 +279,7 @@ impl PrimitiveDescriptor {
         writer.u32(self.motion_end_time_bits);
         writer.u32(self.motion_keyframe_count);
         put_vec(writer, &self.geometries, |writer, geometry| {
-            geometry.encode(writer);
-            Ok(())
+            geometry.encode(writer)
         })
     }
 
@@ -243,24 +296,106 @@ impl PrimitiveDescriptor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceDescriptorForm {
+    Instance,
+    IndirectInstance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstanceCount {
+    Direct {
+        count: u64,
+    },
+    Indirect {
+        max_count: u64,
+        buffer: Option<BufferSlice>,
+    },
+}
+
+impl InstanceCount {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Direct { count } => {
+                writer.u8(0);
+                writer.u64(*count);
+            }
+            Self::Indirect { max_count, buffer } => {
+                writer.u8(1);
+                writer.u64(*max_count);
+                put_option_slice(writer, *buffer);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Direct {
+                count: reader.u64()?,
+            }),
+            1 => Ok(Self::Indirect {
+                max_count: reader.u64()?,
+                buffer: get_option_slice(reader)?,
+            }),
+            value => Err(unknown_tag("metal instance count", value)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MotionTransformDescriptor {
+    pub buffer: Option<BufferSlice>,
+    pub count: u64,
+    pub transform_type: u32,
+    pub stride: u64,
+    pub count_buffer: Option<BufferSlice>,
+}
+
+impl MotionTransformDescriptor {
+    fn encode(&self, writer: &mut Writer) {
+        put_option_slice(writer, self.buffer);
+        writer.u64(self.count);
+        writer.u32(self.transform_type);
+        writer.u64(self.stride);
+        put_option_slice(writer, self.count_buffer);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer: get_option_slice(reader)?,
+            count: reader.u64()?,
+            transform_type: reader.u32()?,
+            stride: reader.u64()?,
+            count_buffer: get_option_slice(reader)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceDescriptor {
     pub usage: u64,
+    pub form: InstanceDescriptorForm,
     pub instance_descriptor_type: u32,
     pub instance_descriptor_buffer: Option<BufferSlice>,
     pub instance_descriptor_stride: u64,
-    pub instance_count: u64,
+    pub count: InstanceCount,
     pub instanced_acceleration_structures: Vec<ObjectId>,
+    pub resource_structures: BTreeMap<u64, ObjectId>,
+    pub motion_transforms: Option<MotionTransformDescriptor>,
     pub transformation_matrix_layout: u32,
 }
 
 impl InstanceDescriptor {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.usage);
+        writer.u8(match self.form {
+            InstanceDescriptorForm::Instance => 0,
+            InstanceDescriptorForm::IndirectInstance => 1,
+        });
         writer.u32(self.instance_descriptor_type);
         put_option_slice(writer, self.instance_descriptor_buffer);
         writer.u64(self.instance_descriptor_stride);
-        writer.u64(self.instance_count);
+        self.count.encode(writer);
         put_vec(
             writer,
             &self.instanced_acceleration_structures,
@@ -269,20 +404,53 @@ impl InstanceDescriptor {
                 Ok(())
             },
         )?;
+        writer.count(self.resource_structures.len())?;
+        for (&resource_id, structure) in &self.resource_structures {
+            writer.u64(resource_id);
+            writer.u32(structure.raw());
+        }
+        match &self.motion_transforms {
+            Some(motion) => {
+                writer.bool(true);
+                motion.encode(writer);
+            }
+            None => writer.bool(false),
+        }
         writer.u32(self.transformation_matrix_layout);
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let usage = reader.u64()?;
+        let form = match reader.u8()? {
+            0 => InstanceDescriptorForm::Instance,
+            1 => InstanceDescriptorForm::IndirectInstance,
+            value => return Err(unknown_tag("metal instance descriptor form", value)),
+        };
+        let instance_descriptor_type = reader.u32()?;
+        let instance_descriptor_buffer = get_option_slice(reader)?;
+        let instance_descriptor_stride = reader.u64()?;
+        let count = InstanceCount::decode(reader)?;
+        let instanced_acceleration_structures =
+            get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
+        let resource_structures = get_vec(reader, |reader| {
+            Ok((reader.u64()?, ObjectId::from_raw(reader.u32()?)))
+        })?;
+        let motion_transforms = if reader.bool()? {
+            Some(MotionTransformDescriptor::decode(reader)?)
+        } else {
+            None
+        };
         Ok(Self {
-            usage: reader.u64()?,
-            instance_descriptor_type: reader.u32()?,
-            instance_descriptor_buffer: get_option_slice(reader)?,
-            instance_descriptor_stride: reader.u64()?,
-            instance_count: reader.u64()?,
-            instanced_acceleration_structures: get_vec(reader, |reader| {
-                Ok(ObjectId::from_raw(reader.u32()?))
-            })?,
+            usage,
+            form,
+            instance_descriptor_type,
+            instance_descriptor_buffer,
+            instance_descriptor_stride,
+            count,
+            instanced_acceleration_structures,
+            resource_structures: resource_structures.into_iter().collect(),
+            motion_transforms,
             transformation_matrix_layout: reader.u32()?,
         })
     }

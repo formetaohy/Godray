@@ -9,6 +9,8 @@ use objc2_foundation::{NSBundle, NSString, NSURL};
 use objc2_metal::{
     MTL4AccelerationStructureBoundingBoxGeometryDescriptor,
     MTL4AccelerationStructureGeometryDescriptor,
+    MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor,
+    MTL4AccelerationStructureMotionTriangleGeometryDescriptor,
     MTL4AccelerationStructureTriangleGeometryDescriptor, MTL4ArgumentTableDescriptor,
     MTL4BlendState, MTL4BufferRange, MTL4ComputePipelineDescriptor,
     MTL4IndirectCommandBufferSupportState, MTL4IndirectInstanceAccelerationStructureDescriptor,
@@ -16,9 +18,12 @@ use objc2_metal::{
     MTL4LibraryFunctionDescriptor, MTL4PrimitiveAccelerationStructureDescriptor,
     MTL4RenderPassDescriptor, MTL4RenderPipelineDescriptor,
     MTLAccelerationStructureBoundingBoxGeometryDescriptor, MTLAccelerationStructureDescriptor,
-    MTLAccelerationStructureGeometryDescriptor, MTLAccelerationStructureTriangleGeometryDescriptor,
-    MTLBuffer, MTLDepthStencilDescriptor, MTLDevice, MTLIndirectCommandBuffer,
-    MTLIndirectCommandBufferDescriptor, MTLInstanceAccelerationStructureDescriptor,
+    MTLAccelerationStructureGeometryDescriptor,
+    MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
+    MTLAccelerationStructureMotionTriangleGeometryDescriptor,
+    MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
+    MTLDevice, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+    MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
     MTLPrimitiveAccelerationStructureDescriptor, MTLRenderPassColorAttachmentDescriptor,
     MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
     MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineDescriptor, MTLResource,
@@ -322,10 +327,135 @@ fn capture_buffer_slice(
     Ok(Some(md::BufferSlice { buffer: id, offset }))
 }
 
+fn triangle_stride(vertex_format: u32, vertex_stride: u64) -> u64 {
+    if vertex_stride == 0 {
+        md::acceleration::vertex_format_size(vertex_format).unwrap_or(0)
+    } else {
+        vertex_stride
+    }
+}
+
+fn bounding_box_stride(stride: u64) -> u64 {
+    if stride == 0 { 24 } else { stride }
+}
+
+fn motion_transform_stride(transform_type: u32, stride: u64) -> u64 {
+    if stride == 0 {
+        md::acceleration::motion_transform_size(transform_type).unwrap_or(0)
+    } else {
+        stride
+    }
+}
+
+fn capture_motion_keyframes(
+    capturer: &mut Capturer,
+    keyframes: &objc2_foundation::NSArray<objc2_metal::MTLMotionKeyframeData>,
+    keyframe_count: u32,
+    label: &str,
+) -> Result<Vec<md::BufferSlice>, ()> {
+    if keyframes.count() != keyframe_count as usize {
+        capturer.note_blocker(format!(
+            "Metal motion geometry {label} has {} keyframes but its primitive descriptor declares {keyframe_count}, so the capture is marked unsupported",
+            keyframes.count()
+        ));
+        return Err(());
+    }
+    let mut slices = Vec::with_capacity(keyframes.count());
+    for index in 0..keyframes.count() {
+        let keyframe = keyframes.objectAtIndex(index);
+        let slice =
+            capture_buffer_slice(capturer, keyframe.buffer(), keyframe.offset() as u64, label)?;
+        let Some(slice) = slice else {
+            capturer.note_blocker(format!(
+                "Metal motion geometry {label} keyframe {index} has no buffer, so the capture is marked unsupported"
+            ));
+            return Err(());
+        };
+        slices.push(slice);
+    }
+    Ok(slices)
+}
+
+fn read_mtl4_keyframe_ranges(
+    capturer: &mut Capturer,
+    range: MTL4BufferRange,
+    keyframe_count: u32,
+    label: &str,
+) -> Result<Vec<md::BufferSlice>, ()> {
+    let Some(header) = resolve_mtl4_buffer_range(capturer, range, label)? else {
+        capturer.note_blocker(format!("Metal 4 motion geometry {label} address is null"));
+        return Err(());
+    };
+    let Some(length) = u64::from(keyframe_count).checked_mul(16) else {
+        capturer.note_blocker(format!(
+            "Metal 4 motion geometry {label} keyframe array size overflows"
+        ));
+        return Err(());
+    };
+    let Some(pointer) = capturer.resource_ptrs.get(&header.buffer).copied() else {
+        capturer.note_blocker(format!(
+            "Metal 4 motion geometry {label} buffer was not created through a captured call"
+        ));
+        return Err(());
+    };
+    let resource = unsafe { buffer(pointer as *mut AnyObject) };
+    let resource_length = resource.length() as u64;
+    let Some(end) = header.offset.checked_add(length) else {
+        capturer.note_blocker(format!(
+            "Metal 4 motion geometry {label} keyframe array offset overflows"
+        ));
+        return Err(());
+    };
+    if end > resource_length {
+        capturer.note_blocker(format!(
+            "Metal 4 motion geometry {label} keyframe array is truncated"
+        ));
+        return Err(());
+    }
+    let storage_mode = call_return_usize(pointer as *mut AnyObject, sel!(storageMode)).unwrap_or(2);
+    if storage_mode >= 2 {
+        capturer.note_blocker(format!(
+            "Metal 4 motion geometry {label} keyframe array buffer is not CPU-readable, so the capture is marked unsupported"
+        ));
+        return Err(());
+    }
+    let base = resource.contents().as_ptr() as *const u8;
+    let bytes =
+        unsafe { std::slice::from_raw_parts(base.add(header.offset as usize), length as usize) }
+            .to_vec();
+    let mut slices = Vec::with_capacity(keyframe_count as usize);
+    for index in 0..keyframe_count as usize {
+        let offset = index * 16;
+        let buffer_address = u64::from_le_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .expect("keyframe range address"),
+        );
+        let length = u64::from_le_bytes(
+            bytes[offset + 8..offset + 16]
+                .try_into()
+                .expect("keyframe range length"),
+        );
+        let entry = MTL4BufferRange {
+            bufferAddress: buffer_address,
+            length,
+        };
+        let Some(slice) = resolve_mtl4_buffer_range(capturer, entry, label)? else {
+            capturer.note_blocker(format!(
+                "Metal 4 motion geometry {label} keyframe {index} address is null"
+            ));
+            return Err(());
+        };
+        slices.push(slice);
+    }
+    Ok(slices)
+}
+
 fn capture_geometry_descriptor(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
     index: usize,
+    keyframe_count: u32,
 ) -> Result<md::GeometryDescriptor, ()> {
     let object = unsafe { &*(pointer as *const AnyObject) };
     let geometry = unsafe { &*(pointer as *const MTLAccelerationStructureGeometryDescriptor) };
@@ -343,10 +473,54 @@ fn capture_geometry_descriptor(
     if let Some(triangles) =
         object.downcast_ref::<MTLAccelerationStructureTriangleGeometryDescriptor>()
     {
-        let vertex_buffer = capture_buffer_slice(
+        let vertex_buffers = capture_buffer_slice(
             capturer,
             triangles.vertexBuffer(),
             triangles.vertexBufferOffset() as u64,
+            "vertex buffer",
+        )?
+        .into_iter()
+        .collect();
+        let index_buffer = capture_buffer_slice(
+            capturer,
+            triangles.indexBuffer(),
+            triangles.indexBufferOffset() as u64,
+            "index buffer",
+        )?;
+        let transformation_matrix = capture_buffer_slice(
+            capturer,
+            triangles.transformationMatrixBuffer(),
+            triangles.transformationMatrixBufferOffset() as u64,
+            "transformation matrix buffer",
+        )?;
+        let vertex_format = triangles.vertexFormat().0 as u32;
+        let vertex_stride = u64::try_from(triangles.vertexStride()).unwrap_or(u64::MAX);
+        return Ok(md::GeometryDescriptor {
+            intersection_function_table_offset: common_offset,
+            opaque: common_opaque,
+            allow_duplicate_intersection_function_invocation: common_duplicate,
+            primitive_data_buffer,
+            primitive_data_stride,
+            primitive_data_element_size,
+            geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                vertex_buffers,
+                vertex_stride: triangle_stride(vertex_format, vertex_stride),
+                vertex_format,
+                index_buffer,
+                index_type: triangles.indexType().0 as u32,
+                triangle_count: u64::try_from(triangles.triangleCount()).unwrap_or(u64::MAX),
+                transformation_matrix,
+                transformation_matrix_layout: triangles.transformationMatrixLayout().0 as u32,
+            }),
+        });
+    }
+    if let Some(triangles) =
+        object.downcast_ref::<MTLAccelerationStructureMotionTriangleGeometryDescriptor>()
+    {
+        let vertex_buffers = capture_motion_keyframes(
+            capturer,
+            &triangles.vertexBuffers(),
+            keyframe_count,
             "vertex buffer",
         )?;
         let index_buffer = capture_buffer_slice(
@@ -363,11 +537,6 @@ fn capture_geometry_descriptor(
         )?;
         let vertex_format = triangles.vertexFormat().0 as u32;
         let vertex_stride = u64::try_from(triangles.vertexStride()).unwrap_or(u64::MAX);
-        let vertex_stride = if vertex_stride == 0 {
-            md::acceleration::vertex_format_size(vertex_format).unwrap_or(0)
-        } else {
-            vertex_stride
-        };
         return Ok(md::GeometryDescriptor {
             intersection_function_table_offset: common_offset,
             opaque: common_opaque,
@@ -376,8 +545,8 @@ fn capture_geometry_descriptor(
             primitive_data_stride,
             primitive_data_element_size,
             geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
-                vertex_buffer,
-                vertex_stride,
+                vertex_buffers,
+                vertex_stride: triangle_stride(vertex_format, vertex_stride),
                 vertex_format,
                 index_buffer,
                 index_type: triangles.indexType().0 as u32,
@@ -390,10 +559,36 @@ fn capture_geometry_descriptor(
     if let Some(boxes) =
         object.downcast_ref::<MTLAccelerationStructureBoundingBoxGeometryDescriptor>()
     {
-        let bounding_box_buffer = capture_buffer_slice(
+        let bounding_box_buffers = capture_buffer_slice(
             capturer,
             boxes.boundingBoxBuffer(),
             boxes.boundingBoxBufferOffset() as u64,
+            "bounding box buffer",
+        )?
+        .into_iter()
+        .collect();
+        let stride = u64::try_from(boxes.boundingBoxStride()).unwrap_or(u64::MAX);
+        return Ok(md::GeometryDescriptor {
+            intersection_function_table_offset: common_offset,
+            opaque: common_opaque,
+            allow_duplicate_intersection_function_invocation: common_duplicate,
+            primitive_data_buffer,
+            primitive_data_stride,
+            primitive_data_element_size,
+            geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
+                bounding_box_buffers,
+                stride: bounding_box_stride(stride),
+                count: u64::try_from(boxes.boundingBoxCount()).unwrap_or(u64::MAX),
+            }),
+        });
+    }
+    if let Some(boxes) =
+        object.downcast_ref::<MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor>()
+    {
+        let bounding_box_buffers = capture_motion_keyframes(
+            capturer,
+            &boxes.boundingBoxBuffers(),
+            keyframe_count,
             "bounding box buffer",
         )?;
         let stride = u64::try_from(boxes.boundingBoxStride()).unwrap_or(u64::MAX);
@@ -405,14 +600,14 @@ fn capture_geometry_descriptor(
             primitive_data_stride,
             primitive_data_element_size,
             geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
-                bounding_box_buffer,
-                stride,
+                bounding_box_buffers,
+                stride: bounding_box_stride(stride),
                 count: u64::try_from(boxes.boundingBoxCount()).unwrap_or(u64::MAX),
             }),
         });
     }
     capturer.note_blocker(format!(
-        "Metal acceleration structure geometry descriptor {index} is not a static triangle or bounding box descriptor, so the capture is marked unsupported"
+        "Metal acceleration structure geometry descriptor {index} is not a triangle or bounding box descriptor, so the capture is marked unsupported"
     ));
     Err(())
 }
@@ -423,10 +618,11 @@ fn capture_primitive_descriptor(
     usage: u64,
 ) -> Option<md::AccelerationStructureDescriptor> {
     let motion_keyframe_count = u32::try_from(primitive.motionKeyframeCount()).ok()?;
-    if motion_keyframe_count != 1 {
-        capturer.note_blocker(format!(
-            "Metal primitive acceleration structure uses motion keyframes ({motion_keyframe_count}), which lampas does not capture yet"
-        ));
+    if motion_keyframe_count == 0 {
+        capturer.note_blocker(
+            "Metal primitive acceleration structure declares zero motion keyframes, so the capture is marked unsupported"
+                .to_owned(),
+        );
         return None;
     }
     let mut geometries = Vec::new();
@@ -434,7 +630,7 @@ fn capture_primitive_descriptor(
         for index in 0..descriptors.count() {
             let geometry = descriptors.objectAtIndex(index);
             let pointer = raw_pointer(&*geometry);
-            match capture_geometry_descriptor(capturer, pointer, index) {
+            match capture_geometry_descriptor(capturer, pointer, index, motion_keyframe_count) {
                 Ok(geometry) => geometries.push(geometry),
                 Err(()) => return None,
             }
@@ -453,27 +649,37 @@ fn capture_primitive_descriptor(
     ))
 }
 
-fn capture_instance_descriptor(
+fn acceleration_structure_resource_id(pointer: *mut AnyObject) -> u64 {
+    call_return_usize(pointer, sel!(gpuResourceID)).unwrap_or(0) as u64
+}
+
+fn acceleration_structure_resource_ids(capturer: &Capturer) -> BTreeMap<u64, ObjectId> {
+    let mut structures = BTreeMap::new();
+    for (&id, &kind) in &capturer.object_kinds {
+        if kind != ObjectKind::AccelerationStructure {
+            continue;
+        }
+        let Some(pointer) = capturer.resource_ptrs.get(&id).copied() else {
+            continue;
+        };
+        let resource_id = acceleration_structure_resource_id(pointer as *mut AnyObject);
+        if resource_id != 0 {
+            structures.insert(resource_id, id);
+        }
+    }
+    structures
+}
+
+fn capture_legacy_instance_descriptor(
     capturer: &mut Capturer,
     instance: &MTLInstanceAccelerationStructureDescriptor,
     usage: u64,
 ) -> Option<md::AccelerationStructureDescriptor> {
     let instance_descriptor_type = u32::try_from(instance.instanceDescriptorType().0).ok()?;
-    if !matches!(
-        instance_descriptor_type,
-        md::acceleration::INSTANCE_DESCRIPTOR_DEFAULT
-            | md::acceleration::INSTANCE_DESCRIPTOR_USER_ID
-    ) {
+    if md::acceleration::instance_descriptor_size(instance_descriptor_type).is_none() {
         capturer.note_blocker(format!(
             "Metal instance acceleration structure uses instance descriptor type {instance_descriptor_type}, which lampas does not capture yet"
         ));
-        return None;
-    }
-    if instance.motionTransformCount() != 0 || instance.motionTransformBuffer().is_some() {
-        capturer.note_blocker(
-            "Metal instance acceleration structure uses motion transforms, which lampas does not capture yet"
-                .to_owned(),
-        );
         return None;
     }
     let instance_descriptor_buffer = match capture_buffer_slice(
@@ -487,11 +693,7 @@ fn capture_instance_descriptor(
     };
     let stride = u64::try_from(instance.instanceDescriptorStride()).ok()?;
     let stride = if stride == 0 {
-        if instance_descriptor_type == md::acceleration::INSTANCE_DESCRIPTOR_USER_ID {
-            68
-        } else {
-            64
-        }
+        md::acceleration::instance_descriptor_size(instance_descriptor_type)?
     } else {
         stride
     };
@@ -510,14 +712,138 @@ fn capture_instance_descriptor(
             instanced_acceleration_structures.push(id);
         }
     }
+    let resource_structures =
+        if md::acceleration::instance_descriptor_uses_resource_id(instance_descriptor_type) {
+            acceleration_structure_resource_ids(capturer)
+        } else {
+            BTreeMap::new()
+        };
+    let motion_transforms =
+        if md::acceleration::instance_descriptor_has_motion(instance_descriptor_type) {
+            let buffer = match capture_buffer_slice(
+                capturer,
+                instance.motionTransformBuffer(),
+                instance.motionTransformBufferOffset() as u64,
+                "motion transform buffer",
+            ) {
+                Ok(buffer) => buffer,
+                Err(()) => return None,
+            };
+            let transform_type = u32::try_from(instance.motionTransformType().0).ok()?;
+            let stride = u64::try_from(instance.motionTransformStride()).ok()?;
+            Some(md::MotionTransformDescriptor {
+                buffer,
+                count: u64::try_from(instance.motionTransformCount()).ok()?,
+                transform_type,
+                stride: motion_transform_stride(transform_type, stride),
+                count_buffer: None,
+            })
+        } else {
+            None
+        };
     Some(md::AccelerationStructureDescriptor::Instance(
         md::InstanceDescriptor {
             usage,
+            form: md::InstanceDescriptorForm::Instance,
             instance_descriptor_type,
             instance_descriptor_buffer,
             instance_descriptor_stride: stride,
-            instance_count: u64::try_from(instance.instanceCount()).ok()?,
+            count: md::InstanceCount::Direct {
+                count: u64::try_from(instance.instanceCount()).ok()?,
+            },
             instanced_acceleration_structures,
+            resource_structures,
+            motion_transforms,
+            transformation_matrix_layout: instance.instanceTransformationMatrixLayout().0 as u32,
+        },
+    ))
+}
+
+fn capture_indirect_instance_descriptor(
+    capturer: &mut Capturer,
+    instance: &MTLIndirectInstanceAccelerationStructureDescriptor,
+    usage: u64,
+) -> Option<md::AccelerationStructureDescriptor> {
+    let instance_descriptor_type = u32::try_from(instance.instanceDescriptorType().0).ok()?;
+    if !md::acceleration::instance_descriptor_uses_resource_id(instance_descriptor_type)
+        || md::acceleration::instance_descriptor_size(instance_descriptor_type).is_none()
+    {
+        capturer.note_blocker(format!(
+            "Metal indirect instance acceleration structure uses instance descriptor type {instance_descriptor_type}, which lampas does not capture yet"
+        ));
+        return None;
+    }
+    let instance_descriptor_buffer = match capture_buffer_slice(
+        capturer,
+        instance.instanceDescriptorBuffer(),
+        instance.instanceDescriptorBufferOffset() as u64,
+        "instance descriptor buffer",
+    ) {
+        Ok(buffer) => buffer,
+        Err(()) => return None,
+    };
+    let stride = u64::try_from(instance.instanceDescriptorStride()).ok()?;
+    let stride = if stride == 0 {
+        md::acceleration::instance_descriptor_size(instance_descriptor_type)?
+    } else {
+        stride
+    };
+    let count_buffer = match capture_buffer_slice(
+        capturer,
+        instance.instanceCountBuffer(),
+        instance.instanceCountBufferOffset() as u64,
+        "instance count buffer",
+    ) {
+        Ok(buffer) => buffer,
+        Err(()) => return None,
+    };
+    let resource_structures = acceleration_structure_resource_ids(capturer);
+    let motion_transforms =
+        if md::acceleration::instance_descriptor_has_motion(instance_descriptor_type) {
+            let buffer = match capture_buffer_slice(
+                capturer,
+                instance.motionTransformBuffer(),
+                instance.motionTransformBufferOffset() as u64,
+                "motion transform buffer",
+            ) {
+                Ok(buffer) => buffer,
+                Err(()) => return None,
+            };
+            let count_buffer = match capture_buffer_slice(
+                capturer,
+                instance.motionTransformCountBuffer(),
+                instance.motionTransformCountBufferOffset() as u64,
+                "motion transform count buffer",
+            ) {
+                Ok(buffer) => buffer,
+                Err(()) => return None,
+            };
+            let transform_type = u32::try_from(instance.motionTransformType().0).ok()?;
+            let stride = u64::try_from(instance.motionTransformStride()).ok()?;
+            Some(md::MotionTransformDescriptor {
+                buffer,
+                count: u64::try_from(instance.maxMotionTransformCount()).ok()?,
+                transform_type,
+                stride: motion_transform_stride(transform_type, stride),
+                count_buffer,
+            })
+        } else {
+            None
+        };
+    Some(md::AccelerationStructureDescriptor::Instance(
+        md::InstanceDescriptor {
+            usage,
+            form: md::InstanceDescriptorForm::IndirectInstance,
+            instance_descriptor_type,
+            instance_descriptor_buffer,
+            instance_descriptor_stride: stride,
+            count: md::InstanceCount::Indirect {
+                max_count: u64::try_from(instance.maxInstanceCount()).ok()?,
+                buffer: count_buffer,
+            },
+            instanced_acceleration_structures: Vec::new(),
+            resource_structures,
+            motion_transforms,
             transformation_matrix_layout: instance.instanceTransformationMatrixLayout().0 as u32,
         },
     ))
@@ -540,10 +866,15 @@ pub fn acceleration_structure_descriptor(
         return capture_primitive_descriptor(capturer, primitive, usage);
     }
     if let Some(instance) = object.downcast_ref::<MTLInstanceAccelerationStructureDescriptor>() {
-        return capture_instance_descriptor(capturer, instance, usage);
+        return capture_legacy_instance_descriptor(capturer, instance, usage);
+    }
+    if let Some(instance) =
+        object.downcast_ref::<MTLIndirectInstanceAccelerationStructureDescriptor>()
+    {
+        return capture_indirect_instance_descriptor(capturer, instance, usage);
     }
     capturer.note_blocker(
-        "Metal acceleration structure descriptor is not a legacy primitive or instance descriptor, so the capture is marked unsupported"
+        "Metal acceleration structure descriptor is not a primitive or instance descriptor, so the capture is marked unsupported"
             .to_owned(),
     );
     None
@@ -594,6 +925,7 @@ fn capture_mtl4_geometry_descriptor(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
     index: usize,
+    keyframe_count: u32,
 ) -> Result<md::GeometryDescriptor, ()> {
     let object = unsafe { &*(pointer as *const AnyObject) };
     let geometry = unsafe { &*(pointer as *const MTL4AccelerationStructureGeometryDescriptor) };
@@ -610,8 +942,10 @@ fn capture_mtl4_geometry_descriptor(
     if let Some(triangles) =
         object.downcast_ref::<MTL4AccelerationStructureTriangleGeometryDescriptor>()
     {
-        let vertex_buffer =
-            resolve_mtl4_buffer_range(capturer, triangles.vertexBuffer(), "vertex buffer")?;
+        let vertex_buffers =
+            resolve_mtl4_buffer_range(capturer, triangles.vertexBuffer(), "vertex buffer")?
+                .into_iter()
+                .collect();
         let index_buffer =
             resolve_mtl4_buffer_range(capturer, triangles.indexBuffer(), "index buffer")?;
         let transformation_matrix = resolve_mtl4_buffer_range(
@@ -621,11 +955,6 @@ fn capture_mtl4_geometry_descriptor(
         )?;
         let vertex_format = triangles.vertexFormat().0 as u32;
         let vertex_stride = u64::try_from(triangles.vertexStride()).unwrap_or(u64::MAX);
-        let vertex_stride = if vertex_stride == 0 {
-            md::acceleration::vertex_format_size(vertex_format).unwrap_or(0)
-        } else {
-            vertex_stride
-        };
         return Ok(md::GeometryDescriptor {
             intersection_function_table_offset: common_offset,
             opaque: common_opaque,
@@ -634,8 +963,45 @@ fn capture_mtl4_geometry_descriptor(
             primitive_data_stride,
             primitive_data_element_size,
             geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
-                vertex_buffer,
-                vertex_stride,
+                vertex_buffers,
+                vertex_stride: triangle_stride(vertex_format, vertex_stride),
+                vertex_format,
+                index_buffer,
+                index_type: triangles.indexType().0 as u32,
+                triangle_count: u64::try_from(triangles.triangleCount()).unwrap_or(u64::MAX),
+                transformation_matrix,
+                transformation_matrix_layout: triangles.transformationMatrixLayout().0 as u32,
+            }),
+        });
+    }
+    if let Some(triangles) =
+        object.downcast_ref::<MTL4AccelerationStructureMotionTriangleGeometryDescriptor>()
+    {
+        let vertex_buffers = read_mtl4_keyframe_ranges(
+            capturer,
+            triangles.vertexBuffers(),
+            keyframe_count,
+            "vertex buffers",
+        )?;
+        let index_buffer =
+            resolve_mtl4_buffer_range(capturer, triangles.indexBuffer(), "index buffer")?;
+        let transformation_matrix = resolve_mtl4_buffer_range(
+            capturer,
+            triangles.transformationMatrixBuffer(),
+            "transformation matrix buffer",
+        )?;
+        let vertex_format = triangles.vertexFormat().0 as u32;
+        let vertex_stride = u64::try_from(triangles.vertexStride()).unwrap_or(u64::MAX);
+        return Ok(md::GeometryDescriptor {
+            intersection_function_table_offset: common_offset,
+            opaque: common_opaque,
+            allow_duplicate_intersection_function_invocation: common_duplicate,
+            primitive_data_buffer,
+            primitive_data_stride,
+            primitive_data_element_size,
+            geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                vertex_buffers,
+                vertex_stride: triangle_stride(vertex_format, vertex_stride),
                 vertex_format,
                 index_buffer,
                 index_type: triangles.indexType().0 as u32,
@@ -648,8 +1014,10 @@ fn capture_mtl4_geometry_descriptor(
     if let Some(boxes) =
         object.downcast_ref::<MTL4AccelerationStructureBoundingBoxGeometryDescriptor>()
     {
-        let bounding_box_buffer =
-            resolve_mtl4_buffer_range(capturer, boxes.boundingBoxBuffer(), "bounding box buffer")?;
+        let bounding_box_buffers =
+            resolve_mtl4_buffer_range(capturer, boxes.boundingBoxBuffer(), "bounding box buffer")?
+                .into_iter()
+                .collect();
         return Ok(md::GeometryDescriptor {
             intersection_function_table_offset: common_offset,
             opaque: common_opaque,
@@ -658,14 +1026,41 @@ fn capture_mtl4_geometry_descriptor(
             primitive_data_stride,
             primitive_data_element_size,
             geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
-                bounding_box_buffer,
-                stride: u64::try_from(boxes.boundingBoxStride()).unwrap_or(u64::MAX),
+                bounding_box_buffers,
+                stride: bounding_box_stride(
+                    u64::try_from(boxes.boundingBoxStride()).unwrap_or(u64::MAX),
+                ),
+                count: u64::try_from(boxes.boundingBoxCount()).unwrap_or(u64::MAX),
+            }),
+        });
+    }
+    if let Some(boxes) =
+        object.downcast_ref::<MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor>()
+    {
+        let bounding_box_buffers = read_mtl4_keyframe_ranges(
+            capturer,
+            boxes.boundingBoxBuffers(),
+            keyframe_count,
+            "bounding box buffers",
+        )?;
+        return Ok(md::GeometryDescriptor {
+            intersection_function_table_offset: common_offset,
+            opaque: common_opaque,
+            allow_duplicate_intersection_function_invocation: common_duplicate,
+            primitive_data_buffer,
+            primitive_data_stride,
+            primitive_data_element_size,
+            geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
+                bounding_box_buffers,
+                stride: bounding_box_stride(
+                    u64::try_from(boxes.boundingBoxStride()).unwrap_or(u64::MAX),
+                ),
                 count: u64::try_from(boxes.boundingBoxCount()).unwrap_or(u64::MAX),
             }),
         });
     }
     capturer.note_blocker(format!(
-        "Metal 4 acceleration structure geometry descriptor {index} is not a static triangle or bounding box descriptor, so the capture is marked unsupported"
+        "Metal 4 acceleration structure geometry descriptor {index} is not a triangle or bounding box descriptor, so the capture is marked unsupported"
     ));
     Err(())
 }
@@ -676,10 +1071,11 @@ fn capture_mtl4_primitive_descriptor(
     usage: u64,
 ) -> Option<md::AccelerationStructureDescriptor> {
     let motion_keyframe_count = u32::try_from(primitive.motionKeyframeCount()).ok()?;
-    if motion_keyframe_count != 1 {
-        capturer.note_blocker(format!(
-            "Metal 4 primitive acceleration structure uses motion keyframes ({motion_keyframe_count}), which lampas does not capture yet"
-        ));
+    if motion_keyframe_count == 0 {
+        capturer.note_blocker(
+            "Metal 4 primitive acceleration structure declares zero motion keyframes, so the capture is marked unsupported"
+                .to_owned(),
+        );
         return None;
     }
     let mut geometries = Vec::new();
@@ -687,7 +1083,8 @@ fn capture_mtl4_primitive_descriptor(
         for index in 0..descriptors.count() {
             let geometry = descriptors.objectAtIndex(index);
             let pointer = raw_pointer(&*geometry);
-            match capture_mtl4_geometry_descriptor(capturer, pointer, index) {
+            match capture_mtl4_geometry_descriptor(capturer, pointer, index, motion_keyframe_count)
+            {
                 Ok(geometry) => geometries.push(geometry),
                 Err(()) => return None,
             }
@@ -702,6 +1099,161 @@ fn capture_mtl4_primitive_descriptor(
             motion_end_time_bits: primitive.motionEndTime().to_bits(),
             motion_keyframe_count,
             geometries,
+        },
+    ))
+}
+
+fn capture_mtl4_instance_descriptor(
+    capturer: &mut Capturer,
+    instance: &MTL4InstanceAccelerationStructureDescriptor,
+    usage: u64,
+) -> Option<md::AccelerationStructureDescriptor> {
+    let instance_descriptor_type = u32::try_from(instance.instanceDescriptorType().0).ok()?;
+    if !md::acceleration::instance_descriptor_uses_resource_id(instance_descriptor_type)
+        || md::acceleration::instance_descriptor_size(instance_descriptor_type).is_none()
+    {
+        capturer.note_blocker(format!(
+            "Metal 4 instance acceleration structure uses instance descriptor type {instance_descriptor_type}, which lampas does not capture yet"
+        ));
+        return None;
+    }
+    let instance_descriptor_buffer = match resolve_mtl4_buffer_range(
+        capturer,
+        instance.instanceDescriptorBuffer(),
+        "instance descriptor buffer",
+    ) {
+        Ok(buffer) => buffer,
+        Err(()) => return None,
+    };
+    let stride = u64::try_from(instance.instanceDescriptorStride()).ok()?;
+    let stride = if stride == 0 {
+        md::acceleration::instance_descriptor_size(instance_descriptor_type)?
+    } else {
+        stride
+    };
+    let resource_structures = acceleration_structure_resource_ids(capturer);
+    let motion_transforms =
+        if md::acceleration::instance_descriptor_has_motion(instance_descriptor_type) {
+            let buffer = match resolve_mtl4_buffer_range(
+                capturer,
+                instance.motionTransformBuffer(),
+                "motion transform buffer",
+            ) {
+                Ok(buffer) => buffer,
+                Err(()) => return None,
+            };
+            let transform_type = u32::try_from(instance.motionTransformType().0).ok()?;
+            let stride = u64::try_from(instance.motionTransformStride()).ok()?;
+            Some(md::MotionTransformDescriptor {
+                buffer,
+                count: u64::try_from(instance.motionTransformCount()).ok()?,
+                transform_type,
+                stride: motion_transform_stride(transform_type, stride),
+                count_buffer: None,
+            })
+        } else {
+            None
+        };
+    Some(md::AccelerationStructureDescriptor::Instance(
+        md::InstanceDescriptor {
+            usage,
+            form: md::InstanceDescriptorForm::Instance,
+            instance_descriptor_type,
+            instance_descriptor_buffer,
+            instance_descriptor_stride: stride,
+            count: md::InstanceCount::Direct {
+                count: u64::try_from(instance.instanceCount()).ok()?,
+            },
+            instanced_acceleration_structures: Vec::new(),
+            resource_structures,
+            motion_transforms,
+            transformation_matrix_layout: instance.instanceTransformationMatrixLayout().0 as u32,
+        },
+    ))
+}
+
+fn capture_mtl4_indirect_instance_descriptor(
+    capturer: &mut Capturer,
+    instance: &MTL4IndirectInstanceAccelerationStructureDescriptor,
+    usage: u64,
+) -> Option<md::AccelerationStructureDescriptor> {
+    let instance_descriptor_type = u32::try_from(instance.instanceDescriptorType().0).ok()?;
+    if !md::acceleration::instance_descriptor_uses_resource_id(instance_descriptor_type)
+        || md::acceleration::instance_descriptor_size(instance_descriptor_type).is_none()
+    {
+        capturer.note_blocker(format!(
+            "Metal 4 indirect instance acceleration structure uses instance descriptor type {instance_descriptor_type}, which lampas does not capture yet"
+        ));
+        return None;
+    }
+    let instance_descriptor_buffer = match resolve_mtl4_buffer_range(
+        capturer,
+        instance.instanceDescriptorBuffer(),
+        "instance descriptor buffer",
+    ) {
+        Ok(buffer) => buffer,
+        Err(()) => return None,
+    };
+    let stride = u64::try_from(instance.instanceDescriptorStride()).ok()?;
+    let stride = if stride == 0 {
+        md::acceleration::instance_descriptor_size(instance_descriptor_type)?
+    } else {
+        stride
+    };
+    let count_buffer = match resolve_mtl4_buffer_range(
+        capturer,
+        instance.instanceCountBuffer(),
+        "instance count buffer",
+    ) {
+        Ok(buffer) => buffer,
+        Err(()) => return None,
+    };
+    let resource_structures = acceleration_structure_resource_ids(capturer);
+    let motion_transforms =
+        if md::acceleration::instance_descriptor_has_motion(instance_descriptor_type) {
+            let buffer = match resolve_mtl4_buffer_range(
+                capturer,
+                instance.motionTransformBuffer(),
+                "motion transform buffer",
+            ) {
+                Ok(buffer) => buffer,
+                Err(()) => return None,
+            };
+            let count_buffer = match resolve_mtl4_buffer_range(
+                capturer,
+                instance.motionTransformCountBuffer(),
+                "motion transform count buffer",
+            ) {
+                Ok(buffer) => buffer,
+                Err(()) => return None,
+            };
+            let transform_type = u32::try_from(instance.motionTransformType().0).ok()?;
+            let stride = u64::try_from(instance.motionTransformStride()).ok()?;
+            Some(md::MotionTransformDescriptor {
+                buffer,
+                count: u64::try_from(instance.maxMotionTransformCount()).ok()?,
+                transform_type,
+                stride: motion_transform_stride(transform_type, stride),
+                count_buffer,
+            })
+        } else {
+            None
+        };
+    Some(md::AccelerationStructureDescriptor::Instance(
+        md::InstanceDescriptor {
+            usage,
+            form: md::InstanceDescriptorForm::IndirectInstance,
+            instance_descriptor_type,
+            instance_descriptor_buffer,
+            instance_descriptor_stride: stride,
+            count: md::InstanceCount::Indirect {
+                max_count: u64::try_from(instance.maxInstanceCount()).ok()?,
+                buffer: count_buffer,
+            },
+            instanced_acceleration_structures: Vec::new(),
+            resource_structures,
+            motion_transforms,
+            transformation_matrix_layout: instance.instanceTransformationMatrixLayout().0 as u32,
         },
     ))
 }
@@ -722,18 +1274,13 @@ pub fn mtl4_acceleration_structure_descriptor(
     if let Some(primitive) = object.downcast_ref::<MTL4PrimitiveAccelerationStructureDescriptor>() {
         return capture_mtl4_primitive_descriptor(capturer, primitive, usage);
     }
-    if object
-        .downcast_ref::<MTL4InstanceAccelerationStructureDescriptor>()
-        .is_some()
-        || object
-            .downcast_ref::<MTL4IndirectInstanceAccelerationStructureDescriptor>()
-            .is_some()
+    if let Some(instance) = object.downcast_ref::<MTL4InstanceAccelerationStructureDescriptor>() {
+        return capture_mtl4_instance_descriptor(capturer, instance, usage);
+    }
+    if let Some(instance) =
+        object.downcast_ref::<MTL4IndirectInstanceAccelerationStructureDescriptor>()
     {
-        capturer.note_blocker(
-            "Metal 4 instance acceleration structure descriptors reference acceleration structures by GPU resource ID, which lampas does not capture yet"
-                .to_owned(),
-        );
-        return None;
+        return capture_mtl4_indirect_instance_descriptor(capturer, instance, usage);
     }
     capturer.note_blocker(
         "Metal 4 acceleration structure descriptor is not a primitive or instance descriptor, so the capture is marked unsupported"

@@ -8,8 +8,9 @@ use lampas_model::metal as md;
 
 use crate::acceleration::{
     AabbGeometryInput, BufferSlice, BufferStride, Contents, GeometryInput, IndexBuffer,
-    IndexFormat, Input, InstanceLayout, InstancesInput, Scene, StructureInput, StructureKey,
-    StructureKind, TransformLayout, TriangleGeometryInput,
+    IndexFormat, Input, InstanceLayout, InstancesInput, MotionTransformLayout,
+    MotionTransformsInput, Scene, StructureInput, StructureKey, StructureKind, TransformLayout,
+    TriangleGeometryInput,
 };
 
 use crate::adapter::Error;
@@ -41,6 +42,18 @@ fn matrix_layout(code: u32) -> Result<TransformLayout, Error> {
         md::acceleration::MATRIX_LAYOUT_ROW_MAJOR => Ok(TransformLayout::RowMajor),
         other => Err(acceleration_error(
             crate::acceleration::Error::UnsupportedTransformLayout { layout: other },
+        )),
+    }
+}
+
+fn motion_transform_layout(code: u32) -> Result<MotionTransformLayout, Error> {
+    match code {
+        md::acceleration::MOTION_TRANSFORM_PACKED_FLOAT4X3 => {
+            Ok(MotionTransformLayout::PackedFloat4x3)
+        }
+        md::acceleration::MOTION_TRANSFORM_COMPONENT => Ok(MotionTransformLayout::Component),
+        other => Err(acceleration_error(
+            crate::acceleration::Error::UnsupportedMotionTransformLayout { layout: other },
         )),
     }
 }
@@ -136,11 +149,15 @@ fn geometry_input(geometry: &md::GeometryDescriptor) -> Result<GeometryInput, Er
             } else {
                 triangles.vertex_stride
             };
-            let vertex = triangles.vertex_buffer.map(|vertex| BufferStride {
-                buffer: vertex.buffer,
-                offset: vertex.offset,
-                stride,
-            });
+            let vertices = triangles
+                .vertex_buffers
+                .iter()
+                .map(|vertex| BufferStride {
+                    buffer: vertex.buffer,
+                    offset: vertex.offset,
+                    stride,
+                })
+                .collect();
             let index = match triangles.index_buffer {
                 Some(index) => Some(IndexBuffer {
                     slice: slice(index),
@@ -152,7 +169,7 @@ fn geometry_input(geometry: &md::GeometryDescriptor) -> Result<GeometryInput, Er
                 .map_err(|_| acceleration_error(crate::acceleration::Error::OffsetOverflow))?;
             Ok(GeometryInput::Triangles(TriangleGeometryInput {
                 flags,
-                vertex,
+                vertices,
                 vertex_format: format,
                 index,
                 transform: triangles.transformation_matrix.map(slice),
@@ -166,11 +183,15 @@ fn geometry_input(geometry: &md::GeometryDescriptor) -> Result<GeometryInput, Er
         }
         md::GeometryKind::BoundingBoxes(boxes) => Ok(GeometryInput::Aabbs(AabbGeometryInput {
             flags,
-            aabbs: boxes.bounding_box_buffer.map(|bounds| BufferStride {
-                buffer: bounds.buffer,
-                offset: bounds.offset,
-                stride: boxes.stride,
-            }),
+            aabbs: boxes
+                .bounding_box_buffers
+                .iter()
+                .map(|bounds| BufferStride {
+                    buffer: bounds.buffer,
+                    offset: bounds.offset,
+                    stride: boxes.stride,
+                })
+                .collect(),
             primitive_count: boxes.count,
             primitive_offset: 0,
             indirect: false,
@@ -178,7 +199,58 @@ fn geometry_input(geometry: &md::GeometryDescriptor) -> Result<GeometryInput, Er
     }
 }
 
+fn instance_count(
+    capture: &Capture,
+    frame: u32,
+    key: StructureKey,
+    count: &md::InstanceCount,
+) -> Result<u32, Error> {
+    match count {
+        md::InstanceCount::Direct { count } => u32::try_from(*count)
+            .map_err(|_| acceleration_error(crate::acceleration::Error::OffsetOverflow)),
+        md::InstanceCount::Indirect { max_count, buffer } => {
+            let buffer = buffer.ok_or_else(|| {
+                acceleration_error(crate::acceleration::Error::MissingInstanceBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                })
+            })?;
+            let contents = FrameContents { capture, frame };
+            let data = contents.buffer(buffer.buffer).ok_or_else(|| {
+                acceleration_error(crate::acceleration::Error::MissingBufferContent {
+                    buffer: buffer.buffer,
+                })
+            })?;
+            let start = usize::try_from(buffer.offset)
+                .map_err(|_| acceleration_error(crate::acceleration::Error::OffsetOverflow))?;
+            let end = start
+                .checked_add(4)
+                .ok_or_else(|| acceleration_error(crate::acceleration::Error::OffsetOverflow))?;
+            let bytes = data.get(start..end).ok_or_else(|| {
+                acceleration_error(crate::acceleration::Error::BufferOverrun {
+                    buffer: buffer.buffer,
+                    offset: buffer.offset,
+                    size: 4,
+                    len: data.len() as u64,
+                })
+            })?;
+            let resolved = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if u64::from(resolved) > *max_count {
+                return Err(acceleration_error(
+                    crate::acceleration::Error::InstanceCountExceedsMax {
+                        count: resolved,
+                        max: *max_count,
+                    },
+                ));
+            }
+            Ok(resolved)
+        }
+    }
+}
+
 fn structure_input(
+    capture: &Capture,
+    frame: u32,
     event: u32,
     key: StructureKey,
     descriptor: &md::AccelerationStructureDescriptor,
@@ -186,14 +258,6 @@ fn structure_input(
 ) -> Result<StructureInput, Error> {
     match descriptor {
         md::AccelerationStructureDescriptor::Primitive(primitive) => {
-            if primitive.motion_keyframe_count != 1 {
-                return Err(acceleration_error(
-                    crate::acceleration::Error::UnsupportedGeometry {
-                        kind: "motion",
-                        primitives: 0,
-                    },
-                ));
-            }
             let mut geometries = Vec::with_capacity(primitive.geometries.len());
             for geometry in &primitive.geometries {
                 geometries.push(geometry_input(geometry)?);
@@ -209,14 +273,22 @@ fn structure_input(
             })
         }
         md::AccelerationStructureDescriptor::Instance(instance) => {
-            let count = u32::try_from(instance.instance_count)
-                .map_err(|_| acceleration_error(crate::acceleration::Error::OffsetOverflow))?;
+            let count = instance_count(capture, frame, key, &instance.count)?;
             let layout = InstanceLayout::Metal {
                 descriptor_type: instance.instance_descriptor_type,
                 stride: instance.instance_descriptor_stride,
                 transform_layout: matrix_layout(instance.transformation_matrix_layout)?,
                 structures: instance.instanced_acceleration_structures.clone(),
+                resource_structures: instance.resource_structures.clone(),
             };
+            if count > 0 && instance.instance_descriptor_buffer.is_none() {
+                return Err(acceleration_error(
+                    crate::acceleration::Error::MissingInstanceBuffer {
+                        id: key.id,
+                        offset: key.offset,
+                    },
+                ));
+            }
             let data = instance
                 .instance_descriptor_buffer
                 .map(slice)
@@ -224,6 +296,15 @@ fn structure_input(
                     buffer: ObjectId::NONE,
                     offset: 0,
                 });
+            let motion = match &instance.motion_transforms {
+                Some(motion) => Some(MotionTransformsInput {
+                    buffer: motion.buffer.map(slice),
+                    stride: motion.stride,
+                    layout: motion_transform_layout(motion.transform_type)?,
+                    count: motion.count,
+                }),
+                None => None,
+            };
             Ok(StructureInput {
                 event,
                 key,
@@ -235,6 +316,7 @@ fn structure_input(
                     count,
                     primitive_offset: 0,
                     layout,
+                    motion,
                     indirect: false,
                 }),
                 source,
@@ -265,7 +347,9 @@ fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
                     id: *destination,
                     offset: 0,
                 };
-                structures.push(structure_input(event, key, descriptor, None)?);
+                structures.push(structure_input(
+                    capture, frame, event, key, descriptor, None,
+                )?);
             }
             md::Command::RefitAccelerationStructure {
                 source,
@@ -281,7 +365,14 @@ fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
                     id: destination,
                     offset: 0,
                 });
-                structures.push(structure_input(event, key, descriptor, Some(source_key))?);
+                structures.push(structure_input(
+                    capture,
+                    frame,
+                    event,
+                    key,
+                    descriptor,
+                    Some(source_key),
+                )?);
             }
             _ => {}
         }

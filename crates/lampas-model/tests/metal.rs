@@ -537,6 +537,48 @@ fn metal_records_round_trip_every_indirect_command_variant() {
             base_vertex: -1,
             base_instance: 2,
         }),
+        md::IndirectRenderCommand::SetVertexBufferStride {
+            index: 4,
+            resource: Some(id(8)),
+            offset: 20,
+            attribute_stride: 32,
+        },
+        md::IndirectRenderCommand::DrawPatches(md::PatchDrawArguments {
+            control_points: 3,
+            patch_start: 1,
+            patch_count: 2,
+            patch_index_buffer: Some(id(9)),
+            patch_index_buffer_offset: 4,
+            instance_count: 1,
+            base_instance: 2,
+            tessellation_factor_buffer: id(10),
+            tessellation_factor_buffer_offset: 8,
+            tessellation_factor_buffer_instance_stride: 16,
+        }),
+        md::IndirectRenderCommand::DrawIndexedPatches(md::IndexedPatchDrawArguments {
+            control_points: 4,
+            patch_start: 2,
+            patch_count: 3,
+            patch_index_buffer: None,
+            patch_index_buffer_offset: 0,
+            control_point_index_buffer: id(11),
+            control_point_index_buffer_offset: 12,
+            instance_count: 2,
+            base_instance: 3,
+            tessellation_factor_buffer: id(10),
+            tessellation_factor_buffer_offset: 24,
+            tessellation_factor_buffer_instance_stride: 32,
+        }),
+        md::IndirectRenderCommand::DrawMeshThreadgroups {
+            threadgroups: [1, 2, 3],
+            threads_per_object: [4, 5, 6],
+            threads_per_mesh: [7, 8, 9],
+        },
+        md::IndirectRenderCommand::DrawMeshThreads {
+            threads: [10, 11, 12],
+            threads_per_object: [13, 14, 15],
+            threads_per_mesh: [16, 17, 18],
+        },
         md::IndirectRenderCommand::SetBarrier,
         md::IndirectRenderCommand::ClearBarrier,
         md::IndirectRenderCommand::SetDepthStencilState(Some(id(6))),
@@ -569,6 +611,16 @@ fn metal_records_round_trip_every_indirect_command_variant() {
         md::IndirectComputeCommand::DispatchThreads {
             threads: [8, 9, 10],
             threads_per_threadgroup: [4, 5, 6],
+        },
+        md::IndirectComputeCommand::SetKernelBufferStride {
+            index: 3,
+            resource: Some(id(12)),
+            offset: 24,
+            attribute_stride: 48,
+        },
+        md::IndirectComputeCommand::SetStageInRegion {
+            origin: [1, 2, 3],
+            size: [4, 5, 6],
         },
         md::IndirectComputeCommand::SetBarrier,
         md::IndirectComputeCommand::ClearBarrier,
@@ -665,10 +717,10 @@ fn metal_acceleration_structure_records_round_trip() {
                 primitive_data_stride: 8,
                 primitive_data_element_size: 4,
                 geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
-                    vertex_buffer: Some(md::BufferSlice {
+                    vertex_buffers: vec![md::BufferSlice {
                         buffer: id(1),
                         offset: 0,
-                    }),
+                    }],
                     vertex_stride: 12,
                     vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
                     index_buffer: Some(md::BufferSlice {
@@ -692,10 +744,10 @@ fn metal_acceleration_structure_records_round_trip() {
                 primitive_data_stride: 0,
                 primitive_data_element_size: 0,
                 geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
-                    bounding_box_buffer: Some(md::BufferSlice {
+                    bounding_box_buffers: vec![md::BufferSlice {
                         buffer: id(4),
                         offset: 0,
-                    }),
+                    }],
                     stride: 24,
                     count: 2,
                 }),
@@ -704,14 +756,17 @@ fn metal_acceleration_structure_records_round_trip() {
     });
     let instance = md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
         usage: 0,
+        form: md::InstanceDescriptorForm::Instance,
         instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_USER_ID,
         instance_descriptor_buffer: Some(md::BufferSlice {
             buffer: id(5),
             offset: 64,
         }),
         instance_descriptor_stride: 68,
-        instance_count: 2,
+        count: md::InstanceCount::Direct { count: 2 },
         instanced_acceleration_structures: vec![id(8)],
+        resource_structures: Default::default(),
+        motion_transforms: None,
         transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_ROW_MAJOR,
     });
     let resource = md::Record::Resource {
@@ -786,6 +841,121 @@ fn metal_acceleration_structure_records_round_trip() {
         md::Record::decode(ids::METAL_RESOURCE, &payload).unwrap(),
         record
     );
+}
+
+#[test]
+fn metal_motion_and_indirect_acceleration_descriptors_round_trip() {
+    let primitive = md::AccelerationStructureDescriptor::Primitive(md::PrimitiveDescriptor {
+        usage: 3,
+        motion_start_border_mode: 0,
+        motion_end_border_mode: 1,
+        motion_start_time_bits: 0.25f32.to_bits(),
+        motion_end_time_bits: 0.75f32.to_bits(),
+        motion_keyframe_count: 2,
+        geometries: vec![
+            md::GeometryDescriptor {
+                intersection_function_table_offset: 0,
+                opaque: true,
+                allow_duplicate_intersection_function_invocation: true,
+                primitive_data_buffer: None,
+                primitive_data_stride: 0,
+                primitive_data_element_size: 0,
+                geometry: md::GeometryKind::Triangles(md::TriangleGeometry {
+                    vertex_buffers: vec![
+                        md::BufferSlice {
+                            buffer: id(1),
+                            offset: 0,
+                        },
+                        md::BufferSlice {
+                            buffer: id(2),
+                            offset: 12,
+                        },
+                    ],
+                    vertex_stride: 12,
+                    vertex_format: md::acceleration::VERTEX_FORMAT_FLOAT3,
+                    index_buffer: Some(md::BufferSlice {
+                        buffer: id(3),
+                        offset: 4,
+                    }),
+                    index_type: md::acceleration::INDEX_TYPE_UINT16,
+                    triangle_count: 4,
+                    transformation_matrix: None,
+                    transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
+                }),
+            },
+            md::GeometryDescriptor {
+                intersection_function_table_offset: 0,
+                opaque: false,
+                allow_duplicate_intersection_function_invocation: false,
+                primitive_data_buffer: None,
+                primitive_data_stride: 0,
+                primitive_data_element_size: 0,
+                geometry: md::GeometryKind::BoundingBoxes(md::BoundingBoxGeometry {
+                    bounding_box_buffers: vec![
+                        md::BufferSlice {
+                            buffer: id(4),
+                            offset: 0,
+                        },
+                        md::BufferSlice {
+                            buffer: id(5),
+                            offset: 24,
+                        },
+                    ],
+                    stride: 24,
+                    count: 2,
+                }),
+            },
+        ],
+    });
+    let instance = md::AccelerationStructureDescriptor::Instance(md::InstanceDescriptor {
+        usage: 1,
+        form: md::InstanceDescriptorForm::IndirectInstance,
+        instance_descriptor_type: md::acceleration::INSTANCE_DESCRIPTOR_INDIRECT_MOTION,
+        instance_descriptor_buffer: Some(md::BufferSlice {
+            buffer: id(6),
+            offset: 64,
+        }),
+        instance_descriptor_stride: 48,
+        count: md::InstanceCount::Indirect {
+            max_count: 4,
+            buffer: Some(md::BufferSlice {
+                buffer: id(7),
+                offset: 8,
+            }),
+        },
+        instanced_acceleration_structures: Vec::new(),
+        resource_structures: [
+            (0x1234_5678_9abc_def0u64, id(8)),
+            (0x0fed_cba9_8765_4321u64, id(9)),
+        ]
+        .into_iter()
+        .collect(),
+        motion_transforms: Some(md::MotionTransformDescriptor {
+            buffer: Some(md::BufferSlice {
+                buffer: id(10),
+                offset: 48,
+            }),
+            count: 6,
+            transform_type: md::acceleration::MOTION_TRANSFORM_COMPONENT,
+            stride: 64,
+            count_buffer: Some(md::BufferSlice {
+                buffer: id(11),
+                offset: 0,
+            }),
+        }),
+        transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_ROW_MAJOR,
+    });
+    for descriptor in [primitive, instance] {
+        let mut writer = lampas_core::binary::Writer::new();
+        descriptor.encode(&mut writer).unwrap();
+        let payload = writer.finish();
+        let mut reader = lampas_core::binary::Reader::new(&payload);
+        assert_eq!(
+            md::AccelerationStructureDescriptor::decode(&mut reader).unwrap(),
+            descriptor
+        );
+        reader.finish().unwrap();
+    }
 }
 
 #[test]
