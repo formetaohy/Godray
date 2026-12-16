@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, FrameOp};
 use lampas_model::vulkan::{
-    BuildGeometry, BuildRanges, Command, Content, ContentStage, Object, SbtRegion,
+    BuildGeometry, BuildRanges, Command, Content, ContentStage, HostWrite, Object, SbtRegion,
 };
 
 use crate::error::Error;
@@ -146,6 +146,8 @@ impl AddressSpace {
     }
 }
 
+type HostWriteOriginals = BTreeMap<(u64, ObjectId, u64), Vec<u8>>;
+
 pub struct Patcher {
     handle_tables: BTreeMap<usize, HandleTable>,
     positions: BTreeMap<ObjectId, Vec<PatchPosition>>,
@@ -153,6 +155,7 @@ pub struct Patcher {
     addresses: AddressSpace,
     spans: BTreeMap<ObjectId, Vec<Span>>,
     bindings: BTreeMap<ObjectId, (ObjectId, u64)>,
+    host_write_originals: HostWriteOriginals,
 }
 
 #[derive(Debug)]
@@ -351,6 +354,8 @@ impl Patcher {
             combined.sort_unstable_by_key(|span| span.offset);
             combined.dedup();
         }
+        let host_write_originals =
+            collect_host_write_originals(capture, frame, &positions, &handle_sizes, &bindings)?;
         Ok(Self {
             handle_tables,
             positions,
@@ -358,7 +363,116 @@ impl Patcher {
             addresses,
             spans,
             bindings,
+            host_write_originals,
         })
+    }
+
+    fn replacement(
+        &self,
+        position: PatchPosition,
+        original: &[u8],
+        handle_size: usize,
+        buffer: ObjectId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let table = self
+            .addresses
+            .device_of(buffer)
+            .and_then(|device| self.handle_tables.get(&device));
+        let empty = BTreeMap::new();
+        let tokens = table.map_or(&empty, |table| &table.tokens);
+        replacement(
+            position,
+            handle_size,
+            tokens,
+            &self.references,
+            &self.addresses,
+            original,
+            buffer,
+        )
+    }
+
+    pub fn patched_host_write(&self, write: &HostWrite) -> Result<(u64, Vec<u8>), Error> {
+        let Some(entries) = self.positions.get(&write.resource) else {
+            return Ok((write.offset, write.data.clone()));
+        };
+        let handle_size = self.handle_size_for(write.resource);
+        let window_start = write.offset;
+        let window_end = window_start
+            .checked_add(write.data.len() as u64)
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "host write at offset {window_start} of buffer #{} overflows its own byte space",
+                    write.resource.raw()
+                ))
+            })?;
+        let mut replacements = Vec::new();
+        let mut expanded_start = window_start;
+        let mut expanded_end = window_end;
+        for position in entries {
+            let width = position.width(handle_size);
+            if width == 0 {
+                continue;
+            }
+            let end = position.offset.checked_add(width).ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "buffer #{} needs patching at offset {}, which overflows its own byte space",
+                    write.resource.raw(),
+                    position.offset
+                ))
+            })?;
+            if end <= window_start || position.offset >= window_end {
+                continue;
+            }
+            let inside = position.offset >= window_start && end <= window_end;
+            let original = if inside {
+                let relative = usize::try_from(position.offset - window_start).expect("in window");
+                write.data[relative..relative + width as usize].to_vec()
+            } else {
+                self.host_write_originals
+                    .get(&(write.sequence, write.resource, position.offset))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::UnsupportedCapture(format!(
+                            "buffer #{} needs patching at offset {} with width {width}, which straddles the host write window [{window_start}, {window_end}), and the capture holds no complete field bytes there",
+                            write.resource.raw(),
+                            position.offset
+                        ))
+                    })?
+            };
+            let Some(bytes) =
+                self.replacement(*position, &original, handle_size, write.resource)?
+            else {
+                continue;
+            };
+            if !inside {
+                expanded_start = expanded_start.min(position.offset);
+                expanded_end = expanded_end.max(end);
+            }
+            replacements.push((position.offset, bytes));
+        }
+        if expanded_start == window_start && expanded_end == window_end {
+            let mut data = write.data.clone();
+            for (offset, bytes) in replacements {
+                let relative = usize::try_from(offset - window_start).expect("in window");
+                data[relative..relative + bytes.len()].copy_from_slice(&bytes);
+            }
+            return Ok((window_start, data));
+        }
+        let mut data = vec![
+            0u8;
+            usize::try_from(expanded_end - expanded_start).map_err(|_| {
+                Error::UnsupportedCapture(
+                    "expanded host write range exceeds this host's address space".to_owned(),
+                )
+            })?
+        ];
+        let relative = usize::try_from(window_start - expanded_start).expect("expanded window");
+        data[relative..relative + write.data.len()].copy_from_slice(&write.data);
+        for (offset, bytes) in replacements {
+            let relative = usize::try_from(offset - expanded_start).expect("expanded window");
+            data[relative..relative + bytes.len()].copy_from_slice(&bytes);
+        }
+        Ok((expanded_start, data))
     }
 
     pub fn needs(&self, buffer: ObjectId) -> bool {
@@ -2022,6 +2136,122 @@ fn pointer_array_span(
     Ok(())
 }
 
+fn replacement(
+    position: PatchPosition,
+    handle_size: usize,
+    tokens: &BTreeMap<Vec<u8>, Vec<u8>>,
+    references: &BTreeMap<u64, u64>,
+    addresses: &AddressSpace,
+    original: &[u8],
+    object: ObjectId,
+) -> Result<Option<Vec<u8>>, Error> {
+    let width = position.width(handle_size);
+    if width == 0 {
+        return Ok(None);
+    }
+    if original.len() as u64 != width {
+        return Err(Error::UnsupportedCapture(format!(
+            "buffer #{object} needs patching at offset {} with width {width}, but only {} captured byte(s) are available",
+            position.offset,
+            original.len()
+        )));
+    }
+    let result = match position.kind {
+        PatchKind::Handle => {
+            let Some(replacement) = tokens.get(original) else {
+                if original.iter().all(|byte| *byte == 0) {
+                    return Ok(None);
+                }
+                return Err(Error::UnsupportedCapture(format!(
+                    "buffer #{object} holds shader group handle bytes at offset {} that no captured ray tracing pipeline recorded, so replay cannot substitute its own handle without corruption",
+                    position.offset
+                )));
+            };
+            Some(replacement.clone())
+        }
+        PatchKind::Reference => {
+            let reference = u64::from_le_bytes(original.try_into().expect("eight bytes"));
+            if reference == 0 || references.values().any(|value| *value == reference) {
+                return Ok(None);
+            }
+            if let Some(replacement) = references.get(&reference) {
+                Some(replacement.to_le_bytes().to_vec())
+            } else if let Some((target, offset)) = addresses
+                .device_of(object)
+                .and_then(|device| addresses.locate(reference, device))
+            {
+                Some(
+                    addresses
+                        .replay_address(target)?
+                        .saturating_add(offset)
+                        .to_le_bytes()
+                        .to_vec(),
+                )
+            } else if addresses.is_replay_address(reference) {
+                return Ok(None);
+            } else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "buffer #{object} holds an acceleration structure reference {reference:#x} at offset {}, which no captured acceleration structure or cluster acceleration storage owns, so replay cannot relocate it",
+                    position.offset
+                )));
+            }
+        }
+        PatchKind::Address => {
+            let captured = u64::from_le_bytes(original.try_into().expect("eight bytes"));
+            if captured == 0 || references.values().any(|value| *value == captured) {
+                return Ok(None);
+            }
+            if let Some(replacement) = references.get(&captured) {
+                Some(replacement.to_le_bytes().to_vec())
+            } else {
+                let Some((target, offset)) = addresses
+                    .device_of(object)
+                    .and_then(|device| addresses.locate(captured, device))
+                else {
+                    if addresses.is_replay_address(captured) {
+                        return Ok(None);
+                    }
+                    return Err(Error::UnsupportedCapture(format!(
+                        "buffer #{object} holds a device address {captured:#x} at offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
+                        position.offset
+                    )));
+                };
+                Some(
+                    addresses
+                        .replay_address(target)?
+                        .saturating_add(offset)
+                        .to_le_bytes()
+                        .to_vec(),
+                )
+            }
+        }
+        PatchKind::AddressOptional => {
+            let captured = u64::from_le_bytes(original.try_into().expect("eight bytes"));
+            if captured == 0 || references.values().any(|value| *value == captured) {
+                return Ok(None);
+            }
+            if let Some(replacement) = references.get(&captured) {
+                Some(replacement.to_le_bytes().to_vec())
+            } else if let Some((target, offset)) = addresses
+                .device_of(object)
+                .and_then(|device| addresses.locate(captured, device))
+            {
+                Some(
+                    addresses
+                        .replay_address(target)?
+                        .saturating_add(offset)
+                        .to_le_bytes()
+                        .to_vec(),
+                )
+            } else {
+                None
+            }
+        }
+        PatchKind::NodeIndex => Some(position.node.to_le_bytes().to_vec()),
+    };
+    Ok(result)
+}
+
 fn apply(
     position: PatchPosition,
     handle_size: usize,
@@ -2054,93 +2284,203 @@ fn apply(
         )));
     }
     let relative = usize::try_from(position.offset - base).expect("in window");
-    let slice = data
-        .get_mut(relative..relative + width as usize)
-        .expect("in window");
-    match position.kind {
-        PatchKind::Handle => {
-            let Some(replacement) = tokens.get(slice) else {
-                if slice.iter().all(|byte| *byte == 0) {
-                    return Ok(());
-                }
-                return Err(Error::UnsupportedCapture(format!(
-                    "buffer #{object} holds shader group handle bytes at offset {} that no captured ray tracing pipeline recorded, so replay cannot substitute its own handle without corruption",
-                    position.offset
-                )));
-            };
-            slice.copy_from_slice(replacement);
-        }
-        PatchKind::Reference => {
-            let reference = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
-            if reference == 0 || references.values().any(|value| *value == reference) {
-                return Ok(());
-            }
-            if let Some(replacement) = references.get(&reference) {
-                slice.copy_from_slice(&replacement.to_le_bytes());
-                return Ok(());
-            }
-            if let Some((target, offset)) = addresses
-                .device_of(object)
-                .and_then(|device| addresses.locate(reference, device))
-            {
-                let address = addresses.replay_address(target)?.saturating_add(offset);
-                slice.copy_from_slice(&address.to_le_bytes());
-                return Ok(());
-            }
-            if addresses.is_replay_address(reference) {
-                return Ok(());
-            }
-            return Err(Error::UnsupportedCapture(format!(
-                "buffer #{object} holds an acceleration structure reference {reference:#x} at offset {}, which no captured acceleration structure or cluster acceleration storage owns, so replay cannot relocate it",
-                position.offset
-            )));
-        }
-        PatchKind::Address => {
-            let captured = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
-            if captured == 0 || references.values().any(|value| *value == captured) {
-                return Ok(());
-            }
-            if let Some(replacement) = references.get(&captured) {
-                slice.copy_from_slice(&replacement.to_le_bytes());
-                return Ok(());
-            }
-            let Some((target, offset)) = addresses
-                .device_of(object)
-                .and_then(|device| addresses.locate(captured, device))
-            else {
-                if addresses.is_replay_address(captured) {
-                    return Ok(());
-                }
-                return Err(Error::UnsupportedCapture(format!(
-                    "buffer #{object} holds a device address {captured:#x} at offset {}, which no captured buffer on the same device owns, so replay cannot relocate it",
-                    position.offset
-                )));
-            };
-            let address = addresses.replay_address(target)?.saturating_add(offset);
-            slice.copy_from_slice(&address.to_le_bytes());
-        }
-        PatchKind::AddressOptional => {
-            let captured = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
-            if captured == 0 || references.values().any(|value| *value == captured) {
-                return Ok(());
-            }
-            if let Some(replacement) = references.get(&captured) {
-                slice.copy_from_slice(&replacement.to_le_bytes());
-                return Ok(());
-            }
-            if let Some((target, offset)) = addresses
-                .device_of(object)
-                .and_then(|device| addresses.locate(captured, device))
-            {
-                let address = addresses.replay_address(target)?.saturating_add(offset);
-                slice.copy_from_slice(&address.to_le_bytes());
-            }
-        }
-        PatchKind::NodeIndex => {
-            slice.copy_from_slice(&position.node.to_le_bytes());
-        }
+    let original = data[relative..relative + width as usize].to_vec();
+    if let Some(bytes) = replacement(
+        position,
+        handle_size,
+        tokens,
+        references,
+        addresses,
+        &original,
+        object,
+    )? {
+        data[relative..relative + width as usize].copy_from_slice(&bytes);
     }
     Ok(())
+}
+
+struct HostWriteField {
+    offset: u64,
+    width: u64,
+    bytes: Option<Vec<u8>>,
+}
+
+fn snapshot_field_bytes(
+    capture: &Capture,
+    frame: u32,
+    buffer: ObjectId,
+    binding: Option<(ObjectId, u64, u64)>,
+    offset: u64,
+    width: u64,
+) -> Option<Vec<u8>> {
+    let end = offset.checked_add(width)?;
+    let content = capture.resource_content(frame, buffer);
+    if let Some(data) = content
+        .and_then(|content| {
+            content
+                .at(ContentStage::Start)
+                .or_else(|| content.at(ContentStage::End))
+        })
+        .filter(|snapshot| snapshot.is_complete())
+        .and_then(|snapshot| match &snapshot.content {
+            Content::Buffer { data, .. } => Some(data),
+            _ => None,
+        })
+    {
+        let start = usize::try_from(offset).ok()?;
+        let end = usize::try_from(end).ok()?;
+        if let Some(bytes) = data.get(start..end) {
+            return Some(bytes.to_vec());
+        }
+    }
+    let (memory, binding_offset, _) = binding?;
+    let snapshot = capture
+        .resource_content(frame, memory)
+        .and_then(|content| {
+            content
+                .at(ContentStage::Start)
+                .or_else(|| content.at(ContentStage::End))
+        })
+        .filter(|snapshot| snapshot.is_complete())?;
+    let Content::Memory { ranges, .. } = &snapshot.content else {
+        return None;
+    };
+    let mut cursor = binding_offset.checked_add(offset)?;
+    let end = cursor.checked_add(width)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(width).ok()?);
+    while cursor < end {
+        let range = ranges.iter().find(|range| {
+            range.offset <= cursor && cursor < range.offset.saturating_add(range.data.len() as u64)
+        })?;
+        let delta = usize::try_from(cursor - range.offset).ok()?;
+        let available = range.data.len().saturating_sub(delta);
+        if available == 0 {
+            return None;
+        }
+        let take = usize::try_from(end - cursor).ok()?.min(available);
+        bytes.extend_from_slice(&range.data[delta..delta + take]);
+        cursor = cursor.checked_add(take as u64)?;
+    }
+    Some(bytes)
+}
+
+fn collect_host_write_originals(
+    capture: &Capture,
+    frame: u32,
+    positions: &BTreeMap<ObjectId, Vec<PatchPosition>>,
+    handle_sizes: &BTreeMap<ObjectId, usize>,
+    bindings: &BTreeMap<ObjectId, (ObjectId, u64)>,
+) -> Result<HostWriteOriginals, Error> {
+    let mut originals = BTreeMap::new();
+    if positions.is_empty() {
+        return Ok(originals);
+    }
+    let mut writes: Vec<&HostWrite> = capture
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            FrameOp::HostWrite(write) => Some(write),
+            _ => None,
+        })
+        .collect();
+    if writes.is_empty() {
+        return Ok(originals);
+    }
+    writes.sort_by_key(|write| write.sequence);
+    for (buffer, entries) in positions {
+        let handle_size = handle_sizes.get(buffer).copied().unwrap_or(0);
+        let mut fields: Vec<HostWriteField> = Vec::new();
+        for position in entries {
+            let width = position.width(handle_size);
+            if width == 0
+                || fields
+                    .iter()
+                    .any(|field| field.offset == position.offset && field.width == width)
+            {
+                continue;
+            }
+            let binding = bindings.get(buffer).copied().and_then(|(memory, offset)| {
+                let Object::Buffer(object) = &capture.objects.get(*buffer)?.object else {
+                    return None;
+                };
+                Some((memory, offset, object.memory.size))
+            });
+            let bytes =
+                snapshot_field_bytes(capture, frame, *buffer, binding, position.offset, width);
+            fields.push(HostWriteField {
+                offset: position.offset,
+                width,
+                bytes,
+            });
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        fields.sort_unstable_by_key(|field| field.offset);
+        for write in &writes {
+            let (range_start, source) = if write.resource == *buffer {
+                (write.offset, 0u64)
+            } else {
+                let Some((memory, binding_offset)) = bindings.get(buffer).copied() else {
+                    continue;
+                };
+                let Some(binding_size) = capture.objects.get(*buffer).and_then(|entry| {
+                    if let Object::Buffer(object) = &entry.object {
+                        Some(object.memory.size)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                if memory != write.memory || binding_size == 0 {
+                    continue;
+                }
+                let first = write.memory_offset.max(binding_offset);
+                let last = write
+                    .memory_offset
+                    .saturating_add(write.data.len() as u64)
+                    .min(binding_offset.saturating_add(binding_size));
+                if last <= first {
+                    continue;
+                }
+                (first - binding_offset, first - write.memory_offset)
+            };
+            let range_end = range_start
+                .saturating_add(write.data.len() as u64 - source.min(write.data.len() as u64));
+            if range_end <= range_start {
+                continue;
+            }
+            let mut index = fields
+                .partition_point(|field| field.offset.saturating_add(field.width) <= range_start);
+            while index < fields.len() && fields[index].offset < range_end {
+                let field = &mut fields[index];
+                let field_end = field.offset.saturating_add(field.width);
+                let overlap_start = field.offset.max(range_start);
+                let overlap_end = field_end.min(range_end);
+                if overlap_start < overlap_end {
+                    let length = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
+                    let source_start =
+                        usize::try_from(overlap_start - range_start + source).unwrap_or(usize::MAX);
+                    if let Some(bytes) = &mut field.bytes
+                        && source_start
+                            .checked_add(length)
+                            .is_some_and(|end| end <= write.data.len())
+                    {
+                        let target_start =
+                            usize::try_from(overlap_start - field.offset).unwrap_or(0);
+                        bytes[target_start..target_start + length]
+                            .copy_from_slice(&write.data[source_start..source_start + length]);
+                    }
+                    let partial = !(field.offset >= range_start && field_end <= range_end);
+                    if partial && let Some(bytes) = &field.bytes {
+                        originals.insert((write.sequence, *buffer, field.offset), bytes.clone());
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    Ok(originals)
 }
 
 fn verify_contents(
@@ -3078,6 +3418,7 @@ mod tests {
             addresses,
             spans: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            host_write_originals: BTreeMap::new(),
         };
         let mut data_a = vec![1u8, 2, 3, 4];
         let mut data_b = vec![1u8, 2, 3, 4];
@@ -3477,5 +3818,169 @@ mod tests {
         );
         assert!(positions.contains_key(&infos));
         assert!(positions.contains_key(&payload));
+    }
+
+    #[test]
+    fn host_write_patching_expands_straddling_reference_and_handle_fields() {
+        let buffer = buffer();
+        let positions = BTreeMap::from([(
+            buffer,
+            vec![
+                PatchPosition {
+                    offset: 56,
+                    kind: PatchKind::Reference,
+                    node: 0,
+                },
+                PatchPosition {
+                    offset: 128,
+                    kind: PatchKind::Handle,
+                    node: 0,
+                },
+            ],
+        )]);
+        let handle = vec![1u8; 32];
+        let replacement = vec![2u8; 32];
+        let mut addresses = AddressSpace::default();
+        addresses.devices.insert(buffer, 0);
+        let originals = BTreeMap::from([
+            ((1u64, buffer, 56u64), (0x1000u64).to_le_bytes().to_vec()),
+            ((2u64, buffer, 128u64), handle.clone()),
+        ]);
+        let patcher = Patcher {
+            handle_tables: BTreeMap::from([(
+                0,
+                HandleTable {
+                    handle_size: 32,
+                    tokens: BTreeMap::from([(handle.clone(), replacement.clone())]),
+                },
+            )]),
+            positions,
+            references: BTreeMap::from([(0x1000u64, 0x9000u64)]),
+            addresses,
+            spans: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            host_write_originals: originals,
+        };
+        let mut reference_write = HostWrite {
+            sequence: 1,
+            frame_index: 0,
+            resource: buffer,
+            offset: 2,
+            memory: ObjectId::NONE,
+            memory_offset: 0,
+            data: vec![0u8; 58],
+        };
+        reference_write.data[54..58].copy_from_slice(&0x1000u64.to_le_bytes()[..4]);
+        let (offset, data) = patcher.patched_host_write(&reference_write).unwrap();
+        assert_eq!(offset, 2);
+        assert_eq!(data.len(), 62);
+        assert_eq!(&data[54..62], &0x9000u64.to_le_bytes());
+
+        let mut handle_write = HostWrite {
+            sequence: 2,
+            frame_index: 0,
+            resource: buffer,
+            offset: 0,
+            memory: ObjectId::NONE,
+            memory_offset: 0,
+            data: vec![0u8; 135],
+        };
+        handle_write.data[128..135].copy_from_slice(&handle[..7]);
+        let (offset, data) = patcher.patched_host_write(&handle_write).unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(data.len(), 160);
+        assert_eq!(&data[128..160], replacement.as_slice());
+
+        let missing = HostWrite {
+            sequence: 3,
+            frame_index: 0,
+            resource: buffer,
+            offset: 2,
+            memory: ObjectId::NONE,
+            memory_offset: 0,
+            data: vec![0u8; 58],
+        };
+        assert!(matches!(
+            patcher.patched_host_write(&missing),
+            Err(Error::UnsupportedCapture(_))
+        ));
+    }
+
+    #[test]
+    fn host_write_originals_follow_partial_writes_in_sequence() {
+        let buffer = ObjectId::from_raw(42);
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.objects.insert(
+            buffer,
+            Some(0),
+            String::new(),
+            Object::Buffer(Buffer {
+                size: 64,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                device_address_alignment: None,
+                memory: MemoryBinding::default(),
+                video_profiles: Vec::new(),
+            }),
+        );
+        let mut content_data = vec![0u8; 64];
+        content_data[56..64].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        let mut content = ResourceContent::default();
+        content.insert(ContentSnapshot {
+            stage: ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Buffer {
+                buffer,
+                data: content_data,
+            },
+            completeness: Completeness::complete(),
+        });
+        capture.contents.insert((0, buffer), content);
+        capture.frame_ops.push(FrameOp::HostWrite(HostWrite {
+            sequence: 5,
+            frame_index: 0,
+            resource: buffer,
+            offset: 58,
+            memory: ObjectId::NONE,
+            memory_offset: 0,
+            data: vec![0xaa, 0xbb],
+        }));
+        capture.frame_ops.push(FrameOp::HostWrite(HostWrite {
+            sequence: 6,
+            frame_index: 0,
+            resource: buffer,
+            offset: 56,
+            memory: ObjectId::NONE,
+            memory_offset: 0,
+            data: vec![1, 2, 3, 4, 5, 6],
+        }));
+        let positions = BTreeMap::from([(
+            buffer,
+            vec![PatchPosition {
+                offset: 56,
+                kind: PatchKind::Reference,
+                node: 0,
+            }],
+        )]);
+        let originals = collect_host_write_originals(
+            &capture,
+            0,
+            &positions,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            originals.get(&(5, buffer, 56)).unwrap(),
+            &vec![0x88, 0x77, 0xaa, 0xbb, 0x44, 0x33, 0x22, 0x11]
+        );
+        assert_eq!(
+            originals.get(&(6, buffer, 56)).unwrap(),
+            &vec![1, 2, 3, 4, 5, 6, 0x22, 0x11]
+        );
     }
 }

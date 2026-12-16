@@ -34,6 +34,16 @@ struct SnapshotGroup {
     preferred_queue: Option<usize>,
 }
 
+struct SnapshotJobRequest {
+    targets: BTreeSet<ObjectId>,
+    trigger: Option<vk::Queue>,
+    stage: ContentStage,
+    warnings: Vec<String>,
+    flush: bool,
+    frame_index: u32,
+    relay: BTreeMap<ObjectId, crate::state::AcquiredSemaphore>,
+}
+
 impl SnapshotGroup {
     fn note_owner(&mut self, owner: crate::state::Ownership) {
         if let Some(queue) = owner.queue() {
@@ -544,14 +554,41 @@ impl Layer {
             job: None,
         });
         if !reserve.targets.is_empty() || !instance_pointers.is_empty() || !dgc_tokens.is_empty() {
-            let mut job = self.snapshot_job(
-                reserve.targets.clone(),
-                Some(queue),
-                ContentStage::Start,
-                Vec::new(),
-                false,
-                self.frame_index,
-            );
+            let mut relay = BTreeMap::new();
+            if captures_frame {
+                let waited: BTreeSet<ObjectId> = submits
+                    .iter()
+                    .flat_map(|submit| submit.waits.iter())
+                    .map(|wait| wait.semaphore)
+                    .collect();
+                let resources = tables().resources_read();
+                for id in &reserve.targets {
+                    let Some(ResourceEntry::Image {
+                        swapchain: true, ..
+                    }) = resources.get(id)
+                    else {
+                        continue;
+                    };
+                    let Some(acquired) = self
+                        .acquired_semaphores
+                        .get(id)
+                        .copied()
+                        .filter(|acquired| waited.contains(&acquired.canonical))
+                    else {
+                        continue;
+                    };
+                    relay.insert(*id, acquired);
+                }
+            }
+            let mut job = self.snapshot_job(SnapshotJobRequest {
+                targets: reserve.targets.clone(),
+                trigger: Some(queue),
+                stage: ContentStage::Start,
+                warnings: Vec::new(),
+                flush: false,
+                frame_index: self.frame_index,
+                relay,
+            });
             job.instance_pointers = instance_pointers;
             job.dgc_tokens = dgc_tokens;
             reserve.job = Some(job);
@@ -914,14 +951,15 @@ impl Layer {
             } else {
                 self.scan_watches();
                 self.boundary_taken = true;
-                return Some(self.snapshot_job(
-                    BTreeSet::new(),
-                    queue,
-                    ContentStage::End,
-                    Vec::new(),
-                    false,
-                    self.capture_last(),
-                ));
+                return Some(self.snapshot_job(SnapshotJobRequest {
+                    targets: BTreeSet::new(),
+                    trigger: queue,
+                    stage: ContentStage::End,
+                    warnings: Vec::new(),
+                    flush: false,
+                    frame_index: self.capture_last(),
+                    relay: BTreeMap::new(),
+                }));
             }
             self.boundary_taken = true;
             return Some(self.build_job(queue, true, self.presented_image));
@@ -992,14 +1030,15 @@ impl Layer {
             targets.insert(presented);
         }
         warnings.extend(self.out_of_frame_resources(&targets));
-        let mut job = self.snapshot_job(
+        let mut job = self.snapshot_job(SnapshotJobRequest {
             targets,
             trigger,
-            ContentStage::End,
+            stage: ContentStage::End,
             warnings,
             flush,
-            self.frame_index,
-        );
+            frame_index: self.frame_index,
+            relay: BTreeMap::new(),
+        });
         job.instance_pointers = crate::scan::frame_instance_pointers(&self.frame_recordings);
         job.dgc_tokens = crate::scan::frame_dgc_tokens(&self.frame_recordings);
         job
@@ -1038,15 +1077,16 @@ impl Layer {
         )]
     }
 
-    fn snapshot_job(
-        &mut self,
-        targets: BTreeSet<ObjectId>,
-        trigger: Option<vk::Queue>,
-        stage: ContentStage,
-        mut warnings: Vec<String>,
-        flush: bool,
-        frame_index: u32,
-    ) -> CaptureJob {
+    fn snapshot_job(&mut self, request: SnapshotJobRequest) -> CaptureJob {
+        let SnapshotJobRequest {
+            targets,
+            trigger,
+            stage,
+            mut warnings,
+            flush,
+            frame_index,
+            relay,
+        } = request;
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
         let queries = if stage == ContentStage::End {
             crate::query::Request::requests(&self.frame_queries)
@@ -1139,8 +1179,11 @@ impl Layer {
                         group_sparse(&mut grouped, device, family, owner, id);
                         continue;
                     }
-                    if swapchain && stage == ContentStage::Start {
+                    if swapchain && stage == ContentStage::Start && !relay.contains_key(&id) {
                         skipped_presented = true;
+                        warnings.push(format!(
+                            "swapchain image #{id} starts the captured frame but its acquire semaphore is not waited by the frame submission, so its start content was not captured"
+                        ));
                         continue;
                     }
                     let Some(format) = pixel_format else {
@@ -1256,6 +1299,11 @@ impl Layer {
                             memory: host_memory,
                             android: android_route,
                             sampled_migration,
+                            relay_acquire: if swapchain && stage == ContentStage::Start {
+                                relay.get(&id).copied()
+                            } else {
+                                None
+                            },
                             subresources: tables()
                                 .linear_memory
                                 .read()
@@ -2051,6 +2099,7 @@ impl Layer {
         self.indirect2_declared.clear();
         self.acceleration_declared.clear();
         self.indirect_blocked.clear();
+        self.acquired_semaphores.clear();
         crate::hostpointer::clear();
         crate::state::reset_external_semaphores();
         crate::state::reset_external_memory_handles();

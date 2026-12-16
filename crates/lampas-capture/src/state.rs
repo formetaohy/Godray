@@ -3403,6 +3403,13 @@ pub struct Layer {
     pub acceleration_declared: BTreeSet<(u32, u32)>,
     pub indirect_blocked: BTreeSet<u32>,
     pub host_written: BTreeSet<ObjectId>,
+    pub acquired_semaphores: HashMap<ObjectId, AcquiredSemaphore>,
+}
+
+#[derive(Clone, Copy)]
+pub struct AcquiredSemaphore {
+    pub canonical: ObjectId,
+    pub semaphore: vk::Semaphore,
 }
 
 fn decode_query_results(
@@ -3489,6 +3496,7 @@ impl Layer {
             acceleration_declared: BTreeSet::new(),
             host_written: BTreeSet::new(),
             indirect_blocked: BTreeSet::new(),
+            acquired_semaphores: HashMap::new(),
         }
     }
 
@@ -3588,11 +3596,30 @@ impl Layer {
             self.set_image_layouts(
                 image,
                 &present_range(),
-                lampas_model::vulkan::layout::UNDEFINED_LAYOUT,
+                vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
             );
             self.frame.insert_host(image);
+            match semaphore {
+                Some(semaphore) if !semaphore.is_none() => {
+                    let canonical = resolve_semaphore_alias(semaphore);
+                    if let Some(handle) = tables().handles().handle(semaphore) {
+                        self.acquired_semaphores.insert(
+                            image,
+                            AcquiredSemaphore {
+                                canonical,
+                                semaphore: vk::Semaphore::from_raw(handle as u64),
+                            },
+                        );
+                    } else {
+                        self.acquired_semaphores.remove(&image);
+                    }
+                }
+                _ => {
+                    self.acquired_semaphores.remove(&image);
+                }
+            }
         }
-        self.record(Record::Acquire(Acquire {
+        self.extend_frame_stream(Record::Acquire(Acquire {
             sequence,
             queue: queue.map(|queue| self.queue_id_or_none(queue)).unwrap_or(0),
             swapchain: swapchain_id,
@@ -5549,6 +5576,13 @@ pub fn resolve_semaphore_alias(id: ObjectId) -> ObjectId {
     resolved
 }
 
+pub fn canonical_semaphore(semaphore: vk::Semaphore) -> Option<ObjectId> {
+    let id = tables()
+        .handles()
+        .id(ObjectKind::Semaphore, semaphore.as_raw() as usize)?;
+    Some(resolve_semaphore_alias(id))
+}
+
 pub fn audit_external_semaphores() {
     let unpaired = {
         let external = tables()
@@ -5625,6 +5659,34 @@ pub fn complete_capture() {
     for data in tables().registry_read().devices.values() {
         data.sync.reset();
     }
+}
+
+fn relay_semaphores() -> &'static Mutex<Vec<(usize, usize)>> {
+    static RELAY: std::sync::OnceLock<Mutex<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+    RELAY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn retain_relay_semaphore(device: usize, semaphore: usize) {
+    relay_semaphores()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((device, semaphore));
+}
+
+pub fn take_relay_semaphores(device: usize) -> Vec<usize> {
+    let mut guard = relay_semaphores()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut taken = Vec::new();
+    guard.retain(|&(owner, semaphore)| {
+        if owner == device {
+            taken.push(semaphore);
+            false
+        } else {
+            true
+        }
+    });
+    taken
 }
 
 pub fn detach_capture(

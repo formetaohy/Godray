@@ -267,8 +267,12 @@ fn read_queries(job: &crate::readback::CaptureJob, warnings: &mut Vec<String>) {
     }
 }
 
-pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
-    let mut job = job?;
+pub fn ordered_stage(
+    job: Option<crate::readback::CaptureJob>,
+) -> (Option<u64>, Vec<crate::timelines::SemaphoreReplacement>) {
+    let Some(mut job) = job else {
+        return (None, Vec::new());
+    };
     let triggers: BTreeSet<usize> = job
         .snapshots
         .iter()
@@ -286,7 +290,11 @@ pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
     read_queries(&job, &mut warnings);
     warnings.extend(crate::instance::discover(&mut job));
     warnings.extend(crate::dgctarget::discover(&mut job));
-    crate::readback::readback().stage_job(job, warnings)
+    let staged = crate::readback::readback().stage_job(job, warnings);
+    let Some((sequence, replacements)) = staged else {
+        return (None, Vec::new());
+    };
+    (Some(sequence), replacements)
 }
 
 pub fn gate_readbacks(queue: vk::Queue) {
@@ -350,18 +358,92 @@ fn plain_submit(
     queue: vk::Queue,
     submits: &SubmitSlice<'_>,
     fence: vk::Fence,
+    replacements: &[crate::timelines::SemaphoreReplacement],
 ) -> vk::Result {
     let _call = crate::gate::driver().enter(queue);
     match submits {
-        SubmitSlice::Legacy(submits) => unsafe {
-            (entry.legacy)(queue, submits.len() as u32, submits.as_ptr(), fence)
-        },
-        SubmitSlice::Extended(submits) => match entry.extended {
-            Some(extended) => unsafe {
-                extended(queue, submits.len() as u32, submits.as_ptr(), fence)
-            },
-            None => vk::Result::ERROR_INITIALIZATION_FAILED,
-        },
+        SubmitSlice::Legacy(submits) => {
+            if replacements.is_empty() {
+                return unsafe {
+                    (entry.legacy)(queue, submits.len() as u32, submits.as_ptr(), fence)
+                };
+            }
+            let mut infos: Vec<vk::SubmitInfo<'_>> = submits.to_vec();
+            let mut storage: Vec<Option<Vec<vk::Semaphore>>> = Vec::with_capacity(infos.len());
+            for info in &infos {
+                if info.wait_semaphore_count == 0 || info.p_wait_semaphores.is_null() {
+                    storage.push(None);
+                    continue;
+                }
+                let waits = unsafe {
+                    std::slice::from_raw_parts(
+                        info.p_wait_semaphores,
+                        info.wait_semaphore_count as usize,
+                    )
+                };
+                storage.push(Some(
+                    waits
+                        .iter()
+                        .map(|semaphore| {
+                            crate::timelines::replacement_semaphore(*semaphore, replacements)
+                        })
+                        .collect(),
+                ));
+            }
+            for (index, mapped) in storage.iter().enumerate() {
+                if let Some(mapped) = mapped {
+                    infos[index].p_wait_semaphores = mapped.as_ptr();
+                }
+            }
+            unsafe { (entry.legacy)(queue, infos.len() as u32, infos.as_ptr(), fence) }
+        }
+        SubmitSlice::Extended(submits) => {
+            let Some(extended) = entry.extended else {
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            };
+            if replacements.is_empty() {
+                return unsafe { extended(queue, submits.len() as u32, submits.as_ptr(), fence) };
+            }
+            let mut infos: Vec<vk::SubmitInfo2<'_>> = submits.to_vec();
+            let mut storage: Vec<Option<Vec<vk::SemaphoreSubmitInfo<'static>>>> =
+                Vec::with_capacity(infos.len());
+            for info in &infos {
+                if info.wait_semaphore_info_count == 0 || info.p_wait_semaphore_infos.is_null() {
+                    storage.push(None);
+                    continue;
+                }
+                let waits = unsafe {
+                    std::slice::from_raw_parts(
+                        info.p_wait_semaphore_infos,
+                        info.wait_semaphore_info_count as usize,
+                    )
+                };
+                storage.push(Some(
+                    waits
+                        .iter()
+                        .map(|entry| {
+                            let mut mapped = *entry;
+                            mapped.semaphore = crate::timelines::replacement_semaphore(
+                                mapped.semaphore,
+                                replacements,
+                            );
+                            unsafe {
+                                std::mem::transmute::<
+                                    vk::SemaphoreSubmitInfo<'_>,
+                                    vk::SemaphoreSubmitInfo<'static>,
+                                >(mapped)
+                            }
+                        })
+                        .collect(),
+                ));
+            }
+            for (index, mapped) in storage.iter().enumerate() {
+                if let Some(mapped) = mapped {
+                    infos[index].p_wait_semaphore_infos = mapped.as_ptr();
+                }
+            }
+            unsafe { extended(queue, infos.len() as u32, infos.as_ptr(), fence) }
+        }
     }
 }
 
@@ -398,6 +480,8 @@ pub fn submit_copy_command_buffers(
     queue: vk::Queue,
     command_buffers: &[vk::CommandBuffer],
     fence: vk::Fence,
+    binary_waits: &[vk::Semaphore],
+    binary_signals: &[vk::Semaphore],
 ) -> Result<(), vk::Result> {
     let _serial = crate::timelines::serialize_submission();
     let timeline = state::queue_timeline_sync(queue)
@@ -406,18 +490,44 @@ pub fn submit_copy_command_buffers(
         Some((sync, waits)) => {
             let _call = crate::gate::driver().enter(queue);
             let value = _serial.allocate(&sync.copies);
-            let built = crate::timelines::InjectedSubmits::build(
-                &[vk::SubmitInfo::default().command_buffers(command_buffers)],
-                waits,
-                Some((sync.copies.semaphore, value)),
-            )
-            .expect("lampas copy submissions carry no chained structures");
-            unsafe { device.queue_submit(queue, built.infos(), fence) }
+            let mut wait_semaphores: Vec<vk::Semaphore> =
+                waits.iter().map(|(semaphore, _)| *semaphore).collect();
+            let mut wait_masks: Vec<vk::PipelineStageFlags> = waits
+                .iter()
+                .map(|_| vk::PipelineStageFlags::ALL_COMMANDS)
+                .collect();
+            let mut wait_values: Vec<u64> = waits.iter().map(|(_, value)| *value).collect();
+            for semaphore in binary_waits {
+                wait_semaphores.push(*semaphore);
+                wait_masks.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                wait_values.push(0);
+            }
+            let mut signal_semaphores: Vec<vk::Semaphore> = vec![sync.copies.semaphore];
+            let mut signal_values: Vec<u64> = vec![value];
+            for semaphore in binary_signals {
+                signal_semaphores.push(*semaphore);
+                signal_values.push(0);
+            }
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_values)
+                .signal_semaphore_values(&signal_values);
+            let info = vk::SubmitInfo::default()
+                .command_buffers(command_buffers)
+                .wait_semaphores(&wait_semaphores)
+                .wait_dst_stage_mask(&wait_masks)
+                .signal_semaphores(&signal_semaphores)
+                .push_next(&mut timeline);
+            unsafe { device.queue_submit(queue, &[info], fence) }
         }
         None => {
-            let submits = [vk::SubmitInfo::default().command_buffers(command_buffers)];
+            let wait_masks = vec![vk::PipelineStageFlags::ALL_COMMANDS; binary_waits.len()];
+            let info = vk::SubmitInfo::default()
+                .command_buffers(command_buffers)
+                .wait_semaphores(binary_waits)
+                .wait_dst_stage_mask(&wait_masks)
+                .signal_semaphores(binary_signals);
             let _call = crate::gate::driver().enter(queue);
-            unsafe { device.queue_submit(queue, &submits, fence) }
+            unsafe { device.queue_submit(queue, &[info], fence) }
         }
     }
 }
@@ -429,6 +539,7 @@ fn injected_submit(
     sync: &crate::timelines::QueueSync,
     submits: &SubmitSlice<'_>,
     fence: vk::Fence,
+    replacements: &[crate::timelines::SemaphoreReplacement],
 ) -> Option<vk::Result> {
     let _serial = crate::timelines::serialize_submission();
     let waits = sibling_copy_waits(device, queue);
@@ -443,6 +554,7 @@ fn injected_submit(
                 slice,
                 &waits,
                 Some((sync.work.semaphore, value)),
+                replacements,
             )
             .expect("lampas validated submit chains before injection");
             Some(unsafe {
@@ -461,6 +573,7 @@ fn injected_submit(
                 slice,
                 &waits,
                 Some((sync.work.semaphore, value)),
+                replacements,
             );
             Some(unsafe {
                 extended(
@@ -504,14 +617,14 @@ unsafe fn submit_impl(
     };
     let job = plan.take_job();
     drop(order);
-    let staged = ordered_stage(job);
+    let (staged, replacements) = ordered_stage(job);
     if !memory_writes.is_empty() {
         crate::dirty::note_writes_batch(&memory_writes);
     }
     let sync = state::queue_timeline_sync(queue);
     let result = match sync {
         Some((device, sync)) => {
-            match injected_submit(&entry, queue, device, &sync, &submits, fence) {
+            match injected_submit(&entry, queue, device, &sync, &submits, fence, &replacements) {
                 Some(result) => result,
                 None => {
                     state::downgrade_device_sync(device);
@@ -520,11 +633,11 @@ unsafe fn submit_impl(
                     {
                         control.wait_signaled();
                     }
-                    plain_submit(&entry, queue, &submits, fence)
+                    plain_submit(&entry, queue, &submits, fence, &replacements)
                 }
             }
         }
-        None => plain_submit(&entry, queue, &submits, fence),
+        None => plain_submit(&entry, queue, &submits, fence, &replacements),
     };
     if result != vk::Result::SUCCESS {
         discard_staged(staged);
@@ -981,7 +1094,7 @@ pub unsafe extern "system" fn present(
     }
     let final_frame = boundary.is_some();
     drop(order);
-    let staged = ordered_stage(job);
+    let (staged, _) = ordered_stage(job);
     let result = unsafe {
         let _call = crate::gate::driver().enter(queue);
         next_present(queue, present_info)

@@ -1830,6 +1830,31 @@ pub fn run(
     let none: Vec<ResourceSpan> = Vec::new();
     let mut gap_ranges: std::collections::BTreeSet<(ObjectId, u64, u64)> =
         std::collections::BTreeSet::new();
+    let mut converted_contents: std::collections::BTreeMap<
+        ObjectId,
+        (Option<ContentSnapshot>, Option<ContentSnapshot>),
+    > = std::collections::BTreeMap::new();
+    for &id in &ids {
+        if scene.emulated_image(id).is_none() {
+            continue;
+        }
+        let Some(content) = capture.resource_content(frame, id) else {
+            continue;
+        };
+        let start = content
+            .start
+            .as_ref()
+            .filter(|snapshot| snapshot.is_complete())
+            .map(|snapshot| scene.convert_content(id, snapshot))
+            .transpose()?;
+        let end = content
+            .end
+            .as_ref()
+            .filter(|snapshot| snapshot.is_complete())
+            .map(|snapshot| scene.convert_content(id, snapshot))
+            .transpose()?;
+        converted_contents.insert(id, (start, end));
+    }
     let mut planner = Planner {
         scene,
         items: Vec::new(),
@@ -1881,14 +1906,18 @@ pub fn run(
                 totals.uncaptured += 1;
                 totals.uncaptured_bytes = totals
                     .uncaptured_bytes
-                    .saturating_add(resource_bytes(capture, id));
+                    .saturating_add(resource_bytes(scene, capture, id));
                 crate::replay::trace(&format!(
                     "resource #{id} is used by frame {frame} but the capture holds no content for it"
                 ));
             }
             continue;
         };
-        let Some(expected) = content.at(lampas_model::vulkan::ContentStage::End) else {
+        let converted = converted_contents.get(&id);
+        let Some(expected) = converted
+            .and_then(|(_, end)| end.as_ref())
+            .or_else(|| content.at(lampas_model::vulkan::ContentStage::End))
+        else {
             if capture.objects.get(id).is_some_and(|entry| entry.destroyed) {
                 crate::replay::trace(&format!(
                     "resource #{id} was destroyed before the frame ended, so it holds no frame end state to compare"
@@ -1919,11 +1948,14 @@ pub fn run(
             ));
             continue;
         }
-        let restored = content
-            .start
-            .as_ref()
-            .filter(|snapshot| snapshot.is_complete())
-            .map(|snapshot| &snapshot.content);
+        let restored = match converted.and_then(|(start, _)| start.as_ref()) {
+            Some(start) => Some(&start.content),
+            None => content
+                .start
+                .as_ref()
+                .filter(|snapshot| snapshot.is_complete())
+                .map(|snapshot| &snapshot.content),
+        };
         let memory_backed = matches!(
             expected.content,
             lampas_model::vulkan::Content::Memory { .. }
@@ -2046,11 +2078,15 @@ fn comparable_resource(capture: &Capture, id: ObjectId) -> bool {
     )
 }
 
-fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
+fn resource_bytes(scene: &Scene, capture: &Capture, id: ObjectId) -> u64 {
     match capture.objects.get(id).map(|entry| &entry.object) {
         Some(lampas_model::vulkan::Object::Buffer(buffer)) => buffer.size,
         Some(lampas_model::vulkan::Object::Image(image)) => {
-            PixelFormat::from_vulkan_raw(image.effective_format()).map_or(0, |format| {
+            let format = scene
+                .emulated_image(id)
+                .map(|emulated| emulated.storage())
+                .or_else(|| PixelFormat::from_vulkan_raw(image.effective_format()));
+            format.map_or(0, |format| {
                 let mut total: u64 = 0;
                 for aspect in ImageAspect::ALL {
                     if let Some(layout) = format.aspect_layout(aspect) {
@@ -2232,6 +2268,7 @@ mod tests {
                 min_lod: None,
                 slice: None,
                 ycbcr_conversion: None,
+                astc_decode: None,
             }),
         );
         let blob = || StdBlob {

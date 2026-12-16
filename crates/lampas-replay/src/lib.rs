@@ -8,6 +8,7 @@ pub mod driver_state;
 pub mod error;
 pub mod external;
 pub mod federation;
+pub mod format;
 pub mod history;
 pub mod hostdescriptor;
 pub mod hostimage;

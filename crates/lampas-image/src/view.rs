@@ -137,6 +137,60 @@ impl<'a> ImageView<'a> {
         Ok(pixel::quantize_rgba8(&self.to_rgba32f()?))
     }
 
+    pub fn to_storage_rgba8(&self) -> Result<RgbaImage> {
+        if !self.format.is_compressed() || self.aspect != ImageAspect::Color {
+            return Err(Error::MissingDecoder {
+                format: self.format.name(),
+            });
+        }
+        let width = self.extent[0];
+        let height = self.extent[1]
+            .checked_mul(self.extent[2])
+            .ok_or(Error::ExtentTooLarge {
+                width: self.extent[0],
+                height: self.extent[1],
+                depth: self.extent[2],
+            })?;
+        let pixels = crate::block::decode_storage_rgba8(
+            self.format,
+            self.data,
+            self.extent,
+            self.row_pitch,
+        )?;
+        Ok(RgbaImage {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub fn to_sampled_rgba32f(&self) -> Result<FloatImage> {
+        if !self.format.is_compressed() || self.aspect != ImageAspect::Color {
+            return Err(Error::MissingDecoder {
+                format: self.format.name(),
+            });
+        }
+        let width = self.extent[0];
+        let height = self.extent[1]
+            .checked_mul(self.extent[2])
+            .ok_or(Error::ExtentTooLarge {
+                width: self.extent[0],
+                height: self.extent[1],
+                depth: self.extent[2],
+            })?;
+        let pixels = crate::block::decode_sampled_rgba32f(
+            self.format,
+            self.data,
+            self.extent,
+            self.row_pitch,
+        )?;
+        Ok(FloatImage {
+            width,
+            height,
+            pixels,
+        })
+    }
+
     pub fn to_rgba32f(&self) -> Result<FloatImage> {
         pixel::decode_rgba32f(
             self.format,

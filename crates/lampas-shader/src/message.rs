@@ -58,9 +58,8 @@ impl MessageInvocation {
                 invocation,
             } => format!("primitive {primitive} invocation {invocation}"),
             Self::Fragment { x, y } => format!("pixel {},{}", x.floor() as i64, y.floor() as i64),
-            Self::Global { x, y, z } | Self::Ray { x, y, z } => {
-                format!("global {x},{y},{z}")
-            }
+            Self::Global { x, y, z } => format!("global {x},{y},{z}"),
+            Self::Ray { x, y, z } => format!("launch {x},{y},{z}"),
         }
     }
 }

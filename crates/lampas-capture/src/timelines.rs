@@ -3,6 +3,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ash::vk::{self, Handle};
+use lampas_core::ObjectId;
+
+#[derive(Clone, Copy)]
+pub struct SemaphoreReplacement {
+    pub canonical: ObjectId,
+    pub replacement: vk::Semaphore,
+}
+
+pub fn replacement_semaphore(
+    semaphore: vk::Semaphore,
+    replacements: &[SemaphoreReplacement],
+) -> vk::Semaphore {
+    let Some(canonical) = crate::state::canonical_semaphore(semaphore) else {
+        return semaphore;
+    };
+    replacements
+        .iter()
+        .find(|entry| entry.canonical == canonical)
+        .map_or(semaphore, |entry| entry.replacement)
+}
 
 pub struct SubmissionGuard {
     _guard: MutexGuard<'static, ()>,
@@ -237,6 +257,7 @@ impl InjectedSubmits {
         submits: &[vk::SubmitInfo<'_>],
         wait: &[(vk::Semaphore, u64)],
         signal: Option<(vk::Semaphore, u64)>,
+        replacements: &[SemaphoreReplacement],
     ) -> Option<Self> {
         let mut batches = Vec::with_capacity(submits.len());
         for submit in submits {
@@ -250,7 +271,9 @@ impl InjectedSubmits {
                         submit.wait_semaphore_count as usize,
                     )
                 }
-                .to_vec()
+                .iter()
+                .map(|semaphore| replacement_semaphore(*semaphore, replacements))
+                .collect()
             };
             let app_masks = if submit.p_wait_dst_stage_mask.is_null() {
                 vec![vk::PipelineStageFlags::empty(); app_waits.len()]
@@ -378,6 +401,7 @@ impl InjectedSubmits2 {
         submits: &[vk::SubmitInfo2<'_>],
         wait: &[(vk::Semaphore, u64)],
         signal: Option<(vk::Semaphore, u64)>,
+        replacements: &[SemaphoreReplacement],
     ) -> Self {
         let mut batches = Vec::with_capacity(submits.len());
         for submit in submits {
@@ -389,11 +413,13 @@ impl InjectedSubmits2 {
                         submit.wait_semaphore_info_count as usize,
                     )
                 } {
+                    let mut mapped = *entry;
+                    mapped.semaphore = replacement_semaphore(mapped.semaphore, replacements);
                     wait_infos.push(unsafe {
                         std::mem::transmute::<
                             vk::SemaphoreSubmitInfo<'_>,
                             vk::SemaphoreSubmitInfo<'static>,
-                        >(*entry)
+                        >(mapped)
                     });
                 }
             }

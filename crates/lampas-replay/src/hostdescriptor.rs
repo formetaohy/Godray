@@ -3,7 +3,7 @@ use lampas_frame::Capture;
 
 use crate::context::{
     BORDER_COLOR_FLOAT_CUSTOM_EXT, BORDER_COLOR_INT_CUSTOM_EXT, DeviceAddressRange, Extent2D,
-    HostAddressRangeMut, ImageDescriptorInfo, ImageViewAstcDecodeMode, ImageViewMinLodCreateInfo,
+    HostAddressRangeMut, ImageDescriptorInfo, ImageViewMinLodCreateInfo,
     ImageViewSampleWeightCreateInfo, ImageViewSlicedCreateInfo, Offset2D, ResourceDescriptorInfo,
     TexelBufferDescriptorInfo,
 };
@@ -17,7 +17,6 @@ const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
-const IMAGE_VIEW_ASTC_DECODE_MODE: i32 = 1_000_067_000;
 const IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO: i32 = 1_000_440_002;
 
 pub fn apply_before(
@@ -213,7 +212,6 @@ pub fn apply_one(
         let mut view_min_lods = Vec::new();
         let mut view_slices = Vec::new();
         let mut view_ycbcr = Vec::new();
-        let mut view_astc = Vec::new();
         let mut view_sample_weight = Vec::new();
         let mut tensor_infos = Vec::new();
         enum ResourceRef {
@@ -312,12 +310,13 @@ pub fn apply_one(
                     layout,
                     ..
                 } => {
+                    let view_format = scene.image_view_format(*image, *format, *astc_decode)?;
                     views.push(
                         vk::ImageViewCreateInfo::default()
                             .flags(vk::ImageViewCreateFlags::from_raw(*flags))
                             .image(scene.image(*image)?)
                             .view_type(vk::ImageViewType::from_raw(*view_type as i32))
-                            .format(vk::Format::from_raw(*format as i32))
+                            .format(view_format)
                             .components(vk::ComponentMapping {
                                 r: vk::ComponentSwizzle::from_raw(components[0]),
                                 g: vk::ComponentSwizzle::from_raw(components[1]),
@@ -336,7 +335,6 @@ pub fn apply_one(
                     view_min_lods.push(*min_lod);
                     view_slices.push(*slice);
                     view_ycbcr.push(*ycbcr_conversion);
-                    view_astc.push(*astc_decode);
                     view_sample_weight.push(*sample_weight);
                     image_layouts.push(*layout as i32);
                     references.push(ResourceRef::Image(views.len() - 1));
@@ -399,20 +397,6 @@ pub fn apply_one(
                 ycbcr_refs.push(None);
             }
         }
-        let mut astc_infos = Vec::new();
-        let mut astc_refs = Vec::with_capacity(views.len());
-        for mode in view_astc {
-            if let Some(mode) = mode {
-                astc_refs.push(Some(astc_infos.len()));
-                astc_infos.push(ImageViewAstcDecodeMode {
-                    s_type: IMAGE_VIEW_ASTC_DECODE_MODE,
-                    p_next: std::ptr::null(),
-                    decode_mode: mode as i32,
-                });
-            } else {
-                astc_refs.push(None);
-            }
-        }
         let mut sample_infos = Vec::new();
         let mut sample_refs = Vec::with_capacity(views.len());
         for weight in view_sample_weight {
@@ -433,18 +417,12 @@ pub fn apply_one(
             let sample = sample_refs[index]
                 .map(|index| &sample_infos[index] as *const ImageViewSampleWeightCreateInfo)
                 .map_or(std::ptr::null(), |pointer| pointer.cast());
-            if let Some(astc) = astc_refs[index] {
-                astc_infos[astc].p_next = sample;
-            }
-            let astc = astc_refs[index]
-                .map(|index| &astc_infos[index] as *const ImageViewAstcDecodeMode)
-                .map_or(sample, |pointer| pointer.cast());
             if let Some(ycbcr) = ycbcr_refs[index] {
-                ycbcr_infos[ycbcr].p_next = astc;
+                ycbcr_infos[ycbcr].p_next = sample;
             }
             let ycbcr = ycbcr_refs[index]
                 .map(|index| &ycbcr_infos[index] as *const vk::SamplerYcbcrConversionInfo)
-                .map_or(astc, |pointer| pointer.cast());
+                .map_or(sample, |pointer| pointer.cast());
             if let Some(slice) = slice_refs[index] {
                 slice_infos[slice].p_next = ycbcr;
             }

@@ -491,6 +491,7 @@ pub struct Scene {
     android_migration_warned: bool,
     migrated_formats: HashMap<ObjectId, u32>,
     migration_sampled_images: HashSet<ObjectId>,
+    format_plan: crate::format::FormatPlan,
     owners: HashMap<ObjectId, usize>,
     capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
     shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
@@ -623,6 +624,8 @@ impl Scene {
                     .cloned()
             })
             .collect();
+        let format_plan = crate::format::FormatPlan::build(federation, capture)?;
+        warnings.extend(format_plan.warnings());
         let mut scene = Self {
             devices: federation
                 .realms
@@ -658,6 +661,7 @@ impl Scene {
             android_migration_warned: false,
             migrated_formats: HashMap::new(),
             migration_sampled_images: HashSet::new(),
+            format_plan,
             owners: HashMap::new(),
             capture_devices,
             shader_object_destroys: federation
@@ -1089,8 +1093,46 @@ impl Scene {
                 scene.start_contents.insert(id, start.clone());
             }
         }
+        scene.reset_query_pools(federation, capture, frame)?;
 
         Ok(scene)
+    }
+
+    fn reset_query_pools(
+        &self,
+        federation: &crate::federation::Federation,
+        capture: &Capture,
+        frame: u32,
+    ) -> Result<(), Error> {
+        for (realm_index, realm) in federation.realms.iter().enumerate() {
+            let mut handles = Vec::new();
+            for entry in capture.objects.iter() {
+                let Object::QueryPool(pool) = &entry.object else {
+                    continue;
+                };
+                if pool.count == 0 || self.owner(entry.id)? != realm_index {
+                    continue;
+                }
+                if let Some(handle) = self.query_pools.get(&entry.id).copied().flatten() {
+                    handles.push((handle, pool.count));
+                }
+            }
+            if handles.is_empty() {
+                continue;
+            }
+            let (queue, family) = realm.upload_queue(capture, frame)?;
+            realm.one_shot(queue, family, |command_buffer| {
+                for (handle, count) in &handles {
+                    unsafe {
+                        realm
+                            .device
+                            .cmd_reset_query_pool(command_buffer, *handle, 0, *count);
+                    }
+                }
+                Ok::<(), Error>(())
+            })??;
+        }
+        Ok(())
     }
 
     fn resolve_nvx_image_view_queries(
@@ -1262,6 +1304,9 @@ impl Scene {
                     (entry.id, buffer.memory, requirement)
                 }
                 Object::Image(image) => {
+                    if self.format_plan.emulated(entry.id).is_some() {
+                        continue;
+                    }
                     let handle = self.image(entry.id)?;
                     let (requirement, _) = image_requirements(context, handle);
                     (entry.id, image.memory, requirement)
@@ -2829,10 +2874,18 @@ impl Scene {
             size = source_size;
         }
         let mut tensor_dedicated = None;
+        let emulated_dedicated_image = matches!(
+            memory.dedicated,
+            Some(lampas_model::vulkan::DedicatedMemory::Image(resource))
+                if self.format_plan.emulated(resource).is_some()
+        );
         let dedicated = match memory.dedicated {
             Some(lampas_model::vulkan::DedicatedMemory::Buffer(resource)) => {
                 let buffer = self.buffer(resource)?;
                 Some(vk::MemoryDedicatedAllocateInfo::default().buffer(buffer))
+            }
+            Some(lampas_model::vulkan::DedicatedMemory::Image(_)) if emulated_dedicated_image => {
+                None
             }
             Some(lampas_model::vulkan::DedicatedMemory::Image(resource)) => {
                 let image = self.image(resource)?;
@@ -2901,7 +2954,9 @@ impl Scene {
                 external_handle_types,
             },
         );
-        if let Some(dedicated) = memory.dedicated {
+        if let Some(dedicated) = memory.dedicated
+            && !emulated_dedicated_image
+        {
             self.dedicated_resources.insert(dedicated.resource(), id);
         }
         Ok(())
@@ -3111,10 +3166,16 @@ impl Scene {
         }
         let handle = self.image(id)?;
         let (requirements, requires_dedicated) = image_requirements(context, handle);
+        let emulated = self.format_plan.emulated(id).is_some();
+        let binding = if emulated {
+            lampas_model::vulkan::MemoryBinding::default()
+        } else {
+            image.memory
+        };
         let (memory, offset) = self.memory_for(
             context,
             id,
-            &image.memory,
+            &binding,
             &requirements,
             requires_dedicated,
             Resource::Image(handle),
@@ -3327,23 +3388,41 @@ impl Scene {
         image: &lampas_model::vulkan::Image,
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
-        let flags = vk::ImageCreateFlags::from_raw(image.flags);
+        let emulated = self.format_plan.emulated(id).cloned();
+        let mut flags = vk::ImageCreateFlags::from_raw(image.flags);
+        if let Some(emulated) = &emulated {
+            flags = if emulated.mutable() {
+                flags | vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::from_raw(
+                    flags.as_raw() & !vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw(),
+                )
+            };
+        }
         let android_import = image.external_handle_types
             & lampas_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE
             != 0;
-        let migrated = image.migration_format.or_else(|| {
-            (android_import && image.format != vk::Format::UNDEFINED.as_raw() as u32)
-                .then_some(image.format)
-        });
+        let migrated = if emulated.is_some() {
+            None
+        } else {
+            image.migration_format.or_else(|| {
+                (android_import && image.format != vk::Format::UNDEFINED.as_raw() as u32)
+                    .then_some(image.format)
+            })
+        };
         let migrated = migrated.map(|format| vk::Format::from_raw(format as i32));
-        let usage = if migrated.is_some() {
+        let usage = if migrated.is_some() || emulated.is_some() {
             vk::ImageUsageFlags::from_raw(image.usage)
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST
         } else {
             vk::ImageUsageFlags::from_raw(image.usage)
         };
-        let format = migrated.unwrap_or_else(|| vk::Format::from_raw(image.format as i32));
+        let format = if let Some(emulated) = &emulated {
+            vk::Format::from_raw(emulated.storage().vulkan_code() as i32)
+        } else {
+            migrated.unwrap_or_else(|| vk::Format::from_raw(image.format as i32))
+        };
         let mut create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
             .format(format)
@@ -3361,18 +3440,21 @@ impl Scene {
             .sharing_mode(sharing)
             .queue_family_indices(&image.queue_families)
             .initial_layout(vk::ImageLayout::from_raw(image.initial_layout as i32));
-        let view_formats: Vec<vk::Format> = image
-            .view_formats
-            .iter()
-            .map(|format| vk::Format::from_raw(*format as i32))
-            .collect();
+        let view_formats: Vec<vk::Format> = match &emulated {
+            Some(emulated) if emulated.mutable() => emulated.create_view_formats(),
+            Some(_) => Vec::new(),
+            None => image
+                .view_formats
+                .iter()
+                .map(|format| vk::Format::from_raw(*format as i32))
+                .collect(),
+        };
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let mut stencil_usage = vk::ImageStencilUsageCreateInfo::default();
         let mut external_memory = vk::ExternalMemoryImageCreateInfo::default().handle_types(
             vk::ExternalMemoryHandleTypeFlags::from_raw(image.external_handle_types),
         );
-        let mut external = migrated
-            .is_none()
+        let mut external = (migrated.is_none() && emulated.is_none())
             .then_some(image.external_format)
             .flatten()
             .map(|format| vk::ExternalFormatANDROID::default().external_format(format));
@@ -3384,7 +3466,7 @@ impl Scene {
                 stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage));
             create = create.push_next(&mut stencil_usage);
         }
-        if image.external_handle_types != 0 && migrated.is_none() {
+        if image.external_handle_types != 0 && migrated.is_none() && emulated.is_none() {
             create = create.push_next(&mut external_memory);
         }
         if let Some(external) = external.as_mut() {
@@ -3474,15 +3556,7 @@ impl Scene {
             .images
             .get(&view.image)
             .ok_or(Error::MissingObject(view.image.raw()))?;
-        let format = if view.format == vk::Format::UNDEFINED.as_raw() as u32 {
-            self.migrated_formats
-                .get(&view.image)
-                .copied()
-                .map(|format| vk::Format::from_raw(format as i32))
-                .unwrap_or(vk::Format::UNDEFINED)
-        } else {
-            vk::Format::from_raw(view.format as i32)
-        };
+        let format = self.image_view_format(view.image, view.format, view.astc_decode)?;
         let aspects = vk::ImageAspectFlags::from_raw(if view.aspects == 0 {
             lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
                 .map_or(vk::ImageAspectFlags::COLOR.as_raw(), aspect_mask)
@@ -5049,6 +5123,48 @@ impl Scene {
 
     pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
         self.view_images.get(&view).copied()
+    }
+
+    pub fn emulated_image(&self, id: ObjectId) -> Option<&crate::format::EmulatedImage> {
+        self.format_plan.emulated(id)
+    }
+
+    pub fn convert_content(
+        &self,
+        id: ObjectId,
+        snapshot: &ContentSnapshot,
+    ) -> Result<ContentSnapshot, Error> {
+        match self.format_plan.emulated(id) {
+            Some(emulated) => emulated.convert_content(id, snapshot),
+            None => Ok(snapshot.clone()),
+        }
+    }
+
+    pub fn image_view_format(
+        &self,
+        image: ObjectId,
+        format: u32,
+        astc_decode: Option<u32>,
+    ) -> Result<vk::Format, Error> {
+        let format = (format != vk::Format::UNDEFINED.as_raw() as u32).then_some(format);
+        if let Some(emulated) = self.format_plan.emulated(image) {
+            return emulated.view_format(format, astc_decode);
+        }
+        if astc_decode.is_some() {
+            return Err(Error::UnsupportedCapture(format!(
+                "image #{} view requests an ASTC decode mode on a format replay did not emulate",
+                image.raw()
+            )));
+        }
+        Ok(match format {
+            Some(raw) => vk::Format::from_raw(raw as i32),
+            None => self
+                .migrated_formats
+                .get(&image)
+                .copied()
+                .map(|format| vk::Format::from_raw(format as i32))
+                .unwrap_or(vk::Format::UNDEFINED),
+        })
     }
 
     pub fn image_content(&self, id: ObjectId) -> Option<&ContentSnapshot> {

@@ -1101,7 +1101,7 @@ pub unsafe extern "system" fn destroy_device(
         drop(order);
         match job {
             Some(job) => {
-                crate::queue::ordered_stage(Some(job));
+                let _ = crate::queue::ordered_stage(Some(job));
                 true
             }
             None => false,
@@ -1109,6 +1109,15 @@ pub unsafe extern "system" fn destroy_device(
     };
     if flushed {
         state::complete_capture();
+    }
+    for semaphore in state::take_relay_semaphores(device.as_raw() as usize) {
+        unsafe {
+            (next.destroy_semaphore)(
+                device,
+                vk::Semaphore::from_raw(semaphore as u64),
+                std::ptr::null(),
+            )
+        };
     }
     unsafe { (next.destroy_device)(device, allocator) };
     state::detach_device(device);

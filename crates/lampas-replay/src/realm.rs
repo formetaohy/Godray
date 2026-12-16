@@ -51,6 +51,8 @@ pub struct Realm {
     pub render_pass2: bool,
     pub device_index: usize,
     pub name: String,
+    pub format_capabilities: crate::device::FormatCapabilities,
+    pub warnings: Vec<String>,
     border_colors: std::sync::Mutex<BorderColorTable>,
 }
 
@@ -67,13 +69,15 @@ impl Realm {
         let (devices, choices) = crate::device::enumerate_physical_choices(instance)?;
         let target = plan.target_physical_name.as_deref();
         let assigned = crate::device::assign_physical_devices(&[target], &choices, warnings)?;
-        Self::create_planned(
+        let realm = Self::create_planned(
             entry,
             instance,
             &plan,
             devices[assigned[0]],
             buffer_device_address,
-        )
+        )?;
+        warnings.extend(realm.warnings.iter().cloned());
+        Ok(realm)
     }
 
     pub fn create_planned(
@@ -101,6 +105,15 @@ impl Realm {
                 available: version_text(properties.api_version),
             });
         }
+        let mut feature_warnings = Vec::new();
+        profile.relax_features(entry, instance, physical, &mut feature_warnings)?;
+        let unsupported = profile.missing_features(entry, instance, physical)?;
+        if !unsupported.is_empty() {
+            return Err(Error::UnsupportedFeatures {
+                features: unsupported.join(", "),
+            });
+        }
+        let format_capabilities = profile.format_capabilities();
         let family_properties =
             unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let mut create_infos: Vec<vk::DeviceQueueCreateInfo<'_>> =
@@ -197,12 +210,6 @@ impl Realm {
             .iter()
             .map(|extension| extension.as_ptr())
             .collect();
-        let unsupported = profile.missing_features(entry, instance, physical)?;
-        if !unsupported.is_empty() {
-            return Err(Error::UnsupportedFeatures {
-                features: unsupported.join(", "),
-            });
-        }
         let mut chain = profile.chain();
         let mut create_info = vk::DeviceCreateInfo::default()
             .flags(vk::DeviceCreateFlags::from_raw(profile.device_flags()))
@@ -235,7 +242,11 @@ impl Realm {
             custom_border_color_limit,
             ray_tracing_base_alignment,
         ) {
-            Ok(realm) => Ok(realm),
+            Ok(mut realm) => {
+                realm.format_capabilities = format_capabilities;
+                realm.warnings = feature_warnings;
+                Ok(realm)
+            }
             Err(error) => Err(error),
         }
     }
@@ -388,6 +399,8 @@ impl Realm {
             render_pass2: profile.render_pass2(),
             device_index,
             name,
+            format_capabilities: crate::device::FormatCapabilities::default(),
+            warnings: Vec::new(),
             border_colors: std::sync::Mutex::new(BorderColorTable {
                 registered: BTreeMap::new(),
                 private: BTreeMap::new(),

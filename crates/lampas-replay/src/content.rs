@@ -113,7 +113,12 @@ pub fn upload(
     ),
     Error,
 > {
-    let contents = std::mem::take(&mut scene.start_contents);
+    let mut contents = std::mem::take(&mut scene.start_contents);
+    for (id, snapshot) in contents.iter_mut() {
+        if scene.emulated_image(*id).is_some() {
+            *snapshot = scene.convert_content(*id, snapshot)?;
+        }
+    }
     let mut transfers: Vec<Option<crate::transfer::Transfer>> =
         (0..federation.realms.len()).map(|_| None).collect();
     let mut stats = ContentStats::default();

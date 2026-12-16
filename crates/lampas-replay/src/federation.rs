@@ -376,6 +376,9 @@ impl Federation {
             }
             return Err(error);
         }
+        for realm in &realms {
+            warnings.extend(realm.warnings.iter().cloned());
+        }
         Ok(Self {
             entry,
             instance,

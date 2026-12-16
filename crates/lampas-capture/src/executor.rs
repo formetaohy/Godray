@@ -866,6 +866,7 @@ mod tests {
             items: vec![None],
             hosts: vec![0],
             reads: Vec::new(),
+            relay_replacements: Vec::new(),
         });
         let resolved = executor
             .take(sequence)

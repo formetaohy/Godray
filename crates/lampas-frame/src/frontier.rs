@@ -68,7 +68,12 @@ impl FrontierState {
     fn advance(&mut self, capture: &Capture, target: u32) -> Result<(), crate::Error> {
         while self.advanced < target {
             let frame = self.advanced;
-            for operation in capture.ops_of_frame(frame) {
+            let operations: Vec<&FrameOp> = capture.frame_ops_for(frame).collect();
+            if operations.is_empty() {
+                self.advanced += 1;
+                continue;
+            }
+            for operation in &operations {
                 self.absorb_operation(operation);
             }
             let events = Frame::walk_events(capture, frame)?;

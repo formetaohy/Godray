@@ -50,12 +50,21 @@ pub enum BlockCodec {
     Surface(SurfaceCodec),
 }
 
-pub(crate) fn decode_grid(
+struct GridLayout {
+    block: BlockSize,
+    row_pitch: usize,
+    columns: usize,
+    rows: usize,
+    slices: usize,
+    texels: usize,
+}
+
+fn grid_layout(
     format: PixelFormat,
-    data: &[u8],
+    data_len: usize,
     extent: [u32; 3],
     row_pitch: u32,
-) -> Result<Vec<f32>> {
+) -> Result<GridLayout> {
     let block = format.block();
     let columns = u64::from(extent[0].div_ceil(block.width));
     let rows = u64::from(extent[1].div_ceil(block.height));
@@ -76,39 +85,53 @@ pub(crate) fn decode_grid(
         .and_then(|before| before.checked_add(rows.saturating_sub(1)))
         .and_then(|before| before.checked_mul(pitch))
         .and_then(|base| base.checked_add(row_bytes));
-    if !needed.is_some_and(|needed| needed <= data.len() as u64) {
+    if !needed.is_some_and(|needed| needed <= data_len as u64) {
         return Err(Error::Truncated {
             format: format.name(),
             width: extent[0],
             height: extent[1],
             pitch: row_pitch,
             needed: needed.unwrap_or(u64::MAX),
-            available: data.len() as u64,
+            available: data_len as u64,
         });
     }
     let texels = u64::from(extent[0])
         .checked_mul(u64::from(extent[1]))
         .and_then(|value| value.checked_mul(u64::from(extent[2])));
-    let Some(texels) = texels.and_then(|value| {
-        value
-            .checked_mul(4)
-            .and_then(|value| usize::try_from(value).ok())
-    }) else {
+    let Some(texels) = texels
+        .and_then(|value| value.checked_mul(4))
+        .and_then(|value| usize::try_from(value).ok())
+    else {
         return Err(Error::ExtentTooLarge {
             width: extent[0],
             height: extent[1],
             depth: extent[2],
         });
     };
-    let mut image = vec![0f32; texels];
+    Ok(GridLayout {
+        block,
+        row_pitch: row_pitch as usize,
+        columns: columns as usize,
+        rows: rows as usize,
+        slices: slices as usize,
+        texels,
+    })
+}
+
+pub(crate) fn decode_grid(
+    format: PixelFormat,
+    data: &[u8],
+    extent: [u32; 3],
+    row_pitch: u32,
+) -> Result<Vec<f32>> {
+    let layout = grid_layout(format, data.len(), extent, row_pitch)?;
+    let block = layout.block;
+    let mut image = vec![0f32; layout.texels];
     let mut scratch = [[0f32; 4]; MAX_BLOCK_PIXELS];
-    let rows_usize = rows as usize;
-    let slices_usize = slices as usize;
-    let columns_usize = columns as usize;
-    for slice in 0..slices_usize {
-        for row in 0..rows_usize {
-            for column in 0..columns_usize {
-                let start = ((slice * rows_usize + row) * row_pitch as usize)
+    for slice in 0..layout.slices {
+        for row in 0..layout.rows {
+            for column in 0..layout.columns {
+                let start = ((slice * layout.rows + row) * layout.row_pitch)
                     + column * block.bytes as usize;
                 let source = &data[start..start + block.bytes as usize];
                 decode_block(format, source, block, &mut scratch);
@@ -125,6 +148,254 @@ pub(crate) fn decode_grid(
         }
     }
     Ok(image)
+}
+
+pub(crate) fn decode_storage_rgba8(
+    format: PixelFormat,
+    data: &[u8],
+    extent: [u32; 3],
+    row_pitch: u32,
+) -> Result<Vec<u8>> {
+    if !matches!(
+        format.codec(),
+        Some(BlockCodec::Grid(
+            GridCodec::Bc1
+                | GridCodec::Bc1Rgb
+                | GridCodec::Bc2
+                | GridCodec::Bc3
+                | GridCodec::Bc7
+                | GridCodec::Astc
+                | GridCodec::Etc2Rgb
+                | GridCodec::Etc2RgbA1
+                | GridCodec::Etc2Rgba8
+        )) | Some(BlockCodec::Volume(VolumeCodec::Astc))
+    ) {
+        return Err(Error::MissingDecoder {
+            format: format.name(),
+        });
+    }
+    let layout = grid_layout(format, data.len(), extent, row_pitch)?;
+    let block = layout.block;
+    let mut image = vec![0u8; layout.texels];
+    let mut scratch = [[0u8; 4]; MAX_BLOCK_PIXELS];
+    for slice in 0..layout.slices {
+        for row in 0..layout.rows {
+            for column in 0..layout.columns {
+                let start = ((slice * layout.rows + row) * layout.row_pitch)
+                    + column * block.bytes as usize;
+                let source = &data[start..start + block.bytes as usize];
+                storage_block_rgba8(format, source, block, &mut scratch);
+                blit_rgba8(
+                    &scratch,
+                    extent,
+                    block,
+                    column as u32,
+                    row as u32,
+                    slice as u32,
+                    &mut image,
+                );
+            }
+        }
+    }
+    Ok(image)
+}
+
+pub(crate) fn decode_sampled_rgba32f(
+    format: PixelFormat,
+    data: &[u8],
+    extent: [u32; 3],
+    row_pitch: u32,
+) -> Result<Vec<f32>> {
+    match format.codec() {
+        Some(BlockCodec::Grid(GridCodec::Astc | GridCodec::AstcSfloat))
+        | Some(BlockCodec::Volume(_)) => decode_astc_sampled(format, data, extent, row_pitch),
+        Some(BlockCodec::Grid(_)) => decode_grid(format, data, extent, row_pitch),
+        Some(BlockCodec::Surface(_)) => decode_surface(format, data, extent[0], extent[1]),
+        None => Err(Error::MissingDecoder {
+            format: format.name(),
+        }),
+    }
+}
+
+fn decode_astc_sampled(
+    format: PixelFormat,
+    data: &[u8],
+    extent: [u32; 3],
+    row_pitch: u32,
+) -> Result<Vec<f32>> {
+    let layout = grid_layout(format, data.len(), extent, row_pitch)?;
+    let block = layout.block;
+    let profile = match format.codec() {
+        Some(BlockCodec::Grid(GridCodec::AstcSfloat))
+        | Some(BlockCodec::Volume(VolumeCodec::AstcSfloat)) => rusty_dds::astc::AstcProfile::Hdr,
+        _ if format.is_srgb() => rusty_dds::astc::AstcProfile::LdrSrgb,
+        _ => rusty_dds::astc::AstcProfile::Ldr,
+    };
+    let linearize = format.is_srgb();
+    let mut image = vec![0f32; layout.texels];
+    let mut scratch = [[0f32; 4]; MAX_BLOCK_PIXELS];
+    let mut texels = [[0u16; 4]; MAX_BLOCK_PIXELS];
+    let pixels = block.width as usize * block.height as usize * block.depth as usize;
+    for slice in 0..layout.slices {
+        for row in 0..layout.rows {
+            for column in 0..layout.columns {
+                let start = ((slice * layout.rows + row) * layout.row_pitch)
+                    + column * block.bytes as usize;
+                let source = &data[start..start + block.bytes as usize];
+                rusty_dds::astc::reference::decode_block_f16(
+                    &astc_fixed(source),
+                    astc_footprint(block),
+                    profile,
+                    &mut texels,
+                );
+                for index in 0..pixels {
+                    let mut value = [
+                        crate::format::half_to_f32(texels[index][0]),
+                        crate::format::half_to_f32(texels[index][1]),
+                        crate::format::half_to_f32(texels[index][2]),
+                        crate::format::half_to_f32(texels[index][3]),
+                    ];
+                    if linearize {
+                        for channel in value.iter_mut().take(3) {
+                            *channel = crate::format::srgb_to_linear(*channel);
+                        }
+                    }
+                    scratch[index] = value;
+                }
+                blit(
+                    &scratch,
+                    extent,
+                    block,
+                    column as u32,
+                    row as u32,
+                    slice as u32,
+                    &mut image,
+                );
+            }
+        }
+    }
+    Ok(image)
+}
+
+fn storage_block_rgba8(
+    format: PixelFormat,
+    source: &[u8],
+    block: BlockSize,
+    scratch: &mut [[u8; 4]],
+) {
+    let pixels = block.width as usize * block.height as usize * block.depth as usize;
+    match format.codec() {
+        Some(BlockCodec::Grid(GridCodec::Astc)) | Some(BlockCodec::Volume(VolumeCodec::Astc)) => {
+            let profile = if format.is_srgb() {
+                rusty_dds::astc::AstcProfile::LdrSrgb
+            } else {
+                rusty_dds::astc::AstcProfile::Ldr
+            };
+            rusty_dds::astc::reference::decode_block_rgba8(
+                &astc_fixed(source),
+                astc_footprint(block),
+                profile,
+                &mut scratch[..pixels],
+            );
+        }
+        Some(BlockCodec::Grid(GridCodec::Bc1)) => {
+            rgba8_kernel(source, block, scratch, bcdec_rs::bc1)
+        }
+        Some(BlockCodec::Grid(GridCodec::Bc1Rgb)) => {
+            rgba8_kernel(source, block, scratch, |source, bytes, pitch| {
+                bcdec_rs::bc1(source, bytes, pitch);
+                for pixel in 0..pixels {
+                    bytes[pixel * 4 + 3] = 255;
+                }
+            })
+        }
+        Some(BlockCodec::Grid(GridCodec::Bc2)) => {
+            rgba8_kernel(source, block, scratch, bcdec_rs::bc2)
+        }
+        Some(BlockCodec::Grid(GridCodec::Bc3)) => {
+            rgba8_kernel(source, block, scratch, bcdec_rs::bc3)
+        }
+        Some(BlockCodec::Grid(GridCodec::Bc7)) => {
+            rgba8_kernel(source, block, scratch, bcdec_rs::bc7)
+        }
+        Some(BlockCodec::Grid(GridCodec::Etc2Rgb)) => {
+            etc_rgba8_kernel(source, scratch, texture2ddecoder::decode_etc2_rgb_block)
+        }
+        Some(BlockCodec::Grid(GridCodec::Etc2RgbA1)) => {
+            etc_rgba8_kernel(source, scratch, texture2ddecoder::decode_etc2_rgba1_block)
+        }
+        Some(BlockCodec::Grid(GridCodec::Etc2Rgba8)) => {
+            etc_rgba8_kernel(source, scratch, texture2ddecoder::decode_etc2_rgba8_block)
+        }
+        _ => unreachable!("format table gates storage decoders"),
+    }
+}
+
+fn rgba8_kernel(
+    source: &[u8],
+    block: BlockSize,
+    scratch: &mut [[u8; 4]],
+    decode: impl Fn(&[u8], &mut [u8], usize),
+) {
+    let width = block.width as usize;
+    let pixels = width * block.height as usize * block.depth as usize;
+    let mut bytes = [0u8; MAX_BLOCK_PIXELS * 4];
+    decode(source, &mut bytes[..pixels * 4], width * 4);
+    for (index, texel) in scratch[..pixels].iter_mut().enumerate() {
+        *texel = [
+            bytes[index * 4],
+            bytes[index * 4 + 1],
+            bytes[index * 4 + 2],
+            bytes[index * 4 + 3],
+        ];
+    }
+}
+
+fn etc_rgba8_kernel(source: &[u8], scratch: &mut [[u8; 4]], decode: impl Fn(&[u8], &mut [u32])) {
+    let mut packed = [0u32; ETC_BLOCK_PIXELS];
+    decode(source, &mut packed);
+    for (index, value) in packed.iter().enumerate() {
+        scratch[index] = [
+            (value >> 16) as u8,
+            (value >> 8) as u8,
+            *value as u8,
+            (value >> 24) as u8,
+        ];
+    }
+}
+
+fn blit_rgba8(
+    scratch: &[[u8; 4]],
+    extent: [u32; 3],
+    block: BlockSize,
+    column: u32,
+    row: u32,
+    slice: u32,
+    image: &mut [u8],
+) {
+    let [image_width, image_height, image_depth] = extent;
+    for z in 0..block.depth {
+        let target_z = slice * block.depth + z;
+        if target_z >= image_depth {
+            break;
+        }
+        for y in 0..block.height {
+            let target_y = row * block.height + y;
+            if target_y >= image_height {
+                break;
+            }
+            for x in 0..block.width {
+                let target_x = column * block.width + x;
+                if target_x >= image_width {
+                    break;
+                }
+                let source = ((z * block.height + y) * block.width + x) as usize;
+                let target =
+                    (((target_z * image_height + target_y) * image_width + target_x) * 4) as usize;
+                image[target..target + 4].copy_from_slice(&scratch[source]);
+            }
+        }
+    }
 }
 
 fn decode_block(format: PixelFormat, source: &[u8], block: BlockSize, scratch: &mut [[f32; 4]]) {

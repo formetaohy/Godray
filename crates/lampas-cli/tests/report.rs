@@ -261,6 +261,7 @@ fn image_view_detail_reports_nvx_handles_and_address() {
             min_lod: None,
             slice: None,
             ycbcr_conversion: None,
+            astc_decode: None,
         }),
     );
     capture.image_view_handles.insert(

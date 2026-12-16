@@ -163,6 +163,70 @@ impl DevicePlan {
     }
 }
 
+fn replay_ignored_instance_extension(name: &str) -> bool {
+    matches!(
+        name,
+        "VK_KHR_surface"
+            | "VK_KHR_android_surface"
+            | "VK_KHR_wayland_surface"
+            | "VK_KHR_win32_surface"
+            | "VK_KHR_xcb_surface"
+            | "VK_KHR_xlib_surface"
+            | "VK_MVK_macos_surface"
+            | "VK_EXT_metal_surface"
+            | "VK_EXT_headless_surface"
+            | "VK_KHR_get_surface_capabilities2"
+            | "VK_EXT_surface_maintenance1"
+            | "VK_EXT_swapchain_colorspace"
+            | "VK_KHR_display"
+            | "VK_KHR_get_display_properties2"
+            | "VK_KHR_display_swapchain"
+            | "VK_EXT_direct_mode_display"
+            | "VK_EXT_display_surface_counter"
+            | "VK_EXT_acquire_xlib_display"
+            | "VK_EXT_acquire_drm_display"
+            | "VK_NV_acquire_winrt_display"
+            | "VK_EXT_debug_report"
+            | "VK_EXT_debug_utils"
+    )
+}
+
+fn replay_ignored_device_extension(name: &str) -> bool {
+    matches!(
+        name,
+        "VK_KHR_swapchain"
+            | "VK_KHR_swapchain_maintenance1"
+            | "VK_EXT_swapchain_maintenance1"
+            | "VK_KHR_shared_presentable_image"
+            | "VK_KHR_present_id"
+            | "VK_KHR_present_id2"
+            | "VK_KHR_present_wait"
+            | "VK_KHR_present_wait2"
+            | "VK_KHR_present_mode_fifo_latest_ready"
+            | "VK_EXT_present_mode_fifo_latest_ready"
+            | "VK_EXT_full_screen_exclusive"
+            | "VK_EXT_display_control"
+            | "VK_EXT_hdr_metadata"
+            | "VK_NV_present_metering"
+            | "VK_GOOGLE_display_timing"
+            | "VK_EXT_astc_decode_mode"
+            | "VK_EXT_texture_compression_astc_hdr"
+            | "VK_ANDROID_external_memory_android_hardware_buffer"
+            | "VK_ANDROID_native_buffer"
+    )
+}
+
+const ASTC_HDR_FEATURES: u32 = 1_000_066_000;
+const ASTC_DECODE_FEATURES: u32 = 1_000_067_001;
+const ACCELERATION_STRUCTURE_FEATURES: u32 = 1_000_150_013;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FormatCapabilities {
+    pub bc: bool,
+    pub etc2: bool,
+    pub astc_ldr: bool,
+}
+
 impl Profile {
     pub fn of(capture: &Capture, device_index: usize) -> Result<Self, Error> {
         let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
@@ -182,6 +246,12 @@ impl Profile {
             blocks,
             queues: device.queue_families.clone(),
         };
+        profile
+            .enabled_extensions
+            .retain(|name| !replay_ignored_device_extension(name));
+        profile
+            .instance_extensions
+            .retain(|name| !replay_ignored_instance_extension(name));
         profile.normalize();
         Ok(profile)
     }
@@ -336,6 +406,111 @@ impl Profile {
     pub fn require_buffer_device_address(&mut self) {
         self.adopt_buffer_device_address();
         self.normalize();
+    }
+
+    pub fn relax_features(
+        &mut self,
+        entry: &ash::Entry,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        self.blocks.retain(|block| {
+            block.structure_type != ASTC_HDR_FEATURES
+                && block.structure_type != ASTC_DECODE_FEATURES
+        });
+        let etc2 = std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_etc2) / 4;
+        let astc =
+            std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_astc_ldr) / 4;
+        let bc = std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_bc) / 4;
+        let host_commands = (std::mem::offset_of!(
+            vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
+            acceleration_structure_host_commands
+        ) - HEADER_BYTES)
+            / 4;
+        if let FeatureQuery::Core = self.feature_query() {
+            let supported = unsafe { instance.get_physical_device_features(physical) };
+            let base = std::ptr::from_ref(&supported).cast::<u32>();
+            let words = unsafe {
+                std::slice::from_raw_parts(base, size_of::<vk::PhysicalDeviceFeatures>() / 4)
+            };
+            for (field, label) in [
+                (bc, "textureCompressionBC"),
+                (etc2, "textureCompressionETC2"),
+                (astc, "textureCompressionASTC_LDR"),
+            ] {
+                if self.core.get(field).copied().unwrap_or(0) != 0
+                    && words.get(field).copied().unwrap_or(0) == 0
+                {
+                    self.core[field] = 0;
+                    warnings.push(format!(
+                        "the replay device does not support {label}, so replay decodes affected compressed images into uncompressed formats"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let mut blocks = Vec::with_capacity(self.blocks.len() + 1);
+        blocks.push(FeatureBlock::of(
+            CORE_TYPE,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2",
+            self.core.clone(),
+        ));
+        blocks.extend(self.blocks.iter().cloned());
+        let mut chain = FeatureChain::build(&blocks);
+        let head = chain.features2_head();
+        if let FeatureQuery::Extension = self.feature_query() {
+            let loader = ash::khr::get_physical_device_properties2::Instance::new(entry, instance);
+            unsafe { loader.get_physical_device_features2(physical, &mut *head) };
+        } else {
+            unsafe { instance.get_physical_device_features2(physical, &mut *head) };
+        }
+        let supported_core = chain.values(0).to_vec();
+        for (field, label) in [
+            (bc, "textureCompressionBC"),
+            (etc2, "textureCompressionETC2"),
+            (astc, "textureCompressionASTC_LDR"),
+        ] {
+            if self.core.get(field).copied().unwrap_or(0) != 0
+                && supported_core.get(field).copied().unwrap_or(0) == 0
+            {
+                self.core[field] = 0;
+                warnings.push(format!(
+                    "the replay device does not support {label}, so replay decodes affected compressed images into uncompressed formats"
+                ));
+            }
+        }
+        if let Some(position) = self
+            .blocks
+            .iter()
+            .position(|block| block.structure_type == ACCELERATION_STRUCTURE_FEATURES)
+        {
+            let supported = chain.values(position + 1);
+            let block = &mut self.blocks[position];
+            if block.values.get(host_commands).copied().unwrap_or(0) != 0
+                && supported.get(host_commands).copied().unwrap_or(0) == 0
+            {
+                block.values[host_commands] = 0;
+                warnings.push(
+                    "the replay device does not support acceleration structure host commands, so replay cleared that feature"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn format_capabilities(&self) -> FormatCapabilities {
+        let etc2 = std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_etc2) / 4;
+        let astc =
+            std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_astc_ldr) / 4;
+        let bc = std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_bc) / 4;
+        let enabled = |field: usize| self.core.get(field).copied().unwrap_or(0) != 0;
+        FormatCapabilities {
+            bc: enabled(bc),
+            etc2: enabled(etc2),
+            astc_ldr: enabled(astc),
+        }
     }
 
     fn adopt_buffer_device_address(&mut self) {
@@ -682,7 +857,7 @@ impl FeatureChain {
         missing
     }
 
-    fn values(&self, index: usize) -> &[u32] {
+    pub(crate) fn values(&self, index: usize) -> &[u32] {
         let base = unsafe {
             self.storage
                 .as_ptr()

@@ -1,11 +1,9 @@
-use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_frame::history::{
     History, Observation, Plan, Probe, Reading, Request, Snapshot, VariantResult, Writer,
     WriterKind,
 };
-use lampas_image::{ImageAspect, PixelFormat};
-use lampas_model::vulkan::Object;
+use lampas_image::ImageAspect;
 
 use crate::error::Error;
 use crate::replay::{self, Boundary, Options, PixelProbe, Variant};
@@ -154,24 +152,16 @@ fn probe_pixels(plan: &Plan, probes: &[Probe]) -> Vec<PixelProbe> {
         .collect()
 }
 
-fn decode_probe(
-    capture: &Capture,
-    probe: &PixelProbe,
-    value: &replay::PixelValue,
-) -> Result<Vec<Reading>, Error> {
-    let Some(format) = image_format(capture, probe.image) else {
-        return Ok(Vec::new());
-    };
+fn decode_probe(probe: &PixelProbe, value: &replay::PixelValue) -> Result<Vec<Reading>, Error> {
     value
         .samples
         .iter()
-        .map(|bytes| Reading::of(probe.image, bytes, format, probe.aspect, value.window))
+        .map(|bytes| Reading::of(probe.image, bytes, value.format, probe.aspect, value.window))
         .collect::<Result<Vec<_>, _>>()
         .map_err(Error::from)
 }
 
 fn assemble(
-    capture: &Capture,
     plan: &Plan,
     writer: &Writer,
     probes: &[PixelProbe],
@@ -192,7 +182,7 @@ fn assemble(
         }) else {
             continue;
         };
-        let decoded = decode_probe(capture, &pixel, &values[index])?;
+        let decoded = decode_probe(&pixel, &values[index])?;
         if pixel.image == plan.image && pixel.aspect == plan.aspect {
             snapshot.value = decoded.first().copied();
             if decoded.len() > 1 {
@@ -251,7 +241,7 @@ fn read_group(
     )?;
     writers
         .iter()
-        .map(|writer| assemble(capture, plan, writer, &probes, &values))
+        .map(|writer| assemble(plan, writer, &probes, &values))
         .collect()
 }
 
@@ -288,13 +278,10 @@ fn read_writer(
     let mut snapshot = Snapshot::default();
     let mut per_sample = Vec::new();
     for (probe, value) in probes.iter().zip(values.iter()) {
-        let Some(format) = image_format(capture, probe.image) else {
-            continue;
-        };
         let decoded = value
             .samples
             .iter()
-            .map(|bytes| Reading::of(probe.image, bytes, format, probe.aspect, value.window))
+            .map(|bytes| Reading::of(probe.image, bytes, value.format, probe.aspect, value.window))
             .collect::<Result<Vec<_>, _>>()?;
         if probe.image == plan.image && probe.aspect == plan.aspect {
             snapshot.value = decoded.first().copied();
@@ -309,12 +296,4 @@ fn read_writer(
     }
     snapshot.samples = per_sample;
     Ok(snapshot)
-}
-
-fn image_format(capture: &Capture, image: ObjectId) -> Option<PixelFormat> {
-    let entry = capture.objects.get(image)?;
-    let Object::Image(target) = &entry.object else {
-        return None;
-    };
-    PixelFormat::from_vulkan_code(target.effective_format())
 }

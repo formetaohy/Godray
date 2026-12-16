@@ -347,6 +347,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             min_lod: None,
             slice: None,
             ycbcr_conversion: None,
+            astc_decode: None,
         }),
     );
     capture.objects.insert(
@@ -762,6 +763,7 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
                 min_lod: None,
                 slice: None,
                 ycbcr_conversion: None,
+                astc_decode: None,
             }),
         );
     }
@@ -930,6 +932,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             min_lod: None,
             slice: None,
             ycbcr_conversion: None,
+            astc_decode: None,
         }),
     );
     capture.objects.insert(
@@ -2288,6 +2291,7 @@ fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
                 min_lod: None,
                 slice: None,
                 ycbcr_conversion: None,
+                astc_decode: None,
             }),
         );
         (image, view)

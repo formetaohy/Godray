@@ -360,6 +360,7 @@ pub struct PixelProbe {
 #[derive(Clone, Debug)]
 pub struct PixelValue {
     pub probe: PixelProbe,
+    pub format: PixelFormat,
     pub window: lampas_image::TexelWindow,
     pub samples: Vec<Vec<u8>>,
 }
@@ -1247,6 +1248,7 @@ impl Replayer {
                         base,
                         bytes.to_vec(),
                     )?;
+                    let snapshot = self.scene.convert_content(resource, &snapshot)?;
                     let lampas_model::vulkan::Content::Image {
                         format,
                         extent,
@@ -9143,14 +9145,38 @@ impl Replayer {
         }
         let mut staged = Vec::new();
         for (realm, indices) in grouped {
-            let mut placed: Vec<(usize, u64)> = Vec::with_capacity(indices.len());
+            let mut prepared: Vec<(usize, u64, u64, Vec<u8>)> = Vec::with_capacity(indices.len());
             let mut total = 0u64;
             for index in &indices {
-                if writes[*index].data.is_empty() {
+                let write = &writes[*index];
+                if write.data.is_empty() {
                     continue;
                 }
-                placed.push((*index, total));
-                total = align_host_write(total.saturating_add(writes[*index].data.len() as u64));
+                let (offset, data) = self.patcher.patched_host_write(write)?;
+                let memory_offset = if offset <= write.offset {
+                    write
+                        .memory_offset
+                        .checked_sub(write.offset - offset)
+                        .ok_or_else(|| {
+                            Error::UnsupportedCapture(format!(
+                                "host write at offset {offset} of buffer #{} precedes its backing memory",
+                                write.resource.raw()
+                            ))
+                        })?
+                } else {
+                    write
+                        .memory_offset
+                        .checked_add(offset - write.offset)
+                        .ok_or_else(|| {
+                            Error::UnsupportedCapture(format!(
+                                "host write at offset {offset} of buffer #{} overflows its backing memory",
+                                write.resource.raw()
+                            ))
+                        })?
+                };
+                let staged_offset = total;
+                total = align_host_write(total.saturating_add(data.len() as u64));
+                prepared.push((*index, memory_offset, staged_offset, data));
             }
             if total == 0 {
                 continue;
@@ -9162,12 +9188,8 @@ impl Replayer {
                     .device
                     .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
             })?;
-            for (index, offset) in &placed {
-                let write = &writes[*index];
-                let mut data = write.data.clone();
-                self.patcher
-                    .patch_bytes(write.resource, write.offset, &mut data)?;
-                let Ok(offset) = usize::try_from(*offset) else {
+            for (_, _, staged_offset, data) in &prepared {
+                let Ok(offset) = usize::try_from(*staged_offset) else {
                     continue;
                 };
                 unsafe {
@@ -9179,14 +9201,16 @@ impl Replayer {
                 }
             }
             unsafe { context.device.unmap_memory(staging.memory) };
-            let placements = placed
+            let placements = prepared
                 .into_iter()
-                .map(|(index, staged_offset)| HostWritePlacement {
-                    memory: writes[index].memory,
-                    memory_offset: writes[index].memory_offset,
-                    staged_offset,
-                    size: writes[index].data.len() as u64,
-                })
+                .map(
+                    |(index, memory_offset, staged_offset, data)| HostWritePlacement {
+                        memory: writes[index].memory,
+                        memory_offset,
+                        staged_offset,
+                        size: data.len() as u64,
+                    },
+                )
                 .collect();
             self.host_write_staging.push(HostWriteStaging {
                 realm,
@@ -10013,8 +10037,11 @@ impl Replayer {
             else {
                 return Err(Error::UnreadablePixel(probe.image));
             };
-            let format = PixelFormat::from_vulkan_code(image.effective_format())
-                .ok_or(Error::UnreadablePixel(probe.image))?;
+            let format = match self.scene.emulated_image(probe.image) {
+                Some(emulated) => emulated.storage(),
+                None => PixelFormat::from_vulkan_code(image.effective_format())
+                    .ok_or(Error::UnreadablePixel(probe.image))?,
+            };
             let layout = format
                 .aspect_layout(probe.aspect)
                 .ok_or(Error::UnreadablePixel(probe.image))?;
@@ -10028,6 +10055,7 @@ impl Replayer {
             };
             values.push(PixelValue {
                 probe: *probe,
+                format,
                 window,
                 samples,
             });
@@ -10160,7 +10188,7 @@ impl Replayer {
             return Err(Error::UnreadablePixel(probe.image));
         };
         let view_format =
-            lampas_multisample::sample_view_format(format, probe.aspect, image.effective_format())
+            lampas_multisample::sample_view_format(format, probe.aspect, format.vulkan_code())
                 .ok_or_else(unreadable)?;
         let samples = image.samples.max(1);
         let stride = packing.padded_plane_bytes(1, 1).max(4);
@@ -10324,6 +10352,11 @@ impl Replayer {
         if !snapshot.is_complete() {
             return Err(Error::IncompleteContent(image));
         }
+        let converted = match self.scene.emulated_image(image) {
+            Some(_) => Some(self.scene.convert_content(image, snapshot)?),
+            None => None,
+        };
+        let snapshot = converted.as_ref().unwrap_or(snapshot);
         let Content::Image {
             format,
             extent,

@@ -385,6 +385,10 @@ fn skips_modules_without_debug_printf_and_reports_truncation() {
     assert!(truncated);
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].text, "value=7 f=2.25");
+    assert_eq!(
+        MessageInvocation::Ray { x: 1, y: 2, z: 3 }.describe(),
+        "launch 1,2,3"
+    );
     let short = vec![0u8; HEADER_BYTES as usize];
     assert!(matches!(
         decode_records(&instrumented.sites, &short, 1),

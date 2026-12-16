@@ -541,6 +541,13 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
         })
     })
     .filter(|id| !id.is_none());
+    let astc_decode = unsafe {
+        crate::ffi::chain_find::<vk::ImageViewASTCDecodeModeEXT<'_>>(
+            info.p_next,
+            vk::StructureType::IMAGE_VIEW_ASTC_DECODE_MODE_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).decode_mode.as_raw() as u32 });
     unmodeled_chain(
         "vkCreateImageView",
         info.p_next,
@@ -549,6 +556,7 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
             vk::StructureType::IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::IMAGE_VIEW_SLICED_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
+            vk::StructureType::IMAGE_VIEW_ASTC_DECODE_MODE_EXT.as_raw(),
         ],
     );
     ImageView {
@@ -571,6 +579,7 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
         min_lod,
         slice,
         ycbcr_conversion,
+        astc_decode,
     }
 }
 

@@ -724,6 +724,7 @@ pub struct ImageView {
     pub min_lod: Option<f32>,
     pub slice: Option<[u32; 2]>,
     pub ycbcr_conversion: Option<ObjectId>,
+    pub astc_decode: Option<u32>,
 }
 
 impl ImageView {
@@ -757,6 +758,7 @@ impl ImageView {
             None => writer.bool(false),
         }
         put_option_u32(writer, self.ycbcr_conversion.map(ObjectId::raw));
+        put_option_u32(writer, self.astc_decode);
         Ok(())
     }
 
@@ -784,6 +786,7 @@ impl ImageView {
                 None
             },
             ycbcr_conversion: get_option_u32(reader)?.map(ObjectId::from_raw),
+            astc_decode: get_option_u32(reader)?,
         })
     }
 }

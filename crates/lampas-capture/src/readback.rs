@@ -87,6 +87,7 @@ pub struct ImageRequest {
     pub memory: Option<HostMemory>,
     pub android: Option<usize>,
     pub sampled_migration: Option<u64>,
+    pub relay_acquire: Option<crate::state::AcquiredSemaphore>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
     pub host_unreachable: bool,
 }
@@ -313,7 +314,11 @@ impl Domain {
         }
     }
 
-    pub fn stage_job(&mut self, job: CaptureJob, warnings: Vec<String>) -> Option<u64> {
+    pub fn stage_job(
+        &mut self,
+        job: CaptureJob,
+        warnings: Vec<String>,
+    ) -> Option<(u64, Vec<crate::timelines::SemaphoreReplacement>)> {
         let started = std::time::Instant::now();
         self.drain_content();
         let version = self.issued_sequence;
@@ -323,6 +328,7 @@ impl Domain {
         let mut messages = job.warnings;
         messages.extend(warnings);
         let memory_maps = tables().memory_maps_read();
+        let mut relay_replacements = Vec::new();
         for snapshot in &job.snapshots {
             let key = (snapshot.device.as_raw() as usize, snapshot.family);
             loop {
@@ -342,7 +348,8 @@ impl Domain {
                     &mut messages,
                     busy,
                 ) {
-                    Staged::Ready(staged) => {
+                    Staged::Ready(mut staged) => {
+                        relay_replacements.append(&mut staged.relay_replacements);
                         pending.merge(staged);
                         break;
                     }
@@ -354,7 +361,7 @@ impl Domain {
                                 STAGING_BUDGET_MEGABYTES
                             ));
                             let pool = self.pools.entry(key).or_default();
-                            let Staged::Ready(staged) = snapshot.stage(
+                            let Staged::Ready(mut staged) = snapshot.stage(
                                 pool,
                                 &memory_maps.memory_maps,
                                 stage,
@@ -366,6 +373,7 @@ impl Domain {
                             ) else {
                                 unreachable!("lampas staging without a budget always proceeds");
                             };
+                            relay_replacements.append(&mut staged.relay_replacements);
                             pending.merge(staged);
                             break;
                         }
@@ -382,7 +390,7 @@ impl Domain {
             .get_or_insert_with(crate::executor::Executor::new);
         let sequence = executor.submit(pending);
         self.account(started.elapsed());
-        Some(sequence)
+        Some((sequence, relay_replacements))
     }
 
     fn wait_earliest(&mut self) {
@@ -1003,6 +1011,7 @@ pub struct Pending {
     pub items: Vec<Option<Item>>,
     pub hosts: Vec<usize>,
     pub reads: Vec<DeviceRead>,
+    pub relay_replacements: Vec<crate::timelines::SemaphoreReplacement>,
 }
 
 impl Pending {
@@ -1022,6 +1031,7 @@ struct Recorded {
     positions: BTreeMap<ObjectId, BTreeSet<usize>>,
     memories: BTreeSet<(ObjectId, usize)>,
     extraction_gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)>,
+    relay: Vec<crate::timelines::SemaphoreReplacement>,
 }
 
 struct RunReader<'a> {
@@ -2414,6 +2424,10 @@ impl Snapshot {
             items,
             hosts,
             reads,
+            relay_replacements: recorded
+                .as_ref()
+                .map(|recorded| recorded.relay.clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -2926,16 +2940,69 @@ impl Snapshot {
             warnings.push("content snapshot command buffer could not be recorded".to_owned());
             return None;
         }
+        let mut relay = Vec::new();
+        let mut waits = Vec::new();
+        let mut signals = Vec::new();
+        for (_, group) in groups.values() {
+            let Some(acquire) = group.request.relay_acquire else {
+                continue;
+            };
+            let copied = recorded
+                .get(&group.request.id)
+                .is_some_and(|positions| !positions.is_empty());
+            if !copied {
+                continue;
+            }
+            if relay
+                .iter()
+                .any(|entry: &crate::timelines::SemaphoreReplacement| {
+                    entry.canonical == acquire.canonical
+                })
+            {
+                continue;
+            }
+            match unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
+                Ok(replacement) => {
+                    relay.push(crate::timelines::SemaphoreReplacement {
+                        canonical: acquire.canonical,
+                        replacement,
+                    });
+                    waits.push(acquire.semaphore);
+                    signals.push(replacement);
+                }
+                Err(error) => warnings.push(format!(
+                    "swapchain start content relay semaphore could not be created: {error}"
+                )),
+            }
+        }
         let command_buffers = [command_buffer];
         if unsafe { device.reset_fences(&[fence]) }.is_err() {
+            for entry in relay {
+                unsafe { device.destroy_semaphore(entry.replacement, None) };
+            }
             warnings.push("content snapshot fence could not be reset".to_owned());
             return None;
         }
-        let submitted =
-            crate::queue::submit_copy_command_buffers(device, self.queue, &command_buffers, fence);
+        let submitted = crate::queue::submit_copy_command_buffers(
+            device,
+            self.queue,
+            &command_buffers,
+            fence,
+            &waits,
+            &signals,
+        );
         if submitted.is_err() {
+            for entry in relay {
+                unsafe { device.destroy_semaphore(entry.replacement, None) };
+            }
             warnings.push("content snapshot could not be submitted".to_owned());
             return None;
+        }
+        for entry in &relay {
+            crate::state::retain_relay_semaphore(
+                self.device.as_raw() as usize,
+                entry.replacement.as_raw() as usize,
+            );
         }
         let mut copied_image_bytes = 0u64;
         let mut image_full_bytes = 0u64;
@@ -2959,6 +3026,7 @@ impl Snapshot {
             positions: recorded,
             memories: memory_positions,
             extraction_gaps,
+            relay,
         })
     }
 
@@ -4090,6 +4158,7 @@ impl Pending {
             items: Vec::new(),
             hosts: Vec::new(),
             reads: Vec::new(),
+            relay_replacements: Vec::new(),
         }
     }
 
@@ -4109,6 +4178,8 @@ impl Pending {
         self.device_resources.append(&mut other.device_resources);
         self.memories.append(&mut other.memories);
         self.warnings.append(&mut other.warnings);
+        self.relay_replacements
+            .append(&mut other.relay_replacements);
     }
 }
 
@@ -4459,6 +4530,8 @@ impl Snapshot {
                 self.queue,
                 &command_buffers,
                 fence,
+                &[],
+                &[],
             );
             if outcome.is_err() {
                 warnings.push("indirect readback could not be submitted".to_owned());
