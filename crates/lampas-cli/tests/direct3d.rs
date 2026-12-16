@@ -3123,3 +3123,357 @@ fn direct3d_video_commands_report_events_resources_and_summary() {
     let validated = run_command(format!("validate {quoted_capture}"));
     assert_success(&validated, "video 3");
 }
+
+#[test]
+fn direct3d_video_encode_extension_and_cpu_resolve_cli() {
+    let dir = TempDir::new("video-encode");
+    let capture = dir.path().join("capture.d3d");
+    let h264_config = md::VideoEncoderCodecConfiguration::H264 {
+        flags: 4,
+        direct_mode: 1,
+        deblocking_mode: 2,
+    };
+    let sequence = md::VideoEncoderSequenceControl {
+        flags: 0,
+        intra_refresh: md::VideoEncoderIntraRefresh {
+            mode: 0,
+            duration: 0,
+        },
+        rate_control: md::VideoEncoderRateControl {
+            mode: 1,
+            flags: 0,
+            configuration: Some(md::VideoEncoderRateControlConfig::Cqp(
+                md::VideoEncoderCqp {
+                    intracoded_qp: 24,
+                    prev_ref_qp: 26,
+                    bidirectional_ref_qp: 28,
+                },
+            )),
+            target_frame_rate: md::VideoRational {
+                numerator: 30,
+                denominator: 1,
+            },
+        },
+        resolution: md::VideoEncoderResolution {
+            width: 64,
+            height: 64,
+        },
+        layout_mode: 0,
+        subregions: md::VideoEncoderSubregionLayout::None,
+        gop: md::VideoEncoderGopStructure::H264 {
+            gop_length: 1,
+            p_picture_period: 1,
+            pic_order_cnt_type: 0,
+            log2_max_frame_num_minus4: 0,
+            log2_max_pic_order_cnt_lsb_minus4: 0,
+        },
+    };
+    let picture_data =
+        md::VideoEncoderPictureData::H264(Box::new(md::VideoEncoderH264PictureData {
+            flags: 0,
+            frame_type: 3,
+            pic_parameter_set_id: 0,
+            idr_pic_id: 0,
+            picture_order_count_number: 0,
+            frame_decoding_order_number: 0,
+            temporal_layer_index: 0,
+            list0_reference_frames: Vec::new(),
+            list1_reference_frames: Vec::new(),
+            reference_frames: Vec::new(),
+            adaptive_ref_pic_marking_mode_flag: 0,
+            ref_pic_marking_operations: Vec::new(),
+            list0_ref_pic_modifications: Vec::new(),
+            list1_ref_pic_modifications: Vec::new(),
+            qp_map: Vec::new(),
+        }));
+    let payload = md::VideoParameterPayload::new(
+        vec![0; 16],
+        vec![md::VideoParameterReference {
+            offset: 0,
+            resource: ObjectId::from_raw(2),
+        }],
+    )
+    .unwrap();
+    let resource = |raw: u32, size: u64| md::Record::Resource {
+        id: ObjectId::from_raw(raw),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: format!("resource-{raw}"),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 64,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Buffer { size },
+            placement: md::ResourcePlacement::Committed,
+        },
+    };
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        resource(1, 1024),
+        resource(2, 1024),
+        resource(3, 1024),
+        resource(4, 1024),
+        resource(5, 4096),
+        resource(6, 4096),
+        resource(7, 1024),
+        resource(8, 1024),
+        md::Record::Video {
+            id: ObjectId::from_raw(30),
+            object: md::VideoObject::Encoder {
+                desc: md::VideoEncoderDesc {
+                    node_mask: 0,
+                    flags: 0,
+                    codec: md::VIDEO_ENCODER_CODEC_H264,
+                    profile: 0,
+                    input_format: 103,
+                    configuration: h264_config,
+                    max_motion_estimation_precision: 0,
+                },
+                protected_session: None,
+            },
+        },
+        md::Record::Video {
+            id: ObjectId::from_raw(31),
+            object: md::VideoObject::EncoderHeap {
+                desc: md::VideoEncoderHeapDesc {
+                    node_mask: 0,
+                    flags: 0,
+                    codec: md::VIDEO_ENCODER_CODEC_H264,
+                    profile: 0,
+                    level: md::VideoEncoderLevel::H264(4),
+                    resolutions: vec![md::VideoEncoderResolution {
+                        width: 64,
+                        height: 64,
+                    }],
+                    pow2_downscale_factor: None,
+                },
+                protected_session: None,
+            },
+        },
+        md::Record::Video {
+            id: ObjectId::from_raw(32),
+            object: md::VideoObject::ExtensionCommand {
+                desc: md::VideoExtensionCommandDesc {
+                    node_mask: 0,
+                    command_id: [3; 16],
+                },
+                parameters: payload.clone(),
+                protected_session: None,
+            },
+        },
+        md::Record::Queue {
+            id: ObjectId::from_raw(20),
+            queue: md::QueueDesc {
+                queue_type: 5,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(20),
+                commands: vec![
+                    md::Command::VideoEncodeFrame {
+                        encoder: ObjectId::from_raw(30),
+                        heap: ObjectId::from_raw(31),
+                        output: md::VideoEncoderOutputArguments {
+                            bitstream: md::VideoEncoderFullFrameBitstream {
+                                buffer: Some(ObjectId::from_raw(3)),
+                                frame_start_offset: 0,
+                            },
+                            reconstructed_picture: md::VideoEncoderReconstructedPicture {
+                                texture: Some(ObjectId::from_raw(4)),
+                                subresource: 0,
+                            },
+                            output_metadata: md::VideoEncoderMetadataBuffer {
+                                buffer: Some(ObjectId::from_raw(5)),
+                                offset: 0,
+                            },
+                        },
+                        input: md::VideoEncoderInputArguments {
+                            sequence,
+                            picture: md::VideoEncoderPictureControl {
+                                intra_refresh_frame_index: 0,
+                                flags: 0,
+                                data: picture_data,
+                                reference_frames: vec![md::VideoEncoderReferenceFrame {
+                                    texture: Some(ObjectId::from_raw(2)),
+                                    subresource: 0,
+                                }],
+                            },
+                            input_frame: Some(ObjectId::from_raw(1)),
+                            input_subresource: 0,
+                            current_frame_bitstream_metadata_size: 64,
+                        },
+                    },
+                    md::Command::VideoResolveEncoderOutputMetadata1 {
+                        input: md::VideoEncoderResolveMetadataInput1 {
+                            codec: md::VIDEO_ENCODER_CODEC_H264,
+                            profile: 0,
+                            input_format: 103,
+                            resolution: md::VideoEncoderResolution {
+                                width: 64,
+                                height: 64,
+                            },
+                            hw_metadata: md::VideoEncoderMetadataBuffer {
+                                buffer: Some(ObjectId::from_raw(5)),
+                                offset: 0,
+                            },
+                            optional_metadata: 0,
+                            configuration: Some(h264_config),
+                        },
+                        output: md::VideoEncoderResolveMetadataOutput1 {
+                            resolved_layout: md::VideoEncoderMetadataBuffer {
+                                buffer: Some(ObjectId::from_raw(6)),
+                                offset: 0,
+                            },
+                            output_qp_map: None,
+                            output_satd_map: None,
+                            output_bit_allocation_map: None,
+                            resolved_frame_psnr: None,
+                            resolved_subregions_psnr: None,
+                        },
+                    },
+                    md::Command::VideoResolveEncoderInputParamLayout {
+                        input: md::VideoEncoderResolveInputLayoutInput {
+                            session: md::VideoEncoderInputMapSessionInfo {
+                                codec: md::VIDEO_ENCODER_CODEC_H264,
+                                profile: 0,
+                                level: md::VideoEncoderLevel::H264(4),
+                                input_format: 103,
+                                resolution: md::VideoEncoderResolution {
+                                    width: 64,
+                                    height: 64,
+                                },
+                                configuration: h264_config,
+                                subregion_layout_mode: 0,
+                                subregion_layout: md::VideoEncoderSubregionLayout::None,
+                            },
+                            data: md::VideoEncoderInputMapData::QuantizationMatrix {
+                                quantization_map: Some(ObjectId::from_raw(7)),
+                            },
+                        },
+                        output: md::VideoEncoderResolveInputLayoutOutput {
+                            layout_buffer: Some(ObjectId::from_raw(8)),
+                        },
+                    },
+                    md::Command::VideoInitializeExtensionCommand {
+                        extension_command: ObjectId::from_raw(32),
+                        parameters: payload.clone(),
+                    },
+                    md::Command::VideoExecuteExtensionCommand {
+                        extension_command: ObjectId::from_raw(32),
+                        parameters: payload.clone(),
+                    },
+                ],
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::VideoEncoderCpuResolve {
+                encoder: ObjectId::from_raw(30),
+                input: md::VideoEncoderCpuResolveInput {
+                    resolution: md::VideoEncoderResolution {
+                        width: 64,
+                        height: 64,
+                    },
+                    hw_metadata: md::VideoEncoderMetadataBuffer {
+                        buffer: Some(ObjectId::from_raw(5)),
+                        offset: 0,
+                    },
+                    optional_metadata: 0,
+                    configuration: h264_config,
+                },
+                output: md::VideoEncoderCpuResolveOutput {
+                    resolved_layout_metadata: md::VideoEncoderCpuResolveBuffer::new(4, vec![1; 4])
+                        .unwrap(),
+                    output_qp_map: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new()).unwrap(),
+                    output_satd_map: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new()).unwrap(),
+                    output_bit_allocation_map: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new())
+                        .unwrap(),
+                    resolved_frame_psnr_data: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new())
+                        .unwrap(),
+                    resolved_subregions_psnr_data: md::VideoEncoderCpuResolveBuffer::new(
+                        0,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                },
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::VideoDeviceExecuteExtensionCommand {
+                extension_command: ObjectId::from_raw(32),
+                parameters: payload,
+                output: md::VideoParameterPayload::new(
+                    vec![0; 8],
+                    vec![md::VideoParameterReference {
+                        offset: 0,
+                        resource: ObjectId::from_raw(3),
+                    }],
+                )
+                .unwrap(),
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_success(
+        &events,
+        "video-encode encoder 30 heap 31 codec h264 64x64 input 1#0 -> bitstream 3@0 metadata 5@0",
+    );
+    assert_success(
+        &events,
+        "video-resolve-metadata1 codec h264 64x64 optional 0x0 5@0 -> 6@0 maps none/none/none psnr false",
+    );
+    assert_success(
+        &events,
+        "video-resolve-input-layout codec h264 64x64 map quantization -> 8",
+    );
+    assert_success(
+        &events,
+        "video-initialize-extension command 32 bytes 16 refs 1",
+    );
+    assert_success(
+        &events,
+        "video-execute-extension command 32 bytes 16 refs 1",
+    );
+    let used = run_command(format!("resources {quoted_capture} --used-by 1"));
+    assert_success(&used, "resource 1 kind buffer");
+    assert_success(&used, "resource 2 kind buffer");
+    assert_success(&used, "resources 5");
+    let calls = run_command(format!("calls {quoted_capture}"));
+    assert_success(&calls, "video-encoder-cpu-resolve encoder 30");
+    assert_success(
+        &calls,
+        "video-device-extension command 32 parameters 16 bytes refs 1 output 8 bytes refs 1",
+    );
+    let submissions = run_command(format!("submissions {quoted_capture}"));
+    assert_success(&submissions, "video-encoder-cpu-resolve");
+    assert_success(&submissions, "video-device-extension");
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_success(&summary, "video 3");
+    let validated = run_command(format!("validate {quoted_capture}"));
+    assert_success(&validated, "video 3");
+}

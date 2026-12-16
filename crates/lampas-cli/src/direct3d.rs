@@ -810,6 +810,47 @@ fn calls_text(capture: &Capture, frame: u32) -> String {
                     );
                     count += 1;
                 }
+                md::Submission::VideoEncoderCpuResolve {
+                    encoder,
+                    input,
+                    output,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{sequence} host 0 video-encoder-cpu-resolve encoder {} {}x{} metadata {}@{} layout {} qp {} satd {} allocation {} frame-psnr {} subregion-psnr {}",
+                        encoder.raw(),
+                        input.resolution.width,
+                        input.resolution.height,
+                        input
+                            .hw_metadata
+                            .buffer
+                            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                        input.hw_metadata.offset,
+                        output.resolved_layout_metadata.data.len(),
+                        output.output_qp_map.data.len(),
+                        output.output_satd_map.data.len(),
+                        output.output_bit_allocation_map.data.len(),
+                        output.resolved_frame_psnr_data.data.len(),
+                        output.resolved_subregions_psnr_data.data.len()
+                    );
+                    count += 1;
+                }
+                md::Submission::VideoDeviceExecuteExtensionCommand {
+                    extension_command,
+                    parameters,
+                    output,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{sequence} host 0 video-device-extension command {} parameters {} bytes refs {} output {} bytes refs {}",
+                        extension_command.raw(),
+                        parameters.data.len(),
+                        parameters.references.len(),
+                        output.data.len(),
+                        output.references.len()
+                    );
+                    count += 1;
+                }
             }
         }
     }

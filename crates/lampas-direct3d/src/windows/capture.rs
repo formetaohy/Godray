@@ -109,6 +109,9 @@ enum Kind {
     VideoProcessor,
     VideoMotionEstimator,
     VideoMotionVectorHeap,
+    VideoEncoder,
+    VideoEncoderHeap,
+    VideoExtensionCommand,
     VideoDecodeCommandList,
     VideoProcessCommandList,
     VideoEncodeCommandList,
@@ -157,6 +160,9 @@ impl Kind {
             Self::VideoProcessor => "video processor",
             Self::VideoMotionEstimator => "video motion estimator",
             Self::VideoMotionVectorHeap => "video motion vector heap",
+            Self::VideoEncoder => "video encoder",
+            Self::VideoEncoderHeap => "video encoder heap",
+            Self::VideoExtensionCommand => "video extension command",
             Self::VideoDecodeCommandList => "video decode command list",
             Self::VideoProcessCommandList => "video process command list",
             Self::VideoEncodeCommandList => "video encode command list",
@@ -1531,6 +1537,20 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::VideoMotionVectorHeap => {
             candidates.push(ID3D12Pageable::IID);
             candidates.push(ID3D12VideoMotionVectorHeap::IID);
+        }
+        Kind::VideoEncoder => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoEncoder::IID);
+            candidates.push(crate::windows::video_encode::IID_VIDEO_ENCODER1);
+        }
+        Kind::VideoEncoderHeap => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoEncoderHeap::IID);
+            candidates.push(crate::windows::video_encode::IID_VIDEO_ENCODER_HEAP1);
+        }
+        Kind::VideoExtensionCommand => {
+            candidates.push(ID3D12Pageable::IID);
+            candidates.push(ID3D12VideoExtensionCommand::IID);
         }
         Kind::VideoDecodeCommandList => {
             candidates.push(ID3D12CommandList::IID);
@@ -5334,6 +5354,16 @@ unsafe fn register_resource(
     if protected {
         guard.records.push(md::Record::Warning(format!(
             "Direct3D 12 protected resource {} content is not captured; replay recreates it without initial contents",
+            id
+        )));
+    }
+    if model_desc.flags
+        & (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+            | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0) as u32
+        != 0
+    {
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 video reference-only resource {} content is not captured; replay recreates it through recorded video commands",
             id
         )));
     }
@@ -12071,10 +12101,13 @@ fn read_live(
     let mut pending = Vec::new();
     let mut needs_list = false;
     for request in requests {
-        if request.protected {
-            continue;
-        }
-        if request.desc.is_acceleration_structure_buffer() {
+        if request.protected
+            || request.desc.is_acceleration_structure_buffer()
+            || request.desc.flags
+                & (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+                    | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0) as u32
+                != 0
+        {
             continue;
         }
         if request.desc.is_buffer() {
@@ -12166,7 +12199,14 @@ fn read_live(
                 .map_err(|error| format!("Reset list failed: {error}"))?;
             let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
             for request in requests {
-                if request.desc.is_acceleration_structure_buffer() {
+                if request.protected
+                    || request.desc.is_acceleration_structure_buffer()
+                    || request.desc.flags
+                        & (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+                            | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0)
+                            as u32
+                        != 0
+                {
                     continue;
                 }
                 if request.desc.is_buffer() {

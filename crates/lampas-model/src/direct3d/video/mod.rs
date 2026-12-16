@@ -4,6 +4,11 @@ use lampas_core::binary::{Reader, Writer};
 use super::{Rect, get_option_object, put_option_object};
 use crate::error::{Error, Result};
 
+pub mod encode;
+pub mod extension;
+pub use encode::*;
+pub use extension::*;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VideoRational {
     pub numerator: u32,
@@ -350,6 +355,19 @@ pub enum VideoObject {
         desc: VideoMotionVectorHeapDesc,
         protected_session: Option<ObjectId>,
     },
+    Encoder {
+        desc: VideoEncoderDesc,
+        protected_session: Option<ObjectId>,
+    },
+    EncoderHeap {
+        desc: VideoEncoderHeapDesc,
+        protected_session: Option<ObjectId>,
+    },
+    ExtensionCommand {
+        desc: VideoExtensionCommandDesc,
+        parameters: VideoParameterPayload,
+        protected_session: Option<ObjectId>,
+    },
 }
 
 impl VideoObject {
@@ -360,6 +378,9 @@ impl VideoObject {
             Self::Processor { .. } => "video processor",
             Self::MotionEstimator { .. } => "video motion estimator",
             Self::MotionVectorHeap { .. } => "video motion vector heap",
+            Self::Encoder { .. } => "video encoder",
+            Self::EncoderHeap { .. } => "video encoder heap",
+            Self::ExtensionCommand { .. } => "video extension command",
         }
     }
 
@@ -378,6 +399,15 @@ impl VideoObject {
                 protected_session, ..
             }
             | Self::MotionVectorHeap {
+                protected_session, ..
+            }
+            | Self::Encoder {
+                protected_session, ..
+            }
+            | Self::EncoderHeap {
+                protected_session, ..
+            }
+            | Self::ExtensionCommand {
                 protected_session, ..
             } => *protected_session,
         }
@@ -434,6 +464,32 @@ impl VideoObject {
                 desc.encode(writer);
                 put_option_object(writer, *protected_session);
             }
+            Self::Encoder {
+                desc,
+                protected_session,
+            } => {
+                writer.u8(5);
+                desc.encode(writer);
+                put_option_object(writer, *protected_session);
+            }
+            Self::EncoderHeap {
+                desc,
+                protected_session,
+            } => {
+                writer.u8(6);
+                desc.encode(writer)?;
+                put_option_object(writer, *protected_session);
+            }
+            Self::ExtensionCommand {
+                desc,
+                parameters,
+                protected_session,
+            } => {
+                writer.u8(7);
+                desc.encode(writer);
+                parameters.encode(writer)?;
+                put_option_object(writer, *protected_session);
+            }
         }
         Ok(())
     }
@@ -472,6 +528,19 @@ impl VideoObject {
             },
             4 => Self::MotionVectorHeap {
                 desc: VideoMotionVectorHeapDesc::decode(reader)?,
+                protected_session: get_option_object(reader)?,
+            },
+            5 => Self::Encoder {
+                desc: VideoEncoderDesc::decode(reader)?,
+                protected_session: get_option_object(reader)?,
+            },
+            6 => Self::EncoderHeap {
+                desc: VideoEncoderHeapDesc::decode(reader)?,
+                protected_session: get_option_object(reader)?,
+            },
+            7 => Self::ExtensionCommand {
+                desc: VideoExtensionCommandDesc::decode(reader)?,
+                parameters: VideoParameterPayload::decode(reader)?,
                 protected_session: get_option_object(reader)?,
             },
             value => {

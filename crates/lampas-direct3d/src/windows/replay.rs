@@ -6120,7 +6120,14 @@ fn record_command(
         md::Command::VideoDecodeFrame { .. }
         | md::Command::VideoProcessFrames { .. }
         | md::Command::VideoEstimateMotion { .. }
-        | md::Command::VideoResolveMotionVectorHeap { .. } => {
+        | md::Command::VideoResolveMotionVectorHeap { .. }
+        | md::Command::VideoEncodeFrame { .. }
+        | md::Command::VideoEncodeFrame1 { .. }
+        | md::Command::VideoResolveEncoderOutputMetadata { .. }
+        | md::Command::VideoResolveEncoderOutputMetadata1 { .. }
+        | md::Command::VideoResolveEncoderInputParamLayout { .. }
+        | md::Command::VideoInitializeExtensionCommand { .. }
+        | md::Command::VideoExecuteExtensionCommand { .. } => {
             return Err(Error::Windows(
                 "Direct3D 12 replay encountered a video command on a graphics command list"
                     .to_owned(),
@@ -6835,6 +6842,25 @@ fn run_commands_until(
             md::Submission::CopyTileMappings { queue, copy } => {
                 let queue_object = state.queue(*queue)?;
                 apply_tile_operation(state, &queue_object, &md::TileMappingOperation::Copy(*copy))?;
+            }
+            md::Submission::VideoEncoderCpuResolve {
+                encoder,
+                input,
+                output,
+            } => {
+                video::apply_encoder_cpu_resolve(state, *encoder, input, output)?;
+            }
+            md::Submission::VideoDeviceExecuteExtensionCommand {
+                extension_command,
+                parameters,
+                output,
+            } => {
+                video::apply_device_extension_command(
+                    state,
+                    *extension_command,
+                    parameters,
+                    output,
+                )?;
             }
         }
     }

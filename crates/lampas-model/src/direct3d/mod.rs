@@ -68,18 +68,7 @@ pub use state_object::{
     StateObject, StateObjectDesc, StateObjectIdentifier, StateSubobject, WorkGraphNode,
 };
 pub use swapchain::{Present, SwapchainDesc};
-pub use video::{
-    VideoDecodeCompressedBitstream, VideoDecodeConfiguration, VideoDecodeConversion,
-    VideoDecodeFrameArgument, VideoDecodeHistogram, VideoDecodeInputArguments,
-    VideoDecodeOutputArguments, VideoDecodeReferenceFrame, VideoDecoderDesc, VideoDecoderHeapDesc,
-    VideoLumaKey, VideoLutTransform, VideoLutTransformConfiguration, VideoMotionEstimatorDesc,
-    VideoMotionEstimatorInput, VideoMotionEstimatorOutput, VideoMotionVectorHeapDesc, VideoObject,
-    VideoProcessAlphaBlending, VideoProcessInputArguments, VideoProcessInputRate,
-    VideoProcessInputStream, VideoProcessInputStreamDesc, VideoProcessOutputArguments,
-    VideoProcessOutputStreamDesc, VideoProcessSubresource, VideoProcessTransform, VideoRational,
-    VideoResolveMotionVectorHeapInput, VideoResolveMotionVectorHeapOutput, VideoResourceCoordinate,
-    VideoSizeRange,
-};
+pub use video::*;
 pub use workgraph::{
     DispatchGraphInput, MlirProgramBinding, MlirProgramBindingValue, NodeCpuInput,
     ProgramIdentifier, SetProgram,

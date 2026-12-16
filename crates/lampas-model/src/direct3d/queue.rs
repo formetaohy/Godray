@@ -364,6 +364,16 @@ pub enum Submission {
         offset: u64,
         data: Vec<u8>,
     },
+    VideoEncoderCpuResolve {
+        encoder: ObjectId,
+        input: crate::direct3d::VideoEncoderCpuResolveInput,
+        output: crate::direct3d::VideoEncoderCpuResolveOutput,
+    },
+    VideoDeviceExecuteExtensionCommand {
+        extension_command: ObjectId,
+        parameters: crate::direct3d::VideoParameterPayload,
+        output: crate::direct3d::VideoParameterPayload,
+    },
 }
 
 impl Submission {
@@ -375,7 +385,9 @@ impl Submission {
             | Self::Marker { queue, .. }
             | Self::UpdateTileMappings { queue, .. }
             | Self::CopyTileMappings { queue, .. } => *queue,
-            Self::HostWrite { .. } => ObjectId::NONE,
+            Self::HostWrite { .. }
+            | Self::VideoEncoderCpuResolve { .. }
+            | Self::VideoDeviceExecuteExtensionCommand { .. } => ObjectId::NONE,
         }
     }
 
@@ -442,6 +454,26 @@ impl Submission {
                 writer.count(data.len())?;
                 writer.bytes(data);
             }
+            Self::VideoEncoderCpuResolve {
+                encoder,
+                input,
+                output,
+            } => {
+                writer.u8(7);
+                writer.u32(encoder.raw());
+                crate::direct3d::video::encode_cpu_resolve_input(input, writer);
+                crate::direct3d::video::encode_cpu_resolve_output(output, writer)?;
+            }
+            Self::VideoDeviceExecuteExtensionCommand {
+                extension_command,
+                parameters,
+                output,
+            } => {
+                writer.u8(8);
+                writer.u32(extension_command.raw());
+                parameters.encode(writer)?;
+                output.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -488,6 +520,24 @@ impl Submission {
                 resource: ObjectId::from_raw(reader.u32()?),
                 offset: reader.u64()?,
                 data: reader.bytes()?,
+            })
+        } else if tag == 7 {
+            let encoder = ObjectId::from_raw(reader.u32()?);
+            let input = crate::direct3d::video::decode_cpu_resolve_input(reader)?;
+            let output = crate::direct3d::video::decode_cpu_resolve_output(reader)?;
+            Ok(Self::VideoEncoderCpuResolve {
+                encoder,
+                input,
+                output,
+            })
+        } else if tag == 8 {
+            let extension_command = ObjectId::from_raw(reader.u32()?);
+            let parameters = crate::direct3d::VideoParameterPayload::decode(reader)?;
+            let output = crate::direct3d::VideoParameterPayload::decode(reader)?;
+            Ok(Self::VideoDeviceExecuteExtensionCommand {
+                extension_command,
+                parameters,
+                output,
             })
         } else {
             Err(Error::UnknownTag {

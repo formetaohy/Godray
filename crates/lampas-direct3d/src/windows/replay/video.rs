@@ -1,5 +1,6 @@
 use super::*;
 use crate::windows::video as video_abi;
+use crate::windows::video_encode as encode_abi;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{HRESULT, IUnknown};
 
@@ -10,6 +11,10 @@ pub(super) struct VideoState {
     processors: BTreeMap<ObjectId, IUnknown>,
     motion_estimators: BTreeMap<ObjectId, IUnknown>,
     motion_vector_heaps: BTreeMap<ObjectId, IUnknown>,
+    pub(super) encoders: BTreeMap<ObjectId, IUnknown>,
+    encoder_heaps: BTreeMap<ObjectId, IUnknown>,
+    pub(super) extension_commands: BTreeMap<ObjectId, IUnknown>,
+    pub(super) encoder_codecs: BTreeMap<ObjectId, i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -560,6 +565,180 @@ pub(super) fn create_objects(state: &mut ReplayState, capture: &Capture) -> Resu
                 state
                     .video
                     .motion_vector_heaps
+                    .insert(id, unsafe { IUnknown::from_raw(raw) });
+            }
+            md::VideoObject::Encoder {
+                desc,
+                protected_session,
+            } => {
+                if protected_session.is_some() {
+                    return Err(Error::Windows(
+                        "Direct3D 12 video encoder creation does not take a protected session"
+                            .to_owned(),
+                    ));
+                }
+                let built = encode_abi::encoder_desc_to_windows(desc).map_err(Error::Windows)?;
+                let raw = with_video_device(&state.device, &ID3D12VideoDevice3::IID, |device| {
+                    let call: unsafe extern "system" fn(
+                        *mut c_void,
+                        *const D3D12_VIDEO_ENCODER_DESC,
+                        *const GUID,
+                        *mut *mut c_void,
+                    ) -> HRESULT = unsafe {
+                        video_slot(
+                            device,
+                            std::mem::offset_of!(ID3D12VideoDevice3_Vtbl, CreateVideoEncoder) / 8,
+                        )
+                    };
+                    let mut output: *mut c_void = std::ptr::null_mut();
+                    let result = unsafe {
+                        call(device, built.desc(), &ID3D12VideoEncoder::IID, &mut output)
+                    };
+                    if result.0 < 0 || output.is_null() {
+                        return Err(Error::Windows(format!(
+                            "CreateVideoEncoder failed: 0x{:08x}",
+                            result.0
+                        )));
+                    }
+                    Ok(output)
+                })?;
+                state
+                    .video
+                    .encoders
+                    .insert(id, unsafe { IUnknown::from_raw(raw) });
+                state.video.encoder_codecs.insert(id, desc.codec);
+            }
+            md::VideoObject::EncoderHeap {
+                desc,
+                protected_session,
+            } => {
+                if protected_session.is_some() {
+                    return Err(Error::Windows(
+                        "Direct3D 12 video encoder heap creation does not take a protected session"
+                            .to_owned(),
+                    ));
+                }
+                let built =
+                    encode_abi::encoder_heap_desc_to_windows(desc).map_err(Error::Windows)?;
+                let raw = if desc.pow2_downscale_factor.is_some() {
+                    with_video_device(&state.device, &encode_abi::IID_VIDEO_DEVICE4, |device| {
+                        let call: unsafe extern "system" fn(
+                            *mut c_void,
+                            *const encode_abi::EncoderHeapDesc1,
+                            *const GUID,
+                            *mut *mut c_void,
+                        ) -> HRESULT = unsafe {
+                            video_slot(device, video_abi::VIDEO_DEVICE4_CREATE_ENCODER_HEAP1)
+                        };
+                        let mut output: *mut c_void = std::ptr::null_mut();
+                        let result = unsafe {
+                            call(
+                                device,
+                                built.desc1(),
+                                &encode_abi::IID_VIDEO_ENCODER_HEAP1,
+                                &mut output,
+                            )
+                        };
+                        if result.0 < 0 || output.is_null() {
+                            return Err(Error::Windows(format!(
+                                "CreateVideoEncoderHeap1 failed: 0x{:08x}",
+                                result.0
+                            )));
+                        }
+                        Ok(output)
+                    })?
+                } else {
+                    with_video_device(&state.device, &ID3D12VideoDevice3::IID, |device| {
+                        let call: unsafe extern "system" fn(
+                            *mut c_void,
+                            *const D3D12_VIDEO_ENCODER_HEAP_DESC,
+                            *const GUID,
+                            *mut *mut c_void,
+                        ) -> HRESULT = unsafe {
+                            video_slot(
+                                device,
+                                std::mem::offset_of!(
+                                    ID3D12VideoDevice3_Vtbl,
+                                    CreateVideoEncoderHeap
+                                ) / 8,
+                            )
+                        };
+                        let mut output: *mut c_void = std::ptr::null_mut();
+                        let result = unsafe {
+                            call(
+                                device,
+                                built.base(),
+                                &ID3D12VideoEncoderHeap::IID,
+                                &mut output,
+                            )
+                        };
+                        if result.0 < 0 || output.is_null() {
+                            return Err(Error::Windows(format!(
+                                "CreateVideoEncoderHeap failed: 0x{:08x}",
+                                result.0
+                            )));
+                        }
+                        Ok(output)
+                    })?
+                };
+                state
+                    .video
+                    .encoder_heaps
+                    .insert(id, unsafe { IUnknown::from_raw(raw) });
+            }
+            md::VideoObject::ExtensionCommand {
+                desc,
+                parameters,
+                protected_session,
+            } => {
+                let session = session_raw(state, *protected_session)?;
+                let windows_desc = encode_abi::extension_desc_to_windows(desc);
+                let creation = patch_parameters(state, parameters)?;
+                let raw = with_video_device(&state.device, &ID3D12VideoDevice2::IID, |device| {
+                    let call: unsafe extern "system" fn(
+                        *mut c_void,
+                        *const D3D12_VIDEO_EXTENSION_COMMAND_DESC,
+                        *const c_void,
+                        usize,
+                        *mut c_void,
+                        *const GUID,
+                        *mut *mut c_void,
+                    ) -> HRESULT = unsafe {
+                        video_slot(
+                            device,
+                            std::mem::offset_of!(
+                                ID3D12VideoDevice2_Vtbl,
+                                CreateVideoExtensionCommand
+                            ) / 8,
+                        )
+                    };
+                    let mut output: *mut c_void = std::ptr::null_mut();
+                    let result = unsafe {
+                        call(
+                            device,
+                            &windows_desc,
+                            if creation.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                creation.as_ptr().cast()
+                            },
+                            creation.len(),
+                            session,
+                            &ID3D12VideoExtensionCommand::IID,
+                            &mut output,
+                        )
+                    };
+                    if result.0 < 0 || output.is_null() {
+                        return Err(Error::Windows(format!(
+                            "CreateVideoExtensionCommand failed: 0x{:08x}",
+                            result.0
+                        )));
+                    }
+                    Ok(output)
+                })?;
+                state
+                    .video
+                    .extension_commands
                     .insert(id, unsafe { IUnknown::from_raw(raw) });
             }
         }
@@ -1307,6 +1486,399 @@ unsafe fn apply_resolve_motion(
     Ok(())
 }
 
+fn patch_parameters(
+    state: &ReplayState,
+    payload: &md::VideoParameterPayload,
+) -> Result<Vec<u8>, Error> {
+    let mut data = payload.data.clone();
+    for reference in &payload.references {
+        let offset = reference.offset as usize;
+        let end = offset.checked_add(8).ok_or_else(|| {
+            Error::Windows("Direct3D 12 video parameter reference offset overflow".to_owned())
+        })?;
+        if end > data.len() {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 video parameter reference offset {offset} exceeds {} payload bytes",
+                data.len()
+            )));
+        }
+        let raw = state.resource_raw(reference.resource)? as u64;
+        data[offset..end].copy_from_slice(&raw.to_le_bytes());
+    }
+    Ok(data)
+}
+
+fn resolve_resource_raw(state: &ReplayState, id: Option<ObjectId>) -> Result<*mut c_void, String> {
+    match id {
+        Some(id) => state
+            .resources
+            .get(&id)
+            .map(|entry| Interface::as_raw(&entry.resource))
+            .ok_or_else(|| format!("Direct3D 12 replay resource {} is missing", id.raw())),
+        None => Ok(std::ptr::null_mut()),
+    }
+}
+
+fn resolve_fence_raw(state: &ReplayState, id: Option<ObjectId>) -> Result<*mut c_void, String> {
+    match id {
+        Some(id) => state
+            .fences
+            .get(&id)
+            .map(Interface::as_raw)
+            .ok_or_else(|| format!("Direct3D 12 replay fence {} is missing", id.raw())),
+        None => Ok(std::ptr::null_mut()),
+    }
+}
+
+fn extension_command_slot(kind: ListKind, initialize: bool) -> usize {
+    match (kind, initialize) {
+        (ListKind::Encode, true) => video_abi::VIDEO_ENCODE_INITIALIZE_EXTENSION,
+        (ListKind::Encode, false) => video_abi::VIDEO_ENCODE_EXECUTE_EXTENSION,
+        (_, true) => video_abi::VIDEO_LIST_INITIALIZE_EXTENSION,
+        (_, false) => video_abi::VIDEO_LIST_EXECUTE_EXTENSION,
+    }
+}
+
+unsafe fn apply_extension_command(
+    state: &ReplayState,
+    list: &VideoList,
+    extension_command: ObjectId,
+    parameters: &md::VideoParameterPayload,
+    initialize: bool,
+) -> Result<(), Error> {
+    let raw = state
+        .video
+        .extension_commands
+        .get(&extension_command)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video extension command", extension_command))?;
+    let patched = patch_parameters(state, parameters)?;
+    let slot = extension_command_slot(list.kind, initialize);
+    let call: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize) =
+        unsafe { video_slot(list.raw(), slot) };
+    unsafe {
+        call(
+            list.raw(),
+            raw,
+            if patched.is_empty() {
+                std::ptr::null()
+            } else {
+                patched.as_ptr().cast()
+            },
+            patched.len(),
+        )
+    };
+    Ok(())
+}
+
+unsafe fn encode_frame(
+    state: &ReplayState,
+    list: &VideoList,
+    encoder: ObjectId,
+    heap: ObjectId,
+    input: &md::VideoEncoderInputArguments,
+    output: &md::VideoEncoderOutputArguments,
+) -> Result<(), Error> {
+    let encoder_raw = state
+        .video
+        .encoders
+        .get(&encoder)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video encoder", encoder))?;
+    let heap_raw = state
+        .video
+        .encoder_heaps
+        .get(&heap)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video encoder heap", heap))?;
+    let codec = *state
+        .video
+        .encoder_codecs
+        .get(&encoder)
+        .ok_or_else(|| missing_video("video encoder codec", encoder))?;
+    if input.picture.data.codec() != codec {
+        return Err(Error::Windows(
+            "Direct3D 12 video encode input codec does not match the encoder".to_owned(),
+        ));
+    }
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = encode_abi::encode_input_to_windows(
+        input,
+        &|id| resolve_resource_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let native_output =
+        encode_abi::encode_output_to_windows(output, &|id| resolve_resource_raw(state, id))
+            .map_err(Error::Windows)?;
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_VIDEO_ENCODER_ENCODEFRAME_INPUT_ARGUMENTS,
+        *const D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS,
+    ) = unsafe { video_slot(list.raw(), video_abi::VIDEO_ENCODE_FRAME) };
+    unsafe {
+        call(
+            list.raw(),
+            encoder_raw,
+            heap_raw,
+            &native_input,
+            &native_output,
+        )
+    };
+    drop(arena);
+    Ok(())
+}
+
+unsafe fn encode_frame1(
+    state: &ReplayState,
+    list: &VideoList,
+    encoder: ObjectId,
+    heap: ObjectId,
+    input: &md::VideoEncoderInputArguments1,
+    output: &md::VideoEncoderOutputArguments1,
+) -> Result<(), Error> {
+    let encoder_raw = state
+        .video
+        .encoders
+        .get(&encoder)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video encoder", encoder))?;
+    let heap_raw = state
+        .video
+        .encoder_heaps
+        .get(&heap)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video encoder heap", heap))?;
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = encode_abi::encode_input1_to_windows(
+        input,
+        &|id| resolve_resource_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let native_output = encode_abi::encode_output1_to_windows(
+        output,
+        &|id| resolve_resource_raw(state, id),
+        &|id| resolve_fence_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const encode_abi::EncodeFrameInputArguments1,
+        *const encode_abi::EncodeFrameOutputArguments1,
+    ) = unsafe { video_slot(list.raw(), video_abi::VIDEO_ENCODE_LIST3_SLOTS) };
+    unsafe {
+        call(
+            list.raw(),
+            encoder_raw,
+            heap_raw,
+            &native_input,
+            &native_output,
+        )
+    };
+    drop(arena);
+    Ok(())
+}
+
+unsafe fn resolve_metadata(
+    state: &ReplayState,
+    list: &VideoList,
+    input: &md::VideoEncoderResolveMetadataInput,
+    output: &md::VideoEncoderResolveMetadataOutput,
+) -> Result<(), Error> {
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = encode_abi::resolve_metadata_input_to_windows(
+        input,
+        &|id| resolve_resource_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let native_output = encode_abi::resolve_metadata_output_to_windows(output, &|id| {
+        resolve_resource_raw(state, id)
+    })
+    .map_err(Error::Windows)?;
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS,
+        *const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS,
+    ) = unsafe { video_slot(list.raw(), video_abi::VIDEO_ENCODE_RESOLVE_METADATA) };
+    unsafe { call(list.raw(), &native_input, &native_output) };
+    drop(arena);
+    Ok(())
+}
+
+unsafe fn resolve_metadata1(
+    state: &ReplayState,
+    list: &VideoList,
+    input: &md::VideoEncoderResolveMetadataInput1,
+    output: &md::VideoEncoderResolveMetadataOutput1,
+) -> Result<(), Error> {
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = encode_abi::resolve_metadata_input1_to_windows(
+        input,
+        &|id| resolve_resource_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let native_output = encode_abi::resolve_metadata_output1_to_windows(output, &|id| {
+        resolve_resource_raw(state, id)
+    })
+    .map_err(Error::Windows)?;
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const encode_abi::ResolveMetadataInputArguments1,
+        *const encode_abi::ResolveMetadataOutputArguments1,
+    ) = unsafe { video_slot(list.raw(), video_abi::VIDEO_ENCODE_LIST3_SLOTS + 1) };
+    unsafe { call(list.raw(), &native_input, &native_output) };
+    drop(arena);
+    Ok(())
+}
+
+unsafe fn resolve_input_layout(
+    state: &ReplayState,
+    list: &VideoList,
+    input: &md::VideoEncoderResolveInputLayoutInput,
+    output: &md::VideoEncoderResolveInputLayoutOutput,
+) -> Result<(), Error> {
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = encode_abi::input_layout_input_to_windows(
+        input,
+        &|id| resolve_resource_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let native_output =
+        encode_abi::input_layout_output_to_windows(output, &|id| resolve_resource_raw(state, id))
+            .map_err(Error::Windows)?;
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const encode_abi::ResolveInputLayoutInputArguments,
+        *const encode_abi::ResolveInputLayoutOutputArguments,
+    ) = unsafe { video_slot(list.raw(), video_abi::VIDEO_ENCODE_LIST3_SLOTS + 2) };
+    unsafe { call(list.raw(), &native_input, &native_output) };
+    drop(arena);
+    Ok(())
+}
+
+pub(super) fn apply_encoder_cpu_resolve(
+    state: &mut ReplayState,
+    encoder: ObjectId,
+    input: &md::VideoEncoderCpuResolveInput,
+    output: &md::VideoEncoderCpuResolveOutput,
+) -> Result<(), Error> {
+    state.wait_queues_idle()?;
+    let encoder_raw = state
+        .video
+        .encoders
+        .get(&encoder)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video encoder", encoder))?;
+    if !unsafe { agility::supports_interface(encoder_raw, &encode_abi::IID_VIDEO_ENCODER1) } {
+        return Err(Error::Windows(
+            "replay video encoder does not expose ID3D12VideoEncoder1 for CPU metadata resolve"
+                .to_owned(),
+        ));
+    }
+    let codec = *state
+        .video
+        .encoder_codecs
+        .get(&encoder)
+        .ok_or_else(|| missing_video("video encoder codec", encoder))?;
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = encode_abi::cpu_resolve_input_to_windows(
+        codec,
+        input,
+        &|id| resolve_resource_raw(state, id),
+        &mut arena,
+    )
+    .map_err(Error::Windows)?;
+    let built = encode_abi::build_cpu_resolve_output(output).map_err(Error::Windows)?;
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const encode_abi::ResolveMetadataCpuInputArguments,
+        *const encode_abi::ResolveMetadataCpuOutputArguments,
+    ) -> HRESULT = unsafe { video_slot(encoder_raw, encode_abi::VIDEO_ENCODER1_RESOLVE_CPU) };
+    let result = unsafe { call(encoder_raw, &native_input, built.arguments()) };
+    drop(arena);
+    if result.0 < 0 {
+        return Err(Error::Windows(format!(
+            "ResolveEncoderOutputMetadataCPU failed: 0x{:08x}",
+            result.0
+        )));
+    }
+    built.verify(output).map_err(Error::Windows)
+}
+
+pub(super) fn apply_device_extension_command(
+    state: &mut ReplayState,
+    extension_command: ObjectId,
+    parameters: &md::VideoParameterPayload,
+    output: &md::VideoParameterPayload,
+) -> Result<(), Error> {
+    state.wait_queues_idle()?;
+    let command_raw = state
+        .video
+        .extension_commands
+        .get(&extension_command)
+        .map(Interface::as_raw)
+        .ok_or_else(|| missing_video("video extension command", extension_command))?;
+    let patched = patch_parameters(state, parameters)?;
+    let mut actual = vec![0u8; output.data.len()];
+    with_video_device(&state.device, &ID3D12VideoDevice2::IID, |device| {
+        let call: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            usize,
+            *mut c_void,
+            usize,
+        ) -> HRESULT = unsafe {
+            video_slot(
+                device,
+                std::mem::offset_of!(ID3D12VideoDevice2_Vtbl, ExecuteExtensionCommand) / 8,
+            )
+        };
+        let result = unsafe {
+            call(
+                device,
+                command_raw,
+                if patched.is_empty() {
+                    std::ptr::null()
+                } else {
+                    patched.as_ptr().cast()
+                },
+                patched.len(),
+                if actual.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    actual.as_mut_ptr().cast()
+                },
+                actual.len(),
+            )
+        };
+        if result.0 < 0 {
+            return Err(Error::Windows(format!(
+                "ExecuteExtensionCommand failed: 0x{:08x}",
+                result.0
+            )));
+        }
+        Ok(())
+    })?;
+    let expected = patch_parameters(state, output)?;
+    if actual != expected {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 video extension command {} output differs from capture",
+            extension_command.raw()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn apply_command(
     state: &mut ReplayState,
     list: &VideoList,
@@ -1637,6 +2209,64 @@ pub(super) fn apply_command(
         md::Command::VideoResolveMotionVectorHeap { .. } => unsafe {
             apply_resolve_motion(state, list, command)
         },
+        md::Command::VideoInitializeExtensionCommand {
+            extension_command,
+            parameters,
+        } => unsafe { apply_extension_command(state, list, *extension_command, parameters, true) },
+        md::Command::VideoExecuteExtensionCommand {
+            extension_command,
+            parameters,
+        } => unsafe { apply_extension_command(state, list, *extension_command, parameters, false) },
+        md::Command::VideoEncodeFrame {
+            encoder,
+            heap,
+            input,
+            output,
+        } => {
+            if list.kind != ListKind::Encode {
+                return Err(Error::Windows(
+                    "Direct3D 12 video encode replay reached a non-encode command list".to_owned(),
+                ));
+            }
+            unsafe { encode_frame(state, list, *encoder, *heap, input, output) }
+        }
+        md::Command::VideoEncodeFrame1 {
+            encoder,
+            heap,
+            input,
+            output,
+        } => {
+            if list.kind != ListKind::Encode {
+                return Err(Error::Windows(
+                    "Direct3D 12 video encode replay reached a non-encode command list".to_owned(),
+                ));
+            }
+            unsafe { encode_frame1(state, list, *encoder, *heap, input, output) }
+        }
+        md::Command::VideoResolveEncoderOutputMetadata { input, output } => {
+            if list.kind != ListKind::Encode {
+                return Err(Error::Windows(
+                    "Direct3D 12 video encode replay reached a non-encode command list".to_owned(),
+                ));
+            }
+            unsafe { resolve_metadata(state, list, input, output) }
+        }
+        md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => {
+            if list.kind != ListKind::Encode {
+                return Err(Error::Windows(
+                    "Direct3D 12 video encode replay reached a non-encode command list".to_owned(),
+                ));
+            }
+            unsafe { resolve_metadata1(state, list, input, output) }
+        }
+        md::Command::VideoResolveEncoderInputParamLayout { input, output } => {
+            if list.kind != ListKind::Encode {
+                return Err(Error::Windows(
+                    "Direct3D 12 video encode replay reached a non-encode command list".to_owned(),
+                ));
+            }
+            unsafe { resolve_input_layout(state, list, input, output) }
+        }
         _ => Err(Error::Windows(
             "Direct3D 12 replay encountered a command that cannot execute on a video command list"
                 .to_owned(),

@@ -672,6 +672,149 @@ fn command_accesses(
                 out.push((texture, Access::Write));
             }
         }
+        md::Command::VideoEncodeFrame { input, output, .. } => {
+            for frame in &input.picture.reference_frames {
+                if let Some(texture) = frame.texture {
+                    out.push((texture, Access::Read));
+                }
+            }
+            if let Some(frame) = input.input_frame {
+                out.push((frame, Access::Read));
+            }
+            if let Some(buffer) = output.bitstream.buffer {
+                out.push((buffer, Access::Write));
+            }
+            if let Some(texture) = output.reconstructed_picture.texture {
+                out.push((texture, Access::Write));
+            }
+            if let Some(buffer) = output.output_metadata.buffer {
+                out.push((buffer, Access::Write));
+            }
+        }
+        md::Command::VideoEncodeFrame1 { input, output, .. } => {
+            for frame in &input.picture.reference_frames {
+                if let Some(texture) = frame.texture {
+                    out.push((texture, Access::Read));
+                }
+            }
+            if let Some(md::VideoEncoderFrameMotionVectors::Gpu(resource)) =
+                &input.picture.motion_vectors
+            {
+                out.push((*resource, Access::Read));
+            }
+            if let Some(md::VideoEncoderDirtyRegions::Gpu(resource)) = &input.picture.dirty_regions
+            {
+                out.push((*resource, Access::Read));
+            }
+            if let Some(resource) = input.picture.quantization_texture_map {
+                out.push((resource, Access::Read));
+            }
+            if let Some(analysis) = &input.picture.frame_analysis {
+                if let Some(resource) = analysis.downscaled_frame {
+                    out.push((resource, Access::Read));
+                }
+                for frame in &analysis.downscaled_references {
+                    if let Some(texture) = frame.texture {
+                        out.push((texture, Access::Read));
+                    }
+                }
+            }
+            if let Some(frame) = input.input_frame {
+                out.push((frame, Access::Read));
+            }
+            match &output.bitstream {
+                md::VideoEncoderBitstreamOutput::FullFrame { buffer, .. } => {
+                    if let Some(buffer) = buffer {
+                        out.push((*buffer, Access::Write));
+                    }
+                }
+                md::VideoEncoderBitstreamOutput::Subregions { subregions, .. } => {
+                    for subregion in subregions {
+                        for resource in
+                            [subregion.bitstream, subregion.size, subregion.offset_buffer]
+                                .into_iter()
+                                .flatten()
+                        {
+                            out.push((resource, Access::Write));
+                        }
+                    }
+                }
+            }
+            if let Some(texture) = output.reconstructed_picture.texture {
+                out.push((texture, Access::Write));
+            }
+            if let Some(picture) = output.frame_analysis_reconstructed_picture
+                && let Some(texture) = picture.texture
+            {
+                out.push((texture, Access::Write));
+            }
+            if let Some(buffer) = output.output_metadata.buffer {
+                out.push((buffer, Access::Write));
+            }
+        }
+        md::Command::VideoResolveEncoderOutputMetadata { input, output } => {
+            if let Some(buffer) = input.hw_metadata.buffer {
+                out.push((buffer, Access::Read));
+            }
+            if let Some(buffer) = output.resolved_layout.buffer {
+                out.push((buffer, Access::Write));
+            }
+        }
+        md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => {
+            if let Some(buffer) = input.hw_metadata.buffer {
+                out.push((buffer, Access::Read));
+            }
+            for resource in [
+                output.resolved_layout.buffer,
+                output.output_qp_map,
+                output.output_satd_map,
+                output.output_bit_allocation_map,
+                output.resolved_frame_psnr.and_then(|buffer| buffer.buffer),
+                output
+                    .resolved_subregions_psnr
+                    .and_then(|buffer| buffer.buffer),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.push((resource, Access::Write));
+            }
+        }
+        md::Command::VideoResolveEncoderInputParamLayout { output, input } => {
+            match &input.data {
+                md::VideoEncoderInputMapData::QuantizationMatrix { quantization_map } => {
+                    if let Some(resource) = quantization_map {
+                        out.push((*resource, Access::Read));
+                    }
+                }
+                md::VideoEncoderInputMapData::DirtyRegions {
+                    dirty_regions_map, ..
+                } => {
+                    if let Some(resource) = dirty_regions_map {
+                        out.push((*resource, Access::Read));
+                    }
+                }
+                md::VideoEncoderInputMapData::MotionVectors(map) => {
+                    for resource in map
+                        .motion_vector_maps
+                        .iter()
+                        .chain(map.motion_vector_maps_metadata.iter())
+                        .flatten()
+                    {
+                        out.push((*resource, Access::Read));
+                    }
+                }
+            }
+            if let Some(resource) = output.layout_buffer {
+                out.push((resource, Access::Write));
+            }
+        }
+        md::Command::VideoInitializeExtensionCommand { parameters, .. }
+        | md::Command::VideoExecuteExtensionCommand { parameters, .. } => {
+            for reference in &parameters.references {
+                out.push((reference.resource, Access::ReadWrite));
+            }
+        }
         md::Command::CopyDescriptors { .. } => {}
         md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
             for operation in operations {
@@ -2144,6 +2287,48 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 kind: "host-write".to_owned(),
                 queue: "host".to_owned(),
                 detail: format!("{}@{offset} bytes {}", resource.raw(), data.len()),
+            },
+            md::Submission::VideoEncoderCpuResolve {
+                encoder,
+                input,
+                output,
+            } => SubmissionInfo {
+                sequence,
+                kind: "video-encoder-cpu-resolve".to_owned(),
+                queue: "host".to_owned(),
+                detail: format!(
+                    "encoder {} {}x{} metadata {}@{} -> layout {} qp {} satd {} allocation {} psnr {}",
+                    encoder.raw(),
+                    input.resolution.width,
+                    input.resolution.height,
+                    input
+                        .hw_metadata
+                        .buffer
+                        .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                    input.hw_metadata.offset,
+                    output.resolved_layout_metadata.data.len(),
+                    output.output_qp_map.data.len(),
+                    output.output_satd_map.data.len(),
+                    output.output_bit_allocation_map.data.len(),
+                    output.resolved_frame_psnr_data.data.len()
+                ),
+            },
+            md::Submission::VideoDeviceExecuteExtensionCommand {
+                extension_command,
+                parameters,
+                output,
+            } => SubmissionInfo {
+                sequence,
+                kind: "video-device-extension".to_owned(),
+                queue: "host".to_owned(),
+                detail: format!(
+                    "command {} bytes {} refs {} output {} refs {}",
+                    extension_command.raw(),
+                    parameters.data.len(),
+                    parameters.references.len(),
+                    output.data.len(),
+                    output.references.len()
+                ),
             },
         };
         rows.push(row);

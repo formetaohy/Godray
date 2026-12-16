@@ -117,6 +117,20 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
             md::Submission::HostWrite { resource, .. } => {
                 structural.insert(*resource);
             }
+            md::Submission::VideoEncoderCpuResolve { input, .. } => {
+                structural.extend(input.hw_metadata.buffer);
+            }
+            md::Submission::VideoDeviceExecuteExtensionCommand {
+                parameters, output, ..
+            } => {
+                structural.extend(
+                    parameters
+                        .references
+                        .iter()
+                        .map(|reference| reference.resource),
+                );
+                structural.extend(output.references.iter().map(|reference| reference.resource));
+            }
             _ => {}
         }
     }

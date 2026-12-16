@@ -460,12 +460,142 @@ pub fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -
                 out.push(texture);
             }
         }
-        md::Command::CopyDescriptors { .. } => {}
-        md::Command::ClearBoundDepthStencilView { .. }
+        md::Command::VideoEncodeFrame { input, output, .. } => {
+            out.extend(
+                input
+                    .picture
+                    .reference_frames
+                    .iter()
+                    .filter_map(|frame| frame.texture),
+            );
+            if let Some(frame) = input.input_frame {
+                out.push(frame);
+            }
+            if let Some(buffer) = output.bitstream.buffer {
+                out.push(buffer);
+            }
+            if let Some(texture) = output.reconstructed_picture.texture {
+                out.push(texture);
+            }
+            if let Some(buffer) = output.output_metadata.buffer {
+                out.push(buffer);
+            }
+        }
+        md::Command::VideoEncodeFrame1 { input, output, .. } => {
+            push_picture_control1_resources(&input.picture, &mut out);
+            if let Some(frame) = input.input_frame {
+                out.push(frame);
+            }
+            match &output.bitstream {
+                md::VideoEncoderBitstreamOutput::FullFrame { buffer, .. } => {
+                    out.extend(buffer);
+                }
+                md::VideoEncoderBitstreamOutput::Subregions { subregions, .. } => {
+                    for subregion in subregions {
+                        out.extend(
+                            [subregion.bitstream, subregion.size, subregion.offset_buffer]
+                                .into_iter()
+                                .flatten(),
+                        );
+                    }
+                }
+            }
+            if let Some(texture) = output.reconstructed_picture.texture {
+                out.push(texture);
+            }
+            if let Some(picture) = output.frame_analysis_reconstructed_picture
+                && let Some(texture) = picture.texture
+            {
+                out.push(texture);
+            }
+            if let Some(buffer) = output.output_metadata.buffer {
+                out.push(buffer);
+            }
+        }
+        md::Command::VideoResolveEncoderOutputMetadata { input, output } => {
+            out.extend(
+                [input.hw_metadata.buffer, output.resolved_layout.buffer]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => {
+            out.extend(
+                [
+                    input.hw_metadata.buffer,
+                    output.resolved_layout.buffer,
+                    output.output_qp_map,
+                    output.output_satd_map,
+                    output.output_bit_allocation_map,
+                    output.resolved_frame_psnr.and_then(|buffer| buffer.buffer),
+                    output
+                        .resolved_subregions_psnr
+                        .and_then(|buffer| buffer.buffer),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+        md::Command::VideoResolveEncoderInputParamLayout { output, input } => {
+            match &input.data {
+                md::VideoEncoderInputMapData::QuantizationMatrix { quantization_map } => {
+                    out.extend(quantization_map);
+                }
+                md::VideoEncoderInputMapData::DirtyRegions {
+                    dirty_regions_map, ..
+                } => {
+                    out.extend(dirty_regions_map);
+                }
+                md::VideoEncoderInputMapData::MotionVectors(map) => {
+                    out.extend(map.motion_vector_maps.iter().flatten());
+                    out.extend(map.motion_vector_maps_metadata.iter().flatten());
+                }
+            }
+            out.extend(output.layout_buffer);
+        }
+        md::Command::VideoInitializeExtensionCommand { parameters, .. }
+        | md::Command::VideoExecuteExtensionCommand { parameters, .. } => {
+            out.extend(
+                parameters
+                    .references
+                    .iter()
+                    .map(|reference| reference.resource),
+            );
+        }
+        md::Command::CopyDescriptors { .. }
+        | md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
     }
     out
+}
+
+fn push_picture_control1_resources(
+    picture: &md::VideoEncoderPictureControl1,
+    out: &mut Vec<ObjectId>,
+) {
+    out.extend(
+        picture
+            .reference_frames
+            .iter()
+            .filter_map(|frame| frame.texture),
+    );
+    if let Some(md::VideoEncoderFrameMotionVectors::Gpu(resource)) = &picture.motion_vectors {
+        out.push(*resource);
+    }
+    if let Some(md::VideoEncoderDirtyRegions::Gpu(resource)) = &picture.dirty_regions {
+        out.push(*resource);
+    }
+    out.extend(picture.quantization_texture_map);
+    if let Some(analysis) = &picture.frame_analysis {
+        out.extend(analysis.downscaled_frame);
+        out.extend(
+            analysis
+                .downscaled_references
+                .iter()
+                .filter_map(|frame| frame.texture),
+        );
+    }
 }
 
 fn format_f32(value: f32) -> String {
@@ -1308,6 +1438,149 @@ pub fn command_description(command: &md::Command) -> String {
             output.coordinate.y,
             output.coordinate.z,
             output.coordinate.subresource
+        ),
+        md::Command::VideoEncodeFrame {
+            encoder,
+            heap,
+            input,
+            output,
+        } => format!(
+            "video-encode encoder {} heap {} codec {} {}x{} input {}#{} -> bitstream {}@{} metadata {}@{}",
+            encoder.raw(),
+            heap.raw(),
+            md::encoder_codec_name(input.picture.data.codec()),
+            input.sequence.resolution.width,
+            input.sequence.resolution.height,
+            input
+                .input_frame
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            input.input_subresource,
+            output
+                .bitstream
+                .buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.bitstream.frame_start_offset,
+            output
+                .output_metadata
+                .buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.output_metadata.offset
+        ),
+        md::Command::VideoEncodeFrame1 {
+            encoder,
+            heap,
+            input,
+            output,
+        } => {
+            let bitstream = match &output.bitstream {
+                md::VideoEncoderBitstreamOutput::FullFrame {
+                    buffer,
+                    frame_start_offset,
+                } => format!(
+                    "full {}@{frame_start_offset}",
+                    buffer.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+                ),
+                md::VideoEncoderBitstreamOutput::Subregions {
+                    buffer_mode,
+                    subregions,
+                } => format!("subregions mode {buffer_mode} count {}", subregions.len()),
+            };
+            format!(
+                "video-encode1 encoder {} heap {} codec {} {}x{} input {}#{} optional {:#x} -> {bitstream} metadata {}@{}",
+                encoder.raw(),
+                heap.raw(),
+                md::encoder_codec_name(input.picture.data.codec()),
+                input.sequence.resolution.width,
+                input.sequence.resolution.height,
+                input
+                    .input_frame
+                    .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                input.input_subresource,
+                input.optional_metadata,
+                output
+                    .output_metadata
+                    .buffer
+                    .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                output.output_metadata.offset
+            )
+        }
+        md::Command::VideoResolveEncoderOutputMetadata { input, output } => format!(
+            "video-resolve-metadata codec {} {}x{} {}@{} -> {}@{}",
+            md::encoder_codec_name(input.codec),
+            input.resolution.width,
+            input.resolution.height,
+            input
+                .hw_metadata
+                .buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            input.hw_metadata.offset,
+            output
+                .resolved_layout
+                .buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.resolved_layout.offset
+        ),
+        md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => format!(
+            "video-resolve-metadata1 codec {} {}x{} optional {:#x} {}@{} -> {}@{} maps {}/{}/{} psnr {}",
+            md::encoder_codec_name(input.codec),
+            input.resolution.width,
+            input.resolution.height,
+            input.optional_metadata,
+            input
+                .hw_metadata
+                .buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            input.hw_metadata.offset,
+            output
+                .resolved_layout
+                .buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.resolved_layout.offset,
+            output
+                .output_qp_map
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output
+                .output_satd_map
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output
+                .output_bit_allocation_map
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            output.resolved_frame_psnr.is_some()
+        ),
+        md::Command::VideoResolveEncoderInputParamLayout { output, input } => format!(
+            "video-resolve-input-layout codec {} {}x{} map {} -> {}",
+            md::encoder_codec_name(input.session.codec),
+            input.session.resolution.width,
+            input.session.resolution.height,
+            match &input.data {
+                md::VideoEncoderInputMapData::QuantizationMatrix { .. } =>
+                    "quantization".to_owned(),
+                md::VideoEncoderInputMapData::DirtyRegions { .. } => "dirty-regions".to_owned(),
+                md::VideoEncoderInputMapData::MotionVectors(map) => {
+                    format!("motion-vectors hints {}", map.hints_per_pixel)
+                }
+            },
+            output
+                .layout_buffer
+                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+        ),
+        md::Command::VideoInitializeExtensionCommand {
+            extension_command,
+            parameters,
+        } => format!(
+            "video-initialize-extension command {} bytes {} refs {}",
+            extension_command.raw(),
+            parameters.data.len(),
+            parameters.references.len()
+        ),
+        md::Command::VideoExecuteExtensionCommand {
+            extension_command,
+            parameters,
+        } => format!(
+            "video-execute-extension command {} bytes {} refs {}",
+            extension_command.raw(),
+            parameters.data.len(),
+            parameters.references.len()
         ),
     }
 }

@@ -25,6 +25,7 @@ mod trace;
 mod translate;
 #[cfg(windows)]
 mod video;
+mod video_encode;
 #[cfg(windows)]
 mod write;
 

@@ -2309,3 +2309,393 @@ fn capture_file_round_trips_video_objects_and_commands() {
         })
     ));
 }
+
+#[test]
+fn direct3d_video_encode_extension_and_cpu_resolve_validate() {
+    let scratch = Scratch::new("video-encode");
+    let h264_config = md::VideoEncoderCodecConfiguration::H264 {
+        flags: 4,
+        direct_mode: 1,
+        deblocking_mode: 2,
+    };
+    let sequence = md::VideoEncoderSequenceControl {
+        flags: 0,
+        intra_refresh: md::VideoEncoderIntraRefresh {
+            mode: 0,
+            duration: 0,
+        },
+        rate_control: md::VideoEncoderRateControl {
+            mode: 1,
+            flags: 0,
+            configuration: Some(md::VideoEncoderRateControlConfig::Cqp(
+                md::VideoEncoderCqp {
+                    intracoded_qp: 24,
+                    prev_ref_qp: 26,
+                    bidirectional_ref_qp: 28,
+                },
+            )),
+            target_frame_rate: md::VideoRational {
+                numerator: 30,
+                denominator: 1,
+            },
+        },
+        resolution: md::VideoEncoderResolution {
+            width: 64,
+            height: 64,
+        },
+        layout_mode: 0,
+        subregions: md::VideoEncoderSubregionLayout::None,
+        gop: md::VideoEncoderGopStructure::H264 {
+            gop_length: 1,
+            p_picture_period: 1,
+            pic_order_cnt_type: 0,
+            log2_max_frame_num_minus4: 0,
+            log2_max_pic_order_cnt_lsb_minus4: 0,
+        },
+    };
+    let picture_data =
+        md::VideoEncoderPictureData::H264(Box::new(md::VideoEncoderH264PictureData {
+            flags: 0,
+            frame_type: 3,
+            pic_parameter_set_id: 0,
+            idr_pic_id: 0,
+            picture_order_count_number: 0,
+            frame_decoding_order_number: 0,
+            temporal_layer_index: 0,
+            list0_reference_frames: Vec::new(),
+            list1_reference_frames: Vec::new(),
+            reference_frames: Vec::new(),
+            adaptive_ref_pic_marking_mode_flag: 0,
+            ref_pic_marking_operations: Vec::new(),
+            list0_ref_pic_modifications: Vec::new(),
+            list1_ref_pic_modifications: Vec::new(),
+            qp_map: Vec::new(),
+        }));
+    let reference_frames = vec![md::VideoEncoderReferenceFrame {
+        texture: Some(id(2)),
+        subresource: 0,
+    }];
+    let base_input = md::VideoEncoderInputArguments {
+        sequence,
+        picture: md::VideoEncoderPictureControl {
+            intra_refresh_frame_index: 0,
+            flags: 0,
+            data: picture_data.clone(),
+            reference_frames: reference_frames.clone(),
+        },
+        input_frame: Some(id(1)),
+        input_subresource: 0,
+        current_frame_bitstream_metadata_size: 64,
+    };
+    let payload = md::VideoParameterPayload::new(
+        vec![0; 16],
+        vec![md::VideoParameterReference {
+            offset: 0,
+            resource: id(2),
+        }],
+    )
+    .unwrap();
+    let commands = vec![
+        md::Command::VideoEncodeFrame {
+            encoder: id(30),
+            heap: id(31),
+            output: md::VideoEncoderOutputArguments {
+                bitstream: md::VideoEncoderFullFrameBitstream {
+                    buffer: Some(id(3)),
+                    frame_start_offset: 0,
+                },
+                reconstructed_picture: md::VideoEncoderReconstructedPicture {
+                    texture: Some(id(4)),
+                    subresource: 0,
+                },
+                output_metadata: md::VideoEncoderMetadataBuffer {
+                    buffer: Some(id(5)),
+                    offset: 0,
+                },
+            },
+            input: base_input.clone(),
+        },
+        md::Command::VideoResolveEncoderOutputMetadata {
+            input: md::VideoEncoderResolveMetadataInput {
+                codec: md::VIDEO_ENCODER_CODEC_H264,
+                profile: 0,
+                input_format: 103,
+                resolution: md::VideoEncoderResolution {
+                    width: 64,
+                    height: 64,
+                },
+                hw_metadata: md::VideoEncoderMetadataBuffer {
+                    buffer: Some(id(5)),
+                    offset: 0,
+                },
+            },
+            output: md::VideoEncoderResolveMetadataOutput {
+                resolved_layout: md::VideoEncoderMetadataBuffer {
+                    buffer: Some(id(6)),
+                    offset: 0,
+                },
+            },
+        },
+        md::Command::VideoResolveEncoderOutputMetadata1 {
+            input: md::VideoEncoderResolveMetadataInput1 {
+                codec: md::VIDEO_ENCODER_CODEC_H264,
+                profile: 0,
+                input_format: 103,
+                resolution: md::VideoEncoderResolution {
+                    width: 64,
+                    height: 64,
+                },
+                hw_metadata: md::VideoEncoderMetadataBuffer {
+                    buffer: Some(id(5)),
+                    offset: 0,
+                },
+                optional_metadata: 0,
+                configuration: Some(h264_config),
+            },
+            output: md::VideoEncoderResolveMetadataOutput1 {
+                resolved_layout: md::VideoEncoderMetadataBuffer {
+                    buffer: Some(id(6)),
+                    offset: 0,
+                },
+                output_qp_map: None,
+                output_satd_map: None,
+                output_bit_allocation_map: None,
+                resolved_frame_psnr: None,
+                resolved_subregions_psnr: None,
+            },
+        },
+        md::Command::VideoResolveEncoderInputParamLayout {
+            input: md::VideoEncoderResolveInputLayoutInput {
+                session: md::VideoEncoderInputMapSessionInfo {
+                    codec: md::VIDEO_ENCODER_CODEC_H264,
+                    profile: 0,
+                    level: md::VideoEncoderLevel::H264(4),
+                    input_format: 103,
+                    resolution: md::VideoEncoderResolution {
+                        width: 64,
+                        height: 64,
+                    },
+                    configuration: h264_config,
+                    subregion_layout_mode: 0,
+                    subregion_layout: md::VideoEncoderSubregionLayout::None,
+                },
+                data: md::VideoEncoderInputMapData::QuantizationMatrix {
+                    quantization_map: Some(id(7)),
+                },
+            },
+            output: md::VideoEncoderResolveInputLayoutOutput {
+                layout_buffer: Some(id(8)),
+            },
+        },
+        md::Command::VideoInitializeExtensionCommand {
+            extension_command: id(32),
+            parameters: payload.clone(),
+        },
+        md::Command::VideoExecuteExtensionCommand {
+            extension_command: id(32),
+            parameters: payload.clone(),
+        },
+    ];
+    let cpu_output = md::VideoEncoderCpuResolveOutput {
+        resolved_layout_metadata: md::VideoEncoderCpuResolveBuffer::new(4, vec![1; 4]).unwrap(),
+        output_qp_map: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new()).unwrap(),
+        output_satd_map: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new()).unwrap(),
+        output_bit_allocation_map: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new()).unwrap(),
+        resolved_frame_psnr_data: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new()).unwrap(),
+        resolved_subregions_psnr_data: md::VideoEncoderCpuResolveBuffer::new(0, Vec::new())
+            .unwrap(),
+    };
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: buffer_resource("input", 1024, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: buffer_resource("reference", 1024, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: buffer_resource("bitstream", 1024, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(4),
+            created: 1,
+            resource: buffer_resource("reconstructed", 1024, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(5),
+            created: 1,
+            resource: buffer_resource("metadata", 4096, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(6),
+            created: 1,
+            resource: buffer_resource("resolved", 4096, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(7),
+            created: 1,
+            resource: buffer_resource("qp-map", 1024, md::HeapType::Default),
+        },
+        md::Record::Resource {
+            id: id(8),
+            created: 1,
+            resource: buffer_resource("layout", 1024, md::HeapType::Default),
+        },
+        md::Record::ProtectedSession {
+            id: id(90),
+            session: md::ProtectedSessionDesc {
+                node_mask: 0,
+                flags: 0,
+                protection_type: None,
+            },
+        },
+        md::Record::Video {
+            id: id(30),
+            object: md::VideoObject::Encoder {
+                desc: md::VideoEncoderDesc {
+                    node_mask: 0,
+                    flags: 0,
+                    codec: md::VIDEO_ENCODER_CODEC_H264,
+                    profile: 0,
+                    input_format: 103,
+                    configuration: h264_config,
+                    max_motion_estimation_precision: 0,
+                },
+                protected_session: Some(id(90)),
+            },
+        },
+        md::Record::Video {
+            id: id(31),
+            object: md::VideoObject::EncoderHeap {
+                desc: md::VideoEncoderHeapDesc {
+                    node_mask: 0,
+                    flags: 0,
+                    codec: md::VIDEO_ENCODER_CODEC_H264,
+                    profile: 0,
+                    level: md::VideoEncoderLevel::H264(4),
+                    resolutions: vec![md::VideoEncoderResolution {
+                        width: 64,
+                        height: 64,
+                    }],
+                    pow2_downscale_factor: None,
+                },
+                protected_session: None,
+            },
+        },
+        md::Record::Video {
+            id: id(32),
+            object: md::VideoObject::ExtensionCommand {
+                desc: md::VideoExtensionCommandDesc {
+                    node_mask: 0,
+                    command_id: [3; 16],
+                },
+                parameters: payload.clone(),
+                protected_session: None,
+            },
+        },
+        md::Record::Queue {
+            id: id(20),
+            queue: md::QueueDesc {
+                queue_type: 5,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::VideoEncoderCpuResolve {
+                encoder: id(30),
+                input: md::VideoEncoderCpuResolveInput {
+                    resolution: md::VideoEncoderResolution {
+                        width: 64,
+                        height: 64,
+                    },
+                    hw_metadata: md::VideoEncoderMetadataBuffer {
+                        buffer: Some(id(5)),
+                        offset: 0,
+                    },
+                    optional_metadata: 0,
+                    configuration: h264_config,
+                },
+                output: cpu_output,
+            },
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::VideoDeviceExecuteExtensionCommand {
+                extension_command: id(32),
+                parameters: payload,
+                output: md::VideoParameterPayload::new(
+                    vec![0; 16],
+                    vec![md::VideoParameterReference {
+                        offset: 8,
+                        resource: id(3),
+                    }],
+                )
+                .unwrap(),
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    let capture = load_records(&scratch.dir, "encode", &records).unwrap();
+    assert_eq!(capture.video_objects.len(), 3);
+    let mut missing_reference = records.clone();
+    missing_reference.retain(
+        |record| !matches!(record, md::Record::Resource { id: resource, .. } if *resource == id(2)),
+    );
+    assert!(matches!(
+        load_records(&scratch.dir, "encode-missing-reference", &missing_reference),
+        Err(Error::MissingResource { resource: 2 })
+    ));
+    let mut mismatched = records.clone();
+    for record in &mut mismatched {
+        if let md::Record::Video {
+            id: object,
+            object: md::VideoObject::Encoder { desc, .. },
+        } = record
+            && *object == id(30)
+        {
+            desc.configuration = md::VideoEncoderCodecConfiguration::Hevc {
+                flags: 0,
+                min_luma_cu: 0,
+                max_luma_cu: 0,
+                min_luma_tu: 0,
+                max_luma_tu: 0,
+                max_transform_hierarchy_depth_inter: 0,
+                max_transform_hierarchy_depth_intra: 0,
+            };
+        }
+    }
+    assert!(
+        load_records(&scratch.dir, "encode-mismatch", &mismatched)
+            .unwrap_err()
+            .to_string()
+            .contains("configuration does not match codec")
+    );
+}

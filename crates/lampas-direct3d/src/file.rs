@@ -831,7 +831,36 @@ impl Capture {
                     id: session.raw(),
                 });
             }
-            let _ = object;
+            match video {
+                md::VideoObject::Encoder { desc, .. } => {
+                    if desc.configuration.codec() != desc.codec {
+                        return Err(Error::Windows(format!(
+                            "direct3d video encoder {} configuration does not match codec",
+                            object.raw()
+                        )));
+                    }
+                }
+                md::VideoObject::EncoderHeap { desc, .. } => {
+                    let level_codec = match desc.level {
+                        md::VideoEncoderLevel::H264(_) => md::VIDEO_ENCODER_CODEC_H264,
+                        md::VideoEncoderLevel::Hevc { .. } => md::VIDEO_ENCODER_CODEC_HEVC,
+                        md::VideoEncoderLevel::Av1 { .. } => md::VIDEO_ENCODER_CODEC_AV1,
+                    };
+                    if level_codec != desc.codec || desc.resolutions.is_empty() {
+                        return Err(Error::Windows(format!(
+                            "direct3d video encoder heap {} descriptor is inconsistent",
+                            object.raw()
+                        )));
+                    }
+                }
+                md::VideoObject::ExtensionCommand { parameters, .. } => {
+                    capture.validate_video_payload(
+                        parameters,
+                        &format!("extension command {} creation", object.raw()),
+                    )?;
+                }
+                _ => {}
+            }
         }
         for (&pipeline, desc) in &capture.pipelines {
             if let md::PipelineDesc::Stream(stream) = desc {
@@ -949,6 +978,52 @@ impl Capture {
             }
             return Ok(());
         }
+        if let md::Submission::VideoEncoderCpuResolve {
+            encoder,
+            input,
+            output,
+        } = submission
+        {
+            let Some(md::VideoObject::Encoder { desc, .. }) = self.video_objects.get(encoder)
+            else {
+                return Err(Error::MissingVideoObject {
+                    kind: "video encoder",
+                    object: encoder.raw(),
+                });
+            };
+            if input.configuration.codec() != desc.codec {
+                return Err(Error::Windows(format!(
+                    "direct3d frame {frame} encoder CPU resolve configuration does not match encoder {} codec",
+                    encoder.raw()
+                )));
+            }
+            self.validate_video_metadata_buffer(
+                &input.hw_metadata,
+                "encoder CPU resolve hardware metadata",
+            )?;
+            let _ = output;
+            return Ok(());
+        }
+        if let md::Submission::VideoDeviceExecuteExtensionCommand {
+            extension_command,
+            parameters,
+            output,
+        } = submission
+        {
+            match self.video_objects.get(extension_command) {
+                Some(md::VideoObject::ExtensionCommand { .. }) => {}
+                _ => {
+                    return Err(Error::MissingVideoObject {
+                        kind: "video extension command",
+                        object: extension_command.raw(),
+                    });
+                }
+            }
+            self.validate_video_payload(parameters, "device extension command parameters")?;
+            self.validate_video_payload(output, "device extension command output")?;
+            let _ = frame;
+            return Ok(());
+        }
         self.require_queue(submission.queue())?;
         match submission {
             md::Submission::Execute { commands, .. } => {
@@ -956,7 +1031,9 @@ impl Capture {
                     self.validate_command(frame, command)?;
                 }
             }
-            md::Submission::HostWrite { .. } => {}
+            md::Submission::HostWrite { .. }
+            | md::Submission::VideoEncoderCpuResolve { .. }
+            | md::Submission::VideoDeviceExecuteExtensionCommand { .. } => {}
             md::Submission::Signal { fence, .. } | md::Submission::Wait { fence, .. } => {
                 self.require_fence(*fence)?;
             }
@@ -1635,6 +1712,335 @@ impl Capture {
                     self.require_resource(texture)?;
                 }
             }
+            md::Command::VideoEncodeFrame {
+                encoder,
+                heap,
+                input,
+                output,
+            } => {
+                let Some(md::VideoObject::Encoder {
+                    desc: encoder_desc, ..
+                }) = self.video_objects.get(encoder)
+                else {
+                    return Err(Error::MissingVideoObject {
+                        kind: "video encoder",
+                        object: encoder.raw(),
+                    });
+                };
+                let Some(md::VideoObject::EncoderHeap {
+                    desc: heap_desc, ..
+                }) = self.video_objects.get(heap)
+                else {
+                    return Err(Error::MissingVideoObject {
+                        kind: "video encoder heap",
+                        object: heap.raw(),
+                    });
+                };
+                if heap_desc.codec != encoder_desc.codec {
+                    return Err(Error::Windows(format!(
+                        "direct3d encode frame heap {} codec does not match encoder {}",
+                        heap.raw(),
+                        encoder.raw()
+                    )));
+                }
+                let codec = input.picture.data.codec();
+                if codec != encoder_desc.codec || input.sequence.gop.codec() != codec {
+                    return Err(Error::Windows(format!(
+                        "direct3d encode frame codec does not match encoder {}",
+                        encoder.raw()
+                    )));
+                }
+                self.validate_video_reference_frames(&input.picture.reference_frames)?;
+                if let Some(frame) = input.input_frame {
+                    self.require_resource(frame)?;
+                }
+                if let Some(buffer) = output.bitstream.buffer {
+                    self.require_resource(buffer)?;
+                }
+                if let Some(texture) = output.reconstructed_picture.texture {
+                    self.require_resource(texture)?;
+                }
+                self.validate_video_metadata_buffer(
+                    &output.output_metadata,
+                    "encode frame output metadata",
+                )?;
+            }
+            md::Command::VideoEncodeFrame1 {
+                encoder,
+                heap,
+                input,
+                output,
+            } => {
+                let Some(md::VideoObject::Encoder {
+                    desc: encoder_desc, ..
+                }) = self.video_objects.get(encoder)
+                else {
+                    return Err(Error::MissingVideoObject {
+                        kind: "video encoder",
+                        object: encoder.raw(),
+                    });
+                };
+                let Some(md::VideoObject::EncoderHeap {
+                    desc: heap_desc, ..
+                }) = self.video_objects.get(heap)
+                else {
+                    return Err(Error::MissingVideoObject {
+                        kind: "video encoder heap",
+                        object: heap.raw(),
+                    });
+                };
+                if heap_desc.codec != encoder_desc.codec {
+                    return Err(Error::Windows(format!(
+                        "direct3d encode frame1 heap {} codec does not match encoder {}",
+                        heap.raw(),
+                        encoder.raw()
+                    )));
+                }
+                let codec = input.picture.data.codec();
+                if codec != encoder_desc.codec || input.sequence.gop.codec() != codec {
+                    return Err(Error::Windows(format!(
+                        "direct3d encode frame1 codec does not match encoder {}",
+                        encoder.raw()
+                    )));
+                }
+                self.validate_video_picture_control1(&input.picture)?;
+                if let Some(frame) = input.input_frame {
+                    self.require_resource(frame)?;
+                }
+                match &output.bitstream {
+                    md::VideoEncoderBitstreamOutput::FullFrame { buffer, .. } => {
+                        if let Some(buffer) = buffer {
+                            self.require_resource(*buffer)?;
+                        }
+                    }
+                    md::VideoEncoderBitstreamOutput::Subregions { subregions, .. } => {
+                        for subregion in subregions {
+                            for resource in
+                                [subregion.bitstream, subregion.size, subregion.offset_buffer]
+                                    .into_iter()
+                                    .flatten()
+                            {
+                                self.require_resource(resource)?;
+                            }
+                            if let Some(fence) = subregion.fence {
+                                self.require_fence(fence)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(texture) = output.reconstructed_picture.texture {
+                    self.require_resource(texture)?;
+                }
+                if let Some(picture) = output.frame_analysis_reconstructed_picture
+                    && let Some(texture) = picture.texture
+                {
+                    self.require_resource(texture)?;
+                }
+                self.validate_video_metadata_buffer(
+                    &output.output_metadata,
+                    "encode frame1 output metadata",
+                )?;
+            }
+            md::Command::VideoResolveEncoderOutputMetadata { input, output } => {
+                self.validate_video_metadata_buffer(
+                    &input.hw_metadata,
+                    "resolve metadata hardware metadata",
+                )?;
+                self.validate_video_metadata_buffer(
+                    &output.resolved_layout,
+                    "resolved encoder metadata",
+                )?;
+            }
+            md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => {
+                if let Some(configuration) = &input.configuration
+                    && configuration.codec() != input.codec
+                {
+                    return Err(Error::Windows(
+                        "direct3d resolve metadata1 configuration does not match codec".to_owned(),
+                    ));
+                }
+                self.validate_video_metadata_buffer(
+                    &input.hw_metadata,
+                    "resolve metadata1 hardware metadata",
+                )?;
+                self.validate_video_metadata_buffer(
+                    &output.resolved_layout,
+                    "resolved encoder metadata1",
+                )?;
+                for resource in [
+                    output.output_qp_map,
+                    output.output_satd_map,
+                    output.output_bit_allocation_map,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.require_resource(resource)?;
+                }
+                if let Some(buffer) = &output.resolved_frame_psnr {
+                    self.validate_video_metadata_buffer(buffer, "resolved frame PSNR")?;
+                }
+                if let Some(buffer) = &output.resolved_subregions_psnr {
+                    self.validate_video_metadata_buffer(buffer, "resolved subregions PSNR")?;
+                }
+            }
+            md::Command::VideoResolveEncoderInputParamLayout { output, input } => {
+                if let Some(buffer) = output.layout_buffer {
+                    self.require_resource(buffer)?;
+                }
+                let session = &input.session;
+                if session.configuration.codec() != session.codec {
+                    return Err(Error::Windows(
+                        "direct3d input map session configuration does not match codec".to_owned(),
+                    ));
+                }
+                match &input.data {
+                    md::VideoEncoderInputMapData::QuantizationMatrix { quantization_map } => {
+                        if let Some(resource) = quantization_map {
+                            self.require_resource(*resource)?;
+                        }
+                    }
+                    md::VideoEncoderInputMapData::DirtyRegions {
+                        dirty_regions_map, ..
+                    } => {
+                        if let Some(resource) = dirty_regions_map {
+                            self.require_resource(*resource)?;
+                        }
+                    }
+                    md::VideoEncoderInputMapData::MotionVectors(map) => {
+                        let count = map.hints_per_pixel as usize;
+                        if map.motion_vector_maps.len() != count
+                            || map.motion_vector_map_subresources.len() != count
+                            || map.motion_vector_maps_metadata.len() != count
+                            || map.motion_vector_maps_metadata_subresources.len() != count
+                        {
+                            return Err(Error::Windows(
+                                "direct3d motion vector input map arrays do not match hints per pixel"
+                                    .to_owned(),
+                            ));
+                        }
+                        for resource in map
+                            .motion_vector_maps
+                            .iter()
+                            .chain(map.motion_vector_maps_metadata.iter())
+                            .flatten()
+                        {
+                            self.require_resource(*resource)?;
+                        }
+                        if let Some(configuration) = &map.picture_control_configuration
+                            && configuration.codec() != session.codec
+                        {
+                            return Err(Error::Windows(
+                                "direct3d motion vector picture control codec does not match session"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+            md::Command::VideoInitializeExtensionCommand {
+                extension_command,
+                parameters,
+            }
+            | md::Command::VideoExecuteExtensionCommand {
+                extension_command,
+                parameters,
+            } => {
+                match self.video_objects.get(extension_command) {
+                    Some(md::VideoObject::ExtensionCommand { .. }) => {}
+                    _ => {
+                        return Err(Error::MissingVideoObject {
+                            kind: "video extension command",
+                            object: extension_command.raw(),
+                        });
+                    }
+                }
+                self.validate_video_payload(parameters, "extension command parameters")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_video_payload(
+        &self,
+        payload: &md::VideoParameterPayload,
+        name: &str,
+    ) -> Result<(), Error> {
+        if payload.data.len() > md::MAX_VIDEO_PARAMETER_BYTES {
+            return Err(Error::Windows(format!(
+                "direct3d {name} has {} bytes, exceeding the limit",
+                payload.data.len()
+            )));
+        }
+        for reference in &payload.references {
+            let offset = reference.offset as usize;
+            if offset
+                .checked_add(8)
+                .is_none_or(|end| end > payload.data.len())
+            {
+                return Err(Error::Windows(format!(
+                    "direct3d {name} reference offset {offset} exceeds {} payload bytes",
+                    payload.data.len()
+                )));
+            }
+            self.require_resource(reference.resource)?;
+        }
+        Ok(())
+    }
+
+    fn validate_video_metadata_buffer(
+        &self,
+        buffer: &md::VideoEncoderMetadataBuffer,
+        name: &str,
+    ) -> Result<(), Error> {
+        if let Some(resource) = buffer.buffer {
+            self.require_resource(resource)?;
+        }
+        let _ = name;
+        Ok(())
+    }
+
+    fn validate_video_reference_frames(
+        &self,
+        frames: &[md::VideoEncoderReferenceFrame],
+    ) -> Result<(), Error> {
+        for frame in frames {
+            if let Some(texture) = frame.texture {
+                self.require_resource(texture)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_video_picture_control1(
+        &self,
+        picture: &md::VideoEncoderPictureControl1,
+    ) -> Result<(), Error> {
+        self.validate_video_reference_frames(&picture.reference_frames)?;
+        if let Some(motion_vectors) = &picture.motion_vectors {
+            match motion_vectors {
+                md::VideoEncoderFrameMotionVectors::Gpu(resource) => {
+                    self.require_resource(*resource)?;
+                }
+                md::VideoEncoderFrameMotionVectors::Cpu(_) => {}
+            }
+        }
+        if let Some(dirty_regions) = &picture.dirty_regions {
+            match dirty_regions {
+                md::VideoEncoderDirtyRegions::Gpu(resource) => {
+                    self.require_resource(*resource)?;
+                }
+                md::VideoEncoderDirtyRegions::Cpu { .. } => {}
+            }
+        }
+        if let Some(resource) = picture.quantization_texture_map {
+            self.require_resource(resource)?;
+        }
+        if let Some(frame_analysis) = &picture.frame_analysis {
+            if let Some(resource) = frame_analysis.downscaled_frame {
+                self.require_resource(resource)?;
+            }
+            self.validate_video_reference_frames(&frame_analysis.downscaled_references)?;
         }
         Ok(())
     }

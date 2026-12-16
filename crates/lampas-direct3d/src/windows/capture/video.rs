@@ -1,5 +1,6 @@
 use super::*;
 use crate::windows::video as video_abi;
+use crate::windows::video_encode as encode_abi;
 use windows::Win32::Media::MediaFoundation::*;
 
 #[derive(Default)]
@@ -134,6 +135,174 @@ unsafe fn record_video_object(model: md::VideoObject) -> u32 {
     id
 }
 
+fn tracked_resource_id(pointer: *mut c_void) -> Result<Option<ObjectId>, String> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    let wrapper = unsafe { &*(pointer as *const Wrapper) };
+    if wrapper.kind != Kind::Resource {
+        return Err(format!(
+            "Direct3D 12 video encoder referenced a {} instead of a resource",
+            wrapper.kind.name()
+        ));
+    }
+    Ok(Some(ObjectId::from_raw(wrapper.object_id)))
+}
+
+fn inner_pointer_for_model(id: Option<ObjectId>) -> Result<*mut c_void, String> {
+    let Some(id) = id else {
+        return Ok(std::ptr::null_mut());
+    };
+    let registry = wrapper_registry();
+    for entry in registry.values() {
+        if entry.2 == id.raw() && entry.1 == Kind::Resource && entry.2 != 0 {
+            return Ok(entry.0 as *mut c_void);
+        }
+    }
+    for entry in registry.values() {
+        if entry.2 == id.raw() && entry.2 != 0 {
+            return Ok(entry.0 as *mut c_void);
+        }
+    }
+    Err(format!(
+        "Direct3D 12 video encoder object {} is no longer available",
+        id.raw()
+    ))
+}
+
+fn inner_pointer_for_fence(id: Option<ObjectId>) -> Result<*mut c_void, String> {
+    let Some(id) = id else {
+        return Ok(std::ptr::null_mut());
+    };
+    let registry = wrapper_registry();
+    for entry in registry.values() {
+        if entry.2 == id.raw() && entry.1 == Kind::Fence && entry.2 != 0 {
+            return Ok(entry.0 as *mut c_void);
+        }
+    }
+    Err(format!(
+        "Direct3D 12 video encoder fence {} is no longer available",
+        id.raw()
+    ))
+}
+
+fn record_video_host_submission(submission: md::Submission) {
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    let Some(frame) = guard.active.as_ref().map(|active| active.frame) else {
+        abort_capture(
+            "Direct3D 12 video host operation ran outside an active captured frame, which lampas cannot record",
+        );
+    };
+    guard
+        .records
+        .push(md::Record::Submission { frame, submission });
+}
+
+fn prepare_extension_parameters(
+    data: *const c_void,
+    size: usize,
+    description: &str,
+) -> Result<(Vec<u8>, md::VideoParameterPayload), String> {
+    if size > md::MAX_VIDEO_PARAMETER_BYTES {
+        return Err(format!(
+            "Direct3D 12 {description} has {size} parameter bytes, exceeding the {} byte limit",
+            md::MAX_VIDEO_PARAMETER_BYTES
+        ));
+    }
+    if size == 0 {
+        let payload = md::VideoParameterPayload::new(Vec::new(), Vec::new())
+            .map_err(|error| error.to_string())?;
+        return Ok((Vec::new(), payload));
+    }
+    if data.is_null() {
+        return Err(format!(
+            "Direct3D 12 {description} received {size} parameter bytes with a null pointer"
+        ));
+    }
+    let original = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
+    let mut forwarded = original.clone();
+    let mut references = Vec::new();
+    let registry = wrapper_registry();
+    let mut offset = 0usize;
+    while offset + 8 <= original.len() {
+        let value = u64::from_ne_bytes(
+            original[offset..offset + 8]
+                .try_into()
+                .expect("eight bytes"),
+        );
+        if let Some((inner, kind, object_id)) = registry.get(&(value as usize))
+            && *kind == Kind::Resource
+            && *object_id != 0
+        {
+            references.push(md::VideoParameterReference {
+                offset: offset as u32,
+                resource: ObjectId::from_raw(*object_id),
+            });
+            forwarded[offset..offset + 8].copy_from_slice(&(*inner as u64).to_ne_bytes());
+            offset += 8;
+        } else {
+            offset += 1;
+        }
+    }
+    let model =
+        md::VideoParameterPayload::new(original, references).map_err(|error| error.to_string())?;
+    Ok((forwarded, model))
+}
+
+fn capture_extension_output(
+    data: *const c_void,
+    size: usize,
+    description: &str,
+) -> Result<md::VideoParameterPayload, String> {
+    if size > md::MAX_VIDEO_PARAMETER_BYTES {
+        return Err(format!(
+            "Direct3D 12 {description} has {size} output bytes, exceeding the {} byte limit",
+            md::MAX_VIDEO_PARAMETER_BYTES
+        ));
+    }
+    if size == 0 {
+        return md::VideoParameterPayload::new(Vec::new(), Vec::new())
+            .map_err(|error| error.to_string());
+    }
+    if data.is_null() {
+        return Err(format!(
+            "Direct3D 12 {description} received {size} output bytes with a null pointer"
+        ));
+    }
+    let original = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
+    let mut canonical = original.clone();
+    let mut references = Vec::new();
+    let registry = wrapper_registry();
+    let mut reverse = BTreeMap::new();
+    for (pointer, entry) in registry.iter() {
+        if entry.1 == Kind::Resource && entry.2 != 0 {
+            reverse.entry(entry.0).or_insert((*pointer, entry.2));
+        }
+    }
+    let mut offset = 0usize;
+    while offset + 8 <= original.len() {
+        let value = u64::from_ne_bytes(
+            original[offset..offset + 8]
+                .try_into()
+                .expect("eight bytes"),
+        );
+        if let Some((wrapper_pointer, object_id)) = reverse.get(&(value as usize)) {
+            references.push(md::VideoParameterReference {
+                offset: offset as u32,
+                resource: ObjectId::from_raw(*object_id),
+            });
+            canonical[offset..offset + 8].copy_from_slice(&(*wrapper_pointer as u64).to_ne_bytes());
+            offset += 8;
+        } else {
+            offset += 1;
+        }
+    }
+    md::VideoParameterPayload::new(canonical, references).map_err(|error| error.to_string())
+}
+
 fn video_object_table(kind: Kind) -> Vec<usize> {
     let slots = match kind {
         Kind::VideoDecoder => std::mem::size_of::<ID3D12VideoDecoder1_Vtbl>() / 8,
@@ -141,10 +310,17 @@ fn video_object_table(kind: Kind) -> Vec<usize> {
         Kind::VideoProcessor => std::mem::size_of::<ID3D12VideoProcessor1_Vtbl>() / 8 + 1,
         Kind::VideoMotionEstimator => std::mem::size_of::<ID3D12VideoMotionEstimator_Vtbl>() / 8,
         Kind::VideoMotionVectorHeap => std::mem::size_of::<ID3D12VideoMotionVectorHeap_Vtbl>() / 8,
+        Kind::VideoEncoder => encode_abi::VIDEO_ENCODER_VTABLE_SLOTS + 1,
+        Kind::VideoEncoderHeap => std::mem::size_of::<ID3D12VideoEncoderHeap_Vtbl>() / 8 + 1,
+        Kind::VideoExtensionCommand => std::mem::size_of::<ID3D12VideoExtensionCommand_Vtbl>() / 8,
         _ => abort_capture("Direct3D 12 video object table requested for an unsupported kind"),
     };
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
+    if kind == Kind::VideoEncoder {
+        table[encode_abi::VIDEO_ENCODER1_RESOLVE_CPU] =
+            proxy_encoder_cpu_resolve as *const () as usize;
+    }
     table
 }
 
@@ -197,40 +373,6 @@ pub(super) fn video_device_table() -> Vec<usize> {
     table[video_abi::VIDEO_DEVICE5_CREATE_PROCESSOR2] =
         proxy_create_video_processor2 as *const () as usize;
     table
-}
-
-unsafe fn proxy_forward_or_abort(slot: usize, this: *mut c_void, args: [usize; 8]) -> usize {
-    let proxy = unsafe { proxy_from(this) };
-    let finished = state().finished;
-    if !finished {
-        abort_capture(&format!(
-            "the captured program called an unsupported Direct3D 12 video device method (vtable slot {slot}), so this capture cannot record it"
-        ));
-    }
-    let call: unsafe extern "system" fn(
-        *mut c_void,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-    ) -> usize = unsafe { video_slot(proxy.native, slot) };
-    unsafe {
-        call(
-            proxy.native,
-            args[0],
-            args[1],
-            args[2],
-            args[3],
-            args[4],
-            args[5],
-            args[6],
-            args[7],
-        )
-    }
 }
 
 unsafe extern "system" fn proxy_video_device_unsupported(_this: *mut c_void) {
@@ -726,24 +868,62 @@ unsafe extern "system" fn proxy_create_video_extension_command(
     riid: *const GUID,
     output: *mut *mut c_void,
 ) -> HRESULT {
-    let slot = std::mem::offset_of!(ID3D12VideoDevice2_Vtbl, CreateVideoExtensionCommand) / 8;
-    let value = unsafe {
-        proxy_forward_or_abort(
-            slot,
-            this,
-            [
-                desc as usize,
-                creation as usize,
-                creation_size,
-                session as usize,
-                riid as usize,
-                output as usize,
-                0,
-                0,
-            ],
+    let proxy = unsafe { proxy_from(this) };
+    let (session_id, session_inner) = unsafe { resolve_protected_session(session) };
+    let (forwarded, parameters) = match prepare_extension_parameters(
+        creation,
+        creation_size,
+        "CreateVideoExtensionCommand",
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_VIDEO_EXTENSION_COMMAND_DESC,
+        *const c_void,
+        usize,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe {
+        video_slot(
+            proxy.native,
+            std::mem::offset_of!(ID3D12VideoDevice2_Vtbl, CreateVideoExtensionCommand) / 8,
         )
     };
-    HRESULT(value as i32)
+    let result = unsafe {
+        call(
+            proxy.native,
+            desc,
+            if forwarded.is_empty() {
+                std::ptr::null()
+            } else {
+                forwarded.as_ptr().cast()
+            },
+            forwarded.len(),
+            session_inner,
+            riid,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreateVideoExtensionCommand received a null descriptor");
+    }
+    let model = md::VideoObject::ExtensionCommand {
+        desc: encode_abi::extension_desc_from_windows(unsafe { &*desc }),
+        parameters,
+        protected_session: session_id,
+    };
+    unsafe { finish_video_object(raw, Kind::VideoExtensionCommand, model, output) };
+    result
 }
 
 unsafe extern "system" fn proxy_execute_video_extension_command(
@@ -754,24 +934,62 @@ unsafe extern "system" fn proxy_execute_video_extension_command(
     output: *mut c_void,
     output_size: usize,
 ) -> HRESULT {
-    let slot = std::mem::offset_of!(ID3D12VideoDevice2_Vtbl, ExecuteExtensionCommand) / 8;
-    let value = unsafe {
-        proxy_forward_or_abort(
-            slot,
-            this,
-            [
-                command as usize,
-                parameters as usize,
-                parameters_size,
-                output as usize,
-                output_size,
-                0,
-                0,
-                0,
-            ],
+    let proxy = unsafe { proxy_from(this) };
+    let (command_id, command_inner) = unsafe {
+        resolve_kind(
+            command,
+            Kind::VideoExtensionCommand,
+            "ExecuteExtensionCommand command",
         )
     };
-    HRESULT(value as i32)
+    let (forwarded, model) = match prepare_extension_parameters(
+        parameters,
+        parameters_size,
+        "ExecuteExtensionCommand",
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        usize,
+        *mut c_void,
+        usize,
+    ) -> HRESULT = unsafe {
+        video_slot(
+            proxy.native,
+            std::mem::offset_of!(ID3D12VideoDevice2_Vtbl, ExecuteExtensionCommand) / 8,
+        )
+    };
+    let result = unsafe {
+        call(
+            proxy.native,
+            command_inner,
+            if forwarded.is_empty() {
+                std::ptr::null()
+            } else {
+                forwarded.as_ptr().cast()
+            },
+            forwarded.len(),
+            output,
+            output_size,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        let output_payload =
+            match capture_extension_output(output, output_size, "ExecuteExtensionCommand") {
+                Ok(value) => value,
+                Err(message) => abort_capture(&message),
+            };
+        record_video_host_submission(md::Submission::VideoDeviceExecuteExtensionCommand {
+            extension_command: command_id,
+            parameters: model,
+            output: output_payload,
+        });
+    }
+    result
 }
 
 unsafe extern "system" fn proxy_create_video_encoder(
@@ -780,15 +998,39 @@ unsafe extern "system" fn proxy_create_video_encoder(
     riid: *const GUID,
     output: *mut *mut c_void,
 ) -> HRESULT {
-    let slot = std::mem::offset_of!(ID3D12VideoDevice3_Vtbl, CreateVideoEncoder) / 8;
-    let value = unsafe {
-        proxy_forward_or_abort(
-            slot,
-            this,
-            [desc as usize, riid as usize, output as usize, 0, 0, 0, 0, 0],
+    let proxy = unsafe { proxy_from(this) };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_VIDEO_ENCODER_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe {
+        video_slot(
+            proxy.native,
+            std::mem::offset_of!(ID3D12VideoDevice3_Vtbl, CreateVideoEncoder) / 8,
         )
     };
-    HRESULT(value as i32)
+    let result = unsafe { call(proxy.native, desc, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreateVideoEncoder received a null descriptor");
+    }
+    let model_desc = match encode_abi::encoder_desc_from_windows(unsafe { &*desc }) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model = md::VideoObject::Encoder {
+        desc: model_desc,
+        protected_session: None,
+    };
+    unsafe { finish_video_object(raw, Kind::VideoEncoder, model, output) };
+    result
 }
 
 unsafe extern "system" fn proxy_create_video_encoder_heap(
@@ -797,15 +1039,39 @@ unsafe extern "system" fn proxy_create_video_encoder_heap(
     riid: *const GUID,
     output: *mut *mut c_void,
 ) -> HRESULT {
-    let slot = std::mem::offset_of!(ID3D12VideoDevice3_Vtbl, CreateVideoEncoderHeap) / 8;
-    let value = unsafe {
-        proxy_forward_or_abort(
-            slot,
-            this,
-            [desc as usize, riid as usize, output as usize, 0, 0, 0, 0, 0],
+    let proxy = unsafe { proxy_from(this) };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_VIDEO_ENCODER_HEAP_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe {
+        video_slot(
+            proxy.native,
+            std::mem::offset_of!(ID3D12VideoDevice3_Vtbl, CreateVideoEncoderHeap) / 8,
         )
     };
-    HRESULT(value as i32)
+    let result = unsafe { call(proxy.native, desc, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreateVideoEncoderHeap received a null descriptor");
+    }
+    let model_desc = match encode_abi::encoder_heap_desc_from_windows(unsafe { &*desc }) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model = md::VideoObject::EncoderHeap {
+        desc: model_desc,
+        protected_session: None,
+    };
+    unsafe { finish_video_object(raw, Kind::VideoEncoderHeap, model, output) };
+    result
 }
 
 unsafe extern "system" fn proxy_create_video_encoder_heap1(
@@ -814,14 +1080,37 @@ unsafe extern "system" fn proxy_create_video_encoder_heap1(
     riid: *const GUID,
     output: *mut *mut c_void,
 ) -> HRESULT {
-    let value = unsafe {
-        proxy_forward_or_abort(
-            video_abi::VIDEO_DEVICE4_CREATE_ENCODER_HEAP1,
-            this,
-            [desc as usize, riid as usize, output as usize, 0, 0, 0, 0, 0],
-        )
+    let proxy = unsafe { proxy_from(this) };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT =
+        unsafe { video_slot(proxy.native, video_abi::VIDEO_DEVICE4_CREATE_ENCODER_HEAP1) };
+    let result = unsafe { call(proxy.native, desc, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    if desc.is_null() {
+        abort_capture("Direct3D 12 CreateVideoEncoderHeap1 received a null descriptor");
+    }
+    let model_desc = match encode_abi::encoder_heap_desc1_from_windows(unsafe {
+        &*desc.cast::<encode_abi::EncoderHeapDesc1>()
+    }) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
     };
-    HRESULT(value as i32)
+    let model = md::VideoObject::EncoderHeap {
+        desc: model_desc,
+        protected_session: None,
+    };
+    unsafe { finish_video_object(raw, Kind::VideoEncoderHeap, model, output) };
+    result
 }
 
 pub(super) fn command_list_table(kind: Kind) -> Vec<usize> {
@@ -860,9 +1149,9 @@ pub(super) fn command_list_table(kind: Kind) -> Vec<usize> {
                 video_list_write_buffer_immediate as *const () as usize;
             table[video_abi::VIDEO_LIST_SET_SESSION] = video_list_set_session as *const () as usize;
             table[video_abi::VIDEO_LIST_INITIALIZE_EXTENSION] =
-                video_list_initialize_extension_unsupported as *const () as usize;
+                video_list_initialize_extension as *const () as usize;
             table[video_abi::VIDEO_LIST_EXECUTE_EXTENSION] =
-                video_list_execute_extension_unsupported as *const () as usize;
+                video_list_execute_extension as *const () as usize;
             table[video_abi::VIDEO_DECODE_WAIT_BARRIER] =
                 video_list_wait_barrier as *const () as usize;
             table[video_abi::VIDEO_DECODE_SIGNAL_BARRIER] =
@@ -876,9 +1165,9 @@ pub(super) fn command_list_table(kind: Kind) -> Vec<usize> {
                 video_list_write_buffer_immediate as *const () as usize;
             table[video_abi::VIDEO_LIST_SET_SESSION] = video_list_set_session as *const () as usize;
             table[video_abi::VIDEO_LIST_INITIALIZE_EXTENSION] =
-                video_list_initialize_extension_unsupported as *const () as usize;
+                video_list_initialize_extension as *const () as usize;
             table[video_abi::VIDEO_LIST_EXECUTE_EXTENSION] =
-                video_list_execute_extension_unsupported as *const () as usize;
+                video_list_execute_extension as *const () as usize;
             table[video_abi::VIDEO_PROCESS_WAIT_BARRIER] =
                 video_list_wait_barrier as *const () as usize;
             table[video_abi::VIDEO_PROCESS_SIGNAL_BARRIER] =
@@ -894,20 +1183,19 @@ pub(super) fn command_list_table(kind: Kind) -> Vec<usize> {
             table[video_abi::VIDEO_ENCODE_SET_SESSION] =
                 video_list_set_session as *const () as usize;
             table[video_abi::VIDEO_ENCODE_INITIALIZE_EXTENSION] =
-                video_list_initialize_extension_unsupported as *const () as usize;
+                video_list_initialize_extension as *const () as usize;
             table[video_abi::VIDEO_ENCODE_EXECUTE_EXTENSION] =
-                video_list_execute_extension_unsupported as *const () as usize;
-            table[video_abi::VIDEO_ENCODE_FRAME] =
-                video_list_encode_frame_unsupported as *const () as usize;
+                video_list_execute_extension as *const () as usize;
+            table[video_abi::VIDEO_ENCODE_FRAME] = video_list_encode_frame as *const () as usize;
             table[video_abi::VIDEO_ENCODE_RESOLVE_METADATA] =
-                video_list_resolve_metadata_unsupported as *const () as usize;
+                video_list_resolve_metadata as *const () as usize;
             table[video_abi::VIDEO_ENCODE_BARRIER] = video_list_barrier as *const () as usize;
             table[video_abi::VIDEO_ENCODE_LIST3_SLOTS] =
-                video_list_encode_frame1_unsupported as *const () as usize;
+                video_list_encode_frame1 as *const () as usize;
             table[video_abi::VIDEO_ENCODE_LIST3_SLOTS + 1] =
-                video_list_resolve_metadata1_unsupported as *const () as usize;
+                video_list_resolve_metadata1 as *const () as usize;
             table[video_abi::VIDEO_ENCODE_LIST3_SLOTS + 2] =
-                video_list_resolve_input_layout_unsupported as *const () as usize;
+                video_list_resolve_input_layout as *const () as usize;
             table[video_abi::VIDEO_ENCODE_WAIT_BARRIER] =
                 video_list_wait_barrier as *const () as usize;
             table[video_abi::VIDEO_ENCODE_SIGNAL_BARRIER] =
@@ -956,65 +1244,185 @@ unsafe fn extension_command_slot(kind: Kind, initialize: bool) -> usize {
     }
 }
 
-unsafe extern "system" fn video_list_initialize_extension_unsupported(
+unsafe extern "system" fn video_list_initialize_extension(
     this: *mut c_void,
     command: *mut c_void,
     parameters: *const c_void,
     parameters_size: usize,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
-        abort_capture(
-            "the captured program called a Direct3D 12 video extension command, which lampas does not record yet",
-        );
-    }
+    let (command_id, command_inner) = unsafe {
+        resolve_kind(
+            command,
+            Kind::VideoExtensionCommand,
+            "InitializeExtensionCommand command",
+        )
+    };
+    let (forwarded, model) = match prepare_extension_parameters(
+        parameters,
+        parameters_size,
+        "InitializeExtensionCommand",
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
     let slot = unsafe { extension_command_slot(wrapper.kind, true) };
     unsafe {
         call_list_slot_generic(
             wrapper,
             slot,
             [
-                command as usize,
-                parameters as usize,
-                parameters_size,
+                command_inner as usize,
+                if forwarded.is_empty() {
+                    std::ptr::null::<c_void>() as usize
+                } else {
+                    forwarded.as_ptr() as usize
+                },
+                forwarded.len(),
                 0,
                 0,
                 0,
             ],
         )
     };
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoInitializeExtensionCommand {
+            extension_command: command_id,
+            parameters: model,
+        })
+    });
 }
 
-unsafe extern "system" fn video_list_execute_extension_unsupported(
+unsafe extern "system" fn video_list_execute_extension(
     this: *mut c_void,
     command: *mut c_void,
     parameters: *const c_void,
     parameters_size: usize,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
-        abort_capture(
-            "the captured program called a Direct3D 12 video extension command, which lampas does not record yet",
-        );
-    }
+    let (command_id, command_inner) = unsafe {
+        resolve_kind(
+            command,
+            Kind::VideoExtensionCommand,
+            "ExecuteExtensionCommand command",
+        )
+    };
+    let (forwarded, model) = match prepare_extension_parameters(
+        parameters,
+        parameters_size,
+        "ExecuteExtensionCommand",
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
     let slot = unsafe { extension_command_slot(wrapper.kind, false) };
     unsafe {
         call_list_slot_generic(
             wrapper,
             slot,
             [
-                command as usize,
-                parameters as usize,
-                parameters_size,
+                command_inner as usize,
+                if forwarded.is_empty() {
+                    std::ptr::null::<c_void>() as usize
+                } else {
+                    forwarded.as_ptr() as usize
+                },
+                forwarded.len(),
                 0,
                 0,
                 0,
             ],
         )
     };
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoExecuteExtensionCommand {
+            extension_command: command_id,
+            parameters: model,
+        })
+    });
 }
 
-unsafe extern "system" fn video_list_encode_frame_unsupported(
+fn native_encoder_codec(encoder_inner: *mut c_void) -> i32 {
+    let call: unsafe extern "system" fn(*mut c_void) -> D3D12_VIDEO_ENCODER_CODEC = unsafe {
+        video_slot(
+            encoder_inner,
+            std::mem::offset_of!(ID3D12VideoEncoder_Vtbl, GetCodec) / 8,
+        )
+    };
+    unsafe { call(encoder_inner) }.0
+}
+
+unsafe extern "system" fn video_list_encode_frame(
+    this: *mut c_void,
+    encoder: *mut c_void,
+    heap: *mut c_void,
+    input: *const D3D12_VIDEO_ENCODER_ENCODEFRAME_INPUT_ARGUMENTS,
+    output: *const D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if input.is_null() || output.is_null() {
+        abort_capture("Direct3D 12 EncodeFrame received a null argument structure");
+    }
+    let (encoder_id, encoder_inner) =
+        unsafe { resolve_kind(encoder, Kind::VideoEncoder, "EncodeFrame encoder") };
+    let (heap_id, heap_inner) =
+        unsafe { resolve_kind(heap, Kind::VideoEncoderHeap, "EncodeFrame heap") };
+    let codec = native_encoder_codec(encoder_inner);
+    let model_input = match encode_abi::encode_input_from_windows(
+        unsafe { &*input },
+        codec,
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_output =
+        match encode_abi::encode_output_from_windows(unsafe { &*output }, &tracked_resource_id) {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = match encode_abi::encode_input_to_windows(
+        &model_input,
+        &inner_pointer_for_model,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let native_output =
+        match encode_abi::encode_output_to_windows(&model_output, &inner_pointer_for_model) {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_VIDEO_ENCODER_ENCODEFRAME_INPUT_ARGUMENTS,
+        *const D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS,
+    ) = unsafe { video_slot(wrapper.inner, video_abi::VIDEO_ENCODE_FRAME) };
+    unsafe {
+        call(
+            wrapper.inner,
+            encoder_inner,
+            heap_inner,
+            &native_input,
+            &native_output,
+        )
+    };
+    drop(arena);
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoEncodeFrame {
+            encoder: encoder_id,
+            heap: heap_id,
+            output: model_output,
+            input: model_input,
+        })
+    });
+}
+
+unsafe extern "system" fn video_list_encode_frame1(
     this: *mut c_void,
     encoder: *mut c_void,
     heap: *mut c_void,
@@ -1022,114 +1430,288 @@ unsafe extern "system" fn video_list_encode_frame_unsupported(
     output: *const c_void,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
-        abort_capture(
-            "the captured program called Direct3D 12 video encode, which lampas does not record yet",
-        );
+    if input.is_null() || output.is_null() {
+        abort_capture("Direct3D 12 EncodeFrame1 received a null argument structure");
     }
+    let (encoder_id, encoder_inner) =
+        unsafe { resolve_kind(encoder, Kind::VideoEncoder, "EncodeFrame1 encoder") };
+    let (heap_id, heap_inner) =
+        unsafe { resolve_kind(heap, Kind::VideoEncoderHeap, "EncodeFrame1 heap") };
+    let codec = native_encoder_codec(encoder_inner);
+    let model_input = match encode_abi::encode_input1_from_windows(
+        unsafe { &*input.cast::<encode_abi::EncodeFrameInputArguments1>() },
+        codec,
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_output = match encode_abi::encode_output1_from_windows(
+        unsafe { &*output.cast::<encode_abi::EncodeFrameOutputArguments1>() },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = match encode_abi::encode_input1_to_windows(
+        &model_input,
+        &inner_pointer_for_model,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let native_output = match encode_abi::encode_output1_to_windows(
+        &model_output,
+        &inner_pointer_for_model,
+        &inner_pointer_for_fence,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const encode_abi::EncodeFrameInputArguments1,
+        *const encode_abi::EncodeFrameOutputArguments1,
+    ) = unsafe { video_slot(wrapper.inner, video_abi::VIDEO_ENCODE_LIST3_SLOTS) };
     unsafe {
-        call_list_slot_generic(
-            wrapper,
-            video_abi::VIDEO_ENCODE_FRAME,
-            [
-                encoder as usize,
-                heap as usize,
-                input as usize,
-                output as usize,
-                0,
-                0,
-            ],
+        call(
+            wrapper.inner,
+            encoder_inner,
+            heap_inner,
+            &native_input,
+            &native_output,
         )
     };
+    drop(arena);
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoEncodeFrame1 {
+            encoder: encoder_id,
+            heap: heap_id,
+            output: model_output,
+            input: model_input,
+        })
+    });
 }
 
-unsafe extern "system" fn video_list_resolve_metadata_unsupported(
+unsafe extern "system" fn video_list_resolve_metadata(
+    this: *mut c_void,
+    input: *const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS,
+    output: *const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if input.is_null() || output.is_null() {
+        abort_capture(
+            "Direct3D 12 ResolveEncoderOutputMetadata received a null argument structure",
+        );
+    }
+    let model_input = match encode_abi::resolve_metadata_input_from_windows(
+        unsafe { &*input },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_output = match encode_abi::resolve_metadata_output_from_windows(
+        unsafe { &*output },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = match encode_abi::resolve_metadata_input_to_windows(
+        &model_input,
+        &inner_pointer_for_model,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let native_output = match encode_abi::resolve_metadata_output_to_windows(
+        &model_output,
+        &inner_pointer_for_model,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS,
+        *const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS,
+    ) = unsafe { video_slot(wrapper.inner, video_abi::VIDEO_ENCODE_RESOLVE_METADATA) };
+    unsafe { call(wrapper.inner, &native_input, &native_output) };
+    drop(arena);
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoResolveEncoderOutputMetadata {
+            input: model_input,
+            output: model_output,
+        })
+    });
+}
+
+unsafe extern "system" fn video_list_resolve_metadata1(
     this: *mut c_void,
     input: *const c_void,
     output: *const c_void,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
+    if input.is_null() || output.is_null() {
         abort_capture(
-            "the captured program called Direct3D 12 video encode, which lampas does not record yet",
+            "Direct3D 12 ResolveEncoderOutputMetadata1 received a null argument structure",
         );
     }
-    unsafe {
-        call_list_slot_generic(
-            wrapper,
-            video_abi::VIDEO_ENCODE_RESOLVE_METADATA,
-            [input as usize, output as usize, 0, 0, 0, 0],
-        )
+    let model_input = match encode_abi::resolve_metadata_input1_from_windows(
+        unsafe { &*input.cast::<encode_abi::ResolveMetadataInputArguments1>() },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
     };
+    let model_output = match encode_abi::resolve_metadata_output1_from_windows(
+        unsafe { &*output.cast::<encode_abi::ResolveMetadataOutputArguments1>() },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = match encode_abi::resolve_metadata_input1_to_windows(
+        &model_input,
+        &inner_pointer_for_model,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let native_output = match encode_abi::resolve_metadata_output1_to_windows(
+        &model_output,
+        &inner_pointer_for_model,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const encode_abi::ResolveMetadataInputArguments1,
+        *const encode_abi::ResolveMetadataOutputArguments1,
+    ) = unsafe { video_slot(wrapper.inner, video_abi::VIDEO_ENCODE_LIST3_SLOTS + 1) };
+    unsafe { call(wrapper.inner, &native_input, &native_output) };
+    drop(arena);
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoResolveEncoderOutputMetadata1 {
+            input: model_input,
+            output: model_output,
+        })
+    });
 }
 
-unsafe extern "system" fn video_list_encode_frame1_unsupported(
-    this: *mut c_void,
-    encoder: *mut c_void,
-    heap: *mut c_void,
-    input: *const c_void,
-    output: *const c_void,
-) {
-    let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
-        abort_capture(
-            "the captured program called Direct3D 12 video encode, which lampas does not record yet",
-        );
-    }
-    unsafe {
-        call_list_slot_generic(
-            wrapper,
-            video_abi::VIDEO_ENCODE_LIST3_SLOTS,
-            [
-                encoder as usize,
-                heap as usize,
-                input as usize,
-                output as usize,
-                0,
-                0,
-            ],
-        )
-    };
-}
-
-unsafe extern "system" fn video_list_resolve_metadata1_unsupported(
-    this: *mut c_void,
-    input: *const c_void,
-    output: *const c_void,
-) {
-    let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
-        abort_capture(
-            "the captured program called Direct3D 12 video encode, which lampas does not record yet",
-        );
-    }
-    unsafe {
-        call_list_slot_generic(
-            wrapper,
-            video_abi::VIDEO_ENCODE_LIST3_SLOTS + 1,
-            [input as usize, output as usize, 0, 0, 0, 0],
-        )
-    };
-}
-
-unsafe extern "system" fn video_list_resolve_input_layout_unsupported(
+unsafe extern "system" fn video_list_resolve_input_layout(
     this: *mut c_void,
     input: *const c_void,
     output: *const c_void,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    if !state().finished {
-        abort_capture(
-            "the captured program called Direct3D 12 video encode, which lampas does not record yet",
-        );
+    if input.is_null() || output.is_null() {
+        abort_capture("Direct3D 12 ResolveInputParamLayout received a null argument structure");
     }
-    unsafe {
-        call_list_slot_generic(
-            wrapper,
-            video_abi::VIDEO_ENCODE_LIST3_SLOTS + 2,
-            [input as usize, output as usize, 0, 0, 0, 0],
-        )
+    let model_input = match encode_abi::input_layout_input_from_windows(
+        unsafe { &*input.cast::<encode_abi::ResolveInputLayoutInputArguments>() },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
     };
+    let model_output = match encode_abi::input_layout_output_from_windows(
+        unsafe { &*output.cast::<encode_abi::ResolveInputLayoutOutputArguments>() },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = match encode_abi::input_layout_input_to_windows(
+        &model_input,
+        &inner_pointer_for_model,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let native_output =
+        match encode_abi::input_layout_output_to_windows(&model_output, &inner_pointer_for_model) {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const encode_abi::ResolveInputLayoutInputArguments,
+        *const encode_abi::ResolveInputLayoutOutputArguments,
+    ) = unsafe { video_slot(wrapper.inner, video_abi::VIDEO_ENCODE_LIST3_SLOTS + 2) };
+    unsafe { call(wrapper.inner, &native_input, &native_output) };
+    drop(arena);
+    record_command(wrapper, |_| {
+        Ok(md::Command::VideoResolveEncoderInputParamLayout {
+            output: model_output,
+            input: model_input,
+        })
+    });
+}
+
+unsafe extern "system" fn proxy_encoder_cpu_resolve(
+    this: *mut c_void,
+    input: *const encode_abi::ResolveMetadataCpuInputArguments,
+    output: *const encode_abi::ResolveMetadataCpuOutputArguments,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if wrapper.kind != Kind::VideoEncoder {
+        abort_capture("Direct3D 12 ResolveEncoderOutputMetadataCPU reached an untracked object");
+    }
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *const encode_abi::ResolveMetadataCpuInputArguments,
+        *const encode_abi::ResolveMetadataCpuOutputArguments,
+    ) -> HRESULT = unsafe { video_slot(wrapper.inner, encode_abi::VIDEO_ENCODER1_RESOLVE_CPU) };
+    if input.is_null() || output.is_null() {
+        return unsafe { call(wrapper.inner, input, output) };
+    }
+    let codec = native_encoder_codec(wrapper.inner);
+    let model_input = match encode_abi::cpu_resolve_input_from_windows(
+        codec,
+        unsafe { &*input },
+        &tracked_resource_id,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let mut arena = encode_abi::NativeArena::default();
+    let native_input = match encode_abi::cpu_resolve_input_to_windows(
+        codec,
+        &model_input,
+        &inner_pointer_for_model,
+        &mut arena,
+    ) {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe { call(wrapper.inner, &native_input, output) };
+    drop(arena);
+    if result.0 >= 0 && !state().finished {
+        let model_output = match encode_abi::cpu_resolve_output_from_windows(unsafe { &*output }) {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+        record_video_host_submission(md::Submission::VideoEncoderCpuResolve {
+            encoder: ObjectId::from_raw(wrapper.object_id),
+            input: model_input,
+            output: model_output,
+        });
+    }
+    result
 }
 
 unsafe extern "system" fn video_list_set_session(this: *mut c_void, session: *mut c_void) {

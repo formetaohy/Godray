@@ -1768,6 +1768,38 @@ pub enum Command {
         output: super::VideoResolveMotionVectorHeapOutput,
         input: super::VideoResolveMotionVectorHeapInput,
     },
+    VideoEncodeFrame {
+        encoder: ObjectId,
+        heap: ObjectId,
+        output: super::VideoEncoderOutputArguments,
+        input: super::VideoEncoderInputArguments,
+    },
+    VideoEncodeFrame1 {
+        encoder: ObjectId,
+        heap: ObjectId,
+        output: super::VideoEncoderOutputArguments1,
+        input: super::VideoEncoderInputArguments1,
+    },
+    VideoResolveEncoderOutputMetadata {
+        input: super::VideoEncoderResolveMetadataInput,
+        output: super::VideoEncoderResolveMetadataOutput,
+    },
+    VideoResolveEncoderOutputMetadata1 {
+        input: super::VideoEncoderResolveMetadataInput1,
+        output: super::VideoEncoderResolveMetadataOutput1,
+    },
+    VideoResolveEncoderInputParamLayout {
+        output: super::VideoEncoderResolveInputLayoutOutput,
+        input: super::VideoEncoderResolveInputLayoutInput,
+    },
+    VideoInitializeExtensionCommand {
+        extension_command: ObjectId,
+        parameters: super::VideoParameterPayload,
+    },
+    VideoExecuteExtensionCommand {
+        extension_command: ObjectId,
+        parameters: super::VideoParameterPayload,
+    },
 }
 
 impl Command {
@@ -2589,6 +2621,61 @@ impl Command {
                 super::video::encode_resolve_motion_output(output, writer);
                 super::video::encode_resolve_motion_input(input, writer);
             }
+            Self::VideoEncodeFrame {
+                encoder,
+                heap,
+                output,
+                input,
+            } => {
+                writer.u8(85);
+                writer.u32(encoder.raw());
+                writer.u32(heap.raw());
+                super::video::encode_encode_output(output, writer)?;
+                super::video::encode_encode_input(input, writer)?;
+            }
+            Self::VideoEncodeFrame1 {
+                encoder,
+                heap,
+                output,
+                input,
+            } => {
+                writer.u8(86);
+                writer.u32(encoder.raw());
+                writer.u32(heap.raw());
+                super::video::encode_encode_output1(output, writer)?;
+                super::video::encode_encode_input1(input, writer)?;
+            }
+            Self::VideoResolveEncoderOutputMetadata { input, output } => {
+                writer.u8(87);
+                super::video::encode_resolve_metadata_input(input, writer);
+                super::video::encode_resolve_metadata_output(output, writer);
+            }
+            Self::VideoResolveEncoderOutputMetadata1 { input, output } => {
+                writer.u8(88);
+                super::video::encode_resolve_metadata_input1(input, writer);
+                super::video::encode_resolve_metadata_output1(output, writer);
+            }
+            Self::VideoResolveEncoderInputParamLayout { output, input } => {
+                writer.u8(89);
+                super::video::encode_resolve_input_layout_output(output, writer);
+                super::video::encode_resolve_input_layout_input(input, writer)?;
+            }
+            Self::VideoInitializeExtensionCommand {
+                extension_command,
+                parameters,
+            } => {
+                writer.u8(90);
+                writer.u32(extension_command.raw());
+                parameters.encode(writer)?;
+            }
+            Self::VideoExecuteExtensionCommand {
+                extension_command,
+                parameters,
+            } => {
+                writer.u8(91);
+                writer.u32(extension_command.raw());
+                parameters.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -3221,6 +3308,38 @@ impl Command {
             84 => Ok(Self::VideoResolveMotionVectorHeap {
                 output: super::video::decode_resolve_motion_output(reader)?,
                 input: super::video::decode_resolve_motion_input(reader)?,
+            }),
+            85 => Ok(Self::VideoEncodeFrame {
+                encoder: ObjectId::from_raw(reader.u32()?),
+                heap: ObjectId::from_raw(reader.u32()?),
+                output: super::video::decode_encode_output(reader)?,
+                input: super::video::decode_encode_input(reader)?,
+            }),
+            86 => Ok(Self::VideoEncodeFrame1 {
+                encoder: ObjectId::from_raw(reader.u32()?),
+                heap: ObjectId::from_raw(reader.u32()?),
+                output: super::video::decode_encode_output1(reader)?,
+                input: super::video::decode_encode_input1(reader)?,
+            }),
+            87 => Ok(Self::VideoResolveEncoderOutputMetadata {
+                input: super::video::decode_resolve_metadata_input(reader)?,
+                output: super::video::decode_resolve_metadata_output(reader)?,
+            }),
+            88 => Ok(Self::VideoResolveEncoderOutputMetadata1 {
+                input: super::video::decode_resolve_metadata_input1(reader)?,
+                output: super::video::decode_resolve_metadata_output1(reader)?,
+            }),
+            89 => Ok(Self::VideoResolveEncoderInputParamLayout {
+                output: super::video::decode_resolve_input_layout_output(reader)?,
+                input: super::video::decode_resolve_input_layout_input(reader)?,
+            }),
+            90 => Ok(Self::VideoInitializeExtensionCommand {
+                extension_command: ObjectId::from_raw(reader.u32()?),
+                parameters: super::VideoParameterPayload::decode(reader)?,
+            }),
+            91 => Ok(Self::VideoExecuteExtensionCommand {
+                extension_command: ObjectId::from_raw(reader.u32()?),
+                parameters: super::VideoParameterPayload::decode(reader)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",
